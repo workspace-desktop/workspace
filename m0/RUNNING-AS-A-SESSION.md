@@ -170,6 +170,32 @@ Application scopes and the systemd listening socket can outlive a compositor
 process. Existing Wayland connections and window state are not preserved by that
 socket alone. Treat compositor crashes as possible application data loss.
 
+### Full VRAM and GPU resets
+
+When another program fills video memory, the kernel rejects the compositor's
+GPU work. Mesa ends any process whose GL context did not ask to be told about
+this, which is how GNOME Shell takes the whole session down. the-core asks for a
+robust context where the driver supports it (radeonsi, iris and most other Mesa
+drivers do). On a rejected frame it keeps the last good image on screen and
+builds a new renderer every 0.1 to 2 seconds until the GPU accepts work again.
+Until a new frame is on every screen of that GPU, the pointer stays put and key
+presses, clicks and scrolling reach no app, since the old image may not show
+where they would go. Ctrl+Alt+F1 to F12 still
+switch VTs. Then a notification says how long the display was frozen
+and, when the driver gives no cause (usually a memory shortage), which process
+held the most VRAM.
+
+The session log shows `renderer ready ... robust=true` at startup when this
+protection is active. With `robust=false` a full VRAM still ends the session.
+Applications with their own non-robust contexts, including most GTK apps, can
+still be ended by Mesa during the shortage.
+
+To test the recovery path on hardware that can't be made to reset, set
+`THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]` in the environment of an
+installed session (the nested winit backend ignores it), for example `120:3` in a file under `~/.config/environment.d/`.
+After that many seconds the-core treats its context as lost and fails the given
+number of rebuilds before it recovers. Remove the line afterwards.
+
 ## Removal
 
 There is no automated uninstaller. To return to your previous desktop, log out and

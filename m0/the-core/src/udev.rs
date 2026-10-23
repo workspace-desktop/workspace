@@ -40,7 +40,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
         },
-        egl::{EGLContext, EGLDisplay},
+        egl::EGLDisplay,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             gles::GlesRenderer, ImportDma,
@@ -165,6 +165,14 @@ pub struct DeviceBackend {
     /// `state.udev`. Always restored before the caller returns — a `None` left behind
     /// means a re-entrant render was attempted (logged).
     pub renderer: Option<GlesRenderer>,
+    /// The renderer's robust EGL context and display (see `crate::gpureset`).
+    /// Declared after `renderer`, so the renderer drops first.
+    pub gpu: crate::gpureset::GpuContext,
+    /// Set while this GPU's context is lost and the display is paused.
+    pub loss: Option<GpuLoss>,
+    /// Rebuilds of this GPU that the `THESHELL_FAKE_GPU_RESET` test hook still
+    /// makes fail, to exercise the backoff.
+    pub fake_failing_rebuilds: u32,
     pub render_node: DrmNode,
     pub drm_token: RegistrationToken,
     /// The pending scanout retry for this GPU, if one is armed (see
@@ -185,6 +193,39 @@ pub struct DeviceBackend {
     /// names are per GPU — two cards can both have a DP-1 — so a name-keyed
     /// global map can neither be cleared nor consulted per port (Greptile).
     pub phantom_connectors: std::collections::HashMap<String, String>,
+}
+
+/// A lost GPU context, from detection until a frame reaches the screen again.
+pub struct GpuLoss {
+    pub cause: crate::gpureset::LossCause,
+    pub since: std::time::Instant,
+    /// Rebuilds tried so far, for the backoff.
+    pub attempts: u32,
+    /// When the last rebuild succeeded. Recovery ends once every screen of
+    /// the GPU shows a frame queued after it (`SurfaceData::shown_since`).
+    pub rebuilt_at: Option<std::time::Instant>,
+    /// Client dmabuf imports waiting for a renderer to test them against.
+    pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
+    /// The GPU drove screens at some point during the loss, so the loss froze
+    /// input and its end must record the thaw.
+    pub froze: bool,
+    /// The lost context was robust, so its rebuilds must be too. Only the
+    /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
+    pub robust: bool,
+    /// A rebuild is scheduled and no new renderer has come up yet. While this
+    /// is set, nothing renders on this GPU, so the screen keeps the last good
+    /// frame. Only a successful rebuild clears it.
+    pub rebuild_due: bool,
+    /// A hotplug skipped this GPU while it was waiting for a rebuild. The
+    /// rebuild replays it once the new renderer is up.
+    pub hotplug_due: bool,
+    /// The same for an output config apply.
+    pub config_due: bool,
+    /// A redraw is armed after a rebuilt context failed to draw a frame.
+    pub redraw_due: bool,
+    /// Gets the pause length once the display is back (see
+    /// `crate::gpureset::spawn_notice`).
+    pub notice: Option<std::sync::mpsc::Sender<Duration>>,
 }
 
 /// `DisplayState::phantom` = the union of every backend's verdicts. The
@@ -210,6 +251,17 @@ pub struct SurfaceData {
     pub output: Output,
     pub connector: connector::Handle,
     pub pending: bool,
+    /// When the flip in flight, or the last one, was queued.
+    pub flip_queued_at: Option<std::time::Instant>,
+    /// The same moment on CLOCK_MONOTONIC in µs, taken just before the
+    /// queue, to compare with the kernel's flip event timestamps.
+    pub flip_queued_usec: u64,
+    /// The same moment on the wall clock, for drivers that stamp flips with it.
+    pub flip_queued_wall: Option<std::time::SystemTime>,
+    /// When the frame now on screen was queued, or when a frame found nothing
+    /// newer to draw. A GPU recovering from a loss is back once every screen
+    /// shows something from after its rebuild.
+    pub shown_since: Option<std::time::Instant>,
     /// Monotonic count of queued flips, captured by the lost-vblank watchdog so it only
     /// resets the flip that ARMED it — without it, a watchdog for flip N could fire
     /// during healthy flip N+1 (continuous damage) and reset a fine compositor.
@@ -327,6 +379,7 @@ pub fn init_udev(
         pending_device_changed: Vec::new(),
         deferred_device_open: None,
     });
+    arm_fake_gpu_reset(&mut data.state);
     for (device_id, path) in initial.clone() {
         device_added(&mut data.state, device_id, path, &primary_gpu_path, false);
     }
@@ -493,23 +546,21 @@ fn device_added(
             return;
         }
     };
-    let egl_context = match EGLContext::new(&egl_display) {
-        Ok(c) => c,
+    // A context that survives a GPU reset or full VRAM, where the driver allows it.
+    let (mut renderer, gpu) = match crate::gpureset::create_renderer(&egl_display, false) {
+        Ok(pair) => pair,
         Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "udev: EGLContext::new failed");
+            tracing::warn!(path = %path.display(), error = %e, "udev: renderer creation failed");
             return;
         }
     };
-    // SAFETY: `GlesRenderer::new` requires the `EGLContext` to be owned by, and only ever
-    // made current on, the calling thread. the-core is single-threaded (one calloop
-    // thread); the context is created and used only here.
-    let mut renderer = match unsafe { GlesRenderer::new(egl_context) } {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "udev: GlesRenderer::new failed");
-            return;
-        }
-    };
+    tracing::info!(
+        path = %path.display(),
+        robust = gpu.robust(),
+        // Without fencing, a robust context costs a glFinish per texture upload.
+        fencing = renderer.capabilities().contains(&smithay::backend::renderer::gles::Capability::Fencing),
+        "udev: renderer ready"
+    );
 
     let render_node = node
         .node_with_type(NodeType::Render)
@@ -536,9 +587,9 @@ fn device_added(
     // Insert the vblank source (drives the per-surface render loop).
     let vblank_node = node;
     let loop_handle = state.loop_handle.clone();
-    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, _, data| match event
+    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, meta, data| match event
     {
-        DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc),
+        DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc, meta.map(|m| m.time)),
         DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
     }) {
         Ok(token) => token,
@@ -562,6 +613,9 @@ fn device_added(
             drm,
             gbm,
             renderer: Some(renderer),
+            gpu,
+            loss: None,
+            fake_failing_rebuilds: 0,
             render_node,
             drm_token,
             scanout_retry: None,
@@ -1428,6 +1482,10 @@ fn create_connector_surface(
             output,
             connector: conn_handle,
             pending: false,
+            flip_queued_at: None,
+            flip_queued_usec: 0,
+            flip_queued_wall: None,
+            shown_since: None,
             frame_gen: 0,
             watchdog: None,
             watchdog_streak: 0,
@@ -1528,20 +1586,27 @@ pub(crate) fn capture_with<T>(
                 .then_some(*node)
         })?
     };
-    let mut renderer = state
-        .udev
-        .as_mut()?
-        .backends
-        .get_mut(&node)?
-        .renderer
-        .take()?;
+    let backend = state.udev.as_mut()?.backends.get_mut(&node)?;
+    if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
+        tracing::warn!("capture: the GPU context is lost; nothing captured");
+        return None;
+    }
+    let probe = backend.gpu.probe();
+    let mut renderer = backend.renderer.take()?;
     let out = f(state, &mut renderer, &output, local_region);
+    // The capture may be the first GPU work since the loss, on an idle screen.
+    let lost = probe.lost(&mut renderer);
     if let Some(backend) = state
         .udev
         .as_mut()
         .and_then(|udev| udev.backends.get_mut(&node))
     {
         backend.renderer = Some(renderer);
+    }
+    if let Some(cause) = lost {
+        tracing::warn!("capture: the GPU context was lost during the capture; nothing captured");
+        gpu_lost(state, node, cause);
+        return None;
     }
     Some(out)
 }
@@ -1601,6 +1666,13 @@ pub(crate) fn render(state: &mut TheCore) {
     // never learn which output they're on (default to scale 1) and closed windows linger.
     state.space.refresh();
     state.popups.cleanup();
+    // A recovering GPU whose waiting screens were unplugged has nothing left
+    // to present: end its loss before anything reads it.
+    if let Some(udev) = state.udev.as_mut() {
+        for backend in udev.backends.values_mut() {
+            settle_loss(backend, &state.loop_handle);
+        }
+    }
 
     let targets: Vec<(DrmNode, crtc::Handle)> = {
         let Some(udev) = state.udev.as_ref() else {
@@ -1641,6 +1713,9 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
+            return; // context lost: the screen keeps its last frame until the rebuild
+        }
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
@@ -1921,6 +1996,7 @@ fn paint_surface(
     };
 
     let state_virtual_gpu = state.virtual_gpu;
+    let probe;
     let frame = {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -1928,6 +2004,7 @@ fn paint_surface(
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        probe = backend.gpu.probe();
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
@@ -1948,10 +2025,19 @@ fn paint_surface(
             },
         )
     };
+    // A rejected submission marks a robust context lost instead of aborting.
+    // Check before the flip: a frame drawn on a lost context is garbage, and the
+    // screen should keep showing the last good one.
+    if let Some(cause) = probe.lost(renderer) {
+        drop(frame);
+        gpu_lost(state, node, cause);
+        return;
+    }
     let frame = match frame {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(error = %e, "udev: render_frame failed");
+            retry_recovery(state, node);
             return;
         }
     };
@@ -1964,7 +2050,20 @@ fn paint_surface(
         if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(e) =
             &frame.primary_element
         {
-            let _ = e.sync.wait();
+            let waited = e.sync.wait();
+            // The reset can land while the GPU finishes this frame: check
+            // again, and never flip a frame whose wait failed.
+            if let Some(cause) = probe.lost(renderer) {
+                drop(frame);
+                gpu_lost(state, node, cause);
+                return;
+            }
+            if let Err(e) = waited {
+                tracing::warn!(error = ?e, "udev: waiting for the frame failed; not flipping it");
+                drop(frame);
+                retry_recovery(state, node);
+                return;
+            }
         }
     }
     let frame_is_empty = frame.is_empty;
@@ -2001,6 +2100,11 @@ fn paint_surface(
     let mut guard_stepped = false;
     let mut skipped_blur = false;
     if frame_is_empty {
+        // Nothing changed since the frame on screen, which a direct-scanout
+        // client buffer may show, so this screen is not stale.
+        if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+            mark_presented(backend, crtc, Some(std::time::Instant::now()), &state.loop_handle);
+        }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
         // sync point when the chain ran, else by its compose time (below,
@@ -2045,14 +2149,20 @@ fn paint_surface(
             let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                 return;
             };
+            let queue_usec = monotonic_usec();
+            let queue_wall = std::time::SystemTime::now();
             match surface.compositor.queue_frame(()) {
                 Ok(()) => {
                     surface.pending = true;
+                    surface.flip_queued_at = Some(std::time::Instant::now());
+                    surface.flip_queued_usec = queue_usec;
+                    surface.flip_queued_wall = Some(queue_wall);
                     surface.frame_gen += 1;
                     surface.blur_flip = blur_work
                         .filter(|_| !surface.vblankless)
                         .map(|work| (frame_started, frame_started.elapsed(), work));
-                    Some(surface.vblankless)
+                    let vblankless = surface.vblankless;
+                    Some(vblankless)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "udev: queue_frame failed");
@@ -2061,6 +2171,7 @@ fn paint_surface(
             }
         };
         let Some(self_paced) = queued else {
+            retry_recovery(state, node);
             return;
         };
         state.perf.record_frame(frame_started.elapsed());
@@ -2155,6 +2266,8 @@ fn paint_surface(
                             surface.pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
+                            let shown = surface.flip_queued_at;
+                            mark_presented(backend, crtc, shown, &data.state.loop_handle);
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.blur_flip.is_some() {
@@ -2276,9 +2389,629 @@ fn paint_surface(
     }
 }
 
+/// This GPU's context was found lost: stop drawing on it, so the screen keeps the
+/// last good frame, and schedule a rebuild. Also reached when a rebuilt context
+/// is lost again because VRAM is still full.
+fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCause) {
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    match &backend.loss {
+        Some(loss) if loss.rebuild_due => return,
+        Some(loss) => {
+            if loss.attempts < 5 || loss.attempts % 30 == 0 {
+                tracing::warn!(?node, ?cause, attempts = loss.attempts, "gpu: the rebuilt context was lost too");
+            }
+        }
+        None => {
+            tracing::error!(
+                ?node,
+                ?cause,
+                "gpu: GL context lost (full VRAM or a GPU reset); holding the last frame and rebuilding"
+            );
+            // A key held now keeps repeating in its client, which repeats on
+            // its own, while rebuilds block this thread and its release waits.
+            // start_input_freeze releases held repeating keys now.
+            let froze = !backend.surfaces.is_empty();
+            if froze {
+                state.loop_handle.insert_idle(|data| data.state.start_input_freeze());
+            }
+            let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+                return;
+            };
+            backend.loss = Some(GpuLoss {
+                cause,
+                since: std::time::Instant::now(),
+                attempts: 0,
+                rebuilt_at: None,
+                held_imports: Vec::new(),
+                froze,
+                robust: backend.gpu.robust(),
+                rebuild_due: false,
+                hotplug_due: false,
+                config_due: false,
+                redraw_due: false,
+                // The notice says the display froze, so a loss on a GPU
+                // without screens neither shows one nor takes the slot from
+                // a loss that does.
+                notice: (froze && crate::gpureset::notice_allowed(std::time::Instant::now()))
+                    .then(|| crate::gpureset::spawn_notice(cause))
+                    .flatten(),
+            });
+        }
+    }
+    arm_gpu_rebuild(state, node);
+}
+
+/// Arm the next rebuild for a lost GPU after the backoff delay.
+fn arm_gpu_rebuild(state: &mut TheCore, node: DrmNode) {
+    let Some(loss) = state
+        .udev
+        .as_mut()
+        .and_then(|u| u.backends.get_mut(&node))
+        .and_then(|b| b.loss.as_mut())
+    else {
+        return;
+    };
+    loss.rebuild_due = true;
+    let delay = crate::gpureset::backoff(loss.attempts);
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+        rebuild_gpu(&mut data.state, node);
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    });
+    if let Err(e) = registered {
+        // Rebuild on the next idle pass instead. Rendering stays paused until a
+        // rebuild succeeds, so a missing timer must not leave it paused for good.
+        tracing::warn!(error = %e, ?node, "gpu: could not arm the rebuild timer; rebuilding now");
+        state.loop_handle.insert_idle(move |data| rebuild_gpu(&mut data.state, node));
+    }
+}
+
+/// Replace a lost GPU's renderer with one on a fresh context. The DRM device,
+/// outputs and client surfaces stay; only GL state is rebuilt. Every GPU cache
+/// in the-core is keyed by the renderer's context id, so they refill on use.
+fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    let Some(loss) = backend.loss.as_mut() else {
+        return;
+    };
+    if !loss.rebuild_due {
+        return; // a rebuild already succeeded
+    }
+    loss.attempts = loss.attempts.saturating_add(1);
+    let attempt = loss.attempts;
+    let was_robust = loss.robust;
+    // A client that exited no longer needs an answer, and its buffers must
+    // not stay allocated while the rebuild waits for memory.
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut loss.held_imports)
+        .into_iter()
+        .partition(|(_, notifier)| notifier.client().is_none());
+    loss.held_imports = kept;
+    for (_, notifier) in gone {
+        notifier.failed();
+    }
+    // Old renderer first, then its context and display, so the-core's own VRAM
+    // and the client buffers it imported are free before the new context asks
+    // for any. Each fence blur still holds keeps the old display alive too.
+    state.blur.drop_gpu_fences();
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    backend.renderer = None;
+    backend.gpu.release();
+    let mut replay = (false, false);
+    let lost_again;
+    let built = crate::gpureset::new_display(backend.drm.device_fd().clone())
+        .or_else(|e| {
+            tracing::warn!(?node, error = %e, "gpu: no second GBM device on this card; reusing the first");
+            crate::gpureset::display_on(backend.gbm.clone())
+        })
+        .and_then(|display| crate::gpureset::create_renderer(&display, was_robust));
+    match built {
+        Ok((renderer, mut gpu)) => {
+            if backend.fake_failing_rebuilds > 0 {
+                gpu.fake_loss();
+                backend.fake_failing_rebuilds -= 1;
+            }
+            backend.gpu = gpu;
+            backend.renderer = Some(renderer);
+            for surface in backend.surfaces.values_mut() {
+                // Buffer age 0: the next frame repaints everything.
+                surface.compositor.reset_buffers();
+                surface.last_planes = None;
+            }
+            if let Some(loss) = backend.loss.as_mut() {
+                loss.rebuilt_at = Some(std::time::Instant::now());
+                loss.rebuild_due = false;
+                replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
+            }
+            tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
+            lost_again = answer_held_imports(backend);
+            // No screen to wait for: recovered now.
+            if lost_again.is_none() && backend.surfaces.is_empty() {
+                if let Some(loss) = backend.loss.take() {
+                    gpu_recovered(loss, &state.loop_handle);
+                }
+            }
+        }
+        Err(e) => {
+            if attempt < 5 || attempt % 30 == 0 {
+                tracing::warn!(?node, attempt, error = %e, "gpu: renderer rebuild failed; retrying");
+            }
+            arm_gpu_rebuild(state, node);
+            return;
+        }
+    }
+    // A held import lost the new context: rebuild again, and keep what this
+    // rebuild would have replayed for the next one.
+    if let Some(cause) = lost_again {
+        if let Some(loss) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| b.loss.as_mut()) {
+            loss.hotplug_due |= replay.0;
+            loss.config_due |= replay.1;
+        }
+        gpu_lost(state, node, cause);
+        return;
+    }
+    // A GPU removed while this one was rebuilding found no renderer to hand
+    // the dmabuf global to, so new clients would have none. Publish it here.
+    if state.dmabuf_global.is_none() {
+        use smithay::backend::renderer::ImportDma;
+        let found = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| {
+            let render_node = b.render_node;
+            b.renderer.as_mut().map(|r| (r.dmabuf_formats(), render_node))
+        });
+        if let Some((formats, render_node)) = found {
+            if state.init_dmabuf_global(Some(render_node.dev_id()), formats) {
+                state.dmabuf_main_node = Some(node);
+                tracing::info!(?node, "gpu: dmabuf global published on the rebuilt GPU");
+            }
+        }
+    }
+    // Both repaint.
+    if replay.0 {
+        device_changed(state, node.dev_id());
+    }
+    if replay.1 {
+        realize_output_config(state);
+    }
+    render(state);
+}
+
+/// Whether every GPU that shows `surface` can draw it. A window drawn before
+/// a loss can fail to import into the rebuilt renderer, and Smithay then
+/// draws nothing for it, so the thaw checks the surface that is to get
+/// keyboard focus (`TheCore::end_input_freeze`). Only GPUs with one of the
+/// surface's screens count: on a desktop with several, a buffer only
+/// another GPU reads says nothing. A surface on no known screen passes.
+pub(crate) fn surface_drawable(
+    state: &mut TheCore,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> bool {
+    let screens = surface_screens(state, surface);
+    let Some(udev) = state.udev.as_mut() else {
+        return true;
+    };
+    let mut lost = None;
+    let mut drawable = true;
+    for (node, backend) in udev.backends.iter_mut() {
+        if !backend.surfaces.values().any(|s| screens.contains(&s.output)) {
+            continue;
+        }
+        let probe = backend.gpu.probe();
+        let Some(renderer) = backend.renderer.as_mut() else {
+            continue;
+        };
+        if smithay::backend::renderer::utils::import_surface_tree(renderer, surface).is_ok() {
+            continue;
+        }
+        // The import itself can lose the new context, say with VRAM still
+        // full. No frame may follow to notice, so start the next rebuild
+        // now. That freezes input again, which the caller checks.
+        if let Some(cause) = probe.lost(renderer) {
+            lost = Some((*node, cause));
+            break;
+        }
+        tracing::warn!(?node, "gpu: the focused window does not import into the rebuilt renderer; dropping keyboard focus");
+        drawable = false;
+        break;
+    }
+    if let Some((node, cause)) = lost {
+        gpu_lost(state, node, cause);
+    }
+    drawable
+}
+
+/// The screens a toplevel or layer surface shows on, as of the last space
+/// refresh. Empty for any other surface.
+fn surface_screens(
+    state: &TheCore,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> Vec<Output> {
+    if let Some(window) = state
+        .space
+        .elements()
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+    {
+        return state.space.outputs_for_element(window);
+    }
+    state
+        .space
+        .outputs()
+        .filter(|o| {
+            smithay::desktop::layer_map_for_output(o)
+                .layer_for_surface(surface, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                .is_some()
+        })
+        .cloned()
+        .collect()
+}
+
+/// Client dmabuf imports held while their GPU rebuilds, per GPU at most, by
+/// count and by approximate size. A held import keeps its memory allocated,
+/// and that memory may be what the rebuild is waiting for.
+const MAX_HELD_IMPORTS: usize = 64;
+const MAX_HELD_IMPORT_BYTES: u64 = 128 << 20;
+
+/// What holding a dmabuf keeps allocated. The image can be a small view
+/// into a much larger allocation, so this is the size of each distinct
+/// buffer behind the planes, which the kernel reports through
+/// lseek(SEEK_END) as Mesa reads it, and at least 4 bytes a pixel. A plane
+/// whose size the kernel does not report counts as too big to hold.
+fn dmabuf_bytes(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> u64 {
+    use smithay::backend::allocator::Buffer;
+    use std::os::fd::AsRawFd;
+    let size = dmabuf.size();
+    let view = (size.w.max(0) as u64) * (size.h.max(0) as u64) * 4;
+    let mut seen = Vec::new();
+    let mut backing = 0u64;
+    for fd in dmabuf.handles() {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a live fd borrowed from the dmabuf, and fstat only
+        // writes into `st`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(raw, &mut st) } != 0 {
+            return u64::MAX;
+        }
+        // Planes often share one buffer through separate fds.
+        if seen.contains(&(st.st_dev, st.st_ino)) {
+            continue;
+        }
+        seen.push((st.st_dev, st.st_ino));
+        // SAFETY: as above. A dmabuf's file offset is not used for anything
+        // else, and it goes back to 0 afterwards.
+        let end = unsafe { libc::lseek(raw, 0, libc::SEEK_END) };
+        unsafe { libc::lseek(raw, 0, libc::SEEK_SET) };
+        if end < 0 {
+            return u64::MAX;
+        }
+        backing = backing.saturating_add(end as u64);
+    }
+    view.max(backing)
+}
+
+/// Test-import a client dmabuf into the GPU that created the dmabuf global
+/// (the primary, or any live one after a hot-remove), and answer the client.
+/// A failed import means the client falls back, and for `create_immed` the
+/// client is killed. While that GPU's context is lost there is nothing to
+/// test against, and accepting untested would let a bad buffer map as an
+/// invisible window, so the answer waits for the rebuild (`answer_held_imports`).
+pub(crate) fn import_dmabuf(
+    state: &mut TheCore,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    notifier: smithay::wayland::dmabuf::ImportNotifier,
+) {
+    use smithay::backend::renderer::ImportDma;
+    let main = state.dmabuf_main_node;
+    let Some(udev) = state.udev.as_mut() else {
+        notifier.failed();
+        return;
+    };
+    let Some(node) = main
+        .filter(|node| udev.backends.contains_key(node))
+        .or_else(|| udev.backends.keys().next().copied())
+    else {
+        notifier.failed();
+        return;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        notifier.failed();
+        return;
+    };
+    if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
+        hold_import(backend, dmabuf, notifier);
+        return;
+    }
+    let probe = backend.gpu.probe();
+    // Unreachable in practice: imports are dispatched on the same single thread
+    // that checks the renderer out, never nested. Fail closed anyway, since a
+    // blind accept strands the buffer.
+    let Some(renderer) = backend.renderer.as_mut() else {
+        notifier.failed();
+        return;
+    };
+    if renderer.import_dmabuf(&dmabuf, None).is_ok() {
+        let _ = notifier.successful::<TheCore>();
+        return;
+    }
+    // The import may be the first GPU work since a reset on an idle screen.
+    let Some(cause) = probe.lost(renderer) else {
+        notifier.failed();
+        return;
+    };
+    gpu_lost(state, node, cause);
+    match state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+        Some(backend) => hold_import(backend, dmabuf, notifier),
+        None => notifier.failed(),
+    }
+}
+
+fn hold_import(
+    backend: &mut DeviceBackend,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    notifier: smithay::wayland::dmabuf::ImportNotifier,
+) {
+    let Some(loss) = backend.loss.as_mut() else {
+        notifier.failed();
+        return;
+    };
+    let held: u64 = loss.held_imports.iter().map(|(d, _)| dmabuf_bytes(d)).sum();
+    if loss.held_imports.len() < MAX_HELD_IMPORTS && held.saturating_add(dmabuf_bytes(&dmabuf)) <= MAX_HELD_IMPORT_BYTES {
+        loss.held_imports.push((dmabuf, notifier));
+    } else {
+        notifier.failed();
+    }
+}
+
+/// Answer the imports held during a loss, now that `backend` has a renderer
+/// to test them against. A failure that turns out to be the new context
+/// lost again answers nobody: that import and the rest stay held, and the
+/// cause comes back for the caller to start another rebuild.
+fn answer_held_imports(backend: &mut DeviceBackend) -> Option<crate::gpureset::LossCause> {
+    use smithay::backend::renderer::ImportDma;
+    let mut held = std::mem::take(&mut backend.loss.as_mut()?.held_imports).into_iter();
+    let probe = backend.gpu.probe();
+    while let Some((dmabuf, notifier)) = held.next() {
+        let Some(renderer) = backend.renderer.as_mut() else {
+            notifier.failed();
+            continue;
+        };
+        if renderer.import_dmabuf(&dmabuf, None).is_ok() {
+            let _ = notifier.successful::<TheCore>();
+            continue;
+        }
+        if let Some(cause) = probe.lost(renderer) {
+            if let Some(loss) = backend.loss.as_mut() {
+                loss.held_imports.push((dmabuf, notifier));
+                loss.held_imports.extend(held);
+            }
+            return Some(cause);
+        }
+        notifier.failed();
+    }
+    None
+}
+
+/// A rebuilt GPU's frame failed while its context is still fine, for example
+/// because VRAM is still too full to draw. Nothing else would try again on an
+/// idle screen, so draw again after the backoff, and the freeze holds until a
+/// frame shows. A lost context goes through `gpu_lost` instead, and a GPU not
+/// recovering from a loss is left alone.
+fn retry_recovery(state: &mut TheCore, node: DrmNode) {
+    use smithay::backend::session::Session;
+    // A paused session (VT switched away) rejects every frame, and that says
+    // nothing about the GPU. ActivateSession repaints when the VT returns.
+    if state.udev.as_ref().is_some_and(|u| !u.session.is_active()) {
+        return;
+    }
+    let Some(loss) = state
+        .udev
+        .as_mut()
+        .and_then(|u| u.backends.get_mut(&node))
+        .and_then(|b| b.loss.as_mut())
+    else {
+        return;
+    };
+    // The probe found the context alive, so a rebuild would only throw away
+    // a working one. Draw again after the backoff instead: VRAM that is
+    // still short may have freed up by then.
+    if loss.rebuild_due || loss.redraw_due {
+        return;
+    }
+    loss.redraw_due = true;
+    loss.attempts = loss.attempts.saturating_add(1);
+    if loss.attempts < 5 || loss.attempts % 30 == 0 {
+        tracing::warn!(?node, attempts = loss.attempts, "gpu: the rebuilt context failed to draw; trying again");
+    }
+    let delay = crate::gpureset::backoff(loss.attempts);
+    let redraw = move |data: &mut CalloopData| {
+        if let Some(loss) = data
+            .state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.loss.as_mut())
+        {
+            loss.redraw_due = false;
+        }
+        render(&mut data.state);
+    };
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    let armed = state.loop_handle.insert_source(timer, move |_, _, data| {
+        redraw(data);
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    });
+    if armed.is_err() {
+        state.loop_handle.insert_idle(redraw);
+    }
+}
+
+/// When the last frozen screen showed new pixels again, in CLOCK_MONOTONIC
+/// microseconds: the clock libinput stamps its events with.
+static UNFROZEN_AT_USEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn monotonic_usec() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain clock read into a local.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(1_000_000) + ts.tv_nsec as u64 / 1000
+}
+
+/// Whether an input event stamped `event_usec` happened while some screen
+/// still showed a frame from before a GPU loss, so what the user saw did not
+/// match where the input would go. Such input reaches no client. The stamp
+/// matters, not the time of handling: rebuilds block the event loop, so
+/// input typed during the loss is often handled only after recovery.
+pub(crate) fn display_frozen(state: &TheCore, event_usec: u64) -> bool {
+    if state.udev.is_none() {
+        return false;
+    }
+    event_usec < UNFROZEN_AT_USEC.load(std::sync::atomic::Ordering::Relaxed) || frozen_now(state)
+}
+
+/// Some screen still shows a frame from before a GPU loss. Ends once every
+/// screen of the GPU has shown a new one.
+pub(crate) fn frozen_now(state: &TheCore) -> bool {
+    state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| {
+            // A loss stays recorded until `gpu_recovered`, which also notes
+            // when input became safe again (see `settle_loss`). A GPU without
+            // screens shows nothing stale, so its loss freezes nothing.
+            udev.backends.values().any(|backend| backend.loss.is_some() && !backend.surfaces.is_empty())
+        })
+}
+
+/// Some GPU lost its context and has no new renderer yet. Output changes that
+/// need a reconcile can't be checked until it has one.
+pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
+    state.udev.as_ref().is_some_and(|udev| {
+        udev.backends
+            .values()
+            .any(|backend| backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due))
+    })
+}
+
+/// `crtc`'s screen now shows a frame queued at `shown` (a flip completed),
+/// or nothing newer was there to draw (`shown` is now). Ends a recovery once
+/// every screen of the GPU shows something from after the rebuild.
+fn mark_presented(
+    backend: &mut DeviceBackend,
+    crtc: crtc::Handle,
+    shown: Option<std::time::Instant>,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+) {
+    if let Some(surface) = backend.surfaces.get_mut(&crtc) {
+        if shown.is_some() {
+            surface.shown_since = shown;
+        }
+    }
+    settle_loss(backend, handle);
+}
+
+/// End a recovering GPU's loss once every screen it still drives shows a
+/// frame from after the rebuild. Screens unplugged meanwhile no longer
+/// count, and new or recreated ones must show one too.
+fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+    let Some(loss) = backend.loss.as_mut() else {
+        return;
+    };
+    // A GPU that gained a screen during recovery, say from a replayed
+    // hotplug, froze input from then on. It gets what a loss that froze a
+    // screen from the start gets: the input freeze, the thaw at its end,
+    // and the notice.
+    if !loss.froze && !backend.surfaces.is_empty() {
+        loss.froze = true;
+        handle.insert_idle(|data| data.state.start_input_freeze());
+        if crate::gpureset::notice_allowed(std::time::Instant::now()) {
+            loss.notice = crate::gpureset::spawn_notice(loss.cause);
+        }
+    }
+    if loss.rebuild_due {
+        return;
+    }
+    let Some(rebuilt_at) = loss.rebuilt_at else {
+        return;
+    };
+    if backend.surfaces.values().all(|s| s.shown_since.is_some_and(|t| t >= rebuilt_at)) {
+        if let Some(loss) = backend.loss.take() {
+            gpu_recovered(loss, handle);
+        }
+    }
+}
+
+/// Input from before now may have been aimed at a frozen picture.
+fn thaw(handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+    UNFROZEN_AT_USEC.store(monotonic_usec(), std::sync::atomic::Ordering::Relaxed);
+    // Pointer focus updates held back while frozen run now, from the event
+    // loop rather than from the flip or render code that got here.
+    handle.insert_idle(|data| {
+        data.state.end_input_freeze();
+        data.state.resume_pointer_after_freeze();
+    });
+}
+
+/// A frame reached the screen after a loss: report how long the display was
+/// paused.
+fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+    if loss.froze {
+        thaw(handle);
+    }
+    let paused = loss.since.elapsed();
+    tracing::warn!(
+        cause = ?loss.cause,
+        attempts = loss.attempts,
+        paused_ms = paused.as_millis() as u64,
+        "gpu: display recovered from a lost GL context"
+    );
+    // The loss took the notice slot when it started the thread.
+    if let Some(notice) = loss.notice {
+        let _ = notice.send(paused);
+    }
+}
+
+/// `THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]`: after that many
+/// seconds, report every GPU context as lost, and make that many rebuilds fail.
+/// A test hook for VMs, whose drivers can't be made to reset on demand. Only
+/// whoever starts the compositor can set it.
+fn arm_fake_gpu_reset(state: &mut TheCore) {
+    let Ok(value) = std::env::var("THESHELL_FAKE_GPU_RESET") else {
+        return;
+    };
+    let Some((after, fails)) = crate::gpureset::parse_fake(&value) else {
+        tracing::warn!(value, "gpu: ignoring malformed THESHELL_FAKE_GPU_RESET");
+        return;
+    };
+    tracing::warn!(after_s = after.as_secs(), fails, "gpu: THESHELL_FAKE_GPU_RESET armed");
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(after);
+    let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+        let Some(udev) = data.state.udev.as_mut().filter(|udev| !udev.backends.is_empty()) else {
+            // No GPU is open yet. Wait for one, or the test exercises nothing.
+            return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(1));
+        };
+        for backend in udev.backends.values_mut() {
+            backend.fake_failing_rebuilds = fails;
+            backend.gpu.fake_loss();
+        }
+        data.state.queue_redraw();
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    });
+    if let Err(e) = registered {
+        tracing::warn!(error = %e, "gpu: could not arm THESHELL_FAKE_GPU_RESET");
+    }
+}
+
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
 /// surface to pick up any damage that arrived while the flip was outstanding.
-fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+fn on_vblank(
+    state: &mut TheCore,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    flip_time: Option<smithay::backend::drm::DrmEventTime>,
+) {
     let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
     // A screen whose flip events came back, for the blur guard.
     let mut flips_back: Option<String> = None;
@@ -2289,9 +3022,30 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        let recovering = backend.loss.is_some();
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
+        // The kernel only took the pending flip once the one before it was
+        // done, so an event stamped before the pending flip was queued is
+        // that older flip's, arriving late after the watchdog gave up on it.
+        // Counting it would end a GPU recovery before the rebuilt frame is
+        // on screen. Only during recovery: some virtual GPUs stamp flips
+        // oddly, and outside it pacing never relied on this.
+        let before_queue = match flip_time {
+            Some(smithay::backend::drm::DrmEventTime::Monotonic(t)) => {
+                let t = t.as_micros() as u64;
+                t > 0 && t < surface.flip_queued_usec
+            }
+            Some(smithay::backend::drm::DrmEventTime::Realtime(t)) => {
+                t > std::time::UNIX_EPOCH && surface.flip_queued_wall.is_some_and(|queued| t < queued)
+            }
+            None => false,
+        };
+        if recovering && surface.pending && surface.synthetic_flips == 0 && before_queue {
+            tracing::debug!(?node, ?crtc, "udev: ignoring a late flip event from before the pending flip");
+            return;
+        }
         // Only submit if this flip wasn't already completed — in vblank-less
         // mode the watchdog synthesizes the completion, and a LATE real vblank
         // must not double-submit (DrmCompositor expects exactly one
@@ -2299,6 +3053,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // exactly one later real event: while any are outstanding, this event
         // belongs to an already-synthesized flip, NOT the newer one in flight —
         // submitting here would complete that flip a frame early.
+        let mut presented = None;
         if surface.synthetic_flips > 0 {
             surface.synthetic_flips -= 1;
         } else if surface.pending {
@@ -2306,6 +3061,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
+            presented = Some(surface.flip_queued_at);
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
             blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
                 .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
@@ -2335,6 +3091,9 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
+        }
+        if let Some(shown) = presented {
+            mark_presented(backend, crtc, shown, &state.loop_handle);
         }
     }
     if let Some(name) = flips_back {
@@ -2490,6 +3249,11 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
+            loss.hotplug_due = true;
+            tracing::info!(?node, "udev: GPU context lost; replaying the hotplug after the rebuild");
+            return;
+        }
         let Some(renderer) = backend.renderer.take() else {
             tracing::warn!("udev: renderer checked out during hotplug; skipping reconcile");
             return;
@@ -2822,12 +3586,15 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
         .map(|u| u.backends.keys().copied().collect())
         .unwrap_or_default();
     for node in nodes {
-        let Some(mut renderer) = state
-            .udev
-            .as_mut()
-            .and_then(|u| u.backends.get_mut(&node))
-            .and_then(|b| b.renderer.take())
-        else {
+        let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+            continue;
+        };
+        if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
+            loss.config_due = true;
+            tracing::info!(?node, "udev: GPU context lost; applying the config after the rebuild");
+            continue;
+        }
+        let Some(mut renderer) = backend.renderer.take() else {
             tracing::warn!("udev: renderer checked out during config apply; skipping GPU");
             continue;
         };
@@ -2847,8 +3614,12 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     state.update_preferred_scales();
     // A shrunken logical desktop (scale up = smaller logical bounds) can
     // strand the pointer outside every output until the next motion event —
-    // reclamp it now and re-resolve what's under it.
-    if let Some(pointer) = state.seat.get_pointer() {
+    // reclamp it now and re-resolve what's under it. Not while a screen is
+    // frozen after a GPU loss: that waits for new pixels (see
+    // `resume_pointer_after_freeze`).
+    if frozen_now(state) {
+        state.pointer_refresh_due = true;
+    } else if let Some(pointer) = state.seat.get_pointer() {
         let pos = pointer.current_location();
         let clamped = state.clamp_to_outputs(pos);
         if clamped != pos {
@@ -3334,6 +4105,16 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        // Its screens are gone, frozen or not: input from now on aims at
+        // what the other screens show.
+        if let Some(loss) = backend.loss {
+            for (_, notifier) in loss.held_imports {
+                notifier.failed();
+            }
+            if loss.froze || !backend.surfaces.is_empty() {
+                thaw(&loop_handle);
+            }
+        }
         // Don't leave a retry armed against a GPU that is gone.
         if let Some(token) = backend.scanout_retry {
             loop_handle.remove(token);
@@ -3383,8 +4164,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     // it if a GPU returns.
     if state.dmabuf_main_node == Some(node) {
         state.dmabuf_main_node = None;
+        // A survivor still rebuilding after a GPU loss has no renderer, so
+        // look past it. If none has one, rebuild_gpu publishes the global.
         let successor = state.udev.as_mut().and_then(|udev| {
-            udev.backends.iter_mut().next().and_then(|(n, b)| {
+            udev.backends.iter_mut().find_map(|(n, b)| {
                 b.renderer
                     .as_mut()
                     .map(|r| (*n, r.dmabuf_formats(), b.render_node))
@@ -3453,6 +4236,31 @@ mod tests {
         blur += 1;
         assert_eq!((streak, blur, real), (1, 1, 0), "real flips before the switch count for nothing either");
         assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
+    }
+    #[test]
+    fn a_held_dmabuf_counts_the_allocation_behind_it() {
+        use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+        use smithay::backend::allocator::{Fourcc, Modifier};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let memfd = |len: i64| {
+            // SAFETY: memfd_create returns a new fd we own, and ftruncate only
+            // sizes it.
+            let fd = unsafe { libc::memfd_create(c"dmabuf-test".as_ptr(), 0) };
+            assert!(fd >= 0);
+            assert_eq!(unsafe { libc::ftruncate(fd, len) }, 0);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        // A 16x16 view into 4 MiB, with both planes on one buffer through
+        // two fds: 4 MiB, counted once.
+        let big = memfd(4 << 20);
+        let mut builder = Dmabuf::builder((16, 16), Fourcc::Nv12, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(big.try_clone().unwrap(), 0, 0, 16);
+        builder.add_plane(big, 1, 256, 16);
+        assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 4 << 20);
+        // An allocation smaller than the image still counts 4 bytes a pixel.
+        let mut builder = Dmabuf::builder((16, 16), Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(memfd(0), 0, 0, 64);
+        assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 16 * 16 * 4);
     }
     use super::SCANOUT_RETRY_BACKOFF;
     use super::{largest_output_geometry, phantom_reason};
