@@ -206,6 +206,8 @@ pub struct GpuLoss {
     /// Each with its frame generation at the rebuild: a flip queued before
     /// it may still complete, and only a later one shows the new renderer.
     pub unpresented: HashMap<crtc::Handle, u64>,
+    /// Client dmabuf imports waiting for a renderer to test them against.
+    pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
     /// The lost context was robust, so its rebuilds must be too. Only the
     /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
     pub robust: bool,
@@ -2382,6 +2384,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 since: std::time::Instant::now(),
                 attempts: 0,
                 unpresented: HashMap::new(),
+                held_imports: Vec::new(),
                 robust: backend.gpu.robust(),
                 rebuild_due: false,
                 hotplug_due: false,
@@ -2471,6 +2474,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
+            answer_held_imports(backend);
             // No screen to wait for: recovered now.
             if backend.surfaces.is_empty() {
                 if let Some(loss) = backend.loss.take() {
@@ -2511,46 +2515,91 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     render(state);
 }
 
+/// Client dmabuf imports held while their GPU rebuilds, per GPU at most.
+const MAX_HELD_IMPORTS: usize = 64;
+
 /// Test-import a client dmabuf into the GPU that created the dmabuf global
-/// (the primary, or any live one after a hot-remove). A failed import means
-/// the client falls back, and for `create_immed` the client is killed.
-pub(crate) fn test_import_dmabuf(state: &mut TheCore, dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> bool {
+/// (the primary, or any live one after a hot-remove), and answer the client.
+/// A failed import means the client falls back, and for `create_immed` the
+/// client is killed. While that GPU's context is lost there is nothing to
+/// test against, and accepting untested would let a bad buffer map as an
+/// invisible window, so the answer waits for the rebuild (`answer_held_imports`).
+pub(crate) fn import_dmabuf(
+    state: &mut TheCore,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    notifier: smithay::wayland::dmabuf::ImportNotifier,
+) {
     use smithay::backend::renderer::ImportDma;
     let main = state.dmabuf_main_node;
     let Some(udev) = state.udev.as_mut() else {
-        return false;
+        notifier.failed();
+        return;
     };
     let Some(node) = main
         .filter(|node| udev.backends.contains_key(node))
         .or_else(|| udev.backends.keys().next().copied())
     else {
-        return false;
+        notifier.failed();
+        return;
     };
     let Some(backend) = udev.backends.get_mut(&node) else {
-        return false;
+        notifier.failed();
+        return;
     };
-    // While the context is lost, a test import would fail, or go to a context
-    // about to be dropped. Accept the buffer: the import after the rebuild
-    // validates it, and a bad one only leaves its surface undrawn.
     if backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due) {
-        return true;
+        hold_import(backend, dmabuf, notifier);
+        return;
     }
     let probe = backend.gpu.probe();
     // Unreachable in practice: imports are dispatched on the same single thread
     // that checks the renderer out, never nested. Fail closed anyway, since a
     // blind accept strands the buffer.
     let Some(renderer) = backend.renderer.as_mut() else {
-        return false;
+        notifier.failed();
+        return;
     };
-    if renderer.import_dmabuf(dmabuf, None).is_ok() {
-        return true;
+    if renderer.import_dmabuf(&dmabuf, None).is_ok() {
+        let _ = notifier.successful::<TheCore>();
+        return;
     }
     // The import may be the first GPU work since a reset on an idle screen.
     let Some(cause) = probe.lost(renderer) else {
-        return false;
+        notifier.failed();
+        return;
     };
     gpu_lost(state, node, cause);
-    true
+    match state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+        Some(backend) => hold_import(backend, dmabuf, notifier),
+        None => notifier.failed(),
+    }
+}
+
+fn hold_import(
+    backend: &mut DeviceBackend,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    notifier: smithay::wayland::dmabuf::ImportNotifier,
+) {
+    match backend.loss.as_mut() {
+        Some(loss) if loss.held_imports.len() < MAX_HELD_IMPORTS => loss.held_imports.push((dmabuf, notifier)),
+        _ => notifier.failed(),
+    }
+}
+
+/// Answer the imports held during a loss, now that `backend` has a renderer
+/// to test them against.
+fn answer_held_imports(backend: &mut DeviceBackend) {
+    use smithay::backend::renderer::ImportDma;
+    let Some(held) = backend.loss.as_mut().map(|loss| std::mem::take(&mut loss.held_imports)) else {
+        return;
+    };
+    for (dmabuf, notifier) in held {
+        match backend.renderer.as_mut().map(|r| r.import_dmabuf(&dmabuf, None).is_ok()) {
+            Some(true) => {
+                let _ = notifier.successful::<TheCore>();
+            }
+            _ => notifier.failed(),
+        }
+    }
 }
 
 /// A rebuilt GPU's first frame failed, for example because VRAM is still too
@@ -3795,7 +3844,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         loop_handle.remove(backend.drm_token);
         // Its screens are gone, frozen or not: input from now on aims at
         // what the other screens show.
-        if backend.loss.is_some() {
+        if let Some(loss) = backend.loss {
+            for (_, notifier) in loss.held_imports {
+                notifier.failed();
+            }
             thaw(&loop_handle);
         }
         // Don't leave a retry armed against a GPU that is gone.

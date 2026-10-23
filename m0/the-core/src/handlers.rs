@@ -327,16 +327,13 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
         // one after a hot-remove. winit: the nested renderer, kept reachable in state.
         // No live renderer at all → FAIL the import: with every GPU gone there is no
         // render path left to validate later, so accepting would strand the buffer.
-        let importable = match self.udev {
-            Some(_) => crate::udev::test_import_dmabuf(self, &dmabuf),
-            None => match &self.winit_backend {
-                Some(b) => b
-                    .borrow_mut()
-                    .renderer()
-                    .import_dmabuf(&dmabuf, None)
-                    .is_ok(),
-                None => false,
-            },
+        if self.udev.is_some() {
+            crate::udev::import_dmabuf(self, dmabuf, notifier);
+            return;
+        }
+        let importable = match &self.winit_backend {
+            Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+            None => false,
         };
         if importable {
             let _ = notifier.successful::<TheCore>();
