@@ -988,16 +988,20 @@ impl TheCore {
     /// The screens show new pixels again: release the keyboard and apply the
     /// last focus change asked for meanwhile.
     pub(crate) fn end_input_freeze(&mut self) {
-        if !self.freeze_grab || crate::udev::frozen_now(self) {
+        if crate::udev::frozen_now(self) {
             return;
         }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        keyboard.unset_grab(self);
-        self.freeze_grab = false;
-        if let Some(focus) = self.focus_after_freeze.take() {
-            keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        // A system modal opened during the freeze replaces FreezeGrab and owns
+        // focus, but the modifier update below is still owed.
+        if self.freeze_grab {
+            keyboard.unset_grab(self);
+            self.freeze_grab = false;
+            if let Some(focus) = self.focus_after_freeze.take() {
+                keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+            }
         }
         // Smithay updates its modifier state before the input filter runs, so
         // a Shift or Caps Lock press swallowed during the freeze changed it

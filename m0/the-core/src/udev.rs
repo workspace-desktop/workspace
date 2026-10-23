@@ -2528,6 +2528,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
         gpu_lost(state, node, cause);
         return;
     }
+    drop_focus_if_unimportable(state, node);
     // A GPU removed while this one was rebuilding found no renderer to hand
     // the dmabuf global to, so new clients would have none. Publish it here.
     if state.dmabuf_global.is_none() {
@@ -2551,6 +2552,44 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
         realize_output_config(state);
     }
     render(state);
+}
+
+/// A window drawn before the loss can fail to import into the rebuilt
+/// renderer, and Smithay then draws nothing for it. Keys must not keep going
+/// to a window the user can't see, so if the surface that has keyboard focus
+/// when the freeze ends does not import, that focus is dropped then. The
+/// user clicks a window to focus one again.
+fn drop_focus_if_unimportable(state: &mut TheCore, node: DrmNode) {
+    if !state.freeze_grab {
+        return; // no freeze holds focus, or a system modal owns it
+    }
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    let focus = match &state.focus_after_freeze {
+        Some(focus) => focus.clone(),
+        None => keyboard.current_focus(),
+    };
+    let Some(surface) = focus else {
+        return;
+    };
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    let probe = backend.gpu.probe();
+    let Some(renderer) = backend.renderer.as_mut() else {
+        return;
+    };
+    if smithay::backend::renderer::utils::import_surface_tree(renderer, &surface).is_ok() {
+        return;
+    }
+    // A failure that lost the new context is a loss, and the next frame's
+    // probe starts another rebuild.
+    if probe.lost(renderer).is_some() {
+        return;
+    }
+    tracing::warn!(?node, "gpu: the focused window did not import into the rebuilt renderer; dropping keyboard focus");
+    state.focus_after_freeze = Some(None);
 }
 
 /// Client dmabuf imports held while their GPU rebuilds, per GPU at most, by
