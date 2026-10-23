@@ -1,0 +1,75 @@
+# Removes the cargo volumes ci.yml leaves behind on the self-hosted runner.
+#
+# ci.yml gives each pull request its own registry and build volumes, and each run on
+# another ref a fresh pair. Nothing else deletes them, and one pair can take several
+# gigabytes of the desktop's disk. This job deletes the pair of every pull request
+# that is no longer open, every per-run pair older than a day, and the shared
+# "branch" pair from before per-PR volumes. The develop volumes and the toolchain
+# volumes stay.
+#
+# It runs as root next to the Docker socket and checks out no code. A volume in use
+# by a running job cannot be deleted, so Docker refuses and the next run retries.
+name: CI volume cleanup
+
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-volumes
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cleanup:
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --dns-opt attempts:5
+    timeout-minutes: 10
+    steps:
+      - name: Tools
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl jq
+
+      - name: Remove volumes of closed pull requests and old runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker() { curl -sS --fail-with-body --unix-socket /var/run/docker.sock "$@"; }
+          now=$(date +%s)
+          list=$(mktemp)
+          docker --get --data-urlencode 'filters={"name":["ws-ci-"]}' http://localhost/volumes \
+            | jq -r '(.Volumes // [])[] | [.Name, .CreatedAt] | @tsv' > "$list"
+          while IFS=$'\t' read -r name created; do
+            remove=
+            if [[ $name =~ ^ws-ci-(registry|target)-branch$ ]]; then
+              remove="shared branch volume"
+            elif [[ $name =~ ^ws-ci-(registry|target)-pr-([0-9]+)$ ]]; then
+              pr=${BASH_REMATCH[2]}
+              # Keep the volume if GitHub does not answer; it is retried tomorrow.
+              state=$(curl -sS --fail -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$REPO/pulls/$pr" | jq -r .state) || continue
+              [[ $state != open ]] && remove="pull request #$pr is $state"
+            elif [[ $name =~ ^ws-ci-(registry|target)-run-[0-9]+$ ]]; then
+              age=$(( now - $(date -d "$created" +%s) ))
+              (( age > 86400 )) && remove="run volume $(( age / 3600 )) h old"
+            fi
+            [[ -z $remove ]] && continue
+            if docker -X DELETE "http://localhost/volumes/$name" > /dev/null; then
+              echo "removed $name ($remove)"
+            else
+              echo "::warning::could not remove $name ($remove); it may be in use"
+            fi
+          done < "$list"
