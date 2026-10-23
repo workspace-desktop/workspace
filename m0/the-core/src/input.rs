@@ -304,6 +304,7 @@ impl TheCore {
                     event.key_code().raw(),
                 );
 
+                let event_usec = Event::time(&event);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let intercepted = keyboard.input::<(), _>(
                     self,
@@ -402,6 +403,29 @@ impl TheCore {
                                 // chord for a key that moved the whole seat elsewhere.
                                 return FilterResult::Intercept(());
                             }
+                        }
+                        // A frozen screen shows windows as they were before a GPU
+                        // loss, not as they are: a window mapped since then could
+                        // have the focus. Presses reach no one until a new frame is
+                        // up, and neither do their releases. Keys held from before
+                        // still release normally, so none sticks.
+                        if pressed {
+                            if crate::udev::display_frozen(state, event_usec) {
+                                state.frozen_keys.insert(phys_key.clone());
+                                return FilterResult::Intercept(());
+                            }
+                            // A plain press starts a new pair: a release lost to a
+                            // VT switch must not swallow this one's.
+                            state.frozen_keys.remove(&phys_key);
+                        } else if state.frozen_keys.remove(&phys_key) {
+                            // A modifier's release goes out, straight to the client:
+                            // Smithay counted its press as held, and only a release
+                            // the client receives carries the modifier state that
+                            // clears it. No shell chord runs on it.
+                            if keysym.modified_sym().is_modifier_key() {
+                                return FilterResult::Forward;
+                            }
+                            return FilterResult::Intercept(());
                         }
                         // While the system modal is up it owns the keyboard exclusively:
                         // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
@@ -667,6 +691,13 @@ impl TheCore {
                 }
             }
             InputEvent::PointerMotion { event, .. } => {
+                // A frozen screen does not draw the cursor either, so motion
+                // would move it, and retarget focus, where the user can't see.
+                // A drag or a move begun before the loss also stays on the
+                // target the user saw: Smithay only retargets grabs on motion.
+                if crate::udev::display_frozen(self, Event::time(&event)) {
+                    return;
+                }
                 // Relative motion (libinput mice on the TTY backend; winit only ever
                 // emits the absolute variant). Accumulate the delta onto the current
                 // pointer location and clamp to the visible outputs: the cursor can
@@ -713,6 +744,10 @@ impl TheCore {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                // As for relative motion above.
+                if crate::udev::display_frozen(self, Event::time(&event)) {
+                    return;
+                }
                 // Absolute devices (tablets, touchpads in absolute mode, the nested
                 // winit pointer) map onto the union of all outputs — same frame the
                 // relative-motion clamp uses.
@@ -772,6 +807,14 @@ impl TheCore {
                 }
             }
             InputEvent::PointerButton { event, .. } => {
+                // A frozen screen: the click would land on what is there now,
+                // not on what the user sees (see the keyboard path). Its release
+                // is swallowed too, like a consumed extra button's.
+                if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self, Event::time(&event)) {
+                    self.swallowed_buttons
+                        .insert((smithay::backend::input::Device::id(&event.device()), event.button_code()));
+                    return;
+                }
                 let pointer = self.seat.get_pointer().unwrap();
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1371,6 +1414,17 @@ impl TheCore {
                 }
             }
             InputEvent::PointerAxis { event, .. } => {
+                // A frozen screen: scrolling would move content the user can't
+                // see. A zero-length event, the end of a touchpad scroll, still
+                // goes out so a scroll begun before the loss ends cleanly.
+                if crate::udev::display_frozen(self, Event::time(&event)) {
+                    let moves = [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+                        event.amount(axis).is_some_and(|a| a != 0.0) || event.amount_v120(axis).is_some_and(|a| a != 0.0)
+                    });
+                    if moves {
+                        return;
+                    }
+                }
                 let source = event.source();
                 // A wheel notch (or a swipe) while Super is down makes it a chord —
                 // Super+scroll walks workspaces below — not a tap: releasing Super
