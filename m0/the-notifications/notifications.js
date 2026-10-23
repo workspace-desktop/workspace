@@ -9,7 +9,9 @@
 //    ActionInvoked. Accepts the deprecated image_path/icon_data spellings.
 //  - Toasts: a TOP-layer surface anchored top-right, up to 3 stacked; each
 //    slides in, expires (5s default; critical never expires), click invokes
-//    the default action (else dismisses), per-toast close button.
+//    the default action (else dismisses), per-toast close button. A fullscreen
+//    window covers the TOP layer, so while a critical toast is up the surface
+//    moves to OVERLAY, where it shows over the fullscreen window too.
 //  - History + DND live here and are served to the shell (the bar's bell
 //    widget, the settings page) over org.theshell.Notifications1: History()
 //    (JSON), Dismiss(id), ClearHistory(), DND get/set, signal Changed.
@@ -123,6 +125,7 @@ let shellImpl = null;
 
 let toastWin = null;
 let toastBox = null;
+let toastLayer = null;
 const liveToasts = new Map(); // id -> { widget, timer }
 
 function ensureToastWindow() {
@@ -139,7 +142,19 @@ function ensureToastWindow() {
     toastWin.add_css_class('theshell-toasts');
     toastBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
     toastWin.set_child(toastBox);
+    toastLayer = LayerShell.Layer.TOP;
     toastWin.present();
+}
+
+// TOP normally, OVERLAY while any critical toast is live (see the header). The
+// other toasts in the stack show over a fullscreen window with it until it goes.
+function updateToastLayer() {
+    if (!toastWin) return;
+    const critical = [...liveToasts.values()].some((t) => t.critical);
+    const layer = critical ? LayerShell.Layer.OVERLAY : LayerShell.Layer.TOP;
+    if (layer === toastLayer) return;
+    toastLayer = layer;
+    LayerShell.set_layer(toastWin, layer);
 }
 
 function maybeDropToastWindow() {
@@ -147,6 +162,7 @@ function maybeDropToastWindow() {
         const w = toastWin;
         toastWin = null;
         toastBox = null;
+        toastLayer = null;
         w.destroy();
     }
 }
@@ -358,6 +374,7 @@ function removeToast(id) {
     liveToasts.delete(id);
     try { toastBox?.remove(t.widget); } catch (e) { /* already gone */ }
     maybeDropToastWindow();
+    updateToastLayer();
 }
 
 function closeToast(id, reason) {
@@ -470,6 +487,7 @@ function showToast(n) {
     toastBox.append(card);
     const entry = { widget: card, timer: 0, critical: n.urgency === URGENCY_CRITICAL };
     liveToasts.set(n.id, entry);
+    updateToastLayer();
     const timeout = n.expireMs === 0 || n.urgency === URGENCY_CRITICAL
         ? 0 // sticky
         : (n.expireMs > 0 ? n.expireMs : DEFAULT_TIMEOUT_MS);

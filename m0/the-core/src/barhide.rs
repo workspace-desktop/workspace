@@ -1,0 +1,186 @@
+//! Bars give way to a fullscreen window.
+//!
+//! A screen showing a fullscreen window draws none of its top-layer surfaces: the
+//! bars, docks and notification toasts that live there. The overlay layer (the
+//! launcher, the app grid, the screenshot tool, the system modal and critical
+//! toasts) stays above the window, as in other Wayland compositors. Other screens
+//! keep their bars.
+//!
+//! The bars come back the way the window goes. When the overview zooms the window
+//! out, each bar slides in from the edge it is anchored to, in step with the zoom,
+//! and slides out again on the way back. A workspace switch brings them in as the
+//! fullscreen workspace moves off screen. A surface anchored to no single edge fades
+//! instead. Hidden bars take no pointer input; nothing reveals them at the screen
+//! edge.
+
+use std::time::Instant;
+
+use smithay::desktop::{LayerSurface, Window};
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::wayland::shell::wlr_layer::Anchor;
+
+use crate::state::TheCore;
+
+/// True when `window` is fullscreen and its centre lies in `out_geo`. The centre,
+/// not the whole rectangle: a client may commit a buffer smaller than the screen
+/// it was told to fill, and it is still the fullscreen window there.
+fn fullscreen_on(window: &Window, rect: Rectangle<i32, Logical>, out_geo: Rectangle<i32, Logical>) -> bool {
+    let fullscreen = window
+        .toplevel()
+        .is_some_and(|t| t.current_state().states.contains(XdgState::Fullscreen));
+    let centre = rect.loc + Point::from((rect.size.w / 2, rect.size.h / 2));
+    fullscreen && out_geo.contains(centre)
+}
+
+/// Does workspace `id` have a fullscreen window on `output`? The active workspace
+/// is the live Space; any other is its stash.
+fn workspace_covers(state: &TheCore, id: u64, output: &Output, out_geo: Rectangle<i32, Logical>) -> bool {
+    let active = state.workspaces.get(state.active_workspace).map(|w| w.stable_id);
+    if active == Some(id) {
+        return live_covers(state, out_geo);
+    }
+    let name = output.name();
+    state.workspaces.iter().find(|w| w.stable_id == id).is_some_and(|ws| {
+        ws.stashed.iter().any(|(w, loc)| {
+            state.stash_belongs_to(w, *loc, &name)
+                && fullscreen_on(w, Rectangle::new(*loc, w.geometry().size), out_geo)
+        })
+    })
+}
+
+fn live_covers(state: &TheCore, out_geo: Rectangle<i32, Logical>) -> bool {
+    state
+        .space
+        .elements()
+        .any(|w| state.space.element_geometry(w).is_some_and(|r| fullscreen_on(w, r, out_geo)))
+}
+
+/// How far `output`'s top-layer surfaces are pushed out of sight: 0 shows them,
+/// 1 hides them, values between are mid-animation. Locks no layer map.
+pub fn hidden(state: &TheCore, output: &Output) -> f64 {
+    let Some(out_geo) = state.space.output_geometry(output) else {
+        return 0.0;
+    };
+    let cover = match state.ws_slide.as_ref().filter(|_| state.ws_slide_active_for(output)) {
+        // Mid-switch: as much as the fullscreen workspace fills of the screen.
+        Some(slide) => slide
+            .visible(Instant::now())
+            .into_iter()
+            .filter(|(id, _)| workspace_covers(state, *id, output, out_geo))
+            .map(|(_, off)| 1.0 - off.abs())
+            .sum::<f64>()
+            .min(1.0),
+        None => {
+            if live_covers(state, out_geo) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    if cover == 0.0 {
+        return 0.0;
+    }
+    // The overview brings the bars back as it zooms the window out. The hidden
+    // weight is the same on every screen, so the global weights do: the
+    // per-screen ones look up the app grid's screen, which locks every layer map,
+    // and callers here may hold one.
+    let shown = if state.overview_render_active() {
+        1.0 - state.overview_weights()[crate::overview::HIDDEN] as f64
+    } else {
+        0.0
+    };
+    (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+}
+
+/// Where a top-layer surface at `geo` (output-local) is drawn when `hidden` of the
+/// way out, and how opaque.
+pub fn place(layer: &LayerSurface, geo: Rectangle<i32, Logical>, screen: Size<i32, Logical>, hidden: f64) -> (Point<i32, Logical>, f32) {
+    if hidden <= 0.0 {
+        return (geo.loc, 1.0);
+    }
+    match offset(layer.cached_state().anchor, geo, screen, hidden) {
+        Some(off) => (geo.loc + off, 1.0),
+        None => (geo.loc, (1.0 - hidden) as f32),
+    }
+}
+
+/// The move toward the one edge a surface is anchored to, far enough at `hidden`
+/// 1 to clear the screen. `None` for a surface anchored to both or neither edge of
+/// each pair: it has no edge to leave by and fades in place.
+fn offset(anchor: Anchor, geo: Rectangle<i32, Logical>, screen: Size<i32, Logical>, hidden: f64) -> Option<Point<i32, Logical>> {
+    let top = anchor.contains(Anchor::TOP);
+    let bottom = anchor.contains(Anchor::BOTTOM);
+    let left = anchor.contains(Anchor::LEFT);
+    let right = anchor.contains(Anchor::RIGHT);
+    let shift = |distance: i32| (distance.max(0) as f64 * hidden).round() as i32;
+    let (dx, dy) = if top != bottom {
+        if top {
+            (0, -shift(geo.loc.y + geo.size.h))
+        } else {
+            (0, shift(screen.h - geo.loc.y))
+        }
+    } else if left != right {
+        if left {
+            (-shift(geo.loc.x + geo.size.w), 0)
+        } else {
+            (shift(screen.w - geo.loc.x), 0)
+        }
+    } else {
+        return None;
+    };
+    Some(Point::from((dx, dy)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: (i32, i32) = (1920, 1080);
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_top_bar_leaves_by_the_top_edge_with_its_margin() {
+        let bar = rect(0, 8, 1920, 32);
+        let a = Anchor::TOP | Anchor::LEFT | Anchor::RIGHT;
+        assert_eq!(offset(a, bar, SCREEN.into(), 1.0), Some((0, -40).into()));
+        assert_eq!(offset(a, bar, SCREEN.into(), 0.5), Some((0, -20).into()));
+    }
+
+    #[test]
+    fn side_and_bottom_bars_leave_by_their_own_edge() {
+        let left = rect(0, 0, 48, 1080);
+        assert_eq!(
+            offset(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, left, SCREEN.into(), 1.0),
+            Some((-48, 0).into())
+        );
+        let bottom = rect(0, 1040, 1920, 40);
+        assert_eq!(
+            offset(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, bottom, SCREEN.into(), 1.0),
+            Some((0, 40).into())
+        );
+        let right = rect(1872, 0, 48, 1080);
+        assert_eq!(offset(Anchor::RIGHT, right, SCREEN.into(), 1.0), Some((48, 0).into()));
+    }
+
+    #[test]
+    fn a_corner_toast_leaves_upward() {
+        let toast = rect(1500, 12, 408, 90);
+        assert_eq!(
+            offset(Anchor::TOP | Anchor::RIGHT, toast, SCREEN.into(), 1.0),
+            Some((0, -102).into())
+        );
+    }
+
+    #[test]
+    fn a_surface_with_no_single_edge_fades_instead() {
+        let centred = rect(660, 340, 600, 400);
+        assert_eq!(offset(Anchor::empty(), centred, SCREEN.into(), 1.0), None);
+        assert_eq!(offset(Anchor::all(), rect(0, 0, 1920, 1080), SCREEN.into(), 1.0), None);
+    }
+}

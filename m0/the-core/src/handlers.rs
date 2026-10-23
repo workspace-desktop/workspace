@@ -1962,9 +1962,12 @@ impl TheCore {
                 .is_some_and(|geo| geo.contains(pos.to_i32_round()))
         })?;
         let local = pos - self.space.output_geometry(output)?.loc.to_f64();
+        // A bar under a fullscreen window is not there to click (`crate::barhide`).
+        let bars_hidden = crate::barhide::hidden(self, output) > 0.0;
         let map = layer_map_for_output(output);
         let found = [Layer::Overlay, Layer::Top]
             .into_iter()
+            .filter(|layer| !(bars_hidden && *layer == Layer::Top))
             .find_map(|layer| map.layer_under(layer, local))
             .filter(|l| {
                 matches!(layer_keyboard_interactivity(l), KeyboardInteractivity::OnDemand)

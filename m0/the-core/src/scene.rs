@@ -665,6 +665,8 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
     let out_name = output.name();
     let mut out: Vec<SceneElement> = Vec::new();
 
+    // A fullscreen window on this screen covers its bars (`crate::barhide`).
+    let bars_hidden = crate::barhide::hidden(state, output) > 0.0;
     let map = layer_map_for_output(output);
     // The system modal is left out: the frame builder draws it above everything
     // (`crate::overview::modal_elements`).
@@ -672,6 +674,7 @@ pub fn scene_elements(state: &mut TheCore, renderer: &mut GlesRenderer, output: 
         .layers()
         .rev()
         .filter(|s| !crate::overview::is_live_modal(state, s.wl_surface()))
+        .filter(|s| !(bars_hidden && s.layer() == Layer::Top))
         .filter(|s| !crate::overview::grid_put_away(state, s.namespace()))
         .partition(|s| matches!(s.layer(), Layer::Background | Layer::Bottom));
     layer_elements(renderer, &map, &upper, scale, &mut out);

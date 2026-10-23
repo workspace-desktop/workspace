@@ -1456,6 +1456,9 @@ impl TheCore {
                 .is_some_and(|geo| geo.contains(pos.to_i32_round()))
         })?;
         let output_geo = self.space.output_geometry(output)?;
+        // Bars a fullscreen window covers take no input, nor do they while they
+        // slide back in (`crate::barhide`).
+        let bars_hidden = crate::barhide::hidden(self, output) > 0.0;
         let layers = layer_map_for_output(output);
         let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
             let layer_loc = layers.layer_geometry(layer)?.loc;
@@ -1488,7 +1491,7 @@ impl TheCore {
             })
         };
         under(WlrLayer::Overlay, false)
-            .or_else(|| under(WlrLayer::Top, false))
+            .or_else(|| if bars_hidden { None } else { under(WlrLayer::Top, false) })
             .or_else(|| if skip_grid { None } else { under(WlrLayer::Overlay, true) })
             .and_then(&layer_surface_under)
     }
