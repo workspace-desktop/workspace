@@ -2558,10 +2558,32 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     }
 }
 
-/// Some screen still shows a frame from before a GPU loss, and what the user
-/// sees no longer matches where input would go. Input handling holds presses
-/// back until then. Ends once every screen of the GPU queued a new frame.
-pub(crate) fn display_frozen(state: &TheCore) -> bool {
+/// When the last frozen screen showed new pixels again, in CLOCK_MONOTONIC
+/// microseconds: the clock libinput stamps its events with.
+static UNFROZEN_AT_USEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn monotonic_usec() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain clock read into a local.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(1_000_000) + ts.tv_nsec as u64 / 1000
+}
+
+/// Whether an input event stamped `event_usec` happened while some screen
+/// still showed a frame from before a GPU loss, so what the user saw did not
+/// match where the input would go. Such input reaches no client. The stamp
+/// matters, not the time of handling: rebuilds block the event loop, so
+/// input typed during the loss is often handled only after recovery.
+pub(crate) fn display_frozen(state: &TheCore, event_usec: u64) -> bool {
+    if state.udev.is_none() {
+        return false;
+    }
+    event_usec < UNFROZEN_AT_USEC.load(std::sync::atomic::Ordering::Relaxed) || frozen_now(state)
+}
+
+/// Some screen still shows a frame from before a GPU loss. Ends once every
+/// screen of the GPU has shown a new one.
+fn frozen_now(state: &TheCore) -> bool {
     state
         .udev
         .as_ref()
@@ -2607,6 +2629,7 @@ fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle) {
 /// A frame reached the screen after a loss: report how long the display was
 /// paused.
 fn gpu_recovered(loss: GpuLoss) {
+    UNFROZEN_AT_USEC.store(monotonic_usec(), std::sync::atomic::Ordering::Relaxed);
     let paused = loss.since.elapsed();
     tracing::warn!(
         cause = ?loss.cause,

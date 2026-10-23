@@ -304,6 +304,7 @@ impl TheCore {
                     event.key_code().raw(),
                 );
 
+                let event_usec = Event::time(&event);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let intercepted = keyboard.input::<(), _>(
                     self,
@@ -409,7 +410,7 @@ impl TheCore {
                         // up, and neither do their releases. Keys held from before
                         // still release normally, so none sticks.
                         if pressed {
-                            if crate::udev::display_frozen(state) {
+                            if crate::udev::display_frozen(state, event_usec) {
                                 state.frozen_keys.insert(phys_key.clone());
                                 return FilterResult::Intercept(());
                             }
@@ -687,7 +688,7 @@ impl TheCore {
                 // would move it, and retarget focus, where the user can't see.
                 // A drag or a move begun before the loss also stays on the
                 // target the user saw: Smithay only retargets grabs on motion.
-                if crate::udev::display_frozen(self) {
+                if crate::udev::display_frozen(self, Event::time(&event)) {
                     return;
                 }
                 // Relative motion (libinput mice on the TTY backend; winit only ever
@@ -737,7 +738,7 @@ impl TheCore {
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 // As for relative motion above.
-                if crate::udev::display_frozen(self) {
+                if crate::udev::display_frozen(self, Event::time(&event)) {
                     return;
                 }
                 // Absolute devices (tablets, touchpads in absolute mode, the nested
@@ -802,7 +803,7 @@ impl TheCore {
                 // A frozen screen: the click would land on what is there now,
                 // not on what the user sees (see the keyboard path). Its release
                 // is swallowed too, like a consumed extra button's.
-                if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self) {
+                if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self, Event::time(&event)) {
                     self.swallowed_buttons
                         .insert((smithay::backend::input::Device::id(&event.device()), event.button_code()));
                     return;
@@ -1409,7 +1410,7 @@ impl TheCore {
                 // A frozen screen: scrolling would move content the user can't
                 // see. A zero-length event, the end of a touchpad scroll, still
                 // goes out so a scroll begun before the loss ends cleanly.
-                if crate::udev::display_frozen(self) {
+                if crate::udev::display_frozen(self, Event::time(&event)) {
                     let moves = [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
                         event.amount(axis).is_some_and(|a| a != 0.0) || event.amount_v120(axis).is_some_and(|a| a != 0.0)
                     });

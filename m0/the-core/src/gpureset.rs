@@ -598,6 +598,57 @@ mod tests {
         assert_eq!(body, "The GPU reset and the display froze for 1.0 s.");
     }
 
+    /// Rebuild after rebuild must not keep memory. Run by hand on a machine
+    /// with a GPU: `cargo test rebuilds_keep_no_memory -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn rebuilds_keep_no_memory() {
+        use smithay::backend::allocator::Fourcc;
+        use smithay::backend::renderer::damage::OutputDamageTracker;
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        use smithay::backend::renderer::gles::GlesTexture;
+        use smithay::backend::renderer::{Bind, Offscreen};
+        use smithay::utils::Transform;
+        fn rss_kib() -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+                .unwrap_or(0)
+        }
+        let Some(node) = std::fs::read_dir("/dev/dri").ok().and_then(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))
+        }) else {
+            return;
+        };
+        let file = std::sync::Arc::new(std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("open"));
+        let mut samples = Vec::new();
+        for cycle in 0..=40 {
+            let display = new_display(file.clone()).expect("display");
+            let (mut renderer, mut gpu) = create_renderer(&display, false).expect("renderer");
+            drop(display);
+            let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (256, 256).into()).expect("texture");
+            {
+                let mut target = renderer.bind(&mut tex).expect("bind");
+                let mut tracker = OutputDamageTracker::new((256, 256), 1.0, Transform::Normal);
+                let none: &[SolidColorRenderElement] = &[];
+                tracker.render_output(&mut renderer, &mut target, 0, none, [0.0, 0.0, 1.0, 1.0]).expect("render");
+            }
+            drop(tex);
+            drop(renderer);
+            gpu.release();
+            drop(gpu);
+            if cycle % 10 == 0 {
+                samples.push((cycle, rss_kib()));
+            }
+        }
+        eprintln!("rss by cycle (KiB): {samples:?}");
+        let grown = samples.last().unwrap().1.saturating_sub(samples[1].1);
+        // Allow some allocator noise, not a context's worth per rebuild.
+        assert!(grown < 20 * 1024, "RSS grew {grown} KiB over 30 rebuilds");
+    }
+
     /// A robust renderer on the first render node, when there is a GPU. On
     /// drivers with reset notification (radeonsi, iris) the context must be
     /// robust and report no reset; elsewhere the fallback must still work.
