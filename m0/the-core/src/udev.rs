@@ -2573,9 +2573,15 @@ fn drop_focus_if_unimportable(state: &mut TheCore, node: DrmNode) {
     let Some(surface) = focus else {
         return;
     };
+    // On a desktop with several GPUs another one may draw the window, and a
+    // buffer only that GPU can read is no reason to take focus away.
+    let screens = surface_screens(state, &surface);
     let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
         return;
     };
+    if !backend.surfaces.values().any(|s| screens.contains(&s.output)) {
+        return;
+    }
     let probe = backend.gpu.probe();
     let Some(renderer) = backend.renderer.as_mut() else {
         return;
@@ -2590,6 +2596,31 @@ fn drop_focus_if_unimportable(state: &mut TheCore, node: DrmNode) {
     }
     tracing::warn!(?node, "gpu: the focused window did not import into the rebuilt renderer; dropping keyboard focus");
     state.focus_after_freeze = Some(None);
+}
+
+/// The screens a toplevel or layer surface shows on, as of the last space
+/// refresh. Empty for any other surface.
+fn surface_screens(
+    state: &TheCore,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> Vec<Output> {
+    if let Some(window) = state
+        .space
+        .elements()
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+    {
+        return state.space.outputs_for_element(window);
+    }
+    state
+        .space
+        .outputs()
+        .filter(|o| {
+            smithay::desktop::layer_map_for_output(o)
+                .layer_for_surface(surface, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                .is_some()
+        })
+        .cloned()
+        .collect()
 }
 
 /// Client dmabuf imports held while their GPU rebuilds, per GPU at most, by
