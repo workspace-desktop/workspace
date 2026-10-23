@@ -995,6 +995,15 @@ impl TheCore {
         if let Some(focus) = self.focus_after_freeze.take() {
             keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
         }
+        // Smithay updates its modifier state before the input filter runs, so
+        // a Shift or Caps Lock press swallowed during the freeze changed it
+        // without telling the client. Send the focused client the current
+        // state, or it types unshifted text while Shift is still held.
+        if let Some(surface) = keyboard.current_focus() {
+            let seat = self.seat.clone();
+            let mods = keyboard.modifier_state();
+            smithay::input::keyboard::KeyboardTarget::modifiers(&surface, &seat, self, mods, SERIAL_COUNTER.next_serial());
+        }
     }
 
     /// A GPU loss froze the screens: send the focused client a release for
