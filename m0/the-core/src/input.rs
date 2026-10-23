@@ -418,6 +418,13 @@ impl TheCore {
                             // VT switch must not swallow this one's.
                             state.frozen_keys.remove(&phys_key);
                         } else if state.frozen_keys.remove(&phys_key) {
+                            // A modifier's release goes out, straight to the client:
+                            // Smithay counted its press as held, and only a release
+                            // the client receives carries the modifier state that
+                            // clears it. No shell chord runs on it.
+                            if keysym.modified_sym().is_modifier_key() {
+                                return FilterResult::Forward;
+                            }
                             return FilterResult::Intercept(());
                         }
                         // While the system modal is up it owns the keyboard exclusively:

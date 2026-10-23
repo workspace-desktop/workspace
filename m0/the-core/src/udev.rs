@@ -208,8 +208,8 @@ pub struct GpuLoss {
     pub unpresented: HashMap<crtc::Handle, u64>,
     /// Client dmabuf imports waiting for a renderer to test them against.
     pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
-    /// The GPU drove screens when the loss began, so the loss froze input
-    /// and its end must record the thaw.
+    /// The GPU drove screens at some point during the loss, so the loss froze
+    /// input and its end must record the thaw.
     pub froze: bool,
     /// The lost context was robust, so its rebuilds must be too. Only the
     /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
@@ -2757,6 +2757,9 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
     let Some(loss) = backend.loss.as_mut() else {
         return;
     };
+    // A GPU that gained a screen during recovery, say from a replayed
+    // hotplug, froze input from then on, so its end must record the thaw.
+    loss.froze |= !backend.surfaces.is_empty();
     if loss.rebuild_due {
         return;
     }
@@ -3907,7 +3910,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             for (_, notifier) in loss.held_imports {
                 notifier.failed();
             }
-            if loss.froze {
+            if loss.froze || !backend.surfaces.is_empty() {
                 thaw(&loop_handle);
             }
         }
