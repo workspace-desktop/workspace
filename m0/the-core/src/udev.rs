@@ -2385,7 +2385,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
             );
             // A key held now keeps repeating in its client, which repeats on
             // its own, while rebuilds block this thread and its release waits.
-            // Release held keys now, and swallow their physical releases.
+            // start_input_freeze releases held repeating keys now.
             let froze = !backend.surfaces.is_empty();
             if froze {
                 state.loop_handle.insert_idle(|data| data.state.start_input_freeze());
@@ -2404,7 +2404,10 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 rebuild_due: false,
                 hotplug_due: false,
                 config_due: false,
-                notice: crate::gpureset::notice_allowed(std::time::Instant::now())
+                // The notice says the display froze, so a loss on a GPU
+                // without screens neither shows one nor takes the slot from
+                // a loss that does.
+                notice: (froze && crate::gpureset::notice_allowed(std::time::Instant::now()))
                     .then(|| crate::gpureset::spawn_notice(cause))
                     .flatten(),
             });
@@ -2788,8 +2791,14 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
         return;
     };
     // A GPU that gained a screen during recovery, say from a replayed
-    // hotplug, froze input from then on, so its end must record the thaw.
-    loss.froze |= !backend.surfaces.is_empty();
+    // hotplug, froze input from then on, so its end must record the thaw,
+    // and the user gets the notice a loss that froze a screen gets.
+    if !loss.froze && !backend.surfaces.is_empty() {
+        loss.froze = true;
+        if crate::gpureset::notice_allowed(std::time::Instant::now()) {
+            loss.notice = crate::gpureset::spawn_notice(loss.cause);
+        }
+    }
     if loss.rebuild_due {
         return;
     }
