@@ -939,6 +939,13 @@ impl TheCore {
     /// deliver a synthetic motion, so a stationary cursor's focus stays correct
     /// after windows move/hide (workspace switch, layout change).
     pub(crate) fn refresh_pointer_focus(&mut self) {
+        // A screen frozen after a GPU loss shows windows as they were. A focus
+        // change now, say onto a window mapped since, would retarget a drag
+        // the user holds to a window they can't see. Wait for new pixels.
+        if crate::udev::frozen_now(self) {
+            self.pointer_refresh_due = true;
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
             let under = self.pointer_surface_under(location);
@@ -953,6 +960,28 @@ impl TheCore {
                 },
             );
             pointer.frame(self);
+        }
+    }
+
+    /// Run the pointer update held back while a screen was frozen: clamp it
+    /// to the outputs, which may have changed meanwhile, and re-resolve what
+    /// is under it.
+    pub(crate) fn resume_pointer_after_freeze(&mut self) {
+        if !self.pointer_refresh_due || crate::udev::frozen_now(self) {
+            return;
+        }
+        self.pointer_refresh_due = false;
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let pos = pointer.current_location();
+        let location = self.clamp_to_outputs(pos);
+        let under = self.pointer_surface_under(location);
+        let time = self.start_time.elapsed().as_millis() as u32;
+        pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(self);
+        if location != pos {
+            self.screencopy_cursor_moved(pos, location);
         }
     }
 

@@ -2061,7 +2061,7 @@ fn paint_surface(
         // Nothing changed since the frame on screen, which a direct-scanout
         // client buffer may show, so this screen is not stale.
         if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
-            mark_presented(backend, crtc);
+            mark_presented(backend, crtc, &state.loop_handle);
         }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
@@ -2219,7 +2219,7 @@ fn paint_surface(
                             surface.pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
-                            mark_presented(backend, crtc);
+                            mark_presented(backend, crtc, &data.state.loop_handle);
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.blur_flip.is_some() {
@@ -2458,7 +2458,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             // No screen to wait for: recovered now.
             if backend.surfaces.is_empty() {
                 if let Some(loss) = backend.loss.take() {
-                    gpu_recovered(loss);
+                    gpu_recovered(loss, &state.loop_handle);
                 }
             }
         }
@@ -2583,7 +2583,7 @@ pub(crate) fn display_frozen(state: &TheCore, event_usec: u64) -> bool {
 
 /// Some screen still shows a frame from before a GPU loss. Ends once every
 /// screen of the GPU has shown a new one.
-fn frozen_now(state: &TheCore) -> bool {
+pub(crate) fn frozen_now(state: &TheCore) -> bool {
     state
         .udev
         .as_ref()
@@ -2610,7 +2610,7 @@ pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
 /// `crtc`'s screen shows current pixels again: a flip completed, or there was
 /// nothing newer to draw. Once every screen of a recovering GPU has, the loss
 /// is over and input flows again.
-fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle) {
+fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
     let Some(loss) = backend.loss.as_mut() else {
         return;
     };
@@ -2621,15 +2621,18 @@ fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle) {
     loss.unpresented.retain(|c| backend.surfaces.contains_key(c));
     if loss.unpresented.is_empty() {
         if let Some(loss) = backend.loss.take() {
-            gpu_recovered(loss);
+            gpu_recovered(loss, handle);
         }
     }
 }
 
 /// A frame reached the screen after a loss: report how long the display was
 /// paused.
-fn gpu_recovered(loss: GpuLoss) {
+fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
     UNFROZEN_AT_USEC.store(monotonic_usec(), std::sync::atomic::Ordering::Relaxed);
+    // Pointer focus updates held back while frozen run now, from the event
+    // loop rather than from the flip or render code that got here.
+    handle.insert_idle(|data| data.state.resume_pointer_after_freeze());
     let paused = loss.since.elapsed();
     tracing::warn!(
         cause = ?loss.cause,
@@ -2738,7 +2741,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             state.loop_handle.remove(token);
         }
         if presented {
-            mark_presented(backend, crtc);
+            mark_presented(backend, crtc, &state.loop_handle);
         }
     }
     if let Some(name) = flips_back {
@@ -3259,8 +3262,12 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     state.update_preferred_scales();
     // A shrunken logical desktop (scale up = smaller logical bounds) can
     // strand the pointer outside every output until the next motion event —
-    // reclamp it now and re-resolve what's under it.
-    if let Some(pointer) = state.seat.get_pointer() {
+    // reclamp it now and re-resolve what's under it. Not while a screen is
+    // frozen after a GPU loss: that waits for new pixels (see
+    // `resume_pointer_after_freeze`).
+    if frozen_now(state) {
+        state.pointer_refresh_due = true;
+    } else if let Some(pointer) = state.seat.get_pointer() {
         let pos = pointer.current_location();
         let clamped = state.clamp_to_outputs(pos);
         if clamped != pos {
