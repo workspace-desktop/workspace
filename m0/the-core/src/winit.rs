@@ -265,6 +265,7 @@ pub fn init_winit(
                         Ok((renderer, mut framebuffer)) => {
                         bound_once = true;
                         state.ws_slide_tick();
+                        crate::barhide::track_pointer(state);
                         crate::backdrop::snapshot_tick(state, renderer, &output);
                         let recomposed = state.overview_render_active() || state.ws_slide_active_for(&output);
                         // The system modal goes in front of everything.

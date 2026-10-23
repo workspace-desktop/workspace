@@ -65,10 +65,29 @@ fn live_covers(state: &TheCore, out_geo: Rectangle<i32, Logical>) -> bool {
 /// How far `output`'s top-layer surfaces are pushed out of sight: 0 shows them,
 /// 1 hides them, values between are mid-animation. Locks no layer map.
 pub fn hidden(state: &TheCore, output: &Output) -> f64 {
+    let cover = cover(state, output);
+    if cover == 0.0 {
+        return 0.0;
+    }
+    // The overview brings the bars back as it zooms the window out. The hidden
+    // weight is the same on every screen, so the global weights do: the
+    // per-screen ones look up the app grid's screen, which locks every layer map,
+    // and callers here may hold one.
+    let shown = if state.overview_render_active() {
+        1.0 - state.overview_weights()[crate::overview::HIDDEN] as f64
+    } else {
+        0.0
+    };
+    (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+}
+
+/// How much of `output` a fullscreen window fills, overview aside: 1 when its
+/// workspace is on screen, a fraction while a workspace slide moves it.
+fn cover(state: &TheCore, output: &Output) -> f64 {
     let Some(out_geo) = state.space.output_geometry(output) else {
         return 0.0;
     };
-    let cover = match state.ws_slide.as_ref().filter(|_| state.ws_slide_active_for(output)) {
+    match state.ws_slide.as_ref().filter(|_| state.ws_slide_active_for(output)) {
         // Mid-switch: as much as the fullscreen workspace fills of the screen.
         Some(slide) => slide
             .visible(Instant::now())
@@ -84,20 +103,33 @@ pub fn hidden(state: &TheCore, output: &Output) -> f64 {
                 0.0
             }
         }
-    };
-    if cover == 0.0 {
-        return 0.0;
     }
-    // The overview brings the bars back as it zooms the window out. The hidden
-    // weight is the same on every screen, so the global weights do: the
-    // per-screen ones look up the app grid's screen, which locks every layer map,
-    // and callers here may hold one.
-    let shown = if state.overview_render_active() {
-        1.0 - state.overview_weights()[crate::overview::HIDDEN] as f64
-    } else {
-        0.0
+}
+
+/// While the overview or a workspace slide moves the bars of a screen with a
+/// fullscreen window, and on the frame it settles, move the pointer focus to
+/// whatever the moving bars have put under a resting pointer: a bar sliding in
+/// under it, or the window a bar slid off. [`note_change`] only sees fullscreen
+/// start and end. Called once per output frame, before the scene is built.
+pub fn track_pointer(state: &mut TheCore) {
+    let moving = state.overview_anim_active() || state.ws_slide.is_some();
+    let settled = !moving && state.bars_moving;
+    state.bars_moving = moving;
+    if !(moving || settled) {
+        return;
+    }
+    // On the settling frame the fullscreen workspace may have just left the
+    // screen, so that one is checked whatever is on screen now.
+    if moving && !state.space.outputs().any(|o| cover(state, o) > 0.0) {
+        return;
+    }
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
     };
-    (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+    let under = state.pointer_surface_under(pointer.current_location()).map(|(s, _)| s);
+    if under != pointer.current_focus() {
+        state.refresh_pointer_focus();
+    }
 }
 
 /// Re-check which screens have their bars fully hidden, and if that changed, move

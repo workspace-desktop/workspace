@@ -278,6 +278,9 @@ pub struct TheCore {
     /// The screens whose bars a fullscreen window hides, as last seen by
     /// `crate::barhide::note_change`.
     pub bars_covered: Vec<String>,
+    /// An overview or workspace slide animation was running at the last frame
+    /// (`crate::barhide::track_pointer`).
+    pub bars_moving: bool,
     /// The keyboard is held by a `FreezeGrab` while a GPU loss freezes the
     /// screens, and the focus asked for meanwhile.
     pub freeze_grab: bool,
@@ -882,6 +885,7 @@ impl TheCore {
             frozen_keys: std::collections::HashSet::new(),
             pointer_refresh_due: false,
             bars_covered: Vec::new(),
+            bars_moving: false,
             freeze_grab: false,
             focus_after_freeze: None,
             ws_slide: None,
