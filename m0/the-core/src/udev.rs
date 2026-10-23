@@ -251,6 +251,9 @@ pub struct SurfaceData {
     pub pending: bool,
     /// When the flip in flight, or the last one, was queued.
     pub flip_queued_at: Option<std::time::Instant>,
+    /// The same moment on CLOCK_MONOTONIC in µs, taken just before the
+    /// queue, to compare with the kernel's flip event timestamps.
+    pub flip_queued_usec: u64,
     /// When the frame now on screen was queued, or when a frame found nothing
     /// newer to draw. A GPU recovering from a loss is back once every screen
     /// shows something from after its rebuild.
@@ -580,9 +583,15 @@ fn device_added(
     // Insert the vblank source (drives the per-surface render loop).
     let vblank_node = node;
     let loop_handle = state.loop_handle.clone();
-    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, _, data| match event
+    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, meta, data| match event
     {
-        DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc),
+        DrmEvent::VBlank(crtc) => {
+            let flip_usec = meta.as_ref().and_then(|m| match m.time {
+                smithay::backend::drm::DrmEventTime::Monotonic(t) => Some(t.as_micros() as u64),
+                smithay::backend::drm::DrmEventTime::Realtime(_) => None,
+            });
+            on_vblank(&mut data.state, vblank_node, crtc, flip_usec)
+        }
         DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
     }) {
         Ok(token) => token,
@@ -1476,6 +1485,7 @@ fn create_connector_surface(
             connector: conn_handle,
             pending: false,
             flip_queued_at: None,
+            flip_queued_usec: 0,
             shown_since: None,
             frame_gen: 0,
             watchdog: None,
@@ -2041,7 +2051,20 @@ fn paint_surface(
         if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(e) =
             &frame.primary_element
         {
-            let _ = e.sync.wait();
+            let waited = e.sync.wait();
+            // The reset can land while the GPU finishes this frame: check
+            // again, and never flip a frame whose wait failed.
+            if let Some(cause) = probe.lost(renderer) {
+                drop(frame);
+                gpu_lost(state, node, cause);
+                return;
+            }
+            if let Err(e) = waited {
+                tracing::warn!(error = ?e, "udev: waiting for the frame failed; not flipping it");
+                drop(frame);
+                retry_recovery(state, node);
+                return;
+            }
         }
     }
     let frame_is_empty = frame.is_empty;
@@ -2127,10 +2150,12 @@ fn paint_surface(
             let Some(surface) = backend.surfaces.get_mut(&crtc) else {
                 return;
             };
+            let queue_usec = monotonic_usec();
             match surface.compositor.queue_frame(()) {
                 Ok(()) => {
                     surface.pending = true;
                     surface.flip_queued_at = Some(std::time::Instant::now());
+                    surface.flip_queued_usec = queue_usec;
                     surface.frame_gen += 1;
                     surface.blur_flip = blur_work
                         .filter(|_| !surface.vblankless)
@@ -2947,7 +2972,7 @@ fn arm_fake_gpu_reset(state: &mut TheCore) {
 
 /// A page-flip completed: account for it, clear the in-flight flag, and re-render the
 /// surface to pick up any damage that arrived while the flip was outstanding.
-fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
+fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle, flip_usec: Option<u64>) {
     let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
     // A screen whose flip events came back, for the blur guard.
     let mut flips_back: Option<String> = None;
@@ -2958,9 +2983,24 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
+        let recovering = backend.loss.is_some();
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
+        // The kernel only took the pending flip once the one before it was
+        // done, so an event stamped before the pending flip was queued is
+        // that older flip's, arriving late after the watchdog gave up on it.
+        // Counting it would end a GPU recovery before the rebuilt frame is
+        // on screen. Only during recovery: some virtual GPUs stamp flips
+        // oddly, and outside it pacing never relied on this.
+        if recovering
+            && surface.pending
+            && surface.synthetic_flips == 0
+            && flip_usec.is_some_and(|t| t > 0 && t < surface.flip_queued_usec)
+        {
+            tracing::debug!(?node, ?crtc, "udev: ignoring a late flip event from before the pending flip");
+            return;
+        }
         // Only submit if this flip wasn't already completed — in vblank-less
         // mode the watchdog synthesizes the completion, and a LATE real vblank
         // must not double-submit (DrmCompositor expects exactly one
