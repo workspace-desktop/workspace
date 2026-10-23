@@ -2830,10 +2830,12 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
         return;
     };
     // A GPU that gained a screen during recovery, say from a replayed
-    // hotplug, froze input from then on, so its end must record the thaw,
-    // and the user gets the notice a loss that froze a screen gets.
+    // hotplug, froze input from then on. It gets what a loss that froze a
+    // screen from the start gets: the input freeze, the thaw at its end,
+    // and the notice.
     if !loss.froze && !backend.surfaces.is_empty() {
         loss.froze = true;
+        handle.insert_idle(|data| data.state.start_input_freeze());
         if crate::gpureset::notice_allowed(std::time::Instant::now()) {
             loss.notice = crate::gpureset::spawn_notice(loss.cause);
         }
@@ -4046,8 +4048,10 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     // it if a GPU returns.
     if state.dmabuf_main_node == Some(node) {
         state.dmabuf_main_node = None;
+        // A survivor still rebuilding after a GPU loss has no renderer, so
+        // look past it. If none has one, rebuild_gpu publishes the global.
         let successor = state.udev.as_mut().and_then(|udev| {
-            udev.backends.iter_mut().next().and_then(|(n, b)| {
+            udev.backends.iter_mut().find_map(|(n, b)| {
                 b.renderer
                     .as_mut()
                     .map(|r| (*n, r.dmabuf_formats(), b.render_node))
