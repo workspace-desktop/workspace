@@ -2439,6 +2439,15 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     loss.attempts = loss.attempts.saturating_add(1);
     let attempt = loss.attempts;
     let was_robust = loss.robust;
+    // A client that exited no longer needs an answer, and its buffers must
+    // not stay allocated while the rebuild waits for memory.
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut loss.held_imports)
+        .into_iter()
+        .partition(|(_, notifier)| notifier.client().is_none());
+    loss.held_imports = kept;
+    for (_, notifier) in gone {
+        notifier.failed();
+    }
     // Old renderer first, then its context and display, so the-core's own VRAM
     // and the client buffers it imported are free before the new context asks
     // for any. Each fence blur still holds keeps the old display alive too.
@@ -2515,8 +2524,19 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     render(state);
 }
 
-/// Client dmabuf imports held while their GPU rebuilds, per GPU at most.
+/// Client dmabuf imports held while their GPU rebuilds, per GPU at most, by
+/// count and by approximate size. A held import keeps its memory allocated,
+/// and that memory may be what the rebuild is waiting for.
 const MAX_HELD_IMPORTS: usize = 64;
+const MAX_HELD_IMPORT_BYTES: u64 = 128 << 20;
+
+/// About what a dmabuf occupies: 4 bytes a pixel, which covers the formats
+/// clients send in practice.
+fn dmabuf_bytes(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> u64 {
+    use smithay::backend::allocator::Buffer;
+    let size = dmabuf.size();
+    (size.w.max(0) as u64) * (size.h.max(0) as u64) * 4
+}
 
 /// Test-import a client dmabuf into the GPU that created the dmabuf global
 /// (the primary, or any live one after a hot-remove), and answer the client.
@@ -2579,9 +2599,15 @@ fn hold_import(
     dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
     notifier: smithay::wayland::dmabuf::ImportNotifier,
 ) {
-    match backend.loss.as_mut() {
-        Some(loss) if loss.held_imports.len() < MAX_HELD_IMPORTS => loss.held_imports.push((dmabuf, notifier)),
-        _ => notifier.failed(),
+    let Some(loss) = backend.loss.as_mut() else {
+        notifier.failed();
+        return;
+    };
+    let held: u64 = loss.held_imports.iter().map(|(d, _)| dmabuf_bytes(d)).sum();
+    if loss.held_imports.len() < MAX_HELD_IMPORTS && held + dmabuf_bytes(&dmabuf) <= MAX_HELD_IMPORT_BYTES {
+        loss.held_imports.push((dmabuf, notifier));
+    } else {
+        notifier.failed();
     }
 }
 
