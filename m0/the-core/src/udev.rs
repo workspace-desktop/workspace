@@ -221,6 +221,8 @@ pub struct GpuLoss {
     pub hotplug_due: bool,
     /// The same for an output config apply.
     pub config_due: bool,
+    /// A redraw is armed after a rebuilt context failed to draw a frame.
+    pub redraw_due: bool,
     /// Gets the pause length once the display is back (see
     /// `crate::gpureset::spawn_notice`).
     pub notice: Option<std::sync::mpsc::Sender<Duration>>,
@@ -2428,6 +2430,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 rebuild_due: false,
                 hotplug_due: false,
                 config_due: false,
+                redraw_due: false,
                 // The notice says the display froze, so a loss on a GPU
                 // without screens neither shows one nor takes the slot from
                 // a loss that does.
@@ -2791,9 +2794,11 @@ fn answer_held_imports(backend: &mut DeviceBackend) -> Option<crate::gpureset::L
     None
 }
 
-/// A rebuilt GPU's first frame failed, for example because VRAM is still too
-/// full to draw. Nothing else would try again on an idle screen, so treat it
-/// as another loss and rebuild after the backoff. A healthy GPU is left alone.
+/// A rebuilt GPU's frame failed while its context is still fine, for example
+/// because VRAM is still too full to draw. Nothing else would try again on an
+/// idle screen, so draw again after the backoff, and the freeze holds until a
+/// frame shows. A lost context goes through `gpu_lost` instead, and a GPU not
+/// recovering from a loss is left alone.
 fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     use smithay::backend::session::Session;
     // A paused session (VT switched away) rejects every frame, and that says
@@ -2801,14 +2806,45 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     if state.udev.as_ref().is_some_and(|u| !u.session.is_active()) {
         return;
     }
-    let cause = state
+    let Some(loss) = state
         .udev
-        .as_ref()
-        .and_then(|u| u.backends.get(&node))
-        .and_then(|b| b.loss.as_ref())
-        .map(|loss| loss.cause);
-    if let Some(cause) = cause {
-        gpu_lost(state, node, cause);
+        .as_mut()
+        .and_then(|u| u.backends.get_mut(&node))
+        .and_then(|b| b.loss.as_mut())
+    else {
+        return;
+    };
+    // The probe found the context alive, so a rebuild would only throw away
+    // a working one. Draw again after the backoff instead: VRAM that is
+    // still short may have freed up by then.
+    if loss.rebuild_due || loss.redraw_due {
+        return;
+    }
+    loss.redraw_due = true;
+    loss.attempts = loss.attempts.saturating_add(1);
+    if loss.attempts < 5 || loss.attempts % 30 == 0 {
+        tracing::warn!(?node, attempts = loss.attempts, "gpu: the rebuilt context failed to draw; trying again");
+    }
+    let delay = crate::gpureset::backoff(loss.attempts);
+    let redraw = move |data: &mut CalloopData| {
+        if let Some(loss) = data
+            .state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.loss.as_mut())
+        {
+            loss.redraw_due = false;
+        }
+        render(&mut data.state);
+    };
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    let armed = state.loop_handle.insert_source(timer, move |_, _, data| {
+        redraw(data);
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    });
+    if armed.is_err() {
+        state.loop_handle.insert_idle(redraw);
     }
 }
 
