@@ -964,15 +964,26 @@ impl TheCore {
     }
 
     /// A GPU loss froze the screens: send the focused client a release for
-    /// every held key, so client-side key repeat stops, and remember them so
-    /// their physical releases later go nowhere.
+    /// every held key that repeats, so client-side key repeat stops, and
+    /// remember them so their physical releases later go nowhere. Modifiers
+    /// do not repeat and keep their real release, which also clears them in
+    /// the client's modifier state.
     pub(crate) fn release_held_keys(&mut self) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        let held = keyboard.pressed_keys();
+        let repeating: Vec<_> = keyboard.with_xkb_state(self, |ctx| {
+            let Ok(xkb) = ctx.xkb().lock() else {
+                return Vec::new();
+            };
+            // SAFETY: the keymap is only read.
+            let keymap = unsafe { xkb.keymap() };
+            held.iter().copied().filter(|key| keymap.key_repeats(*key)).collect()
+        });
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.start_time.elapsed().as_millis() as u32;
-        for key in keyboard.pressed_keys() {
+        for key in repeating {
             keyboard.input_forward(self, key, smithay::backend::input::KeyState::Released, serial, time, false);
             self.released_at_loss.insert(key.raw());
         }
