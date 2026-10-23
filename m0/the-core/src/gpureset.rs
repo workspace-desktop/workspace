@@ -667,6 +667,10 @@ mod tests {
         let (mut renderer, mut gpu) = create_renderer(&display, false).expect("a renderer");
         let advertised = display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness");
         eprintln!("robust: {} (EGL extension advertised: {advertised})", gpu.robust());
+        // Without a robust context a full VRAM ends the session again, so a
+        // driver that offers one must get one.
+        assert_eq!(gpu.robust(), advertised, "an advertised robustness extension gives a robust context");
+        let was_robust = gpu.robust();
         assert_eq!(gpu.probe().lost(&mut renderer), None);
         gpu.fake_loss();
         assert_eq!(gpu.probe().lost(&mut renderer), Some(LossCause::Unknown));
@@ -677,8 +681,10 @@ mod tests {
         drop(gpu);
         let file2 = std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("reopen");
         let display2 = new_display(file2).expect("a fresh display");
-        let (mut second, gpu2) = create_renderer(&display2, false).expect("a second renderer");
+        // As rebuild_gpu does: a robust context must be rebuilt robust.
+        let (mut second, gpu2) = create_renderer(&display2, was_robust).expect("a second renderer");
         drop(display2);
+        assert_eq!(gpu2.robust(), was_robust, "the rebuild keeps robustness");
         assert_eq!(gpu2.probe().lost(&mut second), None);
         // The replacement draws: clear a texture red and read it back.
         use smithay::backend::allocator::Fourcc;
