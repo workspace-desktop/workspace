@@ -974,6 +974,10 @@ impl TheCore {
             return;
         };
         if !self.freeze_grab {
+            // An open menu holds the keyboard with its own grab, and Smithay
+            // has no way to hand that grab back after this one. Close the
+            // menu, as a system modal taking the seat does.
+            self.dismiss_popup_grab();
             self.focus_after_freeze = None;
             self.freeze_grab = true;
             let start = smithay::input::keyboard::GrabStartData { focus: keyboard.current_focus() };

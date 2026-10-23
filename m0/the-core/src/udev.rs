@@ -2556,12 +2556,41 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
 const MAX_HELD_IMPORTS: usize = 64;
 const MAX_HELD_IMPORT_BYTES: u64 = 128 << 20;
 
-/// About what a dmabuf occupies: 4 bytes a pixel, which covers the formats
-/// clients send in practice.
+/// What holding a dmabuf keeps allocated. The image can be a small view
+/// into a much larger allocation, so this is the size of each distinct
+/// buffer behind the planes, which the kernel reports through
+/// lseek(SEEK_END) as Mesa reads it, and at least 4 bytes a pixel. A plane
+/// whose size the kernel does not report counts as too big to hold.
 fn dmabuf_bytes(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf) -> u64 {
     use smithay::backend::allocator::Buffer;
+    use std::os::fd::AsRawFd;
     let size = dmabuf.size();
-    (size.w.max(0) as u64) * (size.h.max(0) as u64) * 4
+    let view = (size.w.max(0) as u64) * (size.h.max(0) as u64) * 4;
+    let mut seen = Vec::new();
+    let mut backing = 0u64;
+    for fd in dmabuf.handles() {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a live fd borrowed from the dmabuf, and fstat only
+        // writes into `st`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(raw, &mut st) } != 0 {
+            return u64::MAX;
+        }
+        // Planes often share one buffer through separate fds.
+        if seen.contains(&(st.st_dev, st.st_ino)) {
+            continue;
+        }
+        seen.push((st.st_dev, st.st_ino));
+        // SAFETY: as above. A dmabuf's file offset is not used for anything
+        // else, and it goes back to 0 afterwards.
+        let end = unsafe { libc::lseek(raw, 0, libc::SEEK_END) };
+        unsafe { libc::lseek(raw, 0, libc::SEEK_SET) };
+        if end < 0 {
+            return u64::MAX;
+        }
+        backing = backing.saturating_add(end as u64);
+    }
+    view.max(backing)
 }
 
 /// Test-import a client dmabuf into the GPU that created the dmabuf global
@@ -2630,7 +2659,7 @@ fn hold_import(
         return;
     };
     let held: u64 = loss.held_imports.iter().map(|(d, _)| dmabuf_bytes(d)).sum();
-    if loss.held_imports.len() < MAX_HELD_IMPORTS && held + dmabuf_bytes(&dmabuf) <= MAX_HELD_IMPORT_BYTES {
+    if loss.held_imports.len() < MAX_HELD_IMPORTS && held.saturating_add(dmabuf_bytes(&dmabuf)) <= MAX_HELD_IMPORT_BYTES {
         loss.held_imports.push((dmabuf, notifier));
     } else {
         notifier.failed();
@@ -4039,6 +4068,31 @@ mod tests {
         blur += 1;
         assert_eq!((streak, blur, real), (1, 1, 0), "real flips before the switch count for nothing either");
         assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
+    }
+    #[test]
+    fn a_held_dmabuf_counts_the_allocation_behind_it() {
+        use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+        use smithay::backend::allocator::{Fourcc, Modifier};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let memfd = |len: i64| {
+            // SAFETY: memfd_create returns a new fd we own, and ftruncate only
+            // sizes it.
+            let fd = unsafe { libc::memfd_create(c"dmabuf-test".as_ptr(), 0) };
+            assert!(fd >= 0);
+            assert_eq!(unsafe { libc::ftruncate(fd, len) }, 0);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        // A 16x16 view into 4 MiB, with both planes on one buffer through
+        // two fds: 4 MiB, counted once.
+        let big = memfd(4 << 20);
+        let mut builder = Dmabuf::builder((16, 16), Fourcc::Nv12, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(big.try_clone().unwrap(), 0, 0, 16);
+        builder.add_plane(big, 1, 256, 16);
+        assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 4 << 20);
+        // An allocation smaller than the image still counts 4 bytes a pixel.
+        let mut builder = Dmabuf::builder((16, 16), Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(memfd(0), 0, 0, 64);
+        assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 16 * 16 * 4);
     }
     use super::SCANOUT_RETRY_BACKOFF;
     use super::{largest_output_geometry, phantom_reason};
