@@ -157,18 +157,32 @@ impl Probe {
 /// Falls back to Smithay's own context when the driver lacks
 /// `EGL_EXT_create_context_robustness`, which keeps today's behaviour there.
 /// A rebuild of a robust context passes `require_robust`: the card supports
-/// one, so a failure now is the shortage itself. The
-/// rebuild then retries instead of settling for a context the next rejected
-/// submission would end the process with.
+/// one, so a failure now is the shortage itself. The rebuild then retries
+/// instead of settling for a context the next rejected submission would end
+/// the process with.
 pub fn create_renderer(display: &EGLDisplay, require_robust: bool) -> Result<(GlesRenderer, GpuContext), String> {
-    match robust_renderer(display) {
-        Ok(pair) => return Ok(pair),
-        Err(e) if require_robust => return Err(e),
-        Err(e) => tracing::warn!(
-            error = %e,
-            "gpu: no robust GL context; a GPU reset or full VRAM will end the session"
-        ),
+    let advertised = display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness");
+    // A first start while VRAM is already full can fail where a moment later
+    // works. Where the driver offers robustness, a short wait (0.7 s at most,
+    // and only on failure) beats a session that a reset would end.
+    let tries = if require_robust || !advertised { 1 } else { 4 };
+    let mut error = String::new();
+    for attempt in 0..tries {
+        if attempt > 0 {
+            std::thread::sleep(backoff(attempt - 1));
+        }
+        match robust_renderer(display) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => error = e,
+        }
     }
+    if require_robust {
+        return Err(error);
+    }
+    tracing::warn!(
+        error = %error,
+        "gpu: no robust GL context; a GPU reset or full VRAM will end the session"
+    );
     let context = EGLContext::new(display).map_err(|e| format!("EGLContext::new: {e}"))?;
     // SAFETY: the-core is single-threaded; this context is created and used only
     // on the calloop thread.

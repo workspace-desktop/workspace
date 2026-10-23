@@ -268,6 +268,10 @@ pub struct TheCore {
     /// physical key clears its entry (a clean new pair begins); [`VT_PENDING_TTL`]
     /// is map hygiene only and never gates swallowing.
     pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
+    /// Physical keys ((device id, keycode)) pressed while a screen was frozen
+    /// after a GPU loss. Their presses reached no client, so their releases
+    /// are swallowed too.
+    pub frozen_keys: std::collections::HashSet<(String, u32)>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
     pub ws_slide: Option<crate::ws_slide::WsSlide>,
@@ -865,6 +869,7 @@ impl TheCore {
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             pending_vt_release: std::collections::HashMap::new(),
+            frozen_keys: std::collections::HashSet::new(),
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,
@@ -3726,6 +3731,7 @@ exit 0"#;
         // is gone; a stale entry would swallow a real click of that code later.
         let gone = smithay::backend::input::Device::id(device);
         self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.frozen_keys.retain(|(dev, _)| *dev != gone);
         self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }

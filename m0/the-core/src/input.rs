@@ -406,8 +406,17 @@ impl TheCore {
                         // A frozen screen shows windows as they were before a GPU
                         // loss, not as they are: a window mapped since then could
                         // have the focus. Presses reach no one until a new frame is
-                        // up. Releases still go out, so no key sticks.
-                        if pressed && crate::udev::display_frozen(state) {
+                        // up, and neither do their releases. Keys held from before
+                        // still release normally, so none sticks.
+                        if pressed {
+                            if crate::udev::display_frozen(state) {
+                                state.frozen_keys.insert(phys_key.clone());
+                                return FilterResult::Intercept(());
+                            }
+                            // A plain press starts a new pair: a release lost to a
+                            // VT switch must not swallow this one's.
+                            state.frozen_keys.remove(&phys_key);
+                        } else if state.frozen_keys.remove(&phys_key) {
                             return FilterResult::Intercept(());
                         }
                         // While the system modal is up it owns the keyboard exclusively:
@@ -780,8 +789,11 @@ impl TheCore {
             }
             InputEvent::PointerButton { event, .. } => {
                 // A frozen screen: the click would land on what is there now,
-                // not on what the user sees (see the keyboard path).
+                // not on what the user sees (see the keyboard path). Its release
+                // is swallowed too, like a consumed extra button's.
                 if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self) {
+                    self.swallowed_buttons
+                        .insert((smithay::backend::input::Device::id(&event.device()), event.button_code()));
                     return;
                 }
                 let pointer = self.seat.get_pointer().unwrap();
