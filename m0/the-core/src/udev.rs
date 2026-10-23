@@ -2553,7 +2553,6 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
         gpu_lost(state, node, cause);
         return;
     }
-    drop_focus_if_unimportable(state, node);
     // A GPU removed while this one was rebuilding found no renderer to hand
     // the dmabuf global to, so new clients would have none. Publish it here.
     if state.dmabuf_global.is_none() {
@@ -2576,6 +2575,8 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     if replay.1 {
         realize_output_config(state);
     }
+    // After the replays: they can put the focused window on this GPU's screens.
+    drop_focus_if_unimportable(state, node);
     render(state);
 }
 
