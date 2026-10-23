@@ -275,6 +275,9 @@ pub struct TheCore {
     /// A pointer focus update was held back while a screen was frozen after a
     /// GPU loss (see `TheCore::resume_pointer_after_freeze`).
     pub pointer_refresh_due: bool,
+    /// Keycodes released on the client's behalf when a GPU loss froze the
+    /// screens; their physical releases are swallowed.
+    pub released_at_loss: std::collections::HashSet<u32>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
     pub ws_slide: Option<crate::ws_slide::WsSlide>,
@@ -874,6 +877,7 @@ impl TheCore {
             pending_vt_release: std::collections::HashMap::new(),
             frozen_keys: std::collections::HashSet::new(),
             pointer_refresh_due: false,
+            released_at_loss: std::collections::HashSet::new(),
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,

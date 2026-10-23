@@ -307,7 +307,9 @@ pub fn backoff(attempt: u32) -> Duration {
 static LAST_NOTICE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// At most one notice a minute, so a GPU that keeps losing its context does not
-/// bury the screen in toasts. Takes the slot.
+/// bury the screen in toasts. A loss takes the slot before it starts the
+/// notice thread, whose culprit scan reads every process's fdinfo, so two
+/// losses at once, or a context lost again and again, start one scan.
 pub fn notice_allowed(now: std::time::Instant) -> bool {
     let Ok(mut last) = LAST_NOTICE.lock() else {
         return false;
@@ -317,16 +319,6 @@ pub fn notice_allowed(now: std::time::Instant) -> bool {
     }
     *last = Some(now);
     true
-}
-
-/// Whether a notice could still be shown, without taking the slot. A loss
-/// checks this before starting the notice thread, whose culprit scan reads
-/// every process's fdinfo, so a context that keeps getting lost does not
-/// start a scan whose result would be thrown away.
-pub fn notice_due(now: std::time::Instant) -> bool {
-    LAST_NOTICE
-        .lock()
-        .is_ok_and(|last| last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)))
 }
 
 /// Parse `THESHELL_FAKE_GPU_RESET=<seconds>[:<failing rebuilds>]`.

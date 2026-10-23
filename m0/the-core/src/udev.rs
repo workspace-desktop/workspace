@@ -203,7 +203,9 @@ pub struct GpuLoss {
     pub attempts: u32,
     /// Screens on this GPU that have not queued a frame since the last
     /// successful rebuild. Recovery ends when this is empty.
-    pub unpresented: HashSet<crtc::Handle>,
+    /// Each with its frame generation at the rebuild: a flip queued before
+    /// it may still complete, and only a later one shows the new renderer.
+    pub unpresented: HashMap<crtc::Handle, u64>,
     /// The lost context was robust, so its rebuilds must be too. Only the
     /// `THESHELL_FAKE_GPU_RESET` hook can mark a non-robust context lost.
     pub robust: bool,
@@ -1644,6 +1646,13 @@ pub(crate) fn render(state: &mut TheCore) {
     // never learn which output they're on (default to scale 1) and closed windows linger.
     state.space.refresh();
     state.popups.cleanup();
+    // A recovering GPU whose waiting screens were unplugged has nothing left
+    // to present: end its loss before anything reads it.
+    if let Some(udev) = state.udev.as_mut() {
+        for backend in udev.backends.values_mut() {
+            settle_loss(backend, &state.loop_handle);
+        }
+    }
 
     let targets: Vec<(DrmNode, crtc::Handle)> = {
         let Some(udev) = state.udev.as_ref() else {
@@ -2061,7 +2070,7 @@ fn paint_surface(
         // Nothing changed since the frame on screen, which a direct-scanout
         // client buffer may show, so this screen is not stale.
         if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
-            mark_presented(backend, crtc, &state.loop_handle);
+            mark_presented(backend, crtc, true, &state.loop_handle);
         }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
@@ -2219,7 +2228,7 @@ fn paint_surface(
                             surface.pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
-                            mark_presented(backend, crtc, &data.state.loop_handle);
+                            mark_presented(backend, crtc, false, &data.state.loop_handle);
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.blur_flip.is_some() {
@@ -2361,16 +2370,23 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 ?cause,
                 "gpu: GL context lost (full VRAM or a GPU reset); holding the last frame and rebuilding"
             );
+            // A key held now keeps repeating in its client, which repeats on
+            // its own, while rebuilds block this thread and its release waits.
+            // Release held keys now, and swallow their physical releases.
+            state.loop_handle.insert_idle(|data| data.state.release_held_keys());
+            let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+                return;
+            };
             backend.loss = Some(GpuLoss {
                 cause,
                 since: std::time::Instant::now(),
                 attempts: 0,
-                unpresented: HashSet::new(),
+                unpresented: HashMap::new(),
                 robust: backend.gpu.robust(),
                 rebuild_due: false,
                 hotplug_due: false,
                 config_due: false,
-                notice: crate::gpureset::notice_due(std::time::Instant::now())
+                notice: crate::gpureset::notice_allowed(std::time::Instant::now())
                     .then(|| crate::gpureset::spawn_notice(cause))
                     .flatten(),
             });
@@ -2450,7 +2466,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 surface.last_planes = None;
             }
             if let Some(loss) = backend.loss.as_mut() {
-                loss.unpresented = backend.surfaces.keys().copied().collect();
+                loss.unpresented = backend.surfaces.iter().map(|(crtc, s)| (*crtc, s.frame_gen)).collect();
                 loss.rebuild_due = false;
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
@@ -2588,12 +2604,9 @@ pub(crate) fn frozen_now(state: &TheCore) -> bool {
         .udev
         .as_ref()
         .is_some_and(|udev| {
-            udev.backends.values().any(|backend| {
-                backend.loss.as_ref().is_some_and(|loss| {
-                    // Screens unplugged since the rebuild never present again.
-                    loss.rebuild_due || loss.unpresented.iter().any(|crtc| backend.surfaces.contains_key(crtc))
-                })
-            })
+            // A loss stays recorded until `gpu_recovered`, which also notes
+            // when input became safe again (see `settle_loss`).
+            udev.backends.values().any(|backend| backend.loss.is_some())
         })
 }
 
@@ -2608,17 +2621,40 @@ pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
 }
 
 /// `crtc`'s screen shows current pixels again: a flip completed, or there was
-/// nothing newer to draw. Once every screen of a recovering GPU has, the loss
-/// is over and input flows again.
-fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+/// nothing newer to draw (`unchanged`). A completed flip only counts when it
+/// was queued after the rebuild. Once every screen of a recovering GPU has,
+/// the loss is over and input flows again.
+fn mark_presented(
+    backend: &mut DeviceBackend,
+    crtc: crtc::Handle,
+    unchanged: bool,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+) {
     let Some(loss) = backend.loss.as_mut() else {
         return;
     };
     if loss.rebuild_due {
         return;
     }
-    loss.unpresented.remove(&crtc);
-    loss.unpresented.retain(|c| backend.surfaces.contains_key(c));
+    let current = backend.surfaces.get(&crtc).map(|s| s.frame_gen);
+    if let (Some(&at_rebuild), Some(current)) = (loss.unpresented.get(&crtc), current) {
+        if unchanged || current > at_rebuild {
+            loss.unpresented.remove(&crtc);
+        }
+    }
+    settle_loss(backend, handle);
+}
+
+/// End a recovering GPU's loss once none of its screens still waits for new
+/// pixels, also when the waiting screens were unplugged.
+fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+    let Some(loss) = backend.loss.as_mut() else {
+        return;
+    };
+    if loss.rebuild_due {
+        return;
+    }
+    loss.unpresented.retain(|c, _| backend.surfaces.contains_key(c));
     if loss.unpresented.is_empty() {
         if let Some(loss) = backend.loss.take() {
             gpu_recovered(loss, handle);
@@ -2626,13 +2662,18 @@ fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle, handle: &smit
     }
 }
 
-/// A frame reached the screen after a loss: report how long the display was
-/// paused.
-fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+/// Input from before now may have been aimed at a frozen picture.
+fn thaw(handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
     UNFROZEN_AT_USEC.store(monotonic_usec(), std::sync::atomic::Ordering::Relaxed);
     // Pointer focus updates held back while frozen run now, from the event
     // loop rather than from the flip or render code that got here.
     handle.insert_idle(|data| data.state.resume_pointer_after_freeze());
+}
+
+/// A frame reached the screen after a loss: report how long the display was
+/// paused.
+fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+    thaw(handle);
     let paused = loss.since.elapsed();
     tracing::warn!(
         cause = ?loss.cause,
@@ -2640,10 +2681,9 @@ fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle
         paused_ms = paused.as_millis() as u64,
         "gpu: display recovered from a lost GL context"
     );
+    // The loss took the notice slot when it started the thread.
     if let Some(notice) = loss.notice {
-        if crate::gpureset::notice_allowed(std::time::Instant::now()) {
-            let _ = notice.send(paused);
-        }
+        let _ = notice.send(paused);
     }
 }
 
@@ -2741,7 +2781,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
             state.loop_handle.remove(token);
         }
         if presented {
-            mark_presented(backend, crtc, &state.loop_handle);
+            mark_presented(backend, crtc, false, &state.loop_handle);
         }
     }
     if let Some(name) = flips_back {
@@ -3753,6 +3793,11 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        // Its screens are gone, frozen or not: input from now on aims at
+        // what the other screens show.
+        if backend.loss.is_some() {
+            thaw(&loop_handle);
+        }
         // Don't leave a retry armed against a GPU that is gone.
         if let Some(token) = backend.scanout_retry {
             loop_handle.remove(token);

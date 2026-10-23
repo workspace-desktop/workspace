@@ -963,6 +963,21 @@ impl TheCore {
         }
     }
 
+    /// A GPU loss froze the screens: send the focused client a release for
+    /// every held key, so client-side key repeat stops, and remember them so
+    /// their physical releases later go nowhere.
+    pub(crate) fn release_held_keys(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        for key in keyboard.pressed_keys() {
+            keyboard.input_forward(self, key, smithay::backend::input::KeyState::Released, serial, time, false);
+            self.released_at_loss.insert(key.raw());
+        }
+    }
+
     /// Run the pointer update held back while a screen was frozen: clamp it
     /// to the outputs, which may have changed meanwhile, and re-resolve what
     /// is under it.
@@ -982,6 +997,7 @@ impl TheCore {
         pointer.frame(self);
         if location != pos {
             self.screencopy_cursor_moved(pos, location);
+            self.queue_redraw();
         }
     }
 

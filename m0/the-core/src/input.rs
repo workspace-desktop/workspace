@@ -305,6 +305,7 @@ impl TheCore {
                 );
 
                 let event_usec = Event::time(&event);
+                let event_code = event.key_code().raw();
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let intercepted = keyboard.input::<(), _>(
                     self,
@@ -409,6 +410,14 @@ impl TheCore {
                         // have the focus. Presses reach no one until a new frame is
                         // up, and neither do their releases. Keys held from before
                         // still release normally, so none sticks.
+                        // Keys released for the client when the screens froze
+                        // (see `release_held_keys`): their real release is a
+                        // second one. A new press starts a fresh pair.
+                        if pressed {
+                            state.released_at_loss.remove(&event_code);
+                        } else if state.released_at_loss.remove(&event_code) {
+                            return FilterResult::Intercept(());
+                        }
                         if pressed {
                             if crate::udev::display_frozen(state, event_usec) {
                                 state.frozen_keys.insert(phys_key.clone());
