@@ -160,6 +160,13 @@ jobs:
             setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
           done
           chown -R 0:0 "$GITHUB_WORKSPACE"
+          # The upload and the release follow symbolic links, so a link the build
+          # left in dist/ would publish whatever file it points at.
+          odd=$(find dist ! -type f ! -type d -print -quit)
+          if [ -n "$odd" ]; then
+            echo "::error::dist/ holds something that is not a plain file: $odd"
+            exit 1
+          fi
       - name: Release notes
         env:
           SHA: ${{ needs.source.outputs.sha }}
