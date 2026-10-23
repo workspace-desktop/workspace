@@ -201,11 +201,9 @@ pub struct GpuLoss {
     pub since: std::time::Instant,
     /// Rebuilds tried so far, for the backoff.
     pub attempts: u32,
-    /// Screens on this GPU that have not queued a frame since the last
-    /// successful rebuild. Recovery ends when this is empty.
-    /// Each with its frame generation at the rebuild: a flip queued before
-    /// it may still complete, and only a later one shows the new renderer.
-    pub unpresented: HashMap<crtc::Handle, u64>,
+    /// When the last rebuild succeeded. Recovery ends once every screen of
+    /// the GPU shows a frame queued after it (`SurfaceData::shown_since`).
+    pub rebuilt_at: Option<std::time::Instant>,
     /// Client dmabuf imports waiting for a renderer to test them against.
     pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
     /// The GPU drove screens at some point during the loss, so the loss froze
@@ -251,6 +249,12 @@ pub struct SurfaceData {
     pub output: Output,
     pub connector: connector::Handle,
     pub pending: bool,
+    /// When the flip in flight, or the last one, was queued.
+    pub flip_queued_at: Option<std::time::Instant>,
+    /// When the frame now on screen was queued, or when a frame found nothing
+    /// newer to draw. A GPU recovering from a loss is back once every screen
+    /// shows something from after its rebuild.
+    pub shown_since: Option<std::time::Instant>,
     /// Monotonic count of queued flips, captured by the lost-vblank watchdog so it only
     /// resets the flip that ARMED it — without it, a watchdog for flip N could fire
     /// during healthy flip N+1 (continuous damage) and reset a fine compositor.
@@ -1471,6 +1475,8 @@ fn create_connector_surface(
             output,
             connector: conn_handle,
             pending: false,
+            flip_queued_at: None,
+            shown_since: None,
             frame_gen: 0,
             watchdog: None,
             watchdog_streak: 0,
@@ -2075,7 +2081,7 @@ fn paint_surface(
         // Nothing changed since the frame on screen, which a direct-scanout
         // client buffer may show, so this screen is not stale.
         if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
-            mark_presented(backend, crtc, true, &state.loop_handle);
+            mark_presented(backend, crtc, Some(std::time::Instant::now()), &state.loop_handle);
         }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
@@ -2124,6 +2130,7 @@ fn paint_surface(
             match surface.compositor.queue_frame(()) {
                 Ok(()) => {
                     surface.pending = true;
+                    surface.flip_queued_at = Some(std::time::Instant::now());
                     surface.frame_gen += 1;
                     surface.blur_flip = blur_work
                         .filter(|_| !surface.vblankless)
@@ -2233,7 +2240,8 @@ fn paint_surface(
                             surface.pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
-                            mark_presented(backend, crtc, false, &data.state.loop_handle);
+                            let shown = surface.flip_queued_at;
+                            mark_presented(backend, crtc, shown, &data.state.loop_handle);
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.blur_flip.is_some() {
@@ -2380,7 +2388,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
             // Release held keys now, and swallow their physical releases.
             let froze = !backend.surfaces.is_empty();
             if froze {
-                state.loop_handle.insert_idle(|data| data.state.release_held_keys());
+                state.loop_handle.insert_idle(|data| data.state.start_input_freeze());
             }
             let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
                 return;
@@ -2389,7 +2397,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                 cause,
                 since: std::time::Instant::now(),
                 attempts: 0,
-                unpresented: HashMap::new(),
+                rebuilt_at: None,
                 held_imports: Vec::new(),
                 froze,
                 robust: backend.gpu.robust(),
@@ -2486,7 +2494,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 surface.last_planes = None;
             }
             if let Some(loss) = backend.loss.as_mut() {
-                loss.unpresented = backend.surfaces.iter().map(|(crtc, s)| (*crtc, s.frame_gen)).collect();
+                loss.rebuilt_at = Some(std::time::Instant::now());
                 loss.rebuild_due = false;
                 replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
             }
@@ -2726,33 +2734,26 @@ pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
     })
 }
 
-/// `crtc`'s screen shows current pixels again: a flip completed, or there was
-/// nothing newer to draw (`unchanged`). A completed flip only counts when it
-/// was queued after the rebuild. Once every screen of a recovering GPU has,
-/// the loss is over and input flows again.
+/// `crtc`'s screen now shows a frame queued at `shown` (a flip completed),
+/// or nothing newer was there to draw (`shown` is now). Ends a recovery once
+/// every screen of the GPU shows something from after the rebuild.
 fn mark_presented(
     backend: &mut DeviceBackend,
     crtc: crtc::Handle,
-    unchanged: bool,
+    shown: Option<std::time::Instant>,
     handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
 ) {
-    let Some(loss) = backend.loss.as_mut() else {
-        return;
-    };
-    if loss.rebuild_due {
-        return;
-    }
-    let current = backend.surfaces.get(&crtc).map(|s| s.frame_gen);
-    if let (Some(&at_rebuild), Some(current)) = (loss.unpresented.get(&crtc), current) {
-        if unchanged || current > at_rebuild {
-            loss.unpresented.remove(&crtc);
+    if let Some(surface) = backend.surfaces.get_mut(&crtc) {
+        if shown.is_some() {
+            surface.shown_since = shown;
         }
     }
     settle_loss(backend, handle);
 }
 
-/// End a recovering GPU's loss once none of its screens still waits for new
-/// pixels, also when the waiting screens were unplugged.
+/// End a recovering GPU's loss once every screen it still drives shows a
+/// frame from after the rebuild. Screens unplugged meanwhile no longer
+/// count, and new or recreated ones must show one too.
 fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
     let Some(loss) = backend.loss.as_mut() else {
         return;
@@ -2763,8 +2764,10 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
     if loss.rebuild_due {
         return;
     }
-    loss.unpresented.retain(|c, _| backend.surfaces.contains_key(c));
-    if loss.unpresented.is_empty() {
+    let Some(rebuilt_at) = loss.rebuilt_at else {
+        return;
+    };
+    if backend.surfaces.values().all(|s| s.shown_since.is_some_and(|t| t >= rebuilt_at)) {
         if let Some(loss) = backend.loss.take() {
             gpu_recovered(loss, handle);
         }
@@ -2776,7 +2779,10 @@ fn thaw(handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) 
     UNFROZEN_AT_USEC.store(monotonic_usec(), std::sync::atomic::Ordering::Relaxed);
     // Pointer focus updates held back while frozen run now, from the event
     // loop rather than from the flip or render code that got here.
-    handle.insert_idle(|data| data.state.resume_pointer_after_freeze());
+    handle.insert_idle(|data| {
+        data.state.end_input_freeze();
+        data.state.resume_pointer_after_freeze();
+    });
 }
 
 /// A frame reached the screen after a loss: report how long the display was
@@ -2852,7 +2858,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // exactly one later real event: while any are outstanding, this event
         // belongs to an already-synthesized flip, NOT the newer one in flight —
         // submitting here would complete that flip a frame early.
-        let mut presented = false;
+        let mut presented = None;
         if surface.synthetic_flips > 0 {
             surface.synthetic_flips -= 1;
         } else if surface.pending {
@@ -2860,7 +2866,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
-            presented = true;
+            presented = Some(surface.flip_queued_at);
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
             blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
                 .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
@@ -2891,8 +2897,8 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
         }
-        if presented {
-            mark_presented(backend, crtc, false, &state.loop_handle);
+        if let Some(shown) = presented {
+            mark_presented(backend, crtc, shown, &state.loop_handle);
         }
     }
     if let Some(name) = flips_back {

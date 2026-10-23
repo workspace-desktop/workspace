@@ -963,6 +963,40 @@ impl TheCore {
         }
     }
 
+    /// A GPU loss froze the screens. Release held repeating keys (see
+    /// `release_held_keys`) and hold the keyboard with a [`FreezeGrab`], so
+    /// no focus change, say onto a window mapped meanwhile, happens while the
+    /// user cannot see it. A focus change also tells the new client which
+    /// keys are down.
+    pub(crate) fn start_input_freeze(&mut self) {
+        self.release_held_keys();
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if !self.freeze_grab {
+            self.focus_after_freeze = None;
+            self.freeze_grab = true;
+            let start = smithay::input::keyboard::GrabStartData { focus: keyboard.current_focus() };
+            keyboard.set_grab(self, FreezeGrab { start }, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// The screens show new pixels again: release the keyboard and apply the
+    /// last focus change asked for meanwhile.
+    pub(crate) fn end_input_freeze(&mut self) {
+        if !self.freeze_grab || crate::udev::frozen_now(self) {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        keyboard.unset_grab(self);
+        self.freeze_grab = false;
+        if let Some(focus) = self.focus_after_freeze.take() {
+            keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        }
+    }
+
     /// A GPU loss froze the screens: send the focused client a release for
     /// every held key that repeats, so client-side key repeat stops while
     /// rebuilds block this thread. The physical release still goes out later:
@@ -1404,6 +1438,49 @@ impl TheCore {
         self.move_window_to_workspace(window, target);
         self.activate_workspace(target as u32);
         self.ensure_workspace_invariant();
+    }
+}
+
+/// The keyboard grab held while a GPU loss freezes the screens (see
+/// [`TheCore::start_input_freeze`]). Focus changes are recorded, not made.
+/// Key presses were already held back by the input filter; releases still go
+/// to the focused client, so keys held from before the loss do not stick.
+pub(crate) struct FreezeGrab {
+    start: smithay::input::keyboard::GrabStartData<TheCore>,
+}
+
+impl smithay::input::keyboard::KeyboardGrab<TheCore> for FreezeGrab {
+    fn input(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut smithay::input::keyboard::KeyboardInnerHandle<'_, TheCore>,
+        keycode: smithay::input::keyboard::Keycode,
+        state: smithay::backend::input::KeyState,
+        modifiers: Option<smithay::input::keyboard::ModifiersState>,
+        serial: smithay::utils::Serial,
+        time: u32,
+    ) {
+        if state == smithay::backend::input::KeyState::Released {
+            handle.input(data, keycode, state, modifiers, serial, time);
+        }
+    }
+
+    fn set_focus(
+        &mut self,
+        data: &mut TheCore,
+        _handle: &mut smithay::input::keyboard::KeyboardInnerHandle<'_, TheCore>,
+        focus: Option<WlSurface>,
+        _serial: smithay::utils::Serial,
+    ) {
+        data.focus_after_freeze = Some(focus);
+    }
+
+    fn start_data(&self) -> &smithay::input::keyboard::GrabStartData<TheCore> {
+        &self.start
+    }
+
+    fn unset(&mut self, data: &mut TheCore) {
+        data.freeze_grab = false;
     }
 }
 
