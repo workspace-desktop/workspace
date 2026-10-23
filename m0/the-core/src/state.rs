@@ -275,6 +275,9 @@ pub struct TheCore {
     /// A pointer focus update was held back while a screen was frozen after a
     /// GPU loss (see `TheCore::resume_pointer_after_freeze`).
     pub pointer_refresh_due: bool,
+    /// The screens whose bars a fullscreen window hides, as last seen by
+    /// `crate::barhide::note_change`.
+    pub bars_covered: Vec<String>,
     /// The keyboard is held by a `FreezeGrab` while a GPU loss freezes the
     /// screens, and the focus asked for meanwhile.
     pub freeze_grab: bool,
@@ -878,6 +881,7 @@ impl TheCore {
             pending_vt_release: std::collections::HashMap::new(),
             frozen_keys: std::collections::HashSet::new(),
             pointer_refresh_due: false,
+            bars_covered: Vec::new(),
             freeze_grab: false,
             focus_after_freeze: None,
             ws_slide: None,
@@ -1456,12 +1460,20 @@ impl TheCore {
                 .is_some_and(|geo| geo.contains(pos.to_i32_round()))
         })?;
         let output_geo = self.space.output_geometry(output)?;
-        // Bars a fullscreen window covers take no input, nor do they while they
-        // slide back in (`crate::barhide`).
-        let bars_hidden = crate::barhide::hidden(self, output) > 0.0;
+        // Bars a fullscreen window covers take no input. While they slide in or
+        // out they are hit where they are drawn (`crate::barhide`).
+        let bars_hidden = crate::barhide::hidden(self, output);
+        let screen = output_geo.size;
         let layers = layer_map_for_output(output);
+        let drawn_at = |l: &WlrDesktopLayerSurface, geo: Rectangle<i32, Logical>| {
+            if l.layer() == WlrLayer::Top {
+                crate::barhide::place(l, geo, screen, bars_hidden).0
+            } else {
+                geo.loc
+            }
+        };
         let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
-            let layer_loc = layers.layer_geometry(layer)?.loc;
+            let layer_loc = drawn_at(layer, layers.layer_geometry(layer)?);
             layer
                 .surface_under(
                     pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
@@ -1486,12 +1498,12 @@ impl TheCore {
                 }
                 let Some(geo) = layers.layer_geometry(l) else { return false };
                 let mut bbox = l.bbox_with_popups();
-                bbox.loc += geo.loc;
+                bbox.loc += drawn_at(l, geo);
                 bbox.to_f64().contains(local)
             })
         };
         under(WlrLayer::Overlay, false)
-            .or_else(|| if bars_hidden { None } else { under(WlrLayer::Top, false) })
+            .or_else(|| if bars_hidden >= 1.0 { None } else { under(WlrLayer::Top, false) })
             .or_else(|| if skip_grid { None } else { under(WlrLayer::Overlay, true) })
             .and_then(&layer_surface_under)
     }

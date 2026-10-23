@@ -26,10 +26,15 @@ use crate::state::TheCore;
 /// True when `window` is fullscreen and its centre lies in `out_geo`. The centre,
 /// not the whole rectangle: a client may commit a buffer smaller than the screen
 /// it was told to fill, and it is still the fullscreen window there.
+///
+/// Fullscreen in both the committed and the pending state: the bars go once the
+/// client has drawn its fullscreen frame, and come back as soon as the compositor
+/// takes fullscreen away, without waiting for a slow client's next commit.
 fn fullscreen_on(window: &Window, rect: Rectangle<i32, Logical>, out_geo: Rectangle<i32, Logical>) -> bool {
-    let fullscreen = window
-        .toplevel()
-        .is_some_and(|t| t.current_state().states.contains(XdgState::Fullscreen));
+    let fullscreen = window.toplevel().is_some_and(|t| {
+        t.current_state().states.contains(XdgState::Fullscreen)
+            && t.with_pending_state(|s| s.states.contains(XdgState::Fullscreen))
+    });
     let centre = rect.loc + Point::from((rect.size.w / 2, rect.size.h / 2));
     fullscreen && out_geo.contains(centre)
 }
@@ -93,6 +98,24 @@ pub fn hidden(state: &TheCore, output: &Output) -> f64 {
         0.0
     };
     (cover * (1.0 - shown.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+}
+
+/// Re-check which screens have their bars fully hidden, and move the pointer
+/// focus if that changed: a pointer resting over a bar that just went away would
+/// otherwise keep sending its clicks to it, and one over a bar that came back
+/// would keep sending them to the window. Called after anything that can start
+/// or end a fullscreen window: its commits, the requests, its unmap.
+pub fn note_change(state: &mut TheCore) {
+    let covered: Vec<String> = state
+        .space
+        .outputs()
+        .filter(|o| hidden(state, o) >= 1.0)
+        .map(|o| o.name())
+        .collect();
+    if covered != state.bars_covered {
+        state.bars_covered = covered;
+        state.refresh_pointer_focus();
+    }
 }
 
 /// Where a top-layer surface at `geo` (output-local) is drawn when `hidden` of the
