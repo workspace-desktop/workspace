@@ -683,6 +683,13 @@ impl TheCore {
                 }
             }
             InputEvent::PointerMotion { event, .. } => {
+                // A frozen screen does not draw the cursor either, so motion
+                // would move it, and retarget focus, where the user can't see.
+                // A drag or a move begun before the loss also stays on the
+                // target the user saw: Smithay only retargets grabs on motion.
+                if crate::udev::display_frozen(self) {
+                    return;
+                }
                 // Relative motion (libinput mice on the TTY backend; winit only ever
                 // emits the absolute variant). Accumulate the delta onto the current
                 // pointer location and clamp to the visible outputs: the cursor can
@@ -729,6 +736,10 @@ impl TheCore {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                // As for relative motion above.
+                if crate::udev::display_frozen(self) {
+                    return;
+                }
                 // Absolute devices (tablets, touchpads in absolute mode, the nested
                 // winit pointer) map onto the union of all outputs — same frame the
                 // relative-motion clamp uses.
@@ -1395,8 +1406,16 @@ impl TheCore {
                 }
             }
             InputEvent::PointerAxis { event, .. } => {
+                // A frozen screen: scrolling would move content the user can't
+                // see. A zero-length event, the end of a touchpad scroll, still
+                // goes out so a scroll begun before the loss ends cleanly.
                 if crate::udev::display_frozen(self) {
-                    return;
+                    let moves = [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+                        event.amount(axis).is_some_and(|a| a != 0.0) || event.amount_v120(axis).is_some_and(|a| a != 0.0)
+                    });
+                    if moves {
+                        return;
+                    }
                 }
                 let source = event.source();
                 // A wheel notch (or a swipe) while Super is down makes it a chord —

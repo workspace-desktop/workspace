@@ -2058,6 +2058,11 @@ fn paint_surface(
     let mut guard_stepped = false;
     let mut skipped_blur = false;
     if frame_is_empty {
+        // Nothing changed since the frame on screen, which a direct-scanout
+        // client buffer may show, so this screen is not stale.
+        if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+            mark_presented(backend, crtc);
+        }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
         // sync point when the chain ran, else by its compose time (below,
@@ -2110,17 +2115,6 @@ fn paint_surface(
                         .filter(|_| !surface.vblankless)
                         .map(|work| (frame_started, frame_started.elapsed(), work));
                     let vblankless = surface.vblankless;
-                    // Recovered once every screen on this GPU queued a frame,
-                    // so a screen whose first frame fails still gets a retry.
-                    if let Some(loss) = backend.loss.as_mut() {
-                        loss.unpresented.remove(&crtc);
-                        loss.unpresented.retain(|c| backend.surfaces.contains_key(c));
-                        if loss.unpresented.is_empty() && !loss.rebuild_due {
-                            if let Some(loss) = backend.loss.take() {
-                                gpu_recovered(loss);
-                            }
-                        }
-                    }
                     Some(vblankless)
                 }
                 Err(e) => {
@@ -2225,6 +2219,7 @@ fn paint_surface(
                             surface.pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
+                            mark_presented(backend, crtc);
                         } else {
                             surface.watchdog_streak += 1;
                             if surface.blur_flip.is_some() {
@@ -2590,6 +2585,25 @@ pub(crate) fn gpu_recovering(state: &TheCore) -> bool {
     })
 }
 
+/// `crtc`'s screen shows current pixels again: a flip completed, or there was
+/// nothing newer to draw. Once every screen of a recovering GPU has, the loss
+/// is over and input flows again.
+fn mark_presented(backend: &mut DeviceBackend, crtc: crtc::Handle) {
+    let Some(loss) = backend.loss.as_mut() else {
+        return;
+    };
+    if loss.rebuild_due {
+        return;
+    }
+    loss.unpresented.remove(&crtc);
+    loss.unpresented.retain(|c| backend.surfaces.contains_key(c));
+    if loss.unpresented.is_empty() {
+        if let Some(loss) = backend.loss.take() {
+            gpu_recovered(loss);
+        }
+    }
+}
+
 /// A frame reached the screen after a loss: report how long the display was
 /// paused.
 fn gpu_recovered(loss: GpuLoss) {
@@ -2661,6 +2675,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // exactly one later real event: while any are outstanding, this event
         // belongs to an already-synthesized flip, NOT the newer one in flight —
         // submitting here would complete that flip a frame early.
+        let mut presented = false;
         if surface.synthetic_flips > 0 {
             surface.synthetic_flips -= 1;
         } else if surface.pending {
@@ -2668,6 +2683,7 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
                 tracing::warn!(error = %e, "udev: frame_submitted failed");
             }
             surface.pending = false;
+            presented = true;
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
             blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
                 .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
@@ -2697,6 +2713,9 @@ fn on_vblank(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         // stale timer fire (and be slab-checked) once per healthy frame.
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
+        }
+        if presented {
+            mark_presented(backend, crtc);
         }
     }
     if let Some(name) = flips_back {
