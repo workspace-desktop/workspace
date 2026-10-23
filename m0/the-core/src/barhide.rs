@@ -15,11 +15,11 @@
 
 use std::time::Instant;
 
-use smithay::desktop::{LayerSurface, Window};
+use smithay::desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::utils::{Logical, Point, Rectangle, Size};
-use smithay::wayland::shell::wlr_layer::Anchor;
+use smithay::wayland::shell::wlr_layer::{Anchor, Layer as WlrLayer};
 
 use crate::state::TheCore;
 
@@ -106,12 +106,36 @@ fn cover(state: &TheCore, output: &Output) -> f64 {
     }
 }
 
+/// Is the open popup grab a popup of a top-layer surface on one of `outputs`? Such
+/// a popup would keep the pointer and keyboard after its bar went out of sight.
+fn popup_grab_on_bar(state: &TheCore, outputs: &[Output]) -> bool {
+    if outputs.is_empty() {
+        return false;
+    }
+    let Some(top) = state.popup_grab.as_ref().filter(|g| !g.has_ended()).and_then(|g| g.current_grab()) else {
+        return false;
+    };
+    let Some(root) = state
+        .popups
+        .find_popup(&top)
+        .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+    else {
+        return false;
+    };
+    outputs.iter().any(|o| {
+        layer_map_for_output(o)
+            .layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
+            .is_some_and(|l| l.layer() == WlrLayer::Top)
+    })
+}
+
 /// While the overview or a workspace slide moves the bars of a screen with a
 /// fullscreen window, and on the frame it settles, move the pointer focus to
 /// whatever the moving bars have put under a resting pointer: a bar sliding in
 /// under it, or the window a bar slid off. [`note_change`] only sees fullscreen
 /// start and end. Called once per output frame, before the scene is built.
 pub fn track_pointer(state: &mut TheCore) {
+    note_change(state);
     let moving = state.overview_anim_active() || state.ws_slide.is_some();
     let settled = !moving && state.bars_moving;
     state.bars_moving = moving;
@@ -136,8 +160,10 @@ pub fn track_pointer(state: &mut TheCore) {
 /// the input focus and repaint. A pointer resting over a bar that just went away
 /// would otherwise keep sending its clicks to it, and one over a bar that came
 /// back would keep sending them to the window. A bar that holds the keyboard
-/// gives it back as if it had unmapped. Called after anything that can start or
-/// end a fullscreen window: its commits, the requests, its unmap.
+/// gives it back as if it had unmapped, and an open popup of one is dismissed.
+/// Called after anything that can start or end a fullscreen window (its commits,
+/// the requests, its unmap) and on every frame ([`track_pointer`]), which sees
+/// the overview open and close, with or without animation.
 pub fn note_change(state: &mut TheCore) {
     let covered: Vec<String> = state
         .space
@@ -146,7 +172,16 @@ pub fn note_change(state: &mut TheCore) {
         .map(|o| o.name())
         .collect();
     if covered != state.bars_covered {
+        let newly: Vec<Output> = state
+            .space
+            .outputs()
+            .filter(|o| covered.contains(&o.name()) && !state.bars_covered.contains(&o.name()))
+            .cloned()
+            .collect();
         state.bars_covered = covered;
+        if popup_grab_on_bar(state, &newly) {
+            state.dismiss_popup_grab();
+        }
         state.refresh_pointer_focus();
         state.refresh_layer_keyboard_focus();
         state.queue_redraw();

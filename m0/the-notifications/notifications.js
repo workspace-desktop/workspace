@@ -172,8 +172,12 @@ function placeNormalStack() {
     if (!stacks.normal.win) return;
     let top = TOAST_MARGIN;
     if (stacks.critical.win) {
-        const [, natural] = stacks.critical.win.measure(Gtk.Orientation.VERTICAL, -1);
-        top += natural + TOAST_SPACING;
+        // The surface gets its natural width (it is anchored to one side only),
+        // and its wrapped labels make the height depend on that width.
+        const win = stacks.critical.win;
+        const [, width] = win.measure(Gtk.Orientation.HORIZONTAL, -1);
+        const [, height] = win.measure(Gtk.Orientation.VERTICAL, width);
+        top += height + TOAST_SPACING;
     }
     LayerShell.set_margin(stacks.normal.win, LayerShell.Edge.TOP, top);
 }
