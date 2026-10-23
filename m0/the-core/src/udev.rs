@@ -256,10 +256,6 @@ pub struct SurfaceData {
     pub flip_queued_usec: u64,
     /// The same moment on the wall clock, for drivers that stamp flips with it.
     pub flip_queued_wall: Option<std::time::SystemTime>,
-    /// Its monitor was unplugged while a GPU rebuild was due. The surface
-    /// stays until the hotplug replays after the rebuild, but it shows
-    /// nothing stale, so it no longer counts as a frozen screen.
-    pub unplugged: bool,
     /// When the frame now on screen was queued, or when a frame found nothing
     /// newer to draw. A GPU recovering from a loss is back once every screen
     /// shows something from after its rebuild.
@@ -1487,7 +1483,6 @@ fn create_connector_surface(
             flip_queued_at: None,
             flip_queued_usec: 0,
             flip_queued_wall: None,
-            unplugged: false,
             shown_since: None,
             frame_gen: 0,
             watchdog: None,
@@ -2415,7 +2410,7 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
             // A key held now keeps repeating in its client, which repeats on
             // its own, while rebuilds block this thread and its release waits.
             // start_input_freeze releases held repeating keys now.
-            let froze = shows_screens(&backend.surfaces);
+            let froze = !backend.surfaces.is_empty();
             if froze {
                 state.loop_handle.insert_idle(|data| data.state.start_input_freeze());
             }
@@ -2533,7 +2528,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
             lost_again = answer_held_imports(backend);
             // No screen to wait for: recovered now.
-            if lost_again.is_none() && !shows_screens(&backend.surfaces) {
+            if lost_again.is_none() && backend.surfaces.is_empty() {
                 if let Some(loss) = backend.loss.take() {
                     gpu_recovered(loss, &state.loop_handle);
                 }
@@ -2597,7 +2592,7 @@ pub(crate) fn surface_drawable(
         return true;
     };
     for (node, backend) in udev.backends.iter_mut() {
-        if !backend.surfaces.values().any(|s| !s.unplugged && screens.contains(&s.output)) {
+        if !backend.surfaces.values().any(|s| screens.contains(&s.output)) {
             continue;
         }
         let probe = backend.gpu.probe();
@@ -2842,7 +2837,7 @@ pub(crate) fn frozen_now(state: &TheCore) -> bool {
             // A loss stays recorded until `gpu_recovered`, which also notes
             // when input became safe again (see `settle_loss`). A GPU without
             // screens shows nothing stale, so its loss freezes nothing.
-            udev.backends.values().any(|backend| backend.loss.is_some() && shows_screens(&backend.surfaces))
+            udev.backends.values().any(|backend| backend.loss.is_some() && !backend.surfaces.is_empty())
         })
 }
 
@@ -2884,7 +2879,7 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
     // hotplug, froze input from then on. It gets what a loss that froze a
     // screen from the start gets: the input freeze, the thaw at its end,
     // and the notice.
-    if !loss.froze && shows_screens(&backend.surfaces) {
+    if !loss.froze && !backend.surfaces.is_empty() {
         loss.froze = true;
         handle.insert_idle(|data| data.state.start_input_freeze());
         if crate::gpureset::notice_allowed(std::time::Instant::now()) {
@@ -2897,18 +2892,11 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
     let Some(rebuilt_at) = loss.rebuilt_at else {
         return;
     };
-    let shown = |s: &SurfaceData| s.unplugged || s.shown_since.is_some_and(|t| t >= rebuilt_at);
-    if backend.surfaces.values().all(shown) {
+    if backend.surfaces.values().all(|s| s.shown_since.is_some_and(|t| t >= rebuilt_at)) {
         if let Some(loss) = backend.loss.take() {
             gpu_recovered(loss, handle);
         }
     }
-}
-
-/// Whether any of a GPU's surfaces is on a monitor, so a loss on it leaves a
-/// stale picture on screen.
-fn shows_screens(surfaces: &HashMap<crtc::Handle, SurfaceData>) -> bool {
-    surfaces.values().any(|s| !s.unplugged)
 }
 
 /// Input from before now may have been aimed at a frozen picture.
@@ -3219,20 +3207,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
         };
         if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
             loss.hotplug_due = true;
-            let froze = loss.froze;
             tracing::info!(?node, "udev: GPU context lost; replaying the hotplug after the rebuild");
-            // Removing a screen needs no renderer, but the full reconcile does.
-            // Until it runs, a screen whose monitor is gone stops counting as
-            // frozen, or a rebuild that keeps failing would block input on
-            // every other GPU's screens too.
-            for surface in backend.surfaces.values_mut() {
-                if let Ok(info) = backend.drm.get_connector(surface.connector, false) {
-                    surface.unplugged = info.state() == connector::State::Disconnected;
-                }
-            }
-            if froze && !frozen_now(state) {
-                thaw(&state.loop_handle);
-            }
             return;
         }
         let Some(renderer) = backend.renderer.take() else {
