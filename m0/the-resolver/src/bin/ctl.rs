@@ -20,14 +20,15 @@
 //! bytes to an attacker-chosen file as root, which is the classic shape of this
 //! bug — so it doesn't.
 
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use the_resolver::config::Config;
 
 const CONFIG_DIR: &str = "/etc/theshell";
+const CONFIG_NAME: &str = "resolver.json";
 const CONFIG_FILE: &str = "/etc/theshell/resolver.json";
 const UNIT: &str = "workspace-resolver.service";
 
@@ -160,10 +161,6 @@ fn set_config() -> ExitCode {
         }
     };
 
-    if let Err(e) = std::fs::create_dir_all(CONFIG_DIR) {
-        eprintln!("could not create {CONFIG_DIR}: {e}");
-        return ExitCode::FAILURE;
-    }
     // Re-serialize from the parsed value rather than echoing the caller's bytes:
     // what lands on disk is then exactly what we validated, with no comments,
     // trailing content or duplicate keys smuggled past.
@@ -175,17 +172,13 @@ fn set_config() -> ExitCode {
         }
     };
 
-    // Atomic: write a sibling temp file and rename over the target, so a crash
-    // or a full disk can never leave a half-written config for the daemon to
-    // read on its next reload.
-    let temp = format!("{CONFIG_FILE}.new");
-    if let Err(e) = std::fs::write(&temp, format!("{serialized}\n")) {
-        eprintln!("could not write {temp}: {e}");
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = std::fs::rename(&temp, CONFIG_FILE) {
-        eprintln!("could not install {CONFIG_FILE}: {e}");
-        let _ = std::fs::remove_file(&temp);
+    if let Err(e) = write_config(
+        Path::new(CONFIG_DIR),
+        CONFIG_NAME,
+        format!("{serialized}\n").as_bytes(),
+        0,
+    ) {
+        eprintln!("{e}");
         return ExitCode::FAILURE;
     }
 
@@ -215,6 +208,90 @@ fn set_config() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Puts `contents` at `dir/name`, readable by the resolver's dynamic user.
+///
+/// This runs as root, so nothing at those paths is trusted. `dir` is created with
+/// mode 0755 when it is missing and must then be a real directory (not a symlink)
+/// owned by `owner` (root outside the tests) that nobody else can write. The bytes
+/// go to a sibling temp file opened with O_EXCL and O_NOFOLLOW, so a planted
+/// symlink or file there is never written through. The temp file is synced and
+/// renamed over the target, and the directory is synced after the rename, so a
+/// crash or a full disk leaves either the old config or the new one, never half a
+/// file for the daemon to read on its next reload.
+fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(), String> {
+    let show = dir.display();
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o755).create(dir) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("could not create {show}: {e}"));
+        }
+    } else {
+        // mkdir applies the caller's umask; the resolver has to read this directory.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("could not set the mode of {show}: {e}"))?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{show}: {e}"))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "{show} is not a directory; refusing to write into it"
+        ));
+    }
+    if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{show} is not owned by uid {owner} and write-protected (uid {}, mode {:o}); refusing to write into it",
+            meta.uid(),
+            meta.mode() & 0o7777
+        ));
+    }
+    // The resolver runs as a dynamic user, so others need to enter this directory.
+    // An earlier run under a strict umask could have left it 0700.
+    if meta.mode() & 0o055 != 0o055 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("could not set the mode of {show}: {e}"))?;
+    }
+
+    let target = dir.join(name);
+    let temp = dir.join(format!("{name}.new"));
+    // A temp file left by a run that died midway. Only root can write in this
+    // directory, so it is ours; unlink it (never follow it) and start over.
+    match std::fs::symlink_metadata(&temp) {
+        Ok(m) if m.file_type().is_dir() => {
+            return Err(format!(
+                "{} is a directory; refusing to remove it",
+                temp.display()
+            ));
+        }
+        Ok(_) => std::fs::remove_file(&temp)
+            .map_err(|e| format!("could not remove the stale {}: {e}", temp.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", temp.display())),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temp)
+        .map_err(|e| format!("could not create {}: {e}", temp.display()))?;
+    let written = file
+        .set_permissions(std::fs::Permissions::from_mode(0o644))
+        .and_then(|()| file.write_all(contents))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&temp, &target)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("could not install {}: {e}", target.display()));
+    }
+    // The new config is in place either way. A failed sync only means the rename
+    // might not survive a power cut, which is no reason to skip the reload.
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        eprintln!(
+            "warning: {} written, but syncing {show} failed: {e}",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
 fn unit_action(args: &[&str]) -> ExitCode {
     let mut argv = args.to_vec();
     argv.push(UNIT);
@@ -235,5 +312,139 @@ fn unit_action(args: &[&str]) -> ExitCode {
             eprintln!("could not run systemctl: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "resolver-ctl-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Scratch(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn creates_the_directory_and_file_readable_whatever_the_umask() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("theshell");
+        // SAFETY: umask has no preconditions. Only this test changes it, and the
+        // other tests here do not depend on the mask.
+        let previous = unsafe { libc::umask(0o077) };
+        let result = write_config(&dir, "resolver.json", b"{}\n", me());
+        unsafe { libc::umask(previous) };
+        result.unwrap();
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&dir.join("resolver.json")), 0o644);
+        assert_eq!(std::fs::read(dir.join("resolver.json")).unwrap(), b"{}\n");
+        assert!(!dir.join("resolver.json.new").exists());
+    }
+
+    #[test]
+    fn replaces_an_existing_config() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("resolver.json");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_config(&scratch.0, "resolver.json", b"new", me()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(mode(&file), 0o644);
+    }
+
+    #[test]
+    fn refuses_a_symlinked_directory() {
+        let scratch = Scratch::new();
+        let real = scratch.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = scratch.0.join("theshell");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(write_config(&link, "resolver.json", b"{}", me()).is_err());
+        assert!(!real.join("resolver.json").exists());
+        assert!(!real.join("resolver.json.new").exists());
+    }
+
+    #[test]
+    fn refuses_a_directory_others_can_write_or_someone_else_owns() {
+        let scratch = Scratch::new();
+        for bits in [0o775, 0o757, 0o777] {
+            std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(bits)).unwrap();
+            assert!(
+                write_config(&scratch.0, "resolver.json", b"{}", me()).is_err(),
+                "{bits:o}"
+            );
+        }
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_config(&scratch.0, "resolver.json", b"{}", me().wrapping_add(1)).is_err());
+        assert!(!scratch.0.join("resolver.json").exists());
+    }
+
+    #[test]
+    fn opens_up_a_directory_a_strict_umask_left_private() {
+        let scratch = Scratch::new();
+        write_config(&scratch.0, "resolver.json", b"{}", me()).unwrap();
+        assert_eq!(mode(&scratch.0), 0o755);
+    }
+
+    #[test]
+    fn refuses_a_file_where_the_directory_should_be() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("theshell");
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(write_config(&dir, "resolver.json", b"{}", me()).is_err());
+    }
+
+    #[test]
+    fn a_stale_temp_file_is_replaced_and_never_followed() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("theshell");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let temp = dir.join("resolver.json.new");
+        let victim = scratch.0.join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+
+        // A regular file left by a crashed run.
+        std::fs::write(&temp, "half a config").unwrap();
+        write_config(&dir, "resolver.json", b"one", me()).unwrap();
+        assert_eq!(std::fs::read(dir.join("resolver.json")).unwrap(), b"one");
+
+        // A symlink in its place: unlinked, its target left alone.
+        std::os::unix::fs::symlink(&victim, &temp).unwrap();
+        write_config(&dir, "resolver.json", b"two", me()).unwrap();
+        assert_eq!(std::fs::read(dir.join("resolver.json")).unwrap(), b"two");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&temp).is_err());
+
+        // A directory in its place is not something to delete as root.
+        std::fs::create_dir(&temp).unwrap();
+        assert!(write_config(&dir, "resolver.json", b"three", me()).is_err());
+        assert_eq!(std::fs::read(dir.join("resolver.json")).unwrap(), b"two");
     }
 }
