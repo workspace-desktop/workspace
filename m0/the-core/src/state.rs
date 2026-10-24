@@ -708,7 +708,9 @@ impl TheCore {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_activation_state =
             smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        // Hidden from Flatpak and Snap clients (see `ClientState::layer_shell_allowed`).
+        let layer_shell_state =
+            WlrLayerShellState::new_with_filter::<Self, _>(&dh, layer_shell_visible);
         // Keep Abgr8888 available for the dormant, future portal-authorized screencopy
         // path so it can accept the GL read-back without a swizzle.
         let shm_state = ShmState::new::<Self>(
@@ -4325,20 +4327,38 @@ pub struct ClientState {
     /// answer cannot be influenced by anything the client does later. See
     /// [`crate::authz::peer_is_screencast_portal`].
     pub screencast_allowed: bool,
+    /// May this client see `zwlr_layer_shell_v1`? False for Flatpak and Snap apps: a
+    /// layer surface can cover the shell, look like the-prompt, take the keyboard and
+    /// with it the clipboard. Decided once at accept time, like `screencast_allowed`.
+    /// See [`crate::authz::peer_sandbox`].
+    pub layer_shell_allowed: bool,
 }
 
 impl ClientState {
     /// Build the per-client state for a freshly accepted connection, resolving the
-    /// screencast permission from the socket's peer credentials while they are still
-    /// unambiguous (the peer is alive and has done nothing yet).
+    /// screencast and layer-shell permissions from the socket's peer credentials while
+    /// they are still unambiguous (the peer is alive and has done nothing yet).
     fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
         use std::os::fd::AsFd;
         let screencast_allowed = crate::authz::peer_is_screencast_portal(stream.as_fd());
+        let sandbox = crate::authz::peer_sandbox(stream.as_fd());
+        if let Some(sandbox) = sandbox {
+            tracing::info!(?sandbox, "layer-shell hidden from a sandboxed wayland client");
+        }
         Self {
             compositor_state: CompositorClientState::default(),
             screencast_allowed,
+            layer_shell_allowed: sandbox.is_none(),
         }
     }
+}
+
+/// The `zwlr_layer_shell_v1` global filter: only clients whose accept-time check found
+/// no sandbox see it. A client with no state at all is refused, as for screencopy.
+pub(crate) fn layer_shell_visible(client: &smithay::reexports::wayland_server::Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_some_and(|d| d.layer_shell_allowed)
 }
 
 impl ClientData for ClientState {
@@ -4523,6 +4543,26 @@ mod tests {
             modal_token_from_bytes(&bytes),
             "theshell-prompt-00010f107f80abcdefff123456789abc"
         );
+    }
+
+    #[test]
+    fn layer_shell_is_hidden_from_a_sandboxed_client() {
+        use smithay::reexports::wayland_server::Display;
+        use std::sync::Arc;
+        let display: Display<()> = Display::new().expect("wayland display");
+        let mut dh = display.handle();
+        let client_with = |dh: &mut smithay::reexports::wayland_server::DisplayHandle, allowed: bool| {
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let data = super::ClientState {
+                layer_shell_allowed: allowed,
+                ..Default::default()
+            };
+            (dh.insert_client(ours, Arc::new(data)).unwrap(), _theirs)
+        };
+        let (native, _n) = client_with(&mut dh, true);
+        let (sandboxed, _s) = client_with(&mut dh, false);
+        assert!(super::layer_shell_visible(&native));
+        assert!(!super::layer_shell_visible(&sandboxed));
     }
 
     #[test]
