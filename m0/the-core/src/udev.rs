@@ -1808,6 +1808,7 @@ fn paint_surface(
     );
 
     state.ws_slide_tick();
+    crate::barhide::track_pointer(state);
     crate::backdrop::snapshot_tick(state, renderer, view_output);
     if state.overview_render_active() || state.ws_slide_active_for(view_output) {
         // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
