@@ -101,7 +101,7 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     const revert = () => {
         stop();
         const err = applySnapshot({ dir }, files);
-        if (err && typeof ctx?.oops === 'function') ctx.oops(err);
+        if (err && typeof ctx?.oops === 'function') ctx.oops(`The change could not be reverted. ${err}`);
         win.close();
         if (typeof onRevert === 'function') {
             try { onRevert(); } catch (e) { logError(e, 'the-settings: onRevert threw'); }
