@@ -248,8 +248,9 @@ const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
 /// nothing else, exactly the condition `screencopy.rs` was written against ("once
 /// global filtering can bind it only to a portal-authorized client").
 ///
-/// Only the stock install paths count, and only when the file there is owned by root,
-/// so no user process can have put it there. A portal installed anywhere else is not
+/// Only the stock install paths count, and only when the file there is owned by root
+/// and not writable by its group or by others, so no user process can have put it
+/// there or rewritten it. A portal installed anywhere else is not
 /// supported, on purpose: a configurable path is user-controlled and may sit on any
 /// filesystem, so the compositor either caches what it resolved, which goes stale
 /// when the path changes, or resolves it again for each connection, which is
@@ -270,12 +271,20 @@ fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
             continue;
         };
         if let Ok(meta) = std::fs::metadata(&real) {
-            if meta.is_file() && meta.uid() == 0 {
+            if portal_file_trusted(meta.is_file(), meta.uid(), meta.mode()) {
                 v.push((real, (meta.dev(), meta.ino())));
             }
         }
     }
     v
+}
+
+/// May the file at a stock portal path be trusted as the portal? Only a regular file
+/// owned by root that neither its group nor other users can write: a group- or
+/// world-writable binary can be replaced in place by a user process, which keeps the
+/// root owner and the inode.
+fn portal_file_trusted(is_file: bool, uid: u32, mode: u32) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
 }
 
 /// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
@@ -658,6 +667,17 @@ mod tests {
         }
         // The test binary is not the portal.
         assert!(!peer_is_screencast_portal(a.as_fd()));
+    }
+
+    #[test]
+    fn portal_binary_must_be_root_owned_and_not_group_or_world_writable() {
+        assert!(portal_file_trusted(true, 0, 0o100755));
+        assert!(portal_file_trusted(true, 0, 0o100555));
+        assert!(!portal_file_trusted(true, 0, 0o100775), "group-writable");
+        assert!(!portal_file_trusted(true, 0, 0o100757), "world-writable");
+        assert!(!portal_file_trusted(true, 0, 0o100777));
+        assert!(!portal_file_trusted(true, 1000, 0o100755), "user-owned");
+        assert!(!portal_file_trusted(false, 0, 0o040755), "not a regular file");
     }
 
     #[test]
