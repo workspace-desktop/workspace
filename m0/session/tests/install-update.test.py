@@ -146,6 +146,7 @@ class InstallUpdateTests(unittest.TestCase):
         self.env['DENY_SUDO'] = '1'
         self.run_script('install-systemd-session.sh')
         pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
         self.assertIn('/usr/lib/workspace/the-resolver', pending.read_text())
         self.assertIn('sudo systemctl daemon-reload', pending.read_text())
         self.assertEqual(self.calls().count('sudo '), 1)  # noninteractive credential probe only
@@ -153,6 +154,30 @@ class InstallUpdateTests(unittest.TestCase):
         result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver').exists())
+
+    def test_deferred_root_step_replaces_an_untrusted_file(self):
+        data = self.home / '.local/share/workspace'
+        data.mkdir(parents=True)
+        pending = data / 'pending-root-step.sh'
+        elsewhere = self.root / 'elsewhere.sh'
+        elsewhere.write_text('echo planted\n')
+        self.env['DENY_SUDO'] = '1'
+        # One left writable by everyone, then a symlink to a file of someone else's.
+        for kind in ['world-writable', 'symlink']:
+            with self.subTest(kind=kind):
+                if pending.is_symlink() or pending.exists(): pending.unlink()
+                if kind == 'symlink':
+                    pending.symlink_to(elsewhere)
+                else:
+                    pending.write_text('echo planted\n')
+                    pending.chmod(0o666)
+                self.run_script('install-systemd-session.sh')
+                self.assertFalse(pending.is_symlink())
+                self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('planted', pending.read_text())
+                self.assertIn('/usr/local/bin/workspace-systemd-session', pending.read_text())
+                self.assertEqual(elsewhere.read_text(), 'echo planted\n')
+                self.assertEqual([p.name for p in data.glob('.pending-root-step.*')], [])
 
     def test_resolver_build_failure_does_not_modify_payload(self):
         self.env['FAIL_CRATE'] = 'the-resolver'
@@ -175,7 +200,7 @@ class InstallUpdateTests(unittest.TestCase):
         # No host sudo can fall through PATH. Expose only the tools used by the
         # --no-build installer, preserving the fixture cmp/stat/systemctl wrappers.
         for name in ['bash', 'python3', 'dirname', 'mkdir', 'install', 'cp', 'mv',
-                     'rm', 'sed', 'awk', 'ln', 'flock', 'grep', 'cat']:
+                     'rm', 'sed', 'awk', 'ln', 'flock', 'grep', 'cat', 'mktemp', 'chmod']:
             tool = shutil.which(name)
             self.assertIsNotNone(tool, name)
             (self.bin / name).symlink_to(tool)

@@ -284,13 +284,21 @@ elif command -v sudo >/dev/null 2>&1 \
     fi
     rm -f "$PENDING"
 else
-    {
+    # A new private file renamed over the old one, never a write into it. Whatever is
+    # at that path now gets replaced, not trusted: a file another user owns, one that
+    # others can write, or a symlink. A reader never sees half a script either.
+    pending_tmp=$(umask 077 && mktemp "$DATA_DIR/.pending-root-step.XXXXXX")
+    if ! {
         echo '#!/usr/bin/env bash'
         echo '# Root-owned files the last Workspace install could not update with sudo.'
         echo '# Run: bash '"$PENDING"
         echo 'set -e'
         printf '%s\n' "${root_cmds[@]}"
-    } > "$PENDING"
+    } > "$pending_tmp" || ! chmod 0600 "$pending_tmp" || ! mv -fT "$pending_tmp" "$PENDING"; then
+        rm -f "$pending_tmp"
+        echo "install: could not write $PENDING" >&2
+        exit 1
+    fi
     echo "    SUDO UNAVAILABLE; the commands are in $PENDING — run it when you can:"
     printf '        %s\n' "${root_cmds[@]}"
 fi
