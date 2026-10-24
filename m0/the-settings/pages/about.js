@@ -1,6 +1,6 @@
 // About — real system information: distro, kernel, hardware, the shell's own
-// version (git, when run from a checkout), storage. Everything read from
-// /proc, /etc/os-release, GLib, and Gio — no guessing.
+// version (the installed BUILD-INFO, or git in a checkout), storage. Everything
+// read from /proc, /etc/os-release, GLib, and Gio — no guessing.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
@@ -24,6 +24,21 @@ function memTotal() {
     return m ? gb(parseInt(m[1], 10) * 1024) : 'unknown';
 }
 
+// The version line for a BUILD-INFO file: key=value lines that the installer and
+// the release packaging write. null when the file names neither version nor commit.
+export function buildInfoLabel(text) {
+    const info = {};
+    for (const line of (text || '').split('\n')) {
+        const eq = line.indexOf('=');
+        if (eq > 0) info[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    }
+    const known = (v) => (v && v !== 'unknown' ? v : '');
+    const version = known(info.version);
+    const commit = known(info.commit).slice(0, 7);
+    if (!version) return commit ? `commit ${commit}` : null;
+    return commit && !version.includes(commit) ? `${version} (${commit})` : version;
+}
+
 function build(_ctx) {
     const { widget, box } = page('About');
 
@@ -35,7 +50,11 @@ function build(_ctx) {
     hero.append(dim('A from-scratch, GNOME-faithful desktop shell. It runs its own Wayland compositor, and every surface is an isolated process.'));
     box.append(hero);
 
-    const shellVersion = infoRow('Shell version', 'development checkout');
+    // An installed session has no git repository, and asking git there could answer
+    // for a home directory kept in git. With a BUILD-INFO, git is never asked.
+    const buildInfo = readFile(GLib.build_filenamev([ROOT, 'BUILD-INFO']));
+    const installed = buildInfo === null ? null : buildInfoLabel(buildInfo) || 'unknown build';
+    const shellVersion = infoRow('Shell version', installed || 'development checkout');
     const windowing = infoRow('Windowing', `the-core (Wayland · ${GLib.getenv('WAYLAND_DISPLAY') || 'unknown socket'})`);
     box.append(group('Shell', [
         shellVersion,
@@ -43,7 +62,7 @@ function build(_ctx) {
         infoRow('Components', 'core · bar · wallpaper · launcher · grid · shot · prompt · portal · settings'),
     ]));
 
-    (async () => {
+    if (!installed) (async () => {
         const res = await runCmd(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD']);
         if (res.ok) {
             const branch = await runCmd(['git', '-C', ROOT, 'rev-parse', '--abbrev-ref', 'HEAD']);

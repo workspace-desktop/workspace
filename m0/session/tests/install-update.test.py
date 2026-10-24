@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise installer/updater behavior without root, real services, or Rust builds."""
+import hashlib
 import json
 import os
 import pty
@@ -329,6 +330,42 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertTrue((prefix / 'the-bar/new-file').exists())
         self.assertFalse((prefix / 'the-bar/previous-marker').exists())
         self.assertIn('freshly built the-core', (prefix / 'the-core').read_text())
+
+    def git(self, cwd, *args):
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', *args], cwd=cwd, check=True, capture_output=True)
+
+    def build_info(self):
+        text = (self.home / '.local/lib/workspace/BUILD-INFO').read_text()
+        return dict(line.split('=', 1) for line in text.splitlines())
+
+    def test_build_info_is_installed(self):
+        # Neither a release archive nor a repository of its own. The enclosing
+        # directory is a repository (a home kept in git), and its commit is not ours.
+        self.git(self.root, 'init', '-q')
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'home')
+        self.run_script('install-systemd-session.sh')
+        info = self.build_info()
+        self.assertEqual(info['version'], 'unknown')
+        self.assertEqual(info['commit'], 'unknown')
+        core = self.home / '.local/lib/workspace/the-core'
+        self.assertEqual(info['the-core-sha256'], hashlib.sha256(core.read_bytes()).hexdigest())
+        # A checkout: the version and commit come from its own git.
+        self.git(self.tree, 'init', '-q')
+        self.git(self.tree, 'add', '-A')
+        self.git(self.tree, 'commit', '-q', '-m', 'fixture')
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.tree, text=True).strip()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        info = self.build_info()
+        self.assertEqual(info['commit'], commit)
+        self.assertTrue(commit.startswith(info['version'].removesuffix('-dirty')), info['version'])
+        # A release archive: its own BUILD-INFO goes in unchanged.
+        packaged = 'version=nightly-test\ncommit=0123456789abcdef\narch=x86_64\n'
+        (self.tree / 'm0/BUILD-INFO').write_text(packaged)
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertEqual((self.home / '.local/lib/workspace/BUILD-INFO').read_text(), packaged)
+        prefix = self.home / '.local/lib/workspace'
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
 
     def test_wrong_ownership_is_repaired(self):
         self.run_script('install-systemd-session.sh')

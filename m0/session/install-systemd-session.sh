@@ -65,6 +65,10 @@ mkdir -p "$PREFIX" "$UNIT_DIR" "$DATA_DIR"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 (umask 077 && mkdir -p "$STATE_DIR")
 chmod 0700 "$STATE_DIR" || echo "    NOTE: could not make $STATE_DIR private (chmod 0700)" >&2
+# The version the About page shows. A release archive carries its own m0/BUILD-INFO;
+# a checkout gets one in the same format from git. Only from the checkout's own
+# repository: a home directory kept in git must not lend the shell its commit.
+BUILD_INFO="$PREFIX/.BUILD-INFO.src.$$"
 # The payload: the compositor, its helper scripts, and the GJS component trees with
 # the shared config/theme. All of it is staged first and published only once every
 # copy succeeded. A failed or interrupted install puts back what it already swapped,
@@ -81,6 +85,7 @@ PAYLOAD=(
     # will not start — which is the only time it really matters.
     "snapshot.sh|$HERE/session/lib/snapshot.sh|755"
     "workspace-restore|$HERE/session/workspace-restore.sh|755"
+    "BUILD-INFO|$BUILD_INFO|644"
 )
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
@@ -129,10 +134,31 @@ payload_abort() {
         fi
         rm -rf "$stage" "$old"
     done
+    rm -f "$BUILD_INFO"
     echo "install: $1; the previous installation is back in place" >&2
     exit 1
 }
 trap 'payload_abort "install stopped before it finished"' EXIT INT TERM HUP
+if [ -f "$HERE/BUILD-INFO" ]; then
+    cp "$HERE/BUILD-INFO" "$BUILD_INFO"
+else
+    TOP="$(cd "$HERE/.." && pwd -P)"
+    if [ "$(git -C "$TOP" rev-parse --show-toplevel 2>/dev/null)" = "$TOP" ]; then
+        GIT_VERSION="$(git -C "$TOP" describe --always --dirty 2>/dev/null || echo unknown)"
+        GIT_COMMIT="$(git -C "$TOP" rev-parse HEAD 2>/dev/null || echo unknown)"
+    else
+        GIT_VERSION=unknown GIT_COMMIT=unknown
+    fi
+    {
+        echo "version=$GIT_VERSION"
+        echo "commit=$GIT_COMMIT"
+        echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
+        echo "rustc=$(rustc --version 2>/dev/null || echo unknown)"
+        echo "arch=$(uname -m 2>/dev/null)"
+        echo "glibc=$(ldd --version 2>/dev/null | head -1)"
+        echo "the-core-sha256=$(sha256sum "$CORE_BIN" 2>/dev/null | cut -d' ' -f1)"
+    } > "$BUILD_INFO"
+fi
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
     rm -rf "$stage" "$old"
@@ -160,6 +186,7 @@ for spec in "${PAYLOAD[@]}"; do
     fi
 done
 trap - EXIT INT TERM HUP
+rm -f "$BUILD_INFO"
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
     rm -rf "$old" || echo "    NOTE: could not remove $old" >&2
