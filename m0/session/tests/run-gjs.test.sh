@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Tests m0/session/lib/run-gjs.sh: accessibility stays on unless the accessibility
+# bus does not answer. PATH holds only fakes for gjs, ldconfig, gdbus and busctl,
+# so no real bus is ever asked and nothing is started.
+#   bash m0/session/tests/run-gjs.test.sh
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$HERE/../lib/run-gjs.sh"
+
+FAILS=0
+fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+BASH_BIN="$(command -v bash)"
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/ldconfig"
+# The fake gjs reports what it would have run with.
+printf '#!/bin/sh\necho "GTK_A11Y=${GTK_A11Y-unset}"\n' >"$TMP/bin/gjs"
+# The bus fakes record the call and answer with $PROBE_EXIT.
+for tool in gdbus busctl; do
+    printf '#!/bin/sh\necho %s >>"$CALLS"\nexit "${PROBE_EXIT:-0}"\n' "$tool" >"$TMP/bin/$tool"
+done
+chmod +x "$TMP/bin/"*
+ln -s "$(command -v awk)" "$TMP/bin/awk"
+
+run() { # extra env assignments...: prints the fake gjs line
+    : >"$TMP/calls"
+    env -i PATH="$TMP/bin" CALLS="$TMP/calls" "$@" "$BASH_BIN" "$SCRIPT" component.js
+}
+calls() { tr '\n' ' ' <"$TMP/calls"; }
+
+[ "$(run PROBE_EXIT=0)" = "GTK_A11Y=unset" ] || fail "an answering bus did not leave accessibility on"
+[ "$(calls)" = "gdbus " ] || fail "gdbus was not asked first (calls: $(calls))"
+
+[ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "a bus that does not answer left accessibility on"
+
+[ "$(run PROBE_EXIT=1 GTK_A11Y=atspi)" = "GTK_A11Y=atspi" ] || fail "the caller's GTK_A11Y was replaced"
+[ "$(calls)" = "" ] || fail "probed although GTK_A11Y was set (calls: $(calls))"
+[ "$(run PROBE_EXIT=1 GTK_A11Y=)" = "GTK_A11Y=" ] || fail "an empty GTK_A11Y was replaced"
+
+[ "$(run PROBE_EXIT=1 AT_SPI_BUS_ADDRESS=unix:path=/nowhere)" = "GTK_A11Y=unset" ] \
+    || fail "probed although AT_SPI_BUS_ADDRESS was set"
+[ "$(calls)" = "" ] || fail "probed although AT_SPI_BUS_ADDRESS was set (calls: $(calls))"
+
+rm "$TMP/bin/gdbus"
+[ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "busctl's failure was ignored"
+[ "$(calls)" = "busctl " ] || fail "busctl was not the fallback (calls: $(calls))"
+
+rm "$TMP/bin/busctl"
+[ "$(run)" = "GTK_A11Y=unset" ] || fail "with no way to ask, accessibility was turned off"
+
+if [ "$FAILS" -gt 0 ]; then
+    echo "$FAILS failure(s)" >&2
+    exit 1
+fi
+echo "run-gjs: all passed"
