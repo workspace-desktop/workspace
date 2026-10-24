@@ -4,9 +4,10 @@ version = "0.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/SilasVogt/Workspace"
-# Raised from 1.85 for the icon-rendering deps (resvg/usvg want >=1.87). The dev
-# toolchain is well ahead of this.
-rust-version = "1.88"
+# Raised from 1.85 for the icon-rendering deps (resvg/usvg want >=1.87), then to
+# 1.89 for the locked cosmic-text 0.19.0 and smol_str 0.3.6. The dev toolchain is
+# well ahead of this.
+rust-version = "1.89"
 publish = false
 # The crate ships two binaries (the-core, bus-probe); make `cargo run` (used by
 # dev-supervisor.sh) unambiguously launch the compositor.

@@ -1,8 +1,9 @@
 # Development
 
 Install the [dependencies](../m0/RUNNING-AS-A-SESSION.md#dependencies) first.
-Run the commands below from the repository root. The manifests declare Rust 1.88;
-CI currently uses Rust 1.96.0. Use CI's toolchain when reproducing its Clippy results.
+Run the commands below from the repository root. The compositor declares Rust 1.89
+and the resolver Rust 1.88; CI currently uses Rust 1.96.0. Use CI's toolchain when
+reproducing its Clippy results.
 
 ## Rust
 
