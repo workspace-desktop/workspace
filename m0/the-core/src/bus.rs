@@ -579,6 +579,26 @@ async fn authorize_component(
         .sender()
         .ok_or_else(|| zbus::fdo::Error::AccessDenied("privileged call: missing sender".into()))?;
     let proxy = zbus::fdo::DBusProxy::new(conn).await.map_err(to_fdo)?;
+    // dbus-broker and newer dbus-daemon pin the caller with a pidfd (`ProcessFD`), so
+    // the /proc reads can be proven to be about the caller and not a process that
+    // reused its pid. Older buses only give the bare pid, checked as before.
+    if let Ok(creds) = proxy
+        .get_connection_credentials(sender.to_owned().into())
+        .await
+    {
+        if let Some(pidfd) = creds.process_fd() {
+            use std::os::fd::AsFd;
+            return match crate::authz::pidfd_allowed(pidfd.as_fd(), creds.process_id()) {
+                Some(pid) => Ok(pid),
+                None => {
+                    tracing::warn!(%sender, pid = ?creds.process_id(), "shell bus: privileged call refused, not a shell component");
+                    Err(zbus::fdo::Error::AccessDenied(
+                        "privileged method: shell components only".into(),
+                    ))
+                }
+            };
+        }
+    }
     let pid = proxy
         .get_connection_unix_process_id(sender.to_owned().into())
         .await

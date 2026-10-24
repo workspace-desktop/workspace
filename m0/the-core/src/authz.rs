@@ -446,14 +446,14 @@ fn peer_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Option<std::os::fd::Own
 
 /// Is the process behind `pidfd` still alive? A zombie counts as alive: its pid
 /// number stays reserved until it is reaped, which is all the caller needs.
-fn pidfd_alive(pidfd: &std::os::fd::OwnedFd) -> bool {
+fn pidfd_alive<F: std::os::fd::AsFd>(pidfd: &F) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: signal 0 sends nothing; the kernel only checks that the target exists
     // and that we may signal it. Null siginfo and zero flags are the documented form.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
+            pidfd.as_fd().as_raw_fd(),
             0,
             std::ptr::null::<libc::siginfo_t>(),
             0,
@@ -492,6 +492,31 @@ pub fn peer_is_screencast_portal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         return false;
     }
     pidfd.as_ref().is_none_or(pidfd_alive)
+}
+
+/// The pid a pidfd refers to, from the `Pid:` line of its `/proc/self/fdinfo` entry.
+/// `None` when the process has exited (the kernel then reports -1) or the entry is
+/// unreadable.
+fn pidfd_pid(pidfd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|p| *p > 0)
+        .and_then(|p| u32::try_from(p).ok())
+}
+
+/// [`pid_allowed`] for a bus caller the bus daemon pinned with a pidfd (the
+/// `ProcessFD` credential). The pid comes from the pidfd itself, must match the one
+/// the bus reported, and the pidfd must still be alive after the `/proc` reads, so
+/// those reads were about the caller and not about a process that reused its number.
+pub fn pidfd_allowed(pidfd: std::os::fd::BorrowedFd<'_>, reported_pid: Option<u32>) -> Option<u32> {
+    let pid = pidfd_pid(pidfd)?;
+    if reported_pid.is_some_and(|r| r != pid) {
+        return None;
+    }
+    (pid_allowed(pid) && pidfd_alive(&pidfd)).then_some(pid)
 }
 
 #[cfg(test)]
@@ -678,6 +703,18 @@ mod tests {
         assert!(!portal_file_trusted(true, 0, 0o100777));
         assert!(!portal_file_trusted(true, 1000, 0o100755), "user-owned");
         assert!(!portal_file_trusted(false, 0, 0o040755), "not a regular file");
+    }
+
+    #[test]
+    fn pidfd_reports_its_own_pid() {
+        use std::os::fd::AsFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let Ok(Some(pidfd)) = peer_pidfd(a.as_fd()) else {
+            return; // a kernel without SO_PEERPIDFD
+        };
+        assert_eq!(pidfd_pid(pidfd.as_fd()), Some(std::process::id()));
+        // A pid the bus reports must match the pidfd's, or the caller is refused.
+        assert_eq!(pidfd_allowed(pidfd.as_fd(), Some(std::process::id().wrapping_add(1))), None);
     }
 
     #[test]
