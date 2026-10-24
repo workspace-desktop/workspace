@@ -108,12 +108,10 @@ app.connect('activate', () => {
         finish(null);
         return;
     }
-    // One screen: nothing to choose. Asking would be ceremony, not consent — the portal
-    // already got the user's permission to share; this dialog only picks WHICH.
-    if (outs.length === 1) {
-        finish(outs[0].name);
-        return;
-    }
+    // One screen still gets the dialog. xdg-desktop-portal-wlr asks nobody else, so
+    // this window is the only place the user agrees to share the screen at all.
+    // Picking the only screen without asking would let any app that reaches the
+    // screencast portal record a one-screen machine without a prompt.
 
     const win = new Gtk.ApplicationWindow({
         application: app,
@@ -206,8 +204,10 @@ app.connect('activate', () => {
     footer.append(cancel);
     root.append(footer);
 
-    // Escape declines; 1..9 pick a screen directly. Closing the window declines too, so
-    // the portal request never hangs waiting for a chooser that is gone.
+    // Escape declines; 1..9 pick a screen directly when there are several. With one
+    // screen a stray "1" typed into another window must not share it, so that
+    // takes a click or Tab and Enter. Closing the window declines too, so the portal
+    // request never hangs waiting for a chooser that is gone.
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_c, keyval) => {
         if (keyval === Gdk.KEY_Escape) {
@@ -215,7 +215,7 @@ app.connect('activate', () => {
             return true;
         }
         const idx = keyval - Gdk.KEY_1;
-        if (idx >= 0 && idx < buttons.length) {
+        if (buttons.length > 1 && idx >= 0 && idx < buttons.length) {
             buttons[idx].activate();
             return true;
         }
@@ -229,7 +229,10 @@ app.connect('activate', () => {
 
     win.set_child(root);
     win.present();
-    if (buttons.length) buttons[0].grab_focus();
+    // With one screen, Cancel takes the focus: the dialog can open while the user
+    // types elsewhere, and a stray Enter must not share the screen.
+    if (buttons.length > 1) buttons[0].grab_focus();
+    else cancel.grab_focus();
 });
 
 // A chooser that dies must still look like "declined" to xdpw, never like a crash.
