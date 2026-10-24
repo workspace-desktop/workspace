@@ -332,6 +332,8 @@ pub struct TheCore {
     pub screencopy_evict_armed: bool,
     /// A cursor-image wake for held captures is queued on the idle list.
     pub screencopy_cursor_wake_queued: bool,
+    /// Whether a screencast runs, for `Core1.ScreencastActive`.
+    pub screencopy_cast: crate::screencopy::CastActivity,
     /// The keyboard-interactive layer surface we currently treat as the keyboard-focus
     /// owner (e.g. the launcher), if any. Tracked so focus is only (re)assigned when
     /// the *owning layer* changes, never re-grabbed out from under a focus the user
@@ -900,6 +902,7 @@ impl TheCore {
             screencopy_drain_armed: false,
             screencopy_evict_armed: false,
             screencopy_cursor_wake_queued: false,
+            screencopy_cast: Default::default(),
             focused_layer: None,
             attention_output: None,
             focus_before_layer: None,
@@ -1165,6 +1168,9 @@ impl TheCore {
                             bus::emit_layouts_changed(&conn, json)
                         }
                         BusSignal::BlurActiveChanged => bus::emit_blur_active_changed(&conn),
+                        BusSignal::ScreencastActiveChanged => {
+                            bus::emit_screencast_active_changed(&conn)
+                        }
                     };
                     if let Err(e) = res {
                         tracing::warn!(error = %e, ?sig, "failed to emit a bus signal");

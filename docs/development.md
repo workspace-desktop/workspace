@@ -41,6 +41,7 @@ a running desktop. Additional focused checks, not currently in CI:
 node m0/the-bar/tests/ext-helpers.test.js
 node m0/the-theme/tests/translucency.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
 dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/active-config.test.js

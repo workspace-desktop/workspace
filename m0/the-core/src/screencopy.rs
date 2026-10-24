@@ -61,6 +61,90 @@ const MAX_CAPTURE_FAILURES: u8 = 3;
 /// How long such a copy waits before the next try, unless damage wakes it sooner.
 /// An idle screen sends no damage, and the copy may be owed some it never got.
 const CAPTURE_RETRY: Duration = Duration::from_millis(50);
+/// How long `Core1.ScreencastActive` stays true after the last screencopy frame
+/// went away. xdg-desktop-portal-wlr destroys each frame once it is ready and makes
+/// the next one when PipeWire wants another buffer, so a running screencast has
+/// short moments with no frame at all. The hold covers those gaps, and the bar's
+/// indicator goes off this long after the screencast stops.
+const CAST_HOLD: Duration = Duration::from_secs(2);
+
+/// Whether a screencast is running, for `Core1.ScreencastActive`. Only the
+/// screencast portal can see the screencopy global (see `can_view`), so a live
+/// screencopy frame means a screencast. A `copy_with_damage` waiting on a static
+/// screen keeps its frame alive, so a recording of an idle screen counts too.
+///
+/// The bus hears about it twice per screencast, when it starts and when it stops.
+/// The hold timer is armed only when the last frame goes away, so a running
+/// screencast wakes the compositor for it about once per [`CAST_HOLD`].
+#[derive(Debug, Default)]
+pub struct CastActivity {
+    /// Screencopy frame objects that exist right now, across all clients.
+    live: usize,
+    /// When `live` last dropped to zero, while the screencast still counts as on.
+    idle_since: Option<Instant>,
+    /// The value last published on the bus.
+    active: bool,
+    /// The hold timer is armed.
+    timer_armed: bool,
+}
+
+/// What the hold timer found when it fired.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldCheck {
+    /// The hold ran out with no frame: the screencast stopped.
+    Off,
+    /// No frame, but the last one went away less than [`CAST_HOLD`] ago: wait
+    /// this much longer.
+    Wait(Duration),
+    /// A frame is live again (or nothing was on): the timer has nothing to do.
+    Done,
+}
+
+impl CastActivity {
+    /// A frame was created. True when this turns the screencast on.
+    fn frame_created(&mut self) -> bool {
+        self.live = self.live.saturating_add(1);
+        self.idle_since = None;
+        !std::mem::replace(&mut self.active, true)
+    }
+
+    /// A frame went away. True when the hold timer has to be armed.
+    fn frame_destroyed(&mut self, now: Instant) -> bool {
+        self.live = self.live.saturating_sub(1);
+        if self.live > 0 || !self.active {
+            return false;
+        }
+        self.idle_since = Some(now);
+        !std::mem::replace(&mut self.timer_armed, true)
+    }
+
+    /// The hold timer fired.
+    fn hold_elapsed(&mut self, now: Instant) -> HoldCheck {
+        match self.idle_since {
+            Some(since) if self.live == 0 => {
+                let due = since + CAST_HOLD;
+                if now < due {
+                    return HoldCheck::Wait(due - now);
+                }
+                self.timer_armed = false;
+                self.idle_since = None;
+                self.active = false;
+                HoldCheck::Off
+            }
+            _ => {
+                self.timer_armed = false;
+                HoldCheck::Done
+            }
+        }
+    }
+
+    /// The hold timer could not be armed. The screencast stays on, which is the
+    /// safe side for a privacy indicator, and the next frame that goes away tries
+    /// again.
+    fn timer_failed(&mut self) {
+        self.timer_armed = false;
+    }
+}
 
 /// Per-frame state: the requested region (`None` = whole output). A frame is single-use —
 /// created, one `copy`, gone.
@@ -384,6 +468,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
     fn destroyed(state: &mut Self, _client: ClientId, frame: &ZwlrScreencopyFrameV1, _data: &FrameState) {
         state.screencopy_pending.retain(|p| &p.frame != frame);
         state.screencopy_held.retain(|p| &p.frame != frame);
+        if state.screencopy_cast.frame_destroyed(Instant::now()) {
+            state.screencast_arm_hold(CAST_HOLD);
+        }
     }
 }
 
@@ -410,6 +497,11 @@ impl TheCore {
                 output: resolved.map(|o| o.downgrade()),
             },
         );
+        // Counted from the moment the frame exists: `destroyed` runs for every frame
+        // made here, failed ones included.
+        if self.screencopy_cast.frame_created() {
+            self.screencast_publish(true);
+        }
         let Some(size) = self.screencopy_frame_size(output, region) else {
             f.failed();
             return;
@@ -751,6 +843,33 @@ impl TheCore {
         });
         self.screencopy_arm_evict();
     }
+
+    /// Publish `Core1.ScreencastActive`. Called only when it changed.
+    fn screencast_publish(&mut self, active: bool) {
+        tracing::info!(active, "screencopy: ScreencastActive changed");
+        self.shared.set_screencast_active(active);
+        if let Some(tx) = self.bus_signal_tx.as_ref() {
+            let _ = tx.send(crate::bus::BusSignal::ScreencastActiveChanged);
+        }
+    }
+
+    /// Check again after `after` whether the screencast stopped (see [`CastActivity`]).
+    fn screencast_arm_hold(&mut self, after: Duration) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if let Err(e) = self.loop_handle.insert_source(Timer::from_duration(after), |_, _, d| {
+            match d.state.screencopy_cast.hold_elapsed(Instant::now()) {
+                HoldCheck::Wait(left) => TimeoutAction::ToDuration(left),
+                HoldCheck::Off => {
+                    d.state.screencast_publish(false);
+                    TimeoutAction::Drop
+                }
+                HoldCheck::Done => TimeoutAction::Drop,
+            }
+        }) {
+            tracing::warn!(error = %e, "screencopy: no screencast hold timer; it stays on");
+            self.screencopy_cast.timer_failed();
+        }
+    }
 }
 
 /// Serves one shape's waiters from inside the capture: decides who is due once the
@@ -977,8 +1096,9 @@ fn blit_bottom_up(
 #[cfg(test)]
 mod tests {
     use super::{
-        blit_bottom_up, retry_after_failure, retry_due, split_ready, take_where, Ledger, Owed,
-        CAPTURE_RETRY, MAX_CAPTURE_FAILURES, MAX_LEDGER_BUFFERS, MAX_OWED_RECTS,
+        blit_bottom_up, retry_after_failure, retry_due, split_ready, take_where, CastActivity,
+        HoldCheck, Ledger, Owed, CAPTURE_RETRY, CAST_HOLD, MAX_CAPTURE_FAILURES,
+        MAX_LEDGER_BUFFERS, MAX_OWED_RECTS,
     };
     use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 
@@ -988,6 +1108,54 @@ mod tests {
 
     fn frame() -> Size<i32, BufferCoord> {
         (100, 50).into()
+    }
+
+    #[test]
+    fn a_screencast_turns_on_with_its_first_frame_and_off_after_the_hold() {
+        let t0 = std::time::Instant::now();
+        let mut cast = CastActivity::default();
+        // Nothing to hold before anything started.
+        assert!(!cast.frame_destroyed(t0));
+        assert_eq!(cast.hold_elapsed(t0), HoldCheck::Done);
+
+        assert!(cast.frame_created(), "the first frame turns it on");
+        assert!(!cast.frame_created(), "a second frame announces nothing");
+        assert!(!cast.frame_destroyed(t0), "one frame is still live");
+        assert!(cast.frame_destroyed(t0), "the last frame arms the hold timer");
+        assert!(cast.active);
+
+        // Frames come and go while the timer runs: no second timer, no change.
+        assert!(!cast.frame_created());
+        let t1 = t0 + CAST_HOLD / 2;
+        assert!(!cast.frame_destroyed(t1));
+        // The timer fires a hold after the first gap; the last gap is younger.
+        assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Wait(CAST_HOLD / 2));
+        assert!(cast.active);
+        assert_eq!(cast.hold_elapsed(t1 + CAST_HOLD), HoldCheck::Off);
+        assert!(!cast.active);
+
+        // A new screencast turns it on again and arms a new timer when it ends.
+        assert!(cast.frame_created());
+        assert!(cast.frame_destroyed(t1 + CAST_HOLD));
+    }
+
+    #[test]
+    fn the_hold_timer_stops_while_a_frame_is_live_and_rearms_later() {
+        let t0 = std::time::Instant::now();
+        let mut cast = CastActivity::default();
+        assert!(cast.frame_created());
+        assert!(cast.frame_destroyed(t0));
+        assert!(!cast.frame_created());
+        // A frame is live when the timer fires: it stops, the screencast stays on.
+        assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Done);
+        assert!(cast.active);
+        assert!(cast.frame_destroyed(t0 + CAST_HOLD), "the next gap arms a new timer");
+
+        // A timer that could not be armed leaves it on and lets the next gap retry.
+        cast.timer_failed();
+        assert!(!cast.frame_created());
+        assert!(cast.frame_destroyed(t0 + CAST_HOLD * 2));
+        assert!(cast.active);
     }
 
     #[test]
