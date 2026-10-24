@@ -3212,6 +3212,16 @@ impl TheCore {
                 return;
             }
         }
+        // The per-spawn secret namespace. Without kernel randomness there is no secret,
+        // so no prompt and no modal role: a guessable token would let any client claim it.
+        let token = match modal_namespace_token() {
+            Ok(token) => token,
+            Err(e) => {
+                tracing::error!(error = %e, "no kernel randomness for the modal namespace; not spawning the-prompt");
+                let _ = reply.try_send("cancel".to_string());
+                return;
+            }
+        };
         let mut command = std::process::Command::new(&script);
         // A password typed into this prompt must not reach a core dump.
         deny_core_dumps(&mut command);
@@ -3254,12 +3264,11 @@ impl TheCore {
                 let (mut core_end, child_end) = control_pair;
                 if let Some(tx) = self.dbus_cmd_tx.clone() {
                     drop(child_end);
-                    // Mint the per-spawn SECRET namespace and hand it to the-prompt over the
+                    // Hand the per-spawn SECRET namespace to the-prompt over the
                     // private fd (never env — env leaks via /proc/<pid>/environ). the-prompt
                     // maps its surface with this namespace and echoes it back as `MODAL <ns>`
                     // / `RESULT <choice> <ns>`; because only the fd holder learns the token,
                     // no other client can match it to steal the role or forge a decision.
-                    let token = modal_namespace_token();
                     use std::io::Write;
                     if writeln!(core_end, "NS {token}").is_err() {
                         // Without its namespace the-prompt refuses and quits, so don't leave
@@ -4405,29 +4414,47 @@ fn deny_core_dumps(command: &mut std::process::Command) {
 }
 
 /// A per-spawn, unguessable namespace for the-prompt's modal layer surface. The security
-/// of the modal role rests on this being secret: 128 bits from `/dev/urandom`, hex-encoded
+/// of the modal role rests on this being secret: 128 bits from getrandom(2), hex-encoded
 /// onto a `theshell-prompt-` prefix (kept for log/debug legibility). A local attacker who
 /// can't read the private control fd can't learn it, so can't squat a colliding surface.
-/// If the kernel RNG is somehow unreadable we fall back to a PID+monotonic mix — degraded
-/// (guessable) but the modal still functions; a missing `/dev/urandom` is not a real Linux.
-fn modal_namespace_token() -> String {
-    use std::io::Read;
+///
+/// Fails closed: when the kernel can't supply randomness this returns the error and the
+/// caller spawns no prompt. There is no fallback, because any fallback is guessable.
+/// `GRND_NONBLOCK` keeps the compositor thread from stalling on an RNG that is not yet
+/// seeded at early boot; that case is an error like any other.
+fn modal_namespace_token() -> std::io::Result<String> {
     let mut buf = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !ok {
-        tracing::warn!("/dev/urandom unavailable; modal namespace falls back to a guessable token");
-        let pid = std::process::id() as u128;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mix = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(nanos);
-        buf.copy_from_slice(&mix.to_le_bytes());
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: the pointer and length describe the unfilled tail of `buf`, which
+        // stays alive and writable for the whole call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                buf[filled..].as_mut_ptr(),
+                buf.len() - filled,
+                libc::GRND_NONBLOCK,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::other("getrandom returned no bytes"));
+        }
+        filled += rc as usize;
     }
+    Ok(modal_token_from_bytes(&buf))
+}
+
+/// The modal namespace for 16 secret bytes: the public prefix, then 32 lowercase hex digits.
+fn modal_token_from_bytes(bytes: &[u8; 16]) -> String {
     let mut s = String::from(MODAL_NS_PREFIX);
-    for b in buf {
+    for b in bytes {
         s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
         s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
     }
@@ -4436,7 +4463,7 @@ fn modal_namespace_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cancel_owns_pending, loggable_namespace, modal_namespace_token};
+    use super::{cancel_owns_pending, loggable_namespace, modal_namespace_token, modal_token_from_bytes};
 
     #[test]
     fn a_cancel_only_reaches_its_own_request() {
@@ -4456,7 +4483,7 @@ mod tests {
 
     #[test]
     fn the_modal_namespace_never_reaches_the_log() {
-        let token = modal_namespace_token();
+        let token = modal_namespace_token().expect("kernel randomness");
         assert_eq!(loggable_namespace(&token), "theshell-prompt-<redacted>");
         assert!(!loggable_namespace(&token).contains(&token[16..]));
         assert_eq!(loggable_namespace("theshell-bar"), "theshell-bar");
@@ -4475,8 +4502,8 @@ mod tests {
 
     #[test]
     fn modal_namespace_token_is_unique_and_well_formed() {
-        let a = modal_namespace_token();
-        let b = modal_namespace_token();
+        let a = modal_namespace_token().expect("kernel randomness");
+        let b = modal_namespace_token().expect("kernel randomness");
         // Prefix kept for log legibility; 16 bytes -> 32 hex chars of secret.
         assert!(a.starts_with("theshell-prompt-"));
         assert_eq!(a.len(), "theshell-prompt-".len() + 32);
@@ -4485,6 +4512,17 @@ mod tests {
         assert!(!a.contains('/') && !a.contains("..") && !a.chars().any(char::is_whitespace));
         // Two draws must differ — a guessable/constant token would defeat the modal role.
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn modal_token_format_is_prefix_then_lowercase_hex() {
+        let bytes = [
+            0x00, 0x01, 0x0f, 0x10, 0x7f, 0x80, 0xab, 0xcd, 0xef, 0xff, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc,
+        ];
+        assert_eq!(
+            modal_token_from_bytes(&bytes),
+            "theshell-prompt-00010f107f80abcdefff123456789abc"
+        );
     }
 
     #[test]
