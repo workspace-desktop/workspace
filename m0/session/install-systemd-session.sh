@@ -65,16 +65,23 @@ mkdir -p "$PREFIX" "$UNIT_DIR" "$DATA_DIR"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 (umask 077 && mkdir -p "$STATE_DIR")
 chmod 0700 "$STATE_DIR" || echo "    NOTE: could not make $STATE_DIR private (chmod 0700)" >&2
-install -m755 "$CORE_BIN" "$PREFIX/the-core"
-install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
-install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
-install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-components.sh"
-install -m755 "$HERE/session/lib/x11-bridge.sh" "$PREFIX/x11-bridge.sh"
-# Configuration snapshots and the way back to one. The session wrapper sources the
-# first; the second is the hand tool, and it has to work from a TTY when the desktop
-# will not start — which is the only time it really matters.
-install -m755 "$HERE/session/lib/snapshot.sh" "$PREFIX/snapshot.sh"
-install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
+# The payload: the compositor, its helper scripts, and the GJS component trees with
+# the shared config/theme. All of it is staged first and published only once every
+# copy succeeded. A failed or interrupted install puts back what it already swapped,
+# so the previous payload stays whole instead of half old and half new.
+#   name in $PREFIX|source|mode (files only; an empty mode means a directory)
+PAYLOAD=(
+    "the-core|$CORE_BIN|755"
+    "run-gjs.sh|$HERE/session/lib/run-gjs.sh|755"
+    "crash-marker.sh|$HERE/session/lib/crash-marker.sh|755"
+    "recover-components.sh|$HERE/session/lib/recover-components.sh|755"
+    "x11-bridge.sh|$HERE/session/lib/x11-bridge.sh|755"
+    # Configuration snapshots and the way back to one. The session wrapper sources the
+    # first; the second is the hand tool, and it has to work from a TTY when the desktop
+    # will not start — which is the only time it really matters.
+    "snapshot.sh|$HERE/session/lib/snapshot.sh|755"
+    "workspace-restore|$HERE/session/workspace-restore.sh|755"
+)
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
@@ -85,25 +92,77 @@ install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
          the-placeholder config tools; do
-    # Per-process names as well as the lock: the lock covers concurrent runs of THIS
-    # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
-    # otherwise be adopted as if it were ours.
-    stage="$PREFIX/.$d.new.$$"
-    old="$PREFIX/.$d.old.$$"
+    PAYLOAD+=("$d|$HERE/$d|")
+done
+# Splits one PAYLOAD entry into name, src, mode, stage and old. Per-process names as
+# well as the lock: the lock covers concurrent runs of THIS script, and a stale
+# `.the-bar.new` left by a run that was killed mid-copy would otherwise be adopted as
+# if it were ours.
+payload_entry() {
+    name="${1%%|*}"; src="${1#*|}"; mode="${src#*|}"; src="${src%%|*}"
+    stage="$PREFIX/.$name.new.$$"
+    old="$PREFIX/.$name.old.$$"
+}
+# The rollback reads what happened from the files themselves, so it is right at any
+# point a signal can stop the script: once publishing starts, a missing stage means
+# its new copy is in place, and an existing old copy means the previous one was saved.
+publishing=0
+payload_abort() {
+    trap - EXIT INT TERM HUP
+    set +e
+    local spec
+    for spec in "${PAYLOAD[@]}"; do
+        payload_entry "$spec"
+        if [ "$publishing" = 1 ]; then
+            if [ -n "$mode" ]; then
+                if [ -e "$old" ]; then
+                    mv -f "$old" "$PREFIX/$name"
+                elif [ ! -e "$stage" ]; then
+                    rm -f "$PREFIX/$name"
+                fi
+            else
+                if [ ! -e "$stage" ]; then
+                    mv "$PREFIX/$name" "$stage" 2>/dev/null || rm -rf "$PREFIX/$name"
+                fi
+                if [ -e "$old" ]; then mv "$old" "$PREFIX/$name"; fi
+            fi
+        fi
+        rm -rf "$stage" "$old"
+    done
+    echo "install: $1; the previous installation is back in place" >&2
+    exit 1
+}
+trap 'payload_abort "install stopped before it finished"' EXIT INT TERM HUP
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
     rm -rf "$stage" "$old"
-    cp -a "$HERE/$d" "$stage"
-    if [ -e "$PREFIX/$d" ]; then
-        mv "$PREFIX/$d" "$old"
+    if [ -n "$mode" ]; then
+        install -m"$mode" "$src" "$stage" || payload_abort "copying $name failed"
+    else
+        cp -a "$src" "$stage" || payload_abort "copying $name failed"
     fi
-    if ! mv "$stage" "$PREFIX/$d"; then
-        # Publishing failed with the old tree already moved aside: put it back rather
-        # than leave the component with no files at all.
-        echo "install: publishing $d failed; restoring the previous copy" >&2
-        [ -e "$old" ] && mv "$old" "$PREFIX/$d"
-        rm -rf "$stage"
-        exit 1
+done
+publishing=1
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    if [ -n "$mode" ]; then
+        # A file is replaced by one rename, so it is never missing. The hard link
+        # keeps the old copy for a rollback.
+        if [ -e "$PREFIX/$name" ]; then
+            ln -f "$PREFIX/$name" "$old" || payload_abort "publishing $name failed"
+        fi
+        mv -f "$stage" "$PREFIX/$name" || payload_abort "publishing $name failed"
+    else
+        if [ -e "$PREFIX/$name" ]; then
+            mv "$PREFIX/$name" "$old" || payload_abort "publishing $name failed"
+        fi
+        mv "$stage" "$PREFIX/$name" || payload_abort "publishing $name failed"
     fi
-    rm -rf "$old"
+done
+trap - EXIT INT TERM HUP
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    rm -rf "$old" || echo "    NOTE: could not remove $old" >&2
 done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.
 cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true

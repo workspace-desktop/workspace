@@ -71,6 +71,17 @@ if name == 'cargo':
         p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
     sys.exit(0)
 if name == 'update-desktop-database': sys.exit(0)
+if name in ('cp', 'mv'):
+    # Fails the one call whose arguments mention FAIL_<NAME>; the rest run for real.
+    # TERM_MV instead lets the first such rename happen and stops the installer
+    # right after it.
+    needle = os.environ.get('FAIL_' + name.upper())
+    if needle and any(needle in a for a in args): sys.exit(1)
+    needle = os.environ.get('TERM_' + name.upper())
+    if needle and any(needle in a for a in args) and not (root / 'termed').exists():
+        (root / 'termed').write_text('')
+        import signal; os.kill(os.getppid(), signal.SIGTERM)
+    sys.exit(real(name, args))
 raise SystemExit('Unexpected fixture command: ' + name)
 '''
 
@@ -261,6 +272,38 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('Wants=workspace-x11.socket', compositor)
         helper = self.home / '.local/lib/workspace/x11-bridge.sh'
         self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+
+    def test_failed_install_leaves_previous_payload_whole(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-core').write_text('previous core\n')
+        (prefix / 'the-bar/previous-marker').write_text('old\n')
+        (prefix / 'the-wallpaper/previous-marker').write_text('old\n')
+        (self.tree / 'm0/the-bar/new-file').write_text('new\n')
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        # A copy that fails while staging, a rename that fails halfway through
+        # publishing, and a SIGTERM right after the-shot's new tree went in: by then
+        # the-core, the helper scripts, the-bar and the-wallpaper are already swapped
+        # in and must be put back.
+        for key, needle in [('FAIL_CP', '.the-shot.new.'), ('FAIL_MV', '.the-shot.new.'),
+                            ('TERM_MV', '.the-shot.new.')]:
+            with self.subTest(failure=key):
+                self.env[key] = needle
+                result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+                self.env.pop(key)
+                self.assertEqual((prefix / 'the-core').read_text(), 'previous core\n')
+                self.assertTrue((prefix / 'the-bar/previous-marker').exists())
+                self.assertTrue((prefix / 'the-wallpaper/previous-marker').exists())
+                self.assertFalse((prefix / 'the-bar/new-file').exists())
+                self.assertTrue((prefix / 'the-shot').is_dir())
+                self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+                self.assertIn('previous installation is back in place', result.stderr)
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertFalse((prefix / 'the-bar/previous-marker').exists())
+        self.assertIn('freshly built the-core', (prefix / 'the-core').read_text())
 
     def test_wrong_ownership_is_repaired(self):
         self.run_script('install-systemd-session.sh')
