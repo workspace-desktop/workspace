@@ -446,6 +446,22 @@ start_notifications() {
     echo "[supervisor] the-notifications started (pid $NOTIF_PID)"
 }
 
+# True when the ';'-separated desktop list in $1 (an OnlyShowIn or NotShowIn value)
+# names one of the ':'-separated desktops in XDG_CURRENT_DESKTOP. Whole names only,
+# as the desktop entry spec says: "GNOME" does not match "GNOME-Flashback".
+listed_desktop() {
+    local want have wants haves
+    IFS=';' read -ra wants <<<"$1"
+    IFS=':' read -ra haves <<<"${XDG_CURRENT_DESKTOP:-}"
+    for want in "${wants[@]}"; do
+        [ -n "$want" ] || continue
+        for have in "${haves[@]}"; do
+            [ "$want" = "$have" ] && return 0
+        done
+    done
+    return 1
+}
+
 # XDG autostart (~/.config/autostart/*.desktop) — what the Settings "Startup
 # Apps" page manages. Launched once after the desktop is up, unsupervised
 # (user apps, not shell components): Hidden=true skipped, OnlyShowIn honored
@@ -463,11 +479,11 @@ launch_autostart() {
         grep -qi '^Hidden=true' "$f" && continue
         grep -qi '^X-GNOME-Autostart-enabled=false' "$f" && continue
         only=$(grep -m1 '^OnlyShowIn=' "$f" | cut -d= -f2-)
-        if [ -n "$only" ] && ! printf '%s' "$only" | grep -q "$XDG_CURRENT_DESKTOP"; then
+        if [ -n "$only" ] && ! listed_desktop "$only"; then
             continue
         fi
         not=$(grep -m1 '^NotShowIn=' "$f" | cut -d= -f2-)
-        if [ -n "$not" ] && printf '%s' "$not" | grep -q "$XDG_CURRENT_DESKTOP"; then
+        if [ -n "$not" ] && listed_desktop "$not"; then
             continue
         fi
         name=$(grep -m1 '^Name=' "$f" | cut -d= -f2-)

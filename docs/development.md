@@ -54,6 +54,7 @@ bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
 bash m0/session/tests/dev-app-pids.test.sh
+bash m0/session/tests/autostart-show-in.test.sh
 dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
 node m0/the-bar/tests/winlist.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
