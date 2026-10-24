@@ -9,7 +9,10 @@
 //    ActionInvoked. Accepts the deprecated image_path/icon_data spellings.
 //  - Toasts: a TOP-layer surface anchored top-right, up to 3 stacked; each
 //    slides in, expires (5s default; critical never expires), click invokes
-//    the default action (else dismisses), per-toast close button.
+//    the default action (else dismisses), per-toast close button. A fullscreen
+//    window covers the TOP layer and the toasts on it. Critical toasts get
+//    their own surface on the OVERLAY layer, which shows over a fullscreen
+//    window too, and the other toasts stack below it.
 //  - History + DND live here and are served to the shell (the bar's bell
 //    widget, the settings page) over org.theshell.Notifications1: History()
 //    (JSON), Dismiss(id), ClearHistory(), DND get/set, signal Changed.
@@ -121,34 +124,62 @@ let shellImpl = null;
 
 // ---- toast surface ---------------------------------------------------------------------
 
-let toastWin = null;
-let toastBox = null;
-const liveToasts = new Map(); // id -> { widget, timer }
+// Two stacks, each its own layer surface: normal toasts on TOP, critical ones
+// on OVERLAY (see the header). Each surface is created with its first toast and
+// destroyed with its last.
+const stacks = {
+    normal: { win: null, box: null, layer: LayerShell.Layer.TOP },
+    critical: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
+};
+const liveToasts = new Map(); // id -> { widget, timer, critical }
 
-function ensureToastWindow() {
-    if (toastWin) return;
-    toastWin = new Gtk.Window({ application: app });
-    LayerShell.init_for_window(toastWin);
-    LayerShell.set_namespace(toastWin, 'theshell-notifications');
-    LayerShell.set_layer(toastWin, LayerShell.Layer.TOP);
-    LayerShell.set_anchor(toastWin, LayerShell.Edge.TOP, true);
-    LayerShell.set_anchor(toastWin, LayerShell.Edge.RIGHT, true);
-    LayerShell.set_margin(toastWin, LayerShell.Edge.TOP, 12);
-    LayerShell.set_margin(toastWin, LayerShell.Edge.RIGHT, 12);
-    LayerShell.set_exclusive_zone(toastWin, 0); // never push windows around
-    toastWin.add_css_class('theshell-toasts');
-    toastBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
-    toastWin.set_child(toastBox);
-    toastWin.present();
+const TOAST_MARGIN = 12;
+const TOAST_SPACING = 8;
+
+function stackFor(critical) {
+    return critical ? stacks.critical : stacks.normal;
 }
 
-function maybeDropToastWindow() {
-    if (toastWin && liveToasts.size === 0) {
-        const w = toastWin;
-        toastWin = null;
-        toastBox = null;
-        w.destroy();
+function ensureToastWindow(stack) {
+    if (stack.win) return;
+    const win = new Gtk.Window({ application: app });
+    LayerShell.init_for_window(win);
+    LayerShell.set_namespace(win, 'theshell-notifications');
+    LayerShell.set_layer(win, stack.layer);
+    LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
+    LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, true);
+    LayerShell.set_margin(win, LayerShell.Edge.TOP, TOAST_MARGIN);
+    LayerShell.set_margin(win, LayerShell.Edge.RIGHT, TOAST_MARGIN);
+    LayerShell.set_exclusive_zone(win, 0); // never push windows around
+    win.add_css_class('theshell-toasts');
+    stack.box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: TOAST_SPACING });
+    win.set_child(stack.box);
+    stack.win = win;
+    win.present();
+}
+
+function maybeDropToastWindow(stack) {
+    const critical = stack === stacks.critical;
+    if (!stack.win || [...liveToasts.values()].some((t) => t.critical === critical)) return;
+    const w = stack.win;
+    stack.win = null;
+    stack.box = null;
+    w.destroy();
+}
+
+// The normal stack sits under the critical one, as one column.
+function placeNormalStack() {
+    if (!stacks.normal.win) return;
+    let top = TOAST_MARGIN;
+    if (stacks.critical.win) {
+        // The surface gets its natural width (it is anchored to one side only),
+        // and its wrapped labels make the height depend on that width.
+        const win = stacks.critical.win;
+        const [, width] = win.measure(Gtk.Orientation.HORIZONTAL, -1);
+        const [, height] = win.measure(Gtk.Orientation.VERTICAL, width);
+        top += height + TOAST_SPACING;
     }
+    LayerShell.set_margin(stacks.normal.win, LayerShell.Edge.TOP, top);
 }
 
 // An image-path hint (or an absolute app_icon) is any caller's file. The
@@ -356,8 +387,10 @@ function removeToast(id) {
     if (!t) return;
     if (t.timer) GLib.source_remove(t.timer);
     liveToasts.delete(id);
-    try { toastBox?.remove(t.widget); } catch (e) { /* already gone */ }
-    maybeDropToastWindow();
+    const stack = stackFor(t.critical);
+    try { stack.box?.remove(t.widget); } catch (e) { /* already gone */ }
+    maybeDropToastWindow(stack);
+    placeNormalStack();
 }
 
 function closeToast(id, reason) {
@@ -401,7 +434,7 @@ function playAlert() {
 
 function showToast(n) {
     playAlert();
-    ensureToastWindow();
+    const critical = n.urgency === URGENCY_CRITICAL;
     // Cap the stack: the oldest NON-critical toast yields; a critical alert is
     // only evicted when the whole stack is critical.
     if (liveToasts.size >= MAX_TOASTS) {
@@ -467,9 +500,12 @@ function showToast(n) {
     });
     card.add_controller(click);
 
-    toastBox.append(card);
-    const entry = { widget: card, timer: 0, critical: n.urgency === URGENCY_CRITICAL };
+    const stack = stackFor(critical);
+    ensureToastWindow(stack);
+    stack.box.append(card);
+    const entry = { widget: card, timer: 0, critical };
     liveToasts.set(n.id, entry);
+    placeNormalStack();
     const timeout = n.expireMs === 0 || n.urgency === URGENCY_CRITICAL
         ? 0 // sticky
         : (n.expireMs > 0 ? n.expireMs : DEFAULT_TIMEOUT_MS);

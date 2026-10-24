@@ -226,6 +226,8 @@ impl CompositorHandler for TheCore {
         // the toplevel's own commits can change what the check reads.
         if toplevel_committed && toplevel_root.as_ref() == Some(surface) {
             self.maybe_autofloat(surface);
+            // The commit that acks fullscreen hides the bars (`crate::barhide`).
+            crate::barhide::note_change(self);
         }
 
         // Title/app_id/state/size changes arrive as commits: publish the Windows1
@@ -327,32 +329,13 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
         // one after a hot-remove. winit: the nested renderer, kept reachable in state.
         // No live renderer at all → FAIL the import: with every GPU gone there is no
         // render path left to validate later, so accepting would strand the buffer.
-        let importable = match &mut self.udev {
-            Some(udev) => {
-                let backend = match self.dmabuf_main_node {
-                    Some(node) if udev.backends.contains_key(&node) => udev.backends.get_mut(&node),
-                    _ => udev.backends.values_mut().next(),
-                };
-                match backend {
-                    Some(b) => b
-                        .renderer
-                        .as_mut()
-                        .map(|r| r.import_dmabuf(&dmabuf, None).is_ok())
-                        // Unreachable in practice: imports are dispatched on the same
-                        // single thread that checks the renderer out, never nested.
-                        // Fail closed anyway — a blind accept strands the buffer.
-                        .unwrap_or(false),
-                    None => false,
-                }
-            }
-            None => match &self.winit_backend {
-                Some(b) => b
-                    .borrow_mut()
-                    .renderer()
-                    .import_dmabuf(&dmabuf, None)
-                    .is_ok(),
-                None => false,
-            },
+        if self.udev.is_some() {
+            crate::udev::import_dmabuf(self, dmabuf, notifier);
+            return;
+        }
+        let importable = match &self.winit_backend {
+            Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+            None => false,
         };
         if importable {
             let _ = notifier.successful::<TheCore>();
@@ -508,6 +491,8 @@ impl XdgShellHandler for TheCore {
         // window closed while on another workspace would linger (and be re-mapped
         // dead on the next switch).
         self.remove_window(surface.wl_surface());
+        // A fullscreen window that closes gives its screen's bars back.
+        crate::barhide::note_change(self);
     }
 
     fn fullscreen_request(
@@ -828,6 +813,8 @@ impl XdgShellHandler for TheCore {
                 }
             }
         }
+        // The bars come back now, not at the client's next commit (`crate::barhide`).
+        crate::barhide::note_change(self);
         self.queue_redraw();
         self.refresh_windows_snapshot();
     }
@@ -1818,9 +1805,15 @@ impl TheCore {
         let mut target: Option<WlSurface> = None;
         let mut on_demand_mapped: Vec<WlSurface> = Vec::new();
         for output in &outputs {
+            // Bars a fullscreen window hides count as unmapped: the keyboard must not
+            // stay on, or go to, a surface the user cannot see (`crate::barhide`).
+            let bars_hidden = crate::barhide::hidden(self, output) >= 1.0;
             let map = layer_map_for_output(output);
             // `layers()` is bottom-to-top; walk it top-down.
             for l in map.layers().rev() {
+                if bars_hidden && l.layer() == smithay::wayland::shell::wlr_layer::Layer::Top {
+                    continue;
+                }
                 let has_buffer =
                     with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some())
                         .unwrap_or(false);
@@ -1981,10 +1974,25 @@ impl TheCore {
                 .is_some_and(|geo| geo.contains(pos.to_i32_round()))
         })?;
         let local = pos - self.space.output_geometry(output)?.loc.to_f64();
+        // A bar under a fullscreen window is not there to click, and one sliding
+        // in or out is where it is drawn (`crate::barhide`).
+        let bars_hidden = crate::barhide::hidden(self, output);
+        let screen = self.space.output_geometry(output)?.size;
         let map = layer_map_for_output(output);
-        let found = [Layer::Overlay, Layer::Top]
-            .into_iter()
-            .find_map(|layer| map.layer_under(layer, local))
+        let top_under = || {
+            if bars_hidden >= 1.0 {
+                return None;
+            }
+            map.layers_on(Layer::Top).rev().find(|l| {
+                map.layer_geometry(l).is_some_and(|geo| {
+                    let at = crate::barhide::place(l, geo, screen, bars_hidden).0;
+                    Rectangle::new(at, geo.size).to_f64().contains(local)
+                })
+            })
+        };
+        let found = map
+            .layer_under(Layer::Overlay, local)
+            .or_else(top_under)
             .filter(|l| {
                 matches!(layer_keyboard_interactivity(l), KeyboardInteractivity::OnDemand)
             })

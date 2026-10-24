@@ -268,6 +268,23 @@ pub struct TheCore {
     /// physical key clears its entry (a clean new pair begins); [`VT_PENDING_TTL`]
     /// is map hygiene only and never gates swallowing.
     pub pending_vt_release: std::collections::HashMap<(String, u32), std::time::Instant>,
+    /// Physical keys ((device id, keycode)) pressed while a screen was frozen
+    /// after a GPU loss. Their presses reached no client, so their releases
+    /// are swallowed too.
+    pub frozen_keys: std::collections::HashSet<(String, u32)>,
+    /// A pointer focus update was held back while a screen was frozen after a
+    /// GPU loss (see `TheCore::resume_pointer_after_freeze`).
+    pub pointer_refresh_due: bool,
+    /// The screens whose bars a fullscreen window hides, as last seen by
+    /// `crate::barhide::note_change`.
+    pub bars_covered: Vec<String>,
+    /// An overview or workspace slide animation was running at the last frame
+    /// (`crate::barhide::track_pointer`).
+    pub bars_moving: bool,
+    /// The keyboard is held by a `FreezeGrab` while a GPU loss freezes the
+    /// screens, and the focus asked for meanwhile.
+    pub freeze_grab: bool,
+    pub focus_after_freeze: Option<Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>>,
     /// In-flight workspace-switch slide (purely visual; the logical switch is
     /// instant). `None` when settled. See workspace.rs / overview.rs.
     pub ws_slide: Option<crate::ws_slide::WsSlide>,
@@ -865,6 +882,12 @@ impl TheCore {
             hot_corner_inside: false,
             overview_scroll_accum: 0.0,
             pending_vt_release: std::collections::HashMap::new(),
+            frozen_keys: std::collections::HashSet::new(),
+            pointer_refresh_due: false,
+            bars_covered: Vec::new(),
+            bars_moving: false,
+            freeze_grab: false,
+            focus_after_freeze: None,
             ws_slide: None,
             dead_layer_surfaces: std::collections::HashSet::new(),
             nested_output_flip: false,
@@ -1441,9 +1464,20 @@ impl TheCore {
                 .is_some_and(|geo| geo.contains(pos.to_i32_round()))
         })?;
         let output_geo = self.space.output_geometry(output)?;
+        // Bars a fullscreen window covers take no input. While they slide in or
+        // out they are hit where they are drawn (`crate::barhide`).
+        let bars_hidden = crate::barhide::hidden(self, output);
+        let screen = output_geo.size;
         let layers = layer_map_for_output(output);
+        let drawn_at = |l: &WlrDesktopLayerSurface, geo: Rectangle<i32, Logical>| {
+            if l.layer() == WlrLayer::Top {
+                crate::barhide::place(l, geo, screen, bars_hidden).0
+            } else {
+                geo.loc
+            }
+        };
         let layer_surface_under = |layer: &WlrDesktopLayerSurface| {
-            let layer_loc = layers.layer_geometry(layer)?.loc;
+            let layer_loc = drawn_at(layer, layers.layer_geometry(layer)?);
             layer
                 .surface_under(
                     pos - output_geo.loc.to_f64() - layer_loc.to_f64(),
@@ -1468,12 +1502,12 @@ impl TheCore {
                 }
                 let Some(geo) = layers.layer_geometry(l) else { return false };
                 let mut bbox = l.bbox_with_popups();
-                bbox.loc += geo.loc;
+                bbox.loc += drawn_at(l, geo);
                 bbox.to_f64().contains(local)
             })
         };
         under(WlrLayer::Overlay, false)
-            .or_else(|| under(WlrLayer::Top, false))
+            .or_else(|| if bars_hidden >= 1.0 { None } else { under(WlrLayer::Top, false) })
             .or_else(|| if skip_grid { None } else { under(WlrLayer::Overlay, true) })
             .and_then(&layer_surface_under)
     }
@@ -1855,6 +1889,12 @@ impl TheCore {
                 // Grab the keyboard for the modal — focus can't be stolen while it's up.
                 keyboard.set_focus(self, Some(modal), serial);
             } else if had {
+                // A modal granted during a GPU freeze took FreezeGrab with it.
+                // Put it back first, so the focus change below waits for the
+                // thaw like any other made while the screen is frozen.
+                if crate::udev::frozen_now(self) {
+                    self.start_input_freeze();
+                }
                 // Cleared: hand focus back to whatever should have it now.
                 self.refresh_layer_keyboard_focus();
             }
@@ -3726,6 +3766,7 @@ exit 0"#;
         // is gone; a stale entry would swallow a real click of that code later.
         let gone = smithay::backend::input::Device::id(device);
         self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
+        self.frozen_keys.retain(|(dev, _)| *dev != gone);
         self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
         self.publish_input_state();
     }

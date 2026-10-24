@@ -2468,8 +2468,10 @@ pub fn slide_elements(
 
     let mut out: Vec<OverviewElement> = Vec::new();
 
-    // 1. Bars/notifications (Top + Overlay layers) — static, above the glide.
+    // 1. Bars/notifications (Top + Overlay layers) — static, above the glide. The
+    //    bars slide out as a fullscreen workspace slides in, and back as it leaves.
     {
+        let bars_hidden = crate::barhide::hidden(state, output);
         let map = layer_map_for_output(output);
         for kind in [WlrLayer::Overlay, WlrLayer::Top] {
             // The modal is drawn on top by the frame builder (`modal_elements`).
@@ -2481,8 +2483,16 @@ pub fn slide_elements(
                 let Some(g) = map.layer_geometry(l) else {
                     continue;
                 };
+                let (loc, fade) = if kind == WlrLayer::Top {
+                    if bars_hidden >= 1.0 {
+                        continue;
+                    }
+                    crate::barhide::place(l, g, full, bars_hidden)
+                } else {
+                    (g.loc, 1.0)
+                };
                 let mut elems = Vec::new();
-                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, 1.0, oscale, &mut elems);
+                surface_tree_with_popups(renderer, l.wl_surface(), loc, fade, oscale, &mut elems);
                 out.extend(elems.into_iter().map(OverviewElement::Layer));
             }
         }
@@ -2658,6 +2668,8 @@ pub fn overview_elements(
     //    from below with its opacity); its top part, with the search field over
     //    the compositor's, only fades.
     {
+        // Over a fullscreen window the bars slide back in with the zoom-out.
+        let bars_hidden = crate::barhide::hidden(state, output);
         let map = layer_map_for_output(output);
         // Front to back: the Overlay layers, the Top layers (the bars), then the
         // app grid client. The grid is an Overlay layer but goes under the bars,
@@ -2684,9 +2696,17 @@ pub fn overview_elements(
                     continue;
                 }
                 let moving = is_grid && (lay.grid_alpha < 0.998 || lay.grid_shift != 0);
-                let alpha = if is_grid { lay.grid_alpha } else { 1.0 };
+                let (loc, fade) = if kind == WlrLayer::Top {
+                    if bars_hidden >= 1.0 {
+                        continue;
+                    }
+                    crate::barhide::place(l, g, full, bars_hidden)
+                } else {
+                    (g.loc, 1.0)
+                };
+                let alpha = if is_grid { lay.grid_alpha } else { fade };
                 let mut elems = Vec::new();
-                surface_tree_with_popups(renderer, l.wl_surface(), g.loc, alpha, oscale, &mut elems);
+                surface_tree_with_popups(renderer, l.wl_surface(), loc, alpha, oscale, &mut elems);
                 if !moving {
                     out.extend(elems.into_iter().map(OverviewElement::Layer));
                     continue;

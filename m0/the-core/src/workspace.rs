@@ -939,6 +939,13 @@ impl TheCore {
     /// deliver a synthetic motion, so a stationary cursor's focus stays correct
     /// after windows move/hide (workspace switch, layout change).
     pub(crate) fn refresh_pointer_focus(&mut self) {
+        // A screen frozen after a GPU loss shows windows as they were. A focus
+        // change now, say onto a window mapped since, would retarget a drag
+        // the user holds to a window they can't see. Wait for new pixels.
+        if crate::udev::frozen_now(self) {
+            self.pointer_refresh_due = true;
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
             let under = self.pointer_surface_under(location);
@@ -953,6 +960,119 @@ impl TheCore {
                 },
             );
             pointer.frame(self);
+        }
+    }
+
+    /// A GPU loss froze the screens. Release held repeating keys (see
+    /// `release_held_keys`) and hold the keyboard with a [`FreezeGrab`], so
+    /// no focus change, say onto a window mapped meanwhile, happens while the
+    /// user cannot see it. A focus change also tells the new client which
+    /// keys are down.
+    pub(crate) fn start_input_freeze(&mut self) {
+        self.release_held_keys();
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if !self.freeze_grab {
+            // An open menu holds the keyboard with its own grab, and Smithay
+            // has no way to hand that grab back after this one. Close the
+            // menu, as a system modal taking the seat does.
+            self.dismiss_popup_grab();
+            self.focus_after_freeze = None;
+            self.freeze_grab = true;
+            let start = smithay::input::keyboard::GrabStartData { focus: keyboard.current_focus() };
+            keyboard.set_grab(self, FreezeGrab { start }, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// The screens show new pixels again: release the keyboard and apply the
+    /// last focus change asked for meanwhile.
+    pub(crate) fn end_input_freeze(&mut self) {
+        if crate::udev::frozen_now(self) {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        // A system modal opened during the freeze replaces FreezeGrab and owns
+        // focus, but the modifier update below is still owed.
+        if self.freeze_grab {
+            // Keys must not go to a window the rebuilt renderer cannot draw:
+            // the user would type into something they can't see. They click
+            // a window to focus one again.
+            let target = self.focus_after_freeze.clone().unwrap_or_else(|| keyboard.current_focus());
+            let drawable = target.is_none_or(|surface| crate::udev::surface_drawable(self, &surface));
+            // The check lost a context again: the freeze holds until that
+            // GPU rebuilds.
+            if crate::udev::frozen_now(self) {
+                return;
+            }
+            keyboard.unset_grab(self);
+            self.freeze_grab = false;
+            let asked = self.focus_after_freeze.take();
+            if !drawable {
+                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            } else if let Some(focus) = asked {
+                keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+            }
+        }
+        // Smithay updates its modifier state before the input filter runs, so
+        // a Shift or Caps Lock press swallowed during the freeze changed it
+        // without telling the client. Send the focused client the current
+        // state, or it types unshifted text while Shift is still held.
+        if let Some(surface) = keyboard.current_focus() {
+            let seat = self.seat.clone();
+            let mods = keyboard.modifier_state();
+            smithay::input::keyboard::KeyboardTarget::modifiers(&surface, &seat, self, mods, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// A GPU loss froze the screens: send the focused client a release for
+    /// every held key that repeats, so client-side key repeat stops while
+    /// rebuilds block this thread. The physical release still goes out later:
+    /// a client that got this one sees a second release, which it ignores,
+    /// and a client focused since then gets the release it needs. Modifiers
+    /// do not repeat and are left alone.
+    pub(crate) fn release_held_keys(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let held = keyboard.pressed_keys();
+        let repeating: Vec<_> = keyboard.with_xkb_state(self, |ctx| {
+            let Ok(xkb) = ctx.xkb().lock() else {
+                return Vec::new();
+            };
+            // SAFETY: the keymap is only read.
+            let keymap = unsafe { xkb.keymap() };
+            held.iter().copied().filter(|key| keymap.key_repeats(*key)).collect()
+        });
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        for key in repeating {
+            keyboard.input_forward(self, key, smithay::backend::input::KeyState::Released, serial, time, false);
+        }
+    }
+
+    /// Run the pointer update held back while a screen was frozen: clamp it
+    /// to the outputs, which may have changed meanwhile, and re-resolve what
+    /// is under it.
+    pub(crate) fn resume_pointer_after_freeze(&mut self) {
+        if !self.pointer_refresh_due || crate::udev::frozen_now(self) {
+            return;
+        }
+        self.pointer_refresh_due = false;
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let pos = pointer.current_location();
+        let location = self.clamp_to_outputs(pos);
+        let under = self.pointer_surface_under(location);
+        let time = self.start_time.elapsed().as_millis() as u32;
+        pointer.motion(self, under, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.frame(self);
+        if location != pos {
+            self.screencopy_cursor_moved(pos, location);
+            self.queue_redraw();
         }
     }
 
@@ -1348,6 +1468,49 @@ impl TheCore {
         self.move_window_to_workspace(window, target);
         self.activate_workspace(target as u32);
         self.ensure_workspace_invariant();
+    }
+}
+
+/// The keyboard grab held while a GPU loss freezes the screens (see
+/// [`TheCore::start_input_freeze`]). Focus changes are recorded, not made.
+/// Key presses were already held back by the input filter; releases still go
+/// to the focused client, so keys held from before the loss do not stick.
+pub(crate) struct FreezeGrab {
+    start: smithay::input::keyboard::GrabStartData<TheCore>,
+}
+
+impl smithay::input::keyboard::KeyboardGrab<TheCore> for FreezeGrab {
+    fn input(
+        &mut self,
+        data: &mut TheCore,
+        handle: &mut smithay::input::keyboard::KeyboardInnerHandle<'_, TheCore>,
+        keycode: smithay::input::keyboard::Keycode,
+        state: smithay::backend::input::KeyState,
+        modifiers: Option<smithay::input::keyboard::ModifiersState>,
+        serial: smithay::utils::Serial,
+        time: u32,
+    ) {
+        if state == smithay::backend::input::KeyState::Released {
+            handle.input(data, keycode, state, modifiers, serial, time);
+        }
+    }
+
+    fn set_focus(
+        &mut self,
+        data: &mut TheCore,
+        _handle: &mut smithay::input::keyboard::KeyboardInnerHandle<'_, TheCore>,
+        focus: Option<WlSurface>,
+        _serial: smithay::utils::Serial,
+    ) {
+        data.focus_after_freeze = Some(focus);
+    }
+
+    fn start_data(&self) -> &smithay::input::keyboard::GrabStartData<TheCore> {
+        &self.start
+    }
+
+    fn unset(&mut self, data: &mut TheCore) {
+        data.freeze_grab = false;
     }
 }
 

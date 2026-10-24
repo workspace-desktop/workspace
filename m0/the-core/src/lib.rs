@@ -20,6 +20,7 @@
 pub mod appsearch;
 pub mod authz;
 pub mod backdrop;
+pub mod barhide;
 pub mod blur;
 pub mod bus;
 pub mod cfgwatch;
@@ -27,6 +28,7 @@ pub mod control;
 pub mod cursor;
 pub mod displays;
 pub mod edid;
+pub mod gpureset;
 pub mod grabs;
 pub mod handlers;
 pub mod iconload;

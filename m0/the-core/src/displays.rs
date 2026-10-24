@@ -984,6 +984,10 @@ impl crate::state::TheCore {
                     .into(),
             );
         }
+        // The apply would skip the lost GPU, fail its own check and roll back.
+        if crate::udev::gpu_recovering(self) {
+            return Err("the graphics card is recovering from a reset; try again in a few seconds".into());
+        }
         let req: ApplyRequest =
             serde_json::from_str(config_json).map_err(|e| format!("bad request JSON: {e}"))?;
         // Complete the request with the current state of every omitted output.
