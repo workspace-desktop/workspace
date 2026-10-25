@@ -20,7 +20,7 @@ export GSK_RENDERER="${GSK_RENDERER:-gl}"
 # A GTK_A11Y the caller set wins, and AT_SPI_BUS_ADDRESS means GTK will not ask.
 # The note goes to stderr, which the units append to the session log.
 a11y_off() {
-    echo "run-gjs: the accessibility bus did not answer within 2 s; ${1:-this component} starts without accessibility" >&2
+    echo "run-gjs: the accessibility bus did not answer; ${1:-this component} starts without accessibility" >&2
     export GTK_A11Y=none
 }
 if [ -z "${GTK_A11Y+set}" ] && [ -z "${AT_SPI_BUS_ADDRESS:-}" ]; then

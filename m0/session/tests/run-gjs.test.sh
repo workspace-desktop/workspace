@@ -32,7 +32,7 @@ run() { # extra env assignments...: prints the fake gjs line
 calls() { awk '{ printf "%s ", $1 }' "$TMP/calls"; }
 # The probe must give up after 2 seconds: without the flag, gdbus and busctl wait 25.
 asked_with_timeout() { grep -qF -- "$1" "$TMP/calls"; }
-NOTE="run-gjs: the accessibility bus did not answer within 2 s; component.js starts without accessibility"
+NOTE="run-gjs: the accessibility bus did not answer; component.js starts without accessibility"
 # Where gtk4-layer-shell is not installed, ld.so warns on stderr about the preload
 # for every program the script starts. That line comes from the machine, not run-gjs.
 stderr() { grep -v "^ERROR: ld.so: object '[^']*' from LD_PRELOAD cannot be preloaded" "$TMP/stderr"; }
