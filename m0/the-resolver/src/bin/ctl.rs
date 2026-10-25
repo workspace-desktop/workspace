@@ -211,9 +211,10 @@ fn set_config() -> ExitCode {
 
 /// Puts `contents` at `dir/name`, readable by the resolver's dynamic user.
 ///
-/// This runs as root, so nothing at those paths is trusted. `dir` is created with
-/// mode 0755 when it is missing and must then be a real directory (not a symlink)
-/// owned by `owner` (root outside the tests) that nobody else can write. The bytes
+/// This runs as root, so nothing at those paths is trusted. `dir` is created when it
+/// is missing and must be a real directory (not a symlink) owned by `owner` (root
+/// outside the tests). Any mode but 0755 is set to 0755, so the resolver can enter
+/// it and only its owner can write there. The bytes
 /// go to a sibling temp file opened with O_EXCL and O_NOFOLLOW, so a planted
 /// symlink or file there is never written through. The temp file is synced and
 /// renamed over the target, and the directory is synced after the rename, so a
@@ -236,16 +237,20 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
             "{show} is not a directory; refusing to write into it"
         ));
     }
-    if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+    if meta.uid() != owner {
         return Err(format!(
-            "{show} is not owned by uid {owner} and write-protected (uid {}, mode {:o}); refusing to write into it",
-            meta.uid(),
-            meta.mode() & 0o7777
+            "{show} is owned by uid {}, not uid {owner}; refusing to write into it",
+            meta.uid()
         ));
     }
-    // The resolver runs as a dynamic user, so others need to enter this directory.
-    // An earlier run under a strict umask could have left it 0700.
-    if meta.mode() & 0o055 != 0o055 {
+    // The resolver runs as a dynamic user, so others need to enter this directory,
+    // and only its owner may write there. Earlier versions created it with mkdir under
+    // the caller's umask, which pkexec keeps, so it can be 0700 or 0775. Only its owner
+    // can have set that mode, so set it right and carry on. Whatever someone else put
+    // there while it was writable cannot redirect the write below: the stale temp file
+    // is removed without following it, the new one is created with O_EXCL and
+    // O_NOFOLLOW, and the rename replaces the target's directory entry.
+    if meta.mode() & 0o7777 != 0o755 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("could not set the mode of {show}: {e}"))?;
     }
@@ -412,18 +417,26 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_directory_others_can_write_or_someone_else_owns() {
+    fn closes_a_directory_an_open_umask_left_writable() {
         let scratch = Scratch::new();
-        for bits in [0o775, 0o757, 0o777] {
+        for bits in [0o775, 0o757, 0o777, 0o2775] {
             std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(bits)).unwrap();
-            assert!(
-                write_config(&scratch.0, "resolver.json", b"{}", me()).is_err(),
-                "{bits:o}"
+            write_config(&scratch.0, "resolver.json", b"{}", me()).unwrap();
+            assert_eq!(mode(&scratch.0), 0o755, "{bits:o}");
+            assert_eq!(
+                std::fs::read(scratch.0.join("resolver.json")).unwrap(),
+                b"{}"
             );
         }
+    }
+
+    #[test]
+    fn refuses_a_directory_someone_else_owns() {
+        let scratch = Scratch::new();
         std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(write_config(&scratch.0, "resolver.json", b"{}", me().wrapping_add(1)).is_err());
         assert!(!scratch.0.join("resolver.json").exists());
+        assert_eq!(mode(&scratch.0), 0o755);
     }
 
     #[test]
@@ -449,15 +462,17 @@ mod tests {
         // SAFETY: flock only reads the descriptor, which `held` keeps open.
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
         let dir = scratch.0.clone();
-        let writer =
-            std::thread::spawn(move || write_config(&dir, "resolver.json", b"{}", me()));
+        let writer = std::thread::spawn(move || write_config(&dir, "resolver.json", b"{}", me()));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!writer.is_finished());
         assert!(!scratch.0.join("resolver.json.new").exists());
         assert!(!scratch.0.join("resolver.json").exists());
         drop(held);
         writer.join().unwrap().unwrap();
-        assert_eq!(std::fs::read(scratch.0.join("resolver.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(scratch.0.join("resolver.json")).unwrap(),
+            b"{}"
+        );
     }
 
     #[test]
