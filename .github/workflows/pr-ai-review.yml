@@ -12,8 +12,10 @@
 # A reviewer whose secret is missing is skipped with a notice, so the workflow is
 # green on forks, where secrets are never available. The event is pull_request, not
 # pull_request_target, so a pull request from a fork never runs with the secrets.
-# The script and prompt are checked out from the PR's base, the diff is fetched over
-# the GitHub API as data, and this job runs no code from the pull request's tree.
+# The script and prompt are checked out from the PR's base and the diff is fetched over
+# the GitHub API as data. The pull request's tree is checked out only for Codex to
+# read. Codex runs it as codex-review in a read-only sandbox, where the model's shell
+# could still run a file from it, but without root, the Docker socket or the secrets.
 #
 # That does not cover this file. A pull request from a branch of this repository can
 # change this workflow, and its version is the one that runs, with the secrets. The
