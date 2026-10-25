@@ -116,29 +116,80 @@ publishing=0
 payload_abort() {
     trap - EXIT INT TERM HUP
     set +e
-    local spec
+    local spec stuck
+    local failed=() kept=()
     for spec in "${PAYLOAD[@]}"; do
         payload_entry "$spec"
+        stuck=0
         if [ "$publishing" = 1 ]; then
             if [ -n "$mode" ]; then
                 if [ -e "$old" ]; then
-                    mv -f "$old" "$PREFIX/$name"
+                    mv -f "$old" "$PREFIX/$name" || stuck=1
                 elif [ ! -e "$stage" ]; then
-                    rm -f "$PREFIX/$name"
+                    rm -f "$PREFIX/$name" || stuck=1
                 fi
             else
                 if [ ! -e "$stage" ]; then
                     mv "$PREFIX/$name" "$stage" 2>/dev/null || rm -rf "$PREFIX/$name"
                 fi
-                if [ -e "$old" ]; then mv "$old" "$PREFIX/$name"; fi
+                # A new tree that is still there could not be moved aside. Moving the
+                # previous one now would put it inside the new tree instead of back.
+                if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then
+                    if [ -e "$old" ] || [ ! -e "$stage" ]; then stuck=1; fi
+                elif [ -e "$old" ]; then
+                    mv "$old" "$PREFIX/$name" || stuck=1
+                fi
             fi
         fi
-        rm -rf "$stage" "$old"
+        rm -rf "$stage"
+        # The previous copy stays when it could not go back, so nothing is lost.
+        if [ "$stuck" = 1 ]; then
+            failed+=("$name")
+            if [ -e "$old" ]; then kept+=("$old"); fi
+        else
+            rm -rf "$old"
+        fi
     done
     rm -f "$BUILD_INFO"
-    echo "install: $1; the previous installation is back in place" >&2
+    if [ "${#failed[@]}" -gt 0 ]; then
+        echo "install: $1; could not roll back ${failed[*]}. Run the installer again; it replaces the whole payload." >&2
+        if [ "${#kept[@]}" -gt 0 ]; then
+            echo "install: the previous copies are kept as ${kept[*]}" >&2
+        fi
+    else
+        echo "install: $1; the previous installation is back in place" >&2
+    fi
     exit 1
 }
+# A run that died without its traps (SIGKILL, the OOM killer, a power cut) leaves its
+# staged and saved copies behind, named with its PID. The lock rules out a live
+# installer, and a live PID is left alone anyway. Those copies are not put back: this
+# run publishes the whole payload, which also repairs a half-published one.
+interrupted=0
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    for leftover in "$PREFIX/.$name.new."* "$PREFIX/.$name.old."*; do
+        [ -e "$leftover" ] || [ -L "$leftover" ] || continue
+        pid="${leftover##*.}"
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        if [ "$pid" = "$$" ] || kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; then
+            continue
+        fi
+        interrupted=1
+        rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+    done
+done
+for leftover in "$PREFIX/.BUILD-INFO.src."*; do
+    pid="${leftover##*.}"
+    [ -e "$leftover" ] && [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if [ "$pid" = "$$" ] || kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; then
+        continue
+    fi
+    rm -f "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+done
+if [ "$interrupted" = 1 ]; then
+    echo "    An earlier install was interrupted; this install replaces the whole payload."
+fi
 trap 'payload_abort "install stopped before it finished"' EXIT INT TERM HUP
 if [ -f "$HERE/BUILD-INFO" ]; then
     cp "$HERE/BUILD-INFO" "$BUILD_INFO"
@@ -322,6 +373,21 @@ elif command -v sudo >/dev/null 2>&1 \
     fi
     rm -f "$PENDING"
 else
+    # The directory must be ours and closed to others: whoever can write to it can
+    # rename their own script over this one before it is run with sudo.
+    if [ ! -O "$DATA_DIR" ]; then
+        echo "install: $DATA_DIR belongs to another user, so the root step is not written there." >&2
+        echo "         Do not run $PENDING: someone else may have written it. Take the directory back (chown) and run the installer again." >&2
+        exit 1
+    fi
+    data_mode=$(stat -L -c %a "$DATA_DIR/" 2>/dev/null) || data_mode=
+    if [ -z "$data_mode" ] || (( 8#$data_mode & 8#022 )); then
+        if ! chmod go-w "$DATA_DIR/"; then
+            echo "install: other users may be able to write to $DATA_DIR and chmod go-w failed; not writing the root step" >&2
+            exit 1
+        fi
+        [ -z "$data_mode" ] || echo "    NOTE: other users could write to $DATA_DIR; removed their write permission."
+    fi
     # A new private file renamed over the old one, never a write into it. Whatever is
     # at that path now gets replaced, not trusted: a file another user owns, one that
     # others can write, or a symlink. A reader never sees half a script either.

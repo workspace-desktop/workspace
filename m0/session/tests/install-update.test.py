@@ -75,9 +75,11 @@ if name == 'update-desktop-database': sys.exit(0)
 if name in ('cp', 'mv'):
     # Fails the one call whose arguments mention FAIL_<NAME>; the rest run for real.
     # TERM_MV instead lets the first such rename happen and stops the installer
-    # right after it.
+    # right after it. FAIL_MV_AFTER_TERM fails the matching calls made after that stop.
     needle = os.environ.get('FAIL_' + name.upper())
     if needle and any(needle in a for a in args): sys.exit(1)
+    needle = os.environ.get('FAIL_' + name.upper() + '_AFTER_TERM')
+    if needle and any(needle in a for a in args) and (root / 'termed').exists(): sys.exit(1)
     needle = os.environ.get('TERM_' + name.upper())
     if needle and any(needle in a for a in args) and not (root / 'termed').exists():
         (root / 'termed').write_text('')
@@ -179,6 +181,90 @@ class InstallUpdateTests(unittest.TestCase):
                 self.assertIn('/usr/local/bin/workspace-systemd-session', pending.read_text())
                 self.assertEqual(elsewhere.read_text(), 'echo planted\n')
                 self.assertEqual([p.name for p in data.glob('.pending-root-step.*')], [])
+
+    def test_deferred_root_step_needs_a_private_directory(self):
+        # Whoever can write to the directory can rename their own script over the
+        # pending one before it runs with sudo.
+        data = self.home / '.local/share/workspace'
+        data.mkdir(parents=True)
+        data.chmod(0o777)
+        self.env['DENY_SUDO'] = '1'
+        result = self.run_script('install-systemd-session.sh')
+        self.assertEqual(data.stat().st_mode & 0o777, 0o755)
+        self.assertIn('removed their write permission', result.stdout)
+        self.assertEqual((data / 'pending-root-step.sh').stat().st_mode & 0o777, 0o600)
+        # A directory of someone else's is refused. A symlink to one stands in for it,
+        # since a test cannot chown. Every write the installer tries there fails.
+        foreign = Path('/')
+        if os.geteuid() == 0 or foreign.stat().st_uid == os.geteuid() or os.access(foreign, os.W_OK):
+            self.skipTest('needs a directory owned by another user that this user cannot write')
+        shutil.rmtree(data)
+        data.symlink_to(foreign)
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('belongs to another user', result.stderr)
+        self.assertFalse((foreign / 'pending-root-step.sh').exists())
+
+    def test_leftovers_of_an_interrupted_install_are_removed(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        # Names a run killed outright (SIGKILL, power cut) leaves behind, under a PID
+        # that is no longer running, and one under a live PID, which stays.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        stale = [prefix / f'.the-bar.new.{gone.pid}', prefix / f'.the-core.old.{gone.pid}',
+                 prefix / f'.BUILD-INFO.src.{gone.pid}']
+        stale[0].mkdir()
+        (stale[0] / 'bar.js').write_text('half copied\n')
+        stale[1].write_text('previous core\n')
+        stale[2].write_text('version=old\n')
+        live = prefix / f'.the-shot.new.{os.getpid()}'
+        live.mkdir()
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted; this install replaces the whole payload.',
+                      result.stdout)
+        for path in stale:
+            self.assertFalse(path.exists(), path.name)
+        self.assertTrue(live.is_dir())
+        live.rmdir()
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('interrupted', result.stdout)
+
+    def test_rollback_that_cannot_restore_a_tree_says_so(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-core').write_text('previous core\n')
+        (prefix / 'the-shot/previous-marker').write_text('old\n')
+        # The new the-shot goes in, then the installer is stopped. Its rollback cannot
+        # move that tree aside, and cannot delete it either: the copy of a read-only
+        # directory keeps its contents.
+        locked = self.tree / 'm0/the-shot/locked'
+        locked.mkdir()
+        (locked / 'file').write_text('new\n')
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        self.env['TERM_MV'] = self.env['FAIL_MV_AFTER_TERM'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['TERM_MV'], self.env['FAIL_MV_AFTER_TERM']
+        (prefix / 'the-shot/locked').chmod(0o755)
+        self.assertIn('could not roll back the-shot.', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        # The previous tree was neither moved into the new one nor deleted.
+        self.assertEqual([p.name for p in (prefix / 'the-shot').glob('.the-shot.*')], [])
+        saved = list(prefix.glob('.the-shot.old.*'))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue((saved[0] / 'previous-marker').exists())
+        self.assertIn(f'previous copies are kept as {saved[0]}', result.stderr)
+        self.assertEqual((prefix / 'the-core').read_text(), 'previous core\n')
+        # The next run clears what this one left and publishes the whole payload.
+        locked.chmod(0o755)
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+        self.assertFalse((prefix / 'the-shot/previous-marker').exists())
+        self.assertTrue((prefix / 'the-shot/locked/file').exists())
 
     def test_resolver_build_failure_does_not_modify_payload(self):
         self.env['FAIL_CRATE'] = 'the-resolver'

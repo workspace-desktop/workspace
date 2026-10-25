@@ -26,14 +26,17 @@ ln -s "$(command -v awk)" "$TMP/bin/awk"
 
 run() { # extra env assignments...: prints the fake gjs line
     : >"$TMP/calls"
-    env -i PATH="$TMP/bin" CALLS="$TMP/calls" "$@" "$BASH_BIN" "$SCRIPT" component.js
+    env -i PATH="$TMP/bin" CALLS="$TMP/calls" "$@" "$BASH_BIN" "$SCRIPT" component.js 2>"$TMP/stderr"
 }
 calls() { tr '\n' ' ' <"$TMP/calls"; }
+NOTE="run-gjs: the accessibility bus did not answer within 2 s; component.js starts without accessibility"
 
 [ "$(run PROBE_EXIT=0)" = "GTK_A11Y=unset" ] || fail "an answering bus did not leave accessibility on"
 [ "$(calls)" = "gdbus " ] || fail "gdbus was not asked first (calls: $(calls))"
+[ -s "$TMP/stderr" ] && fail "an answering bus printed: $(cat "$TMP/stderr")"
 
 [ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "a bus that does not answer left accessibility on"
+[ "$(cat "$TMP/stderr")" = "$NOTE" ] || fail "no note that accessibility is off (stderr: $(cat "$TMP/stderr"))"
 
 [ "$(run PROBE_EXIT=1 GTK_A11Y=atspi)" = "GTK_A11Y=atspi" ] || fail "the caller's GTK_A11Y was replaced"
 [ "$(calls)" = "" ] || fail "probed although GTK_A11Y was set (calls: $(calls))"
@@ -46,6 +49,7 @@ calls() { tr '\n' ' ' <"$TMP/calls"; }
 rm "$TMP/bin/gdbus"
 [ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "busctl's failure was ignored"
 [ "$(calls)" = "busctl " ] || fail "busctl was not the fallback (calls: $(calls))"
+[ "$(cat "$TMP/stderr")" = "$NOTE" ] || fail "no note after busctl failed (stderr: $(cat "$TMP/stderr"))"
 
 rm "$TMP/bin/busctl"
 [ "$(run)" = "GTK_A11Y=unset" ] || fail "with no way to ask, accessibility was turned off"
