@@ -342,6 +342,7 @@ class InstallUpdateTests(unittest.TestCase):
     def test_build_info_is_installed(self):
         # Neither a release archive nor a repository of its own. The enclosing
         # directory is a repository (a home kept in git), and its commit is not ours.
+        # session/archive-commit still holds git's placeholder, so it names nothing.
         self.git(self.root, 'init', '-q')
         self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'home')
         self.run_script('install-systemd-session.sh')
@@ -366,6 +367,27 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertEqual((self.home / '.local/lib/workspace/BUILD-INFO').read_text(), packaged)
         prefix = self.home / '.local/lib/workspace'
         self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+
+    def test_git_archive_names_its_commit(self):
+        # An extracted `git archive` has neither a repository nor a BUILD-INFO. Git
+        # wrote the commit into session/archive-commit, and the installer uses it.
+        shutil.copy(REPO / '.gitattributes', self.tree / '.gitattributes')
+        self.git(self.tree, 'init', '-q')
+        self.git(self.tree, 'add', '-A')
+        self.git(self.tree, 'commit', '-q', '-m', 'fixture')
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.tree, text=True).strip()
+        extracted = self.root / 'extracted archive'
+        extracted.mkdir()
+        archive = subprocess.run(['git', 'archive', '--format=tar', 'HEAD'], cwd=self.tree,
+                                 check=True, capture_output=True).stdout
+        subprocess.run(['tar', '-x', '-C', str(extracted)], input=archive, check=True)
+        self.assertIn(f'commit={commit}\n', (extracted / 'm0/session/archive-commit').read_text())
+        result = subprocess.run(['bash', str(extracted / 'm0/session/install-systemd-session.sh')],
+                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        info = self.build_info()
+        self.assertEqual(info['commit'], commit)
+        self.assertEqual(info['version'], 'unknown')
 
     def test_wrong_ownership_is_repaired(self):
         self.run_script('install-systemd-session.sh')

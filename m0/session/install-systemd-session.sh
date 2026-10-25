@@ -66,8 +66,9 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 (umask 077 && mkdir -p "$STATE_DIR")
 chmod 0700 "$STATE_DIR" || echo "    NOTE: could not make $STATE_DIR private (chmod 0700)" >&2
 # The version the About page shows. A release archive carries its own m0/BUILD-INFO;
-# a checkout gets one in the same format from git. Only from the checkout's own
-# repository: a home directory kept in git must not lend the shell its commit.
+# a checkout gets one in the same format from git, and a plain `git archive` gets its
+# commit. Git only from the checkout's own repository: a home directory kept in git
+# must not lend the shell its commit.
 BUILD_INFO="$PREFIX/.BUILD-INFO.src.$$"
 # The payload: the compositor, its helper scripts, and the GJS component trees with
 # the shared config/theme. All of it is staged first and published only once every
@@ -147,7 +148,17 @@ else
         GIT_VERSION="$(git -C "$TOP" describe --always --dirty 2>/dev/null || echo unknown)"
         GIT_COMMIT="$(git -C "$TOP" rev-parse HEAD 2>/dev/null || echo unknown)"
     else
+        # An extracted `git archive` has no repository, but git wrote the commit into
+        # this file. A checkout's copy still holds the placeholder and is skipped.
         GIT_VERSION=unknown GIT_COMMIT=unknown
+        if [ -r "$HERE/session/archive-commit" ]; then
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^commit=([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+                    GIT_COMMIT="${BASH_REMATCH[1]}"
+                    break
+                fi
+            done < "$HERE/session/archive-commit"
+        fi
     fi
     {
         echo "version=$GIT_VERSION"
