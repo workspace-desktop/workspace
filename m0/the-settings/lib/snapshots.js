@@ -154,7 +154,10 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     // The point being restored is protected from the pruning that this new point
     // triggers: at the limit it would be the oldest, and gone before it was read.
     // With nothing saved there is no way back from this restore, so it does not run.
-    const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true });
+    // Taken without pruning: a restore that changes nothing drops this point again,
+    // and must not cost an older one. Pruning waits for an outcome that keeps it.
+    const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true, prune: false });
+    const keepPoint = () => pruneSnapshots([kept, snap.dir]);
     if (!kept) return 'The current arrangement could not be saved first, so nothing was restored.';
 
     // Step 1: write every new file next to its target. Nothing live changes yet.
@@ -231,6 +234,7 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
                 console.warn(`the-settings: restored, but could not delete ${s.aside}; delete it before the next restore`);
             }
         }
+        keepPoint();
         return null;
     }
 
@@ -261,9 +265,12 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
         }
     }
     if (notBack.length) {
+        keepPoint();
         return `Could not restore ${failed.join(', ')}, and putting back ${notBack.join(', ')} failed too. `
             + 'The arrangement from before the restore is the newest restore point.';
     }
+    // Everything went back, so no live file changed and the point is not needed.
+    removeSnapshotDir(kept);
     return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
 }
 
@@ -273,7 +280,7 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
  * `allowEmpty` keeps a point even when none of the four files exists: a trial on a
  * fresh setup needs one, so that reverting takes the created files away again.
  */
-export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}) {
+export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune = true } = {}) {
     const now = GLib.DateTime.new_now_utc();
     const stamp = `${now.format('%Y%m%d-%H%M%S')}-${reason}`;
     let copied = 0;
@@ -344,7 +351,7 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
             removeSnapshotDir(dir);
             return null;
         }
-        pruneSnapshots([dir, protect].filter(Boolean));
+        if (prune) pruneSnapshots([dir, protect].filter(Boolean));
         GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
         return dir;
     } catch (err) {

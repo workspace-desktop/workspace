@@ -22,7 +22,7 @@ const dir = GLib.dir_make_tmp('theshell-snapshot-restore-XXXXXX');
 GLib.setenv('XDG_CONFIG_HOME', `${dir}/config`, true);
 GLib.setenv('XDG_STATE_HOME', `${dir}/state`, true);
 for (const v of ['THESHELL_CONFIG', 'THESHELL_THEME', 'THESHELL_DISPLAYS', 'THESHELL_WORKSPACES']) GLib.unsetenv(v);
-const { applySnapshot, listSnapshots, snapTarget, takeSnapshot } = await import('../lib/snapshots.js');
+const { KEEP_SNAPSHOTS, applySnapshot, listSnapshots, snapTarget, takeSnapshot } = await import('../lib/snapshots.js');
 
 const live = `${dir}/config/theshell`;
 GLib.mkdir_with_parents(live, 0o755);
@@ -118,10 +118,22 @@ write('theme.css', 'theme 2');
 // A replacement fails after config.json was replaced and displays.json moved aside:
 // the rename onto theme.css fails, as a disk error would. Everything goes back.
 const failThemeRename = (from, to) => (to === `${live}/theme.css` ? false : GLib.rename(from, to) === 0);
+const pointsBeforeRollback = listSnapshots().length;
 err = applySnapshot(snap, null, { rename: failThemeRename });
 check('a failed replacement is an error', typeof err === 'string' && err.includes('theme.css'));
 check('a failed replacement says no file was changed', err && err.includes('no file was changed'));
 check('after a failed replacement no live file changed', unchanged());
+check('a replacement that went back leaves no new restore point', listSnapshots().length === pointsBeforeRollback);
+
+// At the retention limit, a restore that changes nothing must not cost an older
+// point: its pre-restore point is dropped again, and nothing is pruned for it.
+// The newest point is restored, so the oldest is not the protected one.
+while (listSnapshots().length < KEEP_SNAPSHOTS) takeSnapshot('manual');
+const oldestName = listSnapshots().at(-1).name;
+err = applySnapshot({ dir: listSnapshots()[0].dir }, null, { rename: failThemeRename });
+check('a restore that changed nothing at the limit keeps every older point',
+    typeof err === 'string' && listSnapshots().length === KEEP_SNAPSHOTS
+    && listSnapshots().some((p) => p.name === oldestName));
 check('nothing is left beside the live files after a rollback',
     !GLib.file_test(`${live}/displays.json.restore-old`, GLib.FileTest.EXISTS)
     && !GLib.file_test(`${live}/config.json.restore-tmp`, GLib.FileTest.EXISTS)
