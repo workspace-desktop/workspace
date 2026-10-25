@@ -1,4 +1,12 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
+#
+# Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container, with the
+# same CPU, memory and process limits as ci.yml. That keeps the binaries on Ubuntu
+# 24.04's glibc. The build keeps its cargo home inside its container and uses no
+# volume or cache that pull request code can write, so files a pull request build
+# left on the runner cannot reach a release.
+# As in ci.yml, the build itself runs as uid 65532, not as root; the header of ci.yml
+# says why.
 name: Release builds
 
 on:
@@ -27,9 +35,17 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_TOOLCHAIN: "1.96.0"
 
+# Container jobs would otherwise fall back to sh.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   source:
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -39,16 +55,55 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       build: ${{ steps.source.outputs.build }}
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Git and Python for source selection
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # The script runs as uid 65532 like all repository code (see ci.yml). It cannot
+      # write the runner's output file, so it writes to its own and root copies it.
       - name: Select and validate source
         id: source
         env:
           FORCE: ${{ inputs.force }}
-        run: python3 .github/scripts/release-source.py
+        run: |
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The same checks as the "Drop root for repository code" steps in ci.yml.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R 65532:65532 "$GITHUB_WORKSPACE"
+          out="$(mktemp)"
+          chown 65532:65532 "$out"
+          setpriv --reuid=65532 --regid=65532 --clear-groups -- \
+            env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+            HOME=/tmp GITHUB_OUTPUT="$out" python3 .github/scripts/release-source.py
+          cat "$out" >> "$GITHUB_OUTPUT"
+
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
   checks:
     needs: source
@@ -59,42 +114,89 @@ jobs:
 
   build:
     needs: [source, checks]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 90
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      # Release builds before this change kept their cargo home here, owned by uid
+      # 65532 and so open to any later pull request job. The runner cannot delete it.
+      - name: Remove a cargo home an earlier release build left in the runner's temp
+        run: rm -rf "$RUNNER_TEMP/cargo-home"
+
+      - name: System libraries the compositor links
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config zstd \
+            libwayland-dev libxkbcommon-dev libpixman-1-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - name: System libraries the compositor links
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config zstd \
-            libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: |
-            m0/the-core
-            m0/the-resolver
-          key: release
+      - name: Drop root for repository code
+        run: |
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          # Inside the container, not under $RUNNER_TEMP: that is a host directory
+          # every later job mounts, where uid 65532 in a pull request job could plant
+          # cargo configuration or edit unpacked crates for the next release build.
+          install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/cargo-home" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
-          cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
-          cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
-      - name: Assemble the tarball and notes
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
+      - name: Assemble the tarball
         env:
           VERSION: ${{ needs.source.outputs.version }}
+        run: $AS_RUNNER bash .github/scripts/package-nightly.sh "$VERSION" dist
+      # Root writes the notes and uploads dist/, so nothing of uid 65532 may still
+      # be running or own a file there.
+      - name: Stop repository code
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          # The upload and the release follow symbolic links, so a link the build
+          # left in dist/ would publish whatever file it points at.
+          odd=$(find dist ! -type f ! -type d -print -quit)
+          if [ -n "$odd" ]; then
+            echo "::error::dist/ holds something that is not a plain file: $odd"
+            exit 1
+          fi
+      - name: Release notes
+        env:
+          SHA: ${{ needs.source.outputs.sha }}
           CHANNEL: ${{ needs.source.outputs.channel }}
         run: |
           set -eu
-          bash .github/scripts/package-nightly.sh "$VERSION" dist
+          rm -f dist/notes.md
           {
-            echo "Workspace $CHANNEL build at $(git rev-parse HEAD)."
+            echo "Workspace $CHANNEL build at $SHA."
             echo
             echo 'Install from the unpacked tree with `bash m0/session/install-systemd-session.sh --no-build`.'
             echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1), $(uname -m). The binaries need that glibc or newer."
@@ -107,14 +209,38 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # Publication has its own hosted runner and never checks out or runs build code.
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  # Publication gets its own container and never checks out or runs build code.
   publish:
     needs: [source, build]
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      # Repository code from an earlier job may have written here, and the release
+      # is uploaded from files downloaded into this directory.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: GitHub CLI
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates gh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-${{ needs.source.outputs.sha }}
