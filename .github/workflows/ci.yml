@@ -401,6 +401,7 @@ jobs:
         run: |
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 

@@ -29,6 +29,7 @@ node m0/the-bar/tests/surface.test.js
 node m0/the-bar/tests/homes.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 python3 m0/session/tests/install-update.test.py
@@ -41,7 +42,6 @@ a running desktop. Additional focused checks, not currently in CI:
 node m0/the-bar/tests/ext-helpers.test.js
 node m0/the-theme/tests/translucency.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
 dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/active-config.test.js
