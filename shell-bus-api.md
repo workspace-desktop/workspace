@@ -46,6 +46,7 @@ identified below. Do not assume every interface uses the same record format.
 | --- | --- | --- |
 | property `ReducedAnimations` | `b` | Whether components should reduce animation |
 | property `BlurActive` | `b` | Whether the compositor blurs behind shell surfaces: `shell.blur` is on, the frame-time guard has not turned blur off, a screen drew a blurred backdrop, and no screen cannot (software GL, failed shaders, a failed blur draw, or a shell surface whose buffer cannot be masked); emits `PropertiesChanged`. Clients that cannot read it treat it as false |
+| property `ScreencastActive` | `b` | Whether the screencast portal reads the screen through wlr-screencopy: true while a screencopy frame exists and for 2 seconds after the last one goes away; emits `PropertiesChanged` only when it changes. The bar shows a recording dot next to the clock while it is true |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
 | `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |

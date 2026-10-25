@@ -213,6 +213,8 @@ pub enum BusSignal {
     LayoutsChanged(String),
     /// `PropertiesChanged` for `Core1.BlurActive`.
     BlurActiveChanged,
+    /// `PropertiesChanged` for `Core1.ScreencastActive`.
+    ScreencastActiveChanged,
 }
 
 /// The compositor's end of the queue to the bus-emit thread.
@@ -364,6 +366,9 @@ pub struct SharedState {
     /// Whether the compositor blurs behind shell surfaces right now, for the
     /// `Core1.BlurActive` property (see [`crate::blur`]).
     blur_active: std::sync::atomic::AtomicBool,
+    /// Whether a screencast reads the screen right now, for the
+    /// `Core1.ScreencastActive` property (see [`crate::screencopy::CastActivity`]).
+    screencast_active: std::sync::atomic::AtomicBool,
     /// Number of workspaces (ids are positional: 0..count). Dynamic policy
     /// grows/shrinks it; the single writer is the compositor thread.
     workspace_count: AtomicU32,
@@ -397,6 +402,7 @@ impl SharedState {
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
             blur_active: std::sync::atomic::AtomicBool::new(false),
+            screencast_active: std::sync::atomic::AtomicBool::new(false),
             workspace_count: AtomicU32::new(workspace_count),
             workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
             layouts: std::sync::Mutex::new(Vec::new()),
@@ -524,6 +530,15 @@ impl SharedState {
         self.blur_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Compositor (single writer): store whether a screencast runs.
+    pub fn set_screencast_active(&self, on: bool) {
+        self.screencast_active.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn screencast_active(&self) -> bool {
+        self.screencast_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn update_outputs(&self, next: String) -> bool {
         match self.outputs_json.lock() {
             Ok(mut cur) => {
@@ -641,6 +656,14 @@ impl Core1 {
     #[zbus(property)]
     fn blur_active(&self) -> bool {
         self.shared.blur_active()
+    }
+
+    /// `ScreencastActive` is true while the screencast portal reads the screen
+    /// through wlr-screencopy, and for about two seconds after it stops. The bar
+    /// shows a recording indicator while it is true.
+    #[zbus(property)]
+    fn screencast_active(&self) -> bool {
+        self.shared.screencast_active()
     }
 
     async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
@@ -1592,6 +1615,16 @@ pub fn emit_blur_active_changed(conn: &Connection) -> zbus::Result<()> {
     zbus::block_on(async {
         let core = iface.get();
         core.blur_active_changed(iface.signal_emitter()).await
+    })
+}
+
+/// Emit `PropertiesChanged` for `org.theshell.Core1.ScreencastActive` (bus-emit thread only).
+pub fn emit_screencast_active_changed(conn: &Connection) -> zbus::Result<()> {
+    let object_server = conn.object_server();
+    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
+    zbus::block_on(async {
+        let core = iface.get();
+        core.screencast_active_changed(iface.signal_emitter()).await
     })
 }
 

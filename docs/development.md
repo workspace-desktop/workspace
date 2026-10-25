@@ -30,6 +30,7 @@ node m0/the-bar/tests/surface.test.js
 node m0/the-bar/tests/homes.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
 dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh

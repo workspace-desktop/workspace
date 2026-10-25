@@ -21,6 +21,13 @@
 // once when the calendar opens. GLib has no signal for a wall clock step. A DST
 // change needs nothing, because it does not move UTC time, and the tick at the minute
 // boundary renders the new local time.
+//
+// The clock also carries the screencast indicator, a red recording dot left of the
+// time while an app shares the screen. The clock is the one item on every
+// shipped bar layout, the default top bar included, so the indicator shows
+// wherever the user looks for the time.
+
+import { SCREENCAST_ICON, SCREENCAST_TOOLTIP, watchScreencast } from '../../screencast.js';
 
 // Milliseconds from `now` (a GLib.DateTime) to just past the next minute
 // boundary. The 50 ms margin keeps a timer that fires a hair early from
@@ -71,17 +78,38 @@ export function enable(ctx) {
     };
 
     const label = new Gtk.Label({ label: '' });
-    const button = new Gtk.Button({ child: label });
+    const castIcon = new Gtk.Image({ icon_name: SCREENCAST_ICON, pixel_size: 14, visible: false });
+    castIcon.add_css_class('screencast-indicator');
+    castIcon.set_tooltip_text(SCREENCAST_TOOLTIP);
+    castIcon.update_property([Gtk.AccessibleProperty.LABEL], [SCREENCAST_TOOLTIP]);
+    const row = new Gtk.Box({ spacing: 6 });
+    row.append(castIcon);
+    row.append(label);
+    const button = new Gtk.Button({ child: row });
     button.add_css_class('flat');
+    // A button with its own child widget has to name itself (Gtk.Button.set_child):
+    // the time, and while a screencast runs, that the screen is being shared.
+    let sharing = false;
+    let lastLabel = '';
+    const describe = () => {
+        button.update_property([Gtk.AccessibleProperty.LABEL],
+            [sharing ? `${lastLabel}. ${SCREENCAST_TOOLTIP}` : lastLabel]);
+        button.set_tooltip_text(sharing ? SCREENCAST_TOOLTIP : null);
+    };
+    ctx.onCleanup(watchScreencast(Gio, (on) => {
+        sharing = on;
+        castIcon.set_visible(on);
+        describe();
+    }, (e) => ctx.logError(e, 'clock: screencast indicator threw')));
 
     const fmtNow = () =>
         GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim();
-    let lastLabel = '';
     const render = () => {
         const text = fmtNow();
         if (text === lastLabel) return;
         lastLabel = text;
         label.set_label(text);
+        describe();
     };
 
     // One timer at a time. Arming a new one bumps `timerGen`; an older timer that

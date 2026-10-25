@@ -1091,6 +1091,8 @@ function installHandleCss() {
             // contrast in backdrop.
             '.bar-surface { color: @theme_fg_color; }' +
             '.bar-surface:backdrop, .bar-surface:backdrop label, .bar-surface:backdrop image, .bar-surface:backdrop button { color: inherit; -gtk-icon-filter: none; opacity: 1; }' +
+            // The screencast indicator (the clock's recording dot) is red on any bar.
+            '.bar-surface image.screencast-indicator, .bar-surface:backdrop image.screencast-indicator { color: #e01b24; }' +
             // Bar chrome discipline: widgets' buttons/dropdowns must sit flat on
             // the surface, never as stock white pill buttons — quiet by default,
             // a soft wash on hover. (Themes restyle via the same classes.)

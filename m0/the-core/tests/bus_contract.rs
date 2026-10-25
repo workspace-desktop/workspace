@@ -251,6 +251,26 @@ fn shell_bus_contract_roundtrip() {
         .recv_timeout(Duration::from_secs(2))
         .expect("BlurActive PropertiesChanged to true");
 
+    // Core1.ScreencastActive: false at start, and a flip reaches clients as
+    // PropertiesChanged.
+    let cast0: bool = core.get_property("ScreencastActive").unwrap();
+    assert!(!cast0, "ScreencastActive starts false");
+    let changes = watcher.receive_property_changed::<bool>("ScreencastActive");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for c in changes {
+            if c.get().unwrap_or(false) {
+                let _ = seen_tx.send(());
+                return;
+            }
+        }
+    });
+    shared.set_screencast_active(true);
+    bus::emit_screencast_active_changed(&conn).expect("emit ScreencastActive change");
+    seen_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ScreencastActive PropertiesChanged to true");
+
     // Teardown.
     running.store(false, Ordering::SeqCst);
     driver.join().unwrap();

@@ -1,7 +1,7 @@
 {
   "uuid": "clock@theshell",
   "name": "Clock",
-  "description": "Date and time, GNOME-style \u2014 click for a calendar. Per-placement settings: format (12h/24h), seconds, date.",
+  "description": "Date and time, GNOME-style \u2014 click for a calendar. A red dot next to the time shows while an app shares the screen. Per-placement settings: format (12h/24h), seconds, date.",
   "version": "1",
   "position": "center",
   "order": 0,

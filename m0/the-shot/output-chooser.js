@@ -108,12 +108,10 @@ app.connect('activate', () => {
         finish(null);
         return;
     }
-    // One screen: nothing to choose. Asking would be ceremony, not consent — the portal
-    // already got the user's permission to share; this dialog only picks WHICH.
-    if (outs.length === 1) {
-        finish(outs[0].name);
-        return;
-    }
+    // One screen still gets the dialog. xdg-desktop-portal-wlr asks nobody else, so
+    // this window is the only place the user agrees to share the screen at all.
+    // Picking the only screen without asking would let any app that reaches the
+    // screencast portal record a one-screen machine without a prompt.
 
     const win = new Gtk.ApplicationWindow({
         application: app,
@@ -137,6 +135,9 @@ app.connect('activate', () => {
         label: 'Choose a screen to share. Its contents will be visible to the app.',
         xalign: 0,
         wrap: true,
+        // Caps the width this label asks for. Without it the label asks for its whole
+        // unwrapped line, which alone makes the one-screen dialog wider than the canvas.
+        max_width_chars: 40,
     });
     sub.add_css_class('dim-label');
     root.append(heading);
@@ -145,8 +146,13 @@ app.connect('activate', () => {
     // --- the screens, laid out the way they physically sit -------------------------
     // Real buttons in a Gtk.Fixed rather than a DrawingArea with hit-testing: they are
     // focusable, keyboard-activatable and screen-reader visible for free.
-    const CANVAS_W = 620;
-    const CANVAS_H = 260;
+    // One screen has no arrangement to show, so it gets a smaller canvas. The core
+    // leaves a fixed-size window without a parent where its first tile put it, which
+    // can be the right half of the screen. At 1024 x 768 the 620 px canvas pushed
+    // Cancel past the right edge there.
+    const single = outs.length === 1;
+    const CANVAS_W = single ? 360 : 620;
+    const CANVAS_H = single ? 200 : 260;
     const fixed = new Gtk.Fixed({ width_request: CANVAS_W, height_request: CANVAS_H });
     const frame = new Gtk.Frame({ child: fixed });
     root.append(frame);
@@ -206,8 +212,10 @@ app.connect('activate', () => {
     footer.append(cancel);
     root.append(footer);
 
-    // Escape declines; 1..9 pick a screen directly. Closing the window declines too, so
-    // the portal request never hangs waiting for a chooser that is gone.
+    // Escape declines; 1..9 pick a screen directly when there are several. With one
+    // screen a stray "1" typed into another window must not share it, so that
+    // takes a click or Tab and Enter. Closing the window declines too, so the portal
+    // request never hangs waiting for a chooser that is gone.
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_c, keyval) => {
         if (keyval === Gdk.KEY_Escape) {
@@ -215,7 +223,7 @@ app.connect('activate', () => {
             return true;
         }
         const idx = keyval - Gdk.KEY_1;
-        if (idx >= 0 && idx < buttons.length) {
+        if (buttons.length > 1 && idx >= 0 && idx < buttons.length) {
             buttons[idx].activate();
             return true;
         }
@@ -229,7 +237,10 @@ app.connect('activate', () => {
 
     win.set_child(root);
     win.present();
-    if (buttons.length) buttons[0].grab_focus();
+    // With one screen, Cancel takes the focus: the dialog can open while the user
+    // types elsewhere, and a stray Enter must not share the screen.
+    if (buttons.length > 1) buttons[0].grab_focus();
+    else cancel.grab_focus();
 });
 
 // A chooser that dies must still look like "declined" to xdpw, never like a crash.
