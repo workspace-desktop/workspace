@@ -142,12 +142,17 @@ spin(100);
     check(!!dot, 'the clock has a screencast indicator');
     check(button.child.children[0] === dot, 'the indicator sits left of the time');
     check(dot.tooltip === SCREENCAST_TOOLTIP && dot.a11y === SCREENCAST_TOOLTIP, 'tooltip and accessible label');
+    const time = button.child.children[1].label;
+    check(!!time && button.a11y === time, 'the button is named by the time');
     spin(200);
     check(dot.visible === false, 'hidden while nothing is shared');
     flip(true);
     check(waitFor(() => dot.visible === true), 'shown while a screencast runs');
+    check(button.a11y === `${time}. ${SCREENCAST_TOOLTIP}` && button.tooltip === SCREENCAST_TOOLTIP,
+        'the button says the screen is being shared');
     flip(false);
     check(waitFor(() => dot.visible === false), 'hidden again when it stops');
+    check(button.a11y === time && button.tooltip === null, 'the button drops the sharing note');
     for (const f of cleanups) f();
     flip(true);
     spin(150);

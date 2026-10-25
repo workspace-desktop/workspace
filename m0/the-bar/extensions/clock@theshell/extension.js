@@ -87,17 +87,29 @@ export function enable(ctx) {
     row.append(label);
     const button = new Gtk.Button({ child: row });
     button.add_css_class('flat');
-    ctx.onCleanup(watchScreencast(Gio, (on) => castIcon.set_visible(on),
-        (e) => ctx.logError(e, 'clock: screencast indicator threw')));
+    // A button with its own child widget has to name itself (Gtk.Button.set_child):
+    // the time, and while a screencast runs, that the screen is being shared.
+    let sharing = false;
+    let lastLabel = '';
+    const describe = () => {
+        button.update_property([Gtk.AccessibleProperty.LABEL],
+            [sharing ? `${lastLabel}. ${SCREENCAST_TOOLTIP}` : lastLabel]);
+        button.set_tooltip_text(sharing ? SCREENCAST_TOOLTIP : null);
+    };
+    ctx.onCleanup(watchScreencast(Gio, (on) => {
+        sharing = on;
+        castIcon.set_visible(on);
+        describe();
+    }, (e) => ctx.logError(e, 'clock: screencast indicator threw')));
 
     const fmtNow = () =>
         GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim();
-    let lastLabel = '';
     const render = () => {
         const text = fmtNow();
         if (text === lastLabel) return;
         lastLabel = text;
         label.set_label(text);
+        describe();
     };
 
     // One timer at a time. Arming a new one bumps `timerGen`; an older timer that
