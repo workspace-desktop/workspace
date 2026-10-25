@@ -1,8 +1,10 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
 #
-# Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container. That
-# keeps the binaries on Ubuntu 24.04's glibc, and the build shares no volume or cache
-# with the pull request CI jobs, so nothing a pull request built can reach a release.
+# Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container, with the
+# same CPU, memory and process limits as ci.yml. That keeps the binaries on Ubuntu
+# 24.04's glibc. The build keeps its cargo home inside its container and uses no
+# volume or cache that pull request code can write, so files a pull request build
+# left on the runner cannot reach a release.
 # As in ci.yml, the build itself runs as uid 65532, not as root; the header of ci.yml
 # says why.
 name: Release builds
@@ -43,7 +45,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -76,6 +78,13 @@ jobs:
         run: |
           groupadd --gid 65532 ci
           useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The same checks as the "Drop root for repository code" steps in ci.yml.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R 65532:65532 "$GITHUB_WORKSPACE"
           out="$(mktemp)"
           chown 65532:65532 "$out"
@@ -108,13 +117,18 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
     timeout-minutes: 90
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.
       - name: Start from an empty work directory
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      # Release builds before this change kept their cargo home here, owned by uid
+      # 65532 and so open to any later pull request job. The runner cannot delete it.
+      - name: Remove a cargo home an earlier release build left in the runner's temp
+        run: rm -rf "$RUNNER_TEMP/cargo-home"
 
       - name: System libraries the compositor links
         run: |
@@ -141,9 +155,16 @@ jobs:
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
-          install -d -o "${owner%:*}" -g "${owner#*:}" "$RUNNER_TEMP/cargo-home"
-          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+          # Inside the container, not under $RUNNER_TEMP: that is a host directory
+          # every later job mounts, where uid 65532 in a pull request job could plant
+          # cargo configuration or edit unpacked crates for the next release build.
+          install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/cargo-home" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
           $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
@@ -206,7 +227,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
     timeout-minutes: 10
     permissions:
       contents: write

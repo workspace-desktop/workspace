@@ -10,11 +10,15 @@
 #   GLM-5.3-Flash Z.ai API (secret ZAI_API_KEY).
 #
 # A reviewer whose secret is missing is skipped with a notice, so the workflow is
-# green on forks, where secrets are never available. The event is pull_request,
-# never pull_request_target: the reviewed code is untrusted and must not run with
-# access to secrets. The script and prompt are checked out from the PR's base, the
-# diff is fetched over the GitHub API as data, and nothing from the pull request
-# is executed by this job.
+# green on forks, where secrets are never available. The event is pull_request, not
+# pull_request_target, so a pull request from a fork never runs with the secrets.
+# The script and prompt are checked out from the PR's base, the diff is fetched over
+# the GitHub API as data, and this job runs no code from the pull request's tree.
+#
+# That does not cover this file. A pull request from a branch of this repository can
+# change this workflow, and its version is the one that runs, with the secrets. The
+# runner note at the top of ci.yml says why that is accepted for now. As in ci.yml,
+# Dependabot's action updates are skipped.
 name: AI security review
 
 on:
@@ -37,14 +41,14 @@ defaults:
 jobs:
   review:
     name: ${{ matrix.label }}
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && !startsWith(github.head_ref, 'dependabot/github_actions/') }}
     # The self-hosted runner is a desktop in daily use, so the job runs in a
     # container without the host user's files, display or session bus. See the
     # runner note at the top of ci.yml for what the container does not protect.
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=4g --memory-swap=4g --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=4g --memory-swap=4g --pids-limit=8192 --dns-opt attempts:5
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -72,6 +76,12 @@ jobs:
       # below runs git in this directory as root.
       - name: Start from an empty work directory
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      # Reviews before this change made their Codex home under $RUNNER_TEMP, owned by
+      # codex-review. The runner cannot delete them, and a later review could read
+      # the transcripts in them.
+      - name: Remove Codex homes an earlier review left in the runner's temp
+        run: rm -rf "$RUNNER_TEMP"/codex-????????????
 
       # Secrets cannot be read in a job-level `if`, so the decision is made here and
       # every later step keys off it.
@@ -138,7 +148,7 @@ jobs:
       # CODEX_HOME. The CLI runs as codex-review, a user of its own, and the
       # commands the model runs are sandboxed read-only on top of that. That user
       # cannot open the Docker socket, read this job's environment, or read the
-      # memory of the proxy, which runs as nobody.
+      # memory of the proxy, which runs as nobody and gets the sign-in only on stdin.
       # Same shape as the proxy OpenAI's codex-action starts for API keys.
       - name: Sign-in proxy for Codex
         if: steps.creds.outputs.mode == 'codex'
@@ -157,13 +167,21 @@ jobs:
           chmod 755 "$proxy"
           install -m 644 .github/scripts/codex-proxy.mjs "$proxy/codex-proxy.mjs"
           log="$RUNNER_TEMP/codex-proxy.log"
-          printf '%s' "$CODEX_AUTH_JSON" | setpriv --reuid=nobody --regid=nogroup --clear-groups -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
+          # setpriv keeps the environment, so the sign-in is removed from it here.
+          printf '%s' "$CODEX_AUTH_JSON" | env -u CODEX_AUTH_JSON setpriv --reuid=nobody --regid=nogroup --clear-groups -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
           for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
           grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
-          home="$(mktemp -d "$RUNNER_TEMP/codex-XXXXXXXXXXXX")"
+          # Inside the container, which is discarded at the end of the job. Under
+          # $RUNNER_TEMP, a host directory, the transcript would outlive the job.
+          home="$(mktemp -d /tmp/codex-home.XXXXXXXX)"
           # The container runs as root with the host's Docker socket mounted, so the
           # CLI gets a user of its own that can reach neither (see ai-review.mjs).
           useradd --system --no-create-home --shell /usr/sbin/nologin codex-review
+          # Its system uid and gid are picked inside the container, and the socket
+          # belongs to a group on the host. Stop if the two ever line up.
+          if setpriv --reuid="$(id -u codex-review)" --regid="$(id -g codex-review)" --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::codex-review can write the Docker socket"; exit 1
+          fi
           chown codex-review: "$home"
           echo "CODEX_RUN_AS=$(id -u codex-review):$(id -g codex-review)" >> "$GITHUB_ENV"
           echo "CODEX_HOME=$home" >> "$GITHUB_ENV"
@@ -194,3 +212,18 @@ jobs:
       - name: Proxy log
         if: always() && steps.creds.outputs.mode == 'codex'
         run: cat "$CODEX_PROXY_LOG" 2>/dev/null || true
+
+      # Post-job steps run git as root in the checkouts. Codex, the commands it ran
+      # and the proxy may still be running, so stop every codex-review and nobody
+      # process, give the directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for user in codex-review nobody; do
+            id -u "$user" >/dev/null 2>&1 || continue
+            for _ in 1 2 3; do
+              setpriv --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+            done
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete

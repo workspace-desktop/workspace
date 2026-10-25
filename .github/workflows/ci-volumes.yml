@@ -4,8 +4,8 @@
 # another ref a fresh pair. Nothing else deletes them, and one pair can take several
 # gigabytes of the desktop's disk. This job deletes the pair of every pull request
 # that is no longer open, every per-run pair older than a day, and the shared
-# "branch" pair from before per-PR volumes. The develop volumes and the toolchain
-# volumes stay.
+# "branch" pair from before per-PR volumes. The "trusted" pair that develop, preview,
+# main and tags share stays, and so do the toolchain volumes.
 #
 # It runs as root next to the Docker socket and checks out no code. A volume in use
 # by a running job cannot be deleted, so Docker refuses and the next run retries.
@@ -33,7 +33,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
     timeout-minutes: 10
     steps:
       - name: Tools

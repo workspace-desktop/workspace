@@ -307,13 +307,17 @@ async function viaCodex(prompt) {
     // Codex's transcript (every command it ran and what came back) is captured,
     // scrubbed and only then echoed to the job log, never streamed raw.
     const transcript = [];
+    // setpriv drops root's supplementary groups as well and fails if it cannot.
+    // spawn's own uid and gid options only try to.
+    const [cmd, argv] = user
+        ? ['setpriv', [`--reuid=${user.uid}`, `--regid=${user.gid}`, '--clear-groups', '--', 'codex', ...args]]
+        : ['codex', args];
     const code = await new Promise((resolve, reject) => {
         // Only what the CLI needs. The job's GitHub token and API keys stay out of
         // the model's reach, sandbox or not.
-        const child = spawn('codex', args, {
+        const child = spawn(cmd, argv, {
             env: { PATH: env.PATH, HOME: user ? codexHome : env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
             stdio: ['pipe', 'pipe', 'pipe'],
-            ...(user || {}),
         });
         child.stdout.on('data', (d) => transcript.push(d));
         child.stderr.on('data', (d) => transcript.push(d));
