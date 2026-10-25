@@ -31,7 +31,10 @@ dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
 python3 m0/session/tests/install-update.test.py
+bash m0/session/tests/run-gjs.test.sh
+bash m0/session/tests/autostart-show-in.test.sh
 ```
 
 Use a private bus: notification tests claim service names that would conflict with
@@ -43,7 +46,6 @@ node m0/the-theme/tests/translucency.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
 dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
 dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
-dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/active-config.test.js
 dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
 dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
@@ -55,8 +57,6 @@ bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
 bash m0/session/tests/dev-app-pids.test.sh
-bash m0/session/tests/autostart-show-in.test.sh
-bash m0/session/tests/run-gjs.test.sh
 dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
 node m0/the-bar/tests/winlist.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs

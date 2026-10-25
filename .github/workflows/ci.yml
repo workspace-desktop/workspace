@@ -403,6 +403,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -471,6 +472,11 @@ jobs:
 
       - name: Isolated installer and packaging tests
         run: $AS_RUNNER python3 m0/session/tests/install-update.test.py
+
+      - name: Session script tests
+        run: |
+          $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
+          $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
