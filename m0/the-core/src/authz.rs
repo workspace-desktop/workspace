@@ -2,8 +2,10 @@
 //! capability handshake (shell-bus-api.md §5).
 //!
 //! Every PRIVILEGED (mutating) Shell-Bus method is authorized by the caller's
-//! process identity: the sender's PID (via the daemon's
-//! `GetConnectionUnixProcessId`) is checked against `/proc/<pid>`:
+//! process identity: the sender's PID is checked against `/proc/<pid>`. The PID
+//! comes from the bus daemon's `GetConnectionCredentials`, pinned by the
+//! `ProcessFD` pidfd when the daemon sends one ([`pidfd_allowed`]), and from
+//! `GetConnectionUnixProcessId` on daemons that do not ([`pid_allowed`]):
 //!
 //! - **Component path (strict):** the process must be a REAL `gjs` interpreter
 //!   (`/proc/<pid>/exe` device+inode matches a gjs binary found on the Core's
@@ -248,8 +250,9 @@ const PORTAL_NAME: &str = "xdg-desktop-portal-wlr";
 /// nothing else, exactly the condition `screencopy.rs` was written against ("once
 /// global filtering can bind it only to a portal-authorized client").
 ///
-/// Only the stock install paths count, and only when the file there is owned by root,
-/// so no user process can have put it there. A portal installed anywhere else is not
+/// Only the stock install paths count, and only when the file there is owned by root
+/// and not writable by its group or by others, so no user process can have put it
+/// there or rewritten it. A portal installed anywhere else is not
 /// supported, on purpose: a configurable path is user-controlled and may sit on any
 /// filesystem, so the compositor either caches what it resolved, which goes stale
 /// when the path changes, or resolves it again for each connection, which is
@@ -270,12 +273,20 @@ fn screencast_portals() -> Vec<(PathBuf, (u64, u64))> {
             continue;
         };
         if let Ok(meta) = std::fs::metadata(&real) {
-            if meta.is_file() && meta.uid() == 0 {
+            if portal_file_trusted(meta.is_file(), meta.uid(), meta.mode()) {
                 v.push((real, (meta.dev(), meta.ino())));
             }
         }
     }
     v
+}
+
+/// May the file at a stock portal path be trusted as the portal? Only a regular file
+/// owned by root that neither its group nor other users can write: a group- or
+/// world-writable binary can be replaced in place by a user process, which keeps the
+/// root owner and the inode.
+fn portal_file_trusted(is_file: bool, uid: u32, mode: u32) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
 }
 
 /// `(st_dev, st_ino)` of `path`, read with `AT_STATX_DONT_SYNC`.
@@ -436,21 +447,23 @@ fn peer_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Option<std::os::fd::Own
 }
 
 /// Is the process behind `pidfd` still alive? A zombie counts as alive: its pid
-/// number stays reserved until it is reaped, which is all the caller needs.
-fn pidfd_alive(pidfd: &std::os::fd::OwnedFd) -> bool {
+/// number stays reserved until it is reaped, which is all the caller needs. So does
+/// a process we may not signal (EPERM), which here means one running as root: only
+/// ESRCH says the process is gone.
+fn pidfd_alive<F: std::os::fd::AsFd>(pidfd: &F) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: signal 0 sends nothing; the kernel only checks that the target exists
     // and that we may signal it. Null siginfo and zero flags are the documented form.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
+            pidfd.as_fd().as_raw_fd(),
             0,
             std::ptr::null::<libc::siginfo_t>(),
             0,
         )
     };
-    rc == 0
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// May the client on this freshly accepted socket bind `zwlr_screencopy_v1`?
@@ -483,6 +496,152 @@ pub fn peer_is_screencast_portal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         return false;
     }
     pidfd.as_ref().is_none_or(pidfd_alive)
+}
+
+/// The pid a pidfd refers to, from the `Pid:` line of its `/proc/self/fdinfo` entry.
+/// `None` when the process has exited (the kernel then reports -1) or the entry is
+/// unreadable.
+fn pidfd_pid(pidfd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|p| *p > 0)
+        .and_then(|p| u32::try_from(p).ok())
+}
+
+/// [`pid_allowed`] for a bus caller the bus daemon pinned with a pidfd (the
+/// `ProcessFD` credential). The pid comes from the pidfd itself, must match the one
+/// the bus reported, and the pidfd must still be alive after the `/proc` reads, so
+/// those reads were about the caller and not about a process that reused its number.
+pub fn pidfd_allowed(pidfd: std::os::fd::BorrowedFd<'_>, reported_pid: Option<u32>) -> Option<u32> {
+    let pid = pidfd_pid(pidfd)?;
+    if reported_pid.is_some_and(|r| r != pid) {
+        return None;
+    }
+    (pid_allowed(pid) && pidfd_alive(&pidfd)).then_some(pid)
+}
+
+/// The sandbox a Wayland client runs in, when it may not use wlr-layer-shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sandboxed {
+    /// The client runs in an `app-flatpak-*` systemd scope, or `/.flatpak-info` exists
+    /// inside its root.
+    Flatpak,
+    /// The client runs in a `snap.*` systemd unit or under a `snap.*` AppArmor label.
+    Snap,
+    /// The client is not known to share the compositor's mount namespace and its
+    /// root can't be read, or the client exited before the compositor could look. A
+    /// Flatpak app that made itself non-dumpable under a setuid bwrap looks like
+    /// this, so it is refused too.
+    Unverifiable,
+}
+
+/// Does any line of a `/proc/<pid>/cgroup` file put the process in a unit whose name
+/// starts with `prefix`? Lines are `<id>:<controllers>:<path>`. snapd names its units
+/// `snap.<snap>.<app>-<uuid>.scope`, Flatpak `app-flatpak-<app-id>-<n>.scope`.
+fn cgroup_has_unit(cgroup: &[u8], prefix: &[u8]) -> bool {
+    cgroup.split(|b| *b == b'\n').any(|line| {
+        let path = line.splitn(3, |b| *b == b':').nth(2).unwrap_or_default();
+        path.split(|b| *b == b'/').any(|part| part.starts_with(prefix))
+    })
+}
+
+/// The filesystem type of the topmost mount on `/` in a `/proc/<pid>/mountinfo` file.
+/// Mount points there are relative to that process's root. A line reads
+/// `<id> <parent> <dev> <root> <mount point> <options> [tags] - <type> <source> ...`.
+fn root_mount_type(mountinfo: &[u8]) -> Option<&[u8]> {
+    mountinfo
+        .split(|b| *b == b'\n')
+        .filter(|line| line.split(|b| *b == b' ').nth(4) == Some(b"/".as_slice()))
+        .filter_map(|line| {
+            let mut fields = line.split(|b| *b == b' ');
+            fields.find(|f| *f == b"-")?;
+            fields.next()
+        })
+        .next_back()
+}
+
+/// Read at most `cap` bytes of a small `/proc` file.
+fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?.take(cap).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Classify the process whose `/proc/<pid>` directory is `proc_dir`. Tests pass a
+/// fake directory with the same layout. `own_mount_ns` is the compositor's
+/// `/proc/self/ns/mnt` link.
+///
+/// A mount namespace of its own is never enough to count as sandboxed: systemd
+/// services with PrivateTmp or ProtectSystem have one too. It only decides whether
+/// the root is worth a look. A client in the compositor's namespace shares its
+/// root, so it can't be a Flatpak app, and the lookup is skipped.
+fn classify_sandbox(proc_dir: &Path, own_mount_ns: Option<&Path>) -> Option<Sandboxed> {
+    // procfs files, readable for any process of ours, so a snap can't hide here.
+    let cgroup = read_capped(&proc_dir.join("cgroup"), 1 << 16).unwrap_or_default();
+    if cgroup_has_unit(&cgroup, b"snap.") {
+        return Some(Sandboxed::Snap);
+    }
+    if cgroup_has_unit(&cgroup, b"app-flatpak-") {
+        return Some(Sandboxed::Flatpak);
+    }
+    let label = read_capped(&proc_dir.join("attr/apparmor/current"), 4096)
+        .or_else(|_| read_capped(&proc_dir.join("attr/current"), 4096));
+    if label.is_ok_and(|l| l.starts_with(b"snap.")) {
+        return Some(Sandboxed::Snap);
+    }
+    match std::fs::read_link(proc_dir.join("ns/mnt")) {
+        Ok(ns) if own_mount_ns == Some(ns.as_path()) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Sandboxed::Unverifiable),
+        _ => {}
+    }
+    // Only a client in another mount namespace gets this far, and its root may sit on
+    // a filesystem that answers slowly or never (FUSE, NFS), which would stall the
+    // compositor thread. bwrap always builds a Flatpak root on tmpfs, so the root is
+    // only looked at when mountinfo, a procfs file, says it is tmpfs. tmpfs lives in
+    // the kernel and answers at once.
+    //
+    // A bwrap that binds the host root over / (`--bind / /` or `--ro-bind / /`) is not
+    // refused, even with a `/.flatpak-info` bound in. Flatpak never builds a root that
+    // way, so such a client is not one of the Flatpak or Snap apps this check is for.
+    // With `--bind` it can also change the session's startup files, so hiding
+    // layer-shell from it would protect nothing.
+    let Ok(mountinfo) = read_capped(&proc_dir.join("mountinfo"), 1 << 20) else {
+        return Some(Sandboxed::Unverifiable);
+    };
+    if root_mount_type(&mountinfo) != Some(b"tmpfs".as_slice()) {
+        return None;
+    }
+    match std::fs::symlink_metadata(proc_dir.join("root/.flatpak-info")) {
+        Ok(_) => Some(Sandboxed::Flatpak),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Sandboxed::Unverifiable),
+    }
+}
+
+/// Is the client on this freshly accepted socket sandboxed? `None` means it may use
+/// wlr-layer-shell. Decided once, at accept time, like [`peer_is_screencast_portal`],
+/// with the same pidfd pin: when the pidfd shows the peer died during the reads, they
+/// may have been about another process, so the client is refused.
+pub fn peer_sandbox(fd: std::os::fd::BorrowedFd<'_>) -> Option<Sandboxed> {
+    // No pid at all means SO_PEERCRED failed or the peer sits in a pid namespace
+    // outside ours. Flatpak and Snap apps are always visible from here and so are
+    // the shell's own components, so allowing this case can't hand layer-shell to
+    // either sandbox, while refusing it could break a native setup nobody foresaw.
+    let pid = peer_pid(fd)?;
+    let pidfd = match peer_pidfd(fd) {
+        Ok(p) => p,
+        Err(()) => return Some(Sandboxed::Unverifiable),
+    };
+    let own_ns = std::fs::read_link("/proc/self/ns/mnt").ok();
+    let verdict = classify_sandbox(Path::new(&format!("/proc/{pid}")), own_ns.as_deref());
+    if verdict.is_none() && !pidfd.as_ref().is_none_or(pidfd_alive) {
+        return Some(Sandboxed::Unverifiable);
+    }
+    verdict
 }
 
 #[cfg(test)]
@@ -658,6 +817,239 @@ mod tests {
         }
         // The test binary is not the portal.
         assert!(!peer_is_screencast_portal(a.as_fd()));
+    }
+
+    /// A pidfd for `pid` from pidfd_open (Linux 5.3+), or None where it is missing.
+    fn open_pidfd(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain syscall with no pointers; a fresh fd is owned below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = std::os::fd::RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: `fd` is a fresh descriptor nothing else owns.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[test]
+    fn pidfd_alive_tells_a_root_process_from_a_reaped_one() {
+        // pid 1 runs as root. Unless the test does too, signal 0 to it fails with
+        // EPERM, and the process is still alive.
+        if let Some(init) = open_pidfd(1) {
+            assert!(pidfd_alive(&init), "a live process we may not signal is alive");
+        }
+        // A child that has exited and been reaped is gone (ESRCH).
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let fd = open_pidfd(pid);
+        child.wait().unwrap();
+        if let Some(fd) = fd {
+            assert!(!pidfd_alive(&fd), "a reaped child is not alive");
+        }
+    }
+
+    #[test]
+    fn portal_binary_must_be_root_owned_and_not_group_or_world_writable() {
+        assert!(portal_file_trusted(true, 0, 0o100755));
+        assert!(portal_file_trusted(true, 0, 0o100555));
+        assert!(!portal_file_trusted(true, 0, 0o100775), "group-writable");
+        assert!(!portal_file_trusted(true, 0, 0o100757), "world-writable");
+        assert!(!portal_file_trusted(true, 0, 0o100777));
+        assert!(!portal_file_trusted(true, 1000, 0o100755), "user-owned");
+        assert!(!portal_file_trusted(false, 0, 0o040755), "not a regular file");
+    }
+
+    /// A fake `/proc/<pid>` directory. `ns` becomes the `ns/mnt` link text, `root`
+    /// the files inside the process's root, `cgroup` and `apparmor` the file bodies.
+    struct FakeProc {
+        dir: PathBuf,
+    }
+
+    impl FakeProc {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("thecore-sandbox-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("ns")).unwrap();
+            std::fs::create_dir_all(dir.join("root")).unwrap();
+            std::fs::create_dir_all(dir.join("attr/apparmor")).unwrap();
+            FakeProc { dir }
+        }
+        fn ns(self, link: &str) -> Self {
+            std::os::unix::fs::symlink(link, self.dir.join("ns/mnt")).unwrap();
+            self
+        }
+        fn cgroup(self, body: &str) -> Self {
+            std::fs::write(self.dir.join("cgroup"), body).unwrap();
+            self
+        }
+        fn apparmor(self, body: &str) -> Self {
+            std::fs::write(self.dir.join("attr/apparmor/current"), body).unwrap();
+            self
+        }
+        fn legacy_attr(self, body: &str) -> Self {
+            std::fs::write(self.dir.join("attr/current"), body).unwrap();
+            self
+        }
+        fn root_mount(self, fstype: &str) -> Self {
+            let body = format!(
+                "1781 1167 0:199 /newroot / rw,nosuid,nodev,relatime - {fstype} {fstype} rw\n\
+                 1782 1781 0:35 /files /usr ro,nosuid,nodev master:1 - btrfs /dev/sda2 rw\n"
+            );
+            std::fs::write(self.dir.join("mountinfo"), body).unwrap();
+            self
+        }
+        fn root_file(self, name: &str) -> Self {
+            std::fs::write(self.dir.join("root").join(name), "[Application]\n").unwrap();
+            self
+        }
+        fn classify(&self) -> Option<Sandboxed> {
+            classify_sandbox(&self.dir, Some(Path::new(HOST_NS)))
+        }
+    }
+
+    impl Drop for FakeProc {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const HOST_NS: &str = "mnt:[4026531841]";
+
+    #[test]
+    fn native_clients_and_shell_components_are_not_sandboxed() {
+        // A component the Core or dev-supervisor spawns: the Core's namespace.
+        let spawned = FakeProc::new("spawned")
+            .ns(HOST_NS)
+            .cgroup("0::/user.slice/user-1000.slice/user@1000.service/session.slice/workspace-compositor.service\n")
+            .apparmor("unconfined\n");
+        assert_eq!(spawned.classify(), None);
+
+        // A systemd service with PrivateTmp/ProtectSystem: a namespace of its own,
+        // but the host root has no .flatpak-info.
+        let private = FakeProc::new("private")
+            .ns("mnt:[4026532777]")
+            .cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/workspace-bar.service\n")
+            .root_mount("btrfs");
+        assert_eq!(private.classify(), None);
+
+        // bwrap with the host root bound over / and a planted .flatpak-info: not a
+        // Flatpak root, and the file is never looked at.
+        let host_bound = FakeProc::new("host-bound")
+            .ns("mnt:[4026532779]")
+            .cgroup("0::/user.slice/user-1000.slice/session-2.scope\n")
+            .root_mount("ext4")
+            .root_file(".flatpak-info");
+        assert_eq!(host_bound.classify(), None);
+
+        // A root that isn't tmpfs is never walked, so a FUSE root can't stall the
+        // compositor. The root here is a file: a lookup would fail as unverifiable.
+        let fuse = FakeProc::new("fuse").ns("mnt:[4026532778]").root_mount("fuse.sshfs");
+        std::fs::remove_dir(fuse.dir.join("root")).unwrap();
+        std::fs::write(fuse.dir.join("root"), "not a directory").unwrap();
+        assert_eq!(fuse.classify(), None);
+
+        // An app the Core launched into app.slice, under SELinux instead of AppArmor.
+        let launched = FakeProc::new("launched")
+            .ns(HOST_NS)
+            .cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-r3f2.scope\n")
+            .legacy_attr("unconfined_u:unconfined_r:unconfined_t:s0\n");
+        assert_eq!(launched.classify(), None);
+
+        // Names that merely contain "snap" are not snap units.
+        let lookalike = FakeProc::new("lookalike")
+            .ns(HOST_NS)
+            .cgroup("0::/system.slice/snapper-timeline.service\n12:pids:/user.slice/mysnap.app.service\n");
+        assert_eq!(lookalike.classify(), None);
+
+        // In the Core's namespace a .flatpak-info in the root is the host's own file,
+        // never a sandbox's, and the root is not even looked at.
+        let shared = FakeProc::new("shared").ns(HOST_NS).root_file(".flatpak-info");
+        assert_eq!(shared.classify(), None);
+    }
+
+    #[test]
+    fn flatpak_and_snap_clients_are_sandboxed() {
+        // Flatpak by its systemd scope, without touching the root.
+        let flatpak = FakeProc::new("flatpak")
+            .ns("mnt:[4026532900]")
+            .cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.App-12345.scope\n");
+        assert_eq!(flatpak.classify(), Some(Sandboxed::Flatpak));
+        // Flatpak without a scope of its own (no systemd user manager): /.flatpak-info
+        // in a tmpfs root.
+        let unscoped = FakeProc::new("flatpak-root")
+            .ns("mnt:[4026532903]")
+            .cgroup("0::/user.slice/user-1000.slice/session-2.scope\n")
+            .root_mount("tmpfs")
+            .root_file(".flatpak-info");
+        assert_eq!(unscoped.classify(), Some(Sandboxed::Flatpak));
+        // The same tmpfs root without the file is not Flatpak.
+        let other = FakeProc::new("tmpfs-root").ns("mnt:[4026532904]").root_mount("tmpfs");
+        assert_eq!(other.classify(), None);
+
+        // Snap by cgroup, on the unified and on a hybrid hierarchy.
+        let snap = FakeProc::new("snap-cg")
+            .ns("mnt:[4026532901]")
+            .cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-0c4e0d1a.scope\n");
+        assert_eq!(snap.classify(), Some(Sandboxed::Snap));
+        let hybrid = FakeProc::new("snap-hybrid")
+            .ns(HOST_NS)
+            .cgroup("12:pids:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/user@1000.service/snap.code.code-1.scope\n");
+        assert_eq!(hybrid.classify(), Some(Sandboxed::Snap));
+
+        // Snap by AppArmor label, through either attr file.
+        let label = FakeProc::new("snap-aa")
+            .ns(HOST_NS)
+            .cgroup("0::/user.slice\n")
+            .apparmor("snap.firefox.firefox (enforce)\n");
+        assert_eq!(label.classify(), Some(Sandboxed::Snap));
+        let legacy = FakeProc::new("snap-legacy")
+            .ns(HOST_NS)
+            .legacy_attr("snap.discord.discord (enforce)\n");
+        assert_eq!(legacy.classify(), Some(Sandboxed::Snap));
+    }
+
+    #[test]
+    fn an_unreadable_or_vanished_peer_is_refused() {
+        // The process is gone: no ns link at all.
+        let gone = FakeProc::new("gone");
+        assert_eq!(gone.classify(), Some(Sandboxed::Unverifiable));
+
+        // Another namespace whose mount table can't be read.
+        let no_mounts = FakeProc::new("no-mounts").ns("mnt:[4026532905]");
+        assert_eq!(no_mounts.classify(), Some(Sandboxed::Unverifiable));
+
+        // Another namespace whose tmpfs root can't be walked.
+        let blocked = FakeProc::new("blocked").ns("mnt:[4026532902]").root_mount("tmpfs");
+        std::fs::remove_dir(blocked.dir.join("root")).unwrap();
+        std::fs::write(blocked.dir.join("root"), "not a directory").unwrap();
+        assert_eq!(blocked.classify(), Some(Sandboxed::Unverifiable));
+    }
+
+    #[test]
+    fn root_mount_type_takes_the_topmost_mount_on_root() {
+        let info = b"1 0 0:1 / / rw - ext4 /dev/sda1 rw\n\
+                     2 1 0:2 / /home rw shared:1 - btrfs /dev/sda2 rw\n\
+                     3 1 0:3 / / rw master:2 - tmpfs tmpfs rw\n";
+        assert_eq!(root_mount_type(info), Some(b"tmpfs".as_slice()));
+        assert_eq!(root_mount_type(b"2 1 0:2 / /home rw - btrfs /dev/sda2 rw\n"), None);
+        assert_eq!(root_mount_type(b""), None);
+    }
+
+    #[test]
+    fn this_process_is_not_sandboxed() {
+        use std::os::fd::AsFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_sandbox(a.as_fd()), None);
+    }
+
+    #[test]
+    fn pidfd_reports_its_own_pid() {
+        use std::os::fd::AsFd;
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let Ok(Some(pidfd)) = peer_pidfd(a.as_fd()) else {
+            return; // a kernel without SO_PEERPIDFD
+        };
+        assert_eq!(pidfd_pid(pidfd.as_fd()), Some(std::process::id()));
+        // A pid the bus reports must match the pidfd's, or the caller is refused.
+        assert_eq!(pidfd_allowed(pidfd.as_fd(), Some(std::process::id().wrapping_add(1))), None);
     }
 
     #[test]
