@@ -2,8 +2,10 @@
 //! capability handshake (shell-bus-api.md §5).
 //!
 //! Every PRIVILEGED (mutating) Shell-Bus method is authorized by the caller's
-//! process identity: the sender's PID (via the daemon's
-//! `GetConnectionUnixProcessId`) is checked against `/proc/<pid>`:
+//! process identity: the sender's PID is checked against `/proc/<pid>`. The PID
+//! comes from the bus daemon's `GetConnectionCredentials`, pinned by the
+//! `ProcessFD` pidfd when the daemon sends one ([`pidfd_allowed`]), and from
+//! `GetConnectionUnixProcessId` on daemons that do not ([`pid_allowed`]):
 //!
 //! - **Component path (strict):** the process must be a REAL `gjs` interpreter
 //!   (`/proc/<pid>/exe` device+inode matches a gjs binary found on the Core's
