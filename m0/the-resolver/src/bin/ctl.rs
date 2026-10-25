@@ -21,6 +21,7 @@
 //! bug — so it doesn't.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -249,10 +250,30 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
             .map_err(|e| format!("could not set the mode of {show}: {e}"))?;
     }
 
+    // pkexec runs each set-config on its own, so two can overlap. Without the lock
+    // one could remove the other's temp file as stale and rename a half-written
+    // one into place. The lock goes when `dir_fd` is dropped.
+    let dir_fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| format!("could not open {show}: {e}"))?;
+    loop {
+        // SAFETY: flock only reads the descriptor, which `dir_fd` keeps open.
+        if unsafe { libc::flock(dir_fd.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("could not lock {show}: {e}"));
+        }
+    }
+
     let target = dir.join(name);
     let temp = dir.join(format!("{name}.new"));
     // A temp file left by a run that died midway. Only root can write in this
-    // directory, so it is ours; unlink it (never follow it) and start over.
+    // directory and the lock keeps out other writers, so it is ours; unlink it
+    // (never follow it) and start over.
     match std::fs::symlink_metadata(&temp) {
         Ok(m) if m.file_type().is_dir() => {
             return Err(format!(
@@ -283,7 +304,7 @@ fn write_config(dir: &Path, name: &str, contents: &[u8], owner: u32) -> Result<(
     }
     // The new config is in place either way. A failed sync only means the rename
     // might not survive a power cut, which is no reason to skip the reload.
-    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    if let Err(e) = dir_fd.sync_all() {
         eprintln!(
             "warning: {} written, but syncing {show} failed: {e}",
             target.display()
@@ -418,6 +439,25 @@ mod tests {
         let dir = scratch.0.join("theshell");
         std::fs::write(&dir, "not a directory").unwrap();
         assert!(write_config(&dir, "resolver.json", b"{}", me()).is_err());
+    }
+
+    #[test]
+    fn waits_for_another_writer_to_finish() {
+        let scratch = Scratch::new();
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::File::open(&scratch.0).unwrap();
+        // SAFETY: flock only reads the descriptor, which `held` keeps open.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let dir = scratch.0.clone();
+        let writer =
+            std::thread::spawn(move || write_config(&dir, "resolver.json", b"{}", me()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!writer.is_finished());
+        assert!(!scratch.0.join("resolver.json.new").exists());
+        assert!(!scratch.0.join("resolver.json").exists());
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(scratch.0.join("resolver.json")).unwrap(), b"{}");
     }
 
     #[test]

@@ -229,6 +229,29 @@ class InstallUpdateTests(unittest.TestCase):
         result = self.run_script('install-systemd-session.sh', '--no-build')
         self.assertNotIn('interrupted', result.stdout)
 
+    def test_failed_install_keeps_an_interrupted_install_backup(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        # A killed run's saved copy can be the only one left of what it replaced. A
+        # run that fails while staging must not delete it.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        backup = prefix / f'.the-bar.old.{gone.pid}'
+        backup.mkdir()
+        (backup / 'bar.js').write_text('previous bar\n')
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['FAIL_CP']
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertEqual((backup / 'bar.js').read_text(), 'previous bar\n')
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertFalse(backup.exists())
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+
     def test_rollback_that_cannot_restore_a_tree_says_so(self):
         self.run_script('install-systemd-session.sh')
         prefix = self.home / '.local/lib/workspace'

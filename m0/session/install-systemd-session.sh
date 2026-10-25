@@ -164,8 +164,11 @@ payload_abort() {
 # A run that died without its traps (SIGKILL, the OOM killer, a power cut) leaves its
 # staged and saved copies behind, named with its PID. The lock rules out a live
 # installer, and a live PID is left alone anyway. Those copies are not put back: this
-# run publishes the whole payload, which also repairs a half-published one.
+# run publishes the whole payload, which also repairs a half-published one. Its saved
+# copies may be the only ones left of what it had replaced, so they stay until this
+# run has published everything.
 interrupted=0
+stale_old=()
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
     for leftover in "$PREFIX/.$name.new."* "$PREFIX/.$name.old."*; do
@@ -176,7 +179,11 @@ for spec in "${PAYLOAD[@]}"; do
             continue
         fi
         interrupted=1
-        rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+        if [ "$leftover" = "$PREFIX/.$name.old.$pid" ]; then
+            stale_old+=("$leftover")
+        else
+            rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+        fi
     done
 done
 for leftover in "$PREFIX/.BUILD-INFO.src."*; do
@@ -252,6 +259,9 @@ rm -f "$BUILD_INFO"
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
     rm -rf "$old" || echo "    NOTE: could not remove $old" >&2
+done
+for leftover in "${stale_old[@]}"; do
+    rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
 done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.
 cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true
