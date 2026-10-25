@@ -21,7 +21,7 @@
 // not run. Failure is also written into the sticky comment, so a missing review is
 // never mistaken for a clean one.
 
-import { readFile, writeFile, mkdtemp } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, chown } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -270,9 +270,26 @@ async function viaApi(prompt) {
     }
 }
 
+// CODEX_RUN_AS=uid:gid starts the CLI as that user. A self-hosted job container
+// runs as root and holds the host's Docker socket, and root can also read this
+// process's environment, which has the GitHub token. A separate user reaches none
+// of them, so the review refuses to hand the model a root shell.
+function codexUser() {
+    const m = /^(\d+):(\d+)$/.exec(env.CODEX_RUN_AS || '');
+    if (m) {
+        const [uid, gid] = [Number(m[1]), Number(m[2])];
+        if (uid === 0) throw new Error('CODEX_RUN_AS must not be root');
+        return { uid, gid };
+    }
+    if (process.getuid?.() === 0) throw new Error('refusing to run Codex as root; set CODEX_RUN_AS');
+    return null;
+}
+
 async function viaCodex(prompt) {
     const codexHome = need('CODEX_HOME');
+    const user = codexUser();
     const dir = await mkdtemp(join(tmpdir(), 'ai-review-'));
+    if (user) await chown(dir, user.uid, user.gid);
     const out = join(dir, 'review.md');
     const args = [
         'exec',
@@ -290,11 +307,16 @@ async function viaCodex(prompt) {
     // Codex's transcript (every command it ran and what came back) is captured,
     // scrubbed and only then echoed to the job log, never streamed raw.
     const transcript = [];
+    // setpriv drops root's supplementary groups as well and fails if it cannot.
+    // spawn's own uid and gid options only try to.
+    const [cmd, argv] = user
+        ? ['setpriv', [`--reuid=${user.uid}`, `--regid=${user.gid}`, '--clear-groups', '--', 'codex', ...args]]
+        : ['codex', args];
     const code = await new Promise((resolve, reject) => {
         // Only what the CLI needs. The job's GitHub token and API keys stay out of
         // the model's reach, sandbox or not.
-        const child = spawn('codex', args, {
-            env: { PATH: env.PATH, HOME: env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
+        const child = spawn(cmd, argv, {
+            env: { PATH: env.PATH, HOME: user ? codexHome : env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
             stdio: ['pipe', 'pipe', 'pipe'],
         });
         child.stdout.on('data', (d) => transcript.push(d));
