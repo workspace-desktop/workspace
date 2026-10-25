@@ -215,7 +215,14 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
         done.push(s);
     }
     if (!failed.length) {
-        for (const s of done) if (s.moved) GLib.unlink(s.aside);
+        // The restore itself succeeded, so a file moved aside that cannot be deleted
+        // is not a failed restore: callers would skip their follow-up work and tell
+        // the user it failed. It would stop the next restore, though, so say which.
+        for (const s of done) {
+            if (s.moved && GLib.unlink(s.aside) !== 0) {
+                console.warn(`the-settings: restored, but could not delete ${s.aside}; delete it before the next restore`);
+            }
+        }
         return null;
     }
 
