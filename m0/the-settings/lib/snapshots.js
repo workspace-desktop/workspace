@@ -93,8 +93,18 @@ const renameFile = (from, to) => GLib.rename(from, to) === 0;
 // A symlinked dotfile (stow, chezmoi), $THESHELL_CONFIG or $THESHELL_THEME can put
 // the file outside ~/.config/theshell, so the message names no folder.
 const checkPermissions = (files) => (files.length > 1
-    ? 'Check the permissions of those files and the folders that hold them.'
-    : 'Check the permissions of the file and the folder that holds it.');
+    ? 'Check the permissions of those files and of the folders that hold them.'
+    : 'Check the permissions of that file and of the folder that holds it.');
+
+// The files a point lists as absent, which a restore removes. A point without the
+// list has none. A list that exists but cannot be read gives no answer (null):
+// restoring the other files without it would leave newer files beside them.
+const readAbsent = (dir) => {
+    const path = GLib.build_filenamev([dir, '.absent']);
+    if (!GLib.file_test(path, GLib.FileTest.EXISTS) && !GLib.file_test(path, GLib.FileTest.IS_SYMLINK)) return [];
+    const text = readFile(path);
+    return text === null ? null : text.split('\n').map((l) => l.trim()).filter(Boolean);
+};
 
 /**
  * Put a restore point back. `only` limits it to those files (a theme trial touched
@@ -108,8 +118,12 @@ const checkPermissions = (files) => (files.length > 1
  * an error string naming the files that failed, or null.
  */
 export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
-    const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
-        .split('\n').map((l) => l.trim()).filter(Boolean);
+    const absent = readAbsent(snap.dir);
+    if (absent === null) {
+        const list = GLib.build_filenamev([snap.dir, '.absent']);
+        return `Could not read ${list}, the list of files this restore point removes, so no file was changed. `
+            + checkPermissions([list]);
+    }
     const wanted = SNAP_FILES.filter((f) => !Array.isArray(only) || only.includes(f));
 
     // Every name this restore writes or moves to must be free first: a rename
@@ -234,14 +248,19 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
                 console.warn(`the-settings: restored, but could not delete ${s.aside}; delete it before the next restore`);
             }
         }
-        keepPoint();
+        // Removing only files that were already gone changed nothing, so the point
+        // just taken duplicates the current files and must not cost an older one.
+        if (done.every((s) => s.remove && !s.moved)) removeSnapshotDir(kept);
+        else keepPoint();
         return null;
     }
 
     // A replacement failed: put back what was already replaced, newest first.
     dropTemps();
-    const keptAbsent = (readFile(GLib.build_filenamev([kept, '.absent'])) || '')
-        .split('\n').map((l) => l.trim()).filter(Boolean);
+    // The point saved just now lists what did not exist before the restore. When
+    // that list cannot be read, those files are not in the point either, so below
+    // they count as not put back and the point is kept.
+    const keptAbsent = readAbsent(kept) || [];
     const notBack = [];
     for (const s of done.reverse()) {
         if (s.remove) {

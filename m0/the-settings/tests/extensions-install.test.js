@@ -66,13 +66,19 @@ const loop = new GLib.MainLoop(null, false);
                 if (`${e.message}`.includes('No extension registry is configured')) print('ok   fetchIndex without a registry says none is configured');
                 else { print(`FAIL fetchIndex without a registry: wrong error: ${e.message}`); fail = 1; }
             }
+            // extensions-install.test.sh points THESHELL_CONFIG into its temp dir.
+            // Run any other way, this check would write and then delete a real config.
             const cfg = GLib.getenv('THESHELL_CONFIG');
-            GLib.mkdir_with_parents(GLib.path_get_dirname(cfg), 0o755);
-            GLib.file_set_contents(cfg, JSON.stringify({ extensions: { registries: ['https://registry.example/index.json'] } }));
-            const set = registryUrls();
-            if (set.length === 1 && set[0] === 'https://registry.example/index.json') print('ok   a configured registry is used');
-            else { print(`FAIL configured registries: ${JSON.stringify(set)}`); fail = 1; }
-            GLib.unlink(cfg);
+            if (!cfg || !cfg.startsWith(`${dir}/`)) {
+                print('skip configured registry: THESHELL_CONFIG is not inside the test directory');
+            } else {
+                GLib.mkdir_with_parents(GLib.path_get_dirname(cfg), 0o755);
+                GLib.file_set_contents(cfg, JSON.stringify({ extensions: { registries: ['https://registry.example/index.json'] } }));
+                const set = registryUrls();
+                if (set.length === 1 && set[0] === 'https://registry.example/index.json') print('ok   a configured registry is used');
+                else { print(`FAIL configured registries: ${JSON.stringify(set)}`); fail = 1; }
+                GLib.unlink(cfg);
+            }
         }
 
         // A registry install names the uuid it expects; an archive holding a

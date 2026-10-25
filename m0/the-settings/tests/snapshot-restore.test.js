@@ -95,6 +95,23 @@ check('after a leftover aside file no live file changed', unchanged());
 check('the leftover aside file is untouched', GLib.file_test(`${displaysAside}/x`, GLib.FileTest.EXISTS));
 unblock(displaysAside);
 
+// The point's list of absent files cannot be read. Restoring the other three files
+// without it would leave the newer displays.json beside them, so nothing changes.
+// A directory stands in for the unreadable list, because root reads any file.
+const absentList = `${point}/.absent`;
+const [, absentBody] = GLib.file_get_contents(absentList);
+GLib.unlink(absentList);
+block(absentList);
+const namesBeforeAbsent = listSnapshots().map((p) => p.name).join(' ');
+err = applySnapshot(snap);
+check('an unreadable list of absent files stops the restore', typeof err === 'string' && err.includes(absentList));
+check('the error says the unreadable list changed nothing', err && err.includes('no file was changed'));
+check('an unreadable list of absent files takes no restore point', listSnapshots().map((p) => p.name).join(' ') === namesBeforeAbsent);
+check('after an unreadable list of absent files no live file changed', unchanged());
+unblock(absentList);
+GLib.file_set_contents(absentList, absentBody);
+changed();
+
 // One file cannot be written: theme.css links to a path below a regular file,
 // which no write gets through, even as root. Nothing changes.
 const notADir = `${dir}/not-a-dir`;
@@ -131,7 +148,7 @@ check('a replacement that went back leaves no new restore point', listSnapshots(
 while (listSnapshots().length < KEEP_SNAPSHOTS) takeSnapshot('manual');
 const oldestName = listSnapshots().at(-1).name;
 err = applySnapshot({ dir: listSnapshots()[0].dir }, null, { rename: failThemeRename });
-check('a restore that changed nothing at the limit keeps every older point',
+check('a restore rolled back at the limit keeps every older point',
     typeof err === 'string' && listSnapshots().length === KEEP_SNAPSHOTS
     && listSnapshots().some((p) => p.name === oldestName));
 check('nothing is left beside the live files after a rollback',
@@ -158,6 +175,14 @@ check('a limited restore that failed changed nothing', unchanged());
 unblock(themeTmp);
 err = applySnapshot(snap, ['theme.css']);
 check('a limited restore succeeds', err === null && read('theme.css') === 'theme 1' && read('config.json') === 'config 2');
+
+// A restore that only removes a file that is already gone changes nothing. It
+// succeeds, and the point it took is dropped again, so no older point is pruned.
+GLib.unlink(`${live}/displays.json`);
+const namesBeforeNoop = listSnapshots().map((p) => p.name).join(' ');
+err = applySnapshot(snap, ['displays.json']);
+check('removing a file that is already gone succeeds', err === null);
+check('removing a file that is already gone leaves the restore points as they were', listSnapshots().map((p) => p.name).join(' ') === namesBeforeNoop);
 
 // Putting a file back fails too: theme.css cannot be replaced, and config.json,
 // already replaced, cannot be put back. The error names config.json, and the
