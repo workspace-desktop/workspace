@@ -90,6 +90,12 @@ export function snapshotLabel(snap) {
 // which is the only way to reach the rollback once every name was checked free.
 const renameFile = (from, to) => GLib.rename(from, to) === 0;
 
+// A symlinked dotfile (stow, chezmoi), $THESHELL_CONFIG or $THESHELL_THEME can put
+// the file outside ~/.config/theshell, so the message names no folder.
+const checkPermissions = (files) => (files.length > 1
+    ? 'Check the permissions of those files and the folders that hold them.'
+    : 'Check the permissions of the file and the folder that holds it.');
+
 /**
  * Put a restore point back. `only` limits it to those files (a theme trial touched
  * theme.css alone, and a revert must not clobber what the bar or the compositor
@@ -102,6 +108,46 @@ const renameFile = (from, to) => GLib.rename(from, to) === 0;
  * an error string naming the files that failed, or null.
  */
 export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
+    const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
+        .split('\n').map((l) => l.trim()).filter(Boolean);
+    const wanted = SNAP_FILES.filter((f) => !Array.isArray(only) || only.includes(f));
+
+    // Every name this restore writes or moves to must be free first: a rename
+    // replaces whatever it finds, and a file left there by an earlier restore that
+    // was interrupted may be the only copy of what it held. This runs before the
+    // restore point below, so that retrying does not add points, and the pruning
+    // they trigger does not remove the one taken before the interrupted restore.
+    const taken = (path) => GLib.file_test(path, GLib.FileTest.EXISTS)
+        || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
+    const leftTmp = [];
+    const leftOld = [];
+    for (const f of wanted) {
+        if (absent.includes(f)) {
+            const dest = snapTarget(f);
+            if (taken(`${dest}.restore-old`)) leftOld.push(dest);
+        } else if (GLib.file_test(GLib.build_filenamev([snap.dir, f]), GLib.FileTest.EXISTS)) {
+            const tmp = `${resolveLink(snapTarget(f))}.restore-tmp`;
+            if (taken(tmp)) leftTmp.push(tmp);
+        }
+    }
+    if (leftTmp.length || leftOld.length) {
+        // A .restore-old file is the live file as it was, moved aside to be removed.
+        // When the live file is missing it is the only copy, so it must not be
+        // thrown away.
+        const lines = ['An earlier restore was interrupted, so no file was changed.'];
+        if (leftTmp.length) {
+            lines.push(`${leftTmp.join(', ')} ${leftTmp.length > 1 ? 'hold' : 'holds'} `
+                + 'unfinished new content and can be deleted.');
+        }
+        for (const dest of leftOld) {
+            lines.push(`${dest}.restore-old holds ${dest} as it was before that restore. `
+                + `If ${dest} is missing, rename ${dest}.restore-old back to ${dest}, otherwise delete it.`);
+        }
+        lines.push('Then try again. The restore point marked "replaced by a restore" from when '
+            + 'the interrupted restore started holds the arrangement from before it.');
+        return lines.join(' ');
+    }
+
     // Keep what is about to be replaced. Restoring the wrong point should not be the
     // step there is no way back from. The shell script does the same before it writes.
     // The point being restored is protected from the pruning that this new point
@@ -109,26 +155,15 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     // With nothing saved there is no way back from this restore, so it does not run.
     const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true });
     if (!kept) return 'The current arrangement could not be saved first, so nothing was restored.';
-    const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
-        .split('\n').map((l) => l.trim()).filter(Boolean);
 
     // Step 1: write every new file next to its target. Nothing live changes yet.
-    // Every name this restore writes or moves to must be free first: a rename
-    // replaces whatever it finds, and a file left there by an earlier restore that
-    // was interrupted may be the only copy of what it held.
-    const taken = (path) => GLib.file_test(path, GLib.FileTest.EXISTS)
-        || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
     const steps = [];
     const failed = [];
-    const inTheWay = [];
-    for (const f of SNAP_FILES) {
-        if (Array.isArray(only) && !only.includes(f)) continue;
+    for (const f of wanted) {
         if (absent.includes(f)) {
             // Absent when the point was taken: remove what was created since.
             const dest = snapTarget(f);
-            const aside = `${dest}.restore-old`;
-            if (taken(aside)) inTheWay.push(aside);
-            else steps.push({ f, remove: true, dest, aside });
+            steps.push({ f, remove: true, dest, aside: `${dest}.restore-old` });
             continue;
         }
         const src = GLib.build_filenamev([snap.dir, f]);
@@ -144,10 +179,6 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
             const dest = resolveLink(snapTarget(f));
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
             const tmp = `${dest}.restore-tmp`;
-            if (taken(tmp)) {
-                inTheWay.push(tmp);
-                continue;
-            }
             if (GLib.file_set_contents(tmp, body)) steps.push({ f, dest, tmp });
             else failed.push(f);
         } catch (err) {
@@ -158,14 +189,9 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     const dropTemps = () => {
         for (const s of steps) if (s.tmp) GLib.unlink(s.tmp);
     };
-    if (inTheWay.length) {
-        dropTemps();
-        return `An earlier restore left ${inTheWay.join(', ')} behind, so no file was changed. `
-            + `Move ${inTheWay.length > 1 ? 'them' : 'it'} out of the way and try again.`;
-    }
     if (failed.length) {
         dropTemps();
-        return `Could not restore ${failed.join(', ')}, so no file was changed. Check permissions on ~/.config/theshell.`;
+        return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
     }
     if (!steps.length) return 'This restore point holds none of the files to restore, so nothing was changed.';
 
@@ -223,7 +249,7 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
         return `Could not restore ${failed.join(', ')}, and putting back ${notBack.join(', ')} failed too. `
             + 'The arrangement from before the restore is the newest restore point.';
     }
-    return `Could not restore ${failed.join(', ')}, so no file was changed. Check permissions on ~/.config/theshell.`;
+    return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
 }
 
 /**

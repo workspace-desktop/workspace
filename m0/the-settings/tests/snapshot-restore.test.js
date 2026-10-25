@@ -1,7 +1,10 @@
 // Headless check that a restore point goes back all or nothing (lib/snapshots.js):
 // when one file cannot be written, or one replacement fails halfway, every live
 // file stays as it was and the error names the file that failed. A file that an
-// earlier restore left beside the live ones is never overwritten.
+// earlier restore left beside the live ones is never overwritten, and the error
+// says what each one holds. When putting a file back fails as well, the error names
+// it and the restore point taken first still holds the old content. A symlinked
+// dotfile stays a symlink, and its target gets the restored content.
 //
 //   dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
 import GLib from 'gi://GLib';
@@ -19,7 +22,7 @@ const dir = GLib.dir_make_tmp('theshell-snapshot-restore-XXXXXX');
 GLib.setenv('XDG_CONFIG_HOME', `${dir}/config`, true);
 GLib.setenv('XDG_STATE_HOME', `${dir}/state`, true);
 for (const v of ['THESHELL_CONFIG', 'THESHELL_THEME', 'THESHELL_DISPLAYS', 'THESHELL_WORKSPACES']) GLib.unsetenv(v);
-const { applySnapshot, snapTarget, takeSnapshot } = await import('../lib/snapshots.js');
+const { applySnapshot, listSnapshots, snapTarget, takeSnapshot } = await import('../lib/snapshots.js');
 
 const live = `${dir}/config/theshell`;
 GLib.mkdir_with_parents(live, 0o755);
@@ -66,9 +69,12 @@ const snap = { dir: point };
 changed();
 const themeTmp = `${live}/theme.css.restore-tmp`;
 block(themeTmp);
+const pointsBefore = listSnapshots().length;
 let err = applySnapshot(snap);
 check('a leftover temp file stops the restore', typeof err === 'string' && err.includes('earlier restore'));
 check('the error names the leftover', err && err.includes('theme.css.restore-tmp') && !err.includes('config.json'));
+check('the error says a leftover temp file can be deleted', err && err.includes('can be deleted'));
+check('a stopped restore takes no restore point', listSnapshots().length === pointsBefore);
 check('after a leftover temp file no live file changed', unchanged());
 check('the leftover temp file is untouched', GLib.file_test(`${themeTmp}/x`, GLib.FileTest.EXISTS));
 check('the written temp files are gone',
@@ -82,6 +88,9 @@ block(displaysAside);
 err = applySnapshot(snap);
 check('a leftover aside file stops the restore', typeof err === 'string' && err.includes('displays.json.restore-old'));
 check('the error says no file was changed', err && err.includes('no file was changed'));
+check('the error says how to put an aside file back',
+    err && err.includes(`rename ${displaysAside} back to ${live}/displays.json`) && !err.includes('can be deleted'));
+check('the error points to the restore point from before', err && err.includes('replaced by a restore'));
 check('after a leftover aside file no live file changed', unchanged());
 check('the leftover aside file is untouched', GLib.file_test(`${displaysAside}/x`, GLib.FileTest.EXISTS));
 unblock(displaysAside);
@@ -135,6 +144,47 @@ check('a limited restore that failed changed nothing', unchanged());
 unblock(themeTmp);
 err = applySnapshot(snap, ['theme.css']);
 check('a limited restore succeeds', err === null && read('theme.css') === 'theme 1' && read('config.json') === 'config 2');
+
+// Putting a file back fails too: theme.css cannot be replaced, and config.json,
+// already replaced, cannot be put back. The error names config.json, and the
+// restore point taken first still holds what config.json was.
+changed();
+const namesBefore = new Set(listSnapshots().map((p) => p.name));
+let themeFailed = false;
+const failThemeAndPutBack = (from, to) => {
+    if (to === `${live}/theme.css`) {
+        themeFailed = true;
+        return false;
+    }
+    if (themeFailed && to === `${live}/config.json`) return false;
+    return GLib.rename(from, to) === 0;
+};
+err = applySnapshot(snap, null, { rename: failThemeAndPutBack });
+check('a failed put-back is an error', typeof err === 'string' && err.includes('theme.css'));
+check('the error names the file that could not be put back', err && err.includes('putting back config.json failed'));
+const kept = listSnapshots().find((p) => !namesBefore.has(p.name));
+const keptConfig = kept && (() => {
+    const [, bytes] = GLib.file_get_contents(`${kept.dir}/config.json`);
+    return new TextDecoder().decode(bytes);
+})();
+check('the newest restore point is the one taken before the restore', kept && kept.reason === 'pre-restore'
+    && listSnapshots()[0].name === kept.name);
+check('that restore point holds the old config.json', keptConfig === 'config 2');
+check('the other files were put back', read('theme.css') === 'theme 2' && read('displays.json') === 'displays 2');
+
+// A symlinked dotfile (stow, chezmoi): the restore writes through the link.
+const elsewhere = `${dir}/dotfiles`;
+GLib.mkdir_with_parents(elsewhere, 0o755);
+GLib.file_set_contents(`${elsewhere}/theme.css`, 'theme 2');
+GLib.unlink(`${live}/theme.css`);
+Gio.File.new_for_path(`${live}/theme.css`).make_symbolic_link(`${elsewhere}/theme.css`, null);
+err = applySnapshot(snap);
+check('a restore through a symlink succeeds', err === null);
+check('theme.css is still a symlink', GLib.file_test(`${live}/theme.css`, GLib.FileTest.IS_SYMLINK));
+const [, themeBytes] = GLib.file_get_contents(`${elsewhere}/theme.css`);
+check('the symlink target holds the restored theme', new TextDecoder().decode(themeBytes) === 'theme 1');
+check('nothing is left beside the symlink target',
+    !GLib.file_test(`${elsewhere}/theme.css.restore-tmp`, GLib.FileTest.EXISTS));
 
 // Best-effort cleanup of the temp tree.
 const rmTree = (path) => {
