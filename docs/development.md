@@ -32,7 +32,7 @@ dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
-bash m0/the-settings/tests/extensions-install.test.sh
+dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 python3 m0/session/tests/install-update.test.py
 ```
