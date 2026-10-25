@@ -599,6 +599,11 @@ fn classify_sandbox(proc_dir: &Path, own_mount_ns: Option<&Path>) -> Option<Sand
     // compositor thread. bwrap always builds a Flatpak root on tmpfs, so the root is
     // only looked at when mountinfo, a procfs file, says it is tmpfs. tmpfs lives in
     // the kernel and answers at once.
+    //
+    // A bwrap that binds the host root over / (`--bind / /`) is not refused, even with
+    // a `/.flatpak-info` bound in. Flatpak never builds a root that way, and a client
+    // that can write the host's whole filesystem can already change the session's
+    // startup files, so hiding layer-shell from it protects nothing.
     let Ok(mountinfo) = read_capped(&proc_dir.join("mountinfo"), 1 << 20) else {
         return Some(Sandboxed::Unverifiable);
     };
@@ -892,6 +897,15 @@ mod tests {
             .cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/workspace-bar.service\n")
             .root_mount("btrfs");
         assert_eq!(private.classify(), None);
+
+        // bwrap with the host root bound over / and a planted .flatpak-info: not a
+        // Flatpak root, and the file is never looked at.
+        let host_bound = FakeProc::new("host-bound")
+            .ns("mnt:[4026532779]")
+            .cgroup("0::/user.slice/user-1000.slice/session-2.scope\n")
+            .root_mount("ext4")
+            .root_file(".flatpak-info");
+        assert_eq!(host_bound.classify(), None);
 
         // A root that isn't tmpfs is never walked, so a FUSE root can't stall the
         // compositor. The root here is a file: a lookup would fail as unverifiable.
