@@ -1,10 +1,50 @@
 # Runs on pull requests, integration branches, and release source commits.
 #
-# Runner: GitHub's hosted Ubuntu by default. Blacksmith only serves organisation
-# accounts, so this repository cannot use it while it lives under a personal account.
-# The label is read from a repository variable so that switching is one setting, not
-# a workflow edit: set CI_RUNNER to e.g. "blacksmith-4vcpu-ubuntu-2404" once the
-# repository moves into an organisation and Blacksmith is installed there.
+# Runner: the maintainer's self-hosted machine, which is also a desktop in daily use.
+# Every job runs in an Ubuntu 24.04 container, so tests do not see the host's Wayland
+# display, session bus, home directory or Rust toolchains. Each container gets a low
+# CPU weight (--cpu-shares=128), 16 GB of memory with no swap on top, and at most 8192
+# processes, so a build or a fork bomb in a build script leaves the desktop usable.
+# Containers also run with no-new-privileges, so a setuid program in the image
+# cannot give uid 65532 (below) root back.
+#
+# The runner mounts the host's Docker socket into every job container, and Docker
+# access is root on the host. Root in a job is therefore kept to the steps written
+# in this file: apt, the pinned actions, the toolchain install and the cargo-deny
+# download. Repository code and everything it builds (dependency build scripts, proc
+# macros, tests, cargo-deny and the cargo metadata call it makes) runs as uid 65532
+# with no supplementary groups. Each job that runs such code first checks that this
+# uid can write neither the socket nor the runner's command files (GITHUB_ENV,
+# GITHUB_PATH), which a later root step would read. On the host it owns only the
+# job's checkout and the cargo volumes below, so it cannot rewrite the runner's
+# cached actions or tools. Its HOME is /tmp inside the container. It can write the
+# checkout, where root runs git, so every job clears the work directory before its
+# checkout and again before the post-job steps. The rustup volume is written only by
+# root, so that code cannot replace a binary a later root step runs. The cargo
+# registry and build output it does write are kept apart: develop, preview, main and
+# tags share one set, each pull request gets its own, and any other ref gets a fresh
+# set per run. A build script in one pull request cannot leave files behind that
+# develop or another pull request then builds with. ci-volumes.yml removes the sets
+# of closed pull requests. Release builds share none of these volumes and keep their
+# cargo home inside the container.
+#
+# Dependabot's github-actions updates are skipped. Such a pull request changes a
+# `uses:` line, so the new version of the action would run as root on this desktop
+# before anyone has read it. Every job that can run for a pull request has an `if:`
+# that skips branches named dependabot/github_actions/*, and Dependabot only edits
+# `uses:` lines, so it cannot remove that condition. A skipped job counts as passed,
+# so the green check on such a pull request means nothing ran. After reading the
+# bump, run CI on its branch by hand with `gh workflow run ci.yml --ref <branch>`.
+#
+# This isolation holds only for code the pull request builds. A pull request can
+# also change this file, and its version is the one that runs, so it could run any
+# step as root. That is why the repository stays private with workflows from fork
+# pull requests turned off: only people with write access, and Dependabot, can open
+# a pull request that runs here. Before the repository goes public, these jobs must
+# move to a disposable machine that has no access to this desktop.
+#
+# The runner is on a home network whose DNS drops lookups now and then, so every
+# container retries each lookup five times and apt retries each download.
 name: CI
 
 on:
@@ -40,26 +80,78 @@ env:
   # two Cargo.toml files when raising it.
   RUST_TOOLCHAIN: "1.96.0"
 
+# Every job that runs repository code has a step named "Drop root for repository
+# code". It gives the checkout to uid 65532 and sets AS_RUNNER, the prefix that
+# later steps put in front of every command that runs repository code.
+
+# Container jobs would otherwise fall back to sh.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release-tools:
     name: release workflow tests
-    runs-on: ubuntu-24.04
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Python YAML parser for workflow command fixtures
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3 python3-yaml
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - name: Python YAML parser for workflow command fixtures
+      - name: Drop root for repository code
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
-      - run: /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
+      - run: $AS_RUNNER /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
 
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  # Reads only the event payload and checks out no code.
   pr-target:
     name: PR target
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     steps:
       - name: Check integration and promotion branches
@@ -83,44 +175,118 @@ jobs:
 
   core:
     name: the-core · test + clippy
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      volumes:
+        - ws-ci-toolchain-cargo:/github/home/.cargo
+        - ws-ci-toolchain-rustup:/github/home/.rustup
+        - ws-ci-registry-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}:/ci-cargo
+        - ws-ci-target-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}:/ci-target
+    env:
+      CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ inputs.source_sha || github.sha }}
-          persist-credentials: false
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
       - name: System libraries the compositor links
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config \
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev \
+            fonts-dejavu-core
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: m0/the-core
+      # The config watcher's tests also need this: they treat root-owned
+      # directories as trusted, so as root they fail.
+      - name: Drop root for repository code
+        run: |
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          chown "$owner" /ci-cargo /ci-target
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
       - name: Tests
         working-directory: m0/the-core
-        run: cargo test --locked
+        run: $AS_RUNNER cargo test --locked
 
       - name: Clippy
         working-directory: m0/the-core
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
+
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
 
   resolver:
     name: the-resolver · test + clippy
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      volumes:
+        - ws-ci-toolchain-cargo:/github/home/.cargo
+        - ws-ci-toolchain-rustup:/github/home/.rustup
+        - ws-ci-registry-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}:/ci-cargo
+        - ws-ci-target-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/preview' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'trusted' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}:/ci-target
+    env:
+      CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Tools rustup and the build need
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl git build-essential
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
@@ -131,43 +297,101 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: m0/the-resolver
+      - name: Drop root for repository code
+        run: |
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          chown "$owner" /ci-cargo /ci-target
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
       - name: Tests
         working-directory: m0/the-resolver
-        run: cargo test --locked
+        run: $AS_RUNNER cargo test --locked
 
       - name: Clippy
         working-directory: m0/the-resolver
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
+
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
 
   components:
     name: GJS components · headless tests
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 15
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: GJS and the GObject introspection data the tests import
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            ca-certificates git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-
-      - name: GJS and the GObject introspection data the tests import
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
+          # Its post-job step would run npm as root in the checkout.
+          package-manager-cache: false
+
+      - name: Drop root for repository code
+        run: |
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
       - name: Pure logic under node
         run: |
-          node m0/the-bar/tests/homes.test.js
-          node m0/the-bar/tests/items.test.js
-          node m0/the-bar/tests/surface.test.js
+          $AS_RUNNER node m0/the-bar/tests/homes.test.js
+          $AS_RUNNER node m0/the-bar/tests/items.test.js
+          $AS_RUNNER node m0/the-bar/tests/surface.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -175,16 +399,49 @@ jobs:
       # keep than two.
       - name: GJS modules on a private bus
         run: |
-          dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
-          dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
-          dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
-          dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
 
   install-package:
     name: Installer and nightly packaging fixtures
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      volumes:
+        - ws-ci-toolchain-cargo:/github/home/.cargo
+        - ws-ci-toolchain-rustup:/github/home/.rustup
     timeout-minutes: 10
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Fixture dependencies
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl python3 git zstd
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
@@ -194,33 +451,132 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Fixture dependencies
+      - name: Drop root for repository code
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3 git zstd
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
       - name: Isolated installer and packaging tests
-        run: python3 m0/session/tests/install-update.test.py
+        run: $AS_RUNNER python3 m0/session/tests/install-update.test.py
 
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+  # cargo-deny calls cargo metadata, which reads the repository's cargo configuration
+  # and toolchain files, so it runs as uid 65532 like the rest of the repository code.
+  # Its cargo home, where it fetches crates and the advisory database, is inside the
+  # container and goes away with it.
   deny:
     name: cargo-deny · ${{ matrix.crate }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Skips Dependabot's action updates; see the header.
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      volumes:
+        - ws-ci-toolchain-cargo:/github/home/.cargo
+        - ws-ci-toolchain-rustup:/github/home/.rustup
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         crate: [the-core, the-resolver]
     steps:
+      # Repository code from an earlier job may have written here, and the checkout
+      # below runs git in this directory as root.
+      - name: Start from an empty work directory
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+
+      - name: Tools rustup and the checkout need
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl git
+          # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # The same release cargo-deny-action 2 installs, checked against the sha256
+      # published next to it on the release page.
+      - name: cargo-deny
+        env:
+          DENY_VERSION: 0.20.2
+          DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          name="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 -o "$dir/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$name.tar.gz"
+          echo "$DENY_SHA256  $dir/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/$name.tar.gz" -C "$dir"
+          install -m 755 "$dir/$name/cargo-deny" /usr/local/bin/cargo-deny
+          rm -rf "$dir"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Drop root for repository code
+        run: |
+          owner=65532:65532
+          # dbus-daemon, and anything else that asks, needs a passwd entry for it.
+          groupadd --gid 65532 ci
+          useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
+          # The runner creates its command files as the host user, mode 644. Stop if
+          # that ever changes and repository code could write them.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
+            echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+          install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home
+          echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/cargo-home" >> "$GITHUB_ENV"
+
       # Advisories, licences, duplicate/wildcard bans and registry sources, against
       # the allow list in deny.toml at the repository root.
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
-        with:
-          rust-version: ${{ env.RUST_TOOLCHAIN }}
-          manifest-path: m0/${{ matrix.crate }}/Cargo.toml
-          arguments: --config deny.toml
-          command: check
+      - name: cargo deny check
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: $AS_RUNNER cargo deny --log-level warn --manifest-path "m0/$CRATE/Cargo.toml" --config deny.toml check
+
+      # Post-job steps run git as root in this directory. A build script or test can
+      # leave a detached process behind, so stop every uid 65532 process, give the
+      # directory back to root, and only then empty it.
+      - name: Stop repository code and remove the checkout
+        if: always()
+        run: |
+          for _ in 1 2 3; do
+            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
+          done
+          chown -R 0:0 "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
