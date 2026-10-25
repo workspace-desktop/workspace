@@ -396,19 +396,18 @@ config writer), and a hand-edited file is picked up at the next boot/hotplug.
 "extensions": {
   "registries": [
     "https://example-distro.org/workspace/index.json",
-    "https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json"
+    "https://example.org/team-extensions/index.json"
   ]
 }
 ```
 
 - `registries`: the extension index URLs the Settings page and `workspace-ext`
-  consult, in priority order (the first registry to offer a uuid wins). Unset →
-  the project registry alone. Set → exactly this list: a distribution that wants
-  the project registry as a fallback lists it last, as above; one that wants
-  only its own leaves it out. `$THESHELL_EXTENSION_INDEX` is a dev
-  override consulted first; with no `registries` configured it is the ONLY
-  registry (the project registry is not appended behind it). The index format
-  is docs/extension-registry.md.
+  consult, in priority order (the first registry to offer a uuid wins). The
+  project does not run a registry yet, so there is no default. Unset or empty
+  means no registry, and the Extensions page hides its Browse button.
+  Installing from a file or a folder works either way.
+  `$THESHELL_EXTENSION_INDEX` is a dev override consulted before this list.
+  The index format is docs/extension-registry.md.
 
 ## Layout (`layout`): workspace strip
 

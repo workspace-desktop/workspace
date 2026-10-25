@@ -356,7 +356,7 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            ca-certificates git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus
+            ca-certificates git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus libarchive-tools
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -402,6 +402,8 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
+          $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 
       # Post-job steps run git as root in this directory. A build script or test can

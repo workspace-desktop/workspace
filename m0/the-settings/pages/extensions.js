@@ -589,14 +589,13 @@ async function installFolder(srcPath) {
 
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
 const MAX_INDEX_ENTRIES = 5000;
-const DEFAULT_INDEX =
-    'https://raw.githubusercontent.com/SilasVogt/workspace-extensions/main/index.json';
 
 // The index URLs consulted, in order: `$THESHELL_EXTENSION_INDEX` first when set
-// (a dev override), then `extensions.registries` from config.json — how a distro
-// or a team points the shell at THEIR extension set alongside (or instead of)
-// the project's — falling back to the project registry. First registry to offer
-// a uuid wins, so the order is a priority.
+// (a dev override), then `extensions.registries` from config.json, which is how a
+// distro or a team points the shell at their extension set. The project has no
+// registry of its own yet, so with neither set the list is empty and the Browse
+// button stays hidden. First registry to offer a uuid wins, so the order is a
+// priority.
 export function registryUrls() {
     const urls = [];
     const env = GLib.getenv('THESHELL_EXTENSION_INDEX');
@@ -611,13 +610,8 @@ export function registryUrls() {
         const sys = defaultConfig();
         list = sys && typeof sys === 'object' ? sys.extensions?.registries : null;
     }
-    // A configured list is exactly the list, even when it is empty: an
-    // administrator who wrote `"registries": []` wants no registry, not the
-    // project's (review). Only an ABSENT setting falls back to it.
     if (Array.isArray(list)) {
         for (const u of list) if (typeof u === 'string' && u) urls.push(u);
-    } else if (!urls.length) {
-        urls.push(DEFAULT_INDEX);
     }
     return [...new Set(urls)];
 }
@@ -650,7 +644,11 @@ export async function fetchIndex() {
     const seen = new Set();
     const errors = [];
     let reachable = 0;
-    for (const url of registryUrls()) {
+    const urls = registryUrls();
+    if (!urls.length) {
+        throw new Error('No extension registry is configured. Add one under extensions.registries in config.json.');
+    }
+    for (const url of urls) {
         // The INDEX must be as trustworthy as the downloads it points at: it
         // carries the url AND the checksum, so a plain-http index hands both to
         // whoever owns the network. Same rule as installFromRegistry — https,
@@ -1006,7 +1004,9 @@ function build(ctx) {
     docs.connect('clicked', () => openFolder(GLib.build_filenamev([ROOT, 'the-bar', 'EXTENSIONS.md'])));
     bar.append(install);
     bar.append(installDir);
-    bar.append(browse);
+    // Nothing to browse without a registry; installing from a file or a folder
+    // and managing what is installed work the same either way.
+    if (registryUrls().length) bar.append(browse);
     bar.append(newBtn);
     bar.append(docs);
     box.append(bar);

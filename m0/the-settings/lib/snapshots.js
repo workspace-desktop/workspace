@@ -86,49 +86,211 @@ export function snapshotLabel(snap) {
     return why ? `${when}, ${why}` : when;
 }
 
-/** Copy a snapshot's files back over the live config. Returns an error string or null. */
+// The rename applySnapshot uses. Tests pass their own to make one replacement fail,
+// which is the only way to reach the rollback once every name was checked free.
+const renameFile = (from, to) => GLib.rename(from, to) === 0;
+
+// A symlinked dotfile (stow, chezmoi), $THESHELL_CONFIG or $THESHELL_THEME can put
+// the file outside ~/.config/theshell, so the message names no folder.
+const checkPermissions = (files) => (files.length > 1
+    ? 'Check the permissions of those files and of the folders that hold them.'
+    : 'Check the permissions of that file and of the folder that holds it.');
+
+// The files a point lists as absent, which a restore removes. A point without the
+// list has none. A list that exists but cannot be read gives no answer (null):
+// restoring the other files without it would leave newer files beside them.
+const readAbsent = (dir) => {
+    const path = GLib.build_filenamev([dir, '.absent']);
+    if (!GLib.file_test(path, GLib.FileTest.EXISTS) && !GLib.file_test(path, GLib.FileTest.IS_SYMLINK)) return [];
+    const text = readFile(path);
+    return text === null ? null : text.split('\n').map((l) => l.trim()).filter(Boolean);
+};
+
 /**
  * Put a restore point back. `only` limits it to those files (a theme trial touched
  * theme.css alone, and a revert must not clobber what the bar or the compositor
  * wrote to config.json meanwhile); null restores every file the point holds.
+ *
+ * All or nothing: a half-restored arrangement (the old bars with the new displays)
+ * is a state nobody chose. Every new file is written beside its target first, and
+ * only once all of them are written do they replace the live files. When a
+ * replacement fails, the files already replaced go back to what they were. Returns
+ * an error string naming the files that failed, or null.
  */
-export function applySnapshot(snap, only = null) {
+export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
+    const absent = readAbsent(snap.dir);
+    if (absent === null) {
+        const list = GLib.build_filenamev([snap.dir, '.absent']);
+        return `Could not read ${list}, the list of files this restore point removes, so no file was changed. `
+            + checkPermissions([list]);
+    }
+    const wanted = SNAP_FILES.filter((f) => !Array.isArray(only) || only.includes(f));
+
+    // Every name this restore writes or moves to must be free first: a rename
+    // replaces whatever it finds, and a file left there by an earlier restore that
+    // was interrupted may be the only copy of what it held. This runs before the
+    // restore point below, so that retrying does not add points, and the pruning
+    // they trigger does not remove the one taken before the interrupted restore.
+    const taken = (path) => GLib.file_test(path, GLib.FileTest.EXISTS)
+        || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
+    const leftTmp = [];
+    const leftOld = [];
+    for (const f of wanted) {
+        if (absent.includes(f)) {
+            const dest = snapTarget(f);
+            if (taken(`${dest}.restore-old`)) leftOld.push(dest);
+        } else if (GLib.file_test(GLib.build_filenamev([snap.dir, f]), GLib.FileTest.EXISTS)) {
+            const tmp = `${resolveLink(snapTarget(f))}.restore-tmp`;
+            if (taken(tmp)) leftTmp.push(tmp);
+        }
+    }
+    if (leftTmp.length || leftOld.length) {
+        // A .restore-old file is the live file as it was, moved aside to be removed.
+        // When the live file is missing it is the only copy, so it must not be
+        // thrown away.
+        const lines = ['An earlier restore was interrupted, so no file was changed.'];
+        if (leftTmp.length) {
+            lines.push(`${leftTmp.join(', ')} ${leftTmp.length > 1 ? 'hold' : 'holds'} `
+                + 'unfinished new content and can be deleted.');
+        }
+        for (const dest of leftOld) {
+            lines.push(`${dest}.restore-old holds ${dest} as it was before that restore. `
+                + 'Delete it to continue. If you need that file and '
+                + `${dest} is missing, rename ${dest}.restore-old back to ${dest} instead.`);
+        }
+        lines.push('Then try again. The restore point marked "replaced by a restore" from when '
+            + 'the interrupted restore started holds the arrangement from before it.');
+        return lines.join(' ');
+    }
+
     // Keep what is about to be replaced. Restoring the wrong point should not be the
     // step there is no way back from. The shell script does the same before it writes.
     // The point being restored is protected from the pruning that this new point
     // triggers: at the limit it would be the oldest, and gone before it was read.
     // With nothing saved there is no way back from this restore, so it does not run.
-    const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true });
+    // Taken without pruning: a restore that changes nothing drops this point again,
+    // and must not cost an older one. Pruning waits for an outcome that keeps it.
+    const kept = takeSnapshot('pre-restore', { protect: snap.dir, allowEmpty: true, prune: false });
+    const keepPoint = () => pruneSnapshots([kept, snap.dir]);
     if (!kept) return 'The current arrangement could not be saved first, so nothing was restored.';
-    let restored = 0;
-    const absent = (readFile(GLib.build_filenamev([snap.dir, '.absent'])) || '')
-        .split('\n').map((l) => l.trim()).filter(Boolean);
-    for (const f of SNAP_FILES) {
-        if (Array.isArray(only) && !only.includes(f)) continue;
-        const src = GLib.build_filenamev([snap.dir, f]);
+
+    // Step 1: write every new file next to its target. Nothing live changes yet.
+    const steps = [];
+    const failed = [];
+    for (const f of wanted) {
         if (absent.includes(f)) {
             // Absent when the point was taken: remove what was created since.
             const dest = snapTarget(f);
-            if (!GLib.file_test(dest, GLib.FileTest.EXISTS) || GLib.unlink(dest) === 0) restored += 1;
+            steps.push({ f, remove: true, dest, aside: `${dest}.restore-old` });
             continue;
         }
+        const src = GLib.build_filenamev([snap.dir, f]);
         if (!GLib.file_test(src, GLib.FileTest.EXISTS)) continue;
         const body = readFile(src);
-        if (body === null) continue;
+        if (body === null) {
+            failed.push(f);
+            continue;
+        }
         try {
             // Write through a symlinked dotfile (stow, chezmoi) rather than replacing
             // the link, the way the shell's `cp -p` does.
             const dest = resolveLink(snapTarget(f));
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
             const tmp = `${dest}.restore-tmp`;
-            if (!GLib.file_set_contents(tmp, body)) continue;
-            if (GLib.rename(tmp, dest) === 0) restored += 1;
-            else GLib.unlink(tmp);
+            if (GLib.file_set_contents(tmp, body)) steps.push({ f, dest, tmp });
+            else failed.push(f);
         } catch (err) {
-            logError(err, `the-settings: could not restore ${f}`);
+            logError(err, `the-settings: could not write ${f} for the restore`);
+            failed.push(f);
         }
     }
-    return restored ? null : 'Nothing could be restored. Check permissions on ~/.config/theshell.';
+    const dropTemps = () => {
+        for (const s of steps) if (s.tmp) GLib.unlink(s.tmp);
+    };
+    // Nothing live changed on these two paths, so the point just taken only
+    // duplicates the current files. Dropping it keeps repeated attempts from
+    // pruning older points (trialApply does the same with an unused point).
+    if (failed.length) {
+        dropTemps();
+        removeSnapshotDir(kept);
+        return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
+    }
+    if (!steps.length) {
+        removeSnapshotDir(kept);
+        return 'This restore point holds none of the files to restore, so nothing was changed.';
+    }
+
+    // Step 2: replace the live files. A file to remove is moved aside rather than
+    // deleted, so that a later failure can move it back exactly as it was.
+    const done = [];
+    for (const s of steps) {
+        let ok = true;
+        if (s.remove) {
+            if (GLib.file_test(s.dest, GLib.FileTest.EXISTS)) {
+                ok = rename(s.dest, s.aside);
+                s.moved = ok;
+            }
+        } else {
+            ok = rename(s.tmp, s.dest);
+        }
+        if (!ok) {
+            failed.push(s.f);
+            break;
+        }
+        done.push(s);
+    }
+    if (!failed.length) {
+        // The restore itself succeeded, so a file moved aside that cannot be deleted
+        // is not a failed restore: callers would skip their follow-up work and tell
+        // the user it failed. It would stop the next restore, though, so say which.
+        for (const s of done) {
+            if (s.moved && GLib.unlink(s.aside) !== 0) {
+                console.warn(`the-settings: restored, but could not delete ${s.aside}; delete it before the next restore`);
+            }
+        }
+        // Removing only files that were already gone changed nothing, so the point
+        // just taken duplicates the current files and must not cost an older one.
+        if (done.every((s) => s.remove && !s.moved)) removeSnapshotDir(kept);
+        else keepPoint();
+        return null;
+    }
+
+    // A replacement failed: put back what was already replaced, newest first.
+    dropTemps();
+    // The point saved just now lists what did not exist before the restore. When
+    // that list cannot be read, those files are not in the point either, so below
+    // they count as not put back and the point is kept.
+    const keptAbsent = readAbsent(kept) || [];
+    const notBack = [];
+    for (const s of done.reverse()) {
+        if (s.remove) {
+            if (s.moved && !rename(s.aside, s.dest)) notBack.push(s.f);
+            continue;
+        }
+        // The point saved just now holds the file as it was, or lists it as absent.
+        try {
+            if (keptAbsent.includes(s.f)) {
+                if (GLib.unlink(s.dest) !== 0) notBack.push(s.f);
+                continue;
+            }
+            const old = readFile(GLib.build_filenamev([kept, s.f]));
+            if (old === null || !GLib.file_set_contents(s.tmp, old) || !rename(s.tmp, s.dest)) {
+                GLib.unlink(s.tmp);
+                notBack.push(s.f);
+            }
+        } catch (err) {
+            logError(err, `the-settings: could not put back ${s.f}`);
+            notBack.push(s.f);
+        }
+    }
+    if (notBack.length) {
+        keepPoint();
+        return `Could not restore ${failed.join(', ')}, and putting back ${notBack.join(', ')} failed too. `
+            + 'The arrangement from before the restore is the newest restore point.';
+    }
+    // Everything went back, so no live file changed and the point is not needed.
+    removeSnapshotDir(kept);
+    return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
 }
 
 /**
@@ -137,7 +299,7 @@ export function applySnapshot(snap, only = null) {
  * `allowEmpty` keeps a point even when none of the four files exists: a trial on a
  * fresh setup needs one, so that reverting takes the created files away again.
  */
-export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}) {
+export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune = true } = {}) {
     const now = GLib.DateTime.new_now_utc();
     const stamp = `${now.format('%Y%m%d-%H%M%S')}-${reason}`;
     let copied = 0;
@@ -208,7 +370,7 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false } = {}
             removeSnapshotDir(dir);
             return null;
         }
-        pruneSnapshots([dir, protect].filter(Boolean));
+        if (prune) pruneSnapshots([dir, protect].filter(Boolean));
         GLib.file_set_contents(GLib.build_filenamev([dir, '.reason']), `${reason}\n`);
         return dir;
     } catch (err) {

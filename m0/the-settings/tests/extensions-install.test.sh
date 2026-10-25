@@ -51,6 +51,9 @@ mkdir -p "$U"
 printf '{ "uuid": "user-only@example", "name": "Root test", "api-version": 1 }' > "$U/metadata.json"
 echo "export function enable() {}" > "$U/extension.js"
 ln -s "$T/data" "$T/data-alias"
+# No config of the user's is read either: the registry list must come out empty.
+unset THESHELL_EXTENSION_INDEX
 THESHELL_ROOT="$T/shell" XDG_DATA_HOME="$T/data" \
+    XDG_CONFIG_HOME="$T/config" THESHELL_CONFIG="$T/config/theshell/config.json" \
     THESHELL_EXTENSION_ROOTS="$T/extra:$T/loose:$T/data/theshell/bar/extensions:$T/data-alias/theshell/bar/extensions/" \
     gjs -m "$HERE/extensions-install.test.js" "$T"

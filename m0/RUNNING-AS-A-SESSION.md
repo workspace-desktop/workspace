@@ -8,8 +8,8 @@ All commands below start at the repository root unless stated otherwise.
 
 ## Dependencies
 
-The two Rust manifests declare Rust 1.88; CI uses Rust 1.96.0 and the committed
-lockfiles. Building the compositor also needs a C toolchain, pkg-config, and
+The compositor declares Rust 1.89 and the resolver Rust 1.88; CI uses Rust 1.96.0
+and the committed lockfiles. Building the compositor also needs a C toolchain, pkg-config, and
 Wayland, xkbcommon, Pixman, DRM, GBM, libinput, libseat, and udev development files.
 The [CI workflow](../.github/workflows/ci.yml) records the Ubuntu build packages.
 

@@ -7,6 +7,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import {
     listArchive, installZip, registryUrlAllowed, registryMayInstall, registryRefusal, installFromRegistry,
+    registryUrls, fetchIndex,
 } from '../pages/extensions.js';
 
 const dir = ARGV[0];
@@ -49,6 +50,36 @@ const loop = new GLib.MainLoop(null, false);
             else { print(`FAIL registry url ${url}: got ${got}, want ${want}`); fail = 1; }
         }
         await expectRejected('too many members', `${dir}/many.zip`, 'members');
+
+        // There is no default registry: with none configured nothing is fetched
+        // and the Browse button stays hidden. A configured one is used as is.
+        if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
+            print('skip registry default: /etc/xdg/theshell/config.json exists on this machine');
+        } else {
+            const urls = registryUrls();
+            if (urls.length === 0) print('ok   no registry is configured by default');
+            else { print(`FAIL default registries: ${JSON.stringify(urls)}`); fail = 1; }
+            try {
+                await fetchIndex();
+                print('FAIL fetchIndex without a registry: resolved'); fail = 1;
+            } catch (e) {
+                if (`${e.message}`.includes('No extension registry is configured')) print('ok   fetchIndex without a registry says none is configured');
+                else { print(`FAIL fetchIndex without a registry: wrong error: ${e.message}`); fail = 1; }
+            }
+            // extensions-install.test.sh points THESHELL_CONFIG into its temp dir.
+            // Run any other way, this check would write and then delete a real config.
+            const cfg = GLib.getenv('THESHELL_CONFIG');
+            if (!cfg || !cfg.startsWith(`${dir}/`)) {
+                print('skip configured registry: THESHELL_CONFIG is not inside the test directory');
+            } else {
+                GLib.mkdir_with_parents(GLib.path_get_dirname(cfg), 0o755);
+                GLib.file_set_contents(cfg, JSON.stringify({ extensions: { registries: ['https://registry.example/index.json'] } }));
+                const set = registryUrls();
+                if (set.length === 1 && set[0] === 'https://registry.example/index.json') print('ok   a configured registry is used');
+                else { print(`FAIL configured registries: ${JSON.stringify(set)}`); fail = 1; }
+                GLib.unlink(cfg);
+            }
+        }
 
         // A registry install names the uuid it expects; an archive holding a
         // different one installs nothing, under either name.

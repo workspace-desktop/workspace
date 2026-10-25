@@ -1,8 +1,9 @@
 # Development
 
 Install the [dependencies](../m0/RUNNING-AS-A-SESSION.md#dependencies) first.
-Run the commands below from the repository root. The manifests declare Rust 1.88;
-CI currently uses Rust 1.96.0. Use CI's toolchain when reproducing its Clippy results.
+Run the commands below from the repository root. The compositor declares Rust 1.89
+and the resolver Rust 1.88; CI currently uses Rust 1.96.0. Use CI's toolchain when
+reproducing its Clippy results.
 
 ## Rust
 
@@ -30,6 +31,8 @@ node m0/the-bar/tests/homes.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
 dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
+dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
+dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
 python3 m0/session/tests/install-update.test.py
 ```
@@ -49,7 +52,6 @@ dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
 dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
 bash m0/the-notifications/tests/authz.test.sh
 bash m0/the-notifications/tests/daemon.test.sh
-bash m0/the-settings/tests/extensions-install.test.sh
 bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh

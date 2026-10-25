@@ -4,7 +4,8 @@ version = "0.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/SilasVogt/Workspace"
-# Matches the-core, so one toolchain builds the whole shell.
+# Its locked dependencies build on 1.88. the-core needs 1.89, so 1.89 is the
+# toolchain that builds the whole shell.
 rust-version = "1.88"
 publish = false
 
