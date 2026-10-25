@@ -5,6 +5,8 @@
 # display, session bus, home directory or Rust toolchains. Each container gets a low
 # CPU weight (--cpu-shares=128), 16 GB of memory with no swap on top, and at most 8192
 # processes, so a build or a fork bomb in a build script leaves the desktop usable.
+# Containers also run with no-new-privileges, so a setuid program in the image
+# cannot give uid 65532 (below) root back.
 #
 # The runner mounts the host's Docker socket into every job container, and Docker
 # access is root on the host. Root in a job is therefore kept to the steps written
@@ -95,7 +97,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     steps:
       # Repository code from an earlier job may have written here, and the checkout
@@ -149,7 +151,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     steps:
       - name: Check integration and promotion branches
@@ -178,7 +180,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup
@@ -263,7 +265,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup
@@ -342,7 +344,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 15
     steps:
       # Repository code from an earlier job may have written here, and the checkout
@@ -422,7 +424,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup
@@ -493,7 +495,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
       volumes:
         - ws-ci-toolchain-cargo:/github/home/.cargo
         - ws-ci-toolchain-rustup:/github/home/.rustup

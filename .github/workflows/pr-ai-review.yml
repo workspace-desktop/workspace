@@ -16,6 +16,8 @@
 # the GitHub API as data. The pull request's tree is checked out only for Codex to
 # read. Codex runs it as codex-review in a read-only sandbox, where the model's shell
 # could still run a file from it, but without root, the Docker socket or the secrets.
+# The review script itself comes from the base branch and runs as root; if that
+# copy predates codex-review (CODEX_RUN_AS), the Codex review refuses to start.
 #
 # That does not cover this file. A pull request from a branch of this repository can
 # change this workflow, and its version is the one that runs, with the secrets. The
@@ -50,7 +52,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=4g --memory-swap=4g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=4g --memory-swap=4g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -158,6 +160,13 @@ jobs:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
           set -eu
+          # The review script comes from the pull request's base branch and runs as
+          # root. A base whose ai-review.mjs predates CODEX_RUN_AS would start the CLI
+          # as root next to the Docker socket, so the review stops here instead.
+          if ! grep -q CODEX_RUN_AS .github/scripts/ai-review.mjs; then
+            echo "::error::the base branch's ai-review.mjs would run Codex as root; it needs the version from develop first"
+            exit 1
+          fi
           for v in $(printf '%s' "$CODEX_AUTH_JSON" | jq -r '[.. | strings | select(length > 20)] | .[]'); do
             echo "::add-mask::$v"
           done

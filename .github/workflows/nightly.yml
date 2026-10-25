@@ -45,7 +45,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -117,7 +117,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 90
     steps:
       # Repository code from an earlier job may have written here, and the checkout
@@ -227,7 +227,7 @@ jobs:
     runs-on: self-hosted
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --dns-opt attempts:5
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 10
     permissions:
       contents: write
