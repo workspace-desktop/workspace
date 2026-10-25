@@ -101,8 +101,10 @@ const notADir = `${dir}/not-a-dir`;
 GLib.file_set_contents(notADir, 'x');
 GLib.unlink(`${live}/theme.css`);
 Gio.File.new_for_path(`${live}/theme.css`).make_symbolic_link(`${notADir}/theme.css`, null);
+const pointsBeforeWrite = listSnapshots().length;
 err = applySnapshot(snap);
 check('a write failure is an error', typeof err === 'string' && err.includes('theme.css'));
+check('a write failure leaves no new restore point', listSnapshots().length === pointsBeforeWrite);
 check('the error names only the file that failed', err && !err.includes('config.json'));
 check('after a write failure no live file changed', read('config.json') === 'config 2'
     && read('displays.json') === 'displays 2' && read('workspaces.json') === 'workspaces 2');

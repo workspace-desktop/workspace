@@ -141,7 +141,8 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
         }
         for (const dest of leftOld) {
             lines.push(`${dest}.restore-old holds ${dest} as it was before that restore. `
-                + `If ${dest} is missing, rename ${dest}.restore-old back to ${dest}, otherwise delete it.`);
+                + 'Delete it to continue. If you need that file and '
+                + `${dest} is missing, rename ${dest}.restore-old back to ${dest} instead.`);
         }
         lines.push('Then try again. The restore point marked "replaced by a restore" from when '
             + 'the interrupted restore started holds the arrangement from before it.');
@@ -189,11 +190,18 @@ export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     const dropTemps = () => {
         for (const s of steps) if (s.tmp) GLib.unlink(s.tmp);
     };
+    // Nothing live changed on these two paths, so the point just taken only
+    // duplicates the current files. Dropping it keeps repeated attempts from
+    // pruning older points (trialApply does the same with an unused point).
     if (failed.length) {
         dropTemps();
+        removeSnapshotDir(kept);
         return `Could not restore ${failed.join(', ')}, so no file was changed. ${checkPermissions(failed)}`;
     }
-    if (!steps.length) return 'This restore point holds none of the files to restore, so nothing was changed.';
+    if (!steps.length) {
+        removeSnapshotDir(kept);
+        return 'This restore point holds none of the files to restore, so nothing was changed.';
+    }
 
     // Step 2: replace the live files. A file to remove is moved aside rather than
     // deleted, so that a later failure can move it back exactly as it was.
