@@ -65,16 +65,35 @@ mkdir -p "$PREFIX" "$UNIT_DIR" "$DATA_DIR"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 (umask 077 && mkdir -p "$STATE_DIR")
 chmod 0700 "$STATE_DIR" || echo "    NOTE: could not make $STATE_DIR private (chmod 0700)" >&2
-install -m755 "$CORE_BIN" "$PREFIX/the-core"
-install -m755 "$HERE/session/lib/run-gjs.sh" "$PREFIX/run-gjs.sh"
-install -m755 "$HERE/session/lib/crash-marker.sh" "$PREFIX/crash-marker.sh"
-install -m755 "$HERE/session/lib/recover-components.sh" "$PREFIX/recover-components.sh"
-install -m755 "$HERE/session/lib/x11-bridge.sh" "$PREFIX/x11-bridge.sh"
-# Configuration snapshots and the way back to one. The session wrapper sources the
-# first; the second is the hand tool, and it has to work from a TTY when the desktop
-# will not start — which is the only time it really matters.
-install -m755 "$HERE/session/lib/snapshot.sh" "$PREFIX/snapshot.sh"
-install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
+# The version the About page shows. A release archive carries its own m0/BUILD-INFO;
+# a checkout gets one in the same format from git, and a plain `git archive` gets its
+# commit. Git only from the checkout's own repository: a home directory kept in git
+# must not lend the shell its commit.
+# This run's scratch and backup names carry its PID and a random part. The PID alone
+# is not enough: a run killed earlier may have had the same PID, and its backups must
+# not look like this run's.
+RUN_ID=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || RUN_ID=
+[ -n "$RUN_ID" ] || RUN_ID="$RANDOM$RANDOM$RANDOM"
+RUN_ID="$$-$RUN_ID"
+BUILD_INFO="$PREFIX/.BUILD-INFO.src.$RUN_ID"
+# The payload: the compositor, its helper scripts, and the GJS component trees with
+# the shared config/theme. All of it is staged first and published only once every
+# copy succeeded. A failed or interrupted install puts back what it already swapped,
+# so the previous payload stays whole instead of half old and half new.
+#   name in $PREFIX|source|mode (files only; an empty mode means a directory)
+PAYLOAD=(
+    "the-core|$CORE_BIN|755"
+    "run-gjs.sh|$HERE/session/lib/run-gjs.sh|755"
+    "crash-marker.sh|$HERE/session/lib/crash-marker.sh|755"
+    "recover-components.sh|$HERE/session/lib/recover-components.sh|755"
+    "x11-bridge.sh|$HERE/session/lib/x11-bridge.sh|755"
+    # Configuration snapshots and the way back to one. The session wrapper sources the
+    # first; the second is the hand tool, and it has to work from a TTY when the desktop
+    # will not start — which is the only time it really matters.
+    "snapshot.sh|$HERE/session/lib/snapshot.sh|755"
+    "workspace-restore|$HERE/session/workspace-restore.sh|755"
+    "BUILD-INFO|$BUILD_INFO|644"
+)
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
@@ -85,25 +104,226 @@ install -m755 "$HERE/session/workspace-restore.sh" "$PREFIX/workspace-restore"
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
          the-placeholder config tools; do
-    # Per-process names as well as the lock: the lock covers concurrent runs of THIS
-    # script, and a stale `.the-bar.new` left by a run that was killed mid-copy would
-    # otherwise be adopted as if it were ours.
-    stage="$PREFIX/.$d.new.$$"
-    old="$PREFIX/.$d.old.$$"
-    rm -rf "$stage" "$old"
-    cp -a "$HERE/$d" "$stage"
-    if [ -e "$PREFIX/$d" ]; then
-        mv "$PREFIX/$d" "$old"
-    fi
-    if ! mv "$stage" "$PREFIX/$d"; then
-        # Publishing failed with the old tree already moved aside: put it back rather
-        # than leave the component with no files at all.
-        echo "install: publishing $d failed; restoring the previous copy" >&2
-        [ -e "$old" ] && mv "$old" "$PREFIX/$d"
+    PAYLOAD+=("$d|$HERE/$d|")
+done
+# Splits one PAYLOAD entry into name, src, mode, stage and old. Per-run names as well
+# as the lock: the lock covers concurrent runs of THIS script, and a stale
+# `.the-bar.new` left by a run that was killed mid-copy would otherwise be adopted as
+# if it were ours.
+payload_entry() {
+    name="${1%%|*}"; src="${1#*|}"; mode="${src#*|}"; src="${src%%|*}"
+    stage="$PREFIX/.$name.new.$RUN_ID"
+    old="$PREFIX/.$name.old.$RUN_ID"
+}
+# Whether a leftover name ending in `.<pid>` (older installers) or `.<pid>-<random>`
+# belongs to a running process. This run has created nothing when the sweep runs, so a
+# name with this run's PID comes from a dead process that had the same PID.
+leftover_is_live() {
+    local token="${1##*.}"
+    [[ "$token" =~ ^([0-9]+)(-[0-9a-f]+)?$ ]] || return 0
+    local pid="${BASH_REMATCH[1]}"
+    [ "$pid" != "$$" ] && { kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; }
+}
+# The rollback reads what happened from the files themselves, so it is right at any
+# point a signal can stop the script: once publishing starts, a missing stage means
+# its new copy is in place, and an existing old copy means the previous one was saved.
+publishing=0
+fresh=0
+payload_abort() {
+    trap - EXIT INT TERM HUP
+    set +e
+    local spec stuck problem=
+    local failed=() kept=() missing=()
+    for spec in "${PAYLOAD[@]}"; do
+        payload_entry "$spec"
+        stuck=0
+        if [ "$publishing" = 1 ]; then
+            if [ -n "$mode" ]; then
+                if [ -e "$old" ]; then
+                    # Stopped between the hard link and the rename: both names are the
+                    # same file and the live one is intact. mv refuses that pair.
+                    if [ "$old" -ef "$PREFIX/$name" ]; then
+                        rm -f "$old" || stuck=1
+                    else
+                        mv -f "$old" "$PREFIX/$name" || stuck=1
+                    fi
+                elif [ ! -e "$stage" ]; then
+                    rm -f "$PREFIX/$name" || stuck=1
+                fi
+            else
+                if [ ! -e "$stage" ]; then
+                    mv "$PREFIX/$name" "$stage" 2>/dev/null || rm -rf "$PREFIX/$name"
+                fi
+                # A new tree that is still there could not be moved aside. Moving the
+                # previous one now would put it inside the new tree instead of back.
+                if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then
+                    if [ -e "$old" ] || [ ! -e "$stage" ]; then stuck=1; fi
+                elif [ -e "$old" ]; then
+                    mv "$old" "$PREFIX/$name" || stuck=1
+                fi
+            fi
+        fi
         rm -rf "$stage"
-        exit 1
+        # The previous copy stays when it could not go back, so nothing is lost.
+        if [ "$stuck" = 1 ]; then
+            failed+=("$name")
+            if [ -e "$old" ]; then kept+=("$old"); fi
+        else
+            rm -rf "$old"
+        fi
+        # BUILD-INFO only describes the build, and installs from before it had none.
+        if [ "$name" != BUILD-INFO ] && [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+            missing+=("$name")
+        fi
+    done
+    rm -f "$BUILD_INFO"
+    if [ "${#failed[@]}" -gt 0 ]; then
+        problem="could not roll back ${failed[*]}"
     fi
-    rm -rf "$old"
+    if [ "${#missing[@]}" -gt 0 ]; then
+        problem="${problem:+$problem; }$PREFIX has no ${missing[*]}"
+    fi
+    if [ "${#adopted[@]}" -gt 0 ]; then
+        problem="${problem:+$problem; }${adopted[*]} is the copy an interrupted install had staged, not a finished installation"
+    fi
+    if [ "$fresh" = 1 ] && [ "${#failed[@]}" -eq 0 ]; then
+        echo "install: $1; nothing was installed. Run the installer again." >&2
+    elif [ -n "$problem" ]; then
+        echo "install: $1; $problem. Run the installer again; it replaces the whole payload." >&2
+        if [ "${#kept[@]}" -gt 0 ]; then
+            echo "install: the previous copies are kept as ${kept[*]}" >&2
+        fi
+    else
+        echo "install: $1; the previous installation is back in place" >&2
+    fi
+    exit 1
+}
+# A run that died without its traps (SIGKILL, the OOM killer, a power cut) leaves its
+# staged and saved copies behind, named with its PID. The lock rules out a live
+# installer, and a live PID is left alone anyway. This run publishes the whole payload,
+# which also repairs a half-published one. A run killed between the two renames of a
+# directory leaves that component missing, though, and this run may still fail before
+# it publishes. So a missing component first gets the dead run's saved copy back (the
+# version installed before), or its staged copy when there is no saved one. Saved
+# copies may be the only ones left of what that run had replaced, so the rest stay
+# until this run has published everything. Staged copies go once the component exists.
+interrupted=0
+stale_old=()
+adopted=()   # components put back from a staged copy, which was never published
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    dead_old=()
+    dead_new=()
+    for leftover in "$PREFIX/.$name.old."* "$PREFIX/.$name.new."*; do
+        [ -e "$leftover" ] || [ -L "$leftover" ] || continue
+        leftover_is_live "$leftover" && continue
+        interrupted=1
+        case "$leftover" in
+            "$PREFIX/.$name.old."*) dead_old+=("$leftover") ;;
+            *) dead_new+=("$leftover") ;;
+        esac
+    done
+    if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+        for leftover in "${dead_old[@]}" "${dead_new[@]}"; do
+            if mv -T "$leftover" "$PREFIX/$name"; then
+                echo "    $name was missing; put back $leftover"
+                case "$leftover" in "$PREFIX/.$name.new."*) adopted+=("$name") ;; esac
+                break
+            fi
+        done
+    fi
+    for leftover in "${dead_old[@]}"; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then stale_old+=("$leftover"); fi
+    done
+    for leftover in "${dead_new[@]}"; do
+        if [ ! -e "$leftover" ] && [ ! -L "$leftover" ]; then continue; fi
+        if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then
+            rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+        else
+            echo "    NOTE: $PREFIX/$name is missing; keeping $leftover" >&2
+        fi
+    done
+done
+for leftover in "$PREFIX/.BUILD-INFO.src."*; do
+    [ -e "$leftover" ] || continue
+    leftover_is_live "$leftover" && continue
+    rm -f "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+done
+if [ "$interrupted" = 1 ]; then
+    echo "    An earlier install was interrupted; this install replaces the whole payload."
+fi
+# Whether any of the payload is in place yet. A first install that fails has nothing to
+# put back, so it says that instead of naming every component as missing.
+fresh=1
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then fresh=0; break; fi
+done
+trap 'payload_abort "install stopped before it finished"' EXIT INT TERM HUP
+if [ -f "$HERE/BUILD-INFO" ]; then
+    cp "$HERE/BUILD-INFO" "$BUILD_INFO"
+else
+    TOP="$(cd "$HERE/.." && pwd -P)"
+    if [ "$(git -C "$TOP" rev-parse --show-toplevel 2>/dev/null)" = "$TOP" ]; then
+        GIT_VERSION="$(git -C "$TOP" describe --always --dirty 2>/dev/null || echo unknown)"
+        GIT_COMMIT="$(git -C "$TOP" rev-parse HEAD 2>/dev/null || echo unknown)"
+    else
+        # An extracted `git archive` has no repository, but git wrote the commit into
+        # this file. A checkout's copy still holds the placeholder and is skipped.
+        GIT_VERSION=unknown GIT_COMMIT=unknown
+        if [ -r "$HERE/session/archive-commit" ]; then
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^commit=([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+                    GIT_COMMIT="${BASH_REMATCH[1]}"
+                    break
+                fi
+            done < "$HERE/session/archive-commit"
+        fi
+    fi
+    {
+        echo "version=$GIT_VERSION"
+        echo "commit=$GIT_COMMIT"
+        echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
+        echo "rustc=$(rustc --version 2>/dev/null || echo unknown)"
+        echo "arch=$(uname -m 2>/dev/null)"
+        echo "glibc=$(ldd --version 2>/dev/null | head -1)"
+        echo "the-core-sha256=$(sha256sum "$CORE_BIN" 2>/dev/null | cut -d' ' -f1)"
+    } > "$BUILD_INFO"
+fi
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    rm -rf "$stage" "$old"
+    if [ -n "$mode" ]; then
+        install -m"$mode" "$src" "$stage" || payload_abort "copying $name failed"
+    else
+        cp -a "$src" "$stage" || payload_abort "copying $name failed"
+    fi
+done
+publishing=1
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    if [ -n "$mode" ]; then
+        # A file is replaced by one rename, so it is never missing. The hard link
+        # keeps the old copy for a rollback.
+        if [ -e "$PREFIX/$name" ]; then
+            ln -f "$PREFIX/$name" "$old" || payload_abort "publishing $name failed"
+        fi
+        mv -f "$stage" "$PREFIX/$name" || payload_abort "publishing $name failed"
+    else
+        if [ -e "$PREFIX/$name" ]; then
+            mv "$PREFIX/$name" "$old" || payload_abort "publishing $name failed"
+        fi
+        mv "$stage" "$PREFIX/$name" || payload_abort "publishing $name failed"
+    fi
+done
+trap - EXIT INT TERM HUP
+rm -f "$BUILD_INFO"
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    rm -rf "$old" || echo "    NOTE: could not remove $old" >&2
+done
+for leftover in "${stale_old[@]}"; do
+    rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
 done
 # The systemd path launches components with THESHELL_ROOT at the install prefix.
 cp -f "$HERE/RUNNING-AS-A-SESSION.md" "$DATA_DIR/" 2>/dev/null || true
@@ -225,13 +445,36 @@ elif command -v sudo >/dev/null 2>&1 \
     fi
     rm -f "$PENDING"
 else
-    {
+    # The directory must be ours and closed to others: whoever can write to it can
+    # rename their own script over this one before it is run with sudo.
+    if [ ! -O "$DATA_DIR" ]; then
+        echo "install: $DATA_DIR belongs to another user, so the root step is not written there." >&2
+        echo "         Do not run $PENDING: someone else may have written it. Take the directory back (chown) and run the installer again." >&2
+        exit 1
+    fi
+    data_mode=$(stat -L -c %a "$DATA_DIR/" 2>/dev/null) || data_mode=
+    if [ -z "$data_mode" ] || (( 8#$data_mode & 8#022 )); then
+        if ! chmod go-w "$DATA_DIR/"; then
+            echo "install: other users may be able to write to $DATA_DIR and chmod go-w failed; not writing the root step" >&2
+            exit 1
+        fi
+        [ -z "$data_mode" ] || echo "    NOTE: other users could write to $DATA_DIR; removed their write permission."
+    fi
+    # A new private file renamed over the old one, never a write into it. Whatever is
+    # at that path now gets replaced, not trusted: a file another user owns, one that
+    # others can write, or a symlink. A reader never sees half a script either.
+    pending_tmp=$(umask 077 && mktemp "$DATA_DIR/.pending-root-step.XXXXXX")
+    if ! {
         echo '#!/usr/bin/env bash'
         echo '# Root-owned files the last Workspace install could not update with sudo.'
         echo '# Run: bash '"$PENDING"
         echo 'set -e'
         printf '%s\n' "${root_cmds[@]}"
-    } > "$PENDING"
+    } > "$pending_tmp" || ! chmod 0600 "$pending_tmp" || ! mv -fT "$pending_tmp" "$PENDING"; then
+        rm -f "$pending_tmp"
+        echo "install: could not write $PENDING" >&2
+        exit 1
+    fi
     echo "    SUDO UNAVAILABLE; the commands are in $PENDING — run it when you can:"
     printf '        %s\n' "${root_cmds[@]}"
 fi

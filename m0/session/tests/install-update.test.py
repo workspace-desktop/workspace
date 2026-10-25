@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise installer/updater behavior without root, real services, or Rust builds."""
+import hashlib
 import json
 import os
 import pty
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -71,6 +73,19 @@ if name == 'cargo':
         p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
     sys.exit(0)
 if name == 'update-desktop-database': sys.exit(0)
+if name in ('cp', 'mv'):
+    # Fails the one call whose arguments mention FAIL_<NAME>; the rest run for real.
+    # TERM_MV instead lets the first such rename happen and stops the installer
+    # right after it. FAIL_MV_AFTER_TERM fails the matching calls made after that stop.
+    needle = os.environ.get('FAIL_' + name.upper())
+    if needle and any(needle in a for a in args): sys.exit(1)
+    needle = os.environ.get('FAIL_' + name.upper() + '_AFTER_TERM')
+    if needle and any(needle in a for a in args) and (root / 'termed').exists(): sys.exit(1)
+    needle = os.environ.get('TERM_' + name.upper())
+    if needle and any(needle in a for a in args) and not (root / 'termed').exists():
+        (root / 'termed').write_text('')
+        import signal; os.kill(os.getppid(), signal.SIGTERM)
+    sys.exit(real(name, args))
 raise SystemExit('Unexpected fixture command: ' + name)
 '''
 
@@ -135,6 +150,7 @@ class InstallUpdateTests(unittest.TestCase):
         self.env['DENY_SUDO'] = '1'
         self.run_script('install-systemd-session.sh')
         pending = self.home / '.local/share/workspace/pending-root-step.sh'
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
         self.assertIn('/usr/lib/workspace/the-resolver', pending.read_text())
         self.assertIn('sudo systemctl daemon-reload', pending.read_text())
         self.assertEqual(self.calls().count('sudo '), 1)  # noninteractive credential probe only
@@ -142,6 +158,209 @@ class InstallUpdateTests(unittest.TestCase):
         result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver').exists())
+
+    def test_deferred_root_step_replaces_an_untrusted_file(self):
+        data = self.home / '.local/share/workspace'
+        data.mkdir(parents=True)
+        pending = data / 'pending-root-step.sh'
+        elsewhere = self.root / 'elsewhere.sh'
+        elsewhere.write_text('echo planted\n')
+        self.env['DENY_SUDO'] = '1'
+        # One left writable by everyone, then a symlink to a file of someone else's.
+        for kind in ['world-writable', 'symlink']:
+            with self.subTest(kind=kind):
+                if pending.is_symlink() or pending.exists(): pending.unlink()
+                if kind == 'symlink':
+                    pending.symlink_to(elsewhere)
+                else:
+                    pending.write_text('echo planted\n')
+                    pending.chmod(0o666)
+                self.run_script('install-systemd-session.sh')
+                self.assertFalse(pending.is_symlink())
+                self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('planted', pending.read_text())
+                self.assertIn('/usr/local/bin/workspace-systemd-session', pending.read_text())
+                self.assertEqual(elsewhere.read_text(), 'echo planted\n')
+                self.assertEqual([p.name for p in data.glob('.pending-root-step.*')], [])
+
+    def test_deferred_root_step_needs_a_private_directory(self):
+        # Whoever can write to the directory can rename their own script over the
+        # pending one before it runs with sudo.
+        data = self.home / '.local/share/workspace'
+        data.mkdir(parents=True)
+        data.chmod(0o777)
+        self.env['DENY_SUDO'] = '1'
+        result = self.run_script('install-systemd-session.sh')
+        self.assertEqual(data.stat().st_mode & 0o777, 0o755)
+        self.assertIn('removed their write permission', result.stdout)
+        self.assertEqual((data / 'pending-root-step.sh').stat().st_mode & 0o777, 0o600)
+        # A directory of someone else's is refused. A symlink to one stands in for it,
+        # since a test cannot chown. Every write the installer tries there fails.
+        foreign = Path('/')
+        if os.geteuid() == 0 or foreign.stat().st_uid == os.geteuid() or os.access(foreign, os.W_OK):
+            self.skipTest('needs a directory owned by another user that this user cannot write')
+        shutil.rmtree(data)
+        data.symlink_to(foreign)
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('belongs to another user', result.stderr)
+        self.assertFalse((foreign / 'pending-root-step.sh').exists())
+
+    def test_leftovers_of_an_interrupted_install_are_removed(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        # Names a run killed outright (SIGKILL, power cut) leaves behind, under a PID
+        # that is no longer running, and one under a live PID, which stays.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        stale = [prefix / f'.the-bar.new.{gone.pid}', prefix / f'.the-core.old.{gone.pid}',
+                 prefix / f'.BUILD-INFO.src.{gone.pid}']
+        stale[0].mkdir()
+        (stale[0] / 'bar.js').write_text('half copied\n')
+        stale[1].write_text('previous core\n')
+        stale[2].write_text('version=old\n')
+        live = prefix / f'.the-shot.new.{os.getpid()}'
+        live.mkdir()
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted; this install replaces the whole payload.',
+                      result.stdout)
+        for path in stale:
+            self.assertFalse(path.exists(), path.name)
+        self.assertTrue(live.is_dir())
+        live.rmdir()
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertNotIn('interrupted', result.stdout)
+
+    def test_failed_install_keeps_an_interrupted_install_backup(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        # A killed run's saved copy can be the only one left of what it replaced. A
+        # run that fails while staging must not delete it.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        backup = prefix / f'.the-bar.old.{gone.pid}'
+        backup.mkdir()
+        (backup / 'bar.js').write_text('previous bar\n')
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['FAIL_CP']
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertEqual((backup / 'bar.js').read_text(), 'previous bar\n')
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertFalse(backup.exists())
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+
+    def use_failing_copies(self):
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+
+    def leftovers(self, prefix):
+        return sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock')
+
+    def test_component_missing_after_a_kill_between_renames_is_put_back(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-bar/previous-marker').write_text('previous bar\n')
+        (self.tree / 'm0/the-bar/new-file').write_text('new\n')
+        # A run killed between the two renames of the-bar: the previous tree is its
+        # saved copy, the new tree is still staged, and $PREFIX/the-bar is gone.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        token = f'{gone.pid}-0123456789abcdef'
+        (prefix / 'the-bar').rename(prefix / f'.the-bar.old.{token}')
+        shutil.copytree(self.tree / 'm0/the-bar', prefix / f'.the-bar.new.{token}')
+        self.use_failing_copies()
+        # This run fails while staging, before it publishes anything.
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertIn('the-bar was missing; put back', result.stdout)
+        self.assertEqual((prefix / 'the-bar/previous-marker').read_text(), 'previous bar\n')
+        self.assertFalse((prefix / 'the-bar/new-file').exists())
+        self.assertIn('previous installation is back in place', result.stderr)
+        self.assertEqual(self.leftovers(prefix), [])
+        # With only a staged copy left, that one goes back in.
+        shutil.rmtree(prefix / 'the-bar')
+        shutil.copytree(self.tree / 'm0/the-bar', prefix / f'.the-bar.new.{gone.pid}')
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertIn('the-bar is the copy an interrupted install had staged', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        self.assertEqual(self.leftovers(prefix), [])
+        # With nothing to put back, the failed run names what is missing.
+        shutil.rmtree(prefix / 'the-bar')
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['FAIL_CP']
+        self.assertIn(f'{prefix} has no the-bar. Run the installer again', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertFalse((prefix / 'the-bar/previous-marker').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def test_leftover_with_the_installers_own_pid_is_not_taken_as_its_own(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-bar/previous-marker').write_text('previous bar\n')
+        # A dead run that had the PID this installer gets left its saved the-bar and
+        # was killed before the new one went in. exec keeps the wrapper's PID, so the
+        # name is planted under the installer's own PID.
+        wrapper = self.root / 'same-pid.sh'
+        wrapper.write_text('#!/bin/bash\nset -e\n'
+                           f'prefix={shlex.quote(str(prefix))}\n'
+                           'mv "$prefix/the-bar" "$prefix/.the-bar.old.$$"\n'
+                           'exec bash "$@"\n')
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = subprocess.run(['bash', str(wrapper), str(self.tree / 'm0/session/install-systemd-session.sh'),
+                                 '--no-build'], env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+        del self.env['FAIL_CP']
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('the-bar was missing; put back', result.stdout)
+        self.assertEqual((prefix / 'the-bar/previous-marker').read_text(), 'previous bar\n')
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def test_rollback_that_cannot_restore_a_tree_says_so(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-core').write_text('previous core\n')
+        (prefix / 'the-shot/previous-marker').write_text('old\n')
+        # The new the-shot goes in, then the installer is stopped. Its rollback cannot
+        # move that tree aside, and cannot delete it either: the copy of a read-only
+        # directory keeps its contents.
+        locked = self.tree / 'm0/the-shot/locked'
+        locked.mkdir()
+        (locked / 'file').write_text('new\n')
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        self.env['TERM_MV'] = self.env['FAIL_MV_AFTER_TERM'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['TERM_MV'], self.env['FAIL_MV_AFTER_TERM']
+        (prefix / 'the-shot/locked').chmod(0o755)
+        self.assertIn('could not roll back the-shot.', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        # The previous tree was neither moved into the new one nor deleted.
+        self.assertEqual([p.name for p in (prefix / 'the-shot').glob('.the-shot.*')], [])
+        saved = list(prefix.glob('.the-shot.old.*'))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue((saved[0] / 'previous-marker').exists())
+        self.assertIn(f'previous copies are kept as {saved[0]}', result.stderr)
+        self.assertEqual((prefix / 'the-core').read_text(), 'previous core\n')
+        # The next run clears what this one left and publishes the whole payload.
+        locked.chmod(0o755)
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+        self.assertFalse((prefix / 'the-shot/previous-marker').exists())
+        self.assertTrue((prefix / 'the-shot/locked/file').exists())
 
     def test_resolver_build_failure_does_not_modify_payload(self):
         self.env['FAIL_CRATE'] = 'the-resolver'
@@ -164,7 +383,7 @@ class InstallUpdateTests(unittest.TestCase):
         # No host sudo can fall through PATH. Expose only the tools used by the
         # --no-build installer, preserving the fixture cmp/stat/systemctl wrappers.
         for name in ['bash', 'python3', 'dirname', 'mkdir', 'install', 'cp', 'mv',
-                     'rm', 'sed', 'awk', 'ln', 'flock', 'grep', 'cat']:
+                     'rm', 'sed', 'awk', 'ln', 'flock', 'grep', 'cat', 'mktemp', 'chmod']:
             tool = shutil.which(name)
             self.assertIsNotNone(tool, name)
             (self.bin / name).symlink_to(tool)
@@ -261,6 +480,122 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('Wants=workspace-x11.socket', compositor)
         helper = self.home / '.local/lib/workspace/x11-bridge.sh'
         self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+
+    def test_failed_install_leaves_previous_payload_whole(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-core').write_text('previous core\n')
+        (prefix / 'the-bar/previous-marker').write_text('old\n')
+        (prefix / 'the-wallpaper/previous-marker').write_text('old\n')
+        (self.tree / 'm0/the-bar/new-file').write_text('new\n')
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+        # A copy that fails while staging, a rename that fails halfway through
+        # publishing, and a SIGTERM right after the-shot's new tree went in: by then
+        # the-core, the helper scripts, the-bar and the-wallpaper are already swapped
+        # in and must be put back. A failed rename of the-core's new file stops right
+        # after its hard-linked backup was made, so backup and live file are one file.
+        for key, needle in [('FAIL_CP', '.the-shot.new.'), ('FAIL_MV', '.the-shot.new.'),
+                            ('TERM_MV', '.the-shot.new.'), ('FAIL_MV', '.the-core.new.')]:
+            with self.subTest(failure=key):
+                self.env[key] = needle
+                result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+                self.env.pop(key)
+                self.assertEqual((prefix / 'the-core').read_text(), 'previous core\n')
+                self.assertTrue((prefix / 'the-bar/previous-marker').exists())
+                self.assertTrue((prefix / 'the-wallpaper/previous-marker').exists())
+                self.assertFalse((prefix / 'the-bar/new-file').exists())
+                self.assertTrue((prefix / 'the-shot').is_dir())
+                self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+                self.assertIn('previous installation is back in place', result.stderr)
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertFalse((prefix / 'the-bar/previous-marker').exists())
+        self.assertIn('freshly built the-core', (prefix / 'the-core').read_text())
+
+    def test_failed_first_install_says_nothing_was_installed(self):
+        prefix = self.home / '.local/lib/workspace'
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', ok=False)
+        self.assertIn('nothing was installed', result.stderr)
+        self.assertNotIn('has no', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        self.assertFalse((prefix / 'the-core').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def test_failed_upgrade_from_an_install_without_build_info(self):
+        # Installs from before BUILD-INFO existed have none. A failed upgrade puts the
+        # previous payload back, and that payload is whole without it.
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'BUILD-INFO').unlink()
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('previous installation is back in place', result.stderr)
+        self.assertNotIn('has no', result.stderr)
+        self.assertFalse((prefix / 'BUILD-INFO').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def git(self, cwd, *args):
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', *args], cwd=cwd, check=True, capture_output=True)
+
+    def build_info(self):
+        text = (self.home / '.local/lib/workspace/BUILD-INFO').read_text()
+        return dict(line.split('=', 1) for line in text.splitlines())
+
+    def test_build_info_is_installed(self):
+        # Neither a release archive nor a repository of its own. The enclosing
+        # directory is a repository (a home kept in git), and its commit is not ours.
+        # session/archive-commit still holds git's placeholder, so it names nothing.
+        self.git(self.root, 'init', '-q')
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'home')
+        self.run_script('install-systemd-session.sh')
+        info = self.build_info()
+        self.assertEqual(info['version'], 'unknown')
+        self.assertEqual(info['commit'], 'unknown')
+        core = self.home / '.local/lib/workspace/the-core'
+        self.assertEqual(info['the-core-sha256'], hashlib.sha256(core.read_bytes()).hexdigest())
+        # A checkout: the version and commit come from its own git.
+        self.git(self.tree, 'init', '-q')
+        self.git(self.tree, 'add', '-A')
+        self.git(self.tree, 'commit', '-q', '-m', 'fixture')
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.tree, text=True).strip()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        info = self.build_info()
+        self.assertEqual(info['commit'], commit)
+        self.assertTrue(commit.startswith(info['version'].removesuffix('-dirty')), info['version'])
+        # A release archive: its own BUILD-INFO goes in unchanged.
+        packaged = 'version=nightly-test\ncommit=0123456789abcdef\narch=x86_64\n'
+        (self.tree / 'm0/BUILD-INFO').write_text(packaged)
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertEqual((self.home / '.local/lib/workspace/BUILD-INFO').read_text(), packaged)
+        prefix = self.home / '.local/lib/workspace'
+        self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+
+    def test_git_archive_names_its_commit(self):
+        # An extracted `git archive` has neither a repository nor a BUILD-INFO. Git
+        # wrote the commit into session/archive-commit, and the installer uses it.
+        shutil.copy(REPO / '.gitattributes', self.tree / '.gitattributes')
+        self.git(self.tree, 'init', '-q')
+        self.git(self.tree, 'add', '-A')
+        self.git(self.tree, 'commit', '-q', '-m', 'fixture')
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.tree, text=True).strip()
+        extracted = self.root / 'extracted archive'
+        extracted.mkdir()
+        archive = subprocess.run(['git', 'archive', '--format=tar', 'HEAD'], cwd=self.tree,
+                                 check=True, capture_output=True).stdout
+        subprocess.run(['tar', '-x', '-C', str(extracted)], input=archive, check=True)
+        self.assertIn(f'commit={commit}\n', (extracted / 'm0/session/archive-commit').read_text())
+        result = subprocess.run(['bash', str(extracted / 'm0/session/install-systemd-session.sh')],
+                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        info = self.build_info()
+        self.assertEqual(info['commit'], commit)
+        self.assertEqual(info['version'], 'unknown')
 
     def test_wrong_ownership_is_repaired(self):
         self.run_script('install-systemd-session.sh')

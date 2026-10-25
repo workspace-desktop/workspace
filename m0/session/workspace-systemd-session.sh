@@ -338,8 +338,10 @@ unset _marker _setup
 # stops; we then decide:
 #   - clean "Exit Workspace" (result success / status 42) → break → log out;
 #   - any crash → relaunch it. The session target, the wayland socket, and every
-#     app.slice scope stay alive across the relaunch, so apps and unsaved work
-#     survive the compositor going down.
+#     app.slice scope stay alive across the relaunch, so systemd does not kill app
+#     processes along with the compositor. That does not keep their windows: a
+#     Wayland client loses its connection when the compositor dies, and most apps
+#     exit then, taking unsaved work with them.
 # Configuration snapshots, and the way back to one. Sourced rather than run so the
 # crash loop below can take and restore them directly.
 # shellcheck source=lib/snapshot.sh

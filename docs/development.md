@@ -34,7 +34,10 @@ dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
 dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
 dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
 dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
 python3 m0/session/tests/install-update.test.py
+bash m0/session/tests/run-gjs.test.sh
+bash m0/session/tests/autostart-show-in.test.sh
 ```
 
 Use a private bus: notification tests claim service names that would conflict with

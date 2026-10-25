@@ -1,0 +1,3 @@
+# git archive writes the commit into the line below (export-subst in .gitattributes).
+# In a checkout the line keeps its placeholder, and the installer asks git instead.
+commit=$Format:%H$
