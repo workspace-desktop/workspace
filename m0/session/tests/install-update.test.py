@@ -5,6 +5,7 @@ import json
 import os
 import pty
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -251,6 +252,78 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('An earlier install was interrupted', result.stdout)
         self.assertFalse(backup.exists())
         self.assertEqual(sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock'), [])
+
+    def use_failing_copies(self):
+        for name in ['cp', 'mv']:
+            (self.bin / name).write_text(COMMAND)
+            (self.bin / name).chmod(0o755)
+
+    def leftovers(self, prefix):
+        return sorted(p.name for p in prefix.glob('.*') if p.name != '.install.lock')
+
+    def test_component_missing_after_a_kill_between_renames_is_put_back(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-bar/previous-marker').write_text('previous bar\n')
+        (self.tree / 'm0/the-bar/new-file').write_text('new\n')
+        # A run killed between the two renames of the-bar: the previous tree is its
+        # saved copy, the new tree is still staged, and $PREFIX/the-bar is gone.
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        token = f'{gone.pid}-0123456789abcdef'
+        (prefix / 'the-bar').rename(prefix / f'.the-bar.old.{token}')
+        shutil.copytree(self.tree / 'm0/the-bar', prefix / f'.the-bar.new.{token}')
+        self.use_failing_copies()
+        # This run fails while staging, before it publishes anything.
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('An earlier install was interrupted', result.stdout)
+        self.assertIn('the-bar was missing; put back', result.stdout)
+        self.assertEqual((prefix / 'the-bar/previous-marker').read_text(), 'previous bar\n')
+        self.assertFalse((prefix / 'the-bar/new-file').exists())
+        self.assertIn('previous installation is back in place', result.stderr)
+        self.assertEqual(self.leftovers(prefix), [])
+        # With only a staged copy left, that one goes back in.
+        shutil.rmtree(prefix / 'the-bar')
+        shutil.copytree(self.tree / 'm0/the-bar', prefix / f'.the-bar.new.{gone.pid}')
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertIn('the-bar is the copy an interrupted install had staged', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        self.assertEqual(self.leftovers(prefix), [])
+        # With nothing to put back, the failed run names what is missing.
+        shutil.rmtree(prefix / 'the-bar')
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        del self.env['FAIL_CP']
+        self.assertIn(f'{prefix} has no the-bar. Run the installer again', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertTrue((prefix / 'the-bar/new-file').exists())
+        self.assertFalse((prefix / 'the-bar/previous-marker').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def test_leftover_with_the_installers_own_pid_is_not_taken_as_its_own(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-bar/previous-marker').write_text('previous bar\n')
+        # A dead run that had the PID this installer gets left its saved the-bar and
+        # was killed before the new one went in. exec keeps the wrapper's PID, so the
+        # name is planted under the installer's own PID.
+        wrapper = self.root / 'same-pid.sh'
+        wrapper.write_text('#!/bin/bash\nset -e\n'
+                           f'prefix={shlex.quote(str(prefix))}\n'
+                           'mv "$prefix/the-bar" "$prefix/.the-bar.old.$$"\n'
+                           'exec bash "$@"\n')
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = subprocess.run(['bash', str(wrapper), str(self.tree / 'm0/session/install-systemd-session.sh'),
+                                 '--no-build'], env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+        del self.env['FAIL_CP']
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('the-bar was missing; put back', result.stdout)
+        self.assertEqual((prefix / 'the-bar/previous-marker').read_text(), 'previous bar\n')
+        self.assertEqual(self.leftovers(prefix), [])
 
     def test_rollback_that_cannot_restore_a_tree_says_so(self):
         self.run_script('install-systemd-session.sh')

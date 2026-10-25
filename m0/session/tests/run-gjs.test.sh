@@ -17,9 +17,10 @@ mkdir -p "$TMP/bin"
 printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/ldconfig"
 # The fake gjs reports what it would have run with.
 printf '#!/bin/sh\necho "GTK_A11Y=${GTK_A11Y-unset}"\n' >"$TMP/bin/gjs"
-# The bus fakes record the call and answer with $PROBE_EXIT.
+# The bus fakes record the call, each argument in brackets, and answer with $PROBE_EXIT.
 for tool in gdbus busctl; do
-    printf '#!/bin/sh\necho %s >>"$CALLS"\nexit "${PROBE_EXIT:-0}"\n' "$tool" >"$TMP/bin/$tool"
+    printf '#!/bin/sh\n{ printf %%s %s; printf " [%%s]" "$@"; echo; } >>"$CALLS"\nexit "${PROBE_EXIT:-0}"\n' \
+        "$tool" >"$TMP/bin/$tool"
 done
 chmod +x "$TMP/bin/"*
 ln -s "$(command -v awk)" "$TMP/bin/awk"
@@ -28,11 +29,14 @@ run() { # extra env assignments...: prints the fake gjs line
     : >"$TMP/calls"
     env -i PATH="$TMP/bin" CALLS="$TMP/calls" "$@" "$BASH_BIN" "$SCRIPT" component.js 2>"$TMP/stderr"
 }
-calls() { tr '\n' ' ' <"$TMP/calls"; }
+calls() { awk '{ printf "%s ", $1 }' "$TMP/calls"; }
+# The probe must give up after 2 seconds: without the flag, gdbus and busctl wait 25.
+asked_with_timeout() { grep -qF -- "$1" "$TMP/calls"; }
 NOTE="run-gjs: the accessibility bus did not answer within 2 s; component.js starts without accessibility"
 
 [ "$(run PROBE_EXIT=0)" = "GTK_A11Y=unset" ] || fail "an answering bus did not leave accessibility on"
 [ "$(calls)" = "gdbus " ] || fail "gdbus was not asked first (calls: $(calls))"
+asked_with_timeout "[--timeout] [2]" || fail "gdbus was asked without --timeout 2 ($(cat "$TMP/calls"))"
 [ -s "$TMP/stderr" ] && fail "an answering bus printed: $(cat "$TMP/stderr")"
 
 [ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "a bus that does not answer left accessibility on"
@@ -49,6 +53,7 @@ NOTE="run-gjs: the accessibility bus did not answer within 2 s; component.js sta
 rm "$TMP/bin/gdbus"
 [ "$(run PROBE_EXIT=1)" = "GTK_A11Y=none" ] || fail "busctl's failure was ignored"
 [ "$(calls)" = "busctl " ] || fail "busctl was not the fallback (calls: $(calls))"
+asked_with_timeout "[--timeout=2]" || fail "busctl was asked without --timeout=2 ($(cat "$TMP/calls"))"
 [ "$(cat "$TMP/stderr")" = "$NOTE" ] || fail "no note after busctl failed (stderr: $(cat "$TMP/stderr"))"
 
 rm "$TMP/bin/busctl"

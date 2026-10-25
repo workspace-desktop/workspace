@@ -69,7 +69,13 @@ chmod 0700 "$STATE_DIR" || echo "    NOTE: could not make $STATE_DIR private (ch
 # a checkout gets one in the same format from git, and a plain `git archive` gets its
 # commit. Git only from the checkout's own repository: a home directory kept in git
 # must not lend the shell its commit.
-BUILD_INFO="$PREFIX/.BUILD-INFO.src.$$"
+# This run's scratch and backup names carry its PID and a random part. The PID alone
+# is not enough: a run killed earlier may have had the same PID, and its backups must
+# not look like this run's.
+RUN_ID=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || RUN_ID=
+[ -n "$RUN_ID" ] || RUN_ID="$RANDOM$RANDOM$RANDOM"
+RUN_ID="$$-$RUN_ID"
+BUILD_INFO="$PREFIX/.BUILD-INFO.src.$RUN_ID"
 # The payload: the compositor, its helper scripts, and the GJS component trees with
 # the shared config/theme. All of it is staged first and published only once every
 # copy succeeded. A failed or interrupted install puts back what it already swapped,
@@ -100,14 +106,23 @@ for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-placeholder config tools; do
     PAYLOAD+=("$d|$HERE/$d|")
 done
-# Splits one PAYLOAD entry into name, src, mode, stage and old. Per-process names as
-# well as the lock: the lock covers concurrent runs of THIS script, and a stale
+# Splits one PAYLOAD entry into name, src, mode, stage and old. Per-run names as well
+# as the lock: the lock covers concurrent runs of THIS script, and a stale
 # `.the-bar.new` left by a run that was killed mid-copy would otherwise be adopted as
 # if it were ours.
 payload_entry() {
     name="${1%%|*}"; src="${1#*|}"; mode="${src#*|}"; src="${src%%|*}"
-    stage="$PREFIX/.$name.new.$$"
-    old="$PREFIX/.$name.old.$$"
+    stage="$PREFIX/.$name.new.$RUN_ID"
+    old="$PREFIX/.$name.old.$RUN_ID"
+}
+# Whether a leftover name ending in `.<pid>` (older installers) or `.<pid>-<random>`
+# belongs to a running process. This run has created nothing when the sweep runs, so a
+# name with this run's PID comes from a dead process that had the same PID.
+leftover_is_live() {
+    local token="${1##*.}"
+    [[ "$token" =~ ^([0-9]+)(-[0-9a-f]+)?$ ]] || return 0
+    local pid="${BASH_REMATCH[1]}"
+    [ "$pid" != "$$" ] && { kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; }
 }
 # The rollback reads what happened from the files themselves, so it is right at any
 # point a signal can stop the script: once publishing starts, a missing stage means
@@ -116,8 +131,8 @@ publishing=0
 payload_abort() {
     trap - EXIT INT TERM HUP
     set +e
-    local spec stuck
-    local failed=() kept=()
+    local spec stuck problem=
+    local failed=() kept=() missing=()
     for spec in "${PAYLOAD[@]}"; do
         payload_entry "$spec"
         stuck=0
@@ -149,10 +164,22 @@ payload_abort() {
         else
             rm -rf "$old"
         fi
+        if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+            missing+=("$name")
+        fi
     done
     rm -f "$BUILD_INFO"
     if [ "${#failed[@]}" -gt 0 ]; then
-        echo "install: $1; could not roll back ${failed[*]}. Run the installer again; it replaces the whole payload." >&2
+        problem="could not roll back ${failed[*]}"
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        problem="${problem:+$problem; }$PREFIX has no ${missing[*]}"
+    fi
+    if [ "${#adopted[@]}" -gt 0 ]; then
+        problem="${problem:+$problem; }${adopted[*]} is the copy an interrupted install had staged, not a finished installation"
+    fi
+    if [ -n "$problem" ]; then
+        echo "install: $1; $problem. Run the installer again; it replaces the whole payload." >&2
         if [ "${#kept[@]}" -gt 0 ]; then
             echo "install: the previous copies are kept as ${kept[*]}" >&2
         fi
@@ -163,35 +190,53 @@ payload_abort() {
 }
 # A run that died without its traps (SIGKILL, the OOM killer, a power cut) leaves its
 # staged and saved copies behind, named with its PID. The lock rules out a live
-# installer, and a live PID is left alone anyway. Those copies are not put back: this
-# run publishes the whole payload, which also repairs a half-published one. Its saved
-# copies may be the only ones left of what it had replaced, so they stay until this
-# run has published everything.
+# installer, and a live PID is left alone anyway. This run publishes the whole payload,
+# which also repairs a half-published one. A run killed between the two renames of a
+# directory leaves that component missing, though, and this run may still fail before
+# it publishes. So a missing component first gets the dead run's saved copy back (the
+# version installed before), or its staged copy when there is no saved one. Saved
+# copies may be the only ones left of what that run had replaced, so the rest stay
+# until this run has published everything. Staged copies go once the component exists.
 interrupted=0
 stale_old=()
+adopted=()   # components put back from a staged copy, which was never published
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
-    for leftover in "$PREFIX/.$name.new."* "$PREFIX/.$name.old."*; do
+    dead_old=()
+    dead_new=()
+    for leftover in "$PREFIX/.$name.old."* "$PREFIX/.$name.new."*; do
         [ -e "$leftover" ] || [ -L "$leftover" ] || continue
-        pid="${leftover##*.}"
-        [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        if [ "$pid" = "$$" ] || kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; then
-            continue
-        fi
+        leftover_is_live "$leftover" && continue
         interrupted=1
-        if [ "$leftover" = "$PREFIX/.$name.old.$pid" ]; then
-            stale_old+=("$leftover")
-        else
+        case "$leftover" in
+            "$PREFIX/.$name.old."*) dead_old+=("$leftover") ;;
+            *) dead_new+=("$leftover") ;;
+        esac
+    done
+    if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+        for leftover in "${dead_old[@]}" "${dead_new[@]}"; do
+            if mv -T "$leftover" "$PREFIX/$name"; then
+                echo "    $name was missing; put back $leftover"
+                case "$leftover" in "$PREFIX/.$name.new."*) adopted+=("$name") ;; esac
+                break
+            fi
+        done
+    fi
+    for leftover in "${dead_old[@]}"; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then stale_old+=("$leftover"); fi
+    done
+    for leftover in "${dead_new[@]}"; do
+        if [ ! -e "$leftover" ] && [ ! -L "$leftover" ]; then continue; fi
+        if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then
             rm -rf "$leftover" || echo "    NOTE: could not remove $leftover" >&2
+        else
+            echo "    NOTE: $PREFIX/$name is missing; keeping $leftover" >&2
         fi
     done
 done
 for leftover in "$PREFIX/.BUILD-INFO.src."*; do
-    pid="${leftover##*.}"
-    [ -e "$leftover" ] && [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    if [ "$pid" = "$$" ] || kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; then
-        continue
-    fi
+    [ -e "$leftover" ] || continue
+    leftover_is_live "$leftover" && continue
     rm -f "$leftover" || echo "    NOTE: could not remove $leftover" >&2
 done
 if [ "$interrupted" = 1 ]; then
