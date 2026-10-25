@@ -514,6 +514,31 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertFalse((prefix / 'the-bar/previous-marker').exists())
         self.assertIn('freshly built the-core', (prefix / 'the-core').read_text())
 
+    def test_failed_first_install_says_nothing_was_installed(self):
+        prefix = self.home / '.local/lib/workspace'
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', ok=False)
+        self.assertIn('nothing was installed', result.stderr)
+        self.assertNotIn('has no', result.stderr)
+        self.assertNotIn('back in place', result.stderr)
+        self.assertFalse((prefix / 'the-core').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
+    def test_failed_upgrade_from_an_install_without_build_info(self):
+        # Installs from before BUILD-INFO existed have none. A failed upgrade puts the
+        # previous payload back, and that payload is whole without it.
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'BUILD-INFO').unlink()
+        self.use_failing_copies()
+        self.env['FAIL_CP'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertIn('previous installation is back in place', result.stderr)
+        self.assertNotIn('has no', result.stderr)
+        self.assertFalse((prefix / 'BUILD-INFO').exists())
+        self.assertEqual(self.leftovers(prefix), [])
+
     def git(self, cwd, *args):
         subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                         '-c', 'commit.gpgsign=false', *args], cwd=cwd, check=True, capture_output=True)

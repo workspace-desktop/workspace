@@ -128,6 +128,7 @@ leftover_is_live() {
 # point a signal can stop the script: once publishing starts, a missing stage means
 # its new copy is in place, and an existing old copy means the previous one was saved.
 publishing=0
+fresh=0
 payload_abort() {
     trap - EXIT INT TERM HUP
     set +e
@@ -170,7 +171,8 @@ payload_abort() {
         else
             rm -rf "$old"
         fi
-        if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+        # BUILD-INFO only describes the build, and installs from before it had none.
+        if [ "$name" != BUILD-INFO ] && [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi
     done
@@ -184,7 +186,9 @@ payload_abort() {
     if [ "${#adopted[@]}" -gt 0 ]; then
         problem="${problem:+$problem; }${adopted[*]} is the copy an interrupted install had staged, not a finished installation"
     fi
-    if [ -n "$problem" ]; then
+    if [ "$fresh" = 1 ] && [ "${#failed[@]}" -eq 0 ]; then
+        echo "install: $1; nothing was installed. Run the installer again." >&2
+    elif [ -n "$problem" ]; then
         echo "install: $1; $problem. Run the installer again; it replaces the whole payload." >&2
         if [ "${#kept[@]}" -gt 0 ]; then
             echo "install: the previous copies are kept as ${kept[*]}" >&2
@@ -248,6 +252,13 @@ done
 if [ "$interrupted" = 1 ]; then
     echo "    An earlier install was interrupted; this install replaces the whole payload."
 fi
+# Whether any of the payload is in place yet. A first install that fails has nothing to
+# put back, so it says that instead of naming every component as missing.
+fresh=1
+for spec in "${PAYLOAD[@]}"; do
+    payload_entry "$spec"
+    if [ -e "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then fresh=0; break; fi
+done
 trap 'payload_abort "install stopped before it finished"' EXIT INT TERM HUP
 if [ -f "$HERE/BUILD-INFO" ]; then
     cp "$HERE/BUILD-INFO" "$BUILD_INFO"
