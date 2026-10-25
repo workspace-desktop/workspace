@@ -139,7 +139,13 @@ payload_abort() {
         if [ "$publishing" = 1 ]; then
             if [ -n "$mode" ]; then
                 if [ -e "$old" ]; then
-                    mv -f "$old" "$PREFIX/$name" || stuck=1
+                    # Stopped between the hard link and the rename: both names are the
+                    # same file and the live one is intact. mv refuses that pair.
+                    if [ "$old" -ef "$PREFIX/$name" ]; then
+                        rm -f "$old" || stuck=1
+                    else
+                        mv -f "$old" "$PREFIX/$name" || stuck=1
+                    fi
                 elif [ ! -e "$stage" ]; then
                     rm -f "$PREFIX/$name" || stuck=1
                 fi

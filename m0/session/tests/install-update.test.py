@@ -494,9 +494,10 @@ class InstallUpdateTests(unittest.TestCase):
         # A copy that fails while staging, a rename that fails halfway through
         # publishing, and a SIGTERM right after the-shot's new tree went in: by then
         # the-core, the helper scripts, the-bar and the-wallpaper are already swapped
-        # in and must be put back.
+        # in and must be put back. A failed rename of the-core's new file stops right
+        # after its hard-linked backup was made, so backup and live file are one file.
         for key, needle in [('FAIL_CP', '.the-shot.new.'), ('FAIL_MV', '.the-shot.new.'),
-                            ('TERM_MV', '.the-shot.new.')]:
+                            ('TERM_MV', '.the-shot.new.'), ('FAIL_MV', '.the-core.new.')]:
             with self.subTest(failure=key):
                 self.env[key] = needle
                 result = self.run_script('install-systemd-session.sh', '--no-build', ok=False)
