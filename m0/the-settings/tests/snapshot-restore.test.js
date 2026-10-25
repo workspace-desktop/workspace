@@ -1,9 +1,11 @@
 // Headless check that a restore point goes back all or nothing (lib/snapshots.js):
 // when one file cannot be written, or one replacement fails halfway, every live
-// file stays as it was and the error names the file that failed.
+// file stays as it was and the error names the file that failed. A file that an
+// earlier restore left beside the live ones is never overwritten.
 //
 //   dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import System from 'system';
 
 let failures = 0;
@@ -59,28 +61,60 @@ const point = takeSnapshot('manual');
 check('a restore point is taken', point !== null);
 const snap = { dir: point };
 
-// One file cannot be written: nothing changes.
+// A temp name that an earlier, interrupted restore left behind is in the way:
+// nothing changes, and the leftover is not overwritten.
 changed();
 const themeTmp = `${live}/theme.css.restore-tmp`;
 block(themeTmp);
 let err = applySnapshot(snap);
-check('a write failure is an error', typeof err === 'string');
-check('the error names the file that failed', err && err.includes('theme.css') && !err.includes('config.json'));
-check('after a write failure no live file changed', unchanged());
+check('a leftover temp file stops the restore', typeof err === 'string' && err.includes('earlier restore'));
+check('the error names the leftover', err && err.includes('theme.css.restore-tmp') && !err.includes('config.json'));
+check('after a leftover temp file no live file changed', unchanged());
+check('the leftover temp file is untouched', GLib.file_test(`${themeTmp}/x`, GLib.FileTest.EXISTS));
 check('the written temp files are gone',
     !GLib.file_test(`${live}/config.json.restore-tmp`, GLib.FileTest.EXISTS)
     && !GLib.file_test(`${live}/workspaces.json.restore-tmp`, GLib.FileTest.EXISTS));
 unblock(themeTmp);
 
-// A replacement fails after config.json was already replaced: it goes back.
-// displays.json comes after config.json and is to be removed; moving it aside fails.
+// The same for the name a file to remove is moved aside to.
 const displaysAside = `${live}/displays.json.restore-old`;
 block(displaysAside);
 err = applySnapshot(snap);
-check('a failed replacement is an error', typeof err === 'string' && err.includes('displays.json'));
+check('a leftover aside file stops the restore', typeof err === 'string' && err.includes('displays.json.restore-old'));
 check('the error says no file was changed', err && err.includes('no file was changed'));
-check('after a failed replacement no live file changed', unchanged());
+check('after a leftover aside file no live file changed', unchanged());
+check('the leftover aside file is untouched', GLib.file_test(`${displaysAside}/x`, GLib.FileTest.EXISTS));
 unblock(displaysAside);
+
+// One file cannot be written: theme.css links to a path below a regular file,
+// which no write gets through, even as root. Nothing changes.
+const notADir = `${dir}/not-a-dir`;
+GLib.file_set_contents(notADir, 'x');
+GLib.unlink(`${live}/theme.css`);
+Gio.File.new_for_path(`${live}/theme.css`).make_symbolic_link(`${notADir}/theme.css`, null);
+err = applySnapshot(snap);
+check('a write failure is an error', typeof err === 'string' && err.includes('theme.css'));
+check('the error names only the file that failed', err && !err.includes('config.json'));
+check('after a write failure no live file changed', read('config.json') === 'config 2'
+    && read('displays.json') === 'displays 2' && read('workspaces.json') === 'workspaces 2');
+check('the written temp files are gone after a write failure',
+    !GLib.file_test(`${live}/config.json.restore-tmp`, GLib.FileTest.EXISTS)
+    && !GLib.file_test(`${live}/workspaces.json.restore-tmp`, GLib.FileTest.EXISTS));
+GLib.unlink(`${live}/theme.css`);
+GLib.unlink(notADir);
+write('theme.css', 'theme 2');
+
+// A replacement fails after config.json was replaced and displays.json moved aside:
+// the rename onto theme.css fails, as a disk error would. Everything goes back.
+const failThemeRename = (from, to) => (to === `${live}/theme.css` ? false : GLib.rename(from, to) === 0);
+err = applySnapshot(snap, null, { rename: failThemeRename });
+check('a failed replacement is an error', typeof err === 'string' && err.includes('theme.css'));
+check('a failed replacement says no file was changed', err && err.includes('no file was changed'));
+check('after a failed replacement no live file changed', unchanged());
+check('nothing is left beside the live files after a rollback',
+    !GLib.file_test(`${live}/displays.json.restore-old`, GLib.FileTest.EXISTS)
+    && !GLib.file_test(`${live}/config.json.restore-tmp`, GLib.FileTest.EXISTS)
+    && !GLib.file_test(`${live}/theme.css.restore-tmp`, GLib.FileTest.EXISTS));
 
 // With nothing in the way the whole point comes back.
 err = applySnapshot(snap);

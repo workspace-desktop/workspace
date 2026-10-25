@@ -86,6 +86,10 @@ export function snapshotLabel(snap) {
     return why ? `${when}, ${why}` : when;
 }
 
+// The rename applySnapshot uses. Tests pass their own to make one replacement fail,
+// which is the only way to reach the rollback once every name was checked free.
+const renameFile = (from, to) => GLib.rename(from, to) === 0;
+
 /**
  * Put a restore point back. `only` limits it to those files (a theme trial touched
  * theme.css alone, and a revert must not clobber what the bar or the compositor
@@ -97,7 +101,7 @@ export function snapshotLabel(snap) {
  * replacement fails, the files already replaced go back to what they were. Returns
  * an error string naming the files that failed, or null.
  */
-export function applySnapshot(snap, only = null) {
+export function applySnapshot(snap, only = null, { rename = renameFile } = {}) {
     // Keep what is about to be replaced. Restoring the wrong point should not be the
     // step there is no way back from. The shell script does the same before it writes.
     // The point being restored is protected from the pruning that this new point
@@ -109,13 +113,22 @@ export function applySnapshot(snap, only = null) {
         .split('\n').map((l) => l.trim()).filter(Boolean);
 
     // Step 1: write every new file next to its target. Nothing live changes yet.
+    // Every name this restore writes or moves to must be free first: a rename
+    // replaces whatever it finds, and a file left there by an earlier restore that
+    // was interrupted may be the only copy of what it held.
+    const taken = (path) => GLib.file_test(path, GLib.FileTest.EXISTS)
+        || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
     const steps = [];
     const failed = [];
+    const inTheWay = [];
     for (const f of SNAP_FILES) {
         if (Array.isArray(only) && !only.includes(f)) continue;
         if (absent.includes(f)) {
             // Absent when the point was taken: remove what was created since.
-            steps.push({ f, remove: true, dest: snapTarget(f) });
+            const dest = snapTarget(f);
+            const aside = `${dest}.restore-old`;
+            if (taken(aside)) inTheWay.push(aside);
+            else steps.push({ f, remove: true, dest, aside });
             continue;
         }
         const src = GLib.build_filenamev([snap.dir, f]);
@@ -131,6 +144,10 @@ export function applySnapshot(snap, only = null) {
             const dest = resolveLink(snapTarget(f));
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
             const tmp = `${dest}.restore-tmp`;
+            if (taken(tmp)) {
+                inTheWay.push(tmp);
+                continue;
+            }
             if (GLib.file_set_contents(tmp, body)) steps.push({ f, dest, tmp });
             else failed.push(f);
         } catch (err) {
@@ -141,6 +158,11 @@ export function applySnapshot(snap, only = null) {
     const dropTemps = () => {
         for (const s of steps) if (s.tmp) GLib.unlink(s.tmp);
     };
+    if (inTheWay.length) {
+        dropTemps();
+        return `An earlier restore left ${inTheWay.join(', ')} behind, so no file was changed. `
+            + `Move ${inTheWay.length > 1 ? 'them' : 'it'} out of the way and try again.`;
+    }
     if (failed.length) {
         dropTemps();
         return `Could not restore ${failed.join(', ')}, so no file was changed. Check permissions on ~/.config/theshell.`;
@@ -154,11 +176,11 @@ export function applySnapshot(snap, only = null) {
         let ok = true;
         if (s.remove) {
             if (GLib.file_test(s.dest, GLib.FileTest.EXISTS)) {
-                s.aside = `${s.dest}.restore-old`;
-                ok = GLib.rename(s.dest, s.aside) === 0;
+                ok = rename(s.dest, s.aside);
+                s.moved = ok;
             }
         } else {
-            ok = GLib.rename(s.tmp, s.dest) === 0;
+            ok = rename(s.tmp, s.dest);
         }
         if (!ok) {
             failed.push(s.f);
@@ -167,7 +189,7 @@ export function applySnapshot(snap, only = null) {
         done.push(s);
     }
     if (!failed.length) {
-        for (const s of done) if (s.aside) GLib.unlink(s.aside);
+        for (const s of done) if (s.moved) GLib.unlink(s.aside);
         return null;
     }
 
@@ -178,7 +200,7 @@ export function applySnapshot(snap, only = null) {
     const notBack = [];
     for (const s of done.reverse()) {
         if (s.remove) {
-            if (s.aside && GLib.rename(s.aside, s.dest) !== 0) notBack.push(s.f);
+            if (s.moved && !rename(s.aside, s.dest)) notBack.push(s.f);
             continue;
         }
         // The point saved just now holds the file as it was, or lists it as absent.
@@ -188,7 +210,7 @@ export function applySnapshot(snap, only = null) {
                 continue;
             }
             const old = readFile(GLib.build_filenamev([kept, s.f]));
-            if (old === null || !GLib.file_set_contents(s.tmp, old) || GLib.rename(s.tmp, s.dest) !== 0) {
+            if (old === null || !GLib.file_set_contents(s.tmp, old) || !rename(s.tmp, s.dest)) {
                 GLib.unlink(s.tmp);
                 notBack.push(s.f);
             }
