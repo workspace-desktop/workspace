@@ -445,7 +445,9 @@ fn peer_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Option<std::os::fd::Own
 }
 
 /// Is the process behind `pidfd` still alive? A zombie counts as alive: its pid
-/// number stays reserved until it is reaped, which is all the caller needs.
+/// number stays reserved until it is reaped, which is all the caller needs. So does
+/// a process we may not signal (EPERM), which here means one running as root: only
+/// ESRCH says the process is gone.
 fn pidfd_alive<F: std::os::fd::AsFd>(pidfd: &F) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: signal 0 sends nothing; the kernel only checks that the target exists
@@ -459,7 +461,7 @@ fn pidfd_alive<F: std::os::fd::AsFd>(pidfd: &F) -> bool {
             0,
         )
     };
-    rc == 0
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// May the client on this freshly accepted socket bind `zwlr_screencopy_v1`?
@@ -600,10 +602,11 @@ fn classify_sandbox(proc_dir: &Path, own_mount_ns: Option<&Path>) -> Option<Sand
     // only looked at when mountinfo, a procfs file, says it is tmpfs. tmpfs lives in
     // the kernel and answers at once.
     //
-    // A bwrap that binds the host root over / (`--bind / /`) is not refused, even with
-    // a `/.flatpak-info` bound in. Flatpak never builds a root that way, and a client
-    // that can write the host's whole filesystem can already change the session's
-    // startup files, so hiding layer-shell from it protects nothing.
+    // A bwrap that binds the host root over / (`--bind / /` or `--ro-bind / /`) is not
+    // refused, even with a `/.flatpak-info` bound in. Flatpak never builds a root that
+    // way, so such a client is not one of the Flatpak or Snap apps this check is for.
+    // With `--bind` it can also change the session's startup files, so hiding
+    // layer-shell from it would protect nothing.
     let Ok(mountinfo) = read_capped(&proc_dir.join("mountinfo"), 1 << 20) else {
         return Some(Sandboxed::Unverifiable);
     };
@@ -812,6 +815,33 @@ mod tests {
         }
         // The test binary is not the portal.
         assert!(!peer_is_screencast_portal(a.as_fd()));
+    }
+
+    /// A pidfd for `pid` from pidfd_open (Linux 5.3+), or None where it is missing.
+    fn open_pidfd(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain syscall with no pointers; a fresh fd is owned below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let fd = std::os::fd::RawFd::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: `fd` is a fresh descriptor nothing else owns.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[test]
+    fn pidfd_alive_tells_a_root_process_from_a_reaped_one() {
+        // pid 1 runs as root. Unless the test does too, signal 0 to it fails with
+        // EPERM, and the process is still alive.
+        if let Some(init) = open_pidfd(1) {
+            assert!(pidfd_alive(&init), "a live process we may not signal is alive");
+        }
+        // A child that has exited and been reaped is gone (ESRCH).
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let fd = open_pidfd(pid);
+        child.wait().unwrap();
+        if let Some(fd) = fd {
+            assert!(!pidfd_alive(&fd), "a reaped child is not alive");
+        }
     }
 
     #[test]
