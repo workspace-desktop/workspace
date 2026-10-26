@@ -22,6 +22,7 @@ import {
     fetchIndex, installFromRegistry, installZip, readManifest, deleteRecursive, registryUrls,
     registryRefusal, reservedUuids, loadedExtraRoots,
 } from '../../the-settings/pages/extensions.js';
+import { isParkedCopy, pickInstallDirs } from '../../the-bar/install-dirs.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 // tools/workspace-ext → the shell tree root is two levels up.
@@ -69,9 +70,13 @@ function scan() {
     // ONE record per installed copy, every root — losing a shadowed copy would
     // defeat "list from every root". Roots are scanned lowest precedence first,
     // so the last copy of a uuid is the one the bar actually loads: `active`.
+    // Within a root, the folders that count are the bar's (pickInstallDirs): an
+    // interrupted install's `.old-*` copy only when it is the only copy of its
+    // uuid, and never a `.staging-*` one.
     const copies = [];
     for (const root of ROOTS) {
         let en = null;
+        const found = [];
         try {
             // Follow directory symlinks, as the bar's discovery does — a user dir
             // that symlinks a checkout is loaded there and must be listed here.
@@ -82,20 +87,24 @@ function scan() {
                 if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
                 const path = GLib.build_filenamev([root.path, info.get_name()]);
                 const manifest = readManifest(path);
-                if (!manifest) continue;
-                const problem = loadProblem(path, root.kind);
-                copies.push({
-                    uuid: manifest.uuid,
-                    name: manifest.name || manifest.uuid,
-                    version: `${manifest.version ?? ''}`,
-                    description: manifest.description || '',
-                    root: root.kind,
-                    path,
-                    ...(problem ? { problem } : {}),
-                });
+                if (manifest) found.push({ name: info.get_name(), path, manifest });
             }
         } catch (e) { /* absent root */ } finally {
             try { en?.close(null); } catch (e) { /* closed */ }
+        }
+        const counted = new Set(pickInstallDirs(found.map((f) => ({ name: f.name, uuid: f.manifest.uuid }))));
+        for (const { name, path, manifest } of found) {
+            if (!counted.has(name)) continue;
+            const problem = loadProblem(path, root.kind);
+            copies.push({
+                uuid: manifest.uuid,
+                name: manifest.name || manifest.uuid,
+                version: `${manifest.version ?? ''}`,
+                description: manifest.description || '',
+                root: root.kind,
+                path,
+                ...(problem ? { problem } : {}),
+            });
         }
     }
     // The copy the bar loads: the highest-precedence one it would NOT refuse.
@@ -225,15 +234,25 @@ async function main() {
             // CANONICAL user root: $XDG_DATA_HOME is taken as given, and a value
             // spelled with a `..` would otherwise refuse every legitimate remove.
             const userRoot = GLib.canonicalize_filename(USER_DIR, null);
-            const target = GLib.build_filenamev([userRoot, uuid]);
+            let target = GLib.build_filenamev([userRoot, uuid]);
             if (GLib.canonicalize_filename(target, null) !== target) {
                 fail(`refusing a path outside the user root: ${target}`);
             }
             if (!GLib.file_test(target, GLib.FileTest.IS_DIR)) {
                 const elsewhere = scan().find((e) => e.uuid === uuid && e.active);
-                fail(elsewhere
-                    ? `${uuid} is a ${elsewhere.root} extension (${elsewhere.path}); only user-root extensions can be removed here`
-                    : `${uuid} is not installed`);
+                if (elsewhere?.root === 'user' && isParkedCopy(GLib.path_get_basename(elsewhere.path))) {
+                    // An interrupted install left only the parked `.old-*` copy, and
+                    // the bar loads it as this extension. It goes the same way, with
+                    // the same checks below.
+                    target = GLib.build_filenamev([userRoot, GLib.path_get_basename(elsewhere.path)]);
+                    if (GLib.canonicalize_filename(target, null) !== target) {
+                        fail(`refusing a path outside the user root: ${target}`);
+                    }
+                } else {
+                    fail(elsewhere
+                        ? `${uuid} is a ${elsewhere.root} extension (${elsewhere.path}); only user-root extensions can be removed here`
+                        : `${uuid} is not installed`);
+                }
             }
             if (GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) fail(`refusing to remove a symlinked dir: ${target}`);
             // The directory's NAME is convention; its manifest is its identity. A
