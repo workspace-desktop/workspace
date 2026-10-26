@@ -1654,6 +1654,19 @@ mod tests {
         assert_eq!(at(32, 32)[3], 0, "the middle of the card has no patch");
         assert_eq!(at(47, 47)[3], 255, "bottom right too");
 
+        // A neighbour card hanging off the top of the screen, as above a side
+        // strip's current card: only the screen cuts it, so its two bottom
+        // corners are rounded and the two off screen are not drawn.
+        let upper = Rectangle::<i32, Logical>::new((16, -20).into(), (32, 40).into());
+        patches.clear();
+        prepared.corners(&mut state, 1, upper, screen, 12, 1.0, 1.0, 1.0, &mut patches);
+        assert_eq!(patches.len(), 2, "the on-screen corners only");
+        let px = draw(&mut renderer, &patches);
+        let at = |x: usize, y: usize| px[y * 64 + x];
+        assert_eq!(at(16, 19)[3], 255, "the bottom left corner is rounded");
+        assert_eq!(at(47, 19)[3], 255, "the bottom right one too");
+        assert_eq!(at(32, 10)[3], 0, "the card itself has no patch");
+
         let mut shadows = Vec::new();
         prepared.shadow(&mut state, 0, card, screen, 4, 1.0, 1.0, &mut shadows);
         let px = draw(&mut renderer, &shadows);
