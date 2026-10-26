@@ -14,6 +14,9 @@
 //  - a folder renamed to another dot name, with nothing coming back, falls back
 //    to the lower-ranked copy; renamed back, the user copy returns
 //  - a folder parked as `.old-*` with nothing coming back stays mounted from there
+//  - a replacement with a broken metadata.json keeps the last-good instance
+//    mounted and watched, so fixing the file reloads it; a replacement with a
+//    valid but different uuid still swaps identities
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -235,6 +238,68 @@ export function enable(ctx) {
     await wait(600);
     check(host._exts.get(SWAP)?.dir === `${userRoot}/.old-c9d0` && shownStart() === 'SWAP3',
         `a lone parked copy stays mounted (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
+
+    // 7. A replacement whose metadata.json is broken is a broken edit, not a new
+    //    identity: the working copy stays, never empties its slot, never yields to
+    //    the lower-ranked copy, and keeps a live monitor on its folder.
+    const KEEP = 'keep@test';
+    const keepDir = `${userRoot}/${KEEP}`;
+    const shownCenter = () => {
+        const labels = [];
+        for (let c = slots.center.get_first_child(); c; c = c.get_next_sibling()) labels.push(c.get_label());
+        return labels.join(',');
+    };
+    writeExt(keepDir, 'KEEP1', 0, { uuid: KEEP });
+    writeExt(`${extraRoot}/${KEEP}`, 'KEEP-EXTRA', 0, { uuid: KEEP });
+    const OTHER = 'other@test';
+    host.applyPlacement([{ uuid: UUID, slot: 'end' }, { uuid: SWAP, slot: 'start' },
+        { uuid: KEEP, slot: 'center' }, { uuid: OTHER, slot: 'center' }]);
+    await host._loadExtension(keepDir);
+    await wait(400); // writing the folder into the watched root also reloads it once
+    check(shownCenter() === 'KEEP1', `${KEEP} is mounted (got ${shownCenter()})`);
+    const keepBefore = host._exts.get(KEEP);
+    const brokenStaging = `${userRoot}/.staging-0b0b`;
+    writeExt(brokenStaging, 'KEEP-BROKEN', 0, { uuid: KEEP });
+    GLib.file_set_contents(`${brokenStaging}/metadata.json`, '{ "uuid": "keep@test", "name": \n');
+    await wait(200);
+    const centerSamples = new Set();
+    const centerSampler = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5, () => {
+        centerSamples.add(shownCenter());
+        return GLib.SOURCE_CONTINUE;
+    });
+    GLib.rename(keepDir, `${userRoot}/.old-0c0c`);
+    GLib.rename(brokenStaging, keepDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-0c0c`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    GLib.source_remove(centerSampler);
+    let keep = host._exts.get(KEEP);
+    check(keep?.dir === keepDir && shownCenter() === 'KEEP1',
+        `a broken replacement keeps the last-good instance (got ${keep?.dir}, ${shownCenter()})`);
+    check(!centerSamples.has('') && !centerSamples.has('KEEP-EXTRA'),
+        `the slot never emptied and the lower copy never mounted (saw ${JSON.stringify([...centerSamples])})`);
+    check(keep === keepBefore, 'it is the same instance, not disposed or reloaded');
+    check(keep?.monitor && !keep.monitor.is_cancelled(), 'its folder is watched again');
+    check(host._byDir.get(keepDir) === KEEP, 'the folder still maps to it');
+
+    //    Fixing metadata.json reloads it like any hot edit.
+    writeExt(keepDir, 'KEEP2', 0, { uuid: KEEP });
+    await wait(600);
+    check(host._exts.get(KEEP)?.dir === keepDir && shownCenter() === 'KEEP2',
+        `fixing the manifest loads the new copy (got ${host._exts.get(KEEP)?.dir}, ${shownCenter()})`);
+
+    // 8. A replacement with a valid, different uuid is a new identity: the old one
+    //    leaves (its lower-ranked copy may take over), the new one owns the folder.
+    const otherStaging = `${userRoot}/.staging-0d0d`;
+    writeExt(otherStaging, 'OTHER', 0, { uuid: OTHER });
+    await wait(200);
+    GLib.rename(keepDir, `${userRoot}/.old-0e0e`);
+    GLib.rename(otherStaging, keepDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-0e0e`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    check(host._exts.get(OTHER)?.dir === keepDir && host._byDir.get(keepDir) === OTHER,
+        `a valid different uuid takes the folder (got ${host._exts.get(OTHER)?.dir}, ${host._byDir.get(keepDir)})`);
+    check(host._exts.get(KEEP)?.dir !== keepDir && globalThis.__wsRace.cleaned.includes('KEEP2'),
+        `the old identity left the folder (now ${host._exts.get(KEEP)?.dir ?? 'unloaded'})`);
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

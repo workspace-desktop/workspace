@@ -1756,8 +1756,21 @@ export class ExtensionHost {
             if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
                 // A parked folder's name now holds a different extension: the old
                 // one left, so unload it before the new one loads under that name.
+                // Only a manifest that validates counts as a different identity. A
+                // broken one (bad JSON, no uuid) is a broken edit: the last-good
+                // instance stays mounted, the load below rejects the copy, and
+                // _rewatchParked watches the folder again, so fixing metadata.json
+                // reloads it like any hot edit.
                 const parkedUuid = this._byDir.get(dir);
-                if (parkedUuid && manifestUuid(dir) !== parkedUuid) this._unloadByDir(dir);
+                if (parkedUuid) {
+                    let next = null;
+                    try {
+                        next = this._readManifest(dir).uuid;
+                    } catch (e) {
+                        log(`[bar/host] keeping ${parkedUuid} mounted: the folder that replaced it at ${dir} has no valid manifest (${e.message})`);
+                    }
+                    if (next !== null && next !== parkedUuid) this._unloadByDir(dir);
+                }
                 this._loadExtension(dir)
                     .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
                     .finally(() => this._rewatchParked(dir));
