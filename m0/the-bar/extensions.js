@@ -1788,7 +1788,10 @@ export class ExtensionHost {
             // as discovery's enumeration does; the load below still runs the trust
             // gate on whatever the name resolves to.
             if (!GLib.file_test(dir, GLib.FileTest.IS_DIR)) {
-                if (parked) this._unloadByDir(dir);
+                // Whether or not an instance is still mounted from it (a hide during
+                // the debounce tears it down early), the folder is gone: drop what
+                // names it, or the editor palette keeps offering a missing folder.
+                this._unloadByDir(dir);
                 return GLib.SOURCE_REMOVE;
             }
             const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);

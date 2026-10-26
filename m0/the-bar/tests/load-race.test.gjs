@@ -37,6 +37,10 @@
 //    folder unloads whatever is mounted from it
 //  - a load whose import lands after the folder started naming another uuid is
 //    discarded, whether that uuid mounted from it or failed to load
+//  - a mounted folder renamed onto a parked name inside the settle window: the
+//    restore mounts it there, the parked uuid leaves, one owner remains
+//  - a parked extension hidden during the window whose folder never returns
+//    leaves no remembered folder behind
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -658,6 +662,55 @@ export function enable(ctx) {
         `a late import of A is dropped when the folder names B, even unowned (owners ${JSON.stringify(ownersOf(late2Dir))})`);
     check(visible('LATE2-A').length === 0, 'A never shows');
     invariants('19 late import, B rejected');
+
+    // 20. Opus's sequence. A is mounted from U/opus-a, B from U/opus-b. U/opus-a is
+    //     parked (renamed to .old-*), and within the 150 ms settle U/opus-b is
+    //     renamed onto U/opus-a. B's removal restores B from the folder that now
+    //     holds it, U/opus-a, which is still mapped to the parked A: A must leave
+    //     instead of staying mounted with no monitor and no mapping.
+    const OA = 'opus-a@test';
+    const OB = 'opus-b@test';
+    const oaDir = `${userRoot}/${OA}`;
+    const obDir = `${userRoot}/${OB}`;
+    writeExt(oaDir, 'OPUS-A', 0, { uuid: OA });
+    writeExt(obDir, 'OPUS-B', 0, { uuid: OB });
+    await host._loadExtension(oaDir);
+    await host._loadExtension(obDir);
+    await wait(400);
+    GLib.rename(oaDir, `${userRoot}/.old-2a2a`);
+    GLib.rename(obDir, oaDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-2a2a`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(700);
+    check(JSON.stringify(ownersOf(oaDir)) === JSON.stringify([OB]) && host._byDir.get(oaDir) === OB,
+        `B, renamed onto A's parked name, owns it (owners ${JSON.stringify(ownersOf(oaDir))})`);
+    check(!host._exts.has(OA) && ownersOf(obDir).length === 0,
+        `A left, and nothing is mounted from B's old name (A ${host._exts.get(OA)?.dir ?? 'unloaded'})`);
+    check(JSON.stringify(visible('OPUS-A', 'OPUS-B')) === '["OPUS-B"]',
+        `one widget, B's (widgets ${JSON.stringify(visible('OPUS-A', 'OPUS-B'))})`);
+    check(host._exts.get(OB)?.monitor && !host._exts.get(OB).monitor.is_cancelled(), 'B watches its new folder');
+    invariants('20 rename onto a parked name');
+
+    // 21. A parked extension is hidden by a placement edit during the window and
+    //     its folder never returns. The settle finds nothing at the name, so the
+    //     remembered folder and name go too: the palette must not offer a folder
+    //     that is not there.
+    const HP = 'hidden-park@test';
+    const hpDir = `${userRoot}/${HP}`;
+    writeExt(hpDir, 'HP1', 0, { uuid: HP });
+    await host._loadExtension(hpDir);
+    await wait(400);
+    check(host._knownDirs.get(HP) === hpDir, `${HP} is mounted and remembered`);
+    const current = [...host._placement].map(([uuid, p]) => ({ uuid, slot: p.slot ?? undefined, enabled: p.enabled }));
+    GLib.rename(hpDir, `${userRoot}/.old-3b3b`);
+    await wait(50); // the rename is seen and parked; the 150 ms settle is pending
+    check(host._exts.get(HP)?.monitor === null, 'the folder is parked (its monitor stopped)');
+    host.applyPlacement([...current, { uuid: HP, enabled: false }]);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-3b3b`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    check(!host._exts.has(HP) && host._knownDirs.get(HP) !== hpDir && !host._names.has(HP),
+        `the hidden extension's missing folder is forgotten (knownDirs ${host._knownDirs.get(HP)})`);
+    host.applyPlacement(current);
+    invariants('21 hidden while parked');
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);
