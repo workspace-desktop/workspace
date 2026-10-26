@@ -112,6 +112,8 @@ Handed fresh to `enable()` on every (re)load:
 - **Tracked resources.** Use these so reload/unload frees everything for you:
   `ctx.timeoutAdd(ms, cb)`, `ctx.timeoutAddSeconds(s, cb)` (clamped to 1 s–1 day),
   `ctx.connect(obj, sig, cb)`, `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.
+  Cancel a pending timer with `ctx.timeoutRemove(id)`, not `GLib.source_remove(id)`:
+  the host keeps the id until the timer fires, and frees it again on reload.
 - **Launching:** `ctx.launchApp(appInfo, paths?)`, `ctx.openUri(uri)`,
   `ctx.spawnDetached(argv, label?, env?)`, where `env` is a list of `NAME=value` strings
   added to the child's environment. Always these, never `Gio.AppInfo.launch()` /

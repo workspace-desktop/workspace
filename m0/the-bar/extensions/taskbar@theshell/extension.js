@@ -120,7 +120,7 @@ export function enable(ctx) {
             // GLib.file_set_contents lands as a temp file renamed onto
             // settings.json; touchedNames matches that too.
             if (!touchedNames(['settings.json'], f, other, event).length) return;
-            if (debounce) GLib.source_remove(debounce);
+            if (debounce) ctx.timeoutRemove(debounce);
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
                 const before = JSON.stringify(settings);
@@ -173,13 +173,23 @@ export function enable(ctx) {
         GLib.mkdir_with_parents(pinsDir, 0o755);
         const pinsMonitor = Gio.File.new_for_path(pinsDir).monitor_directory(
             Gio.FileMonitorFlags.WATCH_MOVES, null);
+        // Debounced like the settings watcher: a file created in place (an editor,
+        // `echo >`) arrives as CREATED and then CHANGES_DONE_HINT.
+        let pinsDebounce = 0;
         ctx.connect(pinsMonitor, 'changed', (_m, file, other, event) => {
             // The taskbar's own writePins and the dock both write pins.json as a
             // temp file renamed onto it, so the name is in `other`, not `file`.
-            if (touchedNames(['pins.json'], file, other, event).length) {
+            if (!touchedNames(['pins.json'], file, other, event).length) return;
+            if (pinsDebounce) ctx.timeoutRemove(pinsDebounce);
+            pinsDebounce = ctx.timeoutAdd(150, () => {
+                pinsDebounce = 0;
+                const before = [...pinnedIds].sort().join('\n');
                 readPinned();
-                render();
-            }
+                // "Pin <app>" reaches the screen only through here. A reorder in the
+                // dock rewrites the file without changing the pinned set.
+                if ([...pinnedIds].sort().join('\n') !== before) render();
+                return GLib.SOURCE_REMOVE;
+            });
         });
         // Cancel on teardown or every hot reload leaks an inotify watch (Kimi).
         if (ctx.onCleanup) ctx.onCleanup(() => pinsMonitor.cancel());

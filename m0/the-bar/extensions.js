@@ -1404,6 +1404,13 @@ export class ExtensionHost {
                 timeouts.add(id);
                 return id;
             },
+            // Cancel a pending timeoutAdd/timeoutAddSeconds source early (a debounce
+            // restarting). A plain GLib.source_remove leaves the id in `timeouts`,
+            // and _dispose would later remove whatever source got that id next.
+            // Ids this ctx did not hand out, or that already fired, are ignored.
+            timeoutRemove: (id) => {
+                if (id && timeouts.delete(id)) GLib.source_remove(id);
+            },
             // Launching. Every app an extension starts goes through these, never
             // Gio.AppInfo.launch() / launch_default_for_uri(): the bar runs with
             // gtk4-layer-shell preloaded (fatal to GTK2/3 apps that inherit it), a

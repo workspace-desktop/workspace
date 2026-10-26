@@ -555,7 +555,7 @@ export function enable(ctx) {
             const hit = touchedNames(['pins.json', 'settings.json'], f, other, event);
             if (!hit.length) return;
             if (hit.includes('settings.json')) settingsTouched = true;
-            if (debounce) GLib.source_remove(debounce);
+            if (debounce) ctx.timeoutRemove(debounce);
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
                 const before = JSON.stringify([pins, settings]);

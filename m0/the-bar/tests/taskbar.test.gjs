@@ -179,6 +179,7 @@ async function runChild() {
             barSize: 48,
             settings: {},
             timeoutAdd: (ms, cb) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, cb),
+            timeoutRemove: (id) => GLib.source_remove(id),
             connect: (obj, sig, cb) => obj.connect(sig, cb),
             subscribeSignal: (proxy, name, cb) => proxy.connectSignal(name, cb),
             onCleanup: (fn) => cleanups.push(fn),
