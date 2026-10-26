@@ -87,11 +87,21 @@ function describe(t) {
     return { title: t.label, sub: res };
 }
 
+// Where the badges sit: at the top centre of each screen, just below what the bars
+// reserve there. Not in the middle like the Settings badges: the dialog opens centred
+// on its screen, and a centred badge hid its middle tile (VM report). Small enough to
+// clear a centred dialog on a 768 px high screen: a 435 px dialog starts at
+// (768 - 435) / 2 = 166 px; the default top bar reserves 32 px, the margin is 8 px
+// and the badge 84 px (BADGE_CSS, measured in GTK), so the badge ends at 124 px.
+const BADGE_MARGIN = 8;
+
 /**
- * A number badge on every screen the dialog offers, drawn like the identify badges in
- * Settings → Displays: a layer-shell overlay, content-sized and centred on its monitor,
- * that takes no keyboard and no pointer, so it never gets between the user and the
- * dialog. Only with more than one screen: with one there is nothing to tell apart.
+ * A number badge on every screen the dialog offers, like the identify badges in
+ * Settings → Displays but smaller: a layer-shell overlay, content-sized, anchored to
+ * the top edge only (so centred along it) with exclusive zone 0, which makes the Core
+ * place it in the area the bars leave free. It takes no keyboard and no pointer, so it
+ * never gets between the user and the dialog. Only with more than one screen: with one
+ * there is nothing to tell apart.
  */
 function showBadges(targets) {
     if (targets.length < 2 || !LayerShell) return;
@@ -121,6 +131,9 @@ function showBadges(targets) {
             LayerShell.set_namespace(w, 'theshell-identify');
             LayerShell.set_layer(w, LayerShell.Layer.OVERLAY);
             LayerShell.set_keyboard_mode(w, LayerShell.KeyboardMode.NONE);
+            LayerShell.set_anchor(w, LayerShell.Edge.TOP, true);
+            LayerShell.set_margin(w, LayerShell.Edge.TOP, BADGE_MARGIN);
+            LayerShell.set_exclusive_zone(w, 0);
             LayerShell.set_monitor(w, mon);
             // An empty input region: the Core hit-tests the surface's input region, so a
             // click on the badge goes through to whatever is under it, the dialog included.
@@ -133,18 +146,13 @@ function showBadges(targets) {
                 passThrough();
                 surface.connect_after('layout', passThrough);
             });
-            const badge = new Gtk.Box({
-                orientation: Gtk.Orientation.VERTICAL,
-                spacing: 2,
-                halign: Gtk.Align.CENTER,
-                valign: Gtk.Align.CENTER,
-            });
-            badge.add_css_class('identify-badge');
+            const badge = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            badge.add_css_class('picker-badge');
             const num = new Gtk.Label({ label: `${t.number}` });
-            num.add_css_class('identify-number');
+            num.add_css_class('picker-number');
             badge.append(num);
-            const name = new Gtk.Label({ label: t.label });
-            name.add_css_class('identify-name');
+            const name = new Gtk.Label({ label: t.label, ellipsize: 3 /* END */, max_width_chars: 28 });
+            name.add_css_class('picker-name');
             badge.append(name);
             w.set_child(badge);
             w.present();
@@ -155,18 +163,20 @@ function showBadges(targets) {
     }
 }
 
-// The badge style, as Settings → Displays has it (identify-* in the-settings/style.css).
+// The badge style: the colours of the identify badges in Settings → Displays
+// (identify-* in the-settings/style.css), at a size that fits above a centred dialog
+// (BADGE_MARGIN). Sizes in px, so the height does not grow with the font setting.
 // Only the window is made transparent. A rule for `window.identify-window > *` would
-// also match the badge, the window's child, and outweigh `.identify-badge`, taking
+// also match the badge, the window's child, and outweigh the badge's own rule, taking
 // its dark background away.
 const BADGE_CSS = `
     window.identify-window { background: none; background-color: transparent; box-shadow: none; }
-    .identify-badge { background-color: rgba(0, 0, 0, 0.82); color: #ffffff;
-                      border-radius: 28px; padding: 26px 40px;
-                      border: 2px solid alpha(#ffffff, 0.16); }
-    .identify-number { font-size: 5.5em; font-weight: 800; font-feature-settings: "tnum";
-                       line-height: 1.0; }
-    .identify-name { font-size: 1.05em; font-weight: 600; opacity: 0.78; padding-top: 6px; }
+    .picker-badge { background-color: rgba(0, 0, 0, 0.82); color: #ffffff;
+                    border-radius: 18px; padding: 6px 22px 8px;
+                    border: 2px solid alpha(#ffffff, 0.16); }
+    .picker-number { font-size: 40px; font-weight: 800; font-feature-settings: "tnum";
+                     line-height: 1.0; }
+    .picker-name { font-size: 14px; font-weight: 600; opacity: 0.78; }
 `;
 
 /** Fetch the output state synchronously — we have nothing to show until it lands. */
