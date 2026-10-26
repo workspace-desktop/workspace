@@ -11,7 +11,8 @@
 //!
 //! The search order follows GTK 4: the session's icon theme and the themes it
 //! inherits, then Adwaita and the themes it inherits, then hicolor, then the
-//! unthemed pixmaps directories. The session's theme is `gtk-icon-theme-name` from
+//! unthemed directories: icons placed straight in an icon base directory, then
+//! the pixmaps directories. The session's theme is `gtk-icon-theme-name` from
 //! GTK's settings.ini, else Adwaita, which is also GTK's default. A theme picked
 //! only through gsettings is not read: that needs dconf or the settings portal.
 //!
@@ -31,11 +32,18 @@ use resvg::usvg;
 /// Themes kept in one search chain before hicolor, counting Adwaita and every
 /// theme reached through `Inherits=`.
 const MAX_THEMES: usize = 12;
+/// Theme names looked up for one chain, found or not, before hicolor. Each
+/// lookup costs a stat per base directory, so the names an index lists but no
+/// base has must be bounded too, not only the themes that load.
+const MAX_THEME_LOOKUPS: usize = 32;
+/// `Inherits=` entries read from one index.theme.
+const MAX_INHERITS: usize = 16;
 /// Directories kept per theme index. hicolor lists about 650.
 const MAX_DIRS_PER_THEME: usize = 2048;
 /// Existing `<base>/<theme>/<dir>` paths kept per theme.
 const MAX_FOUND_PER_THEME: usize = 4096;
-/// Base directories taken from the environment.
+/// Base directories taken from the environment, and separately the unthemed
+/// directories searched last.
 const MAX_BASES: usize = 32;
 /// Largest index.theme read. hicolor's is 55 KiB.
 const MAX_INDEX_BYTES: u64 = 1024 * 1024;
@@ -125,7 +133,7 @@ fn resolver() -> Arc<Resolver> {
         }
     }
     let r = Arc::new(Resolver::from_env());
-    tracing::debug!(themes = ?r.theme_names(), "icon themes read");
+    tracing::debug!(themes = ?r.theme_names(), lookups = r.lookups, "icon themes read");
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), r.clone()));
     r
 }
@@ -186,6 +194,8 @@ pub(crate) struct Resolver {
     themes: Vec<Theme>,
     /// Unthemed icons, as `<dir>/<name>.<ext>`.
     pixmaps: Vec<PathBuf>,
+    /// Theme names looked up while building, found or not.
+    lookups: usize,
 }
 
 impl Resolver {
@@ -211,14 +221,7 @@ impl Resolver {
                     PathBuf::from("/usr/share"),
                 ]
             });
-
-        // GTK 4's order: the user's data dir, ~/.icons, then the system data dirs.
-        let mut bases = Vec::new();
-        bases.extend(data_home.iter().map(|d| d.join("icons")));
-        bases.extend(home.iter().map(|h| h.join(".icons")));
-        bases.extend(data_dirs.iter().map(|d| d.join("icons")));
-        let mut pixmaps: Vec<PathBuf> = data_dirs.iter().map(|d| d.join("pixmaps")).collect();
-        pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
+        let (bases, pixmaps) = search_dirs(home.as_deref(), data_home.as_deref(), &data_dirs);
 
         let theme = config_home
             .and_then(|c| {
@@ -232,21 +235,27 @@ impl Resolver {
     }
 
     /// The chain starting at `theme`, with themes in `bases` (each holding
-    /// `<theme>/index.theme`) and unthemed icons in `pixmaps`.
+    /// `<theme>/index.theme`). Unthemed icons are searched last, straight in
+    /// `bases` and then in `pixmaps`, as the spec's final fallback does.
     pub(crate) fn new(theme: &str, bases: &[PathBuf], pixmaps: &[PathBuf]) -> Self {
         let bases = existing_dirs(bases);
-        let mut themes = Vec::new();
+        let mut walk = Walk {
+            seen: HashSet::from([HICOLOR.to_string()]),
+            lookups: 0,
+            themes: Vec::new(),
+        };
         // hicolor is the last theme searched, even when a theme above inherits
         // it: the walk skips it and it goes on the end.
-        let mut seen = HashSet::from([HICOLOR.to_string()]);
         for start in [theme, DEFAULT_THEME] {
-            add_theme(start, &bases, &mut seen, &mut themes);
+            add_theme(start, &bases, &mut walk);
         }
-        seen.remove(HICOLOR);
-        add_theme(HICOLOR, &bases, &mut seen, &mut themes);
+        walk.seen.remove(HICOLOR);
+        add_theme(HICOLOR, &bases, &mut walk);
+        let unthemed: Vec<PathBuf> = bases.iter().chain(pixmaps).cloned().collect();
         Self {
-            themes,
-            pixmaps: existing_dirs(pixmaps),
+            themes: walk.themes,
+            pixmaps: existing_dirs(&unthemed),
+            lookups: walk.lookups,
         }
     }
 
@@ -282,6 +291,25 @@ impl Resolver {
     }
 }
 
+/// The icon base directories in GTK 4's order (the user's data dir, ~/.icons,
+/// then the system data dirs), and the pixmaps directories searched after them
+/// for unthemed icons: the user's, the system data dirs', then /usr/share/pixmaps.
+fn search_dirs(
+    home: Option<&Path>,
+    data_home: Option<&Path>,
+    data_dirs: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bases = Vec::new();
+    bases.extend(data_home.map(|d| d.join("icons")));
+    bases.extend(home.map(|h| h.join(".icons")));
+    bases.extend(data_dirs.iter().map(|d| d.join("icons")));
+    let mut pixmaps = Vec::new();
+    pixmaps.extend(data_home.map(|d| d.join("pixmaps")));
+    pixmaps.extend(data_dirs.iter().map(|d| d.join("pixmaps")));
+    pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
+    (bases, pixmaps)
+}
+
 /// `dir/file` for the first of `files` that is a regular file.
 fn first_file(dir: &Path, files: &[String]) -> Option<PathBuf> {
     files.iter().map(|f| dir.join(f)).find(|p| p.is_file())
@@ -307,13 +335,22 @@ fn existing_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// The state of one chain build.
+struct Walk {
+    seen: HashSet<String>,
+    lookups: usize,
+    themes: Vec<Theme>,
+}
+
 /// Add theme `name` and, depth first, the themes it inherits.
-fn add_theme(name: &str, bases: &[PathBuf], seen: &mut HashSet<String>, out: &mut Vec<Theme>) {
+fn add_theme(name: &str, bases: &[PathBuf], walk: &mut Walk) {
     // hicolor always fits: it is the fallback every theme relies on.
-    let full = out.len() >= MAX_THEMES && name != HICOLOR;
-    if full || icon_name(name) != Some(name) || !seen.insert(name.to_string()) {
+    let full =
+        (walk.themes.len() >= MAX_THEMES || walk.lookups >= MAX_THEME_LOOKUPS) && name != HICOLOR;
+    if full || icon_name(name) != Some(name) || !walk.seen.insert(name.to_string()) {
         return;
     }
+    walk.lookups += 1;
     let roots: Vec<PathBuf> = bases
         .iter()
         .map(|b| b.join(name))
@@ -366,13 +403,13 @@ fn add_theme(name: &str, bases: &[PathBuf], seen: &mut HashSet<String>, out: &mu
             }
         }
     }
-    out.push(Theme {
+    walk.themes.push(Theme {
         name: name.to_string(),
         dirs,
         found,
     });
     for parent in inherits {
-        add_theme(&parent, bases, seen, out);
+        add_theme(&parent, bases, walk);
     }
 }
 
@@ -436,22 +473,26 @@ fn parse_index(text: &str) -> (Vec<String>, Vec<ThemeDir>) {
             sections.entry(section).or_default().insert(k, v);
         }
     }
-    let list = |key: &str| -> Vec<&str> {
+    let list = |key: &str, cap: usize| -> Vec<&str> {
         head.get(key)
             .map(|v| {
                 v.split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .take(cap)
                     .collect()
             })
             .unwrap_or_default()
     };
-    let inherits = list("Inherits").into_iter().map(String::from).collect();
+    let inherits = list("Inherits", MAX_INHERITS)
+        .into_iter()
+        .map(String::from)
+        .collect();
     let mut dirs = Vec::new();
     let mut listed = HashSet::new();
-    for rel in list("Directories")
+    for rel in list("Directories", 2 * MAX_DIRS_PER_THEME)
         .into_iter()
-        .chain(list("ScaledDirectories"))
+        .chain(list("ScaledDirectories", 2 * MAX_DIRS_PER_THEME))
     {
         if dirs.len() >= MAX_DIRS_PER_THEME {
             break;
@@ -707,6 +748,12 @@ mod tests {
             SVG,
         );
         s.write("pixmaps/legacy-app.png", &png(32));
+        // Loose icons straight in a base directory, as apps drop them into
+        // ~/.local/share/icons. A themed icon of the same name still wins.
+        s.write("usr/icons/loose-app.svg", SVG);
+        s.write("pixmaps/loose-app.png", &png(32));
+        s.write("flatpak/icons/flat-loose.png", &png(32));
+        s.write("usr/icons/themed.png", &png(32));
         s.write("pixmaps/xpm-only.xpm", b"/* XPM */");
         let bases = [
             s.path("flatpak/icons"),
@@ -843,6 +890,118 @@ mod tests {
             "an unknown theme leaves Adwaita and hicolor"
         );
         assert_eq!(none.find("anything", 48), None);
+    }
+
+    #[test]
+    fn loose_icons_in_base_dirs_come_before_pixmaps() {
+        let (s, r) = tree();
+        let at = |rel: &str| Some(s.path(rel));
+        assert_eq!(
+            r.find("loose-app", 48),
+            at("usr/icons/loose-app.svg"),
+            "a base dir before pixmaps"
+        );
+        assert_eq!(
+            r.find("flat-loose", 48),
+            at("flatpak/icons/flat-loose.png"),
+            "every base dir counts"
+        );
+        assert_eq!(
+            r.find("themed", 48),
+            at("usr/icons/Session/48x48/apps/themed.png"),
+            "themes first"
+        );
+        assert_eq!(r.find("../usr/icons/loose-app", 48), None);
+    }
+
+    #[test]
+    fn search_dirs_follow_the_spec_order() {
+        let home = PathBuf::from("/h");
+        let data_home = home.join(".local/share");
+        let data_dirs = [PathBuf::from("/flat"), PathBuf::from("/usr/share")];
+        let (bases, pixmaps) = search_dirs(Some(&home), Some(&data_home), &data_dirs);
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            bases,
+            p(&[
+                "/h/.local/share/icons",
+                "/h/.icons",
+                "/flat/icons",
+                "/usr/share/icons"
+            ])
+        );
+        assert_eq!(
+            pixmaps,
+            p(&[
+                "/h/.local/share/pixmaps",
+                "/flat/pixmaps",
+                "/usr/share/pixmaps",
+                "/usr/share/pixmaps"
+            ])
+        );
+        // The repeat goes when the directories are checked.
+        let s = Scratch::new("dirs");
+        std::fs::create_dir_all(s.path("a")).unwrap();
+        assert_eq!(
+            existing_dirs(&[s.path("a"), s.path("a"), s.path("gone")]),
+            [s.path("a")]
+        );
+    }
+
+    /// An accepted index whose Inherits= lists 100,000 themes that no base has:
+    /// the walk looks up a bounded number of names and still ends in hicolor.
+    #[test]
+    fn missing_parents_are_bounded() {
+        let s = Scratch::new("parents");
+        let mut index = String::from("[Icon Theme]\nInherits=");
+        for i in 0..100_000 {
+            index.push_str(&format!("m{i},"));
+        }
+        index.push_str("\nDirectories=d\n[d]\nSize=48\n");
+        assert!(
+            index.len() as u64 <= MAX_INDEX_BYTES,
+            "the index is accepted"
+        );
+        s.write("icons/Big/index.theme", index.as_bytes());
+        s.write(
+            "icons/hicolor/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("Big", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["Big", HICOLOR]);
+        assert!(
+            r.lookups <= MAX_INHERITS + 3,
+            "{} theme names looked up",
+            r.lookups
+        );
+        // Many themes that each list missing parents stay under the total cap.
+        for i in 0..40 {
+            let body = format!(
+                "[Icon Theme]\nInherits=gone-{i}-a,gone-{i}-b,T{}\nDirectories=d\n[d]\nSize=48\n",
+                i + 1
+            );
+            s.write(&format!("icons/T{i}/index.theme"), body.as_bytes());
+        }
+        let r = Resolver::new("T0", &[s.path("icons")], &[]);
+        assert!(
+            r.lookups <= MAX_THEME_LOOKUPS + 1,
+            "{} theme names looked up",
+            r.lookups
+        );
+        assert_eq!(r.theme_names().last(), Some(&HICOLOR));
+        // A real parent listed among missing ones is still found.
+        s.write(
+            "icons/Mixed/index.theme",
+            b"[Icon Theme]\nInherits=nope-1,nope-2,Real\nDirectories=d\n[d]\nSize=48\n",
+        );
+        s.write(
+            "icons/Real/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("Mixed", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["Mixed", "Real", HICOLOR]);
+        let (inherits, _) = parse_index(&index);
+        assert_eq!(inherits.len(), MAX_INHERITS);
     }
 
     #[test]
