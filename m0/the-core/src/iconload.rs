@@ -21,7 +21,9 @@ use smithay::utils::Transform;
 use crate::CalloopData;
 
 /// The fallback the worker renders when a name has no icon in the session's
-/// themes, so a tile never shows an empty outline (user report).
+/// themes, so a tile never shows an empty outline (user report). Adwaita has it
+/// but hicolor does not; with no theme that has it, the worker draws
+/// [`crate::icons::render_builtin_icon`].
 const FALLBACK_ICON: &str = "application-x-executable";
 
 /// Requests the worker may have queued at once. A full queue is not an error:
@@ -69,7 +71,7 @@ impl IconKey {
 }
 
 /// What the worker sends back: the key and the premultiplied RGBA pixels, or
-/// `None` when neither the name nor the fallback resolved.
+/// `None` when nothing rendered, not even the built-in icon.
 pub struct IconReply {
     pub key: IconKey,
     pub pixels: Option<Vec<u8>>,
@@ -79,7 +81,7 @@ pub struct IconReply {
 pub enum IconLookup<'a> {
     /// Rasterised and ready to draw.
     Ready(&'a MemoryRenderBuffer),
-    /// Resolved to nothing, not even the fallback: draw no icon.
+    /// Nothing rendered, not even the built-in icon: draw the placeholder.
     Missing,
     /// Not known yet: draw the placeholder.
     Unknown,
@@ -181,7 +183,7 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
 }
 
 /// Rasterise `key` the way the overview wants it: the named icon, else the
-/// fallback. A panic inside the decoders (a malformed SVG from a user-writable
+/// theme's fallback icon, else the built-in one. A panic inside the decoders (a malformed SVG from a user-writable
 /// theme) is caught, so the worker thread survives it and the icon counts as
 /// missing.
 fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
@@ -189,6 +191,7 @@ fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
     std::panic::catch_unwind(|| {
         crate::icons::render_app_icon(&key.name, size)
             .or_else(|| crate::icons::render_app_icon(FALLBACK_ICON, size))
+            .or_else(|| crate::icons::render_builtin_icon(size))
     })
     .unwrap_or_else(|_| {
         tracing::warn!(icon = %key.name, "icon worker: the decoder panicked; showing no icon");
@@ -338,6 +341,19 @@ mod tests {
         assert_eq!(c.len(), 3);
         assert!(matches!(c.lookup(&k("a")), IconLookup::Ready(_)), "recently used stays");
         assert!(matches!(c.lookup(&k("b")), IconLookup::Unknown), "least recently used went");
+    }
+
+    #[test]
+    fn a_name_no_theme_has_still_gets_an_icon() {
+        // Whatever the host's themes hold, the fallback or the built-in icon
+        // answers, so the tile is never empty.
+        let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 48, 1.0);
+        let px = rasterise(&k).expect("an icon");
+        assert_eq!(px.len(), 48 * 48 * 4);
+        assert!(buffer_for(&k, Some(px)).is_some());
+        let bad = IconKey::new("/etc/passwd", 48, 2.0);
+        let px = rasterise(&bad).expect("a path name gets the fallback too");
+        assert_eq!(px.len(), 96 * 96 * 4);
     }
 
     #[test]

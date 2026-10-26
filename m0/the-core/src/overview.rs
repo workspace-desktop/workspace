@@ -2860,7 +2860,9 @@ pub fn overview_elements(
                             out.push(OverviewElement::Text(e));
                         }
                     }
-                    crate::iconload::IconLookup::Missing => {}
+                    // Only a decoder failure gets here: the worker answers
+                    // with the built-in icon when no theme has one.
+                    crate::iconload::IconLookup::Missing => placeholder = true,
                     crate::iconload::IconLookup::Unknown => {
                         placeholder = true;
                         if !state.overview.app_icons.is_pending(&icon_key) {
