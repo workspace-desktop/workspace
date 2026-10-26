@@ -13,7 +13,8 @@
 //! inherits, then Adwaita and the themes it inherits, then hicolor, then the
 //! unthemed directories: icons placed straight in an icon base directory, then
 //! the pixmaps directories. The session's theme is `gtk-icon-theme-name` from
-//! GTK's settings.ini, else Adwaita, which is also GTK's default. A theme picked
+//! GTK's settings.ini (the user's, then the system's in `$XDG_CONFIG_DIRS`),
+//! else Adwaita, which is also GTK's default. A theme picked
 //! only through gsettings is not read: that needs dconf or the settings portal.
 //!
 //! The parsed themes (their index.theme files and which of their directories
@@ -237,12 +238,19 @@ impl Resolver {
             });
         let (bases, pixmaps) = search_dirs(home.as_deref(), data_home.as_deref(), &data_dirs);
 
-        let theme = config_home
-            .and_then(|c| {
-                ["gtk-4.0", "gtk-3.0"].iter().find_map(|v| {
-                    let text = read_capped(&c.join(v).join("settings.ini"), MAX_SETTINGS_BYTES)?;
-                    theme_from_settings_ini(&String::from_utf8_lossy(&text))
-                })
+        let config_dirs: Vec<PathBuf> = std::env::var_os("XDG_CONFIG_DIRS")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| p.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![PathBuf::from("/etc/xdg")]);
+        let theme = settings_files(config_home.as_deref(), &config_dirs)
+            .iter()
+            .find_map(|f| {
+                let text = read_capped(f, MAX_SETTINGS_BYTES)?;
+                theme_from_settings_ini(&String::from_utf8_lossy(&text))
             })
             .unwrap_or_else(|| DEFAULT_THEME.to_string());
         Self::new(&theme, &bases, &pixmaps)
@@ -322,6 +330,19 @@ fn search_dirs(
     pixmaps.extend(data_dirs.iter().map(|d| d.join("pixmaps")));
     pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
     (bases, pixmaps)
+}
+
+/// GTK's settings.ini files, the first to name an icon theme winning: the
+/// user's (`$XDG_CONFIG_HOME`), then each of `$XDG_CONFIG_DIRS` in order, so a
+/// system-wide theme in /etc/xdg applies unless the user picked one. GTK 4's
+/// file before GTK 3's in each, at most [`MAX_BASES`] directories.
+fn settings_files(config_home: Option<&Path>, config_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    config_home
+        .into_iter()
+        .chain(config_dirs.iter().map(PathBuf::as_path))
+        .take(MAX_BASES)
+        .flat_map(|d| ["gtk-4.0", "gtk-3.0"].map(|v| d.join(v).join("settings.ini")))
+        .collect()
 }
 
 /// `dir/file` for the first of `files` that is a regular file.
@@ -685,9 +706,10 @@ fn png_fits(data: &[u8]) -> bool {
 /// filter or pattern for each element that uses them. Matching its exact rules
 /// (which of `href` and `xlink:href` wins, which units make a copy) would let any
 /// difference slip past the caps, as one did. So every reference counts: each
-/// `href` in any namespace and each `url(#id)` in any attribute value including
-/// `style`. A `<style>` sheet can attach its `url(#id)` targets to any element,
-/// so each element is counted as copying each of them once on top. Three
+/// `#` fragment in any attribute value, `href` in any namespace and `style`
+/// included, read every way svgtypes could read it ([`fragment_ids`]). A
+/// `<style>` sheet can attach its `url(#id)` targets to any element, so each
+/// element is counted as copying each of them once on top. Three
 /// things are refused outright, as no icon on the dev machine uses them: a
 /// reference that reaches a `<marker>` (usvg copies a marker per path vertex,
 /// which a count of elements cannot bound), a reference cycle longer than an
@@ -717,7 +739,7 @@ fn svg_fits(text: &str) -> bool {
         }
         if n.tag_name().name() == "style" {
             for t in n.descendants().filter_map(|t| t.text()) {
-                url_refs(t, &mut sheet_refs);
+                sheet_fragment_ids(t, &mut sheet_refs);
             }
         }
     }
@@ -725,10 +747,7 @@ fn svg_fits(text: &str) -> bool {
     let targets = |n: Node<'_, '_>| -> Vec<Node> {
         let mut refs: Vec<&str> = Vec::new();
         for a in n.attributes() {
-            if a.name() == "href" {
-                refs.extend(href_ref(a.value()));
-            }
-            url_refs(a.value(), &mut refs);
+            fragment_ids(a.value(), &mut refs);
         }
         refs.iter().filter_map(|r| ids.get(r).copied()).collect()
     };
@@ -808,43 +827,49 @@ fn svg_fits(text: &str) -> bool {
     elements <= MAX_SVG_ELEMENTS && depth <= MAX_SVG_DEPTH
 }
 
-/// svgtypes' space characters, which it skips around a reference.
-fn svg_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+/// Every id a `#` fragment in `value` could name, for the guard's count.
+///
+/// usvg reads references with svgtypes after its CSS cascade: `IRI` for an
+/// `href` stops the id at a space, `FuncIRI` for `url()` at a space or `)`, or
+/// inside quotes at the closing quote and then trims trailing Unicode
+/// whitespace. Mirroring one exact reading would miss what another reads (a tab
+/// inside an id, a no-break space before a quote). Instead each `#` yields the
+/// run of text up to each of those stops, as is and with trailing whitespace
+/// trimmed: whatever svgtypes reads is one of them. roxmltree has decoded
+/// character references and simplecss decodes no CSS escapes, so a fragment
+/// usvg follows always shows as a literal `#` here.
+fn fragment_ids<'a>(value: &'a str, out: &mut Vec<&'a str>) {
+    for (at, _) in value.match_indices('#') {
+        fragment_runs(&value[at + 1..], out);
+    }
 }
 
-/// The id an `href` value points at: `#id` with spaces around it, as svgtypes'
-/// IRI parser reads it.
-fn href_ref(value: &str) -> Option<&str> {
-    let id = value.trim_matches(svg_space).strip_prefix('#')?;
-    let id = id.split(svg_space).next().unwrap_or(id);
-    (!id.is_empty()).then_some(id)
-}
-
-/// Every `url(#id)` in `value`, read as svgtypes' FuncIRI parser reads one:
-/// spaces and one pair of quotes may surround the fragment.
-fn url_refs<'a>(value: &'a str, out: &mut Vec<&'a str>) {
-    for (at, _) in value.match_indices("url(") {
-        let rest = value[at + 4..].trim_start_matches(svg_space);
-        let (quote, rest) = match rest.chars().next() {
-            Some(q @ ('"' | '\'')) => (Some(q), rest[1..].trim_start_matches(svg_space)),
-            _ => (None, rest),
-        };
-        let Some(rest) = rest.strip_prefix('#') else {
-            continue;
-        };
-        let id = match quote {
-            Some(q) => rest
-                .split(q)
-                .next()
-                .unwrap_or(rest)
-                .trim_end_matches(svg_space),
-            None => rest.split([' ', ')']).next().unwrap_or(rest),
-        };
-        if !id.is_empty() {
-            out.push(id);
+/// [`fragment_ids`] for a `<style>` sheet: only a `#` that opens a `url()`
+/// counts, as CSS cannot set an `href`. An id selector (`#layer1 { ... }`) is no
+/// reference.
+fn sheet_fragment_ids<'a>(sheet: &'a str, out: &mut Vec<&'a str>) {
+    for (at, _) in sheet.match_indices("url(") {
+        let rest = sheet[at + 4..].trim_start();
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest).trim_start();
+        if let Some(rest) = rest.strip_prefix('#') {
+            fragment_runs(rest, out);
         }
     }
+}
+
+/// The candidate ids at the start of `rest`, the text after a `#`.
+fn fragment_runs<'a>(rest: &'a str, out: &mut Vec<&'a str>) {
+    let stops: [&[char]; 4] = [&[' '], &[' ', ')'], &['"'], &['\'']];
+    let mut found: Vec<&str> = Vec::with_capacity(8);
+    for stop in stops {
+        let run = rest.split(stop).next().unwrap_or(rest);
+        for id in [run, run.trim_end()] {
+            if !id.is_empty() && !found.contains(&id) {
+                found.push(id);
+            }
+        }
+    }
+    out.extend(found);
 }
 
 /// Does `text` declare an entity? roxmltree declares one only for an exact
@@ -1319,6 +1344,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_come_from_the_user_then_the_system() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let dirs = p(&["/etc/xdg", "/usr/local/etc/xdg"]);
+        assert_eq!(
+            settings_files(Some(Path::new("/h/.config")), &dirs),
+            p(&[
+                "/h/.config/gtk-4.0/settings.ini",
+                "/h/.config/gtk-3.0/settings.ini",
+                "/etc/xdg/gtk-4.0/settings.ini",
+                "/etc/xdg/gtk-3.0/settings.ini",
+                "/usr/local/etc/xdg/gtk-4.0/settings.ini",
+                "/usr/local/etc/xdg/gtk-3.0/settings.ini",
+            ])
+        );
+        assert_eq!(settings_files(None, &dirs).len(), 4);
+        let many: Vec<PathBuf> = (0..100).map(|i| PathBuf::from(format!("/d{i}"))).collect();
+        assert_eq!(settings_files(None, &many).len(), 2 * MAX_BASES, "bounded");
+    }
+
+    #[test]
     fn settings_ini_names_the_theme() {
         assert_eq!(
             theme_from_settings_ini("[Settings]\ngtk-icon-theme-name = Papirus-Dark\n"),
@@ -1555,27 +1600,91 @@ mod tests {
     }
 
     #[test]
-    fn references_are_read_like_svgtypes_reads_them() {
-        assert_eq!(href_ref("#id"), Some("id"));
-        assert_eq!(href_ref(" \t#id \n"), Some("id"));
-        assert_eq!(
-            href_ref("#id text"),
-            Some("id"),
-            "svgtypes refuses it; counting it anyway is safe"
-        );
-        assert_eq!(href_ref("# id"), None);
-        assert_eq!(href_ref("data:image/png;base64,AAAA"), None);
-        fn refs(v: &str) -> Vec<&str> {
+    fn fragments_yield_every_id_svgtypes_could_read() {
+        fn ids(v: &str) -> Vec<&str> {
             let mut out = Vec::new();
-            url_refs(v, &mut out);
+            fragment_ids(v, &mut out);
             out
         }
-        assert_eq!(refs("url(#a)"), ["a"]);
-        assert_eq!(
-            refs("fill:url( #b );stroke:url('#c');filter:url( \" #d \" )"),
-            ["b", "c", "d"]
+        fn sheet(v: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            sheet_fragment_ids(v, &mut out);
+            out
+        }
+        // svgtypes' IRI stops only at a space, so a tab or newline stays in the
+        // id (an attribute holds them through &#9; and &#10;).
+        assert!(ids(" #a\tb ").contains(&"a\tb"));
+        assert!(ids("#a\nb").contains(&"a\nb"));
+        assert!(ids("#a)b").contains(&"a)b"), "IRI does not stop at ')'");
+        assert!(
+            ids("#id\t").contains(&"id\t"),
+            "a trailing tab is part of an IRI id"
         );
-        assert_eq!(refs("url(x.png) url()"), Vec::<&str>::new());
+        assert!(ids("#id\t").contains(&"id"));
+        // FuncIRI: an unquoted id stops at ')' or a space; a quoted one at the
+        // quote, then loses trailing Unicode whitespace (a no-break space too).
+        assert!(ids("url(#a\tb)").contains(&"a\tb"));
+        assert!(ids("url( '#big\u{a0}' )").contains(&"big"));
+        assert!(ids("url(\" #a b \")").contains(&"a b"));
+        assert!(ids("fill:url(#g);stroke:#ff0000").contains(&"g"));
+        assert!(ids("data:image/png;base64,AAAA").is_empty());
+        assert!(sheet(".a{fill:url( \"#g\" )} #layer1 { opacity: 1 }").contains(&"g"));
+        assert!(
+            !sheet("#layer1 { opacity: 1 }").contains(&"layer1"),
+            "an id selector is no reference"
+        );
+    }
+
+    /// DeepSeek's measured attack: a wide fan-out, 100 references to one
+    /// 1,000-element group (100,000 copies from about 30 KB), in every form a
+    /// reference can take.
+    #[test]
+    fn wide_fan_out_is_counted_in_every_form() {
+        let group = format!(
+            r#"<g id="{{ID}}">{}</g>"#,
+            "<rect width=\"1\" height=\"1\"/>".repeat(1000)
+        );
+        let forms: [(&str, &str, &str); 9] = [
+            ("href", "big", r##"<use href="#big"/>"##),
+            ("xlink", "big", r##"<use xlink:href="#big"/>"##),
+            ("spaces", "big", r##"<use href="#big  "/>"##),
+            ("tab inside", "a&#9;b", r##"<use href="#a&#9;b"/>"##),
+            ("newline around", "big", "<use href=\"&#10; #big &#13;\"/>"),
+            (
+                "quoted url",
+                "big",
+                r##"<g clip-path="url( '#big&#160;' )"/>"##,
+            ),
+            ("unquoted url", "a&#9;b", r##"<g mask="url(#a&#9;b)"/>"##),
+            ("style", "big", r##"<g style="filter:url(#big)"/>"##),
+            (
+                "feImage",
+                "big",
+                r##"<filter><feImage href="#big"/></filter>"##,
+            ),
+        ];
+        for (name, id, link) in forms {
+            let text = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><defs>{}</defs>{}</svg>"#,
+                group.replace("{ID}", id),
+                link.repeat(100)
+            );
+            assert!(!svg_fits(&text), "{name}: 100 copies of 1,000 elements");
+        }
+        // The same group used a few times is fine.
+        let few = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs>{}</defs>{}</svg>"#,
+            group.replace("{ID}", "big"),
+            r##"<use href="#big"/>"##.repeat(10)
+        );
+        assert!(svg_fits(&few));
+        // A style sheet reaches every element.
+        let sheet = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>g {{ clip-path: url("#big") }}</style><defs>{}</defs>{}</svg>"##,
+            group.replace("{ID}", "big"),
+            "<g/>".repeat(100)
+        );
+        assert!(!svg_fits(&sheet), "sheet");
     }
 
     #[test]
