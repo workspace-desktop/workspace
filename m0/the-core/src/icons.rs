@@ -51,6 +51,20 @@ const MAX_INDEX_BYTES: u64 = 1024 * 1024;
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 /// Largest icon file read.
 const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest PNG edge decoded, in pixels. Themes ship up to 512 px; an app's own
+/// icon in pixmaps may be 1024 px. The decoder sizes its buffer from the header,
+/// so this caps it at 4 MiB instead of the png crate's 64 MiB default.
+const MAX_PNG_EDGE: u32 = 1024;
+/// Deepest SVG element nesting rendered, counting what each `<use>` copies in.
+/// usvg allows 1024 levels, and its parser, converter and renderer recurse once
+/// per level: that deep, they can overflow the icon worker's stack, which aborts
+/// the whole compositor (catch_unwind does not stop a stack overflow). Real icons
+/// nest a few dozen levels at most.
+const MAX_SVG_DEPTH: u32 = 64;
+/// Most SVG elements rendered, counting what each `<use>` copies in. usvg allows
+/// a million, which `<use>` chains reach from a small file and which take
+/// seconds and hundreds of MiB. Real icons have a few thousand at most.
+const MAX_SVG_ELEMENTS: u64 = 50_000;
 /// Longest icon or theme name accepted: NAME_MAX for a file name.
 const MAX_NAME_LEN: usize = 255;
 /// How long the parsed themes are used before the environment is read again.
@@ -605,11 +619,12 @@ fn render_file(path: &Path, size: u16) -> Option<Vec<u8>> {
 /// a FIFO hangs the reading thread and one pointing at /dev/zero exhausts memory.
 /// Its default inline-data handler also parses nested SVGs, which may be gzip.
 /// Only inline PNG data is accepted here; every other href draws nothing.
+/// An inline PNG must pass [`png_fits`] as well.
 fn svg_options() -> usvg::Options<'static> {
     usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|mime, data, _| {
-                (mime == "image/png").then_some(usvg::ImageKind::PNG(data))
+                (mime == "image/png" && png_fits(&data)).then_some(usvg::ImageKind::PNG(data))
             }),
             resolve_string: Box::new(|_, _| None),
         },
@@ -623,9 +638,13 @@ fn render_svg(data: &[u8], size: u16) -> Option<Vec<u8>> {
     if data.starts_with(&[0x1f, 0x8b]) {
         return None;
     }
+    let text = std::str::from_utf8(data).ok()?;
+    if !svg_fits(text) {
+        return None;
+    }
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
-    let tree = usvg::Tree::from_data(data, &svg_options()).ok()?;
+    let tree = usvg::Tree::from_str(text, &svg_options()).ok()?;
     let s = tree.size();
     let scale = dim / s.width().max(s.height());
     let tx = (dim - s.width() * scale) / 2.0;
@@ -636,7 +655,175 @@ fn render_svg(data: &[u8], size: u16) -> Option<Vec<u8>> {
     Some(target.data().to_vec())
 }
 
+/// Is `data` a PNG whose header promises at most [`MAX_PNG_EDGE`] px a side?
+/// The decoder allocates its output from that header. Its text chunks stay
+/// compressed unless asked for, so the header bounds what it allocates.
+fn png_fits(data: &[u8]) -> bool {
+    // The signature, then the IHDR chunk, which must come first: its length,
+    // its type, then the width and height.
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if data.len() < 24 || data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
+        return false;
+    }
+    let edge = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let (w, h) = (edge(16), edge(20));
+    (1..=MAX_PNG_EDGE).contains(&w) && (1..=MAX_PNG_EDGE).contains(&h)
+}
+
+/// Is the SVG `text` within [`MAX_SVG_DEPTH`] and [`MAX_SVG_ELEMENTS`], counting
+/// what every `<use>` copies in? [`markup_depth_fits`] runs first: roxmltree,
+/// usvg's XML parser, recurses once per nesting level. After that roxmltree
+/// parses it (it guards against entity expansion) and the walk below copies no
+/// recursion, so a hostile file cannot overflow the stack here.
+fn svg_fits(text: &str) -> bool {
+    use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
+    const XLINK: &str = "http://www.w3.org/1999/xlink";
+    let options = ParsingOptions {
+        allow_dtd: true,
+        // Text and comment nodes count here as well.
+        nodes_limit: (4 * MAX_SVG_ELEMENTS) as u32,
+        ..ParsingOptions::default()
+    };
+    if !markup_depth_fits(text.as_bytes()) {
+        return false;
+    }
+    let Ok(doc) = Document::parse_with_options(text, options) else {
+        return false;
+    };
+    let mut ids: HashMap<&str, Node> = HashMap::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(n);
+        }
+    }
+    // What an element pulls in: its children, and for a `<use>` the element it
+    // copies, as usvg does.
+    let pulls = |n: Node<'_, '_>| -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = n
+            .children()
+            .filter(|c| c.is_element())
+            .map(|c| c.id())
+            .collect();
+        if n.tag_name().name() == "use" {
+            let href = n.attribute("href").or_else(|| n.attribute((XLINK, "href")));
+            if let Some(target) = href
+                .and_then(|h| h.strip_prefix('#'))
+                .and_then(|id| ids.get(id))
+            {
+                out.push(target.id());
+            }
+        }
+        out
+    };
+    // Post-order walk with an explicit stack. Each element's cost is (elements,
+    // depth) with everything it pulls in. A `<use>` that copies one of its own
+    // ancestors adds nothing: usvg skips such a recursive `<use>` too.
+    let mut cost: HashMap<NodeId, (u64, u32)> = HashMap::new();
+    let mut open: HashSet<NodeId> = HashSet::new();
+    let mut stack: Vec<(NodeId, bool)> = vec![(doc.root_element().id(), false)];
+    while let Some((id, done)) = stack.pop() {
+        let Some(n) = doc.get_node(id) else {
+            return false;
+        };
+        if !done {
+            if cost.contains_key(&id) || !open.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            for p in pulls(n) {
+                if !cost.contains_key(&p) && !open.contains(&p) {
+                    stack.push((p, false));
+                }
+            }
+            continue;
+        }
+        let (mut elements, mut depth) = (1u64, 1u32);
+        for p in pulls(n) {
+            if let Some(&(e, d)) = cost.get(&p) {
+                elements = elements.saturating_add(e);
+                depth = depth.max(d.saturating_add(1));
+            }
+        }
+        if elements > MAX_SVG_ELEMENTS || depth > MAX_SVG_DEPTH {
+            return false;
+        }
+        open.remove(&id);
+        cost.insert(id, (elements, depth));
+    }
+    true
+}
+
+/// Does the XML in `text` nest at most [`MAX_SVG_DEPTH`] elements deep? A byte
+/// scan, no parsing: it skips comments, CDATA, processing instructions and
+/// quoted attribute values. Entity text can hold elements that nest without
+/// showing up here, so a DTD with markup in any of its strings is refused.
+fn markup_depth_fits(text: &[u8]) -> bool {
+    let find = |from: usize, end: &[u8]| {
+        text[from..]
+            .windows(end.len())
+            .position(|w| w == end)
+            .map(|i| from + i + end.len())
+    };
+    let mut depth: u32 = 0;
+    let mut i = 0;
+    while let Some(at) = text[i..].iter().position(|&b| b == b'<').map(|p| i + p) {
+        let rest = &text[at..];
+        if rest.starts_with(b"<!--") {
+            let Some(next) = find(at + 4, b"-->") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"<![CDATA[") {
+            let Some(next) = find(at + 9, b"]]>") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"<?") {
+            let Some(next) = find(at + 2, b"?>") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            let Some(next) = find(at + 2, b">") else {
+                return false;
+            };
+            i = next;
+        } else {
+            // A start tag or a declaration (<!DOCTYPE ...>, with an internal
+            // subset in brackets): scan to its end outside quotes and brackets.
+            let decl = rest.starts_with(b"<!");
+            let (mut quote, mut brackets, mut j) = (None, 0u32, at + 1);
+            let end = loop {
+                let Some(&b) = text.get(j) else { return false };
+                match (quote, b) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), b'<') if decl => return false,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(b),
+                    (None, b'[') if decl => brackets += 1,
+                    (None, b']') if decl => brackets = brackets.saturating_sub(1),
+                    (None, b'>') if brackets == 0 => break j,
+                    _ => {}
+                }
+                j += 1;
+            };
+            if !decl && text[end - 1] != b'/' {
+                depth += 1;
+                if depth > MAX_SVG_DEPTH {
+                    return false;
+                }
+            }
+            i = end + 1;
+        }
+    }
+    true
+}
+
 fn render_png(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    if !png_fits(data) {
+        return None;
+    }
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
     let src = Pixmap::decode_png(data).ok()?;
@@ -1072,6 +1259,103 @@ mod tests {
         );
         // Gzip data is refused before usvg inflates it.
         assert_eq!(render_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], 16), None);
+    }
+
+    #[test]
+    fn svg_files_past_the_caps_are_refused() {
+        let svg = |body: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">{body}</svg>"#
+            )
+        };
+        let red = r##"<rect width="16" height="16" fill="#e01b24"/>"##;
+        let nested = |levels: usize| {
+            svg(&format!(
+                "{}{red}{}",
+                "<g>".repeat(levels),
+                "</g>".repeat(levels)
+            ))
+        };
+        let ok =
+            |text: &str| render_svg(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0));
+
+        assert!(ok(&nested(40)), "ordinary nesting renders");
+        assert!(
+            !svg_fits(&nested(MAX_SVG_DEPTH as usize)),
+            "past the depth cap"
+        );
+        // Far past usvg's own cap: refused before usvg recurses through it.
+        assert_eq!(render_svg(nested(5_000).as_bytes(), 16), None);
+
+        // A <use> chain that doubles at every level: 2^30 copies from a tiny file.
+        let mut bomb = String::from(r#"<defs><g id="l0"><rect width="1" height="1"/></g>"#);
+        for i in 1..=30 {
+            let p = i - 1;
+            bomb.push_str(&format!(
+                r##"<g id="l{i}"><use xlink:href="#l{p}"/><use href="#l{p}"/></g>"##
+            ));
+        }
+        bomb.push_str(r##"</defs><use href="#l30"/>"##);
+        let bomb = svg(&bomb);
+        assert!(bomb.len() < 4096);
+        assert!(!svg_fits(&bomb), "the copies count");
+        assert_eq!(render_svg(bomb.as_bytes(), 16), None);
+        // A few <use> copies are fine, and one that copies its own ancestor ends.
+        assert!(ok(&svg(&format!(
+            r##"<defs><g id="r">{red}</g></defs><use href="#r"/><use href="#r"/>"##
+        ))));
+        assert!(svg_fits(&svg(r##"<g id="loop"><use href="#loop"/></g>"##)));
+
+        let many = svg(&"<rect width=\"1\" height=\"1\"/>".repeat(MAX_SVG_ELEMENTS as usize + 1));
+        assert!(!svg_fits(&many), "past the element cap");
+        assert!(!svg_fits("<svg"), "broken XML");
+        // Comments, CDATA, quoted '>' and an Illustrator-style DTD do not
+        // confuse the depth scan; markup inside a DTD string is refused.
+        let dtd = r#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]>"#;
+        assert!(markup_depth_fits(
+            format!(r#"{dtd}<svg a="x>y"><!-- <g><g> --><![CDATA[<g>]]><g/><g></g></svg>"#)
+                .as_bytes()
+        ));
+        assert!(!markup_depth_fits(
+            br#"<!DOCTYPE svg [<!ENTITY deep "<g><g></g></g>">]><svg/>"#
+        ));
+        let deep: String = "<g>".repeat(MAX_SVG_DEPTH as usize + 1);
+        assert!(!markup_depth_fits(deep.as_bytes()));
+        assert!(markup_depth_fits(
+            "<g>".repeat(MAX_SVG_DEPTH as usize).as_bytes()
+        ));
+    }
+
+    #[test]
+    fn png_headers_past_the_edge_cap_are_refused() {
+        assert!(png_fits(&png(16)));
+        assert!(png_fits(&png(MAX_PNG_EDGE)));
+        let mut big = png(16);
+        big[16..20].copy_from_slice(&8192u32.to_be_bytes());
+        assert!(!png_fits(&big), "a header claiming 8192 px");
+        assert_eq!(render_png(&big, 16), None);
+        assert!(!png_fits(&big[..20]), "truncated");
+        assert!(!png_fits(b"not a png at all, just some bytes"));
+        assert_eq!(render_png(&png(MAX_PNG_EDGE + 1), 16), None);
+        // The same cap holds for a PNG inlined in an SVG.
+        use base64::Engine;
+        let inline = |data: &[u8]| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="data:image/png;base64,{}"/></svg>"#,
+                base64::engine::general_purpose::STANDARD.encode(data)
+            )
+        };
+        let drawn = |data: &[u8]| {
+            render_svg(inline(data).as_bytes(), 16)
+                .unwrap()
+                .iter()
+                .any(|&b| b != 0)
+        };
+        assert!(drawn(&png(16)));
+        assert!(
+            !drawn(&png(MAX_PNG_EDGE + 1)),
+            "an oversized inline PNG draws nothing"
+        );
     }
 
     #[test]
