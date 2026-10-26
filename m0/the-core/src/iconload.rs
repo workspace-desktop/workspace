@@ -2,9 +2,10 @@
 //! resolved and rasterised OFF the render path.
 //!
 //! [`crate::icons::render_app_icon`] walks the icon theme (many `stat`s, and every
-//! 30 s a rebuild of the theme chain), reads the file and renders SVG with resvg.
-//! Doing that inside the paint pass stalled frames for every new icon a keystroke
-//! or a new tab brought up. Here the paint pass only looks the icon up in the
+//! 30 s a rebuild of the theme chain), reads the file and has a helper process
+//! decode it ([`crate::iconhelper`]: the Core never decodes an icon file
+//! itself). Doing that inside the paint pass stalled frames for every new icon a
+//! keystroke or a new tab brought up. Here the paint pass only looks the icon up in the
 //! shared [`IconCache`] (`TheCore::icons`): a miss queues the name to a worker
 //! thread through [`IconWorker`] and the caller draws a placeholder or no icon. The
 //! worker sends the pixels back over a calloop channel, the compositor thread wraps
@@ -206,9 +207,10 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
 }
 
 /// Rasterise `key`: the named icon, else (when the key asks for the fallback)
-/// the theme's fallback icon, else the built-in one. A panic inside the decoders (a malformed SVG from a user-writable
-/// theme) is caught, so the worker thread survives it and the icon counts as
-/// missing.
+/// the theme's fallback icon, else the built-in one. Icon files are decoded in
+/// a helper process, so a hostile one costs a helper, not the Core. A panic in
+/// what still runs here (the theme lookup, the built-in icon) is caught, so the
+/// worker thread survives it and the icon counts as missing.
 fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
     let size = key.px();
     std::panic::catch_unwind(|| {

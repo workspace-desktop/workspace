@@ -2,12 +2,18 @@
 //! overview's search results).
 //!
 //! Resolves an icon name (a window's `app_id`, or a .desktop file's `Icon=`) to a
-//! file the way GTK does, then rasterizes it to a premultiplied-RGBA buffer the
-//! caller wraps in a Smithay `MemoryRenderBuffer` (same path as the text labels in
-//! [`crate::text`]). SVG icons render at the exact target size (via `resvg`); raster
-//! icons are decoded and scaled to fit (via `tiny_skia`). Output is premultiplied
-//! RGBA (`R,G,B,A` bytes) so the GLES renderer blends it correctly, matching
-//! [`crate::text`].
+//! file the way GTK does, reads it with bounded reads, and has a helper process
+//! rasterize it to a premultiplied-RGBA buffer the caller wraps in a Smithay
+//! `MemoryRenderBuffer` (same path as the text labels in [`crate::text`]). SVG
+//! icons render at the exact target size (via `resvg`); raster icons are decoded
+//! and scaled to fit (via `tiny_skia`). Output is premultiplied RGBA (`R,G,B,A`
+//! bytes) so the GLES renderer blends it correctly, matching [`crate::text`].
+//!
+//! The helper process ([`crate::iconhelper`]) is the safety boundary: the
+//! compositor never decodes an icon file. The `*_here` decoders below run in the
+//! helper. Their SVG guard ([`svg_fits`]) refuses files that would make usvg
+//! spend the helper's CPU and memory budget; it is an optimisation, and a file it
+//! misses costs one helper, not the Core.
 //!
 //! The search order follows GTK 4: the session's icon theme and the themes it
 //! inherits, then Adwaita and the themes it inherits, then hicolor, then the
@@ -51,16 +57,16 @@ const MAX_INDEX_BYTES: u64 = 1024 * 1024;
 /// Largest GTK settings.ini read.
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 /// Largest icon file read.
-const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest PNG edge decoded, in pixels. Themes ship up to 512 px; an app's own
 /// icon in pixmaps may be 1024 px. The decoder sizes its buffer from the header,
 /// so this caps it at 4 MiB instead of the png crate's 64 MiB default.
 const MAX_PNG_EDGE: u32 = 1024;
 /// Deepest SVG element nesting rendered, counting what each `<use>` copies in.
 /// usvg allows 1024 levels, and its parser, converter and renderer recurse once
-/// per level: that deep, they can overflow the icon worker's stack, which aborts
-/// the whole compositor (catch_unwind does not stop a stack overflow). Real icons
-/// nest a few dozen levels at most.
+/// per level: that deep, they can overflow the helper's stack, which kills the
+/// helper (catch_unwind does not stop a stack overflow). Real icons nest a few
+/// dozen levels at most.
 const MAX_SVG_DEPTH: u32 = 64;
 /// Most SVG elements rendered, counting what each `<use>` copies in. usvg allows
 /// a million, which `<use>` chains reach from a small file and which take
@@ -103,7 +109,27 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
         return None;
     }
     let path = resolver().find(app_id, size)?;
-    render_file(&path, size)
+    // The bytes are read here, with the caps; they are decoded only in a
+    // helper process (`crate::iconhelper`), never in the compositor.
+    let kind = icon_kind(&path)?;
+    let data = read_capped(&path, MAX_ICON_BYTES)?;
+    crate::iconhelper::decode(kind, &data, size)
+}
+
+/// What decodes the icon file at `path`. Icon themes ship SVG or PNG (the Icon
+/// Theme spec also allows legacy XPM, which is effectively extinct and which we
+/// don't decode). Dispatch on the extension so an unsupported format is an
+/// explicit "no icon" rather than a silent PNG-decode failure on a file that
+/// wasn't a PNG in the first place.
+fn icon_kind(path: &Path) -> Option<crate::iconhelper::Kind> {
+    let ext = path.extension()?.to_ascii_lowercase();
+    if ext == "svg" || ext == "svgz" {
+        Some(crate::iconhelper::Kind::Svg)
+    } else if ext == "png" {
+        Some(crate::iconhelper::Kind::Png)
+    } else {
+        None
+    }
 }
 
 /// The built-in generic app icon at `size`×`size`, for when no theme has one.
@@ -111,7 +137,8 @@ pub fn render_builtin_icon(size: u16) -> Option<Vec<u8>> {
     if size == 0 {
         return None;
     }
-    render_svg(BUILTIN_ICON_SVG.as_bytes(), size)
+    // A constant of this file, not an icon file: decoded here, no helper.
+    render_svg_here(BUILTIN_ICON_SVG.as_bytes(), size)
 }
 
 /// The icon file `name` resolves to at `size` px in the session's themes.
@@ -624,23 +651,13 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// Rasterize the icon file at `path` to `size`×`size`.
+/// Rasterize the icon file at `path` to `size`×`size` in this process (tests).
+#[cfg(test)]
 fn render_file(path: &Path, size: u16) -> Option<Vec<u8>> {
     let data = read_capped(path, MAX_ICON_BYTES)?;
-    // Icon themes ship SVG or PNG (the Icon Theme spec also allows legacy XPM, which
-    // is effectively extinct and which we don't decode). Dispatch on the extension so
-    // an unsupported format is an explicit "no icon" rather than a silent PNG-decode
-    // failure on a file that wasn't a PNG in the first place.
-    let ext = path
-        .extension()
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "svg" || ext == "svgz" {
-        render_svg(&data, size)
-    } else if ext == "png" {
-        render_png(&data, size)
-    } else {
-        None
+    match icon_kind(path)? {
+        crate::iconhelper::Kind::Png => render_png_here(&data, size),
+        _ => render_svg_here(&data, size),
     }
 }
 
@@ -664,14 +681,28 @@ fn svg_options() -> usvg::Options<'static> {
     }
 }
 
-fn render_svg(data: &[u8], size: u16) -> Option<Vec<u8>> {
+/// Render SVG `data` to `size`×`size` IN THIS PROCESS, behind the guard. Only
+/// the icon helper calls this for icon files (and the Core for its built-in
+/// icon); tests compare it with the helper's output.
+pub fn render_svg_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    render_svg_checked(data, size, true)
+}
+
+/// [`render_svg_here`] without the guard, so tests can show a decoder crash
+/// stays inside the helper. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn render_svg_unguarded_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    render_svg_checked(data, size, false)
+}
+
+fn render_svg_checked(data: &[u8], size: u16, guard: bool) -> Option<Vec<u8>> {
     // usvg inflates gzip (SVGZ) data with no limit, so an 8 MiB file could grow
     // to gigabytes. The resolver only returns .svg files, which are plain text.
     if data.starts_with(&[0x1f, 0x8b]) {
         return None;
     }
     let text = std::str::from_utf8(data).ok()?;
-    if !svg_fits(text) {
+    if guard && !svg_fits(text) {
         return None;
     }
     let mut target = Pixmap::new(size as u32, size as u32)?;
@@ -703,14 +734,16 @@ fn png_fits(data: &[u8]) -> bool {
 }
 
 /// Is the SVG `text` within [`MAX_SVG_DEPTH`] and [`MAX_SVG_ELEMENTS`], counting
-/// what references copy in? Two byte scans run before any parse.
-/// [`declares_entities`] refuses a DTD that declares entities: roxmltree, usvg's
-/// XML parser, caps only the references nested under one top-level reference,
-/// so a 67 KB file of plain-text entities expands to gigabytes and the failed
-/// allocation aborts the compositor. [`markup_depth_fits`] refuses deep nesting:
-/// roxmltree recurses once per level. After that roxmltree parses it and the
-/// walk below has no recursion, so a hostile file can neither overflow the
-/// stack nor blow up memory here, and usvg's own parse of it is just as safe.
+/// what references copy in? This runs inside the icon helper, before usvg: it
+/// spares the helper's budget on hostile files and keeps decoding fast; the
+/// helper process, not this check, keeps the Core safe. Two byte scans run before
+/// any parse. [`declares_entities`] refuses a DTD that declares entities:
+/// roxmltree, usvg's XML parser, caps only the references nested under one
+/// top-level reference, so a 67 KB file of plain-text entities expands to
+/// gigabytes. [`markup_depth_fits`] refuses deep nesting: roxmltree recurses once
+/// per level. After that roxmltree parses it and the walk below has no
+/// recursion, so this check itself can neither overflow the stack nor blow up
+/// memory.
 ///
 /// The count is conservative, never lower than what usvg builds. usvg copies a
 /// `<use>` target, an `feImage` target, and the content of a clip path, mask,
@@ -1055,7 +1088,9 @@ fn markup_depth_fits(text: &[u8]) -> bool {
     true
 }
 
-fn render_png(data: &[u8], size: u16) -> Option<Vec<u8>> {
+/// Decode PNG `data` to `size`×`size` IN THIS PROCESS. Only the icon helper
+/// calls this; tests compare it with the helper's output.
+pub fn render_png_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
     if !png_fits(data) {
         return None;
     }
@@ -1500,7 +1535,7 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="{}"/></svg>"#,
             target.display()
         );
-        let px = render_svg(by_path.as_bytes(), 16).expect("the SVG itself renders");
+        let px = render_svg_here(by_path.as_bytes(), 16).expect("the SVG itself renders");
         assert!(!red(&px), "a file href is not followed");
         // Inline PNG data still draws.
         use base64::Engine;
@@ -1509,11 +1544,11 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(png(16))
         );
         assert!(
-            red(&render_svg(inline.as_bytes(), 16).unwrap()),
+            red(&render_svg_here(inline.as_bytes(), 16).unwrap()),
             "an inline PNG draws"
         );
         // Gzip data is refused before usvg inflates it.
-        assert_eq!(render_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], 16), None);
+        assert_eq!(render_svg_here(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], 16), None);
     }
 
     #[test]
@@ -1531,8 +1566,9 @@ mod tests {
                 "</g>".repeat(levels)
             ))
         };
-        let ok =
-            |text: &str| render_svg(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0));
+        let ok = |text: &str| {
+            render_svg_here(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0))
+        };
 
         assert!(ok(&nested(40)), "ordinary nesting renders");
         assert!(
@@ -1540,7 +1576,7 @@ mod tests {
             "past the depth cap"
         );
         // Far past usvg's own cap: refused before usvg recurses through it.
-        assert_eq!(render_svg(nested(5_000).as_bytes(), 16), None);
+        assert_eq!(render_svg_here(nested(5_000).as_bytes(), 16), None);
 
         // A <use> chain that doubles at every level: 2^30 copies from a tiny file.
         let mut bomb = String::from(r#"<defs><g id="l0"><rect width="1" height="1"/></g>"#);
@@ -1554,7 +1590,7 @@ mod tests {
         let bomb = svg(&bomb);
         assert!(bomb.len() < 4096);
         assert!(!svg_fits(&bomb), "the copies count");
-        assert_eq!(render_svg(bomb.as_bytes(), 16), None);
+        assert_eq!(render_svg_here(bomb.as_bytes(), 16), None);
         // A few <use> copies are fine, and one that copies its own ancestor ends.
         assert!(ok(&svg(&format!(
             r##"<defs><g id="r">{red}</g></defs><use href="#r"/><use href="#r"/>"##
@@ -1646,7 +1682,7 @@ mod tests {
             let bomb = chain(30, link);
             assert!(bomb.len() < 4096, "{name}: a small file");
             assert!(!svg_fits(&bomb), "{name}: the copies count");
-            assert_eq!(render_svg(bomb.as_bytes(), 16), None, "{name}");
+            assert_eq!(render_svg_here(bomb.as_bytes(), 16), None, "{name}");
         }
         // A style sheet can attach a target to every element.
         let sheet = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>g { clip-path: url(#big) }</style><defs><clipPath id="big">"##.to_string()
@@ -1686,7 +1722,7 @@ mod tests {
         );
         assert!(declares_entities(bomb.as_bytes()));
         assert!(!svg_fits(&bomb));
-        assert_eq!(render_svg(bomb.as_bytes(), 16), None);
+        assert_eq!(render_svg_here(bomb.as_bytes(), 16), None);
         for hidden in [
             "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\" [\n  <!ENTITY\n a \"x\">\n]><svg/>",
             "<!DOCTYPE svg [<!ENTITY % pe \"x\">]><svg/>",
@@ -1701,7 +1737,7 @@ mod tests {
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><title>A &amp; B &#x41;</title><rect width="16" height="16" fill="#3584e4"/></svg>"##;
         assert!(!declares_entities(plain.as_bytes()));
-        assert!(render_svg(plain.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+        assert!(render_svg_here(plain.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
     }
 
     /// A council finding: three clip paths whose contents a style sheet
@@ -1767,7 +1803,7 @@ mod tests {
         assert!(!svg_fits(&chain), "a deep gradient chain");
         // Gradients through a sheet, as Illustrator writes them, still render.
         let gradient = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>.st0{fill:url(#SVGID_1_);}</style><linearGradient id="SVGID_1_"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient><rect class="st0" width="16" height="16"/></svg>"##;
-        assert!(render_svg(gradient.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+        assert!(render_svg_here(gradient.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
     }
 
     /// Each `#` reads a bounded window, and a file with too many is refused
@@ -1949,8 +1985,9 @@ mod tests {
 
     #[test]
     fn ordinary_icons_with_references_still_render() {
-        let ok =
-            |text: &str| render_svg(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0));
+        let ok = |text: &str| {
+            render_svg_here(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0))
+        };
         // <use> both ways, and a gradient through a style sheet, as Illustrator
         // exports them.
         assert!(ok(
@@ -1971,10 +2008,10 @@ mod tests {
         let mut big = png(16);
         big[16..20].copy_from_slice(&8192u32.to_be_bytes());
         assert!(!png_fits(&big), "a header claiming 8192 px");
-        assert_eq!(render_png(&big, 16), None);
+        assert_eq!(render_png_here(&big, 16), None);
         assert!(!png_fits(&big[..20]), "truncated");
         assert!(!png_fits(b"not a png at all, just some bytes"));
-        assert_eq!(render_png(&png(MAX_PNG_EDGE + 1), 16), None);
+        assert_eq!(render_png_here(&png(MAX_PNG_EDGE + 1), 16), None);
         // The same cap holds for a PNG inlined in an SVG.
         use base64::Engine;
         let inline = |data: &[u8]| {
@@ -1984,7 +2021,7 @@ mod tests {
             )
         };
         let drawn = |data: &[u8]| {
-            render_svg(inline(data).as_bytes(), 16)
+            render_svg_here(inline(data).as_bytes(), 16)
                 .unwrap()
                 .iter()
                 .any(|&b| b != 0)
@@ -2023,7 +2060,7 @@ mod tests {
     #[test]
     fn rejects_path_injected_app_ids() {
         // Client-controlled app_id must never be treated as a filesystem path
-        // (a FIFO/device there would block the render thread forever).
+        // (a FIFO/device there would block the icon worker forever).
         for bad in [
             "/etc/passwd",
             "/tmp/x/fifo",
@@ -2073,7 +2110,8 @@ mod tests {
             let path = find_icon_path(name, 48);
             eprintln!("{name} -> {path:?}");
             assert!(path.is_some(), "{name} resolves");
-            let px = render_app_icon(name, 48);
+            // Decoded in this process: unit tests have no helper.
+            let px = path.as_deref().and_then(|p| render_file(p, 48));
             assert!(
                 px.is_some_and(|p| p.iter().any(|&b| b != 0)),
                 "{name} renders: {path:?}"
