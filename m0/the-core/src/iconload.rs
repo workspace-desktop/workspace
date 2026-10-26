@@ -1,14 +1,15 @@
-//! App icons for the overview's search results, resolved and rasterised OFF the
-//! render path.
+//! App icons for shell chrome (the overview's search results and the stack tabs),
+//! resolved and rasterised OFF the render path.
 //!
-//! [`crate::icons::render_app_icon`] walks the icon theme (many `stat`s), reads the
-//! file and renders SVG with resvg. Doing that inside the paint pass stalled frames
-//! for every new icon a keystroke brought up. Here the paint pass only looks the icon
-//! up in an [`IconCache`]: a miss queues the name to a worker thread through
-//! [`IconWorker`] and the tile shows a placeholder. The worker sends the pixels back
-//! over a calloop channel, the compositor thread wraps them in a
-//! `MemoryRenderBuffer` (the GL texture is still imported on the render thread, at
-//! draw time) and queues a redraw.
+//! [`crate::icons::render_app_icon`] walks the icon theme (many `stat`s, and every
+//! 30 s a rebuild of the theme chain), reads the file and renders SVG with resvg.
+//! Doing that inside the paint pass stalled frames for every new icon a keystroke
+//! or a new tab brought up. Here the paint pass only looks the icon up in the
+//! shared [`IconCache`] (`TheCore::icons`): a miss queues the name to a worker
+//! thread through [`IconWorker`] and the caller draws a placeholder or no icon. The
+//! worker sends the pixels back over a calloop channel, the compositor thread wraps
+//! them in a `MemoryRenderBuffer` (the GL texture is still imported on the render
+//! thread, at draw time) and queues a redraw.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -38,13 +39,15 @@ const MAX_NAME_LEN: usize = 255;
 /// 144 px square, 81 KiB.
 const MAX_SCALE: u8 = 3;
 
-/// One rasterised icon: the name, its logical size and the integer buffer scale
-/// it was rendered for (the output's scale rounded up).
+/// One rasterised icon: the name, its logical size, the integer buffer scale it
+/// was rendered for (the output's scale rounded up), and whether a name with no
+/// icon gets the fallback icon or none.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IconKey {
     pub name: String,
     pub size: u16,
     pub scale: u8,
+    pub fallback: bool,
 }
 
 impl IconKey {
@@ -61,7 +64,14 @@ impl IconKey {
         } else {
             1
         };
-        Self { name: name.to_string(), size, scale }
+        Self { name: name.to_string(), size, scale, fallback: true }
+    }
+
+    /// The same key, but a name with no icon in the themes resolves to no icon
+    /// instead of the fallback (stack tabs then give the label the room).
+    pub fn without_fallback(mut self) -> Self {
+        self.fallback = false;
+        self
     }
 
     /// The edge length of the rendered buffer in pixels.
@@ -71,7 +81,8 @@ impl IconKey {
 }
 
 /// What the worker sends back: the key and the premultiplied RGBA pixels, or
-/// `None` when nothing rendered, not even the built-in icon.
+/// `None` when nothing rendered (for a key with the fallback, not even the
+/// built-in icon).
 pub struct IconReply {
     pub key: IconKey,
     pub pixels: Option<Vec<u8>>,
@@ -81,7 +92,9 @@ pub struct IconReply {
 pub enum IconLookup<'a> {
     /// Rasterised and ready to draw.
     Ready(&'a MemoryRenderBuffer),
-    /// Nothing rendered, not even the built-in icon: draw the placeholder.
+    /// Nothing rendered. With the fallback that means even the built-in icon
+    /// failed (the overview draws the placeholder); without it, the name has no
+    /// icon (a stack tab draws none).
     Missing,
     /// Not known yet: draw the placeholder.
     Unknown,
@@ -161,9 +174,13 @@ impl IconCache {
 
 impl Default for IconCache {
     fn default() -> Self {
-        // A search shows at most five apps; 64 covers a dozen keystrokes of
-        // all-new results. At scale 2 that is at most about 2.3 MiB of pixels.
-        Self::new(64)
+        // Shared by the overview and the stack tabs. A search shows at most five
+        // apps (48 px), and a tab shows an icon only where its label still fits,
+        // so a screen holds a few dozen tab icons (about 20 px). 128 covers both
+        // with room for a dozen keystrokes of new results. Worst case, every
+        // entry a 48 px icon at scale 2, is about 4.5 MiB of pixels; tab icons
+        // are a fifth of that each.
+        Self::new(128)
     }
 }
 
@@ -182,14 +199,18 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
     ))
 }
 
-/// Rasterise `key` the way the overview wants it: the named icon, else the
-/// theme's fallback icon, else the built-in one. A panic inside the decoders (a malformed SVG from a user-writable
+/// Rasterise `key`: the named icon, else (when the key asks for the fallback)
+/// the theme's fallback icon, else the built-in one. A panic inside the decoders (a malformed SVG from a user-writable
 /// theme) is caught, so the worker thread survives it and the icon counts as
 /// missing.
 fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
     let size = key.px();
     std::panic::catch_unwind(|| {
-        crate::icons::render_app_icon(&key.name, size)
+        let named = crate::icons::render_app_icon(&key.name, size);
+        if !key.fallback {
+            return named;
+        }
+        named
             .or_else(|| crate::icons::render_app_icon(FALLBACK_ICON, size))
             .or_else(|| crate::icons::render_builtin_icon(size))
     })
@@ -223,7 +244,7 @@ pub enum Requested {
 impl IconWorker {
     /// Queue `key` for rasterising. The first call starts the worker thread and
     /// registers the reply channel on the event loop; replies land in
-    /// [`crate::state::TheCore::overview_icon_ready`].
+    /// [`crate::state::TheCore::icon_ready`].
     pub fn request(&mut self, key: &IconKey, handle: &LoopHandle<'static, CalloopData>) -> Requested {
         if self.failed {
             return Requested::Unavailable;
@@ -257,7 +278,7 @@ impl IconWorker {
         let token = handle
             .insert_source(reply_rx, |event, _, data| {
                 if let calloop::channel::Event::Msg(reply) = event {
-                    data.state.overview_icon_ready(reply);
+                    data.state.icon_ready(reply);
                 }
             })
             .map_err(|e| tracing::warn!(error = %e, "icon worker: reply channel failed to register"))
@@ -291,6 +312,18 @@ impl IconWorker {
     }
 }
 
+impl crate::state::TheCore {
+    /// The icon worker answered: keep the raster and redraw. The overview's
+    /// results or a stack tab asked for it in a paint pass, and requests are
+    /// bounded there (five results per query, a rate limit for tabs), so the
+    /// redraws are too. A reply nobody shows any more costs one frame.
+    pub fn icon_ready(&mut self, reply: IconReply) {
+        let buf = buffer_for(&reply.key, reply.pixels);
+        self.icons.insert(reply.key, buf);
+        self.queue_redraw();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +344,9 @@ mod tests {
         assert_ne!(IconKey::new("a", 48, 1.0), IconKey::new("a", 48, 2.0), "scale is part of the key");
         assert_eq!(IconKey::new(&"x".repeat(100_000), 48, 1.0).name, "", "over-long names fold");
         assert_eq!(IconKey::new(&"x".repeat(255), 48, 1.0).name.len(), 255);
+        let exact = IconKey::new("a", 48, 1.0).without_fallback();
+        assert!(!exact.fallback);
+        assert_ne!(exact, IconKey::new("a", 48, 1.0), "the fallback choice is part of the key");
     }
 
     #[test]
@@ -354,6 +390,13 @@ mod tests {
         let bad = IconKey::new("/etc/passwd", 48, 2.0);
         let px = rasterise(&bad).expect("a path name gets the fallback too");
         assert_eq!(px.len(), 96 * 96 * 4);
+    }
+
+    #[test]
+    fn without_the_fallback_a_name_with_no_icon_gets_none() {
+        let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 24, 1.0).without_fallback();
+        assert!(rasterise(&k).is_none());
+        assert!(rasterise(&IconKey::new("/etc/passwd", 24, 1.0).without_fallback()).is_none());
     }
 
     #[test]

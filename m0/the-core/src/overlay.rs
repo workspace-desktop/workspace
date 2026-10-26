@@ -195,18 +195,14 @@ pub struct TabChromeCache {
     labels: LabelCache,
     /// The shared "×" detach glyph (same for every tab; built once).
     detach_glyph: Option<MemoryRenderBuffer>,
-    /// Per-window app icon: the `app_id` AND pixel size it was decoded for, and the
-    /// buffer (`None` = no icon found, cached so we don't re-resolve the icon theme
-    /// every frame). The size is part of the key so a tab-height change re-decodes.
-    icons: HashMap<WinId, (String, i32, Option<MemoryRenderBuffer>)>,
-    /// Sliding-window rate limiter for icon decodes: `render_app_icon` does an
-    /// icon-theme lookup + fs read + PNG/SVG decode ON THE RENDER THREAD, and a
-    /// client cycling its app_id every commit would otherwise force one per frame
-    /// (sustained frame stalls = DoS). Burst of a few (a freshly-opened stack bar
-    /// decodes its icons immediately), then throttled — a cycling app_id converges
-    /// slowly instead of every frame.
-    icon_decode_times: std::collections::VecDeque<std::time::Instant>,
-    /// When a decode was throttled this pass: the earliest time a budget slot
+    /// Sliding-window rate limiter for icon requests to the icon worker. The
+    /// worker does the theme lookup, file read and decode off the render thread,
+    /// but each reply costs a redraw, and a client cycling its app_id every
+    /// commit would otherwise keep the worker and the redraws busy. Burst of a
+    /// few (a freshly-opened stack bar asks for its icons at once), then
+    /// throttled: a cycling app_id converges slowly instead of every frame.
+    icon_request_times: std::collections::VecDeque<std::time::Instant>,
+    /// When a request was throttled this pass: the earliest time a budget slot
     /// frees. The render loop is demand-driven, so the caller must schedule a
     /// redraw at this instant or the throttled tab keeps a stale/absent icon
     /// indefinitely. Recomputed every pass (`None` = nothing throttled).
@@ -214,7 +210,7 @@ pub struct TabChromeCache {
 }
 
 impl TabChromeCache {
-    /// The instant a throttled icon decode may be retried (see the field doc).
+    /// The instant a throttled icon request may be retried (see the field doc).
     pub fn icon_retry_at(&self) -> Option<std::time::Instant> {
         self.icon_retry_at
     }
@@ -244,12 +240,63 @@ where
     .map(OverlayElement::Memory)
 }
 
+/// A stack tab's app icon from the shared cache, or `None` while it is not ready
+/// or the app has no icon (a tab shows no fallback; the label takes the room). A
+/// miss is queued to the icon worker, within the request rate limit.
+fn tab_icon(
+    app_id: &str,
+    icon_size: i32,
+    scale: f64,
+    icons: &mut crate::iconload::IconCache,
+    request: &mut dyn FnMut(&crate::iconload::IconKey) -> crate::iconload::Requested,
+    cache: &mut TabChromeCache,
+) -> Option<MemoryRenderBuffer> {
+    use crate::iconload::{IconKey, IconLookup, Requested};
+    const ICON_REQUEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+    const ICON_REQUEST_BURST: usize = 8;
+    let size = u16::try_from(icon_size).ok().filter(|s| *s > 0)?;
+    let key = IconKey::new(app_id, size, scale).without_fallback();
+    match icons.lookup(&key) {
+        IconLookup::Ready(buf) => return Some(buf.clone()),
+        IconLookup::Missing => return None,
+        IconLookup::Unknown => {}
+    }
+    if icons.is_pending(&key) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let times = &mut cache.icon_request_times;
+    while times.front().is_some_and(|t| now.duration_since(*t) > ICON_REQUEST_WINDOW) {
+        times.pop_front();
+    }
+    if times.len() >= ICON_REQUEST_BURST {
+        // Throttled: a slot frees when the oldest request leaves the window.
+        // The caller schedules a retry frame for then.
+        cache.icon_retry_at = times.front().map(|t| *t + ICON_REQUEST_WINDOW);
+        return None;
+    }
+    match request(&key) {
+        Requested::Queued => {
+            icons.mark_pending(key);
+            times.push_back(now);
+        }
+        // The queue is full: the replies in flight bring the next frames.
+        Requested::Busy => {}
+        // No worker can run: tabs stay without icons, as with no theme.
+        Requested::Unavailable => {}
+    }
+    None
+}
+
 /// Build the stack tab chrome overlays drawn on top of the solid tab backgrounds from
 /// [`tab_bar_elements`]: per tab an app icon (left), the window title, and a centred
 /// "×" detach button (right) on segments wide enough. `titles`/`app_ids` supply the
-/// per-window text + icon source; `cache` holds the rasterized/decoded results so they
-/// are only rebuilt on change. Needs the `renderer` to import the textures, so unlike
-/// the solid elements this is built inside the render pass.
+/// per-window text + icon source; `cache` holds the rasterized labels so they are
+/// only rebuilt on change. Icons come from the shared `icons` cache; a miss goes to
+/// the icon worker through `request` and the tab shows no icon until the reply
+/// lands and redraws, so no theme walk, file read or SVG render happens here. Needs the `renderer` to import
+/// the textures, so unlike the solid elements this is built inside the render pass.
+#[allow(clippy::too_many_arguments)]
 pub fn tab_label_elements<R>(
     renderer: &mut R,
     bars: &[TabBar],
@@ -257,6 +304,8 @@ pub fn tab_label_elements<R>(
     app_ids: &HashMap<WinId, String>,
     text: &mut TextRenderer,
     cache: &mut TabChromeCache,
+    icons: &mut crate::iconload::IconCache,
+    request: &mut dyn FnMut(&crate::iconload::IconKey) -> crate::iconload::Requested,
     scale: f64,
 ) -> Vec<OverlayElement<R>>
 where
@@ -269,7 +318,6 @@ where
         .flat_map(|b| b.tabs.iter().map(|t| t.win))
         .collect();
     cache.labels.retain(|win, _| live.contains(win));
-    cache.icons.retain(|win, _| live.contains(win));
 
     let sscale = Scale::from(scale);
     let mut out = Vec::new();
@@ -287,57 +335,20 @@ where
             let reserved = if button.is_some() { TAB_DETACH_W } else { 0 };
             let icon_size = (seg_h - TAB_ICON_INSET).max(1);
 
-            // (Re)decode this window's app icon when its app_id OR the icon size
-            // (derived from the tab height) changes — RATE-LIMITED (see the cache
-            // doc): a client cycling its app_id must not force a theme lookup +
-            // decode on the render thread every frame. Over the budget the stale
-            // (or absent) icon simply stays until a later frame is allowed.
-            const ICON_DECODE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
-            const ICON_DECODE_BURST: usize = 8;
-            let app_id = app_ids.get(&tab.win).cloned().unwrap_or_default();
-            if !matches!(cache.icons.get(&tab.win), Some((a, sz, _)) if a == &app_id && *sz == icon_size)
-            {
-                let now = std::time::Instant::now();
-                while cache
-                    .icon_decode_times
-                    .front()
-                    .is_some_and(|t| now.duration_since(*t) > ICON_DECODE_WINDOW)
-                {
-                    cache.icon_decode_times.pop_front();
-                }
-                if cache.icon_decode_times.len() < ICON_DECODE_BURST {
-                    let buf = (!app_id.is_empty())
-                        .then(|| crate::icons::render_app_icon(&app_id, icon_size as u16))
-                        .flatten()
-                        .map(|rgba| {
-                            MemoryRenderBuffer::from_slice(
-                                &rgba,
-                                Fourcc::Abgr8888,
-                                (icon_size, icon_size),
-                                1,
-                                Transform::Normal,
-                                None,
-                            )
-                        });
-                    cache.icons.insert(tab.win, (app_id, icon_size, buf));
-                    cache.icon_decode_times.push_back(now);
-                } else {
-                    // Throttled: a slot frees when the oldest decode leaves the
-                    // window. The caller schedules a retry frame for then.
-                    cache.icon_retry_at = cache
-                        .icon_decode_times
-                        .front()
-                        .map(|t| *t + ICON_DECODE_WINDOW);
-                }
-            }
-
-            // The icon is shown only if it decoded AND the segment still leaves a
-            // readable label after it. Compute the resulting label box either way.
-            let has_icon = matches!(cache.icons.get(&tab.win), Some((_, _, Some(_))));
+            // The icon is shown only if it is ready AND the segment still leaves
+            // a readable label after it. A tab too narrow for it never asks for
+            // one, which also bounds how many tab icons the cache must hold.
             let icon_advance = TAB_ICON_PAD + icon_size + TAB_ICON_GAP;
             let label_right = tab.rect.loc.x + tab.rect.size.w - reserved - TAB_LABEL_PAD;
             let label_left_with_icon = tab.rect.loc.x + icon_advance;
-            let show_icon = has_icon && label_right - label_left_with_icon >= TAB_MIN_LABEL_W;
+            let room_for_icon = label_right - label_left_with_icon >= TAB_MIN_LABEL_W;
+            let app_id = app_ids.get(&tab.win).map(String::as_str).unwrap_or("");
+            let icon = if room_for_icon && !app_id.is_empty() {
+                tab_icon(app_id, icon_size, scale, icons, request, cache)
+            } else {
+                None
+            };
+            let show_icon = icon.is_some();
 
             let label_left = if show_icon {
                 label_left_with_icon
@@ -347,13 +358,11 @@ where
             let label_w = label_right - label_left;
 
             // --- icon ---
-            if show_icon {
-                if let Some((_, _, Some(buffer))) = cache.icons.get(&tab.win) {
-                    let iy = tab.rect.loc.y + (seg_h - icon_size) / 2;
-                    let loc = Point::from((tab.rect.loc.x + TAB_ICON_PAD, iy));
-                    if let Some(e) = mem_element(renderer, buffer, loc, sscale) {
-                        out.push(e);
-                    }
+            if let Some(buffer) = icon {
+                let iy = tab.rect.loc.y + (seg_h - icon_size) / 2;
+                let loc = Point::from((tab.rect.loc.x + TAB_ICON_PAD, iy));
+                if let Some(e) = mem_element(renderer, &buffer, loc, sscale) {
+                    out.push(e);
                 }
             }
 
@@ -526,9 +535,11 @@ pub fn chrome_elements(
         &app_ids,
         &mut state.text_renderer,
         &mut state.tab_chrome,
+        &mut state.icons,
+        &mut |key| state.icon_worker.request(key, &state.loop_handle),
         oscale,
     ));
-    // A throttled icon decode must be retried on a LATER frame — the loop is
+    // A throttled icon request must be retried on a LATER frame — the loop is
     // demand-driven, so without arming a redraw the tab would keep its stale/absent
     // icon indefinitely. One timer at a time: the udev path runs this builder once per
     // CRTC, and without the guard each monitor would arm its own.
@@ -720,6 +731,64 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// A stack tab never resolves an icon itself: a miss is asked of the worker
+    /// once, shows no icon until the reply is in the cache, and requests are
+    /// rate limited with a retry time for the caller to redraw at.
+    #[test]
+    fn tab_icons_come_from_the_worker_only() {
+        use crate::iconload::{IconCache, IconKey, Requested};
+        let mut icons = IconCache::new(32);
+        let mut cache = TabChromeCache::default();
+        let mut asked: Vec<IconKey> = Vec::new();
+        let mut answer = Requested::Queued;
+        fn get(
+            icons: &mut IconCache,
+            cache: &mut TabChromeCache,
+            asked: &mut Vec<IconKey>,
+            answer: &Requested,
+            id: &str,
+        ) -> Option<MemoryRenderBuffer> {
+            let mut request = |k: &IconKey| {
+                asked.push(k.clone());
+                match answer {
+                    Requested::Queued => Requested::Queued,
+                    Requested::Busy => Requested::Busy,
+                    Requested::Unavailable => Requested::Unavailable,
+                }
+            };
+            tab_icon(id, 20, 2.0, icons, &mut request, cache)
+        }
+
+        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none(), "nothing until the reply");
+        assert_eq!(asked.len(), 1);
+        let key = asked[0].clone();
+        assert_eq!((key.size, key.scale, key.fallback), (20, 2, false), "output scale, no fallback for tabs");
+        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none());
+        assert_eq!(asked.len(), 1, "a pending key is not asked again");
+
+        let px = key.px() as usize;
+        icons.insert(key.clone(), crate::iconload::buffer_for(&key, Some(vec![255; px * px * 4])));
+        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_some(), "the reply draws");
+        icons.insert(IconKey::new("org.example.None", 20, 2.0).without_fallback(), None);
+        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.None").is_none());
+        assert_eq!(asked.len(), 1, "a known miss is not asked again");
+
+        // A full queue is not marked pending: the next frame asks again.
+        answer = Requested::Busy;
+        get(&mut icons, &mut cache, &mut asked, &answer, "org.example.B");
+        get(&mut icons, &mut cache, &mut asked, &answer, "org.example.B");
+        assert_eq!(asked.len(), 3);
+
+        // A client cycling its app_id hits the rate limit and gets a retry time.
+        answer = Requested::Queued;
+        let mut cache = TabChromeCache::default();
+        for i in 0..20 {
+            get(&mut icons, &mut cache, &mut asked, &answer, &format!("org.example.Cycle{i}"));
+        }
+        assert_eq!(asked.len(), 3 + 8, "a burst of eight, then throttled");
+        assert!(cache.icon_retry_at().is_some(), "the caller is told when to retry");
     }
 
     #[test]

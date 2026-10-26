@@ -663,10 +663,6 @@ pub struct OverviewMode {
     /// icon row under the search pill; when no window matches, they own the
     /// selection and Enter.
     pub search_apps: Vec<crate::appsearch::AppEntry>,
-    /// Icon rasters for the app results, keyed by (name, size, scale) and
-    /// bounded. Misses are rasterised by `icon_worker`, never in the paint pass.
-    pub app_icons: crate::iconload::IconCache,
-    pub icon_worker: crate::iconload::IconWorker,
     /// Label raster cache: app display name -> label buffer.
     pub app_label_cache: std::collections::HashMap<String, MemoryRenderBuffer>,
     /// Last insets computed while the overview was SHOWING. `set_overview(false)`
@@ -696,8 +692,6 @@ impl Default for OverviewMode {
             search_sel: 0,
             search_pill: None,
             search_apps: Vec::new(),
-            app_icons: crate::iconload::IconCache::default(),
-            icon_worker: crate::iconload::IconWorker::default(),
             app_label_cache: std::collections::HashMap::new(),
             scene_chrome: std::cell::Cell::new(Chrome::default()),
             grid_cards_drawn: None,
@@ -1178,16 +1172,6 @@ impl TheCore {
         // Labels churn with every query, so they go each search session. Icons
         // repeat heavily and their cache has its own bound.
         self.overview.app_label_cache.clear();
-    }
-
-    /// The icon worker answered: keep the raster and redraw if the overview is
-    /// still showing results (a reply can land after the search was cleared).
-    pub fn overview_icon_ready(&mut self, reply: crate::iconload::IconReply) {
-        let buf = crate::iconload::buffer_for(&reply.key, reply.pixels);
-        self.overview.app_icons.insert(reply.key, buf);
-        if self.overview.showing && !self.overview.search_apps.is_empty() {
-            self.queue_redraw();
-        }
     }
 
     /// Called after the query string changed: the selection snaps back to the first
@@ -2850,7 +2834,7 @@ pub fn overview_elements(
                 ))
                 .to_physical_precise_round(oscale);
                 let mut placeholder = false;
-                match state.overview.app_icons.lookup(&icon_key) {
+                match state.icons.lookup(&icon_key) {
                     crate::iconload::IconLookup::Ready(buf) => {
                         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                             renderer,
@@ -2869,10 +2853,10 @@ pub fn overview_elements(
                     crate::iconload::IconLookup::Missing => placeholder = true,
                     crate::iconload::IconLookup::Unknown => {
                         placeholder = true;
-                        if !state.overview.app_icons.is_pending(&icon_key) {
+                        if !state.icons.is_pending(&icon_key) {
                             use crate::iconload::Requested;
-                            match state.overview.icon_worker.request(&icon_key, &state.loop_handle) {
-                                Requested::Queued => state.overview.app_icons.mark_pending(icon_key),
+                            match state.icon_worker.request(&icon_key, &state.loop_handle) {
+                                Requested::Queued => state.icons.mark_pending(icon_key),
                                 // Asked again on a later frame; replies in flight bring one.
                                 // Without a worker the tile keeps the placeholder:
                                 // asking again returns at once.
