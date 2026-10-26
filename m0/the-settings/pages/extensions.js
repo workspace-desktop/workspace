@@ -575,7 +575,15 @@ async function placeInUserDir(srcRoot, uuid) {
             throw e;
         }
         if (old) {
-            try { deleteRecursive(old); } catch (e) { /* stray .old- is harmless */ }
+            // A stray .old- copy is not harmless: when no real folder of its uuid
+            // is left (an uninstall later), the bar and this page take it as the
+            // install again (the-bar/install-dirs.js) and bring the old version
+            // back. Say so in the log; deleting it by hand is the fix.
+            try {
+                deleteRecursive(old);
+            } catch (e) {
+                logError(e, `the-settings: could not delete the replaced copy ${old}; remove it by hand, or uninstalling ${uuid} later brings it back`);
+            }
         }
     } catch (e) {
         try { deleteRecursive(staging); } catch (e2) { /* best effort */ }
