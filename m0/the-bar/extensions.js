@@ -947,12 +947,21 @@ export class ExtensionHost {
         // another uuid makes this load stale, whoever owns the folder or not:
         // drop the fresh instance and touch nothing (the load for that uuid, or
         // the next event, settles the folder). While the folder still names this
-        // uuid, or no uuid can be read, this uuid takes it and any other owner
-        // leaves first.
+        // uuid, this uuid takes it and any other owner leaves first. While no uuid
+        // can be read, another uuid that owns the folder is its last-good owner:
+        // drop this load and keep that owner, its monitor and its remembered
+        // entries; its folder monitor reloads whichever uuid the folder names once
+        // metadata.json is readable again.
         const nowOnDisk = manifestUuid(dir);
         if (nowOnDisk !== null && nowOnDisk !== uuid) {
             ctx._dispose();
             log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: the folder now names ${nowOnDisk}`);
+            return;
+        }
+        const owner = this._byDir.get(dir);
+        if (nowOnDisk === null && owner !== undefined && owner !== uuid) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: its metadata.json has no uuid to read and ${owner} owns it`);
             return;
         }
         this._retireOtherOwner(dir, uuid);

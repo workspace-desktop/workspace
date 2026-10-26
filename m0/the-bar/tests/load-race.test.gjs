@@ -643,6 +643,32 @@ export function enable(ctx) {
         `A's fresh instance was dropped (widgets ${JSON.stringify(visible('LATE-A', 'LATE-B'))})`);
     invariants('18 late import, B mounted');
 
+    // 18b. Sol's sequence: A's import is slow (700 ms); the folder is changed to
+    //      B and B mounts; then metadata.json is corrupted before A's import
+    //      finishes. With no uuid to read, B is the last-good owner: A's resumed
+    //      load is dropped, B keeps the folder, its monitor and its remembered
+    //      entries.
+    const SLA = 'slow-a@test';
+    const FSB = 'fast-b@test';
+    const sfDir = `${extraRoot}/slow-fast`;
+    writeExt(sfDir, 'SLOW-A', 700, { uuid: SLA });
+    const slowA = host._loadExtension(sfDir);
+    await wait(100); // A's import has read its extension.js by now
+    writeExt(sfDir, 'FAST-B', 0, { uuid: FSB });
+    await host._loadExtension(sfDir);
+    check(JSON.stringify(ownersOf(sfDir)) === JSON.stringify([FSB]), `B mounted first (owners ${JSON.stringify(ownersOf(sfDir))})`);
+    invariants('18b B mounted');
+    const fsbEntry = host._exts.get(FSB);
+    const fsbMonitor = fsbEntry?.monitor;
+    GLib.file_set_contents(`${sfDir}/metadata.json`, '{ "uuid": \n');
+    await slowA;
+    check(JSON.stringify(ownersOf(sfDir)) === JSON.stringify([FSB]) && host._exts.get(FSB) === fsbEntry && !host._exts.has(SLA),
+        `with the manifest unreadable, A's late import does not evict B (owners ${JSON.stringify(ownersOf(sfDir))})`);
+    check(fsbMonitor && host._exts.get(FSB)?.monitor === fsbMonitor && !fsbMonitor.is_cancelled(), 'B keeps its folder monitor');
+    check(host._knownDirs.get(FSB) === sfDir && host._names.has(FSB), `B stays remembered (${host._knownDirs.get(FSB)})`);
+    check(JSON.stringify(visible('SLOW-A', 'FAST-B')) === '["FAST-B"]', `only B's widget shows (widgets ${JSON.stringify(visible('SLOW-A', 'FAST-B'))})`);
+    invariants('18b manifest unreadable');
+
     //     A folder event for a uuid that is mounted from another folder is not
     //     that uuid's to act on: a reconcile for B from a folder without its
     //     extension.js must not unload the B mounted from lateDir.
