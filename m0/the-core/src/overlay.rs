@@ -218,6 +218,12 @@ pub struct TabChromeCache {
 }
 
 impl TabChromeCache {
+    /// Drop the icon slots of windows that are no longer tabs, and of buffer
+    /// scales no output uses any more (an unplugged HiDPI screen).
+    fn forget_icons(&mut self, live: &std::collections::HashSet<WinId>, live_scales: &std::collections::HashSet<u8>) {
+        self.icons.retain(|(win, s), _| live.contains(win) && live_scales.contains(s));
+    }
+
     /// The instant a throttled icon request may be retried (see the field doc).
     pub fn icon_retry_at(&self) -> Option<std::time::Instant> {
         self.icon_retry_at
@@ -330,6 +336,7 @@ pub fn tab_label_elements<R>(
     cache: &mut TabChromeCache,
     icons: &mut crate::iconload::IconCache,
     request: &mut dyn FnMut(&crate::iconload::IconKey) -> crate::iconload::Requested,
+    live_scales: &std::collections::HashSet<u8>,
     scale: f64,
 ) -> Vec<OverlayElement<R>>
 where
@@ -342,7 +349,7 @@ where
         .flat_map(|b| b.tabs.iter().map(|t| t.win))
         .collect();
     cache.labels.retain(|win, _| live.contains(win));
-    cache.icons.retain(|(win, _), _| live.contains(win));
+    cache.forget_icons(&live, live_scales);
     let now = std::time::Instant::now();
 
     let sscale = Scale::from(scale);
@@ -493,6 +500,15 @@ pub fn chrome_elements(
     // Rio's menu or sweep rectangle, above everything else the scene draws.
     overlays.extend(crate::rio::rio_elements(state, renderer, oscale));
     let tab_bars = state.all_tab_bars();
+    // The icon buffer scales of the outputs there are now, and of this pass:
+    // tab icon slots for any other scale are dropped.
+    let live_scales: std::collections::HashSet<u8> = state
+        .space
+        .outputs()
+        .map(|o| o.current_scale().fractional_scale())
+        .chain([oscale])
+        .map(crate::iconload::IconKey::buffer_scale)
+        .collect();
 
     // Snapshot each window's title + app_id for the tab labels/icons (built below,
     // once the renderer is bound) — only when there's a stack to label.
@@ -563,6 +579,7 @@ pub fn chrome_elements(
         &mut state.tab_chrome,
         &mut state.icons,
         &mut |key| state.icon_worker.request(key, &state.loop_handle),
+        &live_scales,
         oscale,
     ));
     // A throttled icon request must be retried on a LATER frame — the loop is
@@ -867,7 +884,13 @@ mod tests {
             now += std::time::Duration::from_millis(300);
         }
         assert!(icons.len() <= 128);
-        assert!(cache.icons.len() as u64 <= 2 * TABS, "one slot per tab and scale");
+        assert_eq!(cache.icons.len() as u64, 2 * TABS, "one slot per tab and scale");
+
+        // The scale-2 screen is unplugged and tab 0 closes: their slots go.
+        let live: std::collections::HashSet<WinId> = (1..TABS).collect();
+        cache.forget_icons(&live, &[1u8].into_iter().collect());
+        assert_eq!(cache.icons.len() as u64, TABS - 1);
+        assert!(cache.icons.keys().all(|(win, s)| *s == 1 && *win != 0));
     }
 
     #[test]

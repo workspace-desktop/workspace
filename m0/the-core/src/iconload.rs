@@ -59,12 +59,18 @@ impl IconKey {
         // (drawn as the fallback icon) keeps a huge one out of the cache, the
         // pending set and the worker queue.
         let name = if name.len() > MAX_NAME_LEN { "" } else { name };
-        let scale = if output_scale.is_finite() {
+        let scale = Self::buffer_scale(output_scale);
+        Self { name: name.to_string(), size, scale, fallback: true }
+    }
+
+    /// The integer buffer scale an icon is rendered at for an output of
+    /// fractional scale `output_scale`: rounded up, at most [`MAX_SCALE`].
+    pub fn buffer_scale(output_scale: f64) -> u8 {
+        if output_scale.is_finite() {
             output_scale.ceil().clamp(1.0, MAX_SCALE as f64) as u8
         } else {
             1
-        };
-        Self { name: name.to_string(), size, scale, fallback: true }
+        }
     }
 
     /// The same key, but a name with no icon in the themes resolves to no icon
