@@ -54,8 +54,8 @@ const control = new ControlQueue({
     send: (line, cb) => channel.send(line, cb),
     ready: () => channel.ready,
 });
-function controlRequest(line, cb, wanted) {
-    control.request(line, cb, wanted);
+function controlRequest(line, cb, opts) {
+    control.request(line, cb, opts);
 }
 
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
@@ -115,9 +115,9 @@ const MAX_PARKED = 4;
 // something"). Screen and region captures serve from the frozen frames; window
 // capture stays live (it re-renders the chosen window on demand).
 
-// Freezes that may be on their way at once. The Core's PNG writer queues two
-// frames and drops any more (screenshot.rs, write_png), so a third screen waits
-// until one of the first two has landed or been given up.
+// Freezes handed to the control queue at once. The queue sends one capture at a
+// time, each after the last has landed (control.js), so this only keeps a Capture
+// asked for meanwhile from queueing behind every screen's freeze.
 const MAX_PENDING_FREEZES = 2;
 
 function dropFile(path) {
@@ -201,8 +201,10 @@ function requestFreeze(o, s) {
     // dropped, not shown: the Core may have rendered it after the overlay turned
     // opaque, with the tool in the picture. The slot goes back too, or the screens
     // still waiting for one would stay invisible over their screens, taking the
-    // clicks, until the control request timed out.
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+    // clicks, until the control request timed out. It starts when the request goes
+    // out: before that it waits in the queue for the screen before it to land, which
+    // on a slow machine can take longer than this.
+    const armWatchdog = () => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
         if (!replied && wanted()) {
             showLive(s);
             settle();
@@ -244,7 +246,7 @@ function requestFreeze(o, s) {
             }
             return GLib.SOURCE_CONTINUE;
         });
-    }, wanted);
+    }, { wanted, sent: armWatchdog });
 }
 
 // A region capture cropped CLIENT-SIDE from that screen's frozen frame
@@ -609,10 +611,9 @@ function notify(summary, body) {
     } catch (e) { /* never let feedback break the tool */ }
 }
 
-// How long collect() waits for a capture to land. The Core's PNG writer works
-// through its queue in order, so a capture asked for right after opening waits for
-// up to two freezes to be written first: on a slow machine with 4K screens that is
-// a few seconds.
+// How long collect() waits for a capture to land: the Core renders it, then encodes
+// the PNG on another thread, which on a slow machine with a 4K screen takes a few
+// seconds.
 const COLLECT_TICKS = 34; // of 150 ms, about 5 s
 
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
@@ -713,6 +714,21 @@ function capture(o, request, screen) {
     });
 }
 
+// How long Capture waits for a frozen frame that is still on its way before it
+// captures that screen live: as long as the freeze itself would have waited.
+const PENDING_WAIT_MS = 2000;
+
+/** cb(true) once `path` exists, or cb(false) after `ms`. */
+function whenLanded(path, ms, cb) {
+    const deadline = GLib.get_monotonic_time() + ms * 1000;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        if (GLib.file_test(path, GLib.FileTest.EXISTS)) cb(true);
+        else if (GLib.get_monotonic_time() >= deadline) cb(false);
+        else return GLib.SOURCE_CONTINUE;
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
 function captureNow(o) {
     if (!o || o !== open || !visible) return;
     if (mode === 'screen') {
@@ -727,12 +743,25 @@ function captureNow(o) {
         } else if (src.pending) {
             // Its frame is on the way (Enter right after opening): wait for that one.
             // It was rendered while the overlays were transparent, and a new capture
-            // would only queue behind the freezes in the Core's PNG writer.
-            const p = src.pending.pendingPath;
-            src.pending.pendingPath = null;
-            src.pending.takenPath = p; // the freeze poll leaves this file alone
+            // would only queue behind the freezes. If it never lands (the Core could
+            // not run that capture), capture the screen live instead of failing.
+            const s = src.pending;
+            const p = s.pendingPath;
+            s.pendingPath = null;
+            s.takenPath = p; // the freeze poll leaves this file alone
             ghost();
-            collect(o, p, screen);
+            whenLanded(p, PENDING_WAIT_MS, (landed) => {
+                if (o !== open) {
+                    reapLater(p);
+                    return;
+                }
+                if (landed) {
+                    collect(o, p, screen);
+                    return;
+                }
+                reapLater(p);
+                capture(o, (name) => `FULL ${s.connector} ${name}`, screen);
+            });
         } else {
             // No frame of that screen (it never landed, or GTK had no monitor to put
             // an overlay on): a live capture, of that screen by name.

@@ -2,7 +2,11 @@
 // time in order, never two on the wire, at least the capture gap apart (the Core
 // drops a capture that comes within 50 ms of the last one and still answers OK), a
 // request that is no longer wanted is never sent, and a channel that is down fails
-// at once instead of waiting. Then the channel (ControlChannel) over a real Unix
+// at once instead of waiting. With a Core that answers at once but runs captures
+// late (as control.rs does: OK means queued), each request waits for the one before
+// to land, so the captures run far enough apart for the Core's rate limit, and one
+// that never lands holds the queue for the land timeout only. Then the channel
+// (ControlChannel) over a real Unix
 // socket: OK and ERR replies, the Core closing its end, which must take the channel
 // down, and no second open of an fd that was used once.
 //
@@ -11,6 +15,9 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 import { CAPTURE_GAP_US, ControlChannel, ControlQueue } from '../control.js';
+
+const now = () => GLib.get_monotonic_time();
+const ms = (us) => Math.round(us / 1000);
 
 let failures = 0;
 function check(name, cond) {
@@ -40,12 +47,13 @@ const send = (line, cb) => {
     });
 };
 
-const q = new ControlQueue({ send, ready: () => true });
+// Every capture of this fake lands as soon as it is answered.
+const q = new ControlQueue({ send, ready: () => true, landed: () => true });
 const replies = [];
 const done = (tag) => (path, err) => replies.push({ tag, path, err });
 let wantB = true;
 q.request('FULL DP-1 a', done('a'));
-q.request('FULL DP-3 b', done('b'), () => wantB);
+q.request('FULL DP-3 b', done('b'), { wanted: () => wantB });
 // control.js logs the error, so a JS ERROR line in the output is expected.
 q.request('FULL HDMI-A-2 c', (path, err) => {
     done('c')(path, err);
@@ -73,6 +81,72 @@ check('the unwanted request is answered "canceled"',
 check('every request is answered once, in order',
     JSON.stringify(replies.map((r) => r.tag)) === JSON.stringify(['a', 'b', 'c', 'd']));
 check('replies carry the path', replies.find((r) => r.tag === 'd')?.path === '/run/shots/d.png');
+
+// --- pacing by completion ---------------------------------------------------------
+// The fake Core answers OK at once but is stalled for its first 400 ms, then runs
+// what queued up one after the other, 1 ms apart, the way a compositor catching up
+// after a busy frame would. A capture's file lands 40 ms after it ran; the one named
+// "never" never lands. The Core drops a capture run within 50 ms of the last one.
+{
+    const t0 = now();
+    let busyUntil = t0 + 400 * 1000;
+    const sentAt = {};
+    const repliedAt = {};
+    const ranAt = [];
+    const landedAt = {};
+    const landed = new Set();
+    const lateSend = (line, cb) => {
+        const name = line.split(' ').pop();
+        const path = `/run/shots/${name}.png`;
+        sentAt[name] = now();
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2, () => {
+            cb(path, null);
+            return GLib.SOURCE_REMOVE;
+        });
+        const runAt = Math.max(now(), busyUntil);
+        busyUntil = runAt + 1000;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(0, ms(runAt - now())), () => {
+            ranAt.push({ name, at: now() });
+            if (name !== 'never') {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+                    landed.add(path);
+                    landedAt[name] = now();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    const LAND_MS = 600;
+    const late = new ControlQueue({
+        send: lateSend, ready: () => true, landed: (path) => landed.has(path), landMs: LAND_MS,
+    });
+    const lateLoop = new GLib.MainLoop(null, false);
+    const answered = (name) => () => { repliedAt[name] = now(); };
+    late.request('FULL DP-1 a', answered('a'));
+    late.request('FULL DP-3 b', answered('b'));
+    late.request('FULL HDMI-A-2 never', answered('never'));
+    late.request('FULL DP-1 c', () => {
+        repliedAt.c = now();
+        // Let c land too before checking.
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            lateLoop.quit();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    lateLoop.run();
+
+    const runGaps = ranAt.slice(1).map((r, i) => ms(r.at - ranAt[i].at));
+    check(`a stalled Core still runs the captures at least 50 ms apart (got ${runGaps.join(', ')} ms)`,
+        ranAt.length === 4 && runGaps.every((g) => g >= 50));
+    check('the next request waits for the last capture to land, then the gap',
+        sentAt.b - landedAt.a >= CAPTURE_GAP_US && sentAt.never - landedAt.b >= CAPTURE_GAP_US);
+    const held = ms(sentAt.c - sentAt.never);
+    check(`a capture that never lands holds the queue for the land timeout only (${held} ms)`,
+        held >= LAND_MS && held < LAND_MS + ms(CAPTURE_GAP_US) + 300);
+    check('callers get the reply at once, not after the landing',
+        ['a', 'b', 'never', 'c'].every((n) => ms(repliedAt[n] - sentAt[n]) < 50));
+}
 
 // A channel that is down: every request fails at once, with no gap to wait out.
 const downReplies = [];

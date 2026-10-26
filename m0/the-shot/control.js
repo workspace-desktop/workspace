@@ -10,11 +10,17 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-// The Core drops a capture that comes within 50 ms of the previous one
+// The Core drops a capture that it runs within 50 ms of the previous one
 // (state.rs, screenshot_rate_ok). It still answers OK, so the dropped capture only
 // shows as a file that never appears. Freezing several screens sends several
-// captures in a row, so every request leaves at least this long after the last.
+// captures in a row, so every request leaves at least this long after the last one
+// has landed (ControlQueue).
 export const CAPTURE_GAP_US = 100 * 1000;
+
+// How long the queue waits for a capture's file before it sends the next request
+// anyway: a capture that never lands (its screen went away, the GPU was lost) must
+// not hold the queue for good.
+export const LAND_TIMEOUT_MS = 2000;
 
 /** The socket itself. One request, one reply. */
 export class ControlChannel {
@@ -131,31 +137,49 @@ export class ControlChannel {
 }
 
 /**
- * Requests in order, one on the wire at a time, at least `gapUs` apart.
+ * Capture requests in order, one at a time, each sent only once the one before has
+ * landed, and then at least `gapUs` later.
  *
  * The reply is simply the next line on the socket, so a second request sent before
- * the first reply would read the first one's answer. The rest wait here.
+ * the first reply would read the first one's answer. And the Core answers OK when it
+ * has queued a capture, not when it has run it (control.rs, handle): after a stall
+ * (a busy frame, several screens to render) it runs whatever queued up in one go, and
+ * two captures run less than 50 ms apart lose the second. A capture has run once its
+ * file exists, so the next request waits for that, or for `landMs`, and the gap
+ * counts from there.
  * `send(line, cb)` must call cb exactly once; `ready()` says whether the channel is
- * up (a channel that is down fails at once instead of waiting out the gap).
+ * up (a channel that is down fails at once instead of waiting out the gap);
+ * `landed(path)` whether a capture's file exists.
  */
 export class ControlQueue {
-    constructor({ send, ready, gapUs = CAPTURE_GAP_US }) {
+    constructor({
+        send,
+        ready,
+        gapUs = CAPTURE_GAP_US,
+        landed = (path) => GLib.file_test(path, GLib.FileTest.EXISTS),
+        landMs = LAND_TIMEOUT_MS,
+        pollMs = 25,
+    }) {
         this._send = send;
         this._ready = ready;
         this._gapUs = gapUs;
+        this._landed = landed;
+        this._landMs = landMs;
+        this._pollMs = pollMs;
         this._queue = [];
         this._busy = false;
         this._timer = 0;
-        this._lastSent = -Infinity;
+        this._lastDone = -Infinity;
     }
 
     /**
-     * Queue `line`. cb(path, err) runs once with the reply. `wanted()` is asked again
-     * right before sending: when it says no, the request is never sent and cb gets
-     * the error 'canceled'.
+     * Queue `line`. cb(path, err) runs once with the reply, as soon as it comes; the
+     * queue then waits for the file on its own. `wanted()` is asked again right before
+     * sending: when it says no, the request is never sent and cb gets the error
+     * 'canceled'. `sent()` runs when the request goes out.
      */
-    request(line, cb, wanted = () => true) {
-        this._queue.push({ line, cb, wanted });
+    request(line, cb, { wanted = () => true, sent = null } = {}) {
+        this._queue.push({ line, cb, wanted, sent });
         this._pump();
     }
 
@@ -167,7 +191,7 @@ export class ControlQueue {
                 this._reply(next, null, 'canceled');
                 continue;
             }
-            const wait = this._lastSent + this._gapUs - GLib.get_monotonic_time();
+            const wait = this._lastDone + this._gapUs - GLib.get_monotonic_time();
             if (wait > 0 && this._ready()) {
                 this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.ceil(wait / 1000), () => {
                     this._timer = 0;
@@ -178,13 +202,45 @@ export class ControlQueue {
             }
             this._queue.shift();
             this._busy = true;
-            this._lastSent = GLib.get_monotonic_time();
+            if (next.sent) {
+                try {
+                    next.sent();
+                } catch (e) {
+                    logError(e, 'the-shot: control send hook failed');
+                }
+            }
             this._send(next.line, (path, err) => {
-                this._busy = false;
                 this._reply(next, path, err);
-                this._pump();
+                // Answered with a path: the Core will run the capture, when it gets
+                // to it. Not answered (an error): nothing will run.
+                if (path && !err) this._awaitLanding(path);
+                else this._done();
             });
         }
+    }
+
+    _awaitLanding(path) {
+        const deadline = GLib.get_monotonic_time() + this._landMs * 1000;
+        const check = () => {
+            let landed = false;
+            try {
+                landed = this._landed(path);
+            } catch (e) {
+                landed = false;
+            }
+            if (landed || GLib.get_monotonic_time() >= deadline) {
+                this._done();
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        };
+        if (check() === GLib.SOURCE_CONTINUE) GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._pollMs, check);
+    }
+
+    _done() {
+        this._busy = false;
+        this._lastDone = GLib.get_monotonic_time();
+        this._pump();
     }
 
     _reply(entry, path, err) {
