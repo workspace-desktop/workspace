@@ -22,6 +22,8 @@
 //  - a replacement folder with no metadata.json at all is the same broken edit:
 //    the instance stays until a valid manifest arrives; a regular file at the
 //    name is not a folder, so the extension left it
+//  - a replacement naming a different uuid in a manifest that fails validation
+//    is still a new identity: the old extension leaves the folder
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -379,6 +381,45 @@ export function enable(ctx) {
     check(host._exts.get(BARE)?.dir === `${userRoot}/.old-2f2f` && host._byDir.get(bareDir) === undefined,
         `a regular file at the name counts as gone (got ${host._exts.get(BARE)?.dir})`);
     GLib.unlink(bareDir);
+
+    // 10. The replacement names another uuid, in a manifest the bar rejects
+    //     (api-version 99). Identity is the uuid as written, so the old extension
+    //     leaves the folder (its lower-ranked copy may take over) instead of
+    //     staying mapped to a folder that now holds something else. Nothing loads
+    //     from the folder until its manifest is valid; like any new folder that
+    //     failed to load, a fix there takes effect on the next start, simulated
+    //     here with a direct load.
+    const IDA = 'ida@test';
+    const IDB = 'idb@test';
+    const idaDir = `${userRoot}/${IDA}`;
+    writeExt(idaDir, 'IDA1', 0, { uuid: IDA });
+    writeExt(`${extraRoot}/${IDA}`, 'IDA-EXTRA', 0, { uuid: IDA });
+    host.applyPlacement([{ uuid: UUID, slot: 'end' }, { uuid: SWAP, slot: 'start' },
+        { uuid: KEEP, slot: 'center' }, { uuid: OTHER, slot: 'center' }, { uuid: BARE, slot: 'end' },
+        { uuid: IDA, slot: 'start' }, { uuid: IDB, slot: 'start' }]);
+    await host._loadExtension(idaDir);
+    await wait(400);
+    check(host._exts.get(IDA)?.dir === idaDir, `${IDA} is mounted from its folder`);
+    const idStaging = `${userRoot}/.staging-1a1a`;
+    writeExt(idStaging, 'IDB', 0, { uuid: IDB });
+    GLib.file_set_contents(`${idStaging}/metadata.json`, JSON.stringify({
+        uuid: IDB, name: 'Load race', position: 'end', 'api-version': 99,
+    }));
+    await wait(200);
+    GLib.rename(idaDir, `${userRoot}/.old-1b1b`);
+    GLib.rename(idStaging, idaDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-1b1b`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    check(host._exts.get(IDA)?.dir !== idaDir && host._byDir.get(idaDir) !== IDA,
+        `a different uuid in an invalid manifest still ends ${IDA}'s claim on the folder (now ${host._exts.get(IDA)?.dir ?? 'unloaded'})`);
+    check(!host._exts.has(IDB), 'the invalid replacement did not load');
+    GLib.file_set_contents(`${idaDir}/metadata.json`, JSON.stringify({
+        uuid: IDB, name: 'Load race', position: 'end', 'api-version': 1,
+    }));
+    await host._loadExtension(idaDir);
+    const owners = [...host._exts.entries()].filter(([, e]) => e.dir === idaDir).map(([u]) => u);
+    check(JSON.stringify(owners) === JSON.stringify([IDB]),
+        `once valid, only ${IDB} is mounted from the folder (got ${JSON.stringify(owners)})`);
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

@@ -1780,19 +1780,21 @@ export class ExtensionHost {
             }
             // A parked folder's name now holds a different extension: the old
             // one left, so unload it before the new one loads under that name.
-            // Only a manifest that validates counts as a different identity. A
-            // broken one (bad JSON, no uuid) is a broken edit: the last-good
+            // Identity is the uuid as written, read leniently (manifestUuid): a
+            // different uuid is a different extension even when the rest of its
+            // manifest fails validation, or the old one would stay mapped to a
+            // folder that is no longer its own. Only a manifest without a uuid
+            // to read (bad JSON, none given) is a broken edit: the last-good
             // instance stays mounted, the load below rejects the copy, and
             // _rewatchParked watches the folder again, so fixing metadata.json
             // reloads it like any hot edit.
             if (parked) {
-                let next = null;
-                try {
-                    next = this._readManifest(dir).uuid;
-                } catch (e) {
-                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no valid manifest (${e.message})`);
+                const next = manifestUuid(dir);
+                if (next === null) {
+                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no uuid to read in metadata.json`);
+                } else if (next !== parked) {
+                    this._unloadByDir(dir);
                 }
-                if (next !== null && next !== parked) this._unloadByDir(dir);
             }
             this._loadExtension(dir)
                 .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
