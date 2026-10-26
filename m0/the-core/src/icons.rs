@@ -671,13 +671,26 @@ fn png_fits(data: &[u8]) -> bool {
 }
 
 /// Is the SVG `text` within [`MAX_SVG_DEPTH`] and [`MAX_SVG_ELEMENTS`], counting
-/// what every `<use>` copies in? [`markup_depth_fits`] runs first: roxmltree,
-/// usvg's XML parser, recurses once per nesting level. After that roxmltree
-/// parses it (it guards against entity expansion) and the walk below copies no
-/// recursion, so a hostile file cannot overflow the stack here.
+/// what references copy in? [`markup_depth_fits`] runs first: roxmltree, usvg's
+/// XML parser, recurses once per nesting level. After that roxmltree parses it
+/// (it guards against entity expansion) and the walk below has no recursion, so
+/// a hostile file cannot overflow the stack here.
+///
+/// The count is conservative, never lower than what usvg builds. usvg copies a
+/// `<use>` target, an `feImage` target, and the content of a clip path, mask,
+/// filter or pattern for each element that uses them. Matching its exact rules
+/// (which of `href` and `xlink:href` wins, which units make a copy) would let any
+/// difference slip past the caps, as one did. So every reference counts: each
+/// `href` in any namespace and each `url(#id)` in any attribute value including
+/// `style`. A `<style>` sheet can attach its `url(#id)` targets to any element,
+/// so each element is counted as copying each of them once on top. Three
+/// things are refused outright, as no icon on the dev machine uses them: a
+/// reference that reaches a `<marker>` (usvg copies a marker per path vertex,
+/// which a count of elements cannot bound), a reference cycle longer than an
+/// element naming itself (usvg only catches the shortest ones, and a longer one
+/// recurses up to its 1024-level cap), and broken XML.
 fn svg_fits(text: &str) -> bool {
     use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
-    const XLINK: &str = "http://www.w3.org/1999/xlink";
     let options = ParsingOptions {
         allow_dtd: true,
         // Text and comment nodes count here as well.
@@ -690,34 +703,56 @@ fn svg_fits(text: &str) -> bool {
     let Ok(doc) = Document::parse_with_options(text, options) else {
         return false;
     };
+    // usvg's own id map: the first attribute named `id` (in any namespace) on
+    // each element, and the first element for each id.
     let mut ids: HashMap<&str, Node> = HashMap::new();
+    let mut sheet_refs: Vec<&str> = Vec::new();
     for n in doc.descendants().filter(|n| n.is_element()) {
         if let Some(id) = n.attribute("id") {
             ids.entry(id).or_insert(n);
         }
+        if n.tag_name().name() == "style" {
+            for t in n.descendants().filter_map(|t| t.text()) {
+                url_refs(t, &mut sheet_refs);
+            }
+        }
     }
-    // What an element pulls in: its children, and for a `<use>` the element it
-    // copies, as usvg does.
+    // The elements `n`'s own references can reach.
+    let targets = |n: Node<'_, '_>| -> Vec<Node> {
+        let mut refs: Vec<&str> = Vec::new();
+        for a in n.attributes() {
+            if a.name() == "href" {
+                refs.extend(href_ref(a.value()));
+            }
+            url_refs(a.value(), &mut refs);
+        }
+        refs.iter().filter_map(|r| ids.get(r).copied()).collect()
+    };
+    // usvg draws a marker only through a reference that reaches a `<marker>`.
+    let is_marker = |t: &Node| t.tag_name().name() == "marker";
+    if sheet_refs.iter().filter_map(|r| ids.get(r)).any(is_marker)
+        || doc
+            .descendants()
+            .filter(|n| n.is_element())
+            .any(|n| targets(n).iter().any(is_marker))
+    {
+        return false;
+    }
+    // What an element pulls in: its children, and every element its own
+    // references can reach. A reference to itself pulls nothing: usvg skips a
+    // `<use>` of itself and unlinks a clip path, mask, filter or pattern that
+    // refers to itself, and anything else it does not copy.
     let pulls = |n: Node<'_, '_>| -> Vec<NodeId> {
         let mut out: Vec<NodeId> = n
             .children()
             .filter(|c| c.is_element())
             .map(|c| c.id())
             .collect();
-        if n.tag_name().name() == "use" {
-            let href = n.attribute("href").or_else(|| n.attribute((XLINK, "href")));
-            if let Some(target) = href
-                .and_then(|h| h.strip_prefix('#'))
-                .and_then(|id| ids.get(id))
-            {
-                out.push(target.id());
-            }
-        }
+        out.extend(targets(n).iter().map(|t| t.id()).filter(|t| *t != n.id()));
         out
     };
     // Post-order walk with an explicit stack. Each element's cost is (elements,
-    // depth) with everything it pulls in. A `<use>` that copies one of its own
-    // ancestors adds nothing: usvg skips such a recursive `<use>` too.
+    // depth) with everything it pulls in.
     let mut cost: HashMap<NodeId, (u64, u32)> = HashMap::new();
     let mut open: HashSet<NodeId> = HashSet::new();
     let mut stack: Vec<(NodeId, bool)> = vec![(doc.root_element().id(), false)];
@@ -731,7 +766,11 @@ fn svg_fits(text: &str) -> bool {
             }
             stack.push((id, true));
             for p in pulls(n) {
-                if !cost.contains_key(&p) && !open.contains(&p) {
+                if open.contains(&p) {
+                    // It pulls in an element on the path to itself: a cycle.
+                    return false;
+                }
+                if !cost.contains_key(&p) {
                     stack.push((p, false));
                 }
             }
@@ -739,10 +778,11 @@ fn svg_fits(text: &str) -> bool {
         }
         let (mut elements, mut depth) = (1u64, 1u32);
         for p in pulls(n) {
-            if let Some(&(e, d)) = cost.get(&p) {
-                elements = elements.saturating_add(e);
-                depth = depth.max(d.saturating_add(1));
-            }
+            let Some(&(e, d)) = cost.get(&p) else {
+                return false;
+            };
+            elements = elements.saturating_add(e);
+            depth = depth.max(d.saturating_add(1));
         }
         if elements > MAX_SVG_ELEMENTS || depth > MAX_SVG_DEPTH {
             return false;
@@ -750,7 +790,57 @@ fn svg_fits(text: &str) -> bool {
         open.remove(&id);
         cost.insert(id, (elements, depth));
     }
-    true
+    // The style sheet's targets, once per element on top of the tree.
+    let Some(&(mut elements, mut depth)) = cost.get(&doc.root_element().id()) else {
+        return false;
+    };
+    let count = doc.descendants().filter(|n| n.is_element()).count() as u64;
+    for r in &sheet_refs {
+        if let Some(&(e, d)) = ids.get(r).and_then(|t| cost.get(&t.id())) {
+            elements = elements.saturating_add(count.saturating_mul(e));
+            depth = depth.max(d.saturating_add(cost[&doc.root_element().id()].1));
+        }
+    }
+    elements <= MAX_SVG_ELEMENTS && depth <= MAX_SVG_DEPTH
+}
+
+/// svgtypes' space characters, which it skips around a reference.
+fn svg_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// The id an `href` value points at: `#id` with spaces around it, as svgtypes'
+/// IRI parser reads it.
+fn href_ref(value: &str) -> Option<&str> {
+    let id = value.trim_matches(svg_space).strip_prefix('#')?;
+    let id = id.split(svg_space).next().unwrap_or(id);
+    (!id.is_empty()).then_some(id)
+}
+
+/// Every `url(#id)` in `value`, read as svgtypes' FuncIRI parser reads one:
+/// spaces and one pair of quotes may surround the fragment.
+fn url_refs<'a>(value: &'a str, out: &mut Vec<&'a str>) {
+    for (at, _) in value.match_indices("url(") {
+        let rest = value[at + 4..].trim_start_matches(svg_space);
+        let (quote, rest) = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => (Some(q), rest[1..].trim_start_matches(svg_space)),
+            _ => (None, rest),
+        };
+        let Some(rest) = rest.strip_prefix('#') else {
+            continue;
+        };
+        let id = match quote {
+            Some(q) => rest
+                .split(q)
+                .next()
+                .unwrap_or(rest)
+                .trim_end_matches(svg_space),
+            None => rest.split([' ', ')']).next().unwrap_or(rest),
+        };
+        if !id.is_empty() {
+            out.push(id);
+        }
+    }
 }
 
 /// Does the XML in `text` nest at most [`MAX_SVG_DEPTH`] elements deep? A byte
@@ -1304,7 +1394,15 @@ mod tests {
         assert!(ok(&svg(&format!(
             r##"<defs><g id="r">{red}</g></defs><use href="#r"/><use href="#r"/>"##
         ))));
-        assert!(svg_fits(&svg(r##"<g id="loop"><use href="#loop"/></g>"##)));
+        assert!(
+            !svg_fits(&svg(r##"<g id="loop"><use href="#loop"/></g>"##)),
+            "a cycle is refused"
+        );
+        // An element naming itself is no cycle: Breeze icons give a path the id
+        // of the gradient it fills with, and usvg resolves the path itself.
+        assert!(svg_fits(&svg(
+            r##"<path id="p" d="M0 0H9V9z" fill="url(#p)"/><linearGradient id="p"/>"##
+        )));
 
         let many = svg(&"<rect width=\"1\" height=\"1\"/>".repeat(MAX_SVG_ELEMENTS as usize + 1));
         assert!(!svg_fits(&many), "past the element cap");
@@ -1323,6 +1421,128 @@ mod tests {
         assert!(!markup_depth_fits(deep.as_bytes()));
         assert!(markup_depth_fits(
             "<g>".repeat(MAX_SVG_DEPTH as usize).as_bytes()
+        ));
+    }
+
+    /// A doubling chain of `levels` groups, each referring to the one below
+    /// twice through `link(target)`, then used once from the root.
+    fn chain(levels: usize, link: impl Fn(&str) -> String) -> String {
+        let mut body =
+            String::from(r#"<defs><g id="safe"/><g id="l0"><rect width="1" height="1"/></g>"#);
+        for i in 1..=levels {
+            let below = format!("l{}", i - 1);
+            body.push_str(&format!(
+                r#"<g id="l{i}">{}{}</g>"#,
+                link(&below),
+                link(&below)
+            ));
+        }
+        body.push_str(&format!("</defs>{}", link(&format!("l{levels}"))));
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">{body}</svg>"#
+        )
+    }
+
+    /// usvg prefers a plain `href` over `xlink:href` whichever comes first, and
+    /// skips spaces around the fragment. The guard must count what usvg follows,
+    /// or a small file expands past the caps inside usvg (a council finding: a
+    /// 1.6 KB file built 327,678 nodes in 12.5 s).
+    #[test]
+    fn every_reference_form_usvg_follows_is_counted() {
+        type Link = Box<dyn Fn(&str) -> String>;
+        let forms: [(&str, Link); 6] = [
+            (
+                "xlink first",
+                Box::new(|t| format!(r##"<use xlink:href="#safe" href="#{t}"/>"##)),
+            ),
+            (
+                "href first",
+                Box::new(|t| format!(r##"<use href="#{t}" xlink:href="#safe"/>"##)),
+            ),
+            (
+                "spaces",
+                Box::new(|t| format!(r##"<use href="  #{t}  "/>"##)),
+            ),
+            (
+                "spaces, xlink",
+                Box::new(|t| format!(r##"<use xlink:href=" #{t} "/>"##)),
+            ),
+            (
+                "clip path",
+                Box::new(|t| format!(r##"<g clip-path="url( '#{t}' )"/>"##)),
+            ),
+            (
+                "style",
+                Box::new(|t| format!(r##"<g style="filter:url(#{t})"/>"##)),
+            ),
+        ];
+        for (name, link) in forms {
+            let bomb = chain(30, link);
+            assert!(bomb.len() < 4096, "{name}: a small file");
+            assert!(!svg_fits(&bomb), "{name}: the copies count");
+            assert_eq!(render_svg(bomb.as_bytes(), 16), None, "{name}");
+        }
+        // A style sheet can attach a target to every element.
+        let sheet = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>g { clip-path: url(#big) }</style><defs><clipPath id="big">"##.to_string()
+            + &"<rect width=\"1\" height=\"1\"/>".repeat(400)
+            + "</clipPath></defs>"
+            + &"<g/>".repeat(400)
+            + "</svg>";
+        assert!(!svg_fits(&sheet), "400 elements each copying 400");
+        let marker = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><marker id="m"><rect width="1" height="1"/></marker><path d="M0 0L9 9" marker-mid="url(#m)"/></svg>"##;
+        assert!(!svg_fits(marker), "a marker in use is refused");
+        let unused = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><marker id="m"/></defs><path d="M0 0L9 9" style="marker:none"/></svg>"##;
+        assert!(
+            svg_fits(unused),
+            "an unused marker, as Inkscape leaves in defs, is fine"
+        );
+        let by_sheet = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>path { marker-mid: url(#m) }</style><marker id="m"/><path d="M0 0L9 9"/></svg>"##;
+        assert!(
+            !svg_fits(by_sheet),
+            "a marker through the style sheet is refused"
+        );
+        let cycle = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g id="a"><use href="#b"/></g><g id="b"><use href="#c"/></g><g id="c"><use href="#a"/></g></svg>"##;
+        assert!(!svg_fits(cycle), "a longer cycle is refused");
+    }
+
+    #[test]
+    fn references_are_read_like_svgtypes_reads_them() {
+        assert_eq!(href_ref("#id"), Some("id"));
+        assert_eq!(href_ref(" \t#id \n"), Some("id"));
+        assert_eq!(
+            href_ref("#id text"),
+            Some("id"),
+            "svgtypes refuses it; counting it anyway is safe"
+        );
+        assert_eq!(href_ref("# id"), None);
+        assert_eq!(href_ref("data:image/png;base64,AAAA"), None);
+        fn refs(v: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            url_refs(v, &mut out);
+            out
+        }
+        assert_eq!(refs("url(#a)"), ["a"]);
+        assert_eq!(
+            refs("fill:url( #b );stroke:url('#c');filter:url( \" #d \" )"),
+            ["b", "c", "d"]
+        );
+        assert_eq!(refs("url(x.png) url()"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn ordinary_icons_with_references_still_render() {
+        let ok =
+            |text: &str| render_svg(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0));
+        // <use> both ways, and a gradient through a style sheet, as Illustrator
+        // exports them.
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><defs><rect id="r" width="8" height="8" fill="#3584e4"/></defs><use href="#r"/><use xlink:href=" #r " x="8" y="8"/></svg>"##
+        ));
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><style>.a{fill:url(#g);}</style><linearGradient id="g"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient></defs><rect class="a" width="16" height="16"/><rect class="a" width="8" height="8"/></svg>"##
+        ));
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><clipPath id="c"><circle cx="8" cy="8" r="8"/></clipPath></defs><rect width="16" height="16" fill="#e01b24" clip-path="url(#c)"/></svg>"##
         ));
     }
 
