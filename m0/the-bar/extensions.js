@@ -757,14 +757,16 @@ export class ExtensionHost {
         // Remember the winning dir (highest root rank) for this uuid — even when
         // hidden/unloaded — so the editor palette can offer it and re-enable
         // resolves the right dir.
+        // The opt-in flag follows the same copy. A lower-ranked load that started
+        // while a higher one was still importing must not overwrite it: the higher
+        // copy mounts, and _reconcilePlacement would read the lower manifest's flag.
         const prevKnown = this._knownDirs.get(uuid);
         if (!(prevKnown && prevKnown !== dir && rootRank(prevKnown) > rootRank(dir))) {
             this._knownDirs.set(uuid, dir);
             this._names.set(uuid, manifest.name); // survives teardown for the palette
+            if (!manifest.autoMount) this._optIn.add(uuid);
+            else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
         }
-
-        if (!manifest.autoMount) this._optIn.add(uuid);
-        else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
 
         // Hidden by an override (enabled:false) — or UNLISTED on an opt-in bar
         // (autoMount:false) or with an opt-in MANIFEST — → never import its code. If
@@ -856,17 +858,32 @@ export class ExtensionHost {
             return;
         }
 
+        // Root precedence again, against what is mounted NOW. `existing` was read
+        // before the import, and another load of this uuid can mount while the import
+        // runs. Example: the settings installer parks the user copy as `.old-*`, the
+        // unload restores the built-in, and the staged user copy lands under the real
+        // name and mounts before the built-in's import resolves. Mounting here would
+        // put the built-in over the newer user copy until a restart.
+        const current = this._exts.get(uuid);
+        if (current && current.dir !== dir && rootRank(current.dir) > rootRank(dir)) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: ${current.dir} outranks it`);
+            return;
+        }
+
         // New instance built clean — NOW retire the old + mount the new. Reuse the dir
         // monitor ONLY for a same-dir reload; an override from a different dir (USER
-        // replacing BUILTIN) must cancel the old monitor and watch the new dir.
-        const sameDir = existing?.dir === dir;
-        if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
+        // replacing BUILTIN) must cancel the old monitor and watch the new dir. Both
+        // decisions use `current`: a stale `existing` could keep the other dir's
+        // monitor running and hand this entry a monitor that was already cancelled.
+        const sameDir = current?.dir === dir;
+        if (current) this._teardown(uuid, /*keepMonitor=*/ sameDir);
         // Mount at the placement override (or the manifest default) — so a reload/hot-save always
         // re-applies the override with no separate re-apply step.
         const slot = this._desiredSlot(uuid, manifest);
         const order = this._desiredOrder(uuid, manifest);
         this._mountInSlot(slot, order, widget);
-        const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
+        const monitor = sameDir ? current.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
             root: rootOf(dir) ?? BUILTIN_DIR,
@@ -884,7 +901,7 @@ export class ExtensionHost {
             _settingsKey: JSON.stringify(this._placement.get(uuid)?.settings ?? {}),
         });
         this._byDir.set(dir, uuid);
-        log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+        log(`[bar/host] ${current ? 'reloaded' : 'loaded'} ${uuid}`);
         this._notifyContentChanged();
     }
 
