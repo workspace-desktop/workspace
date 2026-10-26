@@ -1357,11 +1357,6 @@ pub struct OverviewLayout {
     /// The current workspace's card in the settled window picker: the area the
     /// exposé spreads windows in.
     pub picker_card: Rectangle<i32, Logical>,
-    /// Where the cards other than the current one may show: with the strip on a
-    /// side, the neighbour above would otherwise reach up under the search
-    /// field, so the window picker cuts it off there (GNOME clips its
-    /// workspaces to their box). The whole screen elsewhere.
-    pub scene_clip: Rectangle<i32, Logical>,
 }
 
 impl OverviewLayout {
@@ -1403,8 +1398,6 @@ struct Geo {
     thumb_step: f32,
     strip_centre: (f32, f32),
     strip_depth: f32,
-    /// The window picker's clip for the neighbour cards.
-    picker_clip: RectF,
 }
 
 /// The largest `w`x`h` shape that fits `max_w`x`max_h`, as (w, h).
@@ -1438,7 +1431,6 @@ impl Geo {
         let on_left = chrome.strip == StripEdge::Left;
 
         let (picker, picker_step, thumb_first, thumb_step, strip_centre, strip_depth);
-        let mut picker_clip = RectF::new(0.0, 0.0, w, h);
         if !vertical {
             let strip_h = band(h);
             let strip_top = search_bottom + sp;
@@ -1470,10 +1462,11 @@ impl Geo {
             let col_x = if on_left { left + sp } else { w - right - sp - col_w };
             let box_top = search_bottom + sp;
             let box_h = (box_bottom - box_top).max(1.0);
-            // The neighbours show inside the box only (GNOME clips its workspaces
-            // to their box): above, not under the search field, and below, not
-            // under a dash. The card leaves room for an equal sliver of each.
-            picker_clip = RectF::new(0.0, box_top, w, box_h);
+            // The card leaves room for an equal sliver of the neighbour above
+            // and the one below inside the box. Past the box they carry on up
+            // to the screen edge, behind the search field and behind a dash,
+            // so only the screen edge cuts them, as it cuts the side
+            // neighbours of a horizontal strip.
             let peek = (box_h * 0.08).max(24.0);
             let share = if n > 0 { sp + col_w } else { 0.0 };
             let box_x = left + if on_left { share } else { 0.0 };
@@ -1532,7 +1525,6 @@ impl Geo {
             thumb_step,
             strip_centre,
             strip_depth,
-            picker_clip,
         }
     }
 
@@ -1626,7 +1618,6 @@ pub fn layout(full: Size<i32, Logical>, chrome: Chrome, workspaces: usize, activ
         row: g.row.round(),
         body_top: g.body_top.round() as i32,
         picker_card: g.picker.round(),
-        scene_clip: blend_rect(w, [RectF::new(0.0, 0.0, g.w, g.h), g.picker_clip, RectF::new(0.0, 0.0, g.w, g.h)]).round(),
     }
 }
 
@@ -1945,11 +1936,9 @@ pub fn hit(
             return OverviewHit::Thumb(i);
         }
     }
-    let screen = Rectangle::<i32, Logical>::from_size(full);
-    if include_peeks && workspaces > 0 {
+    if include_peeks && workspaces > 0 && peek_target_at(full, chrome, &lay, p) {
         for (i, r) in lay.cards.iter().enumerate() {
-            // A neighbour counts only where it is on screen.
-            if i != lay.active && r.contains(p) && screen.contains(p) {
+            if i != lay.active && r.contains(p) {
                 return OverviewHit::Thumb(i);
             }
         }
@@ -1959,6 +1948,21 @@ pub fn hit(
     } else {
         OverviewHit::Backdrop
     }
+}
+
+/// Can a neighbour card take a click at `p`? Only where it is on screen and not
+/// behind something drawn in front of it. With the strip on a side the
+/// neighbours above and below run behind the search field and the bars, and a
+/// click there belongs to those, never to the card. The bars' own surfaces take
+/// their clicks before the overview sees them; their whole bands are left out
+/// here as well, so a click on a dock's transparent edge does not switch
+/// workspaces.
+fn peek_target_at(full: Size<i32, Logical>, chrome: Chrome, lay: &OverviewLayout, p: Point<i32, Logical>) -> bool {
+    let (top, bottom) = (chrome.top.max(0), chrome.bottom.max(0));
+    let (left, right) = (chrome.left.max(0), chrome.right.max(0));
+    let open_size = ((full.w - left - right).max(0), (full.h - top - bottom).max(0));
+    let open = Rectangle::<i32, Logical>::new((left, top).into(), open_size.into());
+    open.contains(p) && !lay.search.contains(p)
 }
 
 /// Inverse of the tile/thumbnail mapping: a screen point inside `dest` (a miniature
@@ -3109,9 +3113,11 @@ pub fn overview_elements(
     for ci in 0..lay.cards.len() {
         let card = lay.cards[ci];
         let is_active = ci == lay.active;
-        // The current card is never cut; the others show only inside the clip.
-        let clip = if is_active { screen } else { lay.scene_clip };
-        let Some(visible) = card.intersection(clip).and_then(|v| v.intersection(screen)) else {
+        // Every card, the neighbours above and below a side strip's current
+        // one included, is cut by the screen edge only. The search field, the
+        // bars and the dash are drawn in front of the neighbours.
+        let clip = screen;
+        let Some(visible) = card.intersection(screen) else {
             continue;
         };
         let ws = if ws_count == 0 { state.active_workspace } else { ci };
@@ -3426,6 +3432,11 @@ mod tests {
         assert_ne!(a3[0], a1[0], "a window back in the strip is a new element");
     }
 
+    /// The side-strip picker's search field and cards at 1920x1080 with a 32 px
+    /// top bar and three workspaces, as (x, y, w, h).
+    const PINNED_SEARCH: (i32, i32, i32, i32) = (780, 53, 360, 36);
+    const PINNED_CARDS: [(i32, i32, i32, i32); 3] = [(449, -478, 1131, 637), (413, 203, 1203, 677), (449, 924, 1131, 637)];
+
     fn picker(full: Size<i32, Logical>, chrome: Chrome, n: usize, active: usize) -> OverviewLayout {
         layout(full, chrome, n, active, settled(WINDOW_PICKER))
     }
@@ -3584,26 +3595,71 @@ mod tests {
         assert!(far.loc.x >= 2560, "the next one out is off screen");
     }
 
-    /// With the strip on a side, the neighbour above is cut off under the search
-    /// field, and an equal sliver of each neighbour shows above and below; with
-    /// the strip on top nothing is cut, and neither on the desktop.
+    /// With the strip on a side, the neighbours above and below keep their
+    /// sizes and places but are cut by the screen edge only: they run up behind
+    /// the search field and the top bar, and down behind the dash.
     #[test]
-    fn the_upper_neighbour_stays_below_the_search() {
+    fn vertical_neighbours_run_to_the_screen_edge() {
         for full in [size(1024, 768), size(1920, 1080), size(2560, 1440)] {
-            let lay = picker(full, Chrome { top: 32, strip: StripEdge::Left, ..Chrome::default() }, 3, 1);
-            let search_bottom = lay.search.loc.y + lay.search.size.h;
-            assert!(lay.scene_clip.loc.y > search_bottom, "clip {:?} under the search", lay.scene_clip);
-            let upper = lay.cards[0].intersection(lay.scene_clip).expect("a sliver of the upper neighbour shows");
-            let lower = lay.cards[2].intersection(lay.scene_clip).expect("a sliver of the lower neighbour shows");
-            assert!(upper.loc.y > search_bottom);
-            assert!(upper.size.h >= 20, "{full:?}: upper sliver {}", upper.size.h);
-            assert!((upper.size.h - lower.size.h).abs() <= 2, "{full:?}: {} vs {}", upper.size.h, lower.size.h);
+            let chrome = Chrome { top: 32, bottom: 64, strip: StripEdge::Left, ..Chrome::default() };
+            let lay = picker(full, chrome, 3, 1);
+            let screen = Rectangle::from_size(full);
+            let card = lay.tile();
+            let upper = lay.cards[0].intersection(screen).expect("the upper neighbour shows");
+            let lower = lay.cards[2].intersection(screen).expect("the lower neighbour shows");
+            assert_eq!(upper.loc.y, 0, "{full:?}: the upper neighbour reaches the top edge");
+            assert_eq!(lower.loc.y + lower.size.h, full.h, "{full:?}: the lower one reaches the bottom edge");
+            assert!(upper.overlaps(lay.search), "{full:?}: the upper neighbour runs behind the search field");
+            // The gaps to the current card are as before: equal above and below.
+            let gap_above = card.loc.y - (upper.loc.y + upper.size.h);
+            let gap_below = lower.loc.y - (card.loc.y + card.size.h);
+            assert!(gap_above > 0 && (gap_above - gap_below).abs() <= 1, "{full:?}: {gap_above} vs {gap_below}");
         }
-        let full = size(1024, 768);
-        let top = picker(full, Chrome { top: 32, ..Chrome::default() }, 3, 1);
-        assert_eq!(top.scene_clip, Rectangle::from_size(full));
-        let desk = layout(full, Chrome::on(StripEdge::Left), 3, 1, settled(HIDDEN));
-        assert_eq!(desk.scene_clip, Rectangle::from_size(full));
+    }
+
+    /// The window picker with a side strip keeps the geometry it had while its
+    /// neighbours were clipped to the box between the search field and the dash.
+    #[test]
+    fn vertical_picker_geometry_is_unchanged() {
+        let lay = picker(size(1920, 1080), Chrome { top: 32, strip: StripEdge::Left, ..Chrome::default() }, 3, 1);
+        let rect = |x, y, w, h| Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into());
+        assert_eq!(lay.search, rect(PINNED_SEARCH.0, PINNED_SEARCH.1, PINNED_SEARCH.2, PINNED_SEARCH.3));
+        let got: Vec<_> = lay.cards.iter().map(|c| (c.loc.x, c.loc.y, c.size.w, c.size.h)).collect();
+        assert_eq!(got, PINNED_CARDS);
+    }
+
+    /// A click on a neighbour card switches to it only where the card is the
+    /// front-most thing drawn: never on the search field or in a bar's band.
+    #[test]
+    fn neighbour_clicks_skip_the_search_field_and_the_bars() {
+        let full = size(1920, 1080);
+        let chrome = Chrome { top: 32, bottom: 64, strip: StripEdge::Left, ..Chrome::default() };
+        let lay = picker(full, chrome, 3, 1);
+        let at = |x: i32, y: i32| hit(full, (x as f64 + 0.5, y as f64 + 0.5).into(), 3, 1, chrome, true);
+        let (upper, lower, s) = (lay.cards[0], lay.cards[2], lay.search);
+        let mid_x = upper.loc.x + upper.size.w / 2;
+        assert!(upper.contains((s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2)), "the card is behind the field");
+        assert_ne!(at(s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2), OverviewHit::Thumb(0), "the search field");
+        assert_ne!(at(s.loc.x + 1, s.loc.y + 1), OverviewHit::Thumb(0), "the search field's corner");
+        assert_ne!(at(mid_x, 10), OverviewHit::Thumb(0), "the top bar's band");
+        assert_ne!(at(mid_x, full.h - 10), OverviewHit::Thumb(2), "the dash's band");
+        // Where nothing is in front of them the neighbours take the click.
+        assert_eq!(at(mid_x, upper.loc.y + upper.size.h - 4), OverviewHit::Thumb(0), "between field and card");
+        let beside_field = upper.loc.x + 4;
+        assert!(beside_field < s.loc.x, "the card is wider than the field");
+        assert_eq!(at(beside_field, s.loc.y + 2), OverviewHit::Thumb(0), "beside the search field");
+        assert_eq!(at(beside_field, 40), OverviewHit::Thumb(0), "above the field, under the bar");
+        assert_eq!(at(mid_x, lower.loc.y + 4), OverviewHit::Thumb(2), "the lower sliver");
+        assert_eq!(at(mid_x, full.h - 64 - 2), OverviewHit::Thumb(2), "just above the dash");
+        // Only while the peeks count, as with a horizontal strip.
+        let off = hit(full, (mid_x as f64, (lower.loc.y + 4) as f64).into(), 3, 1, chrome, false);
+        assert_ne!(off, OverviewHit::Thumb(2));
+        // A horizontal strip's side neighbours are unchanged.
+        let top = Chrome { top: 32, bottom: 64, ..Chrome::default() };
+        let lay = picker(full, top, 3, 1);
+        let right = lay.cards[2];
+        let p = (full.w - 2, right.loc.y + right.size.h / 2);
+        assert_eq!(hit(full, (p.0 as f64, p.1 as f64).into(), 3, 1, top, true), OverviewHit::Thumb(2));
     }
 
     /// A vertical strip: the neighbours hang above and below, along the axis the
