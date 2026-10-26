@@ -13,12 +13,25 @@ set -u
 # dev-default (wayland-1) would send the picker to a display that isn't there.
 export GDK_BACKEND=wayland
 export GSK_RENDERER="${GSK_RENDERER:-gl}"
-# Strip the layer-shell shim: this is an ordinary toplevel, and the session exports the
-# preload globally for the shell's own chrome.
+# gtk4-layer-shell, preloaded BEFORE libwayland: the numbered badge the picker puts on
+# each screen is a layer-shell overlay, and the library only works when it is loaded
+# first. The dialog stays an ordinary toplevel, because the library changes only the
+# windows that ask for a layer surface (Settings runs the same way). A copy already in
+# LD_PRELOAD (the session exports one) is dropped, so the library is loaded once and
+# first. A missing library is not fatal: ld.so skips it with a warning, and the picker
+# works without badges. Soname resolved per distro via ldconfig, as session/lib/run-gjs.sh
+# does.
+soname="libgtk4-layer-shell.so.0"
+lib="$(ldconfig -p 2>/dev/null | awk -v s="$soname" '$1==s {print $NF; exit}')"
+[ -n "$lib" ] || lib="$soname"
+rest=""
 if [ -n "${LD_PRELOAD:-}" ]; then
-    LD_PRELOAD="$(printf '%s' "$LD_PRELOAD" | tr ' :' '\n\n' | grep -v 'libgtk4-layer-shell' | paste -sd: -)"
-    if [ -n "$LD_PRELOAD" ]; then export LD_PRELOAD; else unset LD_PRELOAD; fi
+    rest="$(printf '%s' "$LD_PRELOAD" | tr ' :' '\n\n' | grep -v -e 'libgtk4-layer-shell' -e '^$' | paste -sd: -)"
 fi
+export LD_PRELOAD="${lib}${rest:+:$rest}"
 
 command -v gjs >/dev/null 2>&1 || exit 0   # declined, NOT "no chooser"
+# A failed exec would exit 126 or 127. With execfail the script carries on instead.
+shopt -s execfail
 exec gjs -m "$(dirname "$(readlink -f "$0")")/output-chooser.js" "$@"
+exit 0   # declined, NOT "no chooser"
