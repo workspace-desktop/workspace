@@ -22,6 +22,13 @@ root wins (your copy beats everything):
 All four go through the same manifest and trust gate before any code is
 imported. `workspace-ext roots` prints the effective list.
 
+Folders whose name starts with a dot are ignored in every root. The Settings
+installer works in `.staging-*` and `.old-*` folders while it replaces an
+extension. The one exception is a `.old-*` folder left by an interrupted
+install when no other folder in that root holds the same uuid: the bar loads it,
+and Settings and `workspace-ext` list it, because it was the last working copy.
+Delete it by hand once you have reinstalled the extension.
+
 ## Shape
 
 An extension is a **directory** (named after its `uuid` by convention) with two files:

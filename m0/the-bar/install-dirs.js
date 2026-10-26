@@ -6,10 +6,13 @@
 // parked as `.old-<random>`, then `.staging-<random>` is renamed onto the uuid.
 // The rules:
 //  - A folder without a leading dot always counts.
-//  - A `.old-*` folder counts only when no counted folder in the same root has
-//    the same manifest uuid. That is the copy left when the installer died
-//    between its two renames, or could not move the old copy back after a
-//    failed install. It was the live install, so it keeps the extension.
+//  - A `.old-*` folder counts only when no folder without a leading dot in the
+//    same root has a readable uuid equal to its own. That is the copy left when
+//    the installer died between its two renames, or could not move the old copy
+//    back after a failed install. It was the live install, so it keeps the
+//    extension. A real folder whose metadata.json does not parse, or has no
+//    uuid, has no uuid to match, so a `.old-*` copy of the same extension next
+//    to it still counts: both are listed, and the real one fails to load.
 //    Several `.old-*` copies of one uuid with no real folder: the first by name.
 //  - Every other dot name never counts. `.staging-*` may be half-copied.
 

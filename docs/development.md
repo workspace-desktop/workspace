@@ -69,10 +69,11 @@ dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 ```
 
-The last four are waiting for a maintainer to add them to `.github/workflows/ci.yml`
-(a token without workflow scope cannot push that file). The lines they need: add
-`libgtk-4-bin` (it ships `gtk4-broadwayd`) to the `apt-get install` list of the
-JavaScript job, then
+The last four are not in `.github/workflows/ci.yml` yet. `taskbar.test.gjs` and
+`load-race.test.gjs` need `gtk4-broadwayd`, which comes from the `libgtk-4-bin`
+package, and the CI image does not install it yet. Adding them takes three edits
+to ci.yml: add `libgtk-4-bin` to the `apt-get install` list of the JavaScript job,
+then
 
 ```yaml
           node m0/the-bar/tests/winlist.test.js
