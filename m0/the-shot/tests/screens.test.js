@@ -3,15 +3,18 @@
 // (the-theme/screen-numbers.js): numbers with a disabled and a mirrored screen in
 // the list, the overlay plan, a dragged region mapped to the Core's global
 // coordinates and to frozen-frame pixels on an offset 150% screen and on rotated
-// portrait screens, and that Capture in Screen mode saves the chosen screen's frame.
+// portrait screens, number keys on the main row and the keypad, and that Capture in
+// Screen mode saves the chosen screen's frame.
 //
 //   dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
+import Gdk from 'gi://Gdk?version=4.0';
 import System from 'system';
 import { screenNumber } from '../../the-theme/screen-numbers.js';
 import {
     captureTargets,
     dragRect,
     homeTarget,
+    numberKey,
     planOverlays,
     regionToGlobal,
     regionToPixels,
@@ -87,6 +90,13 @@ check('no primary: the first screen is home',
 check('number keys follow the badges, not the list position',
     targetByNumber(targets, 3)?.name === 'DP-3' && targetByNumber(targets, 2) === null &&
     targetByNumber(targets, 5)?.name === 'HDMI-A-2');
+check('the main-row digits 1 to 9 are screen numbers',
+    numberKey(Gdk.KEY_1, Gdk) === 1 && numberKey(Gdk.KEY_3, Gdk) === 3 && numberKey(Gdk.KEY_9, Gdk) === 9);
+check('so are the keypad digits',
+    numberKey(Gdk.KEY_KP_1, Gdk) === 1 && numberKey(Gdk.KEY_KP_5, Gdk) === 5 && numberKey(Gdk.KEY_KP_9, Gdk) === 9);
+check('0 and other keys are not',
+    numberKey(Gdk.KEY_0, Gdk) === 0 && numberKey(Gdk.KEY_KP_0, Gdk) === 0 && numberKey(Gdk.KEY_a, Gdk) === 0 &&
+    numberKey(Gdk.KEY_Return, Gdk) === 0);
 check('labels read like Settings: make and model',
     screenLabel(STATE.outputs[0]) === 'Dell Inc. DELL U2723QE');
 check('a screen without EDID is called by its connector, not "unknown"',

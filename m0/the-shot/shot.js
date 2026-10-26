@@ -25,12 +25,14 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
+import Cairo from 'cairo';
 import { installUserTheme } from '../the-theme/theme.js';
 import { ControlChannel, ControlQueue } from './control.js';
 import {
     captureTargets,
     dragRect,
     homeTarget,
+    numberKey,
     planOverlays,
     regionToGlobal,
     regionToPixels,
@@ -100,6 +102,11 @@ let overlaysLayered = false; // whether `overlays` are layer surfaces
 let pill = null; // { modes, windowRow, hint, snap, win }, on the home overlay
 let closing = 0; // overlays still painting their empty last frame before they unmap
 let reopenWanted = false; // a show() that came while the last close was unmapping
+// Overlays kept, hidden, although no opening uses them (ensureOverlays): their last
+// painted frame may still show a frozen frame, and destroying them would keep that
+// texture for good. Used again when their screen comes back.
+let parked = [];
+const MAX_PARKED = 4;
 
 // FREEZE-AT-OPEN: the moment the tool opens, every screen is captured while its
 // overlay is still transparent, and the frame is shown as that overlay's
@@ -142,6 +149,9 @@ function showLive(s) {
 function installFreeze(s, path) {
     s.freezePath = path;
     s.state = 'frozen';
+    // From now on the window may paint this frame, and until a close has painted an
+    // empty one over it, the window must not be destroyed (closeOverlay).
+    s.ov.dirty = true;
     try {
         s.ov.picture.set_filename(path);
         s.ov.picture.set_visible(true);
@@ -378,16 +388,17 @@ function hide() {
     visible = false;
     region = null;
     dragS = null;
+    // A copy: closing an overlay that never mapped destroys it at once. The pictures
+    // let go of their frozen frames here, before the files are deleted below.
+    for (const ov of [...overlays]) {
+        ov.current = null;
+        closeOverlay(ov);
+    }
     for (const s of o.screens) {
         if (s.freezePath) {
             dropFile(s.freezePath);
             s.freezePath = null;
         }
-    }
-    // A copy: closing an overlay that never mapped destroys it at once.
-    for (const ov of [...overlays]) {
-        ov.current = null;
-        closeOverlay(ov);
     }
     // A crop's pixbuf is a JS-owned object and lives until the next garbage
     // collection, which an idle resident process may not run for a long time.
@@ -396,6 +407,14 @@ function hide() {
         return GLib.SOURCE_REMOVE;
     });
 }
+
+// How a close waits for its empty frame: one more frame is asked for after each
+// paint, and again every CLOSE_RETRY_MS in case a request went unanswered. The
+// overlay is invisible and takes no input meanwhile, so waiting costs nothing. After
+// CLOSE_GIVE_UP_MS without two paints (a screen that shows no frames: switched off,
+// or gone) it unmaps anyway.
+const CLOSE_RETRY_MS = 250;
+const CLOSE_GIVE_UP_MS = 2000;
 
 /**
  * Unmap an overlay, but only after it has painted one frame without its frozen
@@ -416,27 +435,32 @@ function closeOverlay(ov) {
     ov.win.add_css_class('shot-closing');
     ov.root.set_visible(false);
     ov.win.set_sensitive(false);
+    // Closed means closed for input too, while the empty frame paints: the keyboard
+    // and the clicks go back to what is under the overlay.
+    setInert(ov, true);
     const clock = ov.win.get_mapped() ? ov.win.get_frame_clock() : null;
     if (!clock) {
-        // Never painted (closed before it mapped): no frame holds a texture.
+        // Not mapped (closed before it mapped, or the Core took it away), so it
+        // cannot paint now. If it never showed a frozen frame it can go.
         ov.win.set_visible(false);
-        if (!ov.home) destroyOverlay(ov);
+        if (!ov.home && !ov.dirty) destroyOverlay(ov);
         return;
     }
     closing += 1;
     let paints = 0;
-    const c = { clock, handler: 0, timer: 0 };
+    const c = { clock, handler: 0, retry: 0, giveUp: 0, done: false };
     ov.closing = c;
     c.handler = clock.connect('after-paint', () => {
         // GTK paints only when asked, so the second frame has to be asked for.
         if (++paints >= 2) finishClose(ov, true);
         else ov.win.queue_draw();
     });
-    // Frames can stop coming (a screen that went away, one that is off): do not
-    // wait for ever. Unmapped then, but kept, since its last frame may still hold
-    // the texture.
-    c.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
-        c.timer = 0;
+    c.retry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_RETRY_MS, () => {
+        ov.win.queue_draw();
+        return GLib.SOURCE_CONTINUE;
+    });
+    c.giveUp = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_GIVE_UP_MS, () => {
+        c.giveUp = 0;
         finishClose(ov, false);
         return GLib.SOURCE_REMOVE;
     });
@@ -446,27 +470,57 @@ function closeOverlay(ov) {
 
 /**
  * `released`: the empty frame is known to have painted, so no texture is left on
- * the window. A non-home overlay is destroyed then: one destroyed before that keeps
- * its last frame's texture for good. An overlay whose close timed out stays, hidden,
- * and the next opening uses it again.
+ * the window. A non-home overlay is destroyed then, or if it never showed a frozen
+ * frame: one destroyed while its last frame showed one keeps that texture for good.
+ * Otherwise it stays, hidden, and the next opening uses it again (ensureOverlays
+ * parks it if its screen is gone).
  */
 function finishClose(ov, released) {
     const c = ov.closing;
-    if (!c) return;
-    ov.closing = null;
+    if (!c || c.done) return;
+    c.done = true;
+    // Stop listening first: this can run inside the frame clock's own signal.
     if (c.handler) c.clock.disconnect(c.handler);
-    if (c.timer) GLib.source_remove(c.timer);
-    ov.win.set_visible(false);
-    if (!ov.home && released) destroyOverlay(ov);
-    closing -= 1;
-    if (closing === 0 && reopenWanted) {
-        reopenWanted = false;
-        show();
+    if (c.retry) GLib.source_remove(c.retry);
+    if (c.giveUp) GLib.source_remove(c.giveUp);
+    c.handler = c.retry = c.giveUp = 0;
+    if (released) ov.dirty = false;
+    // The rest from an idle callback: unmapping, destroying or opening again from
+    // inside the frame clock's signal would take the surface away under it.
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        ov.closing = null;
+        ov.win.set_visible(false);
+        if (!ov.home && !ov.dirty) destroyOverlay(ov);
+        closing -= 1;
+        if (closing === 0 && reopenWanted) {
+            reopenWanted = false;
+            show();
+        }
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+/**
+ * An inert overlay takes neither the keyboard nor the pointer. The Core re-derives
+ * keyboard focus on every layer commit (handlers.rs), so keyboard mode NONE hands the
+ * keyboard back with the next frame, and it hit-tests the input region, so an empty
+ * one lets clicks through to what is under the overlay.
+ */
+function setInert(ov, inert) {
+    ov.inert = inert;
+    if (overlaysLayered) {
+        LayerShell.set_keyboard_mode(
+            ov.win,
+            !inert && ov.home ? LayerShell.KeyboardMode.EXCLUSIVE : LayerShell.KeyboardMode.NONE
+        );
     }
+    // null: the whole surface takes input again.
+    ov.win.get_surface()?.set_input_region(inert ? new Cairo.Region() : null);
 }
 
 /** Get an overlay ready for a new opening: last opening's look and leftovers gone. */
 function resetOverlay(ov, s) {
+    setInert(ov, false);
     ov.win.remove_css_class('shot-closing');
     ov.root.set_visible(true);
     ov.win.set_sensitive(true);
@@ -719,9 +773,11 @@ function onKey(keyval) {
         captureNow(open);
         return true;
     }
-    // 1 to 9 choose the screen with that number on its badge.
-    if (mode === 'screen' && targets.length > 1 && keyval >= Gdk.KEY_1 && keyval <= Gdk.KEY_9) {
-        const t = targetByNumber(targets, keyval - Gdk.KEY_0);
+    // 1 to 9, on the main row or the keypad, choose the screen with that number on
+    // its badge.
+    const n = numberKey(keyval, Gdk);
+    if (mode === 'screen' && targets.length > 1 && n) {
+        const t = targetByNumber(targets, n);
         if (t) {
             chooseScreen(t.name, true);
             return true;
@@ -733,10 +789,10 @@ function onKey(keyval) {
 /**
  * Make sure `overlays` fits the screens of this opening: one per capturable screen
  * GTK has a monitor for, pinned to it, home first. What is left from the last opening
- * (the home overlay, and any other whose close timed out) is used again where it
- * still fits; the rest is built. Leftovers that no longer fit, a screen that is gone
- * or a home that moved, are destroyed: they are hidden, and their last painted frame
- * is normally the empty closing one.
+ * (the home overlay, any other whose close did not see its empty frame paint, and the
+ * parked ones) is used again where it still fits; the rest is built. Leftovers that
+ * no longer fit (a screen that is gone, a home that moved) are destroyed, unless
+ * their last frame may still show a frozen frame: those are parked.
  */
 function ensureOverlays() {
     let layered = false;
@@ -750,28 +806,42 @@ function ensureOverlays() {
     // not load, or there is no layer-shell): one overlay where the Core puts it, the
     // primary, as before.
     if (!plans.length) plans = [{ target: homeTarget(targets), monitor: null, home: true }];
+    // Layer-shell support does not change while the tool runs; this is for safety.
     if (overlaysLayered !== layered) destroyOverlays();
     overlaysLayered = layered;
-    const left = [...overlays];
+    const left = [...overlays, ...parked];
     const reuse = (p) => {
         const i = left.findIndex((ov) =>
             ov.connector === (p.target?.name ?? null) && ov.monitor === p.monitor && ov.home === p.home);
         return i < 0 ? null : left.splice(i, 1)[0];
     };
     const next = plans.map((p) => reuse(p) ?? makeOverlay(p.target, p.monitor, p.home, layered));
-    for (const ov of left) destroyOverlay(ov);
     overlays = next;
+    parked = [];
+    for (const ov of left) {
+        if (ov.dirty) parked.push(ov);
+        else destroyOverlay(ov);
+    }
+    // What remains: a parked overlay keeps its renderer, and maybe one frozen frame,
+    // until its screen is used again (then it paints, and goes after a confirmed
+    // close) or the tool exits. It takes a screen that showed no frames for
+    // CLOSE_GIVE_UP_MS while the tool closed and then left. Past MAX_PARKED the
+    // oldest are destroyed anyway, frame and all, so repeated unplugging of a screen
+    // that is off cannot pile them up.
+    while (parked.length > MAX_PARKED) destroyOverlay(parked[0]);
+    pill = overlays.find((ov) => ov.home)?.pill ?? null;
 }
 
 function destroyOverlay(ov) {
     ov.picture.set_paintable(null);
     ov.win.destroy();
     overlays = overlays.filter((o) => o !== ov);
-    if (pill?.win === ov.win) pill = null;
+    parked = parked.filter((o) => o !== ov);
+    if (pill === ov.pill) pill = null;
 }
 
 function destroyOverlays() {
-    for (const ov of [...overlays]) destroyOverlay(ov);
+    for (const ov of [...overlays, ...parked]) destroyOverlay(ov);
 }
 
 /**
@@ -784,7 +854,16 @@ function destroyOverlays() {
  * that opening is over.
  */
 function makeOverlay(target, monitor, home, layered) {
-    const ov = { connector: target?.name ?? null, monitor, home, current: null, closing: null };
+    const ov = {
+        connector: target?.name ?? null,
+        monitor,
+        home,
+        current: null,
+        closing: null,
+        dirty: false, // showed a frozen frame not yet painted over (installFreeze)
+        inert: false, // takes no input (setInert)
+        pill: null, // the control pill, on the home overlay
+    };
     const win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
     win.add_css_class('theshell-shot');
     if (layered) {
@@ -858,10 +937,18 @@ function makeOverlay(target, monitor, home, layered) {
     badge.append(badgeName);
     root.add_overlay(badge);
     if (home) {
-        root.add_overlay(buildPill());
-        pill.win = win;
+        ov.pill = buildPill();
+        root.add_overlay(ov.pill.box);
     }
     win.set_child(root);
+    // GTK may set the input region again when it lays the window out; a closing
+    // overlay's stays empty.
+    win.connect('realize', () => {
+        const surface = win.get_surface();
+        surface?.connect_after('layout', () => {
+            if (ov.inert) surface.set_input_region(new Cairo.Region());
+        });
+    });
     Object.assign(ov, { win, root, picture, veil, canvas, rubber, frame, badge, badgeNumber, badgeName });
 
     // The state of the current opening for this screen, or null.
@@ -947,7 +1034,7 @@ function makeOverlay(target, monitor, home, layered) {
     return ov;
 }
 
-/** The control pill, for the home overlay. Sets `pill`. */
+/** The control pill, for the home overlay: its widgets, the box first. */
 function buildPill() {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -999,8 +1086,7 @@ function buildPill() {
     videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 
-    pill = { modes, windowRow, hint, snap };
-    return box;
+    return { box, modes, windowRow, hint, snap };
 }
 
 /** Bring the pill and every overlay in line with the current opening. */
@@ -1141,6 +1227,16 @@ app.connect('activate', () => {
         log('the-shot: THESHELL_CONTROL_FD unset, so captures are unavailable.');
     }
     workspaces = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
+    // A screen that comes or goes while the tool is open would leave an overlay on a
+    // screen that is gone (perhaps the one with the pill and the keyboard) or a screen
+    // without one. Close: the next opening reads the screens again.
+    Gdk.Display.get_default()?.get_monitors()?.connect('items-changed', () => {
+        if (open) hide();
+    });
+    Gio.DBus.session.signal_subscribe('org.theshell.Core', 'org.theshell.Outputs1', 'Changed',
+        '/org/theshell/Outputs', null, Gio.DBusSignalFlags.NONE, () => {
+            if (open) hide();
+        });
 
     const css = new Gtk.CssProvider();
     css.load_from_string(`

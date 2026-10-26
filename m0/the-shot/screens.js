@@ -47,6 +47,17 @@ export function homeTarget(targets) {
 }
 
 /**
+ * The screen number a key stands for: 1 to 9 on the main row or on the keypad,
+ * else 0. `keys` holds the keysyms, Gdk itself in the apps (KEY_0, KEY_1, KEY_9,
+ * KEY_KP_0, KEY_KP_1, KEY_KP_9).
+ */
+export function numberKey(keyval, keys) {
+    if (keyval >= keys.KEY_1 && keyval <= keys.KEY_9) return keyval - keys.KEY_0;
+    if (keyval >= keys.KEY_KP_1 && keyval <= keys.KEY_KP_9) return keyval - keys.KEY_KP_0;
+    return 0;
+}
+
+/**
  * The target with number `n`, or null. Number keys pick screens by the number on
  * their badge, which is not their place in `targets` once a screen is disabled or
  * mirrored: with screen 2 switched off, the key 2 picks nothing and 3 picks screen 3.

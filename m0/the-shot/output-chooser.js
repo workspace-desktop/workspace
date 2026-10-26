@@ -29,7 +29,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Cairo from 'cairo';
 import system from 'system';
-import { captureTargets, targetByNumber } from './screens.js';
+import { captureTargets, numberKey, targetByNumber } from './screens.js';
 
 // Optional: without gtk4-layer-shell there are no badges, and the dialog still works.
 const LayerShell = await import('gi://Gtk4LayerShell')
@@ -324,18 +324,20 @@ app.connect('activate', () => {
     footer.append(cancel);
     root.append(footer);
 
-    // Escape declines; 1..9 pick the screen with that number on its badge when there
-    // are several. With one screen a stray "1" typed into another window must not share
-    // it, so that takes a click or Tab and Enter. Closing the window declines too, so
-    // the portal request never hangs waiting for a chooser that is gone.
+    // Escape declines; 1..9, on the main row or the keypad, pick the screen with that
+    // number on its badge when there are several. With one screen a stray "1" typed
+    // into another window must not share it, so that takes a click or Tab and Enter.
+    // Closing the window declines too, so the portal request never hangs waiting for a
+    // chooser that is gone.
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_c, keyval) => {
         if (keyval === Gdk.KEY_Escape) {
             finish(null);
             return true;
         }
-        if (buttons.length > 1 && keyval >= Gdk.KEY_1 && keyval <= Gdk.KEY_9) {
-            const t = targetByNumber(outs, keyval - Gdk.KEY_0);
+        const n = numberKey(keyval, Gdk);
+        if (buttons.length > 1 && n) {
+            const t = targetByNumber(outs, n);
             if (t) {
                 buttonFor.get(t.name)?.activate();
                 return true;
