@@ -128,7 +128,20 @@ const cmd = args[0] || 'help';
 const plain = (text) => `${text}`.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '?');
 const out = (value, human) => print(json ? JSON.stringify(value, null, 2) : plain(human));
 // Exit 1 = the operation failed; 2 = the invocation was wrong (see the header).
-const fail = (message, code = 1) => { printerr(`workspace-ext: ${message}`); imports.system.exit(code); };
+// fail() throws instead of exiting: imports.system.exit() from a promise job
+// while loop.run() is active never returns, so a failure after an await
+// (`info` of an unknown uuid, `install` of one no registry offers) hung with
+// its message printed. main()'s handler below turns the throw into the code.
+class CliExit extends Error {
+    constructor(code) {
+        super(`exit ${code}`);
+        this.code = code;
+    }
+}
+const fail = (message, code = 1) => {
+    printerr(`workspace-ext: ${message}`);
+    throw new CliExit(code);
+};
 // A cell is one field: tabs and line feeds in it would forge columns or rows
 // once the table adds its own separators, so every control character becomes
 // a space at the cell, before joining (review).
@@ -256,6 +269,10 @@ async function main() {
 const loop = new GLib.MainLoop(null, false);
 let code = 1;
 main().then((c) => { code = c; loop.quit(); })
-    .catch((e) => { printerr(`workspace-ext: ${e.message}`); code = 1; loop.quit(); });
+    .catch((e) => {
+        if (e instanceof CliExit) code = e.code;
+        else { printerr(`workspace-ext: ${e.message}`); code = 1; }
+        loop.quit();
+    });
 loop.run();
 imports.system.exit(code);

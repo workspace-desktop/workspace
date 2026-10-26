@@ -171,5 +171,9 @@ check "control characters are stripped from human output" 0 \
 printf '{ "uuid": "esc@theshell", "name": "Evil\\nforged-row@theshell  v9", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"
 check "a line feed in a name does not forge a row" 0 \
     "$(gjs -m "$CLI" list | grep -c '^forged-row')"
+# A failure after the registry fetch exits instead of hanging with its message
+# printed (fail() used to call imports.system.exit inside a promise job).
+check "install of a uuid no registry offers exits 1" 1 \
+    "$(timeout 30 gjs -m "$CLI" install nobody-offers@example >/dev/null 2>&1; echo $?)"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail
