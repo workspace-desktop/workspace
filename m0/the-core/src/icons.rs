@@ -70,6 +70,10 @@ const MAX_SVG_ELEMENTS: u64 = 50_000;
 /// guard reads a bounded window after each, so this bounds its work. Real icons
 /// use a few thousand at most, mostly for colours.
 const MAX_SVG_FRAGMENTS: usize = 50_000;
+/// Most elements that may share one id. usvg resolves a reference to the first
+/// of them (`<use>`) or the last (everything else), so the guard counts all of
+/// them; the cap keeps that linear. Breeze icons share an id between two.
+const MAX_SVG_ID_DUPLICATES: usize = 16;
 /// Longest element id the guard accepts, in bytes. A reference can only name an
 /// id, so the guard never reads more than this (plus one byte) after a `#`.
 const MAX_SVG_ID_LEN: usize = 256;
@@ -750,18 +754,25 @@ fn svg_fits(text: &str) -> bool {
     let Ok(doc) = Document::parse_with_options(text, options) else {
         return false;
     };
-    // usvg's own id map: the first attribute named `id` (in any namespace) on
-    // each element, and the first element for each id.
-    let mut ids: HashMap<&str, Node> = HashMap::new();
+    // Every element each id names. usvg has two maps: `<use>` takes the first
+    // element whose first attribute named `id` (in any namespace) matches, and
+    // url() and href resolution take the last element whose `id` in one of
+    // four namespaces matches. Counting every element under every attribute
+    // named `id` covers both.
+    let mut ids: HashMap<&str, Vec<Node>> = HashMap::new();
     let mut sheet_refs: Vec<&str> = Vec::new();
     let mut elements_total = 0u64;
     for n in doc.descendants().filter(|n| n.is_element()) {
         elements_total += 1;
-        if let Some(id) = n.attribute("id") {
-            if id.len() > MAX_SVG_ID_LEN {
+        for a in n.attributes().filter(|a| a.name() == "id") {
+            let id = a.value();
+            let named = ids.entry(id).or_default();
+            if id.len() > MAX_SVG_ID_LEN || named.len() >= MAX_SVG_ID_DUPLICATES {
                 return false;
             }
-            ids.entry(id).or_insert(n);
+            if !named.contains(&n) {
+                named.push(n);
+            }
         }
         if n.tag_name().name() == "style" {
             for t in n.descendants().filter_map(|t| t.text()) {
@@ -785,10 +796,15 @@ fn svg_fits(text: &str) -> bool {
         for a in n.attributes() {
             fragment_ids(a.value(), &mut refs);
         }
+        // Every element the id names but the referring one: usvg resolves to
+        // one of the others or to itself, and itself it does not copy.
         let found: Vec<Node> = refs
             .iter()
             .filter(|r| named(r))
-            .filter_map(|r| ids.get(r).copied())
+            .filter_map(|r| ids.get(r))
+            .flatten()
+            .copied()
+            .filter(|t| *t != n)
             .collect();
         if !found.is_empty() {
             refs_of.insert(n.id(), found);
@@ -812,7 +828,11 @@ fn svg_fits(text: &str) -> bool {
             .iter()
             .any(|k| tag.eq_ignore_ascii_case(k))
     };
-    if sheet_refs.iter().filter_map(|r| ids.get(r)).any(recursive)
+    if sheet_refs
+        .iter()
+        .filter_map(|r| ids.get(r))
+        .flatten()
+        .any(recursive)
         || doc
             .descendants()
             .filter(|n| n.is_element())
@@ -821,16 +841,15 @@ fn svg_fits(text: &str) -> bool {
         return false;
     }
     // What an element pulls in: its children, and every element its own
-    // references can reach. A reference to itself pulls nothing: usvg skips a
-    // `<use>` of itself and unlinks a clip path, mask, filter or pattern that
-    // refers to itself, and anything else it does not copy.
+    // references can reach (never itself: usvg skips a `<use>` of itself and
+    // unlinks a clip path, mask, filter or pattern that refers to itself).
     let pulls = |n: Node<'_, '_>| -> Vec<NodeId> {
         let mut out: Vec<NodeId> = n
             .children()
             .filter(|c| c.is_element())
             .map(|c| c.id())
             .collect();
-        out.extend(targets(n).iter().map(|t| t.id()).filter(|t| *t != n.id()));
+        out.extend(targets(n).iter().map(|t| t.id()));
         out
     };
     // Post-order walk with an explicit stack. Each element's cost is (elements,
@@ -877,10 +896,11 @@ fn svg_fits(text: &str) -> bool {
         return false;
     };
     let count = elements_total;
-    for r in &sheet_refs {
-        if let Some(&(e, d)) = ids.get(r).and_then(|t| cost.get(&t.id())) {
+    let root_depth = depth;
+    for t in sheet_refs.iter().filter_map(|r| ids.get(r)).flatten() {
+        if let Some(&(e, d)) = cost.get(&t.id()) {
             elements = elements.saturating_add(count.saturating_mul(e));
-            depth = depth.max(d.saturating_add(cost[&doc.root_element().id()].1));
+            depth = depth.max(d.saturating_add(root_depth));
         }
     }
     elements <= MAX_SVG_ELEMENTS && depth <= MAX_SVG_DEPTH
@@ -1543,8 +1563,9 @@ mod tests {
             !svg_fits(&svg(r##"<g id="loop"><use href="#loop"/></g>"##)),
             "a cycle is refused"
         );
-        // An element naming itself is no cycle: Breeze icons give a path the id
-        // of the gradient it fills with, and usvg resolves the path itself.
+        // Breeze icons give a path the id of the gradient it fills with. usvg's
+        // url() map keeps the last element per id, so #p is the gradient; the
+        // guard counts every element named p but the path itself.
         assert!(svg_fits(&svg(
             r##"<path id="p" d="M0 0H9V9z" fill="url(#p)"/><linearGradient id="p"/>"##
         )));
@@ -1752,6 +1773,38 @@ mod tests {
     /// Each `#` reads a bounded window, and a file with too many is refused
     /// before parsing, so the guard is linear in the file. A council finding:
     /// scanning the rest of the value per `#` took seconds for 10,000 of them.
+    /// A council finding: usvg's url() map keeps the last element per id and
+    /// reads `id` in four namespaces, while the guard counted the first element
+    /// under any `id`. A small decoy mask first, then the real one, used by
+    /// many elements, built 300,000 nodes or ran usvg out of memory. Every
+    /// element under every attribute named `id` counts now.
+    #[test]
+    fn every_element_an_id_names_is_counted() {
+        let rects = "<rect width=\"1\" height=\"1\"/>".repeat(1000);
+        let used = r##"<rect mask="url(#m)" width="16" height="16"/>"##.repeat(300);
+        let svg = |defs: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs>{defs}</defs>{used}</svg>"#
+            )
+        };
+        let duplicate = svg(&format!(r#"<mask id="m"/><mask id="m">{rects}</mask>"#));
+        assert!(!svg_fits(&duplicate), "the last of two masks with one id");
+        let namespaced = svg(&format!(
+            r#"<mask xmlns:z="urn:z" z:id="decoy" id="m">{rects}</mask>"#
+        ));
+        assert!(!svg_fits(&namespaced), "an id after a namespaced one");
+        let only_namespaced = svg(&format!(
+            r#"<mask xmlns:z="urn:z" id="decoy" z:id="m">{rects}</mask>"#
+        ));
+        assert!(!svg_fits(&only_namespaced), "a namespaced id");
+        // Too many elements sharing one id is refused, so the count stays linear.
+        let shared = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{}</svg>"#,
+            r#"<g id="x"/>"#.repeat(MAX_SVG_ID_DUPLICATES + 1)
+        );
+        assert!(!svg_fits(&shared));
+    }
+
     #[test]
     fn fragment_scanning_is_bounded() {
         // Ids of every length up to the cap, so no candidate is skipped by its
