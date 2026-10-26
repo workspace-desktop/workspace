@@ -31,7 +31,9 @@ if (!GLib.getenv(CHILD)) {
         let server = null;
         for (let i = 0; i < 5 && !server; i++) {
             display = `:${40 + Math.floor(Math.random() * 400)}`;
-            const s = Gio.Subprocess.new([broadwayd, display],
+            // --unixsocket replaces the HTTP listener, which otherwise binds port
+            // 8080+N on every interface while the test runs.
+            const s = Gio.Subprocess.new([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display],
                 Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
             GLib.usleep(300 * 1000); // broadwayd listens within a few ms
             // Let GSubprocess notice an exit (its child watch runs on the main context).
