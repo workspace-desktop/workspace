@@ -168,8 +168,15 @@ const overlays = [
 const chosen = screenCapture(overlays, 'DP-3');
 check('Capture saves the chosen screen\'s frozen frame, not the home screen\'s',
     chosen.freeze === overlays[1] && chosen.freeze.freezePath === '/run/shots/freeze-dp3.png');
+const onItsWay = { connector: 'DP-3', freezePath: null, pendingPath: '/run/shots/freeze-dp3.png' };
+check('a chosen screen whose frame is on its way waits for that frame',
+    screenCapture([overlays[0], onItsWay], 'DP-3').pending === onItsWay);
+check('a landed frame wins over one on its way',
+    screenCapture([{ ...onItsWay, freezePath: '/run/shots/landed.png' }], 'DP-3').freeze?.freezePath ===
+        '/run/shots/landed.png');
 check('a chosen screen whose freeze never landed is captured live, by name',
-    same(screenCapture([{ connector: 'DP-3', freezePath: null }, overlays[0]], 'DP-3'), { live: 'DP-3' }));
+    same(screenCapture([{ connector: 'DP-3', freezePath: null, pendingPath: null }, overlays[0]], 'DP-3'),
+        { live: 'DP-3' }));
 check('a chosen screen without an overlay is captured live, by name',
     same(screenCapture(overlays.slice(0, 2), 'HDMI-A-2'), { live: 'HDMI-A-2' }));
 check('no screen known: an unnamed live capture', same(screenCapture(overlays, null), { live: null }));

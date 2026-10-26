@@ -132,13 +132,18 @@ export function regionToPixels(r, win, img) {
 }
 
 /**
- * What Capture saves in Screen mode: the chosen screen's frozen frame if it has
- * one (`{ freeze: overlay }`), else a live capture of that screen (`{ live: name }`,
- * name null when no screen is known). Never another screen's frame. `overlays` are
- * objects with `connector` and `freezePath`.
+ * What Capture saves in Screen mode, never another screen's frame:
+ * - the chosen screen's frozen frame if it has landed (`{ freeze: overlay }`);
+ * - else that frame if it is on its way, the Core having answered but not yet
+ *   written the file (`{ pending: overlay }`). A new capture would queue behind the
+ *   freezes in the Core's PNG writer and could take seconds on a slow machine;
+ * - else a live capture of that screen (`{ live: name }`, name null when no screen
+ *   is known).
+ * `overlays` are objects with `connector`, `freezePath` and `pendingPath`.
  */
 export function screenCapture(overlays, chosen) {
     const ov = chosen ? overlays.find((o) => o.connector === chosen) : null;
     if (ov && ov.freezePath) return { freeze: ov };
+    if (ov && ov.pendingPath) return { pending: ov };
     return { live: chosen ?? null };
 }

@@ -124,7 +124,15 @@ function showBadges(targets) {
             LayerShell.set_monitor(w, mon);
             // An empty input region: the Core hit-tests the surface's input region, so a
             // click on the badge goes through to whatever is under it, the dialog included.
-            w.connect('realize', () => w.get_surface()?.set_input_region(new Cairo.Region()));
+            // Set again after every layout, which runs after GTK's own allocation, in
+            // case GTK sets the region there itself.
+            w.connect('realize', () => {
+                const surface = w.get_surface();
+                if (!surface) return;
+                const passThrough = () => surface.set_input_region(new Cairo.Region());
+                passThrough();
+                surface.connect_after('layout', passThrough);
+            });
             const badge = new Gtk.Box({
                 orientation: Gtk.Orientation.VERTICAL,
                 spacing: 2,

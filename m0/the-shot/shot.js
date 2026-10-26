@@ -175,9 +175,14 @@ function requestFreeze(o, ov) {
     // Reply watchdog: a Core that never answers (channel open but wedged) must not
     // leave the overlay mapped but invisible. A frame that arrives after this is
     // dropped, not shown: the Core may have rendered it after the overlay turned
-    // opaque, with the tool in the picture.
+    // opaque, with the tool in the picture. The slot goes back too, or the screens
+    // still waiting for one would stay invisible over their screens, taking the
+    // clicks, until the control request timed out.
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
-        if (!replied && wanted()) showLive(ov);
+        if (!replied && wanted()) {
+            showLive(ov);
+            settle();
+        }
         return GLib.SOURCE_REMOVE;
     });
     const name = `freeze-${GLib.get_monotonic_time()}`;
@@ -188,20 +193,26 @@ function requestFreeze(o, ov) {
             settle();
             return;
         }
+        // On its way: Capture may take it from here (captureNow, screenCapture).
+        if (wanted()) ov.pendingPath = path;
         let ticks = 0;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             if (!wanted()) {
-                // Closed, ghosted for a capture, or gone live meanwhile.
-                reapLater(path);
+                // Closed, ghosted for a capture, or gone live meanwhile. A frame
+                // Capture took is collect()'s to move; any other is not wanted.
+                if (ov.takenPath !== path) reapLater(path);
+                if (ov.pendingPath === path) ov.pendingPath = null;
                 settle();
                 return GLib.SOURCE_REMOVE;
             }
             if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+                ov.pendingPath = null;
                 installFreeze(ov, path);
                 settle();
                 return GLib.SOURCE_REMOVE;
             }
             if (++ticks > 20) {
+                ov.pendingPath = null;
                 showLive(ov); // 2 s without a frame: degrade to the live UI
                 reapLater(path);
                 settle();
@@ -403,6 +414,12 @@ function notify(summary, body) {
     } catch (e) { /* never let feedback break the tool */ }
 }
 
+// How long collect() waits for a capture to land. The Core's PNG writer works
+// through its queue in order, so a capture asked for right after opening waits for
+// up to two freezes to be written first: on a slow machine with 4K screens that is
+// a few seconds.
+const COLLECT_TICKS = 34; // of 150 ms, about 5 s
+
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
 // request is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log). `screen` is the target captured, for the failure notice, or null.
@@ -432,7 +449,9 @@ function collect(o, privatePath, screen) {
             if (o === open) hide();
             return GLib.SOURCE_REMOVE;
         }
-        if (tries > 20) {
+        if (tries > COLLECT_TICKS) {
+            // Should it land after all, it must not stay in the private dir.
+            reapLater(privatePath);
             // Say so on screen, not only in a log nobody has open. Capture is
             // fire-and-forget — the control channel answers with where the file WILL
             // land, so a request that cannot be served (the named screen was unplugged
@@ -510,6 +529,15 @@ function captureNow(o) {
             src.freeze.freezePath = null; // collect() moves it; hide must not delete it
             ghost();
             collect(o, p, screen);
+        } else if (src.pending) {
+            // Its frame is on the way (Enter right after opening): wait for that one.
+            // It was rendered while the overlays were transparent, and a new capture
+            // would only queue behind the freezes in the Core's PNG writer.
+            const p = src.pending.pendingPath;
+            src.pending.pendingPath = null;
+            src.pending.takenPath = p; // the freeze poll leaves this file alone
+            ghost();
+            collect(o, p, screen);
         } else {
             // No frame of that screen (it never landed, or GTK had no monitor to put
             // an overlay on): a live capture, of that screen by name.
@@ -576,7 +604,9 @@ function makeOverlay(o, target, monitor, home, layered) {
         connector: target?.name ?? null,
         origin: target ? { x: target.x, y: target.y } : null,
         state: 'pending', // pending | frozen | live
-        freezePath: null,
+        freezePath: null, // the frozen frame, once it has landed
+        pendingPath: null, // the frozen frame while the Core is still writing it
+        takenPath: null, // a pending frame Capture took over
     };
     const win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
     win.add_css_class('theshell-shot');
