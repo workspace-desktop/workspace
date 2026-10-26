@@ -751,17 +751,34 @@ impl TheCore {
 
     /// [`Self::overview_chrome`] computed now, without the cache.
     pub fn compute_chrome(&self) -> Chrome {
+        match self.layout_output() {
+            Some(output) => self.chrome_of(&output),
+            None => Chrome::default(),
+        }
+    }
+
+    /// The bands `output`'s own bars and dashes take, for hit testing on that
+    /// screen. Every screen lays the overview out with the layout output's
+    /// [`Self::overview_chrome`], but a neighbour card drawn where only the
+    /// primary has a bar must stay clickable on a screen without one.
+    pub fn bar_bands_of(&self, output: Option<&Output>) -> Chrome {
+        match output {
+            Some(o) => self.chrome_of(o),
+            None => self.overview_chrome(),
+        }
+    }
+
+    /// The insets of `output`'s bars and dashes, and its strip edge. Takes the
+    /// output's layer map: call it with no layer map held.
+    fn chrome_of(&self, output: &Output) -> Chrome {
         // The geometry and the work area MUST come from the SAME output. Both used to
         // be "the first output"; once the layout moved to the configured PRIMARY,
         // reading `geo` from the first output while `work` came from the primary made
         // `top` the primary's GLOBAL y offset — a ~300px empty band above the overview
         // on a desk whose primary monitor does not sit at y=0 (user report: "too much
         // space above the overview").
-        let Some(output) = self.layout_output() else {
-            return Chrome::default();
-        };
-        let geo = self.space.output_geometry(&output).unwrap_or_default();
-        let work = self.work_area_of(&output).unwrap_or(geo);
+        let geo = self.space.output_geometry(output).unwrap_or_default();
+        let work = self.work_area_of(output).unwrap_or(geo);
         let mut top = (work.loc.y - geo.loc.y).max(0);
         // A bottom bar that reserves space keeps the cards clear of itself too.
         let mut bottom = ((geo.loc.y + geo.size.h) - (work.loc.y + work.size.h)).max(0);
@@ -770,8 +787,8 @@ impl TheCore {
         // Resolved BEFORE the layer map is locked below: `layer_map_for_output` is
         // a mutex, and `strip_edge_for` takes it too. Taking it twice on one
         // thread wedged the compositor on the first overview frame (VM finding).
-        let strip = self.strip_edge_for(&output);
-        let map = smithay::desktop::layer_map_for_output(&output);
+        let strip = self.strip_edge_for(output);
+        let map = smithay::desktop::layer_map_for_output(output);
         // Side bars and side dashes inset the scene's width whether or not they
         // reserve space: a dock-mode bar keeps the work area whole, and the strip
         // would otherwise start underneath it.
@@ -1900,17 +1917,24 @@ pub enum OverviewHit {
     Thumb(usize),
     Tile,
     Backdrop,
+    /// The search field: a click there does nothing. It neither switches to a
+    /// neighbour drawn behind it nor leaves the overview.
+    Ignore,
 }
 
-/// `include_peeks`: the neighbour cards beside the current one count as targets
-/// (they switch to their workspace, and take dropped windows). Only while the
-/// picker is the stage on this screen, or a hit maps to a card not drawn there.
+/// `chrome` lays the overview out (the layout output's, on every screen);
+/// `bands` are the bars of the screen the click is on (see
+/// [`TheCore::bar_bands_of`]). `include_peeks`: the neighbour cards beside the
+/// current one count as targets (they switch to their workspace, and take
+/// dropped windows). Only while the picker is the stage on this screen, or a
+/// hit maps to a card not drawn there.
 pub fn hit(
     full: Size<i32, Logical>,
     pos: Point<f64, Logical>,
     workspaces: usize,
     active: usize,
     chrome: Chrome,
+    bands: Chrome,
     include_peeks: bool,
 ) -> OverviewHit {
     let lay = layout(full, chrome, workspaces, active, settled(WINDOW_PICKER));
@@ -1920,7 +1944,10 @@ pub fn hit(
             return OverviewHit::Thumb(i);
         }
     }
-    if include_peeks && workspaces > 0 && peek_target_at(full, chrome, &lay, p) {
+    if lay.search.contains(p) {
+        return OverviewHit::Ignore;
+    }
+    if include_peeks && workspaces > 0 && peek_target_at(full, bands, &lay, p) {
         for (i, r) in lay.cards.iter().enumerate() {
             if i != lay.active && r.contains(p) {
                 return OverviewHit::Thumb(i);
@@ -1938,12 +1965,12 @@ pub fn hit(
 /// behind something drawn in front of it. With the strip on a side the
 /// neighbours above and below run behind the search field and the bars, and a
 /// click there belongs to those, never to the card. The bars' own surfaces take
-/// their clicks before the overview sees them; their whole bands are left out
-/// here as well, so a click on a dock's transparent edge does not switch
-/// workspaces.
-fn peek_target_at(full: Size<i32, Logical>, chrome: Chrome, lay: &OverviewLayout, p: Point<i32, Logical>) -> bool {
-    let (top, bottom) = (chrome.top.max(0), chrome.bottom.max(0));
-    let (left, right) = (chrome.left.max(0), chrome.right.max(0));
+/// their clicks before the overview sees them; the whole bands of this
+/// screen's bars (`bands`) are left out here as well, so a click on a dock's
+/// transparent edge does not switch workspaces.
+fn peek_target_at(full: Size<i32, Logical>, bands: Chrome, lay: &OverviewLayout, p: Point<i32, Logical>) -> bool {
+    let (top, bottom) = (bands.top.max(0), bands.bottom.max(0));
+    let (left, right) = (bands.left.max(0), bands.right.max(0));
     let open_size = ((full.w - left - right).max(0), (full.h - top - bottom).max(0));
     let open = Rectangle::<i32, Logical>::new((left, top).into(), open_size.into());
     open.contains(p) && !lay.search.contains(p)
@@ -2639,12 +2666,15 @@ pub fn overview_elements(
         }
     }
     // The workspace a started drag currently hovers (its ring lights up as the drop target).
+    // The bands take this output's layer map, which no one holds yet here.
+    let dragging_here = state.overview.drag.as_ref().is_some_and(|d| d.started && d.output == own_name);
+    let bands = if dragging_here { state.bar_bands_of(Some(output)) } else { chrome };
     let drop_target = state
         .overview
         .drag
         .as_ref()
         .filter(|d| d.started && d.output == own_name)
-        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, chrome, picker_here) {
+        .and_then(|d| match hit(full, d.pos, ws_count, state.active_workspace, chrome, bands, picker_here) {
             OverviewHit::Thumb(i) => Some(i),
             _ => None,
         });
@@ -2858,9 +2888,10 @@ pub fn overview_elements(
                             match state.icon_worker.request(&icon_key, &state.loop_handle) {
                                 Requested::Queued => state.icons.mark_pending(icon_key),
                                 // Asked again on a later frame; replies in flight bring one.
-                                // Without a worker the tile keeps the placeholder:
-                                // asking again returns at once.
-                                Requested::Busy | Requested::Unavailable => {}
+                                Requested::Busy => {}
+                                // No worker can run: cache the miss, so the tile
+                                // settles on the placeholder and stops asking.
+                                Requested::Unavailable => state.icons.insert(icon_key, None),
                             }
                         }
                     }
@@ -3619,12 +3650,12 @@ mod tests {
         let full = size(1920, 1080);
         let chrome = Chrome { top: 32, bottom: 64, strip: StripEdge::Left, ..Chrome::default() };
         let lay = picker(full, chrome, 3, 1);
-        let at = |x: i32, y: i32| hit(full, (x as f64 + 0.5, y as f64 + 0.5).into(), 3, 1, chrome, true);
+        let at = |x: i32, y: i32| hit(full, (x as f64 + 0.5, y as f64 + 0.5).into(), 3, 1, chrome, chrome, true);
         let (upper, lower, s) = (lay.cards[0], lay.cards[2], lay.search);
         let mid_x = upper.loc.x + upper.size.w / 2;
         assert!(upper.contains((s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2)), "the card is behind the field");
-        assert_ne!(at(s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2), OverviewHit::Thumb(0), "the search field");
-        assert_ne!(at(s.loc.x + 1, s.loc.y + 1), OverviewHit::Thumb(0), "the search field's corner");
+        assert_eq!(at(s.loc.x + s.size.w / 2, s.loc.y + s.size.h / 2), OverviewHit::Ignore, "the search field");
+        assert_eq!(at(s.loc.x + 1, s.loc.y + 1), OverviewHit::Ignore, "the search field's corner");
         assert_ne!(at(mid_x, 10), OverviewHit::Thumb(0), "the top bar's band");
         assert_ne!(at(mid_x, full.h - 10), OverviewHit::Thumb(2), "the dash's band");
         // Where nothing is in front of them the neighbours take the click.
@@ -3636,14 +3667,41 @@ mod tests {
         assert_eq!(at(mid_x, lower.loc.y + 4), OverviewHit::Thumb(2), "the lower sliver");
         assert_eq!(at(mid_x, full.h - 64 - 2), OverviewHit::Thumb(2), "just above the dash");
         // Only while the peeks count, as with a horizontal strip.
-        let off = hit(full, (mid_x as f64, (lower.loc.y + 4) as f64).into(), 3, 1, chrome, false);
+        let off = hit(full, (mid_x as f64, (lower.loc.y + 4) as f64).into(), 3, 1, chrome, chrome, false);
         assert_ne!(off, OverviewHit::Thumb(2));
-        // A horizontal strip's side neighbours are unchanged.
+        // A horizontal strip's side neighbours are unchanged, and its search
+        // field does nothing either, with or without the peeks.
         let top = Chrome { top: 32, bottom: 64, ..Chrome::default() };
         let lay = picker(full, top, 3, 1);
         let right = lay.cards[2];
         let p = (full.w - 2, right.loc.y + right.size.h / 2);
-        assert_eq!(hit(full, (p.0 as f64, p.1 as f64).into(), 3, 1, top, true), OverviewHit::Thumb(2));
+        assert_eq!(hit(full, (p.0 as f64, p.1 as f64).into(), 3, 1, top, top, true), OverviewHit::Thumb(2));
+        let s = lay.search;
+        let mid = ((s.loc.x + s.size.w / 2) as f64, (s.loc.y + s.size.h / 2) as f64);
+        for peeks in [true, false] {
+            assert_eq!(hit(full, mid.into(), 3, 1, top, top, peeks), OverviewHit::Ignore);
+        }
+    }
+
+    /// A secondary screen lays the overview out with the primary's chrome but
+    /// has no bars of its own: the neighbours drawn where the primary has its
+    /// bars take clicks there, as drawn. The search field still does nothing.
+    #[test]
+    fn a_secondary_without_bars_keeps_its_neighbours_clickable() {
+        let full = size(1920, 1080);
+        let primary = Chrome { top: 32, bottom: 64, strip: StripEdge::Left, ..Chrome::default() };
+        let no_bars = Chrome { strip: StripEdge::Left, ..Chrome::default() };
+        let lay = picker(full, primary, 3, 1);
+        let (upper, lower, s) = (lay.cards[0], lay.cards[2], lay.search);
+        let mid_x = upper.loc.x + upper.size.w / 2;
+        let on = |bands: Chrome, x: i32, y: i32| hit(full, (x as f64 + 0.5, y as f64 + 0.5).into(), 3, 1, primary, bands, true);
+        assert_eq!(on(no_bars, mid_x, 10), OverviewHit::Thumb(0), "where the primary's top bar would be");
+        assert_eq!(on(no_bars, mid_x, full.h - 10), OverviewHit::Thumb(2), "where its dash would be");
+        assert!(lower.contains((mid_x, full.h - 10)));
+        assert_eq!(on(no_bars, s.loc.x + 2, s.loc.y + 2), OverviewHit::Ignore);
+        // The primary itself keeps its bands out.
+        assert_ne!(on(primary, mid_x, 10), OverviewHit::Thumb(0));
+        assert_ne!(on(primary, mid_x, full.h - 10), OverviewHit::Thumb(2));
     }
 
     /// A vertical strip: the neighbours hang above and below, along the axis the
@@ -3985,16 +4043,16 @@ mod tests {
         let lay = picker(full, Chrome::default(), WORKSPACE_COUNT, 0);
         for (i, th) in lay.thumbs.iter().enumerate() {
             let c = ((th.loc.x + th.size.w / 2) as f64, (th.loc.y + th.size.h / 2) as f64);
-            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Thumb(i));
+            assert_eq!(hit(full, c.into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), true), OverviewHit::Thumb(i));
         }
         let t = lay.tile();
         let tc = ((t.loc.x + t.size.w / 2) as f64, (t.loc.y + t.size.h / 2) as f64);
-        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Tile);
-        assert_eq!(hit(full, (1.0, 1078.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Backdrop);
+        assert_eq!(hit(full, tc.into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), true), OverviewHit::Tile);
+        assert_eq!(hit(full, (1.0, 1078.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), true), OverviewHit::Backdrop);
         // The right neighbour's visible sliver switches to it, but only while peeks count.
         let peek = (1915.0, (t.loc.y + t.size.h / 2) as f64);
-        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), true), OverviewHit::Thumb(1));
-        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), false), OverviewHit::Backdrop);
+        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), true), OverviewHit::Thumb(1));
+        assert_eq!(hit(full, peek.into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), false), OverviewHit::Backdrop);
     }
 
     #[test]
@@ -4011,7 +4069,7 @@ mod tests {
                 }
                 let _ = lay.radius(lay.tile(), full);
             }
-            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), true);
+            let _ = hit(full, (0.0, 0.0).into(), WORKSPACE_COUNT, 0, Chrome::default(), Chrome::default(), true);
             // An active index past the end (a workspace just collapsed) is clamped.
             let _ = layout(full, Chrome::default(), 2, 9, settled(WINDOW_PICKER));
         }

@@ -967,6 +967,7 @@ impl TheCore {
                                             drop_ws_count,
                                             self.active_workspace,
                                             self.overview_chrome(),
+                                            self.bar_bands_of(drag_output.as_ref()),
                                             self.picker_target_on(drag_output.as_ref()),
                                         )
                                     {
@@ -1087,6 +1088,7 @@ impl TheCore {
                                 ws_count,
                                 self.active_workspace,
                                 self.overview_chrome(),
+                                self.bar_bands_of(hit_output.as_ref()),
                                 self.picker_target_on(hit_output.as_ref()),
                             );
                             // A press ON a window miniature arms a potential drag; the
@@ -1161,6 +1163,9 @@ impl TheCore {
                                     | crate::overview::OverviewHit::Backdrop => {
                                         self.set_overview(false, true)
                                     }
+                                    // The search field: the press is swallowed and
+                                    // does nothing.
+                                    crate::overview::OverviewHit::Ignore => {}
                                 }
                             }
                         }
