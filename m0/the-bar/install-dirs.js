@@ -15,6 +15,16 @@
 //    to it still counts: both are listed, and the real one fails to load.
 //    Several `.old-*` copies of one uuid with no real folder: the first by name.
 //  - Every other dot name never counts. `.staging-*` may be half-copied.
+//  - A uuid that is not path-safe (isSafeUuid) counts as no uuid at all, so
+//    the bar and the settings app agree on which copies pair up.
+
+/// Whether `uuid` is usable as a folder name: one path segment of letters,
+/// digits and `._@-`, starting with a letter or digit, and no `..`.
+export function isSafeUuid(uuid) {
+    return typeof uuid === 'string' &&
+        /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(uuid) &&
+        !uuid.includes('..');
+}
 
 /// Whether `name` starts with a dot.
 export const isDotName = (name) => typeof name === 'string' && name.startsWith('.');
@@ -23,9 +33,11 @@ export const isDotName = (name) => typeof name === 'string' && name.startsWith('
 export const isParkedCopy = (name) => typeof name === 'string' && name.startsWith('.old-');
 
 /// `entries` is one `{ name, uuid }` per subfolder of a root that has a manifest,
-/// with `uuid` null when the manifest has none or could not be read. Returns the
-/// names that count as installs, in the order given.
+/// with `uuid` null when the manifest has none or could not be read. A uuid that
+/// fails isSafeUuid is treated as null. Returns the names that count as installs,
+/// in the order given.
 export function pickInstallDirs(entries) {
+    entries = entries.map((e) => (isSafeUuid(e.uuid) ? e : { ...e, uuid: null }));
     const realUuids = new Set();
     for (const e of entries)
         if (!isDotName(e.name) && e.uuid) realUuids.add(e.uuid);

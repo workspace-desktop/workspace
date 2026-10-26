@@ -11,7 +11,7 @@ import {
     page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
-import { pickInstallDirs } from '../../the-bar/install-dirs.js';
+import { isSafeUuid, pickInstallDirs } from '../../the-bar/install-dirs.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
@@ -101,11 +101,8 @@ function deleteRecursive(path) {
 
 // A uuid becomes a DIRECTORY NAME under the user root — reject anything
 // path-like before it can aim an install/delete at a parent directory.
-function safeUuid(uuid) {
-    return typeof uuid === 'string' &&
-        /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(uuid) &&
-        !uuid.includes('..');
-}
+// The bar pairs `.old-*` copies with the same rule (install-dirs.js).
+const safeUuid = isSafeUuid;
 
 function readManifest(dir) {
     try {

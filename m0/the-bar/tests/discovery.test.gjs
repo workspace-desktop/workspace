@@ -36,6 +36,7 @@ ext('.old-77aa', 'solo@test'); // the only copy of solo@test: an interrupted ins
 ext('.staging-5c01', 'stage@test'); // the only copy, but possibly half-copied
 ext('.old-2', 'twin@test'); // two parked copies, no real folder: the first by name
 ext('.old-1', 'twin@test');
+ext('.old-88cc', '../escape'); // a uuid that is not path-safe counts as none
 ext('no-manifest', null);
 GLib.file_set_contents(GLib.build_filenamev([root, 'loose.json']), '{}\n');
 
@@ -45,6 +46,7 @@ check(JSON.stringify(names) === JSON.stringify(['.old-1', '.old-77aa', 'a@test',
 check(!names.includes('.old-0f3c'), 'a parked copy next to its real folder is not');
 check(!names.includes('.staging-5c01') && !names.includes('.staging-9b1e'), 'a staging copy never is');
 check(!names.includes('.hidden@test'), 'another dot name never is');
+check(!names.includes('.old-88cc'), 'a parked copy whose uuid is not path-safe is not (the settings rule)');
 check(extensionDirsIn(root).every((d) => d.startsWith(`${root}/`)), 'paths are under the root');
 check(extensionDirsIn(GLib.build_filenamev([root, 'missing'])).length === 0, 'a missing root lists nothing');
 
