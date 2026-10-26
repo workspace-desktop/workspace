@@ -557,10 +557,34 @@ fn render_file(path: &Path, size: u16) -> Option<Vec<u8>> {
     }
 }
 
+/// SVG parsing options for icon files from user-writable themes.
+///
+/// SECURITY: usvg's default `<image href>` handler treats the href as a file path
+/// and reads it with a blocking, uncapped `std::fs::read`, so an icon pointing at
+/// a FIFO hangs the reading thread and one pointing at /dev/zero exhausts memory.
+/// Its default inline-data handler also parses nested SVGs, which may be gzip.
+/// Only inline PNG data is accepted here; every other href draws nothing.
+fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime, data, _| {
+                (mime == "image/png").then_some(usvg::ImageKind::PNG(data))
+            }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
 fn render_svg(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    // usvg inflates gzip (SVGZ) data with no limit, so an 8 MiB file could grow
+    // to gigabytes. The resolver only returns .svg files, which are plain text.
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(data, &svg_options()).ok()?;
     let s = tree.size();
     let scale = dim / s.width().max(s.height());
     let tx = (dim - s.width() * scale) / 2.0;
@@ -864,6 +888,31 @@ mod tests {
             theme_from_settings_ini("[Settings]\ngtk-theme-name=Adwaita\n"),
             None
         );
+    }
+
+    #[test]
+    fn svg_files_cannot_pull_in_other_files() {
+        let s = Scratch::new("href");
+        let target = s.write("red.png", &png(16));
+        let red = |px: &[u8]| px.chunks(4).any(|p| p[0] > 100 && p[3] > 0);
+        let by_path = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="{}"/></svg>"#,
+            target.display()
+        );
+        let px = render_svg(by_path.as_bytes(), 16).expect("the SVG itself renders");
+        assert!(!red(&px), "a file href is not followed");
+        // Inline PNG data still draws.
+        use base64::Engine;
+        let inline = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            base64::engine::general_purpose::STANDARD.encode(png(16))
+        );
+        assert!(
+            red(&render_svg(inline.as_bytes(), 16).unwrap()),
+            "an inline PNG draws"
+        );
+        // Gzip data is refused before usvg inflates it.
+        assert_eq!(render_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], 16), None);
     }
 
     #[test]
