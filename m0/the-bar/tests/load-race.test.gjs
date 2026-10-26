@@ -7,6 +7,13 @@
 //  - a same-dir reload keeps its dir monitor
 //  - a same-rank load that finishes last takes over, cancels the other copy's
 //    monitor and gets a live one of its own
+// Then the root watcher, on a second uuid:
+//  - a settings-style replace (live folder to `.old-*`, staging folder onto the
+//    name) never empties the slot and never mounts the lower-ranked copy, and the
+//    new copy still hot-reloads
+//  - a folder renamed to another dot name, with nothing coming back, falls back
+//    to the lower-ranked copy; renamed back, the user copy returns
+//  - a folder parked as `.old-*` with nothing coming back stays mounted from there
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -96,10 +103,10 @@ async function runChild() {
     const extraRoot = GLib.getenv('THESHELL_EXTENSION_ROOTS');
     // An extension whose import takes `delayMs`, and which reports its enable()
     // and its cleanup under `tag`.
-    const writeExt = (dir, tag, delayMs, { autoMount = true } = {}) => {
+    const writeExt = (dir, tag, delayMs, { autoMount = true, uuid = UUID } = {}) => {
         GLib.mkdir_with_parents(dir, 0o755);
         GLib.file_set_contents(`${dir}/metadata.json`, JSON.stringify({
-            uuid: UUID, name: 'Load race', position: 'end', 'api-version': 1, 'auto-mount': autoMount,
+            uuid, name: 'Load race', position: 'end', 'api-version': 1, 'auto-mount': autoMount,
         }));
         GLib.file_set_contents(`${dir}/extension.js`, `import GLib from 'gi://GLib';
 await new Promise((r) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ${delayMs}, () => { r(); return GLib.SOURCE_REMOVE; }));
@@ -164,6 +171,70 @@ export function enable(ctx) {
     check(copyMonitor?.is_cancelled(), 'the replaced copy\'s monitor was cancelled');
     check(entry?.monitor && entry.monitor !== copyMonitor && !entry.monitor.is_cancelled(),
         'the mounted folder has a live monitor of its own');
+
+    // 4. The root watcher. SWAP lives in the start slot, with a lower-ranked copy
+    //    in the extra root that must never show while the user copy is replaced.
+    const SWAP = 'swap@test';
+    const wait = (ms) => new Promise((r) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        r();
+        return GLib.SOURCE_REMOVE;
+    }));
+    const shownStart = () => {
+        const labels = [];
+        for (let c = slots.start.get_first_child(); c; c = c.get_next_sibling()) labels.push(c.get_label());
+        return labels.join(',');
+    };
+    const swapDir = `${userRoot}/${SWAP}`;
+    const swapExtra = `${extraRoot}/${SWAP}`;
+    writeExt(swapDir, 'SWAP1', 0, { uuid: SWAP });
+    writeExt(swapExtra, 'SWAP-EXTRA', 0, { uuid: SWAP });
+    host.applyPlacement([{ uuid: UUID, slot: 'end' }, { uuid: SWAP, slot: 'start' }]);
+    await host._loadExtension(swapDir);
+    host._watchRoot(userRoot);
+    await wait(200);
+    check(shownStart() === 'SWAP1', `the user copy of ${SWAP} is mounted (got ${shownStart()})`);
+
+    // Every 5 ms, what the start slot shows.
+    const samples = new Set();
+    const sampler = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5, () => {
+        samples.add(shownStart());
+        return GLib.SOURCE_CONTINUE;
+    });
+    const staging = `${userRoot}/.staging-e5f6`;
+    writeExt(staging, 'SWAP2', 0, { uuid: SWAP });
+    await wait(200); // the staging folder's own CREATED settles first
+    samples.clear();
+    GLib.rename(swapDir, `${userRoot}/.old-a7b8`);
+    GLib.rename(staging, swapDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-a7b8`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    GLib.source_remove(sampler);
+    check(shownStart() === 'SWAP2', `a replace mounts the new copy (got ${shownStart()})`);
+    check(!samples.has(''), `the slot never went empty (saw ${JSON.stringify([...samples])})`);
+    check(!samples.has('SWAP-EXTRA') && !globalThis.__wsRace.enabled.includes('SWAP-EXTRA'),
+        'the lower-ranked copy never mounted');
+    writeExt(swapDir, 'SWAP3', 0, { uuid: SWAP });
+    await wait(600);
+    check(shownStart() === 'SWAP3', `the replaced folder still hot-reloads (got ${shownStart()})`);
+
+    // 5. Renamed to a dot name that is not a parked copy, and nothing comes back:
+    //    the extension left, so the lower-ranked copy takes over. Renamed back, the
+    //    user copy wins again.
+    GLib.rename(swapDir, `${userRoot}/.off-${SWAP}`);
+    await wait(600);
+    check(host._exts.get(SWAP)?.dir === swapExtra && shownStart() === 'SWAP-EXTRA',
+        `a disabled user copy falls back to the lower root (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
+    GLib.rename(`${userRoot}/.off-${SWAP}`, swapDir);
+    await wait(600);
+    check(host._exts.get(SWAP)?.dir === swapDir && shownStart() === 'SWAP3',
+        `renamed back, the user copy returns (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
+
+    // 6. The installer died after parking the live folder: only `.old-*` is left.
+    //    It is the only copy of its uuid in the user root, so it keeps the extension.
+    GLib.rename(swapDir, `${userRoot}/.old-c9d0`);
+    await wait(600);
+    check(host._exts.get(SWAP)?.dir === `${userRoot}/.old-c9d0` && shownStart() === 'SWAP3',
+        `a lone parked copy stays mounted (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

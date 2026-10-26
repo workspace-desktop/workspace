@@ -899,7 +899,8 @@ export class ExtensionHost {
         const slot = this._desiredSlot(uuid, manifest);
         const order = this._desiredOrder(uuid, manifest);
         this._mountInSlot(slot, order, widget);
-        const monitor = sameDir ? current.monitor : this._watchExtensionDir(dir, uuid);
+        // A parked folder's entry has no monitor any more (_parkLoaded): watch again.
+        const monitor = sameDir && current.monitor ? current.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
             root: rootOf(dir) ?? BUILTIN_DIR,
@@ -1509,14 +1510,27 @@ export class ExtensionHost {
             const E = Gio.FileMonitorEvent;
             const dir = file.get_path();
             // With WATCH_MOVES a rename inside the root is ONE event: `file` is the
-            // old name, `other` the new. The settings installer moves its
-            // `.staging-*` copy onto the extension's name this way, after parking
-            // the old copy as `.old-*`. Treat it as the old name leaving and the
-            // new name arriving. _scheduleRootAdd skips dot names, so the parked
-            // `.old-*` copy never loads.
+            // old name, `other` the new. The settings installer replaces an
+            // extension in two renames: the live folder to `.old-*`, then its
+            // `.staging-*` copy onto the extension's name.
+            //
+            // A loaded folder renamed to a dot name is parked, not gone: keep it
+            // mounted and settle it in the same debounce as the add. If the name
+            // is back by then, the load builds the new instance before it retires
+            // the old one, so the item never disappears and no built-in flashes
+            // in. Only if it is still gone does the debounce unload it.
+            //
+            // Any other rename is the old name leaving and the new name arriving.
+            // _scheduleRootAdd skips dot names, so `.staging-*` and `.old-*` never
+            // load live.
             if (event === E.RENAMED) {
-                this._unloadByDir(dir);
                 const to = other && other.get_path();
+                if (to && isInstallTemp(GLib.path_get_basename(to)) && this._byDir.has(dir)) {
+                    this._parkLoaded(dir);
+                    this._scheduleRootAdd(dir);
+                    return;
+                }
+                this._unloadByDir(dir);
                 if (to) this._scheduleRootAdd(to);
                 return;
             }
@@ -1721,6 +1735,10 @@ export class ExtensionHost {
     // Dot names are skipped: the settings installer fills `.staging-*` and parks the
     // replaced copy as `.old-*`, and loading either ran code from a folder that was
     // about to move or be deleted.
+    //
+    // The same debounce settles a parked folder (see _watchRoot): when it fires and
+    // nothing is at `dir` any more but an extension is still loaded from it, that
+    // extension really left.
     _scheduleRootAdd(dir) {
         if (isInstallTemp(GLib.path_get_basename(dir))) return;
         const prev = this._pendingRootAdds.get(dir);
@@ -1729,13 +1747,45 @@ export class ExtensionHost {
             this._pendingRootAdds.delete(dir);
             const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
             if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
-                this._loadExtension(dir).catch((err) =>
-                    logError(err, `[bar/host] failed to load new ${dir}`)
-                );
+                // A parked folder's name now holds a different extension: the old
+                // one left, so unload it before the new one loads under that name.
+                const parkedUuid = this._byDir.get(dir);
+                if (parkedUuid && manifestUuid(dir) !== parkedUuid) this._unloadByDir(dir);
+                this._loadExtension(dir)
+                    .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
+                    .finally(() => this._rewatchParked(dir));
+            } else if (this._byDir.has(dir)) {
+                this._unloadByDir(dir);
             }
             return GLib.SOURCE_REMOVE;
         });
         this._pendingRootAdds.set(dir, id);
+    }
+
+    /// A loaded folder was renamed to a dot name. Its dir monitor followed the
+    /// folder to the new name, and a pending reconcile would find no extension.js
+    /// at the old path and unload it. Stop both; the root debounce settles it.
+    _parkLoaded(dir) {
+        const e = this._exts.get(this._byDir.get(dir));
+        if (!e) return;
+        if (e.debounce) {
+            GLib.source_remove(e.debounce);
+            e.debounce = 0;
+        }
+        if (e.monitor) {
+            e.monitor.cancel();
+            e.monitor = null;
+        }
+    }
+
+    /// After a parked folder's settle: when the load kept the old instance (the
+    /// new copy failed its trust check, its manifest or enable()), watch the folder
+    /// at its name again so a fix there still hot-reloads.
+    _rewatchParked(dir) {
+        const uuid = this._byDir.get(dir);
+        const e = uuid && this._exts.get(uuid);
+        if (this._disposed || !e || e.monitor || !GLib.file_test(dir, GLib.FileTest.IS_DIR)) return;
+        e.monitor = this._watchExtensionDir(dir, uuid);
     }
 
     // Decide add/reload/remove from "does the entry file exist NOW?" — robust to
