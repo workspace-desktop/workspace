@@ -28,23 +28,37 @@ import GObject from 'gi://GObject';
 import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
+import { isDotName, pickInstallDirs } from './install-dirs.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
 
-// A dot-named folder in an extension root is never an extension. The settings
-// installer uses dot names for its working copies (`.staging-*`, `.old-*`), and an
-// interrupted install can leave one behind with the same uuid as the real folder.
-const isInstallTemp = (name) => typeof name === 'string' && name.startsWith('.');
+// Live adds skip every dot name: the settings installer works in `.staging-*` and
+// `.old-*` folders, and the real name arrives 150 ms later. Startup discovery and
+// the restore scan use pickInstallDirs (install-dirs.js), which also accepts a
+// parked `.old-*` copy when it is the only copy of its uuid.
+const isInstallTemp = isDotName;
+
+/// The uuid in `dir`'s metadata.json, or null when it is missing or does not
+/// parse. No other validation: _readManifest does that before a load.
+function manifestUuid(dir) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([dir, 'metadata.json']));
+        const m = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+        return typeof m?.uuid === 'string' && m.uuid ? m.uuid : null;
+    } catch (e) {
+        return null;
+    }
+}
 
 /// The folders startup discovery loads from `root`: subdirectories with a
-/// metadata.json, in enumeration order, without dot-named ones. A missing root
-/// gives an empty list.
+/// metadata.json, in enumeration order, filtered by pickInstallDirs. A missing
+/// root gives an empty list.
 ///
-/// Without the dot-name rule, a leftover `.old-<uuid>` had the same root rank as
-/// the real folder, so whichever came LAST in filesystem order won: the old code
-/// could end up mounted, and the other copy's enable() still ran first.
+/// Without that filter, a leftover `.old-<uuid>` had the same root rank as the
+/// real folder, so whichever came LAST in filesystem order won: the old code could
+/// end up mounted, and the other copy's enable() still ran first.
 export function extensionDirsIn(root) {
     let en;
     try {
@@ -56,22 +70,24 @@ export function extensionDirsIn(root) {
     } catch (e) {
         return []; // root missing — fine
     }
-    const dirs = [];
+    const entries = [];
     try {
         let info;
         while ((info = en.next_file(null)) !== null) {
             if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            if (isInstallTemp(info.get_name())) continue;
-            const subdir = GLib.build_filenamev([root, info.get_name()]);
-            const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
-            if (Gio.File.new_for_path(manifestPath).query_exists(null)) dirs.push(subdir);
+            const name = info.get_name();
+            const manifestPath = GLib.build_filenamev([root, name, 'metadata.json']);
+            if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
+            // Only the uuid, to pair a parked copy with its real folder. A manifest
+            // that does not parse still loads (and fails) under its own name.
+            entries.push({ name, uuid: manifestUuid(GLib.build_filenamev([root, name])) });
         }
     } finally {
         try {
             en.close(null); // don't leak the dir fd
         } catch (e) {}
     }
-    return dirs;
+    return pickInstallDirs(entries).map((name) => GLib.build_filenamev([root, name]));
 }
 
 // Process-wide fault ledger (Stage 1 extension isolation). Shared across every
@@ -1809,21 +1825,14 @@ export class ExtensionHost {
         };
         const direct = check(GLib.build_filenamev([root, uuid]));
         if (direct) return direct;
-        let en = null;
+        // The same folders startup discovery would load, so a parked `.old-*` copy
+        // counts here only when it is the only copy of its uuid in this root.
         try {
-            en = Gio.File.new_for_path(root).enumerate_children(
-                'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = en.next_file(null))) {
-                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-                // The installer's parked `.old-*` copy still names this uuid.
-                if (isInstallTemp(info.get_name())) continue;
-                const hit = check(GLib.build_filenamev([root, info.get_name()]));
+            for (const d of extensionDirsIn(root)) {
+                const hit = check(d);
                 if (hit) return hit;
             }
-        } catch (e) { /* absent root */ } finally {
-            try { en?.close(null); } catch (e) { /* closed */ }
-        }
+        } catch (e) { /* unreadable root */ }
         return null;
     }
 }

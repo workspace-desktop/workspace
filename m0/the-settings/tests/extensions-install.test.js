@@ -167,9 +167,8 @@ const loop = new GLib.MainLoop(null, false);
         if (dotLeft.length === 0) print('ok   a replace leaves no .old-* or .staging-* folder');
         else { print(`FAIL replace left ${dotLeft.map((e) => e.path).join(', ')}`); fail = 1; }
 
-        // An interrupted install can leave them, with the same uuid as the real
-        // folder. The bar never loads a dot-named folder, so the extensions page
-        // must not list one either.
+        // An interrupted install can leave them next to the real folder, with the
+        // same uuid. The bar loads only the real folder, so the page lists only it.
         for (const leftover of ['.old-0f3c', '.staging-9b1e']) {
             const d = GLib.build_filenamev([userDir, leftover]);
             GLib.mkdir_with_parents(d, 0o700);
@@ -183,6 +182,23 @@ const loop = new GLib.MainLoop(null, false);
         const withDots = scanRoot(userDir, 'user', { keepDotNames: true }).filter((e) => e.uuid === manifest.uuid);
         if (withDots.length === 3) print('ok   keepDotNames still sees them (the archive scan)');
         else { print(`FAIL keepDotNames listed ${withDots.length}, want 3`); fail = 1; }
+
+        // Died between the two renames: the parked copy is the only one of its
+        // uuid. The bar loads it, so the page lists it. A lone staging copy may be
+        // half-copied: the bar skips it, and so does the page.
+        for (const [leftover, uuid] of [['.old-a1b2', 'orphan@example'], ['.staging-c3d4', 'half@example']]) {
+            const d = GLib.build_filenamev([userDir, leftover]);
+            GLib.mkdir_with_parents(d, 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([d, 'metadata.json']),
+                JSON.stringify({ uuid, name: 'Leftover', 'api-version': 1 }));
+        }
+        const all = scanRoot(userDir, 'user');
+        const orphan = all.filter((e) => e.uuid === 'orphan@example');
+        if (orphan.length === 1 && GLib.path_get_basename(orphan[0].path) === '.old-a1b2') {
+            print('ok   a lone .old-* copy is listed');
+        } else { print(`FAIL lone .old-*: listed ${JSON.stringify(orphan.map((e) => e.path))}`); fail = 1; }
+        if (!all.some((e) => e.uuid === 'half@example')) print('ok   a lone .staging-* copy is not listed');
+        else { print('FAIL a lone .staging-* copy is listed'); fail = 1; }
     } catch (e) {
         print(`FAIL unexpected: ${e.message}`); fail = 1;
     }

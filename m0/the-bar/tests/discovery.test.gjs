@@ -1,7 +1,9 @@
 // extensionDirsIn, the folder list startup discovery loads from an extension root.
-// A leftover `.old-<uuid>` from an interrupted install has the same uuid and the
-// same root rank as the real folder, so loading it could mount the old code. Dot
-// names, folders without a metadata.json and plain files must all stay out.
+// A leftover `.old-<uuid>` next to the real folder has the same uuid and root rank,
+// so loading it could mount the old code: it stays out. A `.old-*` that is the only
+// copy of its uuid is what an interrupted install leaves, and it loads. Every other
+// dot name (`.staging-*` may be half-copied), folders without a metadata.json and
+// plain files stay out.
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/discovery.test.gjs
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -30,12 +32,19 @@ ext('.old-0f3c', 'a@test'); // the parked copy placeInUserDir deletes last
 ext('.staging-9b1e', 'a@test'); // a copy that never got renamed into place
 ext('.hidden@test', 'hidden@test'); // any dot name, not only the installer's
 ext('b@test', 'b@test');
+ext('.old-77aa', 'solo@test'); // the only copy of solo@test: an interrupted install
+ext('.staging-5c01', 'stage@test'); // the only copy, but possibly half-copied
+ext('.old-2', 'twin@test'); // two parked copies, no real folder: the first by name
+ext('.old-1', 'twin@test');
 ext('no-manifest', null);
 GLib.file_set_contents(GLib.build_filenamev([root, 'loose.json']), '{}\n');
 
 const names = extensionDirsIn(root).map((d) => GLib.path_get_basename(d)).sort();
-check(JSON.stringify(names) === JSON.stringify(['a@test', 'b@test']),
-    `only the real extension folders are listed (got ${JSON.stringify(names)})`);
+check(JSON.stringify(names) === JSON.stringify(['.old-1', '.old-77aa', 'a@test', 'b@test']),
+    `real folders and lone parked copies are listed (got ${JSON.stringify(names)})`);
+check(!names.includes('.old-0f3c'), 'a parked copy next to its real folder is not');
+check(!names.includes('.staging-5c01') && !names.includes('.staging-9b1e'), 'a staging copy never is');
+check(!names.includes('.hidden@test'), 'another dot name never is');
 check(extensionDirsIn(root).every((d) => d.startsWith(`${root}/`)), 'paths are under the root');
 check(extensionDirsIn(GLib.build_filenamev([root, 'missing'])).length === 0, 'a missing root lists nothing');
 

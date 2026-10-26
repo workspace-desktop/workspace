@@ -11,6 +11,7 @@ import {
     page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
+import { pickInstallDirs } from '../../the-bar/install-dirs.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
@@ -128,10 +129,6 @@ function scanRoot(root, origin, { strict = false, keepDotNames = false } = {}) {
         let info;
         while ((info = en.next_file(null))) {
             if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-            // The bar never loads a dot-named folder (extensionDirsIn in
-            // the-bar/extensions.js). placeInUserDir's `.staging-*` and `.old-*`
-            // copies would otherwise show up as a second install of the same uuid.
-            if (!keepDotNames && info.get_name().startsWith('.')) continue;
             const path = GLib.build_filenamev([root, info.get_name()]);
             const manifest = readManifest(path);
             out.push({
@@ -142,6 +139,8 @@ function scanRoot(root, origin, { strict = false, keepDotNames = false } = {}) {
                 description: manifest?.description || (manifest ? '' : 'metadata.json is missing or invalid, so the bar skips this extension'),
                 version: manifest?.version || '',
                 broken: !manifest,
+                _dirName: info.get_name(),
+                _manifestUuid: manifest?.uuid ?? null,
             });
         }
     } catch (e) {
@@ -151,7 +150,14 @@ function scanRoot(root, origin, { strict = false, keepDotNames = false } = {}) {
     } finally {
         try { en?.close(null); } catch (e) { /* closed */ }
     }
-    return out;
+    // The same folders the bar loads (the-bar/install-dirs.js): a placeInUserDir
+    // `.old-*` copy shows only when it is the only copy of its uuid, and every other
+    // dot name, `.staging-*` included, never shows. The archive scan keeps them all.
+    const keep = keepDotNames ? null : new Set(pickInstallDirs(
+        out.map((e) => ({ name: e._dirName, uuid: e._manifestUuid }))));
+    return out
+        .filter((e) => !keep || keep.has(e._dirName))
+        .map(({ _dirName, _manifestUuid, ...e }) => e);
 }
 
 // Where each uuid is placed, from the live config (for the "where is it" note).
