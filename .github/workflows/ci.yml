@@ -407,6 +407,8 @@ jobs:
           $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -480,6 +482,7 @@ jobs:
         run: |
           $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
           $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
+          $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
