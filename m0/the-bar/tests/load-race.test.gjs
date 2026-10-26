@@ -24,6 +24,19 @@
 //    name is not a folder, so the extension left it
 //  - a replacement naming a different uuid in a manifest that fails validation
 //    is still a new identity: the old extension leaves the folder
+// One owner per folder, whatever path loads it:
+//  - a broken replacement repaired to name another uuid B (the hot-edit path)
+//    retires A before B mounts; edited back to A, B leaves and A returns
+//  - repaired to the same uuid, it is a plain hot reload
+//  - an in-place edit to a uuid that is mounted from a higher root leaves only
+//    that copy; from a lower root, the folder's copy takes over
+//  - two overlapping loads of one folder whose manifest changed in between: the
+//    later uuid takes the folder from the one that mounted first
+//  - a plain in-place uuid edit retires the old owner and cancels its monitor;
+//    a teardown never removes another uuid's folder mapping; deleting the
+//    folder unloads whatever is mounted from it
+//  - a load whose import lands after the folder started naming another uuid is
+//    discarded, whether that uuid mounted from it or failed to load
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -420,6 +433,231 @@ export function enable(ctx) {
     const owners = [...host._exts.entries()].filter(([, e]) => e.dir === idaDir).map(([u]) => u);
     check(JSON.stringify(owners) === JSON.stringify([IDB]),
         `once valid, only ${IDB} is mounted from the folder (got ${JSON.stringify(owners)})`);
+
+    // 11-15. One owner per folder, and one mounted instance per uuid, after every
+    //    step. `ownersOf(dir)` is every uuid mounted from `dir`; `visible(...)` is the
+    //    widget labels with those tags, across all slots.
+    const allLabels = () => {
+        const labels = [];
+        for (const slot of [slots.start, slots.center, slots.end])
+            for (let c = slot.get_first_child(); c; c = c.get_next_sibling()) labels.push(c.get_label());
+        return labels;
+    };
+    const visible = (...tags) => allLabels().filter((l) => tags.includes(l)).sort();
+    const ownersOf = (dir) => [...host._exts.entries()].filter(([, e]) => e.dir === dir).map(([u]) => u).sort();
+    const invariants = (step) => {
+        const seen = new Map();
+        let ok = true;
+        for (const [u, e] of host._exts) {
+            if (seen.has(e.dir) || host._byDir.get(e.dir) !== u) ok = false;
+            seen.set(e.dir, u);
+        }
+        for (const [d, u] of host._byDir) if (host._exts.get(u)?.dir !== d) ok = false;
+        check(ok, `${step}: one owner per folder, and _byDir matches the mounted entries`);
+        check(allLabels().length === host._exts.size,
+            `${step}: every mounted instance shows one widget (${allLabels().length} widgets, ${host._exts.size} mounted)`);
+    };
+    // A settings-style replace with `files` as the new folder's content.
+    const replaceWith = async (dir, tag, files) => {
+        const st = `${userRoot}/.staging-${tag}`;
+        GLib.mkdir_with_parents(st, 0o755);
+        for (const [name, text] of Object.entries(files)) GLib.file_set_contents(`${st}/${name}`, text);
+        await wait(200);
+        GLib.rename(dir, `${userRoot}/.old-${tag}`);
+        GLib.rename(st, dir);
+        Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-${tag}`], Gio.SubprocessFlags.NONE).wait(null);
+        await wait(600);
+    };
+    const manifestOf = (uuid) => JSON.stringify({ uuid, name: 'Load race', position: 'end', 'api-version': 1 });
+    const labelJs = (tag) => `export function enable(ctx) { return new ctx.Gtk.Label({ label: '${tag}' }); }\n`;
+    const BROKEN = '{ "uuid": "repair-a@test", "name": \n';
+
+    // 11. Sol's sequence. A is mounted; a replace brings the folder back with a
+    //     malformed metadata.json (A stays, its folder watched); the manifest is
+    //     then repaired but names B. The folder monitor's hot-edit path must retire
+    //     A before B mounts.
+    const RA = 'repair-a@test';
+    const RB = 'repair-b@test';
+    const repDir = `${userRoot}/${RA}`;
+    writeExt(repDir, 'A1', 0, { uuid: RA });
+    await host._loadExtension(repDir);
+    await wait(400);
+    check(JSON.stringify(ownersOf(repDir)) === JSON.stringify([RA]) && JSON.stringify(visible('A1', 'B1')) === '["A1"]',
+        `${RA} is mounted (owners ${JSON.stringify(ownersOf(repDir))}, widgets ${JSON.stringify(visible('A1', 'B1'))})`);
+    await replaceWith(repDir, 'r1', { 'metadata.json': BROKEN, 'extension.js': labelJs('B1') });
+    check(JSON.stringify(ownersOf(repDir)) === JSON.stringify([RA]) && JSON.stringify(visible('A1', 'B1')) === '["A1"]',
+        `the broken replacement keeps A (owners ${JSON.stringify(ownersOf(repDir))}, widgets ${JSON.stringify(visible('A1', 'B1'))})`);
+    invariants('11 broken');
+    GLib.file_set_contents(`${repDir}/metadata.json`, manifestOf(RB));
+    await wait(600);
+    check(JSON.stringify(ownersOf(repDir)) === JSON.stringify([RB]),
+        `repaired to name B, only B owns the folder (owners ${JSON.stringify(ownersOf(repDir))})`);
+    check(JSON.stringify(visible('A1', 'B1')) === '["B1"]' && !host._exts.has(RA),
+        `only B's widget shows (widgets ${JSON.stringify(visible('A1', 'B1'))})`);
+    invariants('11 repaired to B');
+
+    // 12. Edited back to A: B leaves, A returns from the folder.
+    GLib.file_set_contents(`${repDir}/extension.js`, labelJs('A2'));
+    GLib.file_set_contents(`${repDir}/metadata.json`, manifestOf(RA));
+    await wait(600);
+    check(JSON.stringify(ownersOf(repDir)) === JSON.stringify([RA]) && !host._exts.has(RB),
+        `edited back to A, only A owns the folder (owners ${JSON.stringify(ownersOf(repDir))})`);
+    check(JSON.stringify(visible('A1', 'A2', 'B1')) === '["A2"]',
+        `only A's new widget shows (widgets ${JSON.stringify(visible('A1', 'A2', 'B1'))})`);
+    invariants('12 back to A');
+
+    // 13. Repaired to the SAME uuid: a plain hot reload of A.
+    const SA = 'same@test';
+    const sameDir = `${userRoot}/${SA}`;
+    writeExt(sameDir, 'SA1', 0, { uuid: SA });
+    await host._loadExtension(sameDir);
+    await wait(400);
+    await replaceWith(sameDir, 's1', { 'metadata.json': '{ broken', 'extension.js': labelJs('SA2') });
+    check(JSON.stringify(visible('SA1', 'SA2')) === '["SA1"]', 'the broken replacement keeps the same uuid mounted');
+    GLib.file_set_contents(`${sameDir}/metadata.json`, manifestOf(SA));
+    await wait(600);
+    check(JSON.stringify(ownersOf(sameDir)) === JSON.stringify([SA]) && JSON.stringify(visible('SA1', 'SA2')) === '["SA2"]',
+        `repaired to the same uuid, it hot-reloads (owners ${JSON.stringify(ownersOf(sameDir))}, widgets ${JSON.stringify(visible('SA1', 'SA2'))})`);
+    invariants('13 same uuid');
+
+    // 14. In-place uuid edit to B while B is mounted from a HIGHER root (the user
+    //     root, over this folder in the extra root): A leaves, B stays where it
+    //     is, and nothing is mounted from the edited folder.
+    const LA = 'low-a@test';
+    const HB = 'high-b@test';
+    const laDir = `${extraRoot}/${LA}`;
+    const hbDir = `${userRoot}/${HB}`;
+    writeExt(laDir, 'LA1', 0, { uuid: LA });
+    writeExt(hbDir, 'HB-USER', 0, { uuid: HB });
+    await host._loadExtension(laDir);
+    await host._loadExtension(hbDir);
+    await wait(400);
+    GLib.file_set_contents(`${laDir}/extension.js`, labelJs('HB-EXTRA'));
+    GLib.file_set_contents(`${laDir}/metadata.json`, manifestOf(HB));
+    await wait(600);
+    check(!host._exts.has(LA) && host._exts.get(HB)?.dir === hbDir && ownersOf(laDir).length === 0,
+        `B from the higher root stays, A left (B at ${host._exts.get(HB)?.dir}, folder owners ${JSON.stringify(ownersOf(laDir))})`);
+    check(JSON.stringify(visible('LA1', 'HB-USER', 'HB-EXTRA')) === '["HB-USER"]',
+        `only the higher copy's widget shows (widgets ${JSON.stringify(visible('LA1', 'HB-USER', 'HB-EXTRA'))})`);
+    invariants('14 higher B');
+
+    // 15. In-place uuid edit to B while B is mounted from a LOWER root: A leaves
+    //     and the folder's copy of B, in the higher root, takes over.
+    const A2 = 'a2@test';
+    const LB = 'low-b@test';
+    const a2Dir = `${userRoot}/${A2}`;
+    const lbDir = `${extraRoot}/${LB}`;
+    writeExt(a2Dir, 'A2-1', 0, { uuid: A2 });
+    writeExt(lbDir, 'LB-EXTRA', 0, { uuid: LB });
+    await host._loadExtension(a2Dir);
+    await host._loadExtension(lbDir);
+    await wait(400);
+    GLib.file_set_contents(`${a2Dir}/extension.js`, labelJs('LB-USER'));
+    GLib.file_set_contents(`${a2Dir}/metadata.json`, manifestOf(LB));
+    await wait(600);
+    check(!host._exts.has(A2) && host._exts.get(LB)?.dir === a2Dir && JSON.stringify(ownersOf(a2Dir)) === JSON.stringify([LB]),
+        `the folder's B takes over from the lower root (B at ${host._exts.get(LB)?.dir}, owners ${JSON.stringify(ownersOf(a2Dir))})`);
+    check(JSON.stringify(visible('A2-1', 'LB-EXTRA', 'LB-USER')) === '["LB-USER"]',
+        `only one B widget shows (widgets ${JSON.stringify(visible('A2-1', 'LB-EXTRA', 'LB-USER'))})`);
+    invariants('15 lower B');
+
+    // 16. The owner changes while an import runs. X's load reads the manifest and
+    //     starts a 400 ms import; the manifest then names Y and Y's load starts.
+    //     X mounts first (nothing owned the folder when it started); when Y's
+    //     import lands, the folder names Y, so Y retires X at mount time.
+    const RX = 'race-x@test';
+    const RY = 'race-y@test';
+    const xyDir = `${extraRoot}/race-xy`;
+    writeExt(xyDir, 'R16', 400, { uuid: RX });
+    const loadX = host._loadExtension(xyDir);
+    GLib.file_set_contents(`${xyDir}/metadata.json`, manifestOf(RY));
+    const loadY = host._loadExtension(xyDir);
+    await Promise.all([loadX, loadY]);
+    check(JSON.stringify(ownersOf(xyDir)) === JSON.stringify([RY]) && !host._exts.has(RX),
+        `the later uuid owns the folder (owners ${JSON.stringify(ownersOf(xyDir))})`);
+    check(JSON.stringify(visible('R16')) === '["R16"]', `one widget for the folder (widgets ${JSON.stringify(visible('R16'))})`);
+    invariants('16 overlapping loads');
+
+    // 17. DeepSeek's in-place repro: A is mounted; its metadata.json is edited in
+    //     place to name B. Only B owns the folder, and A's folder monitor is
+    //     cancelled, so nothing reloads the folder for A any more.
+    const PA = 'repro-a@test';
+    const PB = 'repro-b@test';
+    const reproDir = `${userRoot}/${PA}`;
+    writeExt(reproDir, 'A', 0, { uuid: PA });
+    await host._loadExtension(reproDir);
+    await wait(400);
+    const aMonitor = host._exts.get(PA)?.monitor;
+    GLib.file_set_contents(`${reproDir}/extension.js`, labelJs('B'));
+    GLib.file_set_contents(`${reproDir}/metadata.json`, manifestOf(PB));
+    await wait(600);
+    check(JSON.stringify(ownersOf(reproDir)) === JSON.stringify([PB]) && host._byDir.get(reproDir) === PB,
+        `an in-place uuid edit leaves one owner (owners ${JSON.stringify(ownersOf(reproDir))}, _byDir ${host._byDir.get(reproDir)})`);
+    check(JSON.stringify(visible('A', 'B')) === '["B"]', `only B's widget shows (widgets ${JSON.stringify(visible('A', 'B'))})`);
+    check(aMonitor?.is_cancelled() && host._exts.get(PB)?.monitor !== aMonitor && !host._exts.get(PB).monitor.is_cancelled(),
+        'A\'s folder monitor is cancelled; B watches the folder with its own');
+    invariants('17 in-place edit');
+
+    //     A teardown never removes another uuid's mapping. A stray entry that
+    //     still claims the folder (the shape the bug left behind) is torn down;
+    //     B keeps the folder.
+    const ghost = new Gtk.Label({ label: 'GHOST' });
+    slots.end.append(ghost);
+    host._exts.set('ghost@test', {
+        dir: reproDir, manifest: { position: 'end' }, mod: {}, ctx: { _dispose() {} },
+        widget: ghost, mountedSlot: 'end', monitor: null, debounce: 0,
+    });
+    host._teardown('ghost@test', false);
+    check(host._byDir.get(reproDir) === PB, 'tearing down another entry for the folder keeps B\'s mapping');
+    invariants('17 stray teardown');
+
+    //     Deleting the folder unloads what is mounted from it.
+    Gio.Subprocess.new(['rm', '-rf', '--', reproDir], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    check(!host._exts.has(PB) && !host._exts.has(PA) && ownersOf(reproDir).length === 0 && !host._byDir.has(reproDir),
+        `deleting the folder unloads its owner (owners ${JSON.stringify(ownersOf(reproDir))})`);
+    invariants('17 deleted');
+
+    // 18. A's import is slow; while it runs the folder is edited to name B and
+    //     B's load mounts first. A's late import must not take the folder back.
+    const LA18 = 'late-a@test';
+    const LB18 = 'late-b@test';
+    const lateDir = `${extraRoot}/late-ab`;
+    writeExt(lateDir, 'LATE-A', 400, { uuid: LA18 });
+    const lateA = host._loadExtension(lateDir);
+    await wait(100); // A's import has read its extension.js by now
+    writeExt(lateDir, 'LATE-B', 0, { uuid: LB18 });
+    await host._loadExtension(lateDir);
+    await lateA;
+    check(JSON.stringify(ownersOf(lateDir)) === JSON.stringify([LB18]) && !host._exts.has(LA18),
+        `a late import of A leaves B the owner (owners ${JSON.stringify(ownersOf(lateDir))})`);
+    check(JSON.stringify(visible('LATE-A', 'LATE-B')) === '["LATE-B"]' && globalThis.__wsRace.cleaned.includes('LATE-A'),
+        `A's fresh instance was dropped (widgets ${JSON.stringify(visible('LATE-A', 'LATE-B'))})`);
+    invariants('18 late import, B mounted');
+
+    //     A folder event for a uuid that is mounted from another folder is not
+    //     that uuid's to act on: a reconcile for B from a folder without its
+    //     extension.js must not unload the B mounted from lateDir.
+    host._reconcile(LB18, `${extraRoot}/not-late-b`);
+    check(host._exts.get(LB18)?.dir === lateDir, `a stray folder event leaves B mounted (at ${host._exts.get(LB18)?.dir})`);
+
+    // 19. The same, but B's manifest fails validation, so nothing owns the folder
+    //     when A's import lands. The folder names B, so A is still discarded.
+    const LA19 = 'late2-a@test';
+    const LB19 = 'late2-b@test';
+    const late2Dir = `${extraRoot}/late2-ab`;
+    writeExt(late2Dir, 'LATE2-A', 400, { uuid: LA19 });
+    const late2A = host._loadExtension(late2Dir);
+    await wait(100);
+    GLib.file_set_contents(`${late2Dir}/metadata.json`, JSON.stringify({
+        uuid: LB19, name: 'Load race', position: 'end', 'api-version': 99,
+    }));
+    await host._loadExtension(late2Dir).catch(() => { /* rejected on purpose */ });
+    await late2A;
+    check(ownersOf(late2Dir).length === 0 && !host._exts.has(LA19) && !host._exts.has(LB19),
+        `a late import of A is dropped when the folder names B, even unowned (owners ${JSON.stringify(ownersOf(late2Dir))})`);
+    check(visible('LATE2-A').length === 0, 'A never shows');
+    invariants('19 late import, B rejected');
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

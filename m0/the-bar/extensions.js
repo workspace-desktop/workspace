@@ -732,6 +732,15 @@ export class ExtensionHost {
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
 
     async _loadExtension(dir) {
+        // One owner per folder. Every load passes here (discovery, a hot edit or
+        // reconcile, the root settle, a restore, a re-enable), so this is where a
+        // folder that now names another uuid stops belonging to the extension
+        // mounted from it: an in-place uuid edit, or a parked folder that came back
+        // with another extension. The uuid as written counts (manifestUuid), even
+        // if the rest of the manifest fails validation and the load below throws.
+        // While no uuid can be read, the mounted one stays: a broken edit.
+        const onDisk = manifestUuid(dir);
+        if (onDisk !== null) this._retireOtherOwner(dir, onDisk);
         try {
             await this._loadExtensionInner(dir);
         } catch (e) {
@@ -886,6 +895,22 @@ export class ExtensionHost {
             log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: ${current.dir} outranks it`);
             return;
         }
+
+        // The folder as of now, not as of the manifest read before the import:
+        // its metadata.json can name another uuid by now (an edit, a replace), and
+        // another load can have mounted from it meanwhile. A folder that names
+        // another uuid makes this load stale, whoever owns the folder or not:
+        // drop the fresh instance and touch nothing (the load for that uuid, or
+        // the next event, settles the folder). While the folder still names this
+        // uuid, or no uuid can be read, this uuid takes it and any other owner
+        // leaves first.
+        const nowOnDisk = manifestUuid(dir);
+        if (nowOnDisk !== null && nowOnDisk !== uuid) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: the folder now names ${nowOnDisk}`);
+            return;
+        }
+        this._retireOtherOwner(dir, uuid);
 
         // New instance built clean — NOW retire the old + mount the new. Reuse the dir
         // monitor ONLY for a same-dir reload; an override from a different dir (USER
@@ -1300,7 +1325,8 @@ export class ExtensionHost {
         if (e.debounce) GLib.source_remove(e.debounce);
         if (!keepMonitor && e.monitor) e.monitor.cancel();
         this._exts.delete(uuid);
-        this._byDir.delete(e.dir);
+        // Only our own mapping: another uuid that owns the folder now keeps its.
+        if (this._byDir.get(e.dir) === uuid) this._byDir.delete(e.dir);
         this._notifyContentChanged();
     }
 
@@ -1778,23 +1804,14 @@ export class ExtensionHost {
                 }
                 return GLib.SOURCE_REMOVE;
             }
-            // A parked folder's name now holds a different extension: the old
-            // one left, so unload it before the new one loads under that name.
-            // Identity is the uuid as written, read leniently (manifestUuid): a
-            // different uuid is a different extension even when the rest of its
-            // manifest fails validation, or the old one would stay mapped to a
-            // folder that is no longer its own. Only a manifest without a uuid
-            // to read (bad JSON, none given) is a broken edit: the last-good
-            // instance stays mounted, the load below rejects the copy, and
-            // _rewatchParked watches the folder again, so fixing metadata.json
-            // reloads it like any hot edit.
-            if (parked) {
-                const next = manifestUuid(dir);
-                if (next === null) {
-                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no uuid to read in metadata.json`);
-                } else if (next !== parked) {
-                    this._unloadByDir(dir);
-                }
+            // If the name now holds a different extension, _loadExtension retires
+            // the parked one first (see there). A manifest without a uuid to read
+            // (bad JSON, none given) is a broken edit: the last-good instance
+            // stays mounted, the load rejects the copy, and _rewatchParked
+            // watches the folder again, so fixing metadata.json reloads it like
+            // any hot edit.
+            if (parked && manifestUuid(dir) === null) {
+                log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no uuid to read in metadata.json`);
             }
             this._loadExtension(dir)
                 .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
@@ -1833,6 +1850,11 @@ export class ExtensionHost {
     // Decide add/reload/remove from "does the entry file exist NOW?" — robust to
     // whichever raw event fired.
     _reconcile(uuid, dir) {
+        // An event from a folder this uuid is no longer mounted from (it moved to
+        // another folder, or another uuid took this one): not ours to act on. The
+        // folder's real owner has its own monitor.
+        const mounted = this._exts.get(uuid);
+        if (mounted && mounted.dir !== dir) return;
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         if (!Gio.File.new_for_path(jsPath).query_exists(null)) {
             this._teardown(uuid, /*keepMonitor=*/ false);
@@ -1858,6 +1880,27 @@ export class ExtensionHost {
             (d) => typeof d === 'string' && (d === root || d.startsWith(prefix))
         );
         for (const dir of new Set(dirs)) this._unloadByDir(dir);
+    }
+
+    /// `dir` now holds `keepUuid`. If another uuid is mounted from it, that one
+    /// leaves like a removed folder: teardown (which cancels its folder monitor),
+    /// its _knownDirs and _names entries for `dir`, and the restore of its next
+    /// copy from another root. `keepUuid`'s own entries stay, so the load that
+    /// follows keeps what it recorded. Returns whether an owner was retired.
+    _retireOtherOwner(dir, keepUuid) {
+        const owner = this._byDir.get(dir);
+        if (owner === undefined || owner === keepUuid) return false;
+        log(`[bar/host] ${dir} now holds ${keepUuid}, not ${owner}: unloading ${owner}`);
+        if (this._exts.get(owner)?.dir === dir) this._teardown(owner, /*keepMonitor=*/ false);
+        else this._byDir.delete(dir); // a mapping with no matching entry
+        for (const [u, d] of this._knownDirs) {
+            if (d === dir && u !== keepUuid) {
+                this._knownDirs.delete(u);
+                this._names.delete(u);
+            }
+        }
+        this._restoreBuiltin(owner, dir).catch((e) => logError(e, `[bar/host] restore of ${owner} failed`));
+        return true;
     }
 
     _unloadByDir(dir) {
