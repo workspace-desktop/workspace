@@ -13,7 +13,9 @@
 //    new copy still hot-reloads
 //  - a folder renamed to another dot name, with nothing coming back, falls back
 //    to the lower-ranked copy; renamed back, the user copy returns
-//  - a folder parked as `.old-*` with nothing coming back stays mounted from there
+//  - a folder parked as `.old-*` with nothing coming back is unloaded and then
+//    re-imported from `.old-*` by the restore, ahead of the lower root
+//  - a mounted lone `.old-*` renamed to another dot name is a plain removal
 //  - a replacement with a broken metadata.json keeps the last-good instance
 //    mounted and watched, so fixing the file reloads it; a replacement with a
 //    valid but different uuid still swaps identities
@@ -236,11 +238,28 @@ export function enable(ctx) {
         `renamed back, the user copy returns (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
 
     // 6. The installer died after parking the live folder: only `.old-*` is left.
-    //    It is the only copy of its uuid in the user root, so it keeps the extension.
+    //    The settle finds nothing at the name and unloads; the restore then picks
+    //    `.old-*`, the only copy of its uuid in the user root, over the lower root
+    //    and imports it again from there.
     GLib.rename(swapDir, `${userRoot}/.old-c9d0`);
     await wait(600);
     check(host._exts.get(SWAP)?.dir === `${userRoot}/.old-c9d0` && shownStart() === 'SWAP3',
-        `a lone parked copy stays mounted (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
+        `a lone parked copy is re-imported from .old-* by the restore (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
+
+    // 6b. That mounted `.old-*` copy is renamed again. A dot name never settles,
+    //     so it must not be parked: the rename is a removal and the restore runs.
+    //     To another `.old-*` name it is still the only copy and comes back from
+    //     there; to any other dot name it no longer counts and the lower root wins.
+    GLib.rename(`${userRoot}/.old-c9d0`, `${userRoot}/.old-c9d1`);
+    await wait(600);
+    check(host._exts.get(SWAP)?.dir === `${userRoot}/.old-c9d1` && !host._byDir.has(`${userRoot}/.old-c9d0`),
+        `a mounted .old-* renamed to .old-* reloads from the new name (got ${host._exts.get(SWAP)?.dir})`);
+    check(host._exts.get(SWAP)?.monitor && !host._exts.get(SWAP).monitor.is_cancelled(),
+        'and is watched there');
+    GLib.rename(`${userRoot}/.old-c9d1`, `${userRoot}/.off-c9d1`);
+    await wait(600);
+    check(host._exts.get(SWAP)?.dir === swapExtra && shownStart() === 'SWAP-EXTRA',
+        `renamed to another dot name it falls back to the lower root (got ${host._exts.get(SWAP)?.dir}, ${shownStart()})`);
 
     // 7. A replacement whose metadata.json is broken is a broken edit, not a new
     //    identity: the working copy stays, never empties its slot, never yields to

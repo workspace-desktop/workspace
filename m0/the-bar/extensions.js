@@ -1529,10 +1529,14 @@ export class ExtensionHost {
             //
             // Any other rename is the old name leaving and the new name arriving.
             // _scheduleRootAdd skips dot names, so `.staging-*` and `.old-*` never
-            // load live.
+            // load live. That includes a lone `.old-*` copy that is mounted itself
+            // (from startup or a restore): it cannot be parked, because the settle
+            // never runs for a dot name, so its rename is a plain removal and the
+            // restore picks what counts now.
             if (event === E.RENAMED) {
                 const to = other && other.get_path();
-                if (to && isInstallTemp(GLib.path_get_basename(to)) && this._byDir.has(dir)) {
+                if (to && isInstallTemp(GLib.path_get_basename(to)) && this._byDir.has(dir)
+                    && !isInstallTemp(GLib.path_get_basename(dir))) {
                     this._parkLoaded(dir);
                     this._scheduleRootAdd(dir);
                     return;
