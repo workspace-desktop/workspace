@@ -89,13 +89,15 @@ let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
 let workspaces = null;
 
-// The overlay windows, home first: one per screen, kept while the tool is hidden and
-// used again by the next opening. Built again only when the screens or GTK's
-// monitors change (ensureOverlays). Opening the tool then maps windows that already
-// exist instead of setting up a renderer per screen each time.
+// The overlay windows, home first: one per screen while the tool is open. Only the
+// home overlay, which carries the pill, stays alive while the tool is hidden, as
+// develop's one window did: each window keeps a renderer and its surface buffers,
+// and the tool sits idle most of the session (VM: ~30 MB for two extra screens on
+// llvmpipe). The others are destroyed once their empty closing frame has painted,
+// and built again by the next opening (ensureOverlays).
 let overlays = [];
 let overlaysLayered = false; // whether `overlays` are layer surfaces
-let pill = null; // { modes, windowRow, hint, snap }, on the home overlay
+let pill = null; // { modes, windowRow, hint, snap, win }, on the home overlay
 let closing = 0; // overlays still painting their empty last frame before they unmap
 let reopenWanted = false; // a show() that came while the last close was unmapping
 
@@ -382,7 +384,8 @@ function hide() {
             s.freezePath = null;
         }
     }
-    for (const ov of overlays) {
+    // A copy: closing an overlay that never mapped destroys it at once.
+    for (const ov of [...overlays]) {
         ov.current = null;
         closeOverlay(ov);
     }
@@ -404,6 +407,7 @@ function hide() {
  * frame, so the closing frame is nearly so: content hidden, background clear, 1%
  * opacity. It is invisible. The first paint after the change can be a frame that was
  * already under way, so the window asks for one more and unmaps after that one.
+ * Only then is a non-home overlay destroyed (finishClose).
  */
 function closeOverlay(ov) {
     if (ov.closing) return;
@@ -414,8 +418,9 @@ function closeOverlay(ov) {
     ov.win.set_sensitive(false);
     const clock = ov.win.get_mapped() ? ov.win.get_frame_clock() : null;
     if (!clock) {
-        // Never painted (closed before it mapped): nothing to wait for.
+        // Never painted (closed before it mapped): no frame holds a texture.
         ov.win.set_visible(false);
+        if (!ov.home) destroyOverlay(ov);
         return;
     }
     closing += 1;
@@ -424,26 +429,35 @@ function closeOverlay(ov) {
     ov.closing = c;
     c.handler = clock.connect('after-paint', () => {
         // GTK paints only when asked, so the second frame has to be asked for.
-        if (++paints >= 2) finishClose(ov);
+        if (++paints >= 2) finishClose(ov, true);
         else ov.win.queue_draw();
     });
-    // Frames can stop coming (a screen that went away): do not wait for ever.
+    // Frames can stop coming (a screen that went away, one that is off): do not
+    // wait for ever. Unmapped then, but kept, since its last frame may still hold
+    // the texture.
     c.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
         c.timer = 0;
-        finishClose(ov);
+        finishClose(ov, false);
         return GLib.SOURCE_REMOVE;
     });
     ov.win.set_opacity(0.01);
     ov.win.queue_draw();
 }
 
-function finishClose(ov) {
+/**
+ * `released`: the empty frame is known to have painted, so no texture is left on
+ * the window. A non-home overlay is destroyed then: one destroyed before that keeps
+ * its last frame's texture for good. An overlay whose close timed out stays, hidden,
+ * and the next opening uses it again.
+ */
+function finishClose(ov, released) {
     const c = ov.closing;
     if (!c) return;
     ov.closing = null;
     if (c.handler) c.clock.disconnect(c.handler);
     if (c.timer) GLib.source_remove(c.timer);
     ov.win.set_visible(false);
+    if (!ov.home && released) destroyOverlay(ov);
     closing -= 1;
     if (closing === 0 && reopenWanted) {
         reopenWanted = false;
@@ -718,9 +732,11 @@ function onKey(keyval) {
 
 /**
  * Make sure `overlays` fits the screens of this opening: one per capturable screen
- * GTK has a monitor for, pinned to it, home first. Kept from the last opening when
- * nothing changed. Otherwise built again; the old windows are hidden, and their last
- * painted frame is the empty closing one, so destroying them strands no texture.
+ * GTK has a monitor for, pinned to it, home first. What is left from the last opening
+ * (the home overlay, and any other whose close timed out) is used again where it
+ * still fits; the rest is built. Leftovers that no longer fit, a screen that is gone
+ * or a home that moved, are destroyed: they are hidden, and their last painted frame
+ * is normally the empty closing one.
  */
 function ensureOverlays() {
     let layered = false;
@@ -734,26 +750,28 @@ function ensureOverlays() {
     // not load, or there is no layer-shell): one overlay where the Core puts it, the
     // primary, as before.
     if (!plans.length) plans = [{ target: homeTarget(targets), monitor: null, home: true }];
-    const same =
-        overlaysLayered === layered &&
-        overlays.length === plans.length &&
-        plans.every((p, i) =>
-            overlays[i].connector === (p.target?.name ?? null) &&
-            overlays[i].monitor === p.monitor &&
-            overlays[i].home === p.home);
-    if (same) return;
-    destroyOverlays();
+    if (overlaysLayered !== layered) destroyOverlays();
     overlaysLayered = layered;
-    for (const p of plans) overlays.push(makeOverlay(p.target, p.monitor, p.home, layered));
+    const left = [...overlays];
+    const reuse = (p) => {
+        const i = left.findIndex((ov) =>
+            ov.connector === (p.target?.name ?? null) && ov.monitor === p.monitor && ov.home === p.home);
+        return i < 0 ? null : left.splice(i, 1)[0];
+    };
+    const next = plans.map((p) => reuse(p) ?? makeOverlay(p.target, p.monitor, p.home, layered));
+    for (const ov of left) destroyOverlay(ov);
+    overlays = next;
+}
+
+function destroyOverlay(ov) {
+    ov.picture.set_paintable(null);
+    ov.win.destroy();
+    overlays = overlays.filter((o) => o !== ov);
+    if (pill?.win === ov.win) pill = null;
 }
 
 function destroyOverlays() {
-    for (const ov of overlays) {
-        ov.picture.set_paintable(null);
-        ov.win.destroy();
-    }
-    overlays = [];
-    pill = null;
+    for (const ov of [...overlays]) destroyOverlay(ov);
 }
 
 /**
@@ -839,7 +857,10 @@ function makeOverlay(target, monitor, home, layered) {
     badgeName.add_css_class('identify-name');
     badge.append(badgeName);
     root.add_overlay(badge);
-    if (home) root.add_overlay(buildPill());
+    if (home) {
+        root.add_overlay(buildPill());
+        pill.win = win;
+    }
     win.set_child(root);
     Object.assign(ov, { win, root, picture, veil, canvas, rubber, frame, badge, badgeNumber, badgeName });
 
