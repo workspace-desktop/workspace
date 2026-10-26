@@ -1752,31 +1752,47 @@ export class ExtensionHost {
         if (prev) GLib.source_remove(prev);
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
             this._pendingRootAdds.delete(dir);
-            const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
-            if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
-                // A parked folder's name now holds a different extension: the old
-                // one left, so unload it before the new one loads under that name.
-                // Only a manifest that validates counts as a different identity. A
-                // broken one (bad JSON, no uuid) is a broken edit: the last-good
-                // instance stays mounted, the load below rejects the copy, and
-                // _rewatchParked watches the folder again, so fixing metadata.json
-                // reloads it like any hot edit.
-                const parkedUuid = this._byDir.get(dir);
-                if (parkedUuid) {
-                    let next = null;
-                    try {
-                        next = this._readManifest(dir).uuid;
-                    } catch (e) {
-                        log(`[bar/host] keeping ${parkedUuid} mounted: the folder that replaced it at ${dir} has no valid manifest (${e.message})`);
-                    }
-                    if (next !== null && next !== parkedUuid) this._unloadByDir(dir);
-                }
-                this._loadExtension(dir)
-                    .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
-                    .finally(() => this._rewatchParked(dir));
-            } else if (this._byDir.has(dir)) {
-                this._unloadByDir(dir);
+            const parked = this._byDir.get(dir);
+            // Gone means no directory at the name: nothing there, a regular file, or
+            // a symlink that does not lead to a directory. IS_DIR follows symlinks,
+            // as discovery's enumeration does; the load below still runs the trust
+            // gate on whatever the name resolves to.
+            if (!GLib.file_test(dir, GLib.FileTest.IS_DIR)) {
+                if (parked) this._unloadByDir(dir);
+                return GLib.SOURCE_REMOVE;
             }
+            const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
+            if (!Gio.File.new_for_path(manifestPath).query_exists(null)) {
+                // The folder is back without a manifest yet (a copy in progress, a
+                // staging folder without one, a hand edit). Like a broken manifest
+                // below: keep the last-good instance and watch the folder, so the
+                // manifest's arrival reloads it. A new folder without one waits for
+                // its own events.
+                if (parked) {
+                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no metadata.json yet`);
+                    this._rewatchParked(dir);
+                }
+                return GLib.SOURCE_REMOVE;
+            }
+            // A parked folder's name now holds a different extension: the old
+            // one left, so unload it before the new one loads under that name.
+            // Only a manifest that validates counts as a different identity. A
+            // broken one (bad JSON, no uuid) is a broken edit: the last-good
+            // instance stays mounted, the load below rejects the copy, and
+            // _rewatchParked watches the folder again, so fixing metadata.json
+            // reloads it like any hot edit.
+            if (parked) {
+                let next = null;
+                try {
+                    next = this._readManifest(dir).uuid;
+                } catch (e) {
+                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no valid manifest (${e.message})`);
+                }
+                if (next !== null && next !== parked) this._unloadByDir(dir);
+            }
+            this._loadExtension(dir)
+                .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
+                .finally(() => this._rewatchParked(dir));
             return GLib.SOURCE_REMOVE;
         });
         this._pendingRootAdds.set(dir, id);

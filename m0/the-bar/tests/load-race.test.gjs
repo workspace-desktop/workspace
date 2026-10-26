@@ -17,6 +17,9 @@
 //  - a replacement with a broken metadata.json keeps the last-good instance
 //    mounted and watched, so fixing the file reloads it; a replacement with a
 //    valid but different uuid still swaps identities
+//  - a replacement folder with no metadata.json at all is the same broken edit:
+//    the instance stays until a valid manifest arrives; a regular file at the
+//    name is not a folder, so the extension left it
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -300,6 +303,63 @@ export function enable(ctx) {
         `a valid different uuid takes the folder (got ${host._exts.get(OTHER)?.dir}, ${host._byDir.get(keepDir)})`);
     check(host._exts.get(KEEP)?.dir !== keepDir && globalThis.__wsRace.cleaned.includes('KEEP2'),
         `the old identity left the folder (now ${host._exts.get(KEEP)?.dir ?? 'unloaded'})`);
+
+    // 9. The folder comes back without a metadata.json (a copy in progress, a
+    //    staging folder without one). It exists, so the extension did not leave:
+    //    keep the instance and watch the folder until a manifest arrives.
+    const BARE = 'bare@test';
+    const bareDir = `${userRoot}/${BARE}`;
+    writeExt(bareDir, 'BARE1', 0, { uuid: BARE });
+    writeExt(`${extraRoot}/${BARE}`, 'BARE-EXTRA', 0, { uuid: BARE });
+    host.applyPlacement([{ uuid: UUID, slot: 'end' }, { uuid: SWAP, slot: 'start' },
+        { uuid: KEEP, slot: 'center' }, { uuid: OTHER, slot: 'center' }, { uuid: BARE, slot: 'end' }]);
+    await host._loadExtension(bareDir);
+    await wait(400); // writing the folder into the watched root also reloads it once
+    const bareNow = () => {
+        const e = host._exts.get(BARE);
+        return e ? `${GLib.path_get_basename(e.dir)}|${e.widget.get_label()}|${e.widget.get_parent() ? 'in-slot' : 'detached'}` : 'unloaded';
+    };
+    check(bareNow() === `${BARE}|BARE1|in-slot`, `${BARE} is mounted (got ${bareNow()})`);
+    const bareBefore = host._exts.get(BARE);
+    const bareStaging = `${userRoot}/.staging-0f0f`;
+    GLib.mkdir_with_parents(bareStaging, 0o755);
+    GLib.file_set_contents(`${bareStaging}/extension.js`,
+        "export function enable(ctx) { return new ctx.Gtk.Label({ label: 'BARE2' }); }\n");
+    await wait(200);
+    const bareSamples = new Set();
+    const bareSampler = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5, () => {
+        bareSamples.add(bareNow());
+        return GLib.SOURCE_CONTINUE;
+    });
+    GLib.rename(bareDir, `${userRoot}/.old-1f1f`);
+    GLib.rename(bareStaging, bareDir);
+    Gio.Subprocess.new(['rm', '-rf', '--', `${userRoot}/.old-1f1f`], Gio.SubprocessFlags.NONE).wait(null);
+    await wait(600);
+    GLib.source_remove(bareSampler);
+    const bare = host._exts.get(BARE);
+    check(bare === bareBefore && bareNow() === `${BARE}|BARE1|in-slot`,
+        `a folder without metadata.json keeps the last-good instance (got ${bareNow()})`);
+    check(JSON.stringify([...bareSamples]) === JSON.stringify([`${BARE}|BARE1|in-slot`]),
+        `it never left its slot and the lower copy never mounted (saw ${JSON.stringify([...bareSamples])})`);
+    check(bare?.monitor && !bare.monitor.is_cancelled() && host._byDir.get(bareDir) === BARE,
+        'the folder is watched again and still maps to it');
+
+    //    The manifest arrives: the new copy loads like any hot edit.
+    GLib.file_set_contents(`${bareDir}/metadata.json`, JSON.stringify({
+        uuid: BARE, name: 'Load race', position: 'end', 'api-version': 1,
+    }));
+    await wait(600);
+    check(bareNow() === `${BARE}|BARE2|in-slot`, `adding metadata.json loads the new copy (got ${bareNow()})`);
+
+    //    A regular file at the name is not a folder: the extension left it. The
+    //    parked copy is then the only copy of its uuid in the user root, so it
+    //    keeps the extension (install-dirs.js), ahead of the lower root.
+    GLib.rename(bareDir, `${userRoot}/.old-2f2f`);
+    GLib.file_set_contents(bareDir, 'not a folder\n');
+    await wait(600);
+    check(host._exts.get(BARE)?.dir === `${userRoot}/.old-2f2f` && host._byDir.get(bareDir) === undefined,
+        `a regular file at the name counts as gone (got ${host._exts.get(BARE)?.dir})`);
+    GLib.unlink(bareDir);
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);
