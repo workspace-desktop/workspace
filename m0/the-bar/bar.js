@@ -537,6 +537,18 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // plain Box: honest natural size, slots packed start→center→end. syncBars
         // rebuilds the bar when a live edit crosses the fill boundary.
         const isFill = barCfg.length === 'fill';
+        // A non-fill bar is as long as its content. After each layout GtkWindow
+        // stores the size it picked as its default size, and the next layout never
+        // goes below that default. gtk4-layer-shell also hands the default size back
+        // as the configure size on every axis that is not anchored at both ends. So
+        // the window grew but never shrank: a dock kept its old width, with a gap,
+        // after an icon left. A non-resizable window skips that store, so every
+        // layout uses the natural size, including when an extension removes one of
+        // its own widgets. Fill bars stay resizable: they take their length from
+        // the compositor, and GDK would clamp it to the natural size through the
+        // min=max hints it sets for a non-resizable window. Set once: syncBars
+        // rebuilds the window when a live edit crosses the fill boundary.
+        if (!isFill) win.set_resizable(false);
         const bar = isFill
             ? new Gtk.CenterBox({ orientation: ORIENT })
             : new Gtk.Box({ orientation: ORIENT });
@@ -940,13 +952,11 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         host.onContentChanged = () => {
             inbar.sync();
             scheduleEmptyCheck();
-            // A `fit` bar is exactly as wide as its content, and the layer surface
-            // only shrinks if GTK re-measures: removing an item (a window closing,
-            // so its taskbar button goes) otherwise left the old, wider background
-            // with a button-sized hole at the end (user report: "empty space of
-            // the size of the app grid button to the right of the app grid ...
-            // appears sometimes only"). Growing never showed it because the
-            // natural size was already bigger.
+            // A `fit` bar is exactly as wide as its content (user report: "empty
+            // space of the size of the app grid button to the right of the app
+            // grid"). The shrink itself works because the window is not resizable
+            // (see the build above). GTK already queues a resize when a child is
+            // added or removed. This explicit one is a cheap backstop.
             bar.queue_resize();
             win.queue_resize();
         };
