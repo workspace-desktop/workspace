@@ -22,14 +22,21 @@ export class ControlChannel {
         this._out = null; // Gio.OutputStream
         this._in = null; // Gio.DataInputStream
         this._conn = null; // kept alive
+        this._used = false; // a socket was adopted; see open()
     }
 
     get ready() {
         return this._out !== null;
     }
 
-    /** Wrap the inherited fd. False when there is none or it is unusable. */
+    /**
+     * Wrap the inherited fd. False when there is none or it is unusable, and always
+     * after a first success: once poison() has closed the fd, its number can belong to
+     * any socket opened since (the Wayland or the bus connection), and wrapping it
+     * again would write capture requests into that.
+     */
     open() {
+        if (this._used) return false;
         const fdStr = GLib.getenv('THESHELL_CONTROL_FD');
         if (!fdStr) return false;
         const fd = parseInt(fdStr, 10);
@@ -39,22 +46,36 @@ export class ControlChannel {
             logError(new Error(`invalid THESHELL_CONTROL_FD: ${fdStr}`), 'the-shot');
             return false;
         }
+        let sock;
         try {
-            const sock = Gio.Socket.new_from_fd(fd);
+            sock = Gio.Socket.new_from_fd(fd);
+        } catch (e) {
+            logError(e, 'the-shot: control channel unavailable');
+            return false;
+        }
+        return this.adopt(sock);
+    }
+
+    /** Use `sock` as the channel (open() does, with the inherited fd; tests directly). */
+    adopt(sock) {
+        this._used = true;
+        try {
             this._conn = sock.connection_factory_create_connection();
             this._out = this._conn.get_output_stream();
             this._in = new Gio.DataInputStream({ base_stream: this._conn.get_input_stream() });
             return true;
         } catch (e) {
             logError(e, 'the-shot: control channel unavailable');
+            this.poison();
             return false;
         }
     }
 
-    // Tear down the channel after a fault. The fd is inherited from the Core (single
-    // fd, not reconnectable), so the streams are simply closed and nulled; the next
-    // capture then reports "no control channel" and hides cleanly instead of reading
-    // a stale, desynced reply off a reused stream.
+    // Tear down the channel after a fault: a timeout, the Core closing its end, a read
+    // or write error. The fd is inherited from the Core (single fd, not
+    // reconnectable), so the streams are simply closed and nulled; `ready` turns false,
+    // and the next capture reports "no control channel" and hides cleanly instead of
+    // reading a stale, desynced reply off a reused stream or waiting out the timeout.
     poison() {
         try { this._conn?.close(null); } catch (e) { /* already gone */ }
         this._conn = null;
@@ -78,6 +99,11 @@ export class ControlChannel {
             if (timeoutId) { GLib.source_remove(timeoutId); timeoutId = 0; }
             cb(path, err);
         };
+        // The channel is no good after any of these: down first, then the answer.
+        const fail = (err) => {
+            this.poison();
+            finish(null, err);
+        };
         timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
             timeoutId = 0;
             cancel.cancel();
@@ -90,15 +116,16 @@ export class ControlChannel {
             this._in.read_line_async(GLib.PRIORITY_DEFAULT, cancel, (stream, res) => {
                 try {
                     const [reply] = stream.read_line_finish_utf8(res);
-                    if (reply === null) return finish(null, 'control channel closed');
+                    if (reply === null) return fail('control channel closed');
                     if (reply.startsWith('OK ')) return finish(reply.slice(3), null);
+                    // An ERR is an answer: the channel itself is fine.
                     return finish(null, reply.startsWith('ERR ') ? reply.slice(4) : reply);
                 } catch (e) {
-                    finish(null, e.message);
+                    fail(e.message);
                 }
             });
         } catch (e) {
-            finish(null, e.message);
+            fail(e.message);
         }
     }
 }
