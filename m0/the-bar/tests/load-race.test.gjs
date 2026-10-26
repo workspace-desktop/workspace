@@ -41,6 +41,10 @@
 //    restore mounts it there, the parked uuid leaves, one owner remains
 //  - a parked extension hidden during the window whose folder never returns
 //    leaves no remembered folder behind
+//  - a load dropped because its folder moved on to another uuid (stale, or
+//    failed) forgets that folder for its own uuid: the palette stops offering
+//    it, enabling it does not reload the other extension, and a copy in
+//    another root becomes the remembered folder instead
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -711,6 +715,77 @@ export function enable(ctx) {
         `the hidden extension's missing folder is forgotten (knownDirs ${host._knownDirs.get(HP)})`);
     host.applyPlacement(current);
     invariants('21 hidden while parked');
+
+    // 22. Sol's sequence. A's import is pending when the folder's manifest is
+    //     switched to B, and B's load starts before either mounts. A's load is
+    //     dropped as stale; its remembered folder must go with it.
+    const placementNow = () => [...host._placement].map(([uuid, p]) => ({ uuid, slot: p.slot ?? undefined, enabled: p.enabled }));
+    const listed = (uuid) => host.listExtensions().some((e) => e.uuid === uuid);
+    const KA = 'known-a@test';
+    const KB = 'known-b@test';
+    const kDir = `${extraRoot}/known-ab`;
+    writeExt(kDir, 'KNOWN', 400, { uuid: KA });
+    const kLoadA = host._loadExtension(kDir);
+    await wait(100);
+    GLib.file_set_contents(`${kDir}/metadata.json`, manifestOf(KB));
+    const kLoadB = host._loadExtension(kDir);
+    await Promise.all([kLoadA, kLoadB]);
+    check(JSON.stringify(ownersOf(kDir)) === JSON.stringify([KB]), `B owns the folder (owners ${JSON.stringify(ownersOf(kDir))})`);
+    check(!host._knownDirs.has(KA) && !host._names.has(KA) && host._knownDirs.get(KB) === kDir,
+        `A's remembered folder is gone, B's stays (A ${host._knownDirs.get(KA)}, B ${host._knownDirs.get(KB)})`);
+    check(!listed(KA), 'the palette does not offer A');
+    const kEntry = host._exts.get(KB);
+    host.applyPlacement([...placementNow(), { uuid: KA, slot: 'end' }]);
+    await wait(700);
+    check(!host._exts.has(KA) && host._exts.get(KB) === kEntry,
+        `enabling A neither mounts A nor reloads B (B ${host._exts.get(KB) === kEntry ? 'untouched' : 'reloaded'})`);
+    invariants('22 stale load forgotten');
+
+    // 23. The same, with a lower-ranked copy of A in the extra root. The folder is
+    //     moved into the watched user root, so the root's own add starts A's load;
+    //     then the manifest switches to B. A's remembered folder becomes the lower
+    //     copy, and enabling A mounts that copy.
+    const KA2 = 'known2-a@test';
+    const KB2 = 'known2-b@test';
+    const k2Dir = `${userRoot}/${KA2}`;
+    const k2Lower = `${extraRoot}/${KA2}`;
+    writeExt(k2Lower, 'KNOWN2-LOWER', 0, { uuid: KA2 });
+    const outside = GLib.dir_make_tmp('ws-known2-XXXXXX');
+    writeExt(`${outside}/${KA2}`, 'KNOWN2', 400, { uuid: KA2 });
+    GLib.rename(`${outside}/${KA2}`, k2Dir); // MOVED_IN: the root's add loads A in 150 ms
+    GLib.rmdir(outside);
+    await wait(260); // A's load has read its manifest and is importing
+    GLib.file_set_contents(`${k2Dir}/metadata.json`, manifestOf(KB2));
+    await host._loadExtension(k2Dir);
+    await wait(500);
+    check(JSON.stringify(ownersOf(k2Dir)) === JSON.stringify([KB2]), `B owns the folder (owners ${JSON.stringify(ownersOf(k2Dir))})`);
+    check(host._knownDirs.get(KA2) === k2Lower && listed(KA2),
+        `A is remembered at its lower copy (${host._knownDirs.get(KA2)})`);
+    host.applyPlacement([...placementNow(), { uuid: KA2, slot: 'end' }]);
+    await wait(500);
+    check(host._exts.get(KA2)?.dir === k2Lower && JSON.stringify(ownersOf(k2Dir)) === JSON.stringify([KB2]),
+        `enabling A mounts the lower copy, B keeps the folder (A at ${host._exts.get(KA2)?.dir})`);
+    invariants('23 stale load, lower copy');
+
+    // 24. A failed load (enable() throws) whose folder moved on to B meanwhile
+    //     forgets A's folder as well; B's stays remembered.
+    const FA = 'fail-a@test';
+    const FB = 'fail-b@test';
+    const fDir = `${extraRoot}/fail-ab`;
+    GLib.mkdir_with_parents(fDir, 0o755);
+    GLib.file_set_contents(`${fDir}/metadata.json`, manifestOf(FA));
+    GLib.file_set_contents(`${fDir}/extension.js`, `import GLib from 'gi://GLib';
+await new Promise((r) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => { r(); return GLib.SOURCE_REMOVE; }));
+export function enable() { throw new Error('enable fails on purpose'); }
+`);
+    const fLoadA = host._loadExtension(fDir).catch(() => { /* fails on purpose */ });
+    await wait(100);
+    GLib.file_set_contents(`${fDir}/metadata.json`, manifestOf(FB));
+    const fLoadB = host._loadExtension(fDir).catch(() => { /* fails on purpose */ });
+    await Promise.all([fLoadA, fLoadB]);
+    check(!host._knownDirs.has(FA) && host._knownDirs.get(FB) === fDir && !host._exts.has(FA) && !host._exts.has(FB),
+        `a failed stale load forgets A's folder (A ${host._knownDirs.get(FA)}, B ${host._knownDirs.get(FB)})`);
+    invariants('24 failed stale load');
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

@@ -741,22 +741,67 @@ export class ExtensionHost {
         // While no uuid can be read, the mounted one stays: a broken edit.
         const onDisk = manifestUuid(dir);
         if (onDisk !== null) this._retireOtherOwner(dir, onDisk);
+        // The uuid this load works on: _loadExtensionInner reads the same manifest
+        // synchronously before its first await. Read again after a failure, the
+        // folder could name another uuid by then and get blamed for this one.
+        let loadUuid = null;
+        try {
+            loadUuid = this._readManifest(dir).uuid;
+        } catch (e) { /* the inner load throws the same error */ }
         try {
             await this._loadExtensionInner(dir);
         } catch (e) {
+            this._forgetRenamedKnown(dir);
             // A failed load of an extension WITH fault history restores its
             // quarantine: a sibling bar's late discovery failing after the user's
             // re-enable otherwise leaves the editor showing "recovered" with no
             // retry control anywhere (bot review). Fresh extensions (no history)
             // keep the plain throw/log path.
-            try {
-                const uuid = this._readManifest(dir).uuid;
-                if (ledger().reason(uuid)) {
-                    ledger().requarantine(uuid, `load failed: ${e.message ?? e}`);
-                    notifyQuarantined(uuid);
-                }
-            } catch (e2) { /* manifest unreadable: nothing to attribute */ }
+            if (loadUuid && ledger().reason(loadUuid)) {
+                ledger().requarantine(loadUuid, `load failed: ${e.message ?? e}`);
+                notifyQuarantined(loadUuid);
+            }
             throw e;
+        }
+        this._forgetRenamedKnown(dir);
+    }
+
+    /// After a load of `dir`, whatever it did (mounted, returned early: hidden,
+    /// quarantined, outranked, stale; or threw): the load recorded `dir` in
+    /// _knownDirs/_names for the uuid it read before its import, and the folder
+    /// can name another uuid by now. A remembered folder that does not hold its
+    /// uuid any more would have the palette offer an extension that is not
+    /// there, and enabling it would load whatever the folder holds now. So for
+    /// every uuid remembered at `dir` that is not mounted from it and that the
+    /// folder no longer names (a readable, different uuid), drop the entry and
+    /// remember its next trusted copy in another root instead, if there is one.
+    /// A folder whose uuid cannot be read keeps its entries, like a broken edit.
+    _forgetRenamedKnown(dir) {
+        const now = manifestUuid(dir);
+        if (now === null) return;
+        for (const [u, d] of [...this._knownDirs]) {
+            if (d !== dir || u === now || this._exts.get(u)?.dir === dir) continue;
+            this._knownDirs.delete(u);
+            this._names.delete(u);
+            for (let i = ROOTS.length - 1; i >= 0; i--) {
+                const cand = this._candidateDirFor(u, ROOTS[i]);
+                if (!cand || cand === dir) continue;
+                let m;
+                try {
+                    this._assertTrusted(cand, GLib.build_filenamev([cand, 'extension.js']));
+                    m = this._readManifest(cand);
+                } catch (e) {
+                    continue; // untrusted or invalid: never remembered
+                }
+                this._knownDirs.set(u, cand);
+                this._names.set(u, m.name);
+                if (!m.autoMount) this._optIn.add(u);
+                else this._optIn.delete(u);
+                break;
+            }
+            // No copy left: the opt-in flag came from the manifest that moved on.
+            if (!this._knownDirs.has(u)) this._optIn.delete(u);
+            log(`[bar/host] ${dir} now holds ${now}: no longer offering it as ${u}${this._knownDirs.has(u) ? ` (now ${this._knownDirs.get(u)})` : ''}`);
         }
     }
 
