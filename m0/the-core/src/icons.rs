@@ -671,10 +671,14 @@ fn png_fits(data: &[u8]) -> bool {
 }
 
 /// Is the SVG `text` within [`MAX_SVG_DEPTH`] and [`MAX_SVG_ELEMENTS`], counting
-/// what references copy in? [`markup_depth_fits`] runs first: roxmltree, usvg's
-/// XML parser, recurses once per nesting level. After that roxmltree parses it
-/// (it guards against entity expansion) and the walk below has no recursion, so
-/// a hostile file cannot overflow the stack here.
+/// what references copy in? Two byte scans run before any parse.
+/// [`declares_entities`] refuses a DTD that declares entities: roxmltree, usvg's
+/// XML parser, caps only the references nested under one top-level reference,
+/// so a 67 KB file of plain-text entities expands to gigabytes and the failed
+/// allocation aborts the compositor. [`markup_depth_fits`] refuses deep nesting:
+/// roxmltree recurses once per level. After that roxmltree parses it and the
+/// walk below has no recursion, so a hostile file can neither overflow the
+/// stack nor blow up memory here, and usvg's own parse of it is just as safe.
 ///
 /// The count is conservative, never lower than what usvg builds. usvg copies a
 /// `<use>` target, an `feImage` target, and the content of a clip path, mask,
@@ -697,7 +701,7 @@ fn svg_fits(text: &str) -> bool {
         nodes_limit: (4 * MAX_SVG_ELEMENTS) as u32,
         ..ParsingOptions::default()
     };
-    if !markup_depth_fits(text.as_bytes()) {
+    if declares_entities(text.as_bytes()) || !markup_depth_fits(text.as_bytes()) {
         return false;
     }
     let Ok(doc) = Document::parse_with_options(text, options) else {
@@ -841,6 +845,18 @@ fn url_refs<'a>(value: &'a str, out: &mut Vec<&'a str>) {
             out.push(id);
         }
     }
+}
+
+/// Does `text` declare an entity? roxmltree declares one only for an exact
+/// `<!ENTITY`, inside a DOCTYPE's internal subset wherever that DOCTYPE sits.
+/// This looks for those bytes in any case anywhere, so a comment that names
+/// it is refused too, and no spacing or placement can hide one. A plain
+/// `<!DOCTYPE svg PUBLIC ...>`, as Inkscape and Illustrator write, passes, and
+/// so do the predefined entities (`&amp;`) and character references, which
+/// cannot grow past the input. Two Breeze icons (kig and ktouch, Illustrator
+/// exports) declare entities for their styles; they get the fallback icon.
+fn declares_entities(text: &[u8]) -> bool {
+    text.windows(8).any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"))
 }
 
 /// Does the XML in `text` nest at most [`MAX_SVG_DEPTH`] elements deep? A byte
@@ -1503,6 +1519,39 @@ mod tests {
         );
         let cycle = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g id="a"><use href="#b"/></g><g id="b"><use href="#c"/></g><g id="c"><use href="#a"/></g></svg>"##;
         assert!(!svg_fits(cycle), "a longer cycle is refused");
+    }
+
+    /// Entity expansion: roxmltree caps nested references only under one
+    /// top-level reference, so `&a;` repeated in a text node, each expanding
+    /// to 254 copies of `&b;`, grows without bound. The guard refuses the file
+    /// before any parse. The file here is small enough that even a parse would
+    /// stay under a megabyte, should the guard ever regress.
+    #[test]
+    fn entity_declarations_are_refused_before_parsing() {
+        let b = "x".repeat(64);
+        let a = "&b;".repeat(254);
+        let refs = "&a;".repeat(16);
+        let bomb = format!(
+            r#"<!DOCTYPE svg [<!ENTITY b "{b}"><!ENTITY a "{a}">]><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><text>{refs}</text></svg>"#
+        );
+        assert!(declares_entities(bomb.as_bytes()));
+        assert!(!svg_fits(&bomb));
+        assert_eq!(render_svg(bomb.as_bytes(), 16), None);
+        for hidden in [
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\" [\n  <!ENTITY\n a \"x\">\n]><svg/>",
+            "<!DOCTYPE svg [<!ENTITY % pe \"x\">]><svg/>",
+            "<!doctype svg [<!entity a \"x\">]><svg/>",
+        ] {
+            assert!(declares_entities(hidden.as_bytes()), "{hidden}");
+            assert!(!svg_fits(hidden), "{hidden}");
+        }
+        // What Inkscape and Illustrator write without an internal subset still
+        // renders, with predefined entities and character references.
+        let plain = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><title>A &amp; B &#x41;</title><rect width="16" height="16" fill="#3584e4"/></svg>"##;
+        assert!(!declares_entities(plain.as_bytes()));
+        assert!(render_svg(plain.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
     }
 
     #[test]
