@@ -139,10 +139,10 @@ export function regionToPixels(r, win, img) {
  *   freezes in the Core's PNG writer and could take seconds on a slow machine;
  * - else a live capture of that screen (`{ live: name }`, name null when no screen
  *   is known).
- * `overlays` are objects with `connector`, `freezePath` and `pendingPath`.
+ * `screens` are objects with `connector`, `freezePath` and `pendingPath`.
  */
-export function screenCapture(overlays, chosen) {
-    const ov = chosen ? overlays.find((o) => o.connector === chosen) : null;
+export function screenCapture(screens, chosen) {
+    const ov = chosen ? screens.find((o) => o.connector === chosen) : null;
     if (ov && ov.freezePath) return { freeze: ov };
     if (ov && ov.pendingPath) return { pending: ov };
     return { live: chosen ?? null };

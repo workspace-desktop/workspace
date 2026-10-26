@@ -70,22 +70,34 @@ const SAVE_DIR = GLib.build_filenamev([
 const app = new Gtk.Application({ application_id: 'org.theshell.Shot' });
 
 let started = false; // the first activation has set the app up
-// The current opening, from show() to hide(), or null while the tool is closed.
-// It holds the overlays and acts as the generation guard: every timer and reply
-// that belongs to an opening compares its own against this one and does nothing
-// once a different opening (or none) is current.
+// The current opening, from show() to hide(), or null while the tool is closed. It
+// holds one state object per screen (see screenState) and acts as the generation
+// guard: every timer and reply that belongs to an opening compares its own against
+// this one and does nothing once a different opening (or none) is current. The
+// overlay windows outlive openings, so nothing of an opening is kept on them except
+// `ov.current`, which only the current opening sets.
 let open = null;
 let visible = false; // open and taking input; false while ghosted for a capture
 let mode = 'screen'; // screen | window | region
 let targets = []; // the screens that can be captured, numbered, from Outputs1.GetState
 let chosen = null; // connector of the screen Screen mode captures
 let chosenByUser = false; // a click or a key chose it, so the pointer no longer does
-let region = null; // { ov, x, y, w, h } in the overlay's window coordinates
-let dragOv = null; // the overlay a region drag is running on
+let region = null; // { s, x, y, w, h } in the overlay's window coordinates
+let dragS = null; // the screen state a region drag is running on
 let pickedWindow = null;
 let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
 let workspaces = null;
+
+// The overlay windows, home first: one per screen, kept while the tool is hidden and
+// used again by the next opening. Built again only when the screens or GTK's
+// monitors change (ensureOverlays). Opening the tool then maps windows that already
+// exist instead of setting up a renderer per screen each time.
+let overlays = [];
+let overlaysLayered = false; // whether `overlays` are layer surfaces
+let pill = null; // { modes, windowRow, hint, snap }, on the home overlay
+let closing = 0; // overlays still painting their empty last frame before they unmap
+let reopenWanted = false; // a show() that came while the last close was unmapping
 
 // FREEZE-AT-OPEN: the moment the tool opens, every screen is captured while its
 // overlay is still transparent, and the frame is shown as that overlay's
@@ -119,31 +131,31 @@ function reapLater(path) {
     });
 }
 
-/** The overlay stops waiting for its frozen frame and shows the live screen, dimmed. */
-function showLive(ov) {
-    ov.state = 'live';
-    if (ov.opening === open && visible) ov.win.set_opacity(1);
+/** The screen stops waiting for its frozen frame and shows the live screen, dimmed. */
+function showLive(s) {
+    s.state = 'live';
+    if (s.opening === open && visible) s.ov.win.set_opacity(1);
 }
 
-function installFreeze(ov, path) {
-    ov.freezePath = path;
-    ov.state = 'frozen';
+function installFreeze(s, path) {
+    s.freezePath = path;
+    s.state = 'frozen';
     try {
-        ov.picture.set_filename(path);
-        ov.picture.set_visible(true);
+        s.ov.picture.set_filename(path);
+        s.ov.picture.set_visible(true);
     } catch (e) {
         logError(e, 'the-shot: could not display the frozen frame');
     }
-    ov.win.set_opacity(1);
+    s.ov.win.set_opacity(1);
 }
 
 function startFreezes(o) {
-    // An overlay that cannot freeze (see makeOverlay) shows the live screen now.
-    for (const ov of o.overlays) if (ov.state === 'live') showLive(ov);
-    o.freezeQueue = o.overlays.filter((ov) => ov.state === 'pending');
+    // A screen that cannot freeze (see screenState) shows the live screen now.
+    for (const s of o.screens) if (s.state === 'live') showLive(s);
+    o.freezeQueue = o.screens.filter((s) => s.state === 'pending');
     if (!channel.ready) {
         // No channel: show the live, dimmed UI as before.
-        for (const ov of o.freezeQueue) showLive(ov);
+        for (const s of o.freezeQueue) showLive(s);
         o.freezeQueue = [];
         return;
     }
@@ -152,17 +164,17 @@ function startFreezes(o) {
 
 function pumpFreezes(o) {
     while (o === open && visible && o.freezesPending < MAX_PENDING_FREEZES && o.freezeQueue.length) {
-        const ov = o.freezeQueue.shift();
-        if (ov.state !== 'pending') continue;
+        const s = o.freezeQueue.shift();
+        if (s.state !== 'pending') continue;
         o.freezesPending += 1;
-        requestFreeze(o, ov);
+        requestFreeze(o, s);
     }
 }
 
-function requestFreeze(o, ov) {
-    // Still wanted: this opening is current, not ghosted, and the overlay has not
+function requestFreeze(o, s) {
+    // Still wanted: this opening is current, not ghosted, and the screen has not
     // given up on its frame.
-    const wanted = () => o === open && visible && ov.state === 'pending';
+    const wanted = () => o === open && visible && s.state === 'pending';
     // Gives the slot back once: when the frame lands or is given up.
     let settled = false;
     const settle = () => {
@@ -180,40 +192,40 @@ function requestFreeze(o, ov) {
     // clicks, until the control request timed out.
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
         if (!replied && wanted()) {
-            showLive(ov);
+            showLive(s);
             settle();
         }
         return GLib.SOURCE_REMOVE;
     });
     const name = `freeze-${GLib.get_monotonic_time()}`;
-    controlRequest(`FULL ${ov.connector} ${name}`, (path, err) => {
+    controlRequest(`FULL ${s.connector} ${name}`, (path, err) => {
         replied = true;
         if (err || !path) {
-            if (wanted()) showLive(ov);
+            if (wanted()) showLive(s);
             settle();
             return;
         }
         // On its way: Capture may take it from here (captureNow, screenCapture).
-        if (wanted()) ov.pendingPath = path;
+        if (wanted()) s.pendingPath = path;
         let ticks = 0;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             if (!wanted()) {
                 // Closed, ghosted for a capture, or gone live meanwhile. A frame
                 // Capture took is collect()'s to move; any other is not wanted.
-                if (ov.takenPath !== path) reapLater(path);
-                if (ov.pendingPath === path) ov.pendingPath = null;
+                if (s.takenPath !== path) reapLater(path);
+                if (s.pendingPath === path) s.pendingPath = null;
                 settle();
                 return GLib.SOURCE_REMOVE;
             }
             if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
-                ov.pendingPath = null;
-                installFreeze(ov, path);
+                s.pendingPath = null;
+                installFreeze(s, path);
                 settle();
                 return GLib.SOURCE_REMOVE;
             }
             if (++ticks > 20) {
-                ov.pendingPath = null;
-                showLive(ov); // 2 s without a frame: degrade to the live UI
+                s.pendingPath = null;
+                showLive(s); // 2 s without a frame: degrade to the live UI
                 reapLater(path);
                 settle();
                 return GLib.SOURCE_REMOVE;
@@ -226,25 +238,25 @@ function requestFreeze(o, ov) {
 // A region capture cropped CLIENT-SIDE from that screen's frozen frame
 // (physical-pixel exact: regionToPixels scales by the frame's size over the window's).
 function cropFromFreeze(o, r) {
-    const ov = r.ov;
+    const s = r.s;
     try {
-        const pb = GdkPixbuf.Pixbuf.new_from_file(ov.freezePath);
+        const pb = GdkPixbuf.Pixbuf.new_from_file(s.freezePath);
         const c = regionToPixels(
             r,
-            { w: ov.win.get_width(), h: ov.win.get_height() },
+            { w: s.ov.win.get_width(), h: s.ov.win.get_height() },
             { w: pb.get_width(), h: pb.get_height() }
         );
         const out = GLib.build_filenamev([
-            GLib.path_get_dirname(ov.freezePath),
+            GLib.path_get_dirname(s.freezePath),
             `area-${GLib.get_monotonic_time()}.png`,
         ]);
         pb.new_subpixbuf(c.x, c.y, c.w, c.h).savev(out, 'png', [], []);
         // The crop is saved: the big full-frame source must not linger in the
         // private dir (one per region shot adds up; Sol review).
-        dropFile(ov.freezePath);
-        ov.freezePath = null;
+        dropFile(s.freezePath);
+        s.freezePath = null;
         ghost();
-        collect(o, out, ov.target);
+        collect(o, out, s.target);
         return true;
     } catch (e) {
         logError(e, 'the-shot: frozen-region crop failed; falling back to live capture');
@@ -264,10 +276,57 @@ function gdkMonitors() {
     return out;
 }
 
+/**
+ * One opening's state for one screen. A fresh object each opening, so a reply or
+ * timer from an earlier opening, which holds its own, can never change this one.
+ */
+function screenState(o, ov) {
+    const target = targets.find((t) => t.name === ov.connector) ?? null;
+    const s = {
+        opening: o,
+        ov,
+        target,
+        connector: ov.connector,
+        origin: target ? { x: target.x, y: target.y } : null,
+        state: 'pending', // pending | frozen | live
+        freezePath: null, // the frozen frame, once it has landed
+        pendingPath: null, // the frozen frame while the Core is still writing it
+        takenPath: null, // a pending frame Capture took over
+    };
+    if (!overlaysLayered) {
+        // An ordinary window, not a fullscreen overlay: a frozen frame would not
+        // line up with anything, so it shows the live screen.
+        s.state = 'live';
+    } else if (!s.connector) {
+        // No output list, so no name for this screen. Without a name a freeze could
+        // be of the wrong screen (the one under the pointer, shown here sideways if
+        // it is a portrait one), so this overlay stays live and only learns where it
+        // is, for the captures: from where its surface was last, now, and from
+        // enter-monitor (makeOverlay) once it maps.
+        s.state = 'live';
+        const surface = ov.win.get_surface();
+        const mon = surface ? Gdk.Display.get_default()?.get_monitor_at_surface(surface) : null;
+        if (mon) learnMonitor(s, mon);
+    }
+    return s;
+}
+
+function learnMonitor(s, mon) {
+    s.connector = mon.get_connector() ?? null;
+    const g = mon.get_geometry();
+    s.origin = { x: g.x, y: g.y };
+    if (s.connector && !chosen) chosen = s.connector;
+}
+
 function show() {
     if (open || !started) return;
+    // The last close is still painting its empty frame: open once it has unmapped.
+    if (closing) {
+        reopenWanted = true;
+        return;
+    }
     region = null;
-    dragOv = null;
+    dragS = null;
     try {
         activeWs = workspaces?.ActiveWorkspace ?? 0;
     } catch (e) {
@@ -279,32 +338,31 @@ function show() {
     loadScreens();
     chosen = homeTarget(targets)?.name ?? null;
     chosenByUser = false;
-    const o = {
-        overlays: [],
-        freezeQueue: [],
-        freezesPending: 0,
-        pointerSeen: false,
-        refresh: () => {},
-        snap: null,
-    };
-    open = o;
-    visible = true;
     try {
-        buildOverlays(o);
+        ensureOverlays();
     } catch (e) {
-        // Half an opening (no pill, no keyboard) would only block input.
+        // Half a set of overlays (no pill, no keyboard) would only block input.
         logError(e, 'the-shot: could not build the overlays');
-        hide();
+        destroyOverlays();
         return;
     }
+    const o = { screens: [], freezeQueue: [], freezesPending: 0, pointerSeen: false };
+    open = o;
+    visible = true;
+    for (const ov of overlays) {
+        const s = screenState(o, ov);
+        ov.current = s;
+        o.screens.push(s);
+        resetOverlay(ov, s);
+    }
     refreshWindows(() => {
-        if (o === open) o.refresh();
+        if (o === open) refreshUi();
     });
-    o.refresh();
+    refreshUi();
     // Present TRANSPARENT: the freeze captures render while each overlay is a
     // no-op buffer, so the tool never photobombs its own frozen frames. An overlay
     // turns opaque when its frame lands, or when it gives up and shows live.
-    for (const ov of o.overlays) {
+    for (const ov of overlays) {
         ov.win.set_opacity(0);
         ov.win.present();
     }
@@ -317,19 +375,17 @@ function hide() {
     open = null;
     visible = false;
     region = null;
-    dragOv = null;
-    for (const ov of o.overlays) {
-        if (ov.freezePath) {
-            dropFile(ov.freezePath);
-            ov.freezePath = null;
+    dragS = null;
+    for (const s of o.screens) {
+        if (s.freezePath) {
+            dropFile(s.freezePath);
+            s.freezePath = null;
         }
-        // Dropping the paintable frees the frozen frame (a full-screen texture,
-        // ~14 MB per screen at 1440p) now, whatever still holds the widget.
-        ov.picture.set_paintable(null);
-        ov.win.destroy();
     }
-    o.overlays = [];
-    o.freezeQueue = [];
+    for (const ov of overlays) {
+        ov.current = null;
+        closeOverlay(ov);
+    }
     // A crop's pixbuf is a JS-owned object and lives until the next garbage
     // collection, which an idle resident process may not run for a long time.
     GLib.idle_add(GLib.PRIORITY_LOW, () => {
@@ -338,15 +394,86 @@ function hide() {
     });
 }
 
+/**
+ * Unmap an overlay, but only after it has painted one frame without its frozen
+ * frame. A window keeps the texture of the last frame it painted: hidden right after
+ * the texture was dropped, it held the frame (a full-screen texture, ~14 MB per
+ * screen at 1440p) until it next painted, and one destroyed that way never let go of
+ * it at all, so every close added a frame per screen (VM report, measured again on
+ * broadway: 42 MB a close for three 1440p frames). Fully transparent windows paint no
+ * frame, so the closing frame is nearly so: content hidden, background clear, 1%
+ * opacity. It is invisible. The first paint after the change can be a frame that was
+ * already under way, so the window asks for one more and unmaps after that one.
+ */
+function closeOverlay(ov) {
+    if (ov.closing) return;
+    ov.picture.set_paintable(null);
+    ov.picture.set_visible(false);
+    ov.win.add_css_class('shot-closing');
+    ov.root.set_visible(false);
+    ov.win.set_sensitive(false);
+    const clock = ov.win.get_mapped() ? ov.win.get_frame_clock() : null;
+    if (!clock) {
+        // Never painted (closed before it mapped): nothing to wait for.
+        ov.win.set_visible(false);
+        return;
+    }
+    closing += 1;
+    let paints = 0;
+    const c = { clock, handler: 0, timer: 0 };
+    ov.closing = c;
+    c.handler = clock.connect('after-paint', () => {
+        // GTK paints only when asked, so the second frame has to be asked for.
+        if (++paints >= 2) finishClose(ov);
+        else ov.win.queue_draw();
+    });
+    // Frames can stop coming (a screen that went away): do not wait for ever.
+    c.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+        c.timer = 0;
+        finishClose(ov);
+        return GLib.SOURCE_REMOVE;
+    });
+    ov.win.set_opacity(0.01);
+    ov.win.queue_draw();
+}
+
+function finishClose(ov) {
+    const c = ov.closing;
+    if (!c) return;
+    ov.closing = null;
+    if (c.handler) c.clock.disconnect(c.handler);
+    if (c.timer) GLib.source_remove(c.timer);
+    ov.win.set_visible(false);
+    closing -= 1;
+    if (closing === 0 && reopenWanted) {
+        reopenWanted = false;
+        show();
+    }
+}
+
+/** Get an overlay ready for a new opening: last opening's look and leftovers gone. */
+function resetOverlay(ov, s) {
+    ov.win.remove_css_class('shot-closing');
+    ov.root.set_visible(true);
+    ov.win.set_sensitive(true);
+    ov.picture.set_paintable(null);
+    ov.picture.set_visible(false);
+    ov.rubber.set_visible(false);
+    if (s.target) {
+        ov.badgeNumber.set_label(`${s.target.number}`);
+        ov.badgeName.set_label(s.target.label);
+    }
+}
+
 // Invisible but still mapped: the compositor denies set_selection from a
 // non-focused client, so the home overlay must keep its keyboard focus until the
 // capture lands on the clipboard. Fully transparent, so it can't photobomb.
 function ghost() {
     if (!open) return;
     visible = false;
-    for (const ov of open.overlays) {
-        ov.win.set_opacity(0);
-        ov.win.set_sensitive(false);
+    for (const s of open.screens) {
+        s.ov.win.set_opacity(0);
+        s.ov.win.set_sensitive(false);
     }
 }
 
@@ -519,10 +646,10 @@ function capture(o, request, screen) {
 }
 
 function captureNow(o) {
-    if (o !== open || !visible) return;
+    if (!o || o !== open || !visible) return;
     if (mode === 'screen') {
         const screen = targets.find((t) => t.name === chosen) ?? null;
-        const src = screenCapture(o.overlays, chosen);
+        const src = screenCapture(o.screens, chosen);
         if (src.freeze) {
             // The chosen screen's frozen frame IS the capture: collect it directly.
             const p = src.freeze.freezePath;
@@ -548,11 +675,11 @@ function captureNow(o) {
         capture(o, (name) => `WINDOW ${id} ${name}`, null);
     } else if (mode === 'region' && region) {
         const r = region;
-        if (!(r.ov.freezePath && cropFromFreeze(o, r))) {
+        if (!(r.s.freezePath && cropFromFreeze(o, r))) {
             // Live AREA takes global layout coordinates: this screen's origin plus
             // the offset on it.
-            const g = regionToGlobal(r.ov.origin, r);
-            capture(o, (name) => `AREA ${g.x} ${g.y} ${g.w} ${g.h} ${name}`, r.ov.target);
+            const g = regionToGlobal(r.s.origin, r);
+            capture(o, (name) => `AREA ${g.x} ${g.y} ${g.w} ${g.h} ${name}`, r.s.target);
         }
     }
 }
@@ -563,19 +690,19 @@ function chooseScreen(name, byUser) {
     if (byUser) chosenByUser = true;
     else if (chosenByUser) return;
     chosen = name;
-    open.refresh();
+    refreshUi();
 }
 
-function onKey(o, keyval) {
+function onKey(keyval) {
     // A ghosted overlay still holds the keyboard mid-capture; a stray Enter must
     // not fire a second capture into the same flow.
-    if (o !== open || !visible) return false;
+    if (!open || !visible) return false;
     if (keyval === Gdk.KEY_Escape) {
         hide();
         return true;
     }
-    if (keyval === Gdk.KEY_Return && o.snap?.get_sensitive()) {
-        captureNow(o);
+    if (keyval === Gdk.KEY_Return && pill?.snap.get_sensitive()) {
+        captureNow(open);
         return true;
     }
     // 1 to 9 choose the screen with that number on its badge.
@@ -590,24 +717,56 @@ function onKey(o, keyval) {
 }
 
 /**
- * The overlay for one screen: a fullscreen layer surface pinned to `monitor`,
- * showing that screen's frozen frame, its number badge, and in Screen mode a frame
- * or a veil saying whether it is the chosen one. The home overlay also carries the
- * control pill. With no monitor (GTK named none of them, or the output list did not
- * load) the Core places it, on the primary.
+ * Make sure `overlays` fits the screens of this opening: one per capturable screen
+ * GTK has a monitor for, pinned to it, home first. Kept from the last opening when
+ * nothing changed. Otherwise built again; the old windows are hidden, and their last
+ * painted frame is the empty closing one, so destroying them strands no texture.
  */
-function makeOverlay(o, target, monitor, home, layered) {
-    const ov = {
-        opening: o,
-        target,
-        home,
-        connector: target?.name ?? null,
-        origin: target ? { x: target.x, y: target.y } : null,
-        state: 'pending', // pending | frozen | live
-        freezePath: null, // the frozen frame, once it has landed
-        pendingPath: null, // the frozen frame while the Core is still writing it
-        takenPath: null, // a pending frame Capture took over
-    };
+function ensureOverlays() {
+    let layered = false;
+    try {
+        layered = !!LayerShell && LayerShell.is_supported();
+    } catch (e) {
+        layered = false;
+    }
+    let plans = layered ? planOverlays(targets, gdkMonitors()) : [];
+    // No monitor to pin an overlay to (GTK named none of them, the output list did
+    // not load, or there is no layer-shell): one overlay where the Core puts it, the
+    // primary, as before.
+    if (!plans.length) plans = [{ target: homeTarget(targets), monitor: null, home: true }];
+    const same =
+        overlaysLayered === layered &&
+        overlays.length === plans.length &&
+        plans.every((p, i) =>
+            overlays[i].connector === (p.target?.name ?? null) &&
+            overlays[i].monitor === p.monitor &&
+            overlays[i].home === p.home);
+    if (same) return;
+    destroyOverlays();
+    overlaysLayered = layered;
+    for (const p of plans) overlays.push(makeOverlay(p.target, p.monitor, p.home, layered));
+}
+
+function destroyOverlays() {
+    for (const ov of overlays) {
+        ov.picture.set_paintable(null);
+        ov.win.destroy();
+    }
+    overlays = [];
+    pill = null;
+}
+
+/**
+ * The overlay window for one screen: a fullscreen layer surface pinned to `monitor`,
+ * which shows that screen's frozen frame, its number badge, and in Screen mode a
+ * frame or a veil saying whether it is the chosen one. The home overlay also carries
+ * the control pill. With no monitor (GTK named none of them, or the output list did
+ * not load) the Core places it, on the primary. Kept across openings: its handlers
+ * act on `ov.current`, the state the current opening gave it, and on nothing once
+ * that opening is over.
+ */
+function makeOverlay(target, monitor, home, layered) {
+    const ov = { connector: target?.name ?? null, monitor, home, current: null, closing: null };
     const win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
     win.add_css_class('theshell-shot');
     if (layered) {
@@ -637,7 +796,7 @@ function makeOverlay(o, target, monitor, home, layered) {
         if (monitor) LayerShell.set_monitor(win, monitor);
     }
 
-    const overlay = new Gtk.Overlay();
+    const root = new Gtk.Overlay();
     // Base layer: the frozen frame (hidden until it lands). COVER keeps it
     // pixel-aligned with the screen it replaces; input passes through.
     const picture = new Gtk.Picture({
@@ -645,47 +804,50 @@ function makeOverlay(o, target, monitor, home, layered) {
         can_target: false,
         content_fit: Gtk.ContentFit.COVER,
     });
-    overlay.set_child(picture);
+    root.set_child(picture);
     // Screen mode with several screens: a veil over the screens not chosen.
     const veil = new Gtk.Box({ visible: false, can_target: false });
     veil.add_css_class('shot-veil');
-    overlay.add_overlay(veil);
+    root.add_overlay(veil);
     // A Fixed so the region rectangle can be positioned freely. It also takes the
     // presses: choose this screen, or drag a region on it.
     const canvas = new Gtk.Fixed();
-    overlay.add_overlay(canvas);
+    root.add_overlay(canvas);
     const rubber = new Gtk.Box({ visible: false });
     rubber.add_css_class('shot-region');
     canvas.put(rubber, 0, 0);
     // Screen mode with several screens: an accent frame around the chosen one.
     const frame = new Gtk.Box({ visible: false, can_target: false });
     frame.add_css_class('shot-chosen');
-    overlay.add_overlay(frame);
+    root.add_overlay(frame);
     // The screen's number, as Settings → Displays shows it. It is part of the
     // overlay, so it is transparent whenever a capture renders and never in a
     // picture.
-    let badge = null;
-    if (target) {
-        badge = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 2,
-            halign: Gtk.Align.CENTER,
-            valign: Gtk.Align.CENTER,
-            visible: false,
-            can_target: false,
-        });
-        badge.add_css_class('identify-badge');
-        const num = new Gtk.Label({ label: `${target.number}` });
-        num.add_css_class('identify-number');
-        badge.append(num);
-        const name = new Gtk.Label({ label: target.label });
-        name.add_css_class('identify-name');
-        badge.append(name);
-        overlay.add_overlay(badge);
-    }
-    if (home) overlay.add_overlay(buildPill(o));
-    win.set_child(overlay);
-    Object.assign(ov, { win, picture, veil, canvas, rubber, frame, badge });
+    const badge = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 2,
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+        visible: false,
+        can_target: false,
+    });
+    badge.add_css_class('identify-badge');
+    const badgeNumber = new Gtk.Label({ label: '' });
+    badgeNumber.add_css_class('identify-number');
+    badge.append(badgeNumber);
+    const badgeName = new Gtk.Label({ label: '' });
+    badgeName.add_css_class('identify-name');
+    badge.append(badgeName);
+    root.add_overlay(badge);
+    if (home) root.add_overlay(buildPill());
+    win.set_child(root);
+    Object.assign(ov, { win, root, picture, veil, canvas, rubber, frame, badge, badgeNumber, badgeName });
+
+    // The state of the current opening for this screen, or null.
+    const current = () => {
+        const s = ov.current;
+        return s && s.opening === open && visible ? s : null;
+    };
 
     // Screen mode: a press anywhere on this screen chooses it. Region mode: a drag
     // draws the region here, clamped to this screen.
@@ -695,33 +857,36 @@ function makeOverlay(o, target, monitor, home, layered) {
     const rectFor = (dx, dy) =>
         dragRect(sx, sy, dx, dy, canvas.get_width(), canvas.get_height());
     drag.connect('drag-begin', (_g, x, y) => {
-        if (o !== open || !visible) return;
+        const s = current();
+        if (!s) return;
         if (mode === 'screen') {
-            chooseScreen(ov.connector, true);
+            chooseScreen(s.connector, true);
             return;
         }
         if (mode !== 'region') return;
         sx = x;
         sy = y;
         region = null;
-        dragOv = ov;
-        o.refresh();
+        dragS = s;
+        refreshUi();
         canvas.move(rubber, x, y);
         rubber.set_size_request(1, 1);
         rubber.set_visible(true);
     });
     drag.connect('drag-update', (_g, dx, dy) => {
-        if (o !== open || mode !== 'region' || dragOv !== ov) return;
+        const s = ov.current;
+        if (!s || s.opening !== open || mode !== 'region' || dragS !== s) return;
         const r = rectFor(dx, dy);
         canvas.move(rubber, r.x, r.y);
         rubber.set_size_request(Math.max(1, r.w), Math.max(1, r.h));
     });
     drag.connect('drag-end', (_g, dx, dy) => {
-        if (o !== open || mode !== 'region' || dragOv !== ov) return;
-        dragOv = null;
+        const s = ov.current;
+        if (!s || s.opening !== open || mode !== 'region' || dragS !== s) return;
+        dragS = null;
         const r = rectFor(dx, dy);
-        region = r.w < 4 || r.h < 4 ? null : { ov, ...r };
-        o.refresh();
+        region = r.w < 4 || r.h < 4 ? null : { s, ...r };
+        refreshUi();
     });
     canvas.add_controller(drag);
 
@@ -730,70 +895,47 @@ function makeOverlay(o, target, monitor, home, layered) {
     // must not change it.
     const motion = new Gtk.EventControllerMotion();
     motion.connect('enter', () => {
-        if (o !== open || !visible || o.pointerSeen) return;
-        o.pointerSeen = true;
-        chooseScreen(ov.connector, false);
+        const s = current();
+        if (!s || open.pointerSeen) return;
+        open.pointerSeen = true;
+        chooseScreen(s.connector, false);
     });
     win.add_controller(motion);
 
     const keys = new Gtk.EventControllerKey();
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
-    keys.connect('key-pressed', (_c, keyval) => onKey(o, keyval));
+    keys.connect('key-pressed', (_c, keyval) => onKey(keyval));
     win.add_controller(keys);
     win.connect('close-request', () => {
-        if (o === open) hide();
+        hide();
         return true;
     });
 
-    if (!layered) {
-        // An ordinary window, not a fullscreen overlay: a frozen frame would not
-        // line up with anything, so it shows the live screen.
-        ov.state = 'live';
-    } else if (!ov.connector) {
-        // No output list, so no name for this screen yet. The surface learns it once
-        // mapped. Without a name a freeze could be of the wrong screen (the one under
-        // the pointer, shown here sideways if it is a portrait one), so this overlay
-        // stays live and only learns where it is, for the captures.
-        ov.state = 'live';
+    if (layered && !ov.connector) {
+        // Without a name from the output list, the surface says which screen it
+        // landed on once it maps (screenState).
         win.connect('realize', () => {
-            win.get_surface()?.connect('enter-monitor', (_s, mon) => {
-                if (o !== open) return;
-                ov.connector = mon.get_connector() ?? null;
-                const g = mon.get_geometry();
-                ov.origin = { x: g.x, y: g.y };
-                if (ov.connector && !chosen) chosen = ov.connector;
-                o.refresh();
+            win.get_surface()?.connect('enter-monitor', (_surface, mon) => {
+                const s = ov.current;
+                if (!s || s.opening !== open) return;
+                learnMonitor(s, mon);
+                refreshUi();
             });
         });
     }
     return ov;
 }
 
-function buildOverlays(o) {
-    let layered = false;
-    try {
-        layered = !!LayerShell && LayerShell.is_supported();
-    } catch (e) {
-        layered = false;
-    }
-    const plans = layered ? planOverlays(targets, gdkMonitors()) : [];
-    if (plans.length) {
-        for (const p of plans) o.overlays.push(makeOverlay(o, p.target, p.monitor, p.home, true));
-    } else {
-        o.overlays.push(makeOverlay(o, homeTarget(targets), null, true, layered));
-    }
-}
-
-/** The control pill on the home overlay. Sets o.refresh and o.snap. */
-function buildPill(o) {
-    const pill = new Gtk.Box({
+/** The control pill, for the home overlay. Sets `pill`. */
+function buildPill() {
+    const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 10,
         halign: Gtk.Align.CENTER,
         valign: Gtk.Align.END,
         margin_bottom: 48,
     });
-    pill.add_css_class('shot-pill');
+    box.add_css_class('shot-pill');
 
     const header = new Gtk.CenterBox();
     const modes = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
@@ -802,19 +944,17 @@ function buildPill(o) {
     closeBtn.add_css_class('shot-close');
     closeBtn.set_tooltip_text('Close (Esc)');
     closeBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Close']);
-    closeBtn.connect('clicked', () => {
-        if (o === open) hide();
-    });
+    closeBtn.connect('clicked', () => hide());
     header.set_end_widget(closeBtn);
-    pill.append(header);
+    box.append(header);
     const windowRow = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
-    pill.append(windowRow);
+    box.append(windowRow);
     const hint = new Gtk.Label({ label: '' });
     hint.add_css_class('shot-hint');
-    pill.append(hint);
+    box.append(hint);
 
     const actions = new Gtk.Box({ spacing: 8, halign: Gtk.Align.CENTER });
-    pill.append(actions);
+    box.append(actions);
     const cursorToggle = new Gtk.ToggleButton({
         icon_name: 'input-mouse-symbolic',
         sensitive: false,
@@ -830,123 +970,126 @@ function buildPill(o) {
     snap.add_css_class('shot-shutter');
     snap.set_tooltip_text('Capture (Enter)');
     snap.update_property([Gtk.AccessibleProperty.LABEL], ['Capture']);
-    snap.connect('clicked', () => captureNow(o));
+    snap.connect('clicked', () => captureNow(open));
     actions.append(snap);
-    o.snap = snap;
     const videoBtn = new Gtk.Button({ icon_name: 'media-record-symbolic', sensitive: false });
     videoBtn.add_css_class('shot-icon');
     videoBtn.set_tooltip_text('Recording lands with wlr-screencopy (a real capture stream)');
     videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 
-    o.refresh = () => {
-        if (o !== open) return;
-        // A pick from a previous open (or a since-closed / off-workspace window)
-        // must not silently arm Capture: the Core rejects stashed ids, so a
-        // stale pick would click through to nothing.
-        if (
-            pickedWindow !== null &&
-            !windowsList.some((w) => w.id === pickedWindow && w.workspace === activeWs)
-        ) {
-            pickedWindow = null;
-        }
-        for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
-        for (const [label, icon, m] of [
-            ['Screen', 'video-display-symbolic', 'screen'],
-            ['Window', 'focus-windows-symbolic', 'window'],
-            ['Region', 'edit-select-all-symbolic', 'region'],
-        ]) {
+    pill = { modes, windowRow, hint, snap };
+    return box;
+}
+
+/** Bring the pill and every overlay in line with the current opening. */
+function refreshUi() {
+    const o = open;
+    if (!o || !pill) return;
+    const { modes, windowRow, hint, snap } = pill;
+    // A pick from a previous open (or a since-closed / off-workspace window)
+    // must not silently arm Capture: the Core rejects stashed ids, so a
+    // stale pick would click through to nothing.
+    if (
+        pickedWindow !== null &&
+        !windowsList.some((w) => w.id === pickedWindow && w.workspace === activeWs)
+    ) {
+        pickedWindow = null;
+    }
+    for (let c = modes.get_first_child(); c; c = modes.get_first_child()) modes.remove(c);
+    for (const [label, icon, m] of [
+        ['Screen', 'video-display-symbolic', 'screen'],
+        ['Window', 'focus-windows-symbolic', 'window'],
+        ['Region', 'edit-select-all-symbolic', 'region'],
+    ]) {
+        const b = new Gtk.Button();
+        const hb = new Gtk.Box({ spacing: 6 });
+        hb.append(new Gtk.Image({ icon_name: icon, pixel_size: 14 }));
+        hb.append(new Gtk.Label({ label }));
+        b.set_child(hb);
+        if (mode === m) b.add_css_class('suggested-action');
+        b.connect('clicked', () => {
+            mode = m;
+            region = null;
+            dragS = null;
+            refreshUi();
+        });
+        modes.append(b);
+    }
+    for (let c = windowRow.get_first_child(); c; c = windowRow.get_first_child())
+        windowRow.remove(c);
+    const several = targets.length > 1;
+    if (mode === 'screen' && several) {
+        // A screen picker only when there is a choice to make. On one monitor the
+        // row would be a single button that changes nothing. The number comes
+        // first: it is what the badge on each screen shows.
+        for (const t of targets) {
             const b = new Gtk.Button();
-            const hb = new Gtk.Box({ spacing: 6 });
-            hb.append(new Gtk.Image({ icon_name: icon, pixel_size: 14 }));
-            hb.append(new Gtk.Label({ label }));
+            const hb = new Gtk.Box({ spacing: 8 });
+            const num = new Gtk.Label({ label: `${t.number}` });
+            num.add_css_class('shot-screen-number');
+            hb.append(num);
+            hb.append(new Gtk.Label({
+                label: t.label,
+                ellipsize: Pango.EllipsizeMode.END,
+                max_width_chars: 24,
+            }));
             b.set_child(hb);
-            if (mode === m) b.add_css_class('suggested-action');
+            b.set_tooltip_text(`${t.name}${t.primary ? ' (primary)' : ''}`);
+            b.update_property([Gtk.AccessibleProperty.LABEL], [`Screen ${t.number}, ${t.label}`]);
+            if (chosen === t.name) b.add_css_class('suggested-action');
+            b.connect('clicked', () => chooseScreen(t.name, true));
+            windowRow.append(b);
+        }
+    }
+    if (mode === 'window') {
+        // Only active-workspace windows are on screen to capture (the Core
+        // rejects stashed ids — no file would appear).
+        const here = windowsList.filter((w) => w.workspace === activeWs);
+        if (!here.length) windowRow.append(new Gtk.Label({ label: 'No windows' }));
+        for (const w of here.slice(0, 6)) {
+            const b = new Gtk.Button({ label: w.title.slice(0, 22) });
+            if (pickedWindow === w.id) b.add_css_class('suggested-action');
             b.connect('clicked', () => {
-                mode = m;
-                region = null;
-                dragOv = null;
-                o.refresh();
+                pickedWindow = w.id;
+                refreshUi();
             });
-            modes.append(b);
+            windowRow.append(b);
         }
-        for (let c = windowRow.get_first_child(); c; c = windowRow.get_first_child())
-            windowRow.remove(c);
-        const several = targets.length > 1;
-        if (mode === 'screen' && several) {
-            // A screen picker only when there is a choice to make. On one monitor the
-            // row would be a single button that changes nothing. The number comes
-            // first: it is what the badge on each screen shows.
-            for (const t of targets) {
-                const b = new Gtk.Button();
-                const hb = new Gtk.Box({ spacing: 8 });
-                const num = new Gtk.Label({ label: `${t.number}` });
-                num.add_css_class('shot-screen-number');
-                hb.append(num);
-                hb.append(new Gtk.Label({
-                    label: t.label,
-                    ellipsize: Pango.EllipsizeMode.END,
-                    max_width_chars: 24,
-                }));
-                b.set_child(hb);
-                b.set_tooltip_text(`${t.name}${t.primary ? ' (primary)' : ''}`);
-                b.update_property([Gtk.AccessibleProperty.LABEL], [`Screen ${t.number}, ${t.label}`]);
-                if (chosen === t.name) b.add_css_class('suggested-action');
-                b.connect('clicked', () => chooseScreen(t.name, true));
-                windowRow.append(b);
-            }
-        }
-        if (mode === 'window') {
-            // Only active-workspace windows are on screen to capture (the Core
-            // rejects stashed ids — no file would appear).
-            const here = windowsList.filter((w) => w.workspace === activeWs);
-            if (!here.length) windowRow.append(new Gtk.Label({ label: 'No windows' }));
-            for (const w of here.slice(0, 6)) {
-                const b = new Gtk.Button({ label: w.title.slice(0, 22) });
-                if (pickedWindow === w.id) b.add_css_class('suggested-action');
-                b.connect('clicked', () => {
-                    pickedWindow = w.id;
-                    o.refresh();
-                });
-                windowRow.append(b);
-            }
-        }
-        const chosenTarget = targets.find((t) => t.name === chosen);
-        hint.set_label(
-            mode === 'region'
-                ? region
-                    ? `Region: ${region.w}×${region.h}`
-                    : 'Drag on any screen to select a region'
-                : mode === 'window'
-                  ? 'Pick a window (active workspace only), then Capture'
-                  : several && chosenTarget
-                    ? `Captures screen ${chosenTarget.number}. Click a screen to choose another.`
-                    : 'Captures the whole screen'
-        );
-        snap.set_sensitive(
-            mode === 'screen' ||
-                (mode === 'window' && pickedWindow !== null) ||
-                (mode === 'region' && region !== null)
-        );
-        // The overlays. Badges, frame and veil only in Screen mode and only with a
-        // choice to make: in Region and Window mode they would cover what is being
-        // selected.
-        const marks = mode === 'screen' && several;
-        for (const ov of o.overlays) {
-            const isChosen = ov.connector !== null && ov.connector === chosen;
-            if (ov.badge) {
-                ov.badge.set_visible(marks);
-                if (isChosen) ov.badge.add_css_class('shot-badge-chosen');
-                else ov.badge.remove_css_class('shot-badge-chosen');
-            }
-            ov.frame.set_visible(marks && isChosen);
-            ov.veil.set_visible(marks && !isChosen);
-            // The rubber band shows only where the region is or is being drawn, so
-            // no uncapturable selection lingers on another screen.
-            ov.rubber.set_visible(dragOv === ov || region?.ov === ov);
-        }
-    };
-    return pill;
+    }
+    const chosenTarget = targets.find((t) => t.name === chosen);
+    hint.set_label(
+        mode === 'region'
+            ? region
+                ? `Region: ${region.w}×${region.h}`
+                : 'Drag on any screen to select a region'
+            : mode === 'window'
+              ? 'Pick a window (active workspace only), then Capture'
+              : several && chosenTarget
+                ? `Captures screen ${chosenTarget.number}. Click a screen to choose another.`
+                : 'Captures the whole screen'
+    );
+    snap.set_sensitive(
+        mode === 'screen' ||
+            (mode === 'window' && pickedWindow !== null) ||
+            (mode === 'region' && region !== null)
+    );
+    // The overlays. Badges, frame and veil only in Screen mode and only with a
+    // choice to make: in Region and Window mode they would cover what is being
+    // selected.
+    const marks = mode === 'screen' && several;
+    for (const s of o.screens) {
+        const ov = s.ov;
+        const isChosen = s.connector !== null && s.connector === chosen;
+        ov.badge.set_visible(marks && s.target !== null);
+        if (isChosen) ov.badge.add_css_class('shot-badge-chosen');
+        else ov.badge.remove_css_class('shot-badge-chosen');
+        ov.frame.set_visible(marks && isChosen);
+        ov.veil.set_visible(marks && !isChosen);
+        // The rubber band shows only where the region is or is being drawn, so
+        // no uncapturable selection lingers on another screen.
+        ov.rubber.set_visible(dragS === s || region?.s === s);
+    }
 }
 
 app.connect('activate', () => {
@@ -957,6 +1100,12 @@ app.connect('activate', () => {
         if (!channel.ready) channel.open();
         // Ghosted: a capture is landing and closes the tool itself when it has.
         if (open && !visible) return;
+        // Still unmapping after a close: this toggle decides whether it opens again
+        // once that is done.
+        if (!open && closing) {
+            reopenWanted = !reopenWanted;
+            return;
+        }
         if (open) hide();
         else show();
         return;
@@ -975,6 +1124,8 @@ app.connect('activate', () => {
     const css = new Gtk.CssProvider();
     css.load_from_string(`
         window.theshell-shot { background: rgba(10, 12, 16, 0.45); }
+        /* The empty frame an overlay paints before it unmaps (closeOverlay). */
+        window.theshell-shot.shot-closing { background: none; box-shadow: none; }
         .shot-pill { background: rgba(28, 28, 34, 0.97); border-radius: 18px; padding: 14px 16px;
                      border: 1px solid rgba(255, 255, 255, 0.09);
                      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
