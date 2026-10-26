@@ -1453,9 +1453,21 @@ export class ExtensionHost {
         } catch (e) {
             return; // root may not exist; that's fine
         }
-        monitor.connect('changed', (_m, file, _other, event) => {
+        monitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
             const dir = file.get_path();
+            // With WATCH_MOVES a rename inside the root is ONE event: `file` is the
+            // old name, `other` the new. The settings installer moves its
+            // `.staging-*` copy onto the extension's name this way, after parking
+            // the old copy as `.old-*`. Treat it as the old name leaving and the
+            // new name arriving. A dot name is the installer's parked or staged
+            // copy: loading `.old-*` would bring back the version being replaced.
+            if (event === E.RENAMED) {
+                this._unloadByDir(dir);
+                const to = other && other.get_path();
+                if (to && !GLib.path_get_basename(to).startsWith('.')) this._scheduleRootAdd(to);
+                return;
+            }
             if (event === E.CREATED || event === E.MOVED_IN) {
                 // A whole extension dir appeared — debounce (its files may not be there yet).
                 this._scheduleRootAdd(dir);
