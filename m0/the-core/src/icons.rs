@@ -1,69 +1,545 @@
-//! App-icon resolution + rasterization for shell chrome (stack tab icons).
+//! App-icon resolution + rasterization for shell chrome (stack tab icons and the
+//! overview's search results).
 //!
-//! Resolves a window's `app_id` to an icon file via the freedesktop icon theme, then
-//! rasterizes it to a premultiplied-RGBA buffer the caller wraps in a Smithay
-//! `MemoryRenderBuffer` (same path as the text labels in [`crate::text`]). SVG icons
-//! render at the exact target size (via `resvg`); raster icons are decoded and scaled
-//! to fit (via `tiny_skia`). Output is premultiplied RGBA (`R,G,B,A` bytes) so the
-//! GLES renderer blends it correctly — matching [`crate::text`].
+//! Resolves an icon name (a window's `app_id`, or a .desktop file's `Icon=`) to a
+//! file the way GTK does, then rasterizes it to a premultiplied-RGBA buffer the
+//! caller wraps in a Smithay `MemoryRenderBuffer` (same path as the text labels in
+//! [`crate::text`]). SVG icons render at the exact target size (via `resvg`); raster
+//! icons are decoded and scaled to fit (via `tiny_skia`). Output is premultiplied
+//! RGBA (`R,G,B,A` bytes) so the GLES renderer blends it correctly, matching
+//! [`crate::text`].
+//!
+//! The search order follows GTK 4: the session's icon theme and the themes it
+//! inherits, then Adwaita and the themes it inherits, then hicolor, then the
+//! unthemed pixmaps directories. The session's theme is `gtk-icon-theme-name` from
+//! GTK's settings.ini, else Adwaita, which is also GTK's default. A theme picked
+//! only through gsettings is not read: that needs dconf or the settings portal.
+//!
+//! The parsed themes (their index.theme files and which of their directories
+//! exist) are kept for [`REFRESH`] and then read again, so a theme change or a new
+//! Flatpak's icon directory shows up without a restart. A lookup itself only
+//! `stat`s candidate files.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use resvg::usvg;
+
+/// Themes kept in one search chain before hicolor, counting Adwaita and every
+/// theme reached through `Inherits=`.
+const MAX_THEMES: usize = 12;
+/// Directories kept per theme index. hicolor lists about 650.
+const MAX_DIRS_PER_THEME: usize = 2048;
+/// Existing `<base>/<theme>/<dir>` paths kept per theme.
+const MAX_FOUND_PER_THEME: usize = 4096;
+/// Base directories taken from the environment.
+const MAX_BASES: usize = 32;
+/// Largest index.theme read. hicolor's is 55 KiB.
+const MAX_INDEX_BYTES: u64 = 1024 * 1024;
+/// Largest GTK settings.ini read.
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+/// Largest icon file read.
+const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
+/// Longest icon or theme name accepted: NAME_MAX for a file name.
+const MAX_NAME_LEN: usize = 255;
+/// How long the parsed themes are used before the environment is read again.
+const REFRESH: Duration = Duration::from_secs(30);
+
+/// The theme GTK 4 falls back to before hicolor, and its default theme.
+const DEFAULT_THEME: &str = "Adwaita";
+const HICOLOR: &str = "hicolor";
+
+/// Drawn when neither the named icon nor the theme's fallback resolves: a
+/// generic window, so a launcher tile is never empty.
+const BUILTIN_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<rect x="6" y="9" width="52" height="46" rx="8" fill="#77767b"/>
+<rect x="11" y="21" width="42" height="29" rx="3" fill="#f6f5f4"/>
+<circle cx="14" cy="15" r="2" fill="#f6f5f4"/>
+<circle cx="21" cy="15" r="2" fill="#f6f5f4"/>
+</svg>"##;
 
 /// Resolve `app_id` to an icon and rasterize it into a `size`×`size`
 /// premultiplied-RGBA buffer (`size*size*4` bytes), or `None` if no icon is found or
 /// it can't be decoded. The icon is scaled to fit and centred within the square.
 pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
-    if app_id.is_empty() || size == 0 {
+    if size == 0 {
         return None;
     }
-    // SECURITY: app_id / icon-name is RAW client input (xdg_toplevel.set_app_id,
-    // or an Icon= field from a user-writable .desktop). freedesktop-icons' final
-    // fallback treats a name containing a path as a literal file path with a
-    // client-chosen PARENT directory, so an app_id like "/tmp/x/fifo" makes the
-    // compositor fs::read an arbitrary path on the render thread — a FIFO hangs
-    // it forever, /dev/zero exhausts memory. An icon NAME per the spec is never
-    // a path: reject anything with a separator, a `..`, or a leading dot.
-    if app_id.contains('/')
-        || app_id.contains("..")
-        || app_id.starts_with('.')
-        || app_id.contains('\0')
+    let path = resolver().find(app_id, size)?;
+    render_file(&path, size)
+}
+
+/// The built-in generic app icon at `size`×`size`, for when no theme has one.
+pub fn render_builtin_icon(size: u16) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    render_svg(BUILTIN_ICON_SVG.as_bytes(), size)
+}
+
+/// The icon file `name` resolves to at `size` px in the session's themes.
+pub fn find_icon_path(name: &str, size: u16) -> Option<PathBuf> {
+    resolver().find(name, size)
+}
+
+/// `name` as an icon name, or `None` when it can't be one.
+///
+/// SECURITY: the name is RAW client input (xdg_toplevel.set_app_id, or an Icon=
+/// field from a user-writable .desktop). Joined onto a theme directory, a name with
+/// a separator or a `..` picks a client-chosen file, and reading a FIFO there hangs
+/// the reading thread forever while /dev/zero exhausts memory. An icon NAME per the
+/// spec is never a path: reject anything with a separator, a `..`, a leading dot or
+/// a NUL. An absolute `Icon=` path is valid in a .desktop file, but it is not
+/// followed here either; such an entry shows the fallback icon.
+///
+/// GIO strips a `.png`, `.svg` or `.xpm` a .desktop file wrongly puts on the name,
+/// so this does too.
+fn icon_name(name: &str) -> Option<&str> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || name.contains('/')
+        || name.contains("..")
+        || name.starts_with('.')
+        || name.contains('\0')
     {
         return None;
     }
-    let path = freedesktop_icons::lookup(app_id)
-        .with_size(size)
-        .with_scale(1)
-        .find()?;
-    // Defence in depth: even a clean name must resolve to a REGULAR file of
-    // bounded size — never a FIFO/device/socket (blocking read) — and the read
-    // is capped so a hostile theme file can't balloon memory on the render
-    // thread.
-    // Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open
-    // is a TOCTOU: a user-writable icon theme could swap the file for a FIFO
-    // between the check and open(), and a blocking open() of a reader-less FIFO
-    // hangs the render thread. O_NONBLOCK makes the open return immediately for
-    // a FIFO, and fstat on the fd (not the path) then rejects anything that
-    // isn't a regular file — no window between the check and the file we read.
+    let base = [".png", ".svg", ".xpm"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    (!base.is_empty()).then_some(base)
+}
+
+/// The parsed themes, read again once they are [`REFRESH`] old. Building happens
+/// outside the lock, so a thread that finds a fresh set never waits for another
+/// thread's build.
+fn resolver() -> Arc<Resolver> {
+    static CURRENT: Mutex<Option<(Instant, Arc<Resolver>)>> = Mutex::new(None);
+    if let Some((at, r)) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < REFRESH {
+            return r.clone();
+        }
+    }
+    let r = Arc::new(Resolver::from_env());
+    tracing::debug!(themes = ?r.theme_names(), "icon themes read");
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), r.clone()));
+    r
+}
+
+/// How a theme directory's icons match sizes, per the Icon Theme spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirKind {
+    Fixed,
+    Scalable,
+    Threshold,
+}
+
+/// One directory section of an index.theme.
+#[derive(Clone, Debug)]
+struct ThemeDir {
+    rel: String,
+    size: i32,
+    scale: i32,
+    min: i32,
+    max: i32,
+    threshold: i32,
+    kind: DirKind,
+}
+
+impl ThemeDir {
+    /// The spec's DirectorySizeDistance for an icon `px` pixels square at scale 1.
+    /// 0 means the directory's icons fit that size.
+    fn distance(&self, px: i32) -> i32 {
+        let s = self.scale;
+        let (lo, hi) = match self.kind {
+            DirKind::Fixed => (self.size * s, self.size * s),
+            DirKind::Scalable => (self.min * s, self.max * s),
+            DirKind::Threshold => (
+                (self.size - self.threshold) * s,
+                (self.size + self.threshold) * s,
+            ),
+        };
+        if px < lo {
+            lo - px
+        } else if px > hi {
+            px - hi
+        } else {
+            0
+        }
+    }
+}
+
+/// One theme of the chain: its directories, and every `<base>/<theme>/<dir>`
+/// that exists, as (index into `dirs`, path).
+struct Theme {
+    name: String,
+    dirs: Vec<ThemeDir>,
+    found: Vec<(usize, PathBuf)>,
+}
+
+/// The icon search chain for one environment.
+pub(crate) struct Resolver {
+    themes: Vec<Theme>,
+    /// Unthemed icons, as `<dir>/<name>.<ext>`.
+    pixmaps: Vec<PathBuf>,
+}
+
+impl Resolver {
+    /// The chain for this process's environment.
+    fn from_env() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let data_home =
+            absolute_env("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+        let config_home =
+            absolute_env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let data_dirs: Vec<PathBuf> = std::env::var_os("XDG_DATA_DIRS")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| p.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    PathBuf::from("/usr/local/share"),
+                    PathBuf::from("/usr/share"),
+                ]
+            });
+
+        // GTK 4's order: the user's data dir, ~/.icons, then the system data dirs.
+        let mut bases = Vec::new();
+        bases.extend(data_home.iter().map(|d| d.join("icons")));
+        bases.extend(home.iter().map(|h| h.join(".icons")));
+        bases.extend(data_dirs.iter().map(|d| d.join("icons")));
+        let mut pixmaps: Vec<PathBuf> = data_dirs.iter().map(|d| d.join("pixmaps")).collect();
+        pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
+
+        let theme = config_home
+            .and_then(|c| {
+                ["gtk-4.0", "gtk-3.0"].iter().find_map(|v| {
+                    let text = read_capped(&c.join(v).join("settings.ini"), MAX_SETTINGS_BYTES)?;
+                    theme_from_settings_ini(&String::from_utf8_lossy(&text))
+                })
+            })
+            .unwrap_or_else(|| DEFAULT_THEME.to_string());
+        Self::new(&theme, &bases, &pixmaps)
+    }
+
+    /// The chain starting at `theme`, with themes in `bases` (each holding
+    /// `<theme>/index.theme`) and unthemed icons in `pixmaps`.
+    pub(crate) fn new(theme: &str, bases: &[PathBuf], pixmaps: &[PathBuf]) -> Self {
+        let bases = existing_dirs(bases);
+        let mut themes = Vec::new();
+        // hicolor is the last theme searched, even when a theme above inherits
+        // it: the walk skips it and it goes on the end.
+        let mut seen = HashSet::from([HICOLOR.to_string()]);
+        for start in [theme, DEFAULT_THEME] {
+            add_theme(start, &bases, &mut seen, &mut themes);
+        }
+        seen.remove(HICOLOR);
+        add_theme(HICOLOR, &bases, &mut seen, &mut themes);
+        Self {
+            themes,
+            pixmaps: existing_dirs(pixmaps),
+        }
+    }
+
+    /// The file for icon `name` at `px` pixels: the closest size in the first
+    /// theme that has it, else an unthemed icon. PNG wins over SVG in one
+    /// directory, as the spec orders them. XPM is never returned: the Core does
+    /// not decode it, and skipping it lets a later theme or the fallback answer.
+    pub(crate) fn find(&self, name: &str, px: u16) -> Option<PathBuf> {
+        let name = icon_name(name)?;
+        let px = px.max(1) as i32;
+        let files = [format!("{name}.png"), format!("{name}.svg")];
+        let mut order: Vec<(i32, bool, usize)> = Vec::new();
+        for theme in &self.themes {
+            order.clear();
+            order.extend(theme.found.iter().enumerate().map(|(i, (d, _))| {
+                let dir = &theme.dirs[*d];
+                // On a tie, prefer the directory whose icons are not smaller than
+                // asked: scaling up blurs.
+                (dir.distance(px), dir.size * dir.scale < px, i)
+            }));
+            order.sort_unstable();
+            for &(_, _, i) in &order {
+                if let Some(p) = first_file(&theme.found[i].1, &files) {
+                    return Some(p);
+                }
+            }
+        }
+        self.pixmaps.iter().find_map(|dir| first_file(dir, &files))
+    }
+
+    fn theme_names(&self) -> Vec<&str> {
+        self.themes.iter().map(|t| t.name.as_str()).collect()
+    }
+}
+
+/// `dir/file` for the first of `files` that is a regular file.
+fn first_file(dir: &Path, files: &[String]) -> Option<PathBuf> {
+    files.iter().map(|f| dir.join(f)).find(|p| p.is_file())
+}
+
+fn absolute_env(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The directories of `dirs` that exist, without repeats, at most [`MAX_BASES`].
+fn existing_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if out.len() >= MAX_BASES {
+            break;
+        }
+        if !out.contains(d) && d.is_dir() {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
+/// Add theme `name` and, depth first, the themes it inherits.
+fn add_theme(name: &str, bases: &[PathBuf], seen: &mut HashSet<String>, out: &mut Vec<Theme>) {
+    // hicolor always fits: it is the fallback every theme relies on.
+    let full = out.len() >= MAX_THEMES && name != HICOLOR;
+    if full || icon_name(name) != Some(name) || !seen.insert(name.to_string()) {
+        return;
+    }
+    let roots: Vec<PathBuf> = bases
+        .iter()
+        .map(|b| b.join(name))
+        .filter(|r| r.is_dir())
+        .collect();
+    // A theme's directories are searched under every base that has the theme.
+    // The spec reads only the first index.theme found, but a Flatpak export or a
+    // user's copy of hicolor may carry an index listing fewer directories than the
+    // system's, so the directory lists of all of them are merged. Inherits= comes
+    // from the first.
+    let mut inherits = None;
+    let mut dirs: Vec<ThemeDir> = Vec::new();
+    let mut have = HashSet::new();
+    for root in &roots {
+        let Some(text) = read_capped(&root.join("index.theme"), MAX_INDEX_BYTES) else {
+            continue;
+        };
+        let (parents, more) = parse_index(&String::from_utf8_lossy(&text));
+        inherits.get_or_insert(parents);
+        for d in more {
+            if dirs.len() >= MAX_DIRS_PER_THEME {
+                break;
+            }
+            if have.insert(d.rel.clone()) {
+                dirs.push(d);
+            }
+        }
+    }
+    let Some(inherits) = inherits else {
+        return;
+    };
+    // Which listed directories exist: hicolor lists about 650 and a base has a
+    // few dozen, so listing each root two levels deep takes a few dozen
+    // read_dir calls where a stat per listed directory would take thousands.
+    let present: Vec<HashSet<String>> = roots.iter().map(|r| subdirs(r)).collect();
+    let mut found = Vec::new();
+    'dirs: for (i, dir) in dirs.iter().enumerate() {
+        for (root, present) in roots.iter().zip(&present) {
+            if found.len() >= MAX_FOUND_PER_THEME {
+                break 'dirs;
+            }
+            let p = root.join(&dir.rel);
+            let exists = if dir.rel.matches('/').count() <= 1 {
+                present.contains(&dir.rel)
+            } else {
+                p.is_dir()
+            };
+            if exists {
+                found.push((i, p));
+            }
+        }
+    }
+    out.push(Theme {
+        name: name.to_string(),
+        dirs,
+        found,
+    });
+    for parent in inherits {
+        add_theme(&parent, bases, seen, out);
+    }
+}
+
+/// The directories one and two levels below `root`, as `a` and `a/b`, at most
+/// [`MAX_FOUND_PER_THEME`]. Symlinks to directories count.
+fn subdirs(root: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let list = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            // d_type answers without a stat; only a symlink needs one.
+            .filter(|e| match e.file_type() {
+                Ok(t) if t.is_symlink() => e.path().is_dir(),
+                Ok(t) => t.is_dir(),
+                Err(_) => false,
+            })
+            .filter_map(|e| e.file_name().into_string().ok())
+            .take(MAX_FOUND_PER_THEME)
+            .collect()
+    };
+    for a in list(root) {
+        for b in list(&root.join(&a)) {
+            if out.len() >= MAX_FOUND_PER_THEME {
+                return out;
+            }
+            out.insert(format!("{a}/{b}"));
+        }
+        out.insert(a);
+    }
+    out
+}
+
+/// The `Inherits=` list and the directory sections of an index.theme.
+fn parse_index(text: &str) -> (Vec<String>, Vec<ThemeDir>) {
+    let mut section = "";
+    let mut head: HashMap<&str, &str> = HashMap::new();
+    let mut sections: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if section == "Icon Theme" {
+            head.insert(k, v);
+        } else if !section.is_empty()
+            && matches!(
+                k,
+                "Size" | "Scale" | "Type" | "MinSize" | "MaxSize" | "Threshold"
+            )
+        {
+            sections.entry(section).or_default().insert(k, v);
+        }
+    }
+    let list = |key: &str| -> Vec<&str> {
+        head.get(key)
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let inherits = list("Inherits").into_iter().map(String::from).collect();
+    let mut dirs = Vec::new();
+    let mut listed = HashSet::new();
+    for rel in list("Directories")
+        .into_iter()
+        .chain(list("ScaledDirectories"))
+    {
+        if dirs.len() >= MAX_DIRS_PER_THEME {
+            break;
+        }
+        // A directory name is relative and stays inside the theme.
+        if rel.starts_with('/')
+            || rel.split('/').any(|c| c == ".." || c.is_empty())
+            || !listed.insert(rel)
+        {
+            continue;
+        }
+        let Some(props) = sections.get(rel) else {
+            continue;
+        };
+        let num = |k: &str| props.get(k).and_then(|v| v.parse::<i32>().ok());
+        // Bounded so the distance arithmetic cannot overflow.
+        let Some(size) = num("Size").filter(|s| (1..=4096).contains(s)) else {
+            continue;
+        };
+        let kind = match props.get("Type").copied() {
+            Some("Fixed") => DirKind::Fixed,
+            Some("Scalable") => DirKind::Scalable,
+            _ => DirKind::Threshold,
+        };
+        dirs.push(ThemeDir {
+            rel: rel.to_string(),
+            size,
+            scale: num("Scale").unwrap_or(1).clamp(1, 16),
+            min: num("MinSize").unwrap_or(size).clamp(1, 4096),
+            max: num("MaxSize").unwrap_or(size).clamp(1, 4096),
+            threshold: num("Threshold").unwrap_or(2).clamp(0, 4096),
+            kind,
+        });
+    }
+    (inherits, dirs)
+}
+
+/// `gtk-icon-theme-name` from the `[Settings]` group of a GTK settings.ini.
+fn theme_from_settings_ini(text: &str) -> Option<String> {
+    let mut in_settings = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_settings = name.trim() == "Settings";
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "gtk-icon-theme-name" {
+            let v = v.trim().trim_matches('"');
+            return (icon_name(v) == Some(v)).then(|| v.to_string());
+        }
+    }
+    None
+}
+
+/// Read a REGULAR file of at most `cap` bytes.
+///
+/// Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open is a
+/// TOCTOU: a user-writable icon theme could swap the file for a FIFO between the
+/// check and open(), and a blocking open() of a reader-less FIFO hangs the reading
+/// thread. O_NONBLOCK makes the open return at once for a FIFO, and fstat on the fd
+/// (not the path) then rejects anything that isn't a regular file. The read is
+/// capped so a hostile theme file can't balloon memory.
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .ok()?;
-    let opened_meta = f.metadata().ok()?;
-    if !opened_meta.is_file() || opened_meta.len() > MAX_ICON_BYTES {
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap {
         return None;
     }
-    // Drop O_NONBLOCK for the read itself (a regular file ignores it either way,
-    // but keep the read semantics ordinary).
-    use std::io::Read;
     let mut data = Vec::new();
-    f.take(MAX_ICON_BYTES).read_to_end(&mut data).ok()?;
-    let mut target = Pixmap::new(size as u32, size as u32)?;
-    let dim = size as f32;
+    f.take(cap).read_to_end(&mut data).ok()?;
+    Some(data)
+}
 
+/// Rasterize the icon file at `path` to `size`×`size`.
+fn render_file(path: &Path, size: u16) -> Option<Vec<u8>> {
+    let data = read_capped(path, MAX_ICON_BYTES)?;
     // Icon themes ship SVG or PNG (the Icon Theme spec also allows legacy XPM, which
     // is effectively extinct and which we don't decode). Dispatch on the extension so
     // an unsupported format is an explicit "no icon" rather than a silent PNG-decode
@@ -73,32 +549,44 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "svg" || ext == "svgz" {
-        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
-        let s = tree.size();
-        let scale = dim / s.width().max(s.height());
-        let tx = (dim - s.width() * scale) / 2.0;
-        let ty = (dim - s.height() * scale) / 2.0;
-        let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
-        resvg::render(&tree, transform, &mut target.as_mut());
+        render_svg(&data, size)
     } else if ext == "png" {
-        let src = Pixmap::decode_png(&data).ok()?;
-        let (sw, sh) = (src.width() as f32, src.height() as f32);
-        let scale = (dim / sw).min(dim / sh);
-        let tx = (dim - sw * scale) / 2.0;
-        let ty = (dim - sh * scale) / 2.0;
-        let paint = PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        };
-        let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
-        target
-            .as_mut()
-            .draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+        render_png(&data, size)
     } else {
-        return None; // unsupported icon format (e.g. XPM)
+        None
     }
+}
 
-    // tiny_skia stores premultiplied RGBA — exactly what the overlay wants.
+fn render_svg(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    let mut target = Pixmap::new(size as u32, size as u32)?;
+    let dim = size as f32;
+    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let s = tree.size();
+    let scale = dim / s.width().max(s.height());
+    let tx = (dim - s.width() * scale) / 2.0;
+    let ty = (dim - s.height() * scale) / 2.0;
+    let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
+    resvg::render(&tree, transform, &mut target.as_mut());
+    // tiny_skia stores premultiplied RGBA, exactly what the overlay wants.
+    Some(target.data().to_vec())
+}
+
+fn render_png(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    let mut target = Pixmap::new(size as u32, size as u32)?;
+    let dim = size as f32;
+    let src = Pixmap::decode_png(data).ok()?;
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    let scale = (dim / sw).min(dim / sh);
+    let tx = (dim - sw * scale) / 2.0;
+    let ty = (dim - sh * scale) / 2.0;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
+    target
+        .as_mut()
+        .draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
     Some(target.data().to_vec())
 }
 
@@ -106,12 +594,300 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A scratch tree under the temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("icons-test-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, data).unwrap();
+            p
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn png(px: u32) -> Vec<u8> {
+        let mut p = Pixmap::new(px, px).unwrap();
+        p.fill(resvg::tiny_skia::Color::from_rgba8(200, 40, 40, 255));
+        p.encode_png().unwrap()
+    }
+
+    const SVG: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#3584e4"/></svg>"##;
+
+    /// A theme tree like a GNOME install: `Session` inherits `Parent`, which
+    /// inherits hicolor; Adwaita has the mimetype fallback; a second base (a
+    /// Flatpak export, searched first) has more hicolor icons and an index of its
+    /// own that lists only one directory.
+    fn tree() -> (Scratch, Resolver) {
+        let s = Scratch::new(
+            &format!("{:?}", std::thread::current().id())
+                .replace(|c: char| !c.is_alphanumeric(), ""),
+        );
+        s.write(
+            "usr/icons/Session/index.theme",
+            b"[Icon Theme]\nName=Session\nInherits=Parent,hicolor\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n",
+        );
+        s.write("usr/icons/Session/48x48/apps/themed.png", &png(48));
+        s.write(
+            "usr/icons/Parent/index.theme",
+            b"[Icon Theme]\nName=Parent\nInherits=hicolor\nDirectories=48x48/legacy,16x16/legacy\n\n[48x48/legacy]\nSize=48\nType=Fixed\n\n[16x16/legacy]\nSize=16\nType=Fixed\n",
+        );
+        s.write("usr/icons/Parent/48x48/legacy/legacy-name.png", &png(48));
+        s.write("usr/icons/Parent/16x16/legacy/legacy-name.png", &png(16));
+        s.write("usr/icons/Parent/16x16/legacy/small-only.png", &png(16));
+        s.write(
+            "usr/icons/Adwaita/index.theme",
+            b"[Icon Theme]\nName=Adwaita\nDirectories=scalable/mimetypes\n\n[scalable/mimetypes]\nSize=128\nMinSize=8\nMaxSize=512\nType=Scalable\n",
+        );
+        s.write(
+            "usr/icons/Adwaita/scalable/mimetypes/application-x-executable.svg",
+            SVG,
+        );
+        s.write(
+            "usr/icons/hicolor/index.theme",
+            b"[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps,scalable/apps\n\n[48x48/apps]\nSize=48\nType=Threshold\n\n[scalable/apps]\nSize=128\nMinSize=1\nMaxSize=256\nType=Scalable\n",
+        );
+        s.write(
+            "usr/icons/hicolor/scalable/apps/org.example.Vector.svg",
+            SVG,
+        );
+        s.write(
+            "usr/icons/hicolor/48x48/apps/org.example.Both.png",
+            &png(48),
+        );
+        s.write("usr/icons/hicolor/scalable/apps/org.example.Both.svg", SVG);
+        s.write(
+            "flatpak/icons/hicolor/index.theme",
+            b"[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n",
+        );
+        s.write(
+            "flatpak/icons/hicolor/scalable/apps/app.example.Flat.svg",
+            SVG,
+        );
+        s.write("pixmaps/legacy-app.png", &png(32));
+        s.write("pixmaps/xpm-only.xpm", b"/* XPM */");
+        let bases = [
+            s.path("flatpak/icons"),
+            s.path("usr/icons"),
+            s.path("missing"),
+        ];
+        let r = Resolver::new("Session", &bases, &[s.path("pixmaps")]);
+        (s, r)
+    }
+
+    #[test]
+    fn the_chain_follows_inherits_then_adwaita_then_hicolor() {
+        let (_s, r) = tree();
+        assert_eq!(r.theme_names(), ["Session", "Parent", "Adwaita", "hicolor"]);
+    }
+
+    #[test]
+    fn names_resolve_through_the_chain() {
+        let (s, r) = tree();
+        let at = |rel: &str| Some(s.path(rel));
+        assert_eq!(
+            r.find("themed", 48),
+            at("usr/icons/Session/48x48/apps/themed.png")
+        );
+        assert_eq!(
+            r.find("legacy-name", 48),
+            at("usr/icons/Parent/48x48/legacy/legacy-name.png"),
+            "an inherited theme's legacy dir"
+        );
+        assert_eq!(
+            r.find("legacy-name", 16),
+            at("usr/icons/Parent/16x16/legacy/legacy-name.png"),
+            "the exact size wins"
+        );
+        assert_eq!(
+            r.find("small-only", 96),
+            at("usr/icons/Parent/16x16/legacy/small-only.png"),
+            "the closest size when none fits"
+        );
+        assert_eq!(
+            r.find("org.example.Vector", 96),
+            at("usr/icons/hicolor/scalable/apps/org.example.Vector.svg")
+        );
+        assert_eq!(
+            r.find("org.example.Both", 48),
+            at("usr/icons/hicolor/48x48/apps/org.example.Both.png"),
+            "PNG at the fitting size"
+        );
+        assert_eq!(
+            r.find("app.example.Flat", 48),
+            at("flatpak/icons/hicolor/scalable/apps/app.example.Flat.svg"),
+            "hicolor under a second base"
+        );
+        assert_eq!(
+            r.find("application-x-executable", 48),
+            at("usr/icons/Adwaita/scalable/mimetypes/application-x-executable.svg")
+        );
+        assert_eq!(
+            r.find("legacy-app", 48),
+            at("pixmaps/legacy-app.png"),
+            "unthemed pixmaps last"
+        );
+        assert_eq!(
+            r.find("legacy-app.png", 48),
+            at("pixmaps/legacy-app.png"),
+            "an extension on the name is dropped"
+        );
+        assert_eq!(r.find("xpm-only", 48), None, "XPM is never returned");
+        assert_eq!(r.find("nothing-here", 48), None);
+    }
+
+    #[test]
+    fn path_names_never_reach_the_filesystem() {
+        let (s, r) = tree();
+        let abs = s.path("pixmaps/legacy-app.png");
+        for bad in [
+            abs.to_str().unwrap(),
+            "../pixmaps/legacy-app",
+            "./legacy-app",
+            "a/../legacy-app",
+            "",
+            ".png",
+        ] {
+            assert_eq!(r.find(bad, 48), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn rendering_a_resolved_icon_fills_the_square() {
+        let (_s, r) = tree();
+        for name in ["themed", "org.example.Vector", "legacy-app"] {
+            let px = render_file(&r.find(name, 24).unwrap(), 24).unwrap();
+            assert_eq!(px.len(), 24 * 24 * 4, "{name}");
+            assert!(
+                px.iter().any(|&b| b != 0),
+                "{name} is not fully transparent"
+            );
+        }
+    }
+
+    #[test]
+    fn inherit_cycles_and_unknown_themes_end() {
+        let s = Scratch::new("cycle");
+        s.write(
+            "icons/A/index.theme",
+            b"[Icon Theme]\nInherits=B\nDirectories=d\n[d]\nSize=48\n",
+        );
+        s.write(
+            "icons/B/index.theme",
+            b"[Icon Theme]\nInherits=A,../escape,Nope\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("A", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["A", "B"]);
+        // A chain longer than the cap still ends in hicolor.
+        for i in 0..MAX_THEMES + 3 {
+            let body = format!(
+                "[Icon Theme]\nInherits=T{}\nDirectories=d\n[d]\nSize=48\n",
+                i + 1
+            );
+            s.write(&format!("icons/T{i}/index.theme"), body.as_bytes());
+        }
+        s.write(
+            "icons/hicolor/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let long = Resolver::new("T0", &[s.path("icons")], &[]);
+        let names = long.theme_names();
+        assert_eq!(names.len(), MAX_THEMES + 1);
+        assert_eq!(names.last(), Some(&HICOLOR));
+        let none = Resolver::new("Not-installed", &[s.path("icons")], &[]);
+        assert_eq!(
+            none.theme_names(),
+            [HICOLOR],
+            "an unknown theme leaves Adwaita and hicolor"
+        );
+        assert_eq!(none.find("anything", 48), None);
+    }
+
+    #[test]
+    fn index_parsing_keeps_valid_directories_only() {
+        let (inherits, dirs) = parse_index(
+            "# comment\n[Icon Theme]\nInherits = Adwaita , hicolor\nDirectories=a,/abs,b/../c,missing,s\nScaledDirectories=a@2\n\
+             [a]\nSize=24\nType=Fixed\n[/abs]\nSize=24\n[b/../c]\nSize=24\n[s]\nSize=99999\n[a@2]\nSize=24\nScale=2\n",
+        );
+        assert_eq!(inherits, ["Adwaita", "hicolor"]);
+        let rels: Vec<&str> = dirs.iter().map(|d| d.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            ["a", "a@2"],
+            "absolute, escaping, unlisted-size and absurd entries are dropped"
+        );
+        assert_eq!(
+            dirs[1].distance(48),
+            0,
+            "a 24 px @2 dir fits a 48 px request"
+        );
+        assert_eq!(dirs[0].distance(48), 24);
+    }
+
+    #[test]
+    fn settings_ini_names_the_theme() {
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name = Papirus-Dark\n"),
+            Some("Papirus-Dark".into())
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name=\"Papirus\"\n"),
+            Some("Papirus".into())
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Other]\ngtk-icon-theme-name=X\n"),
+            None
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name=../../tmp\n"),
+            None
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-theme-name=Adwaita\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fifo_is_never_read() {
+        let s = Scratch::new("fifo");
+        let fifo = s.path("hang.png");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_capped(&fifo, 1024),
+            None,
+            "returns at once instead of blocking"
+        );
+        assert_eq!(render_file(&fifo, 24), None);
+    }
+
     #[test]
     fn degenerate_inputs_are_none() {
         // Deterministic regardless of the host icon theme.
         assert!(render_app_icon("", 24).is_none());
         assert!(render_app_icon("org.gnome.Calculator", 0).is_none());
         assert!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24).is_none());
+        assert!(render_builtin_icon(0).is_none());
     }
 
     #[test]
@@ -134,15 +910,44 @@ mod tests {
     }
 
     #[test]
-    fn resolved_icon_has_expected_size() {
-        // Only assert shape *if* an icon resolves — the CI image may have no themes.
-        if let Some(px) = render_app_icon("org.gnome.Calculator", 24) {
-            assert_eq!(
-                px.len(),
-                24 * 24 * 4,
-                "premultiplied RGBA at the requested size"
+    fn the_builtin_icon_renders() {
+        let px = render_builtin_icon(48).unwrap();
+        assert_eq!(px.len(), 48 * 48 * 4);
+        assert!(
+            px.chunks(4).filter(|p| p[3] != 0).count() > 48 * 48 / 2,
+            "covers most of the square"
+        );
+    }
+
+    // Needs this machine's icon themes (Adwaita, AdwaitaLegacy, hicolor and a
+    // Zen Browser Flatpak), so CI skips it. Run with
+    // `cargo test --lib icons -- --ignored` in a session whose XDG_DATA_DIRS
+    // lists the Flatpak exports.
+    #[test]
+    #[ignore = "needs the host's icon themes"]
+    fn host_desktop_icons_resolve() {
+        let t = Instant::now();
+        let r = Resolver::from_env();
+        eprintln!("chain {:?} built in {:?}", r.theme_names(), t.elapsed());
+        let t = Instant::now();
+        assert_eq!(r.find("definitely-not-a-real-app-id-xyz-12345", 48), None);
+        eprintln!("a full miss took {:?}", t.elapsed());
+        for name in [
+            "system-file-manager",
+            "org.gnome.Console",
+            "org.gnome.Nautilus",
+            "org.gnome.Calculator",
+            "app.zen_browser.zen",
+            "application-x-executable",
+        ] {
+            let path = find_icon_path(name, 48);
+            eprintln!("{name} -> {path:?}");
+            assert!(path.is_some(), "{name} resolves");
+            let px = render_app_icon(name, 48);
+            assert!(
+                px.is_some_and(|p| p.iter().any(|&b| b != 0)),
+                "{name} renders: {path:?}"
             );
-            assert!(px.iter().any(|&b| b != 0), "icon is not fully transparent");
         }
     }
 }
