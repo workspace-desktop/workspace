@@ -195,6 +195,14 @@ pub struct TabChromeCache {
     labels: LabelCache,
     /// The shared "×" detach glyph (same for every tab; built once).
     detach_glyph: Option<MemoryRenderBuffer>,
+    /// Each live tab's icon answer per buffer scale: the key it was for, and the
+    /// buffer or `None` for "no icon". A tab with an unchanged key reads its
+    /// answer here and never asks again, so the shared cache evicting it (more
+    /// live keys than the cache holds) cannot start a request and redraw loop.
+    /// The scale is part of the slot because the chrome is built once per
+    /// output, each time at that output's scale. Bounded by the live tabs times
+    /// the distinct output scales.
+    icons: HashMap<(WinId, u8), (crate::iconload::IconKey, Option<MemoryRenderBuffer>)>,
     /// Sliding-window rate limiter for icon requests to the icon worker. The
     /// worker does the theme lookup, file read and decode off the render thread,
     /// but each reply costs a redraw, and a client cycling its app_id every
@@ -240,31 +248,44 @@ where
     .map(OverlayElement::Memory)
 }
 
-/// A stack tab's app icon from the shared cache, or `None` while it is not ready
-/// or the app has no icon (a tab shows no fallback; the label takes the room). A
-/// miss is queued to the icon worker, within the request rate limit.
+/// Window `win`'s tab icon, or `None` while it is not ready or the app has no
+/// icon (a tab shows no fallback; the label takes the room). The tab's own slot
+/// answers first; then the shared cache, whose answer the slot keeps; a miss is
+/// queued to the icon worker, within the request rate limit at `now`.
+#[allow(clippy::too_many_arguments)]
 fn tab_icon(
+    win: WinId,
     app_id: &str,
     icon_size: i32,
     scale: f64,
     icons: &mut crate::iconload::IconCache,
     request: &mut dyn FnMut(&crate::iconload::IconKey) -> crate::iconload::Requested,
     cache: &mut TabChromeCache,
+    now: std::time::Instant,
 ) -> Option<MemoryRenderBuffer> {
     use crate::iconload::{IconKey, IconLookup, Requested};
     const ICON_REQUEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
     const ICON_REQUEST_BURST: usize = 8;
     let size = u16::try_from(icon_size).ok().filter(|s| *s > 0)?;
     let key = IconKey::new(app_id, size, scale).without_fallback();
-    match icons.lookup(&key) {
-        IconLookup::Ready(buf) => return Some(buf.clone()),
-        IconLookup::Missing => return None,
-        IconLookup::Unknown => {}
+    let slot = (win, key.scale);
+    if let Some((k, answer)) = cache.icons.get(&slot) {
+        if *k == key {
+            return answer.clone();
+        }
+    }
+    let answer = match icons.lookup(&key) {
+        IconLookup::Ready(buf) => Some(Some(buf.clone())),
+        IconLookup::Missing => Some(None),
+        IconLookup::Unknown => None,
+    };
+    if let Some(answer) = answer {
+        cache.icons.insert(slot, (key, answer.clone()));
+        return answer;
     }
     if icons.is_pending(&key) {
         return None;
     }
-    let now = std::time::Instant::now();
     let times = &mut cache.icon_request_times;
     while times.front().is_some_and(|t| now.duration_since(*t) > ICON_REQUEST_WINDOW) {
         times.pop_front();
@@ -282,8 +303,11 @@ fn tab_icon(
         }
         // The queue is full: the replies in flight bring the next frames.
         Requested::Busy => {}
-        // No worker can run: tabs stay without icons, as with no theme.
-        Requested::Unavailable => {}
+        // No worker can run: the tab keeps no icon, as with no theme, and
+        // stops asking.
+        Requested::Unavailable => {
+            cache.icons.insert(slot, (key, None));
+        }
     }
     None
 }
@@ -318,6 +342,8 @@ where
         .flat_map(|b| b.tabs.iter().map(|t| t.win))
         .collect();
     cache.labels.retain(|win, _| live.contains(win));
+    cache.icons.retain(|(win, _), _| live.contains(win));
+    let now = std::time::Instant::now();
 
     let sscale = Scale::from(scale);
     let mut out = Vec::new();
@@ -344,7 +370,7 @@ where
             let room_for_icon = label_right - label_left_with_icon >= TAB_MIN_LABEL_W;
             let app_id = app_ids.get(&tab.win).map(String::as_str).unwrap_or("");
             let icon = if room_for_icon && !app_id.is_empty() {
-                tab_icon(app_id, icon_size, scale, icons, request, cache)
+                tab_icon(tab.win, app_id, icon_size, scale, icons, request, cache, now)
             } else {
                 None
             };
@@ -758,7 +784,7 @@ mod tests {
                     Requested::Unavailable => Requested::Unavailable,
                 }
             };
-            tab_icon(id, 20, 2.0, icons, &mut request, cache)
+            tab_icon(1, id, 20, 2.0, icons, &mut request, cache, std::time::Instant::now())
         }
 
         assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none(), "nothing until the reply");
@@ -789,6 +815,59 @@ mod tests {
         }
         assert_eq!(asked.len(), 3 + 8, "a burst of eight, then throttled");
         assert!(cache.icon_retry_at().is_some(), "the caller is told when to retry");
+    }
+
+    /// More live tab icons than the shared cache holds: 200 tabs, each drawn at
+    /// two output scales (400 keys against 128 entries), half with an icon and
+    /// half with none. With every reply delivered, the requests and the redraws
+    /// they cause stop once each tab got its answer, and stay stopped.
+    #[test]
+    fn many_tab_icons_settle_when_idle() {
+        use crate::iconload::{buffer_for, IconCache, IconKey, Requested};
+        const TABS: u64 = 200;
+        let mut icons = IconCache::default();
+        let mut cache = TabChromeCache::default();
+        let mut now = std::time::Instant::now();
+        let mut quiet_frames = 0;
+        let mut frames = 0;
+        while quiet_frames < 40 {
+            frames += 1;
+            assert!(frames < 2000, "the tab icons never settle");
+            let mut asked: Vec<IconKey> = Vec::new();
+            let mut drawn = 0;
+            // One frame: the chrome is built once per output, each at its scale.
+            for scale in [1.0, 2.0] {
+                cache.icon_retry_at = None;
+                for win in 0..TABS {
+                    let mut request = |k: &IconKey| {
+                        asked.push(k.clone());
+                        Requested::Queued
+                    };
+                    let app_id = format!("org.example.App{win}");
+                    if tab_icon(win, &app_id, 20, scale, &mut icons, &mut request, &mut cache, now).is_some() {
+                        drawn += 1;
+                    }
+                }
+            }
+            // The worker answers everything asked; each reply queues a redraw.
+            let redraws = asked.len();
+            for k in asked {
+                let n: u64 = k.name.trim_start_matches("org.example.App").parse().unwrap();
+                let px = k.px() as usize;
+                let pixels = n.is_multiple_of(2).then(|| vec![255; px * px * 4]);
+                let buf = buffer_for(&k, pixels);
+                icons.insert(k, buf);
+            }
+            if redraws == 0 && cache.icon_retry_at.is_none() {
+                quiet_frames += 1;
+                assert_eq!(drawn, TABS / 2 * 2, "the half with an icon draws it at both scales");
+            } else {
+                assert_eq!(quiet_frames, 0, "requests started again after settling");
+            }
+            now += std::time::Duration::from_millis(300);
+        }
+        assert!(icons.len() <= 128);
+        assert!(cache.icons.len() as u64 <= 2 * TABS, "one slot per tab and scale");
     }
 
     #[test]
