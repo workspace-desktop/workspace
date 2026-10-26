@@ -33,6 +33,10 @@ const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
 
+// A dot-named folder in an extension root is the settings installer's working
+// copy (`.staging-*`, `.old-*`), never an extension to load live.
+const isInstallTemp = (name) => typeof name === 'string' && name.startsWith('.');
+
 // Process-wide fault ledger (Stage 1 extension isolation). Shared across every
 // ExtensionHost in this bar process — a crash takes the whole process down, so
 // attribution and quarantine are process-global, not per-instance. Built lazily,
@@ -1460,12 +1464,12 @@ export class ExtensionHost {
             // old name, `other` the new. The settings installer moves its
             // `.staging-*` copy onto the extension's name this way, after parking
             // the old copy as `.old-*`. Treat it as the old name leaving and the
-            // new name arriving. A dot name is the installer's parked or staged
-            // copy: loading `.old-*` would bring back the version being replaced.
+            // new name arriving. _scheduleRootAdd skips dot names, so the parked
+            // `.old-*` copy never loads.
             if (event === E.RENAMED) {
                 this._unloadByDir(dir);
                 const to = other && other.get_path();
-                if (to && !GLib.path_get_basename(to).startsWith('.')) this._scheduleRootAdd(to);
+                if (to) this._scheduleRootAdd(to);
                 return;
             }
             if (event === E.CREATED || event === E.MOVED_IN) {
@@ -1666,7 +1670,11 @@ export class ExtensionHost {
 
     // A new dir appeared in a root: wait for its files to settle, then load it. Dedupe
     // per dir (a burst of CREATE events must not arm several loads of the same dir).
+    // Dot names are skipped: the settings installer fills `.staging-*` and parks the
+    // replaced copy as `.old-*`, and loading either ran code from a folder that was
+    // about to move or be deleted.
     _scheduleRootAdd(dir) {
+        if (isInstallTemp(GLib.path_get_basename(dir))) return;
         const prev = this._pendingRootAdds.get(dir);
         if (prev) GLib.source_remove(prev);
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
@@ -1776,6 +1784,8 @@ export class ExtensionHost {
             let info;
             while ((info = en.next_file(null))) {
                 if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+                // The installer's parked `.old-*` copy still names this uuid.
+                if (isInstallTemp(info.get_name())) continue;
                 const hit = check(GLib.build_filenamev([root, info.get_name()]));
                 if (hit) return hit;
             }
