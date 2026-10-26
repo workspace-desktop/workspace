@@ -483,6 +483,7 @@ jobs:
           $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
           $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh
+          $AS_RUNNER bash m0/the-shot/tests/run-shot.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

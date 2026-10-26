@@ -42,6 +42,7 @@ python3 m0/session/tests/install-update.test.py
 bash m0/session/tests/run-gjs.test.sh
 bash m0/session/tests/autostart-show-in.test.sh
 bash m0/the-shot/tests/run-output-chooser.test.sh
+bash m0/the-shot/tests/run-shot.test.sh
 ```
 
 Use a private bus: notification tests claim service names that would conflict with
