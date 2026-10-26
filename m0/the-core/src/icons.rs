@@ -66,6 +66,13 @@ const MAX_SVG_DEPTH: u32 = 64;
 /// a million, which `<use>` chains reach from a small file and which take
 /// seconds and hundreds of MiB. Real icons have a few thousand at most.
 const MAX_SVG_ELEMENTS: u64 = 50_000;
+/// Most `#` characters in one SVG file. Each may start a reference, and the
+/// guard reads a bounded window after each, so this bounds its work. Real icons
+/// use a few thousand at most, mostly for colours.
+const MAX_SVG_FRAGMENTS: usize = 50_000;
+/// Longest element id the guard accepts, in bytes. A reference can only name an
+/// id, so the guard never reads more than this (plus one byte) after a `#`.
+const MAX_SVG_ID_LEN: usize = 256;
 /// Longest icon or theme name accepted: NAME_MAX for a file name.
 const MAX_NAME_LEN: usize = 255;
 /// How long the parsed themes are used before the environment is read again.
@@ -709,12 +716,24 @@ fn png_fits(data: &[u8]) -> bool {
 /// `#` fragment in any attribute value, `href` in any namespace and `style`
 /// included, read every way svgtypes could read it ([`fragment_ids`]). A
 /// `<style>` sheet can attach its `url(#id)` targets to any element, so each
-/// element is counted as copying each of them once on top. Three
-/// things are refused outright, as no icon on the dev machine uses them: a
-/// reference that reaches a `<marker>` (usvg copies a marker per path vertex,
-/// which a count of elements cannot bound), a reference cycle longer than an
-/// element naming itself (usvg only catches the shortest ones, and a longer one
-/// recurses up to its 1024-level cap), and broken XML.
+/// element is counted as copying each of them once on top. Refused outright, as
+/// no icon on the dev machine uses them: a reference that reaches a `<marker>`
+/// (usvg copies a marker per path vertex, which a count of elements cannot
+/// bound); a reference cycle longer than an element naming itself (usvg only
+/// catches the shortest ones, and a longer one recurses up to its 1024-level
+/// cap); a sheet `url()` that reaches a clip path, mask, filter, pattern or
+/// marker (the guard cannot match selectors, so it cannot rule out a cycle
+/// through them); more than [`MAX_SVG_FRAGMENTS`] `#` characters; an id longer
+/// than [`MAX_SVG_ID_LEN`]; and broken XML.
+///
+/// Cost: linear in the file, every step bounded by a cap. The `#` count, the
+/// entity scan and the depth scan are single passes over the bytes. roxmltree
+/// stops at `nodes_limit`. Ids, attributes and `<style>` text are each read
+/// once. Each `#` reads at most [`MAX_SVG_ID_LEN`] + 1 bytes and yields at most
+/// eight candidates, and there are at most [`MAX_SVG_FRAGMENTS`] of them, so
+/// the references and the lookups (a candidate of a length no id has is never
+/// hashed) are bounded too. The walk pushes each element once per edge into
+/// it (its parent, and each reference to it) and finishes it once.
 fn svg_fits(text: &str) -> bool {
     use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
     let options = ParsingOptions {
@@ -723,7 +742,9 @@ fn svg_fits(text: &str) -> bool {
         nodes_limit: (4 * MAX_SVG_ELEMENTS) as u32,
         ..ParsingOptions::default()
     };
-    if declares_entities(text.as_bytes()) || !markup_depth_fits(text.as_bytes()) {
+    let bytes = text.as_bytes();
+    let fragments = bytes.iter().filter(|&&b| b == b'#').count();
+    if fragments > MAX_SVG_FRAGMENTS || declares_entities(bytes) || !markup_depth_fits(bytes) {
         return false;
     }
     let Ok(doc) = Document::parse_with_options(text, options) else {
@@ -733,8 +754,13 @@ fn svg_fits(text: &str) -> bool {
     // each element, and the first element for each id.
     let mut ids: HashMap<&str, Node> = HashMap::new();
     let mut sheet_refs: Vec<&str> = Vec::new();
+    let mut elements_total = 0u64;
     for n in doc.descendants().filter(|n| n.is_element()) {
+        elements_total += 1;
         if let Some(id) = n.attribute("id") {
+            if id.len() > MAX_SVG_ID_LEN {
+                return false;
+            }
             ids.entry(id).or_insert(n);
         }
         if n.tag_name().name() == "style" {
@@ -743,17 +769,50 @@ fn svg_fits(text: &str) -> bool {
             }
         }
     }
-    // The elements `n`'s own references can reach.
-    let targets = |n: Node<'_, '_>| -> Vec<Node> {
-        let mut refs: Vec<&str> = Vec::new();
+    // The id lengths there are: a candidate of any other length is skipped
+    // before it is hashed.
+    let mut id_lens = [false; MAX_SVG_ID_LEN + 1];
+    for id in ids.keys() {
+        id_lens[id.len()] = true;
+    }
+    let named = |r: &str| r.len() <= MAX_SVG_ID_LEN && id_lens[r.len()];
+    sheet_refs.retain(|r| named(r));
+    // The elements each element's own references can reach, read once.
+    let mut refs_of: HashMap<NodeId, Vec<Node>> = HashMap::new();
+    let mut refs: Vec<&str> = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        refs.clear();
         for a in n.attributes() {
             fragment_ids(a.value(), &mut refs);
         }
-        refs.iter().filter_map(|r| ids.get(r).copied()).collect()
-    };
+        let found: Vec<Node> = refs
+            .iter()
+            .filter(|r| named(r))
+            .filter_map(|r| ids.get(r).copied())
+            .collect();
+        if !found.is_empty() {
+            refs_of.insert(n.id(), found);
+        }
+    }
+    let targets =
+        |n: Node<'_, '_>| -> &[Node] { refs_of.get(&n.id()).map(Vec::as_slice).unwrap_or(&[]) };
     // usvg draws a marker only through a reference that reaches a `<marker>`.
     let is_marker = |t: &Node| t.tag_name().name() == "marker";
-    if sheet_refs.iter().filter_map(|r| ids.get(r)).any(is_marker)
+    // A style sheet's `url()` may apply to any element its selectors match,
+    // the elements inside the target included, which the guard cannot work
+    // out. usvg resolves clip paths, masks, filters, patterns and markers
+    // recursively and catches only the shortest cycles, so three clip paths
+    // whose contents the sheet points at each other overflow its stack. A
+    // sheet may therefore point at gradients (their stops render nothing, and
+    // their href chains are attributes the walk below checks) and at nothing
+    // usvg resolves recursively.
+    let recursive = |t: &Node| {
+        let tag = t.tag_name().name();
+        ["clipPath", "mask", "filter", "pattern", "marker"]
+            .iter()
+            .any(|k| tag.eq_ignore_ascii_case(k))
+    };
+    if sheet_refs.iter().filter_map(|r| ids.get(r)).any(recursive)
         || doc
             .descendants()
             .filter(|n| n.is_element())
@@ -817,7 +876,7 @@ fn svg_fits(text: &str) -> bool {
     let Some(&(mut elements, mut depth)) = cost.get(&doc.root_element().id()) else {
         return false;
     };
-    let count = doc.descendants().filter(|n| n.is_element()).count() as u64;
+    let count = elements_total;
     for r in &sheet_refs {
         if let Some(&(e, d)) = ids.get(r).and_then(|t| cost.get(&t.id())) {
             elements = elements.saturating_add(count.saturating_mul(e));
@@ -858,11 +917,36 @@ fn sheet_fragment_ids<'a>(sheet: &'a str, out: &mut Vec<&'a str>) {
 }
 
 /// The candidate ids at the start of `rest`, the text after a `#`.
+///
+/// Only the first [`MAX_SVG_ID_LEN`] + 1 bytes are read. No id is longer, so a
+/// run cut there either still holds the id (its trimmed form, when the id is
+/// followed by more whitespace than fits) or names none; the count stays a
+/// superset and the work per `#` constant.
 fn fragment_runs<'a>(rest: &'a str, out: &mut Vec<&'a str>) {
-    let stops: [&[char]; 4] = [&[' '], &[' ', ')'], &['"'], &['\'']];
+    let mut end = rest.len().min(MAX_SVG_ID_LEN + 1);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &rest[..end];
+    // One pass for the first of each stop. They are ASCII, so every position
+    // found is a character boundary.
+    let mut first = [window.len(); 4];
+    for (i, b) in window.bytes().enumerate() {
+        let k = match b {
+            b' ' => 0,
+            b')' => 1,
+            b'"' => 2,
+            b'\'' => 3,
+            _ => continue,
+        };
+        first[k] = first[k].min(i);
+    }
+    // An IRI stops at a space, an unquoted FuncIRI at a space or ')', a quoted
+    // one at its quote.
+    let stops = [first[0], first[0].min(first[1]), first[2], first[3]];
     let mut found: Vec<&str> = Vec::with_capacity(8);
     for stop in stops {
-        let run = rest.split(stop).next().unwrap_or(rest);
+        let run = &window[..stop];
         for id in [run, run.trim_end()] {
             if !id.is_empty() && !found.contains(&id) {
                 found.push(id);
@@ -1597,6 +1681,129 @@ mod tests {
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><title>A &amp; B &#x41;</title><rect width="16" height="16" fill="#3584e4"/></svg>"##;
         assert!(!declares_entities(plain.as_bytes()));
         assert!(render_svg(plain.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+    }
+
+    /// A council finding: three clip paths whose contents a style sheet
+    /// points at each other passed the guard and then overflowed usvg's stack
+    /// (exit 134). The guard cannot match selectors, so a sheet may point only
+    /// at things usvg does not resolve recursively. The file never reaches usvg
+    /// here: svg_fits refuses it first.
+    #[test]
+    fn style_sheet_cycles_are_refused() {
+        let cycle = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">"##,
+            r##"<style>.a{clip-path:url(#b)} .b{clip-path:url(#c)} .c{clip-path:url(#a)}</style>"##,
+            r##"<clipPath id="a"><rect class="a" width="9" height="9"/></clipPath>"##,
+            r##"<clipPath id="b"><rect class="b" width="9" height="9"/></clipPath>"##,
+            r##"<clipPath id="c"><rect class="c" width="9" height="9"/></clipPath>"##,
+            r##"<rect class="a" width="16" height="16" fill="#e01b24"/></svg>"##,
+        );
+        assert!(cycle.len() < 512);
+        assert!(!svg_fits(cycle));
+        for (kind, prop) in [
+            ("mask", "mask"),
+            ("filter", "filter"),
+            ("pattern", "fill"),
+            ("marker", "marker-mid"),
+        ] {
+            let text = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>path{{{prop}:url(#t)}}</style><{kind} id="t"/><path d="M0 0H9V9z"/></svg>"##
+            );
+            assert!(!svg_fits(&text), "{kind}");
+        }
+        // The same cycle through style attributes is caught by the walk.
+        let inline = cycle
+            .replace(r#"class="a""#, r##"style="clip-path:url(#b)""##)
+            .replace(r#"class="b""#, r##"style="clip-path:url(#c)""##)
+            .replace(r#"class="c""#, r##"style="clip-path:url(#a)""##);
+        assert!(!svg_fits(&inline), "style attributes");
+        // A deep chain through the sheet, with no cycle, is refused as well:
+        // the depth through selectors is as unknowable as a cycle.
+        let mut rules = String::new();
+        let mut clips = String::new();
+        for i in 0..100 {
+            let next = i + 1;
+            rules.push_str(&format!(".k{i}{{clip-path:url(#c{i})}}"));
+            clips.push_str(&format!(
+                r#"<clipPath id="c{i}"><rect class="k{next}" width="9" height="9"/></clipPath>"#
+            ));
+        }
+        let deep = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>{rules}</style>{clips}<rect class="k0" width="16" height="16"/></svg>"##
+        );
+        assert!(!svg_fits(&deep), "a deep sheet chain");
+        // A sheet may point at gradients, but a deep gradient href chain under
+        // it still meets the depth cap: hrefs are attributes the walk follows.
+        let mut grads =
+            String::from(r#"<linearGradient id="g0"><stop offset="0"/></linearGradient>"#);
+        for i in 1..=100 {
+            let prev = i - 1;
+            grads.push_str(&format!(r##"<linearGradient id="g{i}" href="#g{prev}"/>"##));
+        }
+        let chain = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>.s{{fill:url(#g100)}}</style>{grads}<rect class="s" width="16" height="16"/></svg>"##
+        );
+        assert!(!svg_fits(&chain), "a deep gradient chain");
+        // Gradients through a sheet, as Illustrator writes them, still render.
+        let gradient = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>.st0{fill:url(#SVGID_1_);}</style><linearGradient id="SVGID_1_"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient><rect class="st0" width="16" height="16"/></svg>"##;
+        assert!(render_svg(gradient.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+    }
+
+    /// Each `#` reads a bounded window, and a file with too many is refused
+    /// before parsing, so the guard is linear in the file. A council finding:
+    /// scanning the rest of the value per `#` took seconds for 10,000 of them.
+    #[test]
+    fn fragment_scanning_is_bounded() {
+        // Ids of every length up to the cap, so no candidate is skipped by its
+        // length: the worst case for the lookups.
+        let ids: String = (1..=MAX_SVG_ID_LEN)
+            .map(|n| format!(r#"<rect id="{}" width="1" height="1"/>"#, "i".repeat(n)))
+            .collect();
+        let svg = |attr: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" data-value="{attr}">{ids}</svg>"#
+            )
+        };
+        // A 1 MB attribute of `#`: refused by the count before any parse.
+        let huge = svg(&"#".repeat(1_000_000));
+        let t = Instant::now();
+        assert!(!svg_fits(&huge), "too many fragments");
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "refused in {:?}",
+            t.elapsed()
+        );
+        // At the cap the scan still ends quickly, debug build included.
+        let t = Instant::now();
+        assert!(svg_fits(&svg(&"#".repeat(MAX_SVG_FRAGMENTS - 1))));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "scanned in {:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        let spaced: String = format!("#{} ", "x".repeat(250)).repeat(MAX_SVG_FRAGMENTS - 1);
+        assert!(svg_fits(&svg(&spaced)));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "scanned in {:?}",
+            t.elapsed()
+        );
+        // An id past the length cap is refused; one at it is read in full.
+        let long = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g id="{}"/></svg>"##,
+            "i".repeat(MAX_SVG_ID_LEN + 1)
+        );
+        assert!(!svg_fits(&long));
+        let full = format!("#{}", "i".repeat(MAX_SVG_ID_LEN));
+        let mut out = Vec::new();
+        fragment_ids(&full, &mut out);
+        assert!(out.iter().any(|id| id.len() == MAX_SVG_ID_LEN));
+        // A long whitespace tail before a quote still yields the trimmed id.
+        let tail = format!("url('#big{}')", " ".repeat(1000));
+        let mut out = Vec::new();
+        fragment_ids(&tail, &mut out);
+        assert!(out.contains(&"big"));
     }
 
     #[test]
