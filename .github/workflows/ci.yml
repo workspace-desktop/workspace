@@ -403,6 +403,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/filewatch.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/discovery.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
           $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh

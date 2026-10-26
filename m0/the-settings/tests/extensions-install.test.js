@@ -7,7 +7,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import {
     listArchive, installZip, registryUrlAllowed, registryMayInstall, registryRefusal, installFromRegistry,
-    registryUrls, fetchIndex,
+    registryUrls, fetchIndex, scanRoot,
 } from '../pages/extensions.js';
 
 const dir = ARGV[0];
@@ -157,6 +157,32 @@ const loop = new GLib.MainLoop(null, false);
             .get_attribute_uint32('unix::mode') & 0o777;
         if (mode === 0o700) print('ok   the installed folder is private (0700)');
         else { print(`FAIL installed folder mode ${mode.toString(8)}, want 700`); fail = 1; }
+
+        // A replace parks the old copy as .old-* and stages the new one as
+        // .staging-*. Neither may be left behind once it is done.
+        const userDir = GLib.path_get_dirname(GLib.path_get_dirname(installed));
+        await installZip(`${dir}/clean.zip`);
+        const dotLeft = scanRoot(userDir, 'user', { keepDotNames: true })
+            .filter((e) => GLib.path_get_basename(e.path).startsWith('.'));
+        if (dotLeft.length === 0) print('ok   a replace leaves no .old-* or .staging-* folder');
+        else { print(`FAIL replace left ${dotLeft.map((e) => e.path).join(', ')}`); fail = 1; }
+
+        // An interrupted install can leave them, with the same uuid as the real
+        // folder. The bar never loads a dot-named folder, so the extensions page
+        // must not list one either.
+        for (const leftover of ['.old-0f3c', '.staging-9b1e']) {
+            const d = GLib.build_filenamev([userDir, leftover]);
+            GLib.mkdir_with_parents(d, 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([d, 'metadata.json']),
+                JSON.stringify({ uuid: manifest.uuid, name: 'Leftover', 'api-version': 1 }));
+        }
+        const listed = scanRoot(userDir, 'user').filter((e) => e.uuid === manifest.uuid);
+        if (listed.length === 1 && GLib.path_get_basename(listed[0].path) === manifest.uuid) {
+            print('ok   leftover .old-* and .staging-* folders are not listed');
+        } else { print(`FAIL listed ${JSON.stringify(listed.map((e) => e.path))}`); fail = 1; }
+        const withDots = scanRoot(userDir, 'user', { keepDotNames: true }).filter((e) => e.uuid === manifest.uuid);
+        if (withDots.length === 3) print('ok   keepDotNames still sees them (the archive scan)');
+        else { print(`FAIL keepDotNames listed ${withDots.length}, want 3`); fail = 1; }
     } catch (e) {
         print(`FAIL unexpected: ${e.message}`); fail = 1;
     }

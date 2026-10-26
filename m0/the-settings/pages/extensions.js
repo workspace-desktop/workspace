@@ -119,7 +119,7 @@ function readManifest(dir) {
 
 // `strict` makes a root that exists but cannot be read throw instead of
 // looking empty. A root that does not exist is empty either way.
-function scanRoot(root, origin, { strict = false } = {}) {
+function scanRoot(root, origin, { strict = false, keepDotNames = false } = {}) {
     const out = [];
     let en = null;
     try {
@@ -128,6 +128,10 @@ function scanRoot(root, origin, { strict = false } = {}) {
         let info;
         while ((info = en.next_file(null))) {
             if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+            // The bar never loads a dot-named folder (extensionDirsIn in
+            // the-bar/extensions.js). placeInUserDir's `.staging-*` and `.old-*`
+            // copies would otherwise show up as a second install of the same uuid.
+            if (!keepDotNames && info.get_name().startsWith('.')) continue;
             const path = GLib.build_filenamev([root, info.get_name()]);
             const manifest = readManifest(path);
             out.push({
@@ -484,7 +488,8 @@ async function installZip(zipPath, { expectUuid = null } = {}) {
         }
         let extRoot = staging;
         if (!readManifest(extRoot)) {
-            const entries = scanRoot(staging, 'staging');
+            // Inside the unpacked archive, not an extension root: keep any name.
+            const entries = scanRoot(staging, 'staging', { keepDotNames: true });
             const found = entries.find((e) => !e.broken);
             if (!found) throw new Error('No metadata.json found in the archive.');
             extRoot = found.path;
@@ -1037,4 +1042,4 @@ export default {
 // which take the archive path with no UI around it. The shared-library home for
 // all of this comes with the monorepo restructure; until then the page is the
 // library.
-export { listArchive, installZip, readManifest, deleteRecursive };
+export { listArchive, installZip, readManifest, deleteRecursive, scanRoot };

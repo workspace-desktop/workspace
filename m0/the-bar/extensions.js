@@ -33,9 +33,46 @@ const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
 
-// A dot-named folder in an extension root is the settings installer's working
-// copy (`.staging-*`, `.old-*`), never an extension to load live.
+// A dot-named folder in an extension root is never an extension. The settings
+// installer uses dot names for its working copies (`.staging-*`, `.old-*`), and an
+// interrupted install can leave one behind with the same uuid as the real folder.
 const isInstallTemp = (name) => typeof name === 'string' && name.startsWith('.');
+
+/// The folders startup discovery loads from `root`: subdirectories with a
+/// metadata.json, in enumeration order, without dot-named ones. A missing root
+/// gives an empty list.
+///
+/// Without the dot-name rule, a leftover `.old-<uuid>` had the same root rank as
+/// the real folder, so whichever came LAST in filesystem order won: the old code
+/// could end up mounted, and the other copy's enable() still ran first.
+export function extensionDirsIn(root) {
+    let en;
+    try {
+        en = Gio.File.new_for_path(root).enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+    } catch (e) {
+        return []; // root missing — fine
+    }
+    const dirs = [];
+    try {
+        let info;
+        while ((info = en.next_file(null)) !== null) {
+            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+            if (isInstallTemp(info.get_name())) continue;
+            const subdir = GLib.build_filenamev([root, info.get_name()]);
+            const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
+            if (Gio.File.new_for_path(manifestPath).query_exists(null)) dirs.push(subdir);
+        }
+    } finally {
+        try {
+            en.close(null); // don't leak the dir fd
+        } catch (e) {}
+    }
+    return dirs;
+}
 
 // Process-wide fault ledger (Stage 1 extension isolation). Shared across every
 // ExtensionHost in this bar process — a crash takes the whole process down, so
@@ -574,34 +611,12 @@ export class ExtensionHost {
                 return;
             }
         }
-        const dir = Gio.File.new_for_path(root);
-        let en;
-        try {
-            en = dir.enumerate_children(
-                'standard::name,standard::type',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-        } catch (e) {
-            return; // root missing — fine
-        }
-        try {
-            let info;
-            while ((info = en.next_file(null)) !== null) {
-                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-                const subdir = GLib.build_filenamev([root, info.get_name()]);
-                const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
-                if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
-                try {
-                    await this._loadExtension(subdir);
-                } catch (e) {
-                    logError(e, `[bar/host] failed to load ${subdir}`);
-                }
-            }
-        } finally {
+        for (const subdir of extensionDirsIn(root)) {
             try {
-                en.close(null); // don't leak the dir fd
-            } catch (e) {}
+                await this._loadExtension(subdir);
+            } catch (e) {
+                logError(e, `[bar/host] failed to load ${subdir}`);
+            }
         }
     }
 
