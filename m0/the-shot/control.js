@@ -52,6 +52,9 @@ export class ControlChannel {
             logError(new Error(`invalid THESHELL_CONTROL_FD: ${fdStr}`), 'the-shot');
             return false;
         }
+        // Used from here on, even if wrapping it fails: a later try could find the
+        // same number on another socket.
+        this._used = true;
         let sock;
         try {
             sock = Gio.Socket.new_from_fd(fd);

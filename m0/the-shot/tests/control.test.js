@@ -8,7 +8,7 @@
 // that never lands holds the queue for the land timeout only. Then the channel
 // (ControlChannel) over a real Unix
 // socket: OK and ERR replies, the Core closing its end, which must take the channel
-// down, and no second open of an fd that was used once.
+// down, and no second open of an fd that was used once, or tried once and failed.
 //
 //   dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
 import Gio from 'gi://Gio';
@@ -214,6 +214,23 @@ const wait = new GLib.MainLoop(null, false);
     wait.quit();
 });
 wait.run();
+
+// An open() whose fd cannot be wrapped counts as the one try too: by a later
+// activation the number can belong to another socket. control.js logs the failed
+// wrap, so a JS ERROR line here is expected.
+{
+    const other = new Gio.SocketClient().connect(addr, null);
+    const [peer] = listener.accept(null);
+    const fresh = new ControlChannel();
+    GLib.setenv('THESHELL_CONTROL_FD', '987', true); // nothing open there
+    const first = fresh.open();
+    GLib.setenv('THESHELL_CONTROL_FD', `${other.get_socket().get_fd()}`, true);
+    const second = fresh.open();
+    check('an open() that failed is not tried again on a later activation',
+        first === false && second === false && !fresh.ready);
+    other.close(null);
+    peer.close(null);
+}
 listener.close();
 Gio.File.new_for_path(`${dir}/core`).delete(null);
 Gio.File.new_for_path(dir).delete(null);

@@ -363,6 +363,7 @@ function show() {
         // Half a set of overlays (no pill, no keyboard) would only block input.
         logError(e, 'the-shot: could not build the overlays');
         destroyOverlays();
+        destroyStrays();
         return;
     }
     const o = { screens: [], freezeQueue: [], freezesPending: 0, pointerSeen: false, clearing: null };
@@ -620,12 +621,20 @@ function setInert(ov, inert) {
             !inert && ov.home ? LayerShell.KeyboardMode.EXCLUSIVE : LayerShell.KeyboardMode.NONE
         );
     }
-    // null: the whole surface takes input again.
-    ov.win.get_surface()?.set_input_region(inert ? new Cairo.Region() : null);
+    applyInput(ov);
+}
+
+/**
+ * The input region: empty while the overlay is inert or ghosted (`passClicks`), so
+ * clicks go to what is under it; null, the whole surface, otherwise.
+ */
+function applyInput(ov) {
+    ov.win.get_surface()?.set_input_region(ov.inert || ov.passClicks ? new Cairo.Region() : null);
 }
 
 /** Get an overlay ready for a new opening: last opening's look and leftovers gone. */
 function resetOverlay(ov, s) {
+    ov.passClicks = false;
     setInert(ov, false);
     ov.win.remove_css_class('shot-closing');
     ov.root.set_visible(true);
@@ -639,17 +648,20 @@ function resetOverlay(ov, s) {
     }
 }
 
-// Invisible but still mapped: the compositor denies set_selection from a
-// non-focused client, so the home overlay must keep its keyboard focus until the
-// capture lands on the clipboard. Enough for a capture served from a frozen frame;
-// a transparent window paints no new frame, though, so before a live capture the
-// overlays also paint an empty one (capture, clearForLive).
+// Out of the way while a capture lands, which can take seconds or never happen:
+// every overlay shows the empty look and lets clicks through, so the desktop stays
+// usable meanwhile. Still mapped, and the home overlay keeps the keyboard: the
+// compositor denies set_selection from a client without keyboard focus, and the
+// capture goes to the clipboard. The empty look paints at 1% because a fully
+// transparent window paints no frame, and a new input region only takes effect with
+// the next frame. A live capture also waits for that frame (capture, clearForLive).
 function ghost() {
     if (!open) return;
     visible = false;
     for (const s of open.screens) {
-        s.ov.win.set_opacity(0);
-        s.ov.win.set_sensitive(false);
+        emptyLook(s.ov, false);
+        s.ov.passClicks = true;
+        applyInput(s.ov);
     }
 }
 
@@ -1006,16 +1018,29 @@ function ensureOverlays() {
     if (overlaysLayered !== layered) destroyOverlays();
     overlaysLayered = layered;
     const { pairs, destroy, flush } = sortOverlays(plans, [...new Set([...overlays, ...unflushed])]);
-    overlays = pairs.map(([p, ov]) => {
-        if (!ov) return makeOverlay(p.target, p.monitor, p.home, layered);
-        unflushed.delete(ov);
-        // A screen that came back has a new monitor object: pin the window to it.
-        if (ov.monitor !== p.monitor) {
-            if (layered) LayerShell.set_monitor(ov.win, p.monitor);
-            ov.monitor = p.monitor;
+    const placed = [];
+    try {
+        for (const [p, ov] of pairs) {
+            if (!ov) {
+                placed.push(makeOverlay(p.target, p.monitor, p.home, layered));
+                continue;
+            }
+            unflushed.delete(ov);
+            // A screen that came back has a new monitor object: pin the window to it.
+            if (ov.monitor !== p.monitor) {
+                if (layered) LayerShell.set_monitor(ov.win, p.monitor);
+                ov.monitor = p.monitor;
+            }
+            placed.push(ov);
         }
-        return ov;
-    });
+    } catch (e) {
+        // Every window stays where show()'s clean-up finds it: the ones placed, the
+        // ones not placed yet and the leftovers. One that makeOverlay left half built
+        // is in no list; destroyStrays finds it among the application's windows.
+        overlays = [...new Set([...placed, ...pairs.map(([, ov]) => ov).filter(Boolean), ...destroy, ...flush])];
+        throw e;
+    }
+    overlays = placed;
     for (const ov of destroy) destroyOverlay(ov);
     for (const ov of flush) unflushed.add(ov);
     pill = overlays.find((ov) => ov.home)?.pill ?? null;
@@ -1044,6 +1069,17 @@ function destroyOverlays() {
 }
 
 /**
+ * Destroy every window of the application that no list tracks: what a build that
+ * threw left behind. Such a window is new, so it never showed a frozen frame.
+ */
+function destroyStrays() {
+    const tracked = new Set([...overlays, ...unflushed].map((ov) => ov.win));
+    for (const w of app.get_windows()) {
+        if (!tracked.has(w)) w.destroy();
+    }
+}
+
+/**
  * The overlay window for one screen: a fullscreen layer surface pinned to `monitor`,
  * which shows that screen's frozen frame, its number badge, and in Screen mode a
  * frame or a veil saying whether it is the chosen one. The home overlay also carries
@@ -1061,6 +1097,7 @@ function makeOverlay(target, monitor, home, layered) {
         closing: null,
         dirty: false, // showed a frozen frame not yet painted over (installFreeze)
         inert: false, // takes no input (setInert)
+        passClicks: false, // ghosted for a capture: clicks go through (ghost)
         pill: null, // the control pill, on the home overlay
     };
     const win = new Gtk.ApplicationWindow({ application: app, title: 'Screenshot' });
@@ -1140,12 +1177,12 @@ function makeOverlay(target, monitor, home, layered) {
         root.add_overlay(ov.pill.box);
     }
     win.set_child(root);
-    // GTK may set the input region again when it lays the window out; a closing
-    // overlay's stays empty.
+    // GTK may set the input region again when it lays the window out; a closing or
+    // ghosted overlay's stays empty.
     win.connect('realize', () => {
         const surface = win.get_surface();
         surface?.connect_after('layout', () => {
-            if (ov.inert) surface.set_input_region(new Cairo.Region());
+            if (ov.inert || ov.passClicks) surface.set_input_region(new Cairo.Region());
         });
     });
     Object.assign(ov, { win, root, picture, veil, canvas, rubber, frame, badge, badgeNumber, badgeName });
