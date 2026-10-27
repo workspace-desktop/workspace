@@ -92,12 +92,16 @@ let windowsList = []; // Windows1 snapshot for the window picker
 let activeWs = 0; // only active-workspace windows are on screen to capture
 let workspaces = null;
 
-// The overlay windows, home first: one per screen while the tool is open. Only the
-// home overlay, which carries the pill, stays alive while the tool is hidden, as
-// develop's one window did: each window keeps a renderer and its surface buffers,
-// and the tool sits idle most of the session (VM: ~30 MB for two extra screens on
-// llvmpipe). The others are destroyed once their empty closing frame has painted,
-// and built again by the next opening (ensureOverlays).
+// The overlay windows, home first: one per screen, each kept alive (hidden) between
+// openings while its screen is there. Destroying the extra screens' windows on every
+// close and building them again on every opening (0fd307b1) saved about 30 MB idle,
+// but each new window sets up a GL renderer and its surface again, and under
+// llvmpipe that churn grew the tool by megabytes on every opening (VM: closed PSS
+// 147 to 210 MB over eight cycles, against a flat 135 to 152 MB with the windows
+// kept). A few kept windows cost a fixed amount; churn costs more every time. An
+// overlay goes only once its screen has gone, and only after its empty closing frame
+// has painted (afterEmpty); a window that may still show a frozen frame is parked
+// instead (`unflushed`), and a screen that comes back takes its window back.
 let overlays = [];
 let overlaysLayered = false; // whether `overlays` are layer surfaces
 let pill = null; // { modes, windowRow, hint, snap, win }, on the home overlay
@@ -565,22 +569,35 @@ function paintEmpty(ov, done) {
 
 /**
  * What becomes of an overlay once its empty frame has painted (`released`) or could
- * not. A clean one (painted, or it never showed a frozen frame) is unmapped, and
- * destroyed unless it is the current home overlay. A dirty one is never destroyed:
- * unmapped and kept in `unflushed`, and the first time also moved to a screen that is
- * still there to paint its empty frame there (flushOverlay). After that the next close
- * of the tool tries again, or an opening that has its screen again takes it back.
+ * not. A clean one (painted, or it never showed a frozen frame) is unmapped and kept
+ * for the next opening while its screen is there (keptAfterClose), and destroyed
+ * once it is not. A dirty one is never destroyed: unmapped and kept in `unflushed`,
+ * and the first time also moved to a screen that is still there to paint its empty
+ * frame there (flushOverlay). After that the next close of the tool tries again, or
+ * an opening that has its screen again takes it back.
  */
 function afterEmpty(ov, released, flushed) {
     if (released) ov.dirty = false;
     ov.win.set_visible(false);
     if (!ov.dirty) {
         unflushed.delete(ov);
-        if (!(ov.home && overlays.includes(ov))) destroyOverlay(ov);
+        if (!keptAfterClose(ov)) destroyOverlay(ov);
         return;
     }
     unflushed.add(ov);
     if (!flushed) flushOverlay(ov);
+}
+
+/**
+ * Whether a clean overlay stays, hidden, for the next opening: it belongs to the
+ * current set and its screen is still connected. One moved to another screen to paint
+ * its empty frame (flushOverlay) counts by its own connector; the next opening pins it
+ * back (ensureOverlays). The single overlay without a monitor stays.
+ */
+function keptAfterClose(ov) {
+    if (!overlays.includes(ov)) return false;
+    if (!overlaysLayered || ov.connector === null) return true;
+    return gdkMonitors().some((m) => m.connector === ov.connector);
 }
 
 /**
@@ -1015,11 +1032,12 @@ function onKey(keyval) {
 
 /**
  * Make sure `overlays` fits the screens of this opening: one per capturable screen
- * GTK has a monitor for, pinned to it, home first. What is left from the last opening
- * (the home overlay, and the dirty windows in `unflushed`) is used again for the same
- * connector and role, pinned to the monitor GTK has for it now (sortOverlays); the
- * rest is built. Leftovers no opening uses are destroyed if clean; dirty ones wait in
- * `unflushed` for the next close of the tool to paint their empty frame elsewhere.
+ * GTK has a monitor for, pinned to it, home first. The windows kept from the last
+ * opening, and the dirty ones in `unflushed`, are used again for the same connector
+ * and role, pinned to the monitor GTK has for it now (sortOverlays); only a screen
+ * without one gets a new window. Leftovers whose screen is gone are destroyed if
+ * clean; dirty ones wait in `unflushed` for the next close of the tool to paint their
+ * empty frame elsewhere.
  */
 function ensureOverlays() {
     let layered = false;

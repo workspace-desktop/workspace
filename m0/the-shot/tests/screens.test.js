@@ -227,16 +227,12 @@ check('no screen known: an unnamed live capture', same(screenCapture(overlays, n
         flush.forEach((ov) => unflushed.add(ov));
         // The opening freezes every screen.
         for (const ov of overlays) ov.dirty = true;
-        // The close: DP-1 paints its empty frame and stays (home); DP-3 never does,
-        // neither where it is nor where it is moved to, so it stays dirty.
+        // The close: DP-1 paints its empty frame and is kept for the next opening,
+        // its screen being there; DP-3 never paints, neither where it is nor where it
+        // is moved to, so it stays dirty and waits in unflushed.
         for (const ov of [...overlays]) {
             if (ov.connector !== 'DP-3') ov.dirty = false;
-            if (!ov.dirty && !ov.home) {
-                destroy(ov);
-                overlays = overlays.filter((o) => o !== ov);
-            } else if (ov.dirty) {
-                unflushed.add(ov);
-            }
+            if (ov.dirty) unflushed.add(ov);
         }
     }
     check('no dirty overlay is ever destroyed across six unplug and plug-in cycles',
