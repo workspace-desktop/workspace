@@ -114,6 +114,19 @@ export function sortOverlays(plans, existing) {
 }
 
 /**
+ * The notice for a capture the tool dropped because its opening closed first.
+ * `closedBy` is what closed it: 'screens' when a screen came or went.
+ */
+export function droppedNotice(closedBy) {
+    return {
+        summary: 'Screenshot canceled',
+        body: closedBy === 'screens'
+            ? 'Nothing was captured. A screen was connected or disconnected during the capture.'
+            : 'Nothing was captured. The screenshot tool closed before the capture finished.',
+    };
+}
+
+/**
  * The rectangle of a drag that started at (sx, sy) and moved by (dx, dy), in the
  * coordinates of the screen it started on, clamped to that screen's `width` and
  * `height`. While a button is held the pointer stays with the surface it was pressed

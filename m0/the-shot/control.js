@@ -254,3 +254,52 @@ export class ControlQueue {
         }
     }
 }
+
+/**
+ * Delete a capture nobody wants any more, once it exists. The Core answers before
+ * it renders and writes the file on another thread, so deleting right away could
+ * miss it and leave a frame of the screen behind in the private dir.
+ */
+export function reapLater(path) {
+    let ticks = 0;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        const landed = GLib.file_test(path, GLib.FileTest.EXISTS);
+        if (landed) {
+            try {
+                Gio.File.new_for_path(path).delete(null);
+            } catch (e) { /* already gone */ }
+        }
+        return landed || ++ticks > 50 ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
+    });
+}
+
+/**
+ * Wait for a capture's file at `path`, checking every `tickMs`, and run exactly one of:
+ * - `dropped()` once `current()` says the capture is no longer wanted (its opening
+ *   closed: a screen came or went). Checked before the file, so a file that lands
+ *   late is never saved for an opening that is gone; it is deleted once it lands.
+ * - `landed()` once the file exists.
+ * - `gaveUp()` after `maxTicks` without either; the file is deleted should it land
+ *   later.
+ */
+export function awaitCapture(path, { current, landed, dropped, gaveUp, tickMs = 150, maxTicks = 34 }) {
+    let tries = 0;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, tickMs, () => {
+        tries += 1;
+        if (!current()) {
+            reapLater(path);
+            dropped();
+            return GLib.SOURCE_REMOVE;
+        }
+        if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            landed();
+            return GLib.SOURCE_REMOVE;
+        }
+        if (tries > maxTicks) {
+            reapLater(path);
+            gaveUp();
+            return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+    });
+}

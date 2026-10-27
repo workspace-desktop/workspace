@@ -14,7 +14,8 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
-import { CAPTURE_GAP_US, ControlChannel, ControlQueue } from '../control.js';
+import { CAPTURE_GAP_US, ControlChannel, ControlQueue, awaitCapture } from '../control.js';
+import { droppedNotice } from '../screens.js';
 
 const now = () => GLib.get_monotonic_time();
 const ms = (us) => Math.round(us / 1000);
@@ -234,6 +235,71 @@ wait.run();
 listener.close();
 Gio.File.new_for_path(`${dir}/core`).delete(null);
 Gio.File.new_for_path(dir).delete(null);
+
+// --- waiting for a capture's file (awaitCapture, as shot.js collect() uses it) ---
+// Real files in a scratch dir. `landed` moves the file into a scratch Pictures dir,
+// as collect() does before it copies it to the clipboard; the opening and its
+// close by a screen change are modelled as in shot.js (closeForScreens).
+{
+    const scratch = GLib.dir_make_tmp('theshell-collect-XXXXXX');
+    const pictures = `${scratch}/Pictures`;
+    GLib.mkdir_with_parents(pictures, 0o700);
+    const exists = (p) => GLib.file_test(p, GLib.FileTest.EXISTS);
+    const write = (p) => GLib.file_set_contents(p, 'png');
+    const after = (ms, fn) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        fn();
+        return GLib.SOURCE_REMOVE;
+    });
+    const run = (path, o, isOpen) => {
+        const seen = { landed: 0, dropped: [], gaveUp: 0 };
+        awaitCapture(path, {
+            tickMs: 20,
+            maxTicks: 10,
+            current: () => isOpen(o),
+            landed: () => {
+                seen.landed += 1;
+                Gio.File.new_for_path(path).move(Gio.File.new_for_path(`${pictures}/${GLib.path_get_basename(path)}`),
+                    Gio.FileCopyFlags.OVERWRITE, null, null);
+            },
+            dropped: () => seen.dropped.push(droppedNotice(o.closedBy)),
+            gaveUp: () => { seen.gaveUp += 1; },
+        });
+        return seen;
+    };
+
+    // A screen comes or goes after the Core's OK, before the file lands.
+    let open = { closedBy: null };
+    const o = open;
+    const changed = run(`${scratch}/shot-changed.png`, o, (x) => x === open);
+    after(50, () => { o.closedBy = 'screens'; open = null; });
+    after(120, () => write(`${scratch}/shot-changed.png`));
+    // The capture lands while its opening is still there.
+    const keep = { closedBy: null };
+    const saved = run(`${scratch}/shot-saved.png`, keep, () => true);
+    after(60, () => write(`${scratch}/shot-saved.png`));
+    // Never lands in time; the file comes after the give-up.
+    const late = { closedBy: null };
+    const gave = run(`${scratch}/shot-late.png`, late, () => true);
+    after(400, () => write(`${scratch}/shot-late.png`));
+
+    const loop = new GLib.MainLoop(null, false);
+    after(900, () => loop.quit());
+    loop.run();
+
+    check('after a screen change the late capture is not saved or copied',
+        changed.landed === 0 && changed.gaveUp === 0 && !exists(`${pictures}/shot-changed.png`));
+    check('its file is deleted from the private dir once it lands', !exists(`${scratch}/shot-changed.png`));
+    check('the canceled notice says a screen was connected or disconnected',
+        changed.dropped.length === 1 && changed.dropped[0].summary === 'Screenshot canceled' &&
+        changed.dropped[0].body.includes('A screen was connected or disconnected'));
+    check('a capture that lands while its opening is there is saved',
+        saved.landed === 1 && saved.dropped.length === 0 && exists(`${pictures}/shot-saved.png`));
+    check('a capture that never lands in time gives up once, and its late file is deleted',
+        gave.gaveUp === 1 && gave.landed === 0 && gave.dropped.length === 0 && !exists(`${scratch}/shot-late.png`));
+    check('any other close gets the neutral notice',
+        droppedNotice(null).body === 'Nothing was captured. The screenshot tool closed before the capture finished.');
+    Gio.Subprocess.new(['rm', '-rf', '--', scratch], Gio.SubprocessFlags.NONE).wait(null);
+}
 
 if (failures) {
     print(`${failures} check(s) failed`);

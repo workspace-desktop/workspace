@@ -27,10 +27,11 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import Cairo from 'cairo';
 import { installUserTheme } from '../the-theme/theme.js';
-import { ControlChannel, ControlQueue } from './control.js';
+import { ControlChannel, ControlQueue, awaitCapture, reapLater } from './control.js';
 import {
     captureTargets,
     dragRect,
+    droppedNotice,
     homeTarget,
     numberKey,
     planOverlays,
@@ -133,20 +134,6 @@ function dropFile(path) {
     try {
         Gio.File.new_for_path(path).delete(null);
     } catch (e) { /* not there yet / already gone */ }
-}
-
-/**
- * Delete a capture nobody wants any more, once it exists. The Core answers before
- * it renders and writes the file on another thread, so deleting right away could
- * miss it and leave a frame of the screen behind in the private dir.
- */
-function reapLater(path) {
-    let ticks = 0;
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-        const landed = GLib.file_test(path, GLib.FileTest.EXISTS);
-        if (landed) dropFile(path);
-        return landed || ++ticks > 50 ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
-    });
 }
 
 /** The screen stops waiting for its frozen frame and shows the live screen, dimmed. */
@@ -761,16 +748,21 @@ const COLLECT_TICKS = 34; // of 150 ms, about 5 s
 // Move the Core's private capture to ~/Pictures/Screenshots once it appears (the
 // request is fire-and-forget; poll briefly — failure means no file, reason in the
 // Core's log). `screen` is the target captured, for the failure notice, or null.
+// Once a screen change has closed the opening (closeForScreens), the capture is
+// dropped, not saved: a live AREA runs at the Core's global coordinates when the
+// Core gets to it, and a changed layout can put another screen there.
 function collect(o, privatePath, screen) {
     // Seconds + a monotonic suffix: two captures in the same calendar second must
     // not overwrite each other.
     const stamp = GLib.DateTime.new_now_local().format('%Y-%m-%d-%H%M%S');
     const uniq = `${GLib.get_monotonic_time() % 1000000}`;
     const dest = GLib.build_filenamev([SAVE_DIR, `Screenshot-${stamp}-${uniq}.png`]);
-    let tries = 0;
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-        tries += 1;
-        if (GLib.file_test(privatePath, GLib.FileTest.EXISTS)) {
+    awaitCapture(privatePath, {
+        tickMs: 150,
+        maxTicks: COLLECT_TICKS,
+        current: () => o === open,
+        dropped: () => notifyDropped(o),
+        landed: () => {
             try {
                 GLib.mkdir_with_parents(SAVE_DIR, 0o755);
                 Gio.File.new_for_path(privatePath).move(
@@ -785,16 +777,14 @@ function collect(o, privatePath, screen) {
                 logError(e, 'the-shot: could not move the capture');
             }
             if (o === open) hide();
-            return GLib.SOURCE_REMOVE;
-        }
-        if (tries > COLLECT_TICKS) {
-            // Should it land after all, it must not stay in the private dir.
-            reapLater(privatePath);
+        },
+        gaveUp: () => {
             // Say so on screen, not only in a log nobody has open. Capture is
             // fire-and-forget — the control channel answers with where the file WILL
             // land, so a request that cannot be served (the named screen was unplugged
             // between choosing it and pressing Capture) can only be noticed here, by the
             // file never arriving. Closing silently leaves neither an image nor a reason.
+            // (awaitCapture deletes the file should it land after all.)
             log('the-shot: capture never appeared (see the Core log)');
             notify(
                 'Screenshot failed',
@@ -803,9 +793,7 @@ function collect(o, privatePath, screen) {
                     : 'Nothing was captured. The Core log has the reason.'
             );
             if (o === open) hide();
-            return GLib.SOURCE_REMOVE;
-        }
-        return GLib.SOURCE_CONTINUE;
+        },
     });
 }
 
@@ -877,9 +865,8 @@ function capture(o, request, screen) {
  * neutral text.
  */
 function notifyDropped(o) {
-    notify('Screenshot canceled', o.closedBy === 'screens'
-        ? 'Nothing was captured. A screen was connected or disconnected during the capture.'
-        : 'Nothing was captured. The screenshot tool closed before the capture finished.');
+    const { summary, body } = droppedNotice(o.closedBy);
+    notify(summary, body);
 }
 
 /** A screen came or went: close the tool, and let a capture under way say why. */
