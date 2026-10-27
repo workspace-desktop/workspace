@@ -35,7 +35,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,14 @@ const HELPER_CPU_SECONDS: (u64, u64) = (2, 3);
 /// The helper's file descriptor limit: stdin, stdout, stderr and the dynamic
 /// loader's opens during exec.
 const HELPER_FILES: u64 = 16;
+/// Fds the fd-by-fd fallback walks above the highest one open when the Core
+/// scanned its table, for fds other threads open before the fork.
+const FD_SCAN_MARGIN: libc::c_int = 64;
+
+#[cfg(target_env = "gnu")]
+type Resource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+type Resource = libc::c_int;
 
 /// What a decode came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -438,7 +446,7 @@ fn read_until(pipe: &std::process::ChildStdout, expected: usize, until: Instant)
 #[doc(hidden)]
 pub fn spawn_helper(exe: &Path) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
-    let parent = std::process::id() as libc::pid_t;
+    let confinement = Confinement::here();
     let mut command = Command::new(exe);
     command
         .arg(HELPER_ARG)
@@ -449,55 +457,155 @@ pub fn spawn_helper(exe: &Path) -> std::io::Result<Child> {
     // SAFETY: `confine` makes only async-signal-safe calls (raw syscalls, no
     // allocation, no locks), as required between fork and exec.
     unsafe {
-        command.pre_exec(move || confine(parent));
+        command.pre_exec(move || confine(&confinement));
     }
     command.spawn()
 }
 
+/// What `confine` applies in the child, worked out in the Core before the
+/// fork: the child may not allocate or read files.
+#[derive(Clone, Copy)]
+struct Confinement {
+    parent: libc::pid_t,
+    limits: [(Resource, libc::rlimit); 4],
+    /// Where the fd-by-fd CLOEXEC fallback stops. `None` on kernels with
+    /// `CLOSE_RANGE_CLOEXEC`, which need no fallback.
+    fd_loop_end: Option<libc::c_int>,
+}
+
+impl Confinement {
+    fn here() -> Self {
+        Self {
+            parent: std::process::id() as libc::pid_t,
+            limits: helper_limits(),
+            fd_loop_end: (FORCE_FD_LOOP.load(Ordering::Relaxed) || !cloexec_range_works())
+                .then(fd_loop_end),
+        }
+    }
+}
+
+/// The helper's resource limits, each clamped to the hard limit the Core
+/// runs with. An unprivileged process cannot raise a hard limit, so asking for
+/// more (`ulimit -t 1` or `ulimit -n 8` in the session) would fail every
+/// spawn; a lower inherited limit confines the helper further.
+fn helper_limits() -> [(Resource, libc::rlimit); 4] {
+    [
+        (libc::RLIMIT_AS, HELPER_ADDRESS_SPACE, HELPER_ADDRESS_SPACE),
+        (libc::RLIMIT_CPU, HELPER_CPU_SECONDS.0, HELPER_CPU_SECONDS.1),
+        (libc::RLIMIT_CORE, 0, 0),
+        (libc::RLIMIT_NOFILE, HELPER_FILES, HELPER_FILES),
+    ]
+    .map(|(resource, soft, hard)| {
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: getrlimit into a valid rlimit. On failure the wanted limits
+        // stand, and setrlimit reports what is wrong.
+        unsafe { libc::getrlimit(resource, &mut inherited) };
+        (resource, clamp_limit(soft, hard, inherited.rlim_max))
+    })
+}
+
+/// `soft` and `hard`, neither above `inherited_hard` (RLIM_INFINITY is the
+/// largest value, so it never clamps).
+fn clamp_limit(soft: u64, hard: u64, inherited_hard: u64) -> libc::rlimit {
+    let hard = hard.min(inherited_hard);
+    libc::rlimit {
+        rlim_cur: soft.min(hard),
+        rlim_max: hard,
+    }
+}
+
+/// Does `close_range` take `CLOSE_RANGE_CLOEXEC` here (Linux 5.11 and later)?
+/// Asked once, on an fd range nothing is open in: a kernel that knows the flag
+/// returns 0, an older one EINVAL (5.9, 5.10) or ENOSYS.
+fn cloexec_range_works() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        let top = (libc::c_uint::MAX - 1) as libc::c_long;
+        // SAFETY: marks no open fd: the range is above any fd table.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                top,
+                top,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
+            )
+        };
+        r == 0
+    })
+}
+
+/// Tests: use the fd-by-fd fallback even where `CLOSE_RANGE_CLOEXEC` works.
+static FORCE_FD_LOOP: AtomicBool = AtomicBool::new(false);
+
+/// Make every later spawn in this process take the fd-by-fd fallback, as on a
+/// kernel older than 5.11. For tests.
+#[doc(hidden)]
+pub fn force_fd_loop() {
+    FORCE_FD_LOOP.store(true, Ordering::Relaxed);
+}
+
+/// One past the last fd the fallback marks: the highest fd open in this
+/// process plus [`FD_SCAN_MARGIN`]. Walking RLIMIT_NOFILE's hard limit instead
+/// (often 2^20) costs about 200 ms per spawn. Without /proc it is that limit,
+/// capped at 2^20.
+fn fd_loop_end() -> libc::c_int {
+    match highest_open_fd() {
+        Some(fd) => fd.saturating_add(FD_SCAN_MARGIN + 1),
+        None => {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit into a valid rlimit.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+                lim.rlim_max.min(1 << 20) as libc::c_int
+            } else {
+                1 << 16
+            }
+        }
+    }
+}
+
+/// The highest fd open in this process, from /proc/self/fd.
+fn highest_open_fd() -> Option<libc::c_int> {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::c_int>().ok())
+        .max()
+}
+
 /// Runs in the child between fork and exec. std has already put the pipes on
 /// fds 0 to 2.
-fn confine(parent: libc::pid_t) -> std::io::Result<()> {
+fn confine(c: &Confinement) -> std::io::Result<()> {
     let fail = || Err(std::io::Error::last_os_error());
     // SAFETY: plain syscalls on this process.
     unsafe {
         // Every fd above 2 closes at exec: DRM, libseat, Wayland and control
         // sockets of the Core must never reach the helper, whether or not
-        // they were opened with CLOEXEC. close_range needs Linux 5.11 for this
-        // flag; older kernels get the same flag set fd by fd.
-        let all = libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_long,
-            libc::c_uint::MAX as libc::c_long,
-            libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
-        );
-        if all != 0 {
-            let mut lim = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            let top = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
-                lim.rlim_max.min(1 << 20) as libc::c_int
-            } else {
-                1 << 16
-            };
-            for fd in 3..top {
+        // they were opened with CLOEXEC. Marking them, not closing them, keeps
+        // the CLOEXEC pipe std reports a failed exec on: std aborts the child
+        // when that pipe is gone. close_range needs Linux 5.11 for this flag;
+        // older kernels get it fd by fd, up to the bound the Core found.
+        let marked = c.fd_loop_end.is_none()
+            && libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_long,
+                libc::c_uint::MAX as libc::c_long,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
+            ) == 0;
+        if !marked {
+            for fd in 3..c.fd_loop_end.unwrap_or(1 << 16) {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {
                     libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
                 }
             }
         }
-        for (resource, soft, hard) in [
-            (libc::RLIMIT_AS, HELPER_ADDRESS_SPACE, HELPER_ADDRESS_SPACE),
-            (libc::RLIMIT_CPU, HELPER_CPU_SECONDS.0, HELPER_CPU_SECONDS.1),
-            (libc::RLIMIT_CORE, 0, 0),
-            (libc::RLIMIT_NOFILE, HELPER_FILES, HELPER_FILES),
-        ] {
-            let lim = libc::rlimit {
-                rlim_cur: soft,
-                rlim_max: hard,
-            };
-            if libc::setrlimit(resource, &lim) != 0 {
+        for (resource, lim) in &c.limits {
+            if libc::setrlimit(*resource, lim) != 0 {
                 return fail();
             }
         }
@@ -514,7 +622,7 @@ fn confine(parent: libc::pid_t) -> std::io::Result<()> {
             return fail();
         }
         // The parent may have died before PDEATHSIG was armed.
-        if libc::getppid() != parent {
+        if libc::getppid() != c.parent {
             return fail();
         }
     }
@@ -548,6 +656,46 @@ mod tests {
     fn unit_tests_have_no_helper() {
         // The harness is not the Core: decoding fails instead of running it.
         assert_eq!(decode(Kind::Png, b"x", 16), Decoded::Failed);
+    }
+
+    #[test]
+    fn limits_never_exceed_the_inherited_hard_limit() {
+        let inf = libc::RLIM_INFINITY;
+        let l = clamp_limit(2, 3, inf);
+        assert_eq!((l.rlim_cur, l.rlim_max), (2, 3), "unlimited: as wanted");
+        let l = clamp_limit(2, 3, 1);
+        assert_eq!((l.rlim_cur, l.rlim_max), (1, 1), "ulimit -t 1");
+        let l = clamp_limit(16, 16, 8);
+        assert_eq!((l.rlim_cur, l.rlim_max), (8, 8), "ulimit -n 8");
+        let l = clamp_limit(0, 0, 0);
+        assert_eq!((l.rlim_cur, l.rlim_max), (0, 0));
+        // This process's own limits clamp the same way.
+        for (resource, l) in helper_limits() {
+            let mut have = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(unsafe { libc::getrlimit(resource, &mut have) }, 0);
+            assert!(l.rlim_max <= have.rlim_max && l.rlim_cur <= l.rlim_max);
+        }
+    }
+
+    #[test]
+    fn the_cloexec_probe_matches_the_kernel() {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut parts = release.trim().split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
+        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        if version >= (5, 11) {
+            assert!(cloexec_range_works(), "Linux {release} has CLOSE_RANGE_CLOEXEC");
+        }
+    }
+
+    #[test]
+    fn the_fd_fallback_stops_above_the_highest_open_fd() {
+        let top = highest_open_fd().expect("/proc/self/fd");
+        // SAFETY: dup of stdin to a free fd, closed again below.
+        let high = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, top + 100) };
+        assert!(high > top);
+        assert!(highest_open_fd().unwrap() >= high);
+        assert!(fd_loop_end() > high);
+        unsafe { libc::close(high) };
     }
 
     #[test]
