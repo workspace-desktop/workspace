@@ -46,6 +46,11 @@ ExecStart=%h/.local/lib/workspace/the-core --tty
 # (end the session) — systemd's Restart= can't make that distinction here.
 SuccessExitStatus=42
 OOMScoreAdjust=-600
+# The icon helpers (the-core --theshell-icon-decode) run in this unit's cgroup.
+# With the default OOMPolicy=stop, a kernel OOM kill of one helper would stop
+# the compositor and end the session. A kill of the-core itself still ends the
+# unit, as its main process exits.
+OOMPolicy=continue
 
 [Install]
 WantedBy=workspace-session.target
