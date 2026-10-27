@@ -17,6 +17,21 @@ import Gio from 'gi://Gio';
 // has landed (ControlQueue).
 export const CAPTURE_GAP_US = 100 * 1000;
 
+let captureSeq = 0;
+
+/**
+ * A name for a capture file, unique in this process and across restarts: a counter
+ * for names taken back to back (the monotonic clock can read the same microsecond
+ * twice, and two freezes are queued in one loop), and the monotonic time for a
+ * process that started again, whose counter starts over. The Core makes the path
+ * from the name alone (screenshot.rs, path_for): two equal names would be one file,
+ * and one screen's freeze would overwrite the other's.
+ */
+export function captureName(prefix) {
+    captureSeq += 1;
+    return `${prefix}-${captureSeq}-${GLib.get_monotonic_time()}`;
+}
+
 // How long the queue waits for a capture's file before it sends the next request
 // anyway: a capture that never lands (its screen went away, the GPU was lost) must
 // not hold the queue for good.

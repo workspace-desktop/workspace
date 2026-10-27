@@ -27,7 +27,7 @@ import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import Cairo from 'cairo';
 import { installUserTheme } from '../the-theme/theme.js';
-import { ControlChannel, ControlQueue, awaitCapture, reapLater } from './control.js';
+import { ControlChannel, ControlQueue, awaitCapture, captureName, reapLater } from './control.js';
 import {
     captureTargets,
     dragRect,
@@ -207,7 +207,7 @@ function requestFreeze(o, s) {
         }
         return GLib.SOURCE_REMOVE;
     });
-    const name = `freeze-${GLib.get_monotonic_time()}`;
+    const name = captureName('freeze');
     controlRequest(`FULL ${s.connector} ${name}`, (path, err) => {
         replied = true;
         if (err || !path) {
@@ -258,7 +258,7 @@ function cropFromFreeze(o, r) {
         );
         const out = GLib.build_filenamev([
             GLib.path_get_dirname(s.freezePath),
-            `area-${GLib.get_monotonic_time()}.png`,
+            `${captureName('area')}.png`,
         ]);
         pb.new_subpixbuf(c.x, c.y, c.w, c.h).savev(out, 'png', [], []);
         // The crop is saved: the big full-frame source must not linger in the
@@ -836,7 +836,7 @@ function capture(o, request, screen) {
             hide();
             return;
         }
-        const name = `shot-${GLib.get_monotonic_time()}`;
+        const name = captureName('shot');
         controlRequest(request(name), (path, err) => {
             if (o !== open) {
                 if (path) reapLater(path);

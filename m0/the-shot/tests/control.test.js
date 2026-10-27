@@ -9,12 +9,13 @@
 // (ControlChannel) over a real Unix
 // socket: OK and ERR replies, the Core closing its end, which must take the channel
 // down, and no second open of an fd that was used once, or tried once and failed.
+// Capture names never repeat, also for two freezes queued behind a busy queue.
 //
 //   dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
-import { CAPTURE_GAP_US, ControlChannel, ControlQueue, awaitCapture } from '../control.js';
+import { CAPTURE_GAP_US, ControlChannel, ControlQueue, awaitCapture, captureName } from '../control.js';
 import { droppedNotice } from '../screens.js';
 
 const now = () => GLib.get_monotonic_time();
@@ -235,6 +236,48 @@ wait.run();
 listener.close();
 Gio.File.new_for_path(`${dir}/core`).delete(null);
 Gio.File.new_for_path(dir).delete(null);
+
+// --- capture names (captureName) ---------------------------------------------------
+// The Core makes the file's path from the name alone (screenshot.rs, path_for), so
+// two equal names are one file.
+{
+    const a = captureName('freeze');
+    const b = captureName('freeze');
+    check('two names taken back to back differ', a !== b);
+    const many = Array.from({ length: 1000 }, () => captureName('shot'));
+    check('a thousand names in a row are all different', new Set(many).size === 1000);
+    // As the Core's valid_name wants them (control.rs): no '/', no '..', no space.
+    check('the names are bare tokens the Core accepts',
+        [a, b, ...many].every((n) => !n.includes('/') && !n.includes('..') && !/\s/.test(n)));
+
+    // A request from the previous opening still on the wire, then two freezes queued
+    // in one synchronous loop, as pumpFreezes does on a quick reopen.
+    const lines = [];
+    const busy = new ControlQueue({
+        send: (line, cb) => {
+            lines.push(line);
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+                cb(`/run/shots/${line.split(' ').pop()}.png`, null);
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        ready: () => true,
+        landed: () => true,
+        gapUs: 1000,
+    });
+    const busyLoop = new GLib.MainLoop(null, false);
+    busy.request(`FULL DP-1 ${captureName('freeze')}`, () => {});
+    let answered = 0;
+    for (const screen of ['DP-1', 'DP-3']) {
+        busy.request(`FULL ${screen} ${captureName('freeze')}`, () => {
+            if (++answered === 2) busyLoop.quit();
+        });
+    }
+    busyLoop.run();
+    const queued = lines.slice(1).map((l) => `/run/shots/${l.split(' ').pop()}.png`);
+    check('two freezes queued behind a busy queue go out with different paths',
+        queued.length === 2 && queued[0] !== queued[1]);
+}
 
 // --- waiting for a capture's file (awaitCapture, as shot.js collect() uses it) ---
 // Real files in a scratch dir. `landed` moves the file into a scratch Pictures dir,
