@@ -37,6 +37,7 @@ import {
     regionToGlobal,
     regionToPixels,
     screenCapture,
+    sortOverlays,
     targetByNumber,
 } from './screens.js';
 
@@ -102,11 +103,15 @@ let overlaysLayered = false; // whether `overlays` are layer surfaces
 let pill = null; // { modes, windowRow, hint, snap, win }, on the home overlay
 let closing = 0; // overlays still painting their empty last frame before they unmap
 let reopenWanted = false; // a show() that came while the last close was unmapping
-// Overlays kept, hidden, although no opening uses them (ensureOverlays): their last
-// painted frame may still show a frozen frame, and destroying them would keep that
-// texture for good. Used again when their screen comes back.
-let parked = [];
-const MAX_PARKED = 4;
+// Dirty overlays (installFreeze) that no opening uses now: their screen left, or
+// their close saw no paint there. A window keeps the texture of the last frame it
+// painted, and one destroyed with a frozen frame as its last frame keeps that texture
+// for good, so they are never destroyed while dirty (destroyOverlay). They wait,
+// hidden, for a close of the tool to paint their empty frame on a screen that is
+// still there (flushOverlay), or for an opening that has their screen again
+// (ensureOverlays, which goes by connector name). No cap: each holds one frame until
+// then, and a screen that comes back takes its own window back.
+const unflushed = new Set();
 
 // FREEZE-AT-OPEN: the moment the tool opens, every screen is captured while its
 // overlay is still transparent, and the frame is shown as that overlay's
@@ -396,6 +401,10 @@ function hide() {
         ov.current = null;
         closeOverlay(ov);
     }
+    // And another try for the dirty windows no opening uses.
+    for (const ov of [...unflushed]) {
+        if (!overlays.includes(ov)) flushOverlay(ov);
+    }
     for (const s of o.screens) {
         if (s.freezePath) {
             dropFile(s.freezePath);
@@ -428,10 +437,15 @@ const CLOSE_GIVE_UP_MS = 2000;
  * frame, so the closing frame is nearly so: content hidden, background clear, 1%
  * opacity. It is invisible. The first paint after the change can be a frame that was
  * already under way, so the window asks for one more and unmaps after that one.
- * Only then is a non-home overlay destroyed (finishClose).
+ * What happens to it then is afterEmpty's call.
  */
 function closeOverlay(ov) {
     if (ov.closing) return;
+    paintEmpty(ov, (released) => afterEmpty(ov, released, false));
+}
+
+/** The look of an overlay that is closing: empty, clear, 1% opacity, inert. */
+function emptyLook(ov) {
     ov.picture.set_paintable(null);
     ov.picture.set_visible(false);
     ov.win.add_css_class('shot-closing');
@@ -440,21 +454,49 @@ function closeOverlay(ov) {
     // Closed means closed for input too, while the empty frame paints: the keyboard
     // and the clicks go back to what is under the overlay.
     setInert(ov, true);
+    ov.win.set_opacity(0.01);
+}
+
+/**
+ * Give `ov` the empty look and wait until it has painted it twice: done(true). Not
+ * mapped, it cannot paint: done(false) at once. No two paints in CLOSE_GIVE_UP_MS:
+ * done(false). done never runs inside the frame clock's signal: unmapping,
+ * destroying or opening again from there would take the surface away under it.
+ */
+function paintEmpty(ov, done) {
+    emptyLook(ov);
     const clock = ov.win.get_mapped() ? ov.win.get_frame_clock() : null;
     if (!clock) {
-        // Not mapped (closed before it mapped, or the Core took it away), so it
-        // cannot paint now. If it never showed a frozen frame it can go.
-        ov.win.set_visible(false);
-        if (!ov.home && !ov.dirty) destroyOverlay(ov);
+        done(false);
         return;
     }
     closing += 1;
     let paints = 0;
     const c = { clock, handler: 0, retry: 0, giveUp: 0, done: false };
     ov.closing = c;
+    const finish = (released) => {
+        if (c.done) return;
+        c.done = true;
+        if (c.handler) c.clock.disconnect(c.handler);
+        if (c.retry) GLib.source_remove(c.retry);
+        if (c.giveUp) GLib.source_remove(c.giveUp);
+        c.handler = c.retry = c.giveUp = 0;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            ov.closing = null;
+            // Before the count drops: done may start another paint (a flush), and
+            // the tool opens again only once all of them are over.
+            done(released);
+            closing -= 1;
+            if (closing === 0 && reopenWanted) {
+                reopenWanted = false;
+                show();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    };
     c.handler = clock.connect('after-paint', () => {
         // GTK paints only when asked, so the second frame has to be asked for.
-        if (++paints >= 2) finishClose(ov, true);
+        if (++paints >= 2) finish(true);
         else ov.win.queue_draw();
     });
     c.retry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_RETRY_MS, () => {
@@ -463,43 +505,61 @@ function closeOverlay(ov) {
     });
     c.giveUp = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_GIVE_UP_MS, () => {
         c.giveUp = 0;
-        finishClose(ov, false);
+        finish(false);
         return GLib.SOURCE_REMOVE;
     });
-    ov.win.set_opacity(0.01);
     ov.win.queue_draw();
 }
 
 /**
- * `released`: the empty frame is known to have painted, so no texture is left on
- * the window. A non-home overlay is destroyed then, or if it never showed a frozen
- * frame: one destroyed while its last frame showed one keeps that texture for good.
- * Otherwise it stays, hidden, and the next opening uses it again (ensureOverlays
- * parks it if its screen is gone).
+ * What becomes of an overlay once its empty frame has painted (`released`) or could
+ * not. A clean one (painted, or it never showed a frozen frame) is unmapped, and
+ * destroyed unless it is the current home overlay. A dirty one is never destroyed:
+ * unmapped and kept in `unflushed`, and the first time also moved to a screen that is
+ * still there to paint its empty frame there (flushOverlay). After that the next close
+ * of the tool tries again, or an opening that has its screen again takes it back.
  */
-function finishClose(ov, released) {
-    const c = ov.closing;
-    if (!c || c.done) return;
-    c.done = true;
-    // Stop listening first: this can run inside the frame clock's own signal.
-    if (c.handler) c.clock.disconnect(c.handler);
-    if (c.retry) GLib.source_remove(c.retry);
-    if (c.giveUp) GLib.source_remove(c.giveUp);
-    c.handler = c.retry = c.giveUp = 0;
+function afterEmpty(ov, released, flushed) {
     if (released) ov.dirty = false;
-    // The rest from an idle callback: unmapping, destroying or opening again from
-    // inside the frame clock's signal would take the surface away under it.
-    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-        ov.closing = null;
-        ov.win.set_visible(false);
-        if (!ov.home && !ov.dirty) destroyOverlay(ov);
-        closing -= 1;
-        if (closing === 0 && reopenWanted) {
-            reopenWanted = false;
-            show();
-        }
-        return GLib.SOURCE_REMOVE;
-    });
+    ov.win.set_visible(false);
+    if (!ov.dirty) {
+        unflushed.delete(ov);
+        if (!(ov.home && overlays.includes(ov))) destroyOverlay(ov);
+        return;
+    }
+    unflushed.add(ov);
+    if (!flushed) flushOverlay(ov);
+}
+
+/**
+ * Paint a dirty, hidden overlay's empty frame on a screen that is still there: its
+ * own one is gone or shows no frames, and an unmapped window cannot paint. Moved to
+ * that screen and mapped with the empty look, so it is invisible and takes no input.
+ */
+function flushOverlay(ov) {
+    if (ov.closing || !overlaysLayered) return;
+    const mon = flushMonitor(ov);
+    if (!mon) return; // nowhere to paint now; stays in unflushed for the next try
+    if (ov.monitor !== mon) {
+        LayerShell.set_monitor(ov.win, mon);
+        ov.monitor = mon;
+    }
+    emptyLook(ov);
+    ov.win.present();
+    paintEmpty(ov, (released) => afterEmpty(ov, released, true));
+}
+
+/**
+ * A screen to paint a stray overlay's empty frame on: the home overlay's screen, else
+ * any other GTK knows, else the overlay's own if GTK still knows it. Its own comes
+ * last because that is where the paint just failed. Null when there is none.
+ */
+function flushMonitor(ov) {
+    const mons = gdkMonitors().map((m) => m.monitor);
+    const own = ov.monitor;
+    const home = overlays.find((o) => o.home && o !== ov)?.monitor;
+    if (home && home !== own && mons.includes(home)) return home;
+    return mons.find((m) => m !== own) ?? (own && mons.includes(own) ? own : null);
 }
 
 /**
@@ -818,10 +878,10 @@ function onKey(keyval) {
 /**
  * Make sure `overlays` fits the screens of this opening: one per capturable screen
  * GTK has a monitor for, pinned to it, home first. What is left from the last opening
- * (the home overlay, any other whose close did not see its empty frame paint, and the
- * parked ones) is used again where it still fits; the rest is built. Leftovers that
- * no longer fit (a screen that is gone, a home that moved) are destroyed, unless
- * their last frame may still show a frozen frame: those are parked.
+ * (the home overlay, and the dirty windows in `unflushed`) is used again for the same
+ * connector and role, pinned to the monitor GTK has for it now (sortOverlays); the
+ * rest is built. Leftovers no opening uses are destroyed if clean; dirty ones wait in
+ * `unflushed` for the next close of the tool to paint their empty frame elsewhere.
  */
 function ensureOverlays() {
     let layered = false;
@@ -838,39 +898,42 @@ function ensureOverlays() {
     // Layer-shell support does not change while the tool runs; this is for safety.
     if (overlaysLayered !== layered) destroyOverlays();
     overlaysLayered = layered;
-    const left = [...overlays, ...parked];
-    const reuse = (p) => {
-        const i = left.findIndex((ov) =>
-            ov.connector === (p.target?.name ?? null) && ov.monitor === p.monitor && ov.home === p.home);
-        return i < 0 ? null : left.splice(i, 1)[0];
-    };
-    const next = plans.map((p) => reuse(p) ?? makeOverlay(p.target, p.monitor, p.home, layered));
-    overlays = next;
-    parked = [];
-    for (const ov of left) {
-        if (ov.dirty) parked.push(ov);
-        else destroyOverlay(ov);
-    }
-    // What remains: a parked overlay keeps its renderer, and maybe one frozen frame,
-    // until its screen is used again (then it paints, and goes after a confirmed
-    // close) or the tool exits. It takes a screen that showed no frames for
-    // CLOSE_GIVE_UP_MS while the tool closed and then left. Past MAX_PARKED the
-    // oldest are destroyed anyway, frame and all, so repeated unplugging of a screen
-    // that is off cannot pile them up.
-    while (parked.length > MAX_PARKED) destroyOverlay(parked[0]);
+    const { pairs, destroy, flush } = sortOverlays(plans, [...new Set([...overlays, ...unflushed])]);
+    overlays = pairs.map(([p, ov]) => {
+        if (!ov) return makeOverlay(p.target, p.monitor, p.home, layered);
+        unflushed.delete(ov);
+        // A screen that came back has a new monitor object: pin the window to it.
+        if (ov.monitor !== p.monitor) {
+            if (layered) LayerShell.set_monitor(ov.win, p.monitor);
+            ov.monitor = p.monitor;
+        }
+        return ov;
+    });
+    for (const ov of destroy) destroyOverlay(ov);
+    for (const ov of flush) unflushed.add(ov);
     pill = overlays.find((ov) => ov.home)?.pill ?? null;
 }
 
+/**
+ * Destroy an overlay window, unless it is dirty: one destroyed while its last painted
+ * frame shows a frozen frame keeps that texture for good. A dirty one is unmapped and
+ * kept in `unflushed` instead.
+ */
 function destroyOverlay(ov) {
+    overlays = overlays.filter((o) => o !== ov);
+    if (pill === ov.pill) pill = null;
+    if (ov.dirty) {
+        ov.win.set_visible(false);
+        unflushed.add(ov);
+        return;
+    }
+    unflushed.delete(ov);
     ov.picture.set_paintable(null);
     ov.win.destroy();
-    overlays = overlays.filter((o) => o !== ov);
-    parked = parked.filter((o) => o !== ov);
-    if (pill === ov.pill) pill = null;
 }
 
 function destroyOverlays() {
-    for (const ov of [...overlays, ...parked]) destroyOverlay(ov);
+    for (const ov of [...overlays, ...unflushed]) destroyOverlay(ov);
 }
 
 /**

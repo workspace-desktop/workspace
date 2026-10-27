@@ -3,8 +3,9 @@
 // (the-theme/screen-numbers.js): numbers with a disabled and a mirrored screen in
 // the list, the overlay plan, a dragged region mapped to the Core's global
 // coordinates and to frozen-frame pixels on an offset 150% screen and on rotated
-// portrait screens, number keys on the main row and the keypad, and that Capture in
-// Screen mode saves the chosen screen's frame.
+// portrait screens, number keys on the main row and the keypad, that Capture in
+// Screen mode saves the chosen screen's frame, and that a screen unplugged and
+// plugged back while its overlay could not paint never loses a frozen frame.
 //
 //   dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
 import Gdk from 'gi://Gdk?version=4.0';
@@ -20,6 +21,7 @@ import {
     regionToPixels,
     screenCapture,
     screenLabel,
+    sortOverlays,
     targetByNumber,
 } from '../screens.js';
 
@@ -190,6 +192,67 @@ check('a chosen screen whose freeze never landed is captured live, by name',
 check('a chosen screen without an overlay is captured live, by name',
     same(screenCapture(overlays.slice(0, 2), 'HDMI-A-2'), { live: 'HDMI-A-2' }));
 check('no screen known: an unnamed live capture', same(screenCapture(overlays, null), { live: null }));
+
+// --- overlays across reconnects ------------------------------------------------
+// The bookkeeping shot.js does around sortOverlays, run through twelve openings in
+// which DP-3 is unplugged and plugged back in turn. Every plug-in brings a new
+// monitor object, as GDK does. DP-3's overlay never manages to paint its empty
+// closing frame, nor anywhere else it is moved to: the worst case, a window that
+// stays dirty for good. A dirty window destroyed is a frozen frame kept for good.
+{
+    let created = 0;
+    const dirtyDestroyed = [];
+    let overlays = [];
+    const unflushed = new Set();
+    const destroy = (ov) => {
+        if (ov.dirty) dirtyDestroyed.push(ov.connector);
+    };
+    for (let cycle = 1; cycle <= 12; cycle++) {
+        const dp3 = cycle % 2 === 1;
+        const mons = [{ connector: 'DP-1', monitor: { cycle } }];
+        if (dp3) mons.push({ connector: 'DP-3', monitor: { cycle } });
+        const plans = planOverlays(targets, mons);
+        // ensureOverlays
+        const { pairs, destroy: clean, flush } = sortOverlays(plans, [...new Set([...overlays, ...unflushed])]);
+        overlays = pairs.map(([p, ov]) => {
+            if (ov) {
+                unflushed.delete(ov);
+                ov.monitor = p.monitor; // rebound to the monitor GTK has now
+                return ov;
+            }
+            created += 1;
+            return { connector: p.target.name, home: p.home, monitor: p.monitor, dirty: false };
+        });
+        clean.forEach(destroy);
+        flush.forEach((ov) => unflushed.add(ov));
+        // The opening freezes every screen.
+        for (const ov of overlays) ov.dirty = true;
+        // The close: DP-1 paints its empty frame and stays (home); DP-3 never does,
+        // neither where it is nor where it is moved to, so it stays dirty.
+        for (const ov of [...overlays]) {
+            if (ov.connector !== 'DP-3') ov.dirty = false;
+            if (!ov.dirty && !ov.home) {
+                destroy(ov);
+                overlays = overlays.filter((o) => o !== ov);
+            } else if (ov.dirty) {
+                unflushed.add(ov);
+            }
+        }
+    }
+    check('no dirty overlay is ever destroyed across six unplug and plug-in cycles',
+        dirtyDestroyed.length === 0);
+    check(`the screen that comes back gets its old overlay again (${created} windows made)`,
+        created === 2);
+    check('at most one window waits for its empty frame', unflushed.size <= 1);
+
+    // The rule this replaces matched the monitor OBJECT and destroyed parked windows
+    // past four: the same sequence made a new DP-3 window on every plug-in.
+    const sameObject = (ov, p) => ov.connector === p.target.name && ov.monitor === p.monitor && ov.home === p.home;
+    const plan = planOverlays(targets, [{ connector: 'DP-3', monitor: { cycle: 9 } }])[0];
+    check('a monitor object GTK made again would not have matched by identity',
+        !sameObject({ connector: 'DP-3', home: plan.home, monitor: { cycle: 7 } }, plan) &&
+        sortOverlays([plan], [{ connector: 'DP-3', home: plan.home, monitor: { cycle: 7 }, dirty: true }]).pairs[0][1] !== null);
+}
 
 if (failures) {
     print(`${failures} check(s) failed`);

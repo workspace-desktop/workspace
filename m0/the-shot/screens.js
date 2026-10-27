@@ -89,6 +89,31 @@ export function planOverlays(targets, monitors) {
 }
 
 /**
+ * Sort the overlay windows that exist (`existing`) against this opening's `plans`
+ * (planOverlays). A window is used again for the plan with its connector and its
+ * role (home or not), whatever monitor object GTK has for that connector now: a
+ * screen that comes back gets a new one, and its window must not be left behind
+ * for it. Of the windows left over, a clean one can be destroyed; a dirty one
+ * (`dirty`: it showed a frozen frame that no painted frame has covered yet) keeps
+ * that frame's texture for good if it is destroyed, so it goes to `flush`: it has
+ * to paint an empty frame first. Returns `{ pairs, destroy, flush }`, `pairs` in
+ * plan order as `[plan, window or null]`.
+ */
+export function sortOverlays(plans, existing) {
+    const left = [...existing];
+    const pairs = plans.map((p) => {
+        const name = p.target?.name ?? null;
+        const i = left.findIndex((ov) => ov.connector === name && ov.home === p.home);
+        return [p, i < 0 ? null : left.splice(i, 1)[0]];
+    });
+    return {
+        pairs,
+        destroy: left.filter((ov) => !ov.dirty),
+        flush: left.filter((ov) => ov.dirty),
+    };
+}
+
+/**
  * The rectangle of a drag that started at (sx, sy) and moved by (dx, dy), in the
  * coordinates of the screen it started on, clamped to that screen's `width` and
  * `height`. While a button is held the pointer stays with the surface it was pressed
