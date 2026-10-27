@@ -366,7 +366,14 @@ function show() {
         destroyStrays();
         return;
     }
-    const o = { screens: [], freezeQueue: [], freezesPending: 0, pointerSeen: false, clearing: null };
+    const o = {
+        screens: [],
+        freezeQueue: [],
+        freezesPending: 0,
+        pointerSeen: false,
+        clearing: null,
+        closedBy: null, // 'screens' when a screen change closed the tool (closeForScreens)
+    };
     open = o;
     visible = true;
     for (const ov of overlays) {
@@ -815,7 +822,7 @@ function capture(o, request, screen) {
     ghost();
     clearForLive(o, (clear) => {
         if (o !== open) {
-            notifyDropped();
+            notifyDropped(o);
             return;
         }
         if (!clear) {
@@ -828,7 +835,7 @@ function capture(o, request, screen) {
         controlRequest(request(name), (path, err) => {
             if (o !== open) {
                 if (path) reapLater(path);
-                notifyDropped();
+                notifyDropped(o);
                 return;
             }
             if (err) {
@@ -847,10 +854,22 @@ function capture(o, request, screen) {
     });
 }
 
-/** The tool closed while a capture was under way: a screen came or went (show). */
-function notifyDropped() {
-    notify('Screenshot canceled',
-        'Nothing was captured. A screen was connected or disconnected during the capture.');
+/**
+ * The tool closed while a capture of opening `o` was under way. The screen-change
+ * handlers say when that was the reason (`closedBy`); any other close gets the
+ * neutral text.
+ */
+function notifyDropped(o) {
+    notify('Screenshot canceled', o.closedBy === 'screens'
+        ? 'Nothing was captured. A screen was connected or disconnected during the capture.'
+        : 'Nothing was captured. The screenshot tool closed before the capture finished.');
+}
+
+/** A screen came or went: close the tool, and let a capture under way say why. */
+function closeForScreens() {
+    if (!open) return;
+    open.closedBy = 'screens';
+    hide();
 }
 
 /**
@@ -931,7 +950,7 @@ function captureNow(o) {
             whenLanded(p, PENDING_WAIT_MS, (landed) => {
                 if (o !== open) {
                     reapLater(p);
-                    notifyDropped();
+                    notifyDropped(o);
                     return;
                 }
                 if (landed) {
@@ -1250,8 +1269,14 @@ function makeOverlay(target, monitor, home, layered) {
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
     keys.connect('key-pressed', (_c, keyval) => onKey(keyval));
     win.add_controller(keys);
+    // A capture under way finishes, as with Escape and activation (onKey, activate):
+    // it closes the tool itself once it has landed or given up. A layer surface gets
+    // no close-request when the compositor closes it (gtk4-layer-shell 1.3 forwards
+    // that only with set_respect_close, and the screen change that causes it closes
+    // the tool anyway), so this is mostly the ordinary window used without
+    // layer-shell, closed by the user.
     win.connect('close-request', () => {
-        hide();
+        if (!(open && !visible)) hide();
         return true;
     });
 
@@ -1466,13 +1491,9 @@ app.connect('activate', () => {
     // A screen that comes or goes while the tool is open would leave an overlay on a
     // screen that is gone (perhaps the one with the pill and the keyboard) or a screen
     // without one. Close: the next opening reads the screens again.
-    Gdk.Display.get_default()?.get_monitors()?.connect('items-changed', () => {
-        if (open) hide();
-    });
+    Gdk.Display.get_default()?.get_monitors()?.connect('items-changed', () => closeForScreens());
     Gio.DBus.session.signal_subscribe('org.theshell.Core', 'org.theshell.Outputs1', 'Changed',
-        '/org/theshell/Outputs', null, Gio.DBusSignalFlags.NONE, () => {
-            if (open) hide();
-        });
+        '/org/theshell/Outputs', null, Gio.DBusSignalFlags.NONE, () => closeForScreens());
 
     const css = new Gtk.CssProvider();
     css.load_from_string(`
