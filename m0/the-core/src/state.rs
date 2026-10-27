@@ -134,10 +134,16 @@ pub struct TheCore {
     pub constraint_buffers: std::collections::HashMap<WinId, SolidColorBuffer>,
     /// Font system + glyph cache for rendering shell chrome text (stack tab labels).
     pub text_renderer: crate::text::TextRenderer,
-    /// Cached stack-tab chrome (title labels, the "×" glyph, app icons), rebuilt only
-    /// when the underlying title/icon/width changes. See [`crate::overlay`].
+    /// Cached stack-tab chrome (title labels, the "×" glyph, the icon request rate
+    /// limit), rebuilt only when the underlying title/width changes. The tab icons
+    /// themselves live in `icons`. See [`crate::overlay`].
     pub tab_chrome: crate::overlay::TabChromeCache,
-    /// True while an icon-decode retry Timer is in flight (see
+    /// App icon rasters for the overview's results and the stack tabs, keyed by
+    /// (name, size, scale, fallback) and bounded. Misses are rasterised by
+    /// `icon_worker`, never in a paint pass (`crate::iconload`).
+    pub icons: crate::iconload::IconCache,
+    pub icon_worker: crate::iconload::IconWorker,
+    /// True while an icon-request retry Timer is in flight (see
     /// [`crate::overlay::chrome_elements`]): the udev path calls the chrome builder once
     /// per CRTC, and without the guard a throttled icon would arm one timer per monitor.
     pub icon_retry_armed: bool,
@@ -851,6 +857,8 @@ impl TheCore {
             constraint_buffers: std::collections::HashMap::new(),
             text_renderer: crate::text::TextRenderer::new(),
             tab_chrome: crate::overlay::TabChromeCache::default(),
+            icons: crate::iconload::IconCache::default(),
+            icon_worker: crate::iconload::IconWorker::default(),
             icon_retry_armed: false,
             pending_super_t_release: false,
             pending_super_space_release: false,

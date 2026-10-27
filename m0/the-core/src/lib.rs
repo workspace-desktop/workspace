@@ -32,6 +32,7 @@ pub mod gpureset;
 pub mod grabs;
 pub mod handlers;
 pub mod iconload;
+pub mod iconhelper;
 pub mod icons;
 pub mod input;
 pub mod inputcfg;

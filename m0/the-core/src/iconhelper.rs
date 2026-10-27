@@ -1,0 +1,406 @@
+//! Icon decoding in a short-lived helper process: the safety boundary between
+//! icon files and the compositor.
+//!
+//! Icon files come from user-writable places (~/.local/share/icons, Flatpak
+//! exports), and the SVG and PNG decoders have failure modes no catch_unwind
+//! stops: a stack overflow or a failed allocation aborts the process. So the
+//! Core never decodes an icon file itself. The icon worker
+//! ([`crate::iconload`]) resolves the path and reads the bytes with the usual
+//! caps, then runs the Core's own executable again with [`HELPER_ARG`]. That
+//! helper reads a small header and the bytes on stdin, decodes them, writes
+//! exactly `px * px * 4` premultiplied RGBA bytes (or one [`FAILED`] byte) on
+//! stdout and exits. It opens no files and inherits no fds beyond 0 to 2.
+//!
+//! The Core confines the helper before exec: an address space, CPU time and
+//! file limit, no core dumps, no new privileges, killed when its parent thread
+//! dies. It waits [`DEADLINE`] at most for the reply, then kills and reaps the
+//! helper. A decoder that crashes, runs out of memory or loops costs one helper
+//! and shows the fallback icon; the Core carries on.
+//!
+//! The SVG guard ([`crate::icons`]) still runs, inside the helper, as a fast
+//! check that refuses hostile files before usvg spends its CPU budget on them.
+//! It is an optimisation, not the boundary.
+
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// The hidden first argument that makes the Core's executable a helper.
+/// `main` checks it before anything else runs.
+pub const HELPER_ARG: &str = "--theshell-icon-decode";
+
+/// What the helper writes instead of pixels when it cannot decode.
+pub const FAILED: u8 = 0xEE;
+
+/// How long the Core waits for a reply, spawn included.
+pub const DEADLINE: Duration = Duration::from_millis(1500);
+
+/// The header magic, so stray input is refused.
+const MAGIC: &[u8; 4] = b"WSIC";
+/// Magic, kind, edge length (u16 LE), data length (u32 LE).
+const HEADER_LEN: usize = 11;
+/// Largest edge the helper renders, in pixels. The icon cache asks for at most
+/// 48 px at scale 3.
+const MAX_PX: u16 = 1024;
+/// The helper's address space. The release Core maps about 21 MB of itself and
+/// its libraries; an 8 MiB file, a 1024 px PNG decode (4 MiB, plus a copy) and
+/// a 50,000-element SVG tree fit with room to spare.
+const HELPER_ADDRESS_SPACE: u64 = 256 * 1024 * 1024;
+/// The helper's CPU time in seconds: soft (SIGXCPU), then hard (SIGKILL).
+const HELPER_CPU_SECONDS: (u64, u64) = (2, 3);
+/// The helper's file descriptor limit: stdin, stdout, stderr and the dynamic
+/// loader's opens during exec.
+const HELPER_FILES: u64 = 16;
+
+/// What the bytes are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Svg = 0,
+    Png = 1,
+    /// An SVG without the guard, so tests can show that a decoder crash stays
+    /// in the helper. Debug builds only.
+    #[cfg(debug_assertions)]
+    SvgUnguarded = 2,
+}
+
+impl Kind {
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Svg),
+            1 => Some(Self::Png),
+            #[cfg(debug_assertions)]
+            2 => Some(Self::SvgUnguarded),
+            _ => None,
+        }
+    }
+}
+
+/// The executable the worker runs as a helper: `/proc/self/exe` in the Core.
+/// Unit tests run inside the test harness, which is no helper, so there the
+/// default is none and decoding fails until a test sets the real binary.
+static HELPER_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Use `exe` as the helper executable (integration tests pass the built Core).
+/// Only the first call counts.
+pub fn set_helper_exe(exe: impl Into<PathBuf>) {
+    let _ = HELPER_EXE.set(Some(exe.into()));
+}
+
+fn helper_exe() -> Option<&'static Path> {
+    HELPER_EXE
+        .get_or_init(|| (!cfg!(test)).then(|| PathBuf::from("/proc/self/exe")))
+        .as_deref()
+}
+
+/// Was this process started as a helper?
+pub fn is_helper_invocation() -> bool {
+    std::env::args_os().nth(1).is_some_and(|a| a == HELPER_ARG)
+}
+
+/// The helper's main: decode one icon from stdin to stdout. Returns the exit
+/// code.
+pub fn helper_main() -> i32 {
+    // Not dumpable: a decoder crash starts no core dump handler at all
+    // (RLIMIT_CORE 0 alone still makes the kernel run systemd-coredump, which
+    // logs every crash). exec resets this flag, so the helper sets it itself.
+    // SAFETY: a prctl on this process.
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+    let reply = read_request(&mut std::io::stdin().lock()).and_then(|(kind, px, data)| {
+        let pixels = match kind {
+            Kind::Svg => crate::icons::render_svg_here(&data, px),
+            Kind::Png => crate::icons::render_png_here(&data, px),
+            #[cfg(debug_assertions)]
+            Kind::SvgUnguarded => crate::icons::render_svg_unguarded_here(&data, px),
+        }?;
+        (pixels.len() == px as usize * px as usize * 4).then_some(pixels)
+    });
+    let mut out = std::io::stdout().lock();
+    match reply {
+        Some(pixels) if out.write_all(&pixels).and_then(|()| out.flush()).is_ok() => 0,
+        _ => {
+            let _ = out.write_all(&[FAILED]).and_then(|()| out.flush());
+            1
+        }
+    }
+}
+
+/// The header and the bytes, or `None` for anything malformed or too large.
+fn read_request(input: &mut impl Read) -> Option<(Kind, u16, Vec<u8>)> {
+    let mut head = [0u8; HEADER_LEN];
+    input.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC {
+        return None;
+    }
+    let kind = Kind::from_byte(head[4])?;
+    let px = u16::from_le_bytes([head[5], head[6]]);
+    let len = u32::from_le_bytes([head[7], head[8], head[9], head[10]]) as u64;
+    if px == 0 || px > MAX_PX || len > crate::icons::MAX_ICON_BYTES {
+        return None;
+    }
+    let mut data = vec![0u8; len as usize];
+    input.read_exact(&mut data).ok()?;
+    Some((kind, px, data))
+}
+
+fn request_header(kind: Kind, px: u16, len: u32) -> [u8; HEADER_LEN] {
+    let mut head = [0u8; HEADER_LEN];
+    head[..4].copy_from_slice(MAGIC);
+    head[4] = kind as u8;
+    head[5..7].copy_from_slice(&px.to_le_bytes());
+    head[7..].copy_from_slice(&len.to_le_bytes());
+    head
+}
+
+/// Decode `data` into a `px`×`px` premultiplied RGBA buffer in a helper, or
+/// `None` when no helper is set up, it fails, or it misses the deadline.
+pub fn decode(kind: Kind, data: &[u8], px: u16) -> Option<Vec<u8>> {
+    decode_with(helper_exe()?, kind, data, px, DEADLINE)
+}
+
+/// [`decode`] with an explicit executable and deadline (tests).
+pub fn decode_with(
+    exe: &Path,
+    kind: Kind,
+    data: &[u8],
+    px: u16,
+    deadline: Duration,
+) -> Option<Vec<u8>> {
+    if px == 0 || px > MAX_PX || data.len() as u64 > crate::icons::MAX_ICON_BYTES {
+        return None;
+    }
+    let start = Instant::now();
+    let mut child = spawn_helper(exe).ok()?;
+    let reply = talk(&mut child, kind, data, px, start + deadline);
+    // `talk` killed it unless it exited in time. Always reap: no zombie stays.
+    let status = child.wait().ok()?;
+    reply.filter(|_| status.success())
+}
+
+/// Did the helper exit by `until`? Polls; the helper exits right after it
+/// writes its reply.
+fn exited_by(child: &mut Child, until: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_micros(200)),
+            _ => return false,
+        }
+    }
+}
+
+/// Send the request on a scoped writer thread, so a helper that stops reading
+/// cannot block the worker, and read the reply until `until`. Unless the helper
+/// replied in full and exited by then, it is killed before the scope joins the
+/// writer, which a broken pipe then ends.
+fn talk(child: &mut Child, kind: Kind, data: &[u8], px: u16, until: Instant) -> Option<Vec<u8>> {
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let expected = px as usize * px as usize * 4;
+    let head = request_header(kind, px, data.len() as u32);
+    std::thread::scope(|s| {
+        // Ends when the data is written, or with EPIPE once the helper is
+        // gone (the Core ignores SIGPIPE, as every Rust program does). A
+        // thread that cannot start fails the decode instead of panicking, so
+        // the helper is still killed and reaped.
+        let writer = std::thread::Builder::new().spawn_scoped(s, move || {
+            let _ = stdin.write_all(&head).and_then(|()| stdin.write_all(data));
+        });
+        if writer.is_err() {
+            let _ = child.kill();
+            return None;
+        }
+        let reply = read_until(&stdout, expected, until);
+        if reply.is_none() || !exited_by(child, until) {
+            let _ = child.kill();
+            return None;
+        }
+        reply
+    })
+}
+
+/// Read exactly `expected` bytes and then end of file from `pipe` by `until`.
+fn read_until(
+    pipe: &std::process::ChildStdout,
+    expected: usize,
+    until: Instant,
+) -> Option<Vec<u8>> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl on a pipe fd this function's caller owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(expected);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let left = until.checked_duration_since(Instant::now())?;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // SAFETY: reads into a buffer of `chunk.len()` bytes.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            return (out.len() == expected).then_some(out);
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+        if out.len() > expected {
+            return None;
+        }
+    }
+}
+
+/// Start a confined helper with piped stdin and stdout. Public for the tests
+/// that check what the helper inherits.
+#[doc(hidden)]
+pub fn spawn_helper(exe: &Path) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    let mut command = Command::new(exe);
+    command
+        .arg(HELPER_ARG)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `confine` makes only async-signal-safe calls (raw syscalls, no
+    // allocation, no locks), as required between fork and exec.
+    unsafe {
+        command.pre_exec(move || confine(parent));
+    }
+    command.spawn()
+}
+
+/// Runs in the child between fork and exec. std has already put the pipes on
+/// fds 0 to 2.
+fn confine(parent: libc::pid_t) -> std::io::Result<()> {
+    let fail = || Err(std::io::Error::last_os_error());
+    // SAFETY: plain syscalls on this process.
+    unsafe {
+        // Every fd above 2 closes at exec: DRM, libseat, Wayland and control
+        // sockets of the Core must never reach the helper, whether or not
+        // they were opened with CLOEXEC. close_range needs Linux 5.11 for this
+        // flag; older kernels get the same flag set fd by fd.
+        let all = libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_long,
+            libc::c_uint::MAX as libc::c_long,
+            libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
+        );
+        if all != 0 {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let top = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                lim.rlim_max.min(1 << 20) as libc::c_int
+            } else {
+                1 << 16
+            };
+            for fd in 3..top {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        for (resource, soft, hard) in [
+            (libc::RLIMIT_AS, HELPER_ADDRESS_SPACE, HELPER_ADDRESS_SPACE),
+            (libc::RLIMIT_CPU, HELPER_CPU_SECONDS.0, HELPER_CPU_SECONDS.1),
+            (libc::RLIMIT_CORE, 0, 0),
+            (libc::RLIMIT_NOFILE, HELPER_FILES, HELPER_FILES),
+        ] {
+            let lim = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            if libc::setrlimit(resource, &lim) != 0 {
+                return fail();
+            }
+        }
+        let (zero, one) = (0 as libc::c_ulong, 1 as libc::c_ulong);
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) != 0
+            || libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                zero,
+                zero,
+                zero,
+            ) != 0
+        {
+            return fail();
+        }
+        // The parent may have died before PDEATHSIG was armed.
+        if libc::getppid() != parent {
+            return fail();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip_and_malformed_ones_are_refused() {
+        let mut bytes = request_header(Kind::Png, 48, 3).to_vec();
+        bytes.extend_from_slice(b"abc");
+        let (kind, px, data) = read_request(&mut bytes.as_slice()).unwrap();
+        assert_eq!((kind, px, data.as_slice()), (Kind::Png, 48, &b"abc"[..]));
+        assert!(read_request(&mut &bytes[..12]).is_none(), "short data");
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert!(read_request(&mut bad.as_slice()).is_none(), "magic");
+        let big = request_header(Kind::Svg, MAX_PX + 1, 0);
+        assert!(read_request(&mut big.as_slice()).is_none(), "edge");
+        let huge = request_header(Kind::Svg, 16, u32::MAX);
+        assert!(read_request(&mut huge.as_slice()).is_none(), "length");
+        let mut kind = request_header(Kind::Svg, 16, 0);
+        kind[4] = 9;
+        assert!(read_request(&mut kind.as_slice()).is_none(), "kind");
+    }
+
+    #[test]
+    fn unit_tests_have_no_helper() {
+        // The harness is not the Core: decoding fails instead of running it.
+        assert_eq!(decode(Kind::Png, b"x", 16), None);
+    }
+}

@@ -8,6 +8,11 @@
 //! ```
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // An icon helper decodes one icon and exits. Checked before anything else:
+    // no logging, no environment, no compositor (`the_core::iconhelper`).
+    if the_core::iconhelper::is_helper_invocation() {
+        std::process::exit(the_core::iconhelper::helper_main());
+    }
     if let Ok(env_filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
     } else {

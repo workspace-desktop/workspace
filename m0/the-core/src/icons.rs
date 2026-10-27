@@ -1,104 +1,1114 @@
-//! App-icon resolution + rasterization for shell chrome (stack tab icons).
+//! App-icon resolution + rasterization for shell chrome (stack tab icons and the
+//! overview's search results).
 //!
-//! Resolves a window's `app_id` to an icon file via the freedesktop icon theme, then
-//! rasterizes it to a premultiplied-RGBA buffer the caller wraps in a Smithay
-//! `MemoryRenderBuffer` (same path as the text labels in [`crate::text`]). SVG icons
-//! render at the exact target size (via `resvg`); raster icons are decoded and scaled
-//! to fit (via `tiny_skia`). Output is premultiplied RGBA (`R,G,B,A` bytes) so the
-//! GLES renderer blends it correctly — matching [`crate::text`].
+//! Resolves an icon name (a window's `app_id`, or a .desktop file's `Icon=`) to a
+//! file the way GTK does, reads it with bounded reads, and has a helper process
+//! rasterize it to a premultiplied-RGBA buffer the caller wraps in a Smithay
+//! `MemoryRenderBuffer` (same path as the text labels in [`crate::text`]). SVG
+//! icons render at the exact target size (via `resvg`); raster icons are decoded
+//! and scaled to fit (via `tiny_skia`). Output is premultiplied RGBA (`R,G,B,A`
+//! bytes) so the GLES renderer blends it correctly, matching [`crate::text`].
+//!
+//! The helper process ([`crate::iconhelper`]) is the safety boundary: the
+//! compositor never decodes an icon file. The `*_here` decoders below run in the
+//! helper. Their SVG guard ([`svg_fits`]) refuses files that would make usvg
+//! spend the helper's CPU and memory budget; it is an optimisation, and a file it
+//! misses costs one helper, not the Core.
+//!
+//! The search order follows GTK 4: the session's icon theme and the themes it
+//! inherits, then Adwaita and the themes it inherits, then hicolor, then the
+//! unthemed directories: icons placed straight in an icon base directory, then
+//! the pixmaps directories. The session's theme is `gtk-icon-theme-name` from
+//! GTK's settings.ini (the user's, then the system's in `$XDG_CONFIG_DIRS`),
+//! else Adwaita, which is also GTK's default. A theme picked
+//! only through gsettings is not read: that needs dconf or the settings portal.
+//!
+//! The parsed themes (their index.theme files and which of their directories
+//! exist) are kept for [`REFRESH`] and then read again, so a theme change or a new
+//! Flatpak's icon directory shows up without a restart. A lookup itself only
+//! `stat`s candidate files.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use resvg::usvg;
+
+/// Themes kept in one search chain before hicolor, counting Adwaita and every
+/// theme reached through `Inherits=`.
+const MAX_THEMES: usize = 12;
+/// Theme names looked up for one chain, found or not, before hicolor. Each
+/// lookup costs a stat per base directory, so the names an index lists but no
+/// base has must be bounded too, not only the themes that load.
+const MAX_THEME_LOOKUPS: usize = 32;
+/// `Inherits=` entries read from one index.theme.
+const MAX_INHERITS: usize = 16;
+/// Directories kept per theme index. hicolor lists about 650.
+const MAX_DIRS_PER_THEME: usize = 2048;
+/// Existing `<base>/<theme>/<dir>` paths kept per theme.
+const MAX_FOUND_PER_THEME: usize = 4096;
+/// Base directories taken from the environment, and separately the unthemed
+/// directories searched last.
+const MAX_BASES: usize = 32;
+/// Largest index.theme read. hicolor's is 55 KiB.
+const MAX_INDEX_BYTES: u64 = 1024 * 1024;
+/// Largest GTK settings.ini read.
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+/// Largest icon file read.
+pub(crate) const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest PNG edge decoded, in pixels. Themes ship up to 512 px; an app's own
+/// icon in pixmaps may be 1024 px. The decoder sizes its buffer from the header,
+/// so this caps it at 4 MiB instead of the png crate's 64 MiB default.
+const MAX_PNG_EDGE: u32 = 1024;
+/// Deepest SVG element nesting rendered, counting what each `<use>` copies in.
+/// usvg allows 1024 levels, and its parser, converter and renderer recurse once
+/// per level: that deep, they can overflow the helper's stack, which kills the
+/// helper (catch_unwind does not stop a stack overflow). Real icons nest a few
+/// dozen levels at most.
+const MAX_SVG_DEPTH: u32 = 64;
+/// Most SVG elements rendered, counting what each `<use>` copies in. usvg allows
+/// a million, which `<use>` chains reach from a small file and which take
+/// seconds and hundreds of MiB. Real icons have a few thousand at most.
+const MAX_SVG_ELEMENTS: u64 = 50_000;
+/// Most `#` characters in one SVG file. Each may start a reference, and the
+/// guard reads a bounded window after each, so this bounds its work. Real icons
+/// use a few thousand at most, mostly for colours.
+const MAX_SVG_FRAGMENTS: usize = 50_000;
+/// Most elements that may share one id. usvg resolves a reference to the first
+/// of them (`<use>`) or the last (everything else), so the guard counts all of
+/// them; the cap keeps that linear. Breeze icons share an id between two.
+const MAX_SVG_ID_DUPLICATES: usize = 16;
+/// Longest element id the guard accepts, in bytes. A reference can only name an
+/// id, so the guard never reads more than this (plus one byte) after a `#`.
+const MAX_SVG_ID_LEN: usize = 256;
+/// Longest icon or theme name accepted: NAME_MAX for a file name.
+const MAX_NAME_LEN: usize = 255;
+/// How long the parsed themes are used before the environment is read again.
+const REFRESH: Duration = Duration::from_secs(30);
+
+/// The theme GTK 4 falls back to before hicolor, and its default theme.
+const DEFAULT_THEME: &str = "Adwaita";
+const HICOLOR: &str = "hicolor";
+
+/// Drawn when neither the named icon nor the theme's fallback resolves: a
+/// generic window, so a launcher tile is never empty.
+const BUILTIN_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<rect x="6" y="9" width="52" height="46" rx="8" fill="#77767b"/>
+<rect x="11" y="21" width="42" height="29" rx="3" fill="#f6f5f4"/>
+<circle cx="14" cy="15" r="2" fill="#f6f5f4"/>
+<circle cx="21" cy="15" r="2" fill="#f6f5f4"/>
+</svg>"##;
 
 /// Resolve `app_id` to an icon and rasterize it into a `size`×`size`
 /// premultiplied-RGBA buffer (`size*size*4` bytes), or `None` if no icon is found or
 /// it can't be decoded. The icon is scaled to fit and centred within the square.
 pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
-    if app_id.is_empty() || size == 0 {
+    if size == 0 {
         return None;
     }
-    // SECURITY: app_id / icon-name is RAW client input (xdg_toplevel.set_app_id,
-    // or an Icon= field from a user-writable .desktop). freedesktop-icons' final
-    // fallback treats a name containing a path as a literal file path with a
-    // client-chosen PARENT directory, so an app_id like "/tmp/x/fifo" makes the
-    // compositor fs::read an arbitrary path on the render thread — a FIFO hangs
-    // it forever, /dev/zero exhausts memory. An icon NAME per the spec is never
-    // a path: reject anything with a separator, a `..`, or a leading dot.
-    if app_id.contains('/')
-        || app_id.contains("..")
-        || app_id.starts_with('.')
-        || app_id.contains('\0')
+    let path = resolver().find(app_id, size)?;
+    // The bytes are read here, with the caps; they are decoded only in a
+    // helper process (`crate::iconhelper`), never in the compositor.
+    let kind = icon_kind(&path)?;
+    let data = read_capped(&path, MAX_ICON_BYTES)?;
+    crate::iconhelper::decode(kind, &data, size)
+}
+
+/// What decodes the icon file at `path`. Icon themes ship SVG or PNG (the Icon
+/// Theme spec also allows legacy XPM, which is effectively extinct and which we
+/// don't decode). Dispatch on the extension so an unsupported format is an
+/// explicit "no icon" rather than a silent PNG-decode failure on a file that
+/// wasn't a PNG in the first place.
+fn icon_kind(path: &Path) -> Option<crate::iconhelper::Kind> {
+    let ext = path.extension()?.to_ascii_lowercase();
+    if ext == "svg" || ext == "svgz" {
+        Some(crate::iconhelper::Kind::Svg)
+    } else if ext == "png" {
+        Some(crate::iconhelper::Kind::Png)
+    } else {
+        None
+    }
+}
+
+/// The built-in generic app icon at `size`×`size`, for when no theme has one.
+pub fn render_builtin_icon(size: u16) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    // A constant of this file, not an icon file: decoded here, no helper.
+    render_svg_here(BUILTIN_ICON_SVG.as_bytes(), size)
+}
+
+/// The icon file `name` resolves to at `size` px in the session's themes.
+pub fn find_icon_path(name: &str, size: u16) -> Option<PathBuf> {
+    resolver().find(name, size)
+}
+
+/// `name` as an icon name, or `None` when it can't be one.
+///
+/// SECURITY: the name is RAW client input (xdg_toplevel.set_app_id, or an Icon=
+/// field from a user-writable .desktop). Joined onto a theme directory, a name with
+/// a separator or a `..` picks a client-chosen file, and reading a FIFO there hangs
+/// the reading thread forever while /dev/zero exhausts memory. An icon NAME per the
+/// spec is never a path: reject anything with a separator, a `..`, a leading dot or
+/// a NUL. An absolute `Icon=` path is valid in a .desktop file, but it is not
+/// followed here either; such an entry shows the fallback icon.
+///
+/// GIO strips a `.png`, `.svg` or `.xpm` a .desktop file wrongly puts on the name,
+/// so this does too.
+fn icon_name(name: &str) -> Option<&str> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || name.contains('/')
+        || name.contains("..")
+        || name.starts_with('.')
+        || name.contains('\0')
     {
         return None;
     }
-    let path = freedesktop_icons::lookup(app_id)
-        .with_size(size)
-        .with_scale(1)
-        .find()?;
-    // Defence in depth: even a clean name must resolve to a REGULAR file of
-    // bounded size — never a FIFO/device/socket (blocking read) — and the read
-    // is capped so a hostile theme file can't balloon memory on the render
-    // thread.
-    // Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open
-    // is a TOCTOU: a user-writable icon theme could swap the file for a FIFO
-    // between the check and open(), and a blocking open() of a reader-less FIFO
-    // hangs the render thread. O_NONBLOCK makes the open return immediately for
-    // a FIFO, and fstat on the fd (not the path) then rejects anything that
-    // isn't a regular file — no window between the check and the file we read.
+    let base = [".png", ".svg", ".xpm"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    (!base.is_empty()).then_some(base)
+}
+
+/// The parsed themes, read again once they are [`REFRESH`] old. Building happens
+/// outside the lock, so a thread that finds a fresh set never waits for another
+/// thread's build.
+fn resolver() -> Arc<Resolver> {
+    static CURRENT: Mutex<Option<(Instant, Arc<Resolver>)>> = Mutex::new(None);
+    if let Some((at, r)) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < REFRESH {
+            return r.clone();
+        }
+    }
+    let r = Arc::new(Resolver::from_env());
+    tracing::debug!(themes = ?r.theme_names(), lookups = r.lookups, "icon themes read");
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), r.clone()));
+    r
+}
+
+/// How a theme directory's icons match sizes, per the Icon Theme spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirKind {
+    Fixed,
+    Scalable,
+    Threshold,
+}
+
+/// One directory section of an index.theme.
+#[derive(Clone, Debug)]
+struct ThemeDir {
+    rel: String,
+    size: i32,
+    scale: i32,
+    min: i32,
+    max: i32,
+    threshold: i32,
+    kind: DirKind,
+}
+
+impl ThemeDir {
+    /// The spec's DirectorySizeDistance for an icon `px` pixels square at scale 1.
+    /// 0 means the directory's icons fit that size.
+    fn distance(&self, px: i32) -> i32 {
+        let s = self.scale;
+        let (lo, hi) = match self.kind {
+            DirKind::Fixed => (self.size * s, self.size * s),
+            DirKind::Scalable => (self.min * s, self.max * s),
+            DirKind::Threshold => (
+                (self.size - self.threshold) * s,
+                (self.size + self.threshold) * s,
+            ),
+        };
+        if px < lo {
+            lo - px
+        } else if px > hi {
+            px - hi
+        } else {
+            0
+        }
+    }
+}
+
+/// One theme of the chain: its directories, and every `<base>/<theme>/<dir>`
+/// that exists, as (index into `dirs`, path).
+struct Theme {
+    name: String,
+    dirs: Vec<ThemeDir>,
+    found: Vec<(usize, PathBuf)>,
+}
+
+/// The icon search chain for one environment.
+pub(crate) struct Resolver {
+    themes: Vec<Theme>,
+    /// Unthemed icons, as `<dir>/<name>.<ext>`.
+    pixmaps: Vec<PathBuf>,
+    /// Theme names looked up while building, found or not.
+    lookups: usize,
+}
+
+impl Resolver {
+    /// The chain for this process's environment.
+    fn from_env() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let data_home =
+            absolute_env("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+        let config_home =
+            absolute_env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let data_dirs: Vec<PathBuf> = std::env::var_os("XDG_DATA_DIRS")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| p.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    PathBuf::from("/usr/local/share"),
+                    PathBuf::from("/usr/share"),
+                ]
+            });
+        let (bases, pixmaps) = search_dirs(home.as_deref(), data_home.as_deref(), &data_dirs);
+
+        let config_dirs: Vec<PathBuf> = std::env::var_os("XDG_CONFIG_DIRS")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| p.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![PathBuf::from("/etc/xdg")]);
+        let theme = settings_files(config_home.as_deref(), &config_dirs)
+            .iter()
+            .find_map(|f| {
+                let text = read_capped(f, MAX_SETTINGS_BYTES)?;
+                theme_from_settings_ini(&String::from_utf8_lossy(&text))
+            })
+            .unwrap_or_else(|| DEFAULT_THEME.to_string());
+        Self::new(&theme, &bases, &pixmaps)
+    }
+
+    /// The chain starting at `theme`, with themes in `bases` (each holding
+    /// `<theme>/index.theme`). Unthemed icons are searched last, straight in
+    /// `bases` and then in `pixmaps`, as the spec's final fallback does.
+    pub(crate) fn new(theme: &str, bases: &[PathBuf], pixmaps: &[PathBuf]) -> Self {
+        let bases = existing_dirs(bases);
+        let mut walk = Walk {
+            seen: HashSet::from([HICOLOR.to_string()]),
+            lookups: 0,
+            themes: Vec::new(),
+        };
+        // hicolor is the last theme searched, even when a theme above inherits
+        // it: the walk skips it and it goes on the end.
+        for start in [theme, DEFAULT_THEME] {
+            add_theme(start, &bases, &mut walk);
+        }
+        walk.seen.remove(HICOLOR);
+        add_theme(HICOLOR, &bases, &mut walk);
+        let unthemed: Vec<PathBuf> = bases.iter().chain(pixmaps).cloned().collect();
+        Self {
+            themes: walk.themes,
+            pixmaps: existing_dirs(&unthemed),
+            lookups: walk.lookups,
+        }
+    }
+
+    /// The file for icon `name` at `px` pixels: the closest size in the first
+    /// theme that has it, else an unthemed icon. PNG wins over SVG in one
+    /// directory, as the spec orders them. XPM is never returned: the Core does
+    /// not decode it, and skipping it lets a later theme or the fallback answer.
+    pub(crate) fn find(&self, name: &str, px: u16) -> Option<PathBuf> {
+        let name = icon_name(name)?;
+        let px = px.max(1) as i32;
+        let files = [format!("{name}.png"), format!("{name}.svg")];
+        let mut order: Vec<(i32, bool, usize)> = Vec::new();
+        for theme in &self.themes {
+            order.clear();
+            order.extend(theme.found.iter().enumerate().map(|(i, (d, _))| {
+                let dir = &theme.dirs[*d];
+                // On a tie, prefer the directory whose icons are not smaller than
+                // asked: scaling up blurs.
+                (dir.distance(px), dir.size * dir.scale < px, i)
+            }));
+            order.sort_unstable();
+            for &(_, _, i) in &order {
+                if let Some(p) = first_file(&theme.found[i].1, &files) {
+                    return Some(p);
+                }
+            }
+        }
+        self.pixmaps.iter().find_map(|dir| first_file(dir, &files))
+    }
+
+    fn theme_names(&self) -> Vec<&str> {
+        self.themes.iter().map(|t| t.name.as_str()).collect()
+    }
+}
+
+/// The icon base directories in GTK 4's order (the user's data dir, ~/.icons,
+/// then the system data dirs), and the pixmaps directories searched after them
+/// for unthemed icons: the user's, the system data dirs', then /usr/share/pixmaps.
+fn search_dirs(
+    home: Option<&Path>,
+    data_home: Option<&Path>,
+    data_dirs: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bases = Vec::new();
+    bases.extend(data_home.map(|d| d.join("icons")));
+    bases.extend(home.map(|h| h.join(".icons")));
+    bases.extend(data_dirs.iter().map(|d| d.join("icons")));
+    let mut pixmaps = Vec::new();
+    pixmaps.extend(data_home.map(|d| d.join("pixmaps")));
+    pixmaps.extend(data_dirs.iter().map(|d| d.join("pixmaps")));
+    pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
+    (bases, pixmaps)
+}
+
+/// GTK's settings.ini files, the first to name an icon theme winning: the
+/// user's (`$XDG_CONFIG_HOME`), then each of `$XDG_CONFIG_DIRS` in order, so a
+/// system-wide theme in /etc/xdg applies unless the user picked one. GTK 4's
+/// file before GTK 3's in each, at most [`MAX_BASES`] directories.
+fn settings_files(config_home: Option<&Path>, config_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    config_home
+        .into_iter()
+        .chain(config_dirs.iter().map(PathBuf::as_path))
+        .take(MAX_BASES)
+        .flat_map(|d| ["gtk-4.0", "gtk-3.0"].map(|v| d.join(v).join("settings.ini")))
+        .collect()
+}
+
+/// `dir/file` for the first of `files` that is a regular file.
+fn first_file(dir: &Path, files: &[String]) -> Option<PathBuf> {
+    files.iter().map(|f| dir.join(f)).find(|p| p.is_file())
+}
+
+fn absolute_env(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The directories of `dirs` that exist, without repeats, at most [`MAX_BASES`].
+fn existing_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if out.len() >= MAX_BASES {
+            break;
+        }
+        if !out.contains(d) && d.is_dir() {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
+/// The state of one chain build.
+struct Walk {
+    seen: HashSet<String>,
+    lookups: usize,
+    themes: Vec<Theme>,
+}
+
+/// Add theme `name` and, depth first, the themes it inherits.
+fn add_theme(name: &str, bases: &[PathBuf], walk: &mut Walk) {
+    // hicolor always fits: it is the fallback every theme relies on.
+    let full =
+        (walk.themes.len() >= MAX_THEMES || walk.lookups >= MAX_THEME_LOOKUPS) && name != HICOLOR;
+    if full || icon_name(name) != Some(name) || !walk.seen.insert(name.to_string()) {
+        return;
+    }
+    walk.lookups += 1;
+    let roots: Vec<PathBuf> = bases
+        .iter()
+        .map(|b| b.join(name))
+        .filter(|r| r.is_dir())
+        .collect();
+    // A theme's directories are searched under every base that has the theme.
+    // The spec reads only the first index.theme found, but a Flatpak export or a
+    // user's copy of hicolor may carry an index listing fewer directories than the
+    // system's, so the directory lists of all of them are merged. Inherits= comes
+    // from the first.
+    let mut inherits = None;
+    let mut dirs: Vec<ThemeDir> = Vec::new();
+    let mut have = HashSet::new();
+    for root in &roots {
+        let Some(text) = read_capped(&root.join("index.theme"), MAX_INDEX_BYTES) else {
+            continue;
+        };
+        let (parents, more) = parse_index(&String::from_utf8_lossy(&text));
+        inherits.get_or_insert(parents);
+        for d in more {
+            if dirs.len() >= MAX_DIRS_PER_THEME {
+                break;
+            }
+            if have.insert(d.rel.clone()) {
+                dirs.push(d);
+            }
+        }
+    }
+    let Some(inherits) = inherits else {
+        return;
+    };
+    // Which listed directories exist: hicolor lists about 650 and a base has a
+    // few dozen, so listing each root two levels deep takes a few dozen
+    // read_dir calls where a stat per listed directory would take thousands.
+    let present: Vec<HashSet<String>> = roots.iter().map(|r| subdirs(r)).collect();
+    let mut found = Vec::new();
+    'dirs: for (i, dir) in dirs.iter().enumerate() {
+        for (root, present) in roots.iter().zip(&present) {
+            if found.len() >= MAX_FOUND_PER_THEME {
+                break 'dirs;
+            }
+            let p = root.join(&dir.rel);
+            let exists = if dir.rel.matches('/').count() <= 1 {
+                present.contains(&dir.rel)
+            } else {
+                p.is_dir()
+            };
+            if exists {
+                found.push((i, p));
+            }
+        }
+    }
+    walk.themes.push(Theme {
+        name: name.to_string(),
+        dirs,
+        found,
+    });
+    for parent in inherits {
+        add_theme(&parent, bases, walk);
+    }
+}
+
+/// The directories one and two levels below `root`, as `a` and `a/b`, at most
+/// [`MAX_FOUND_PER_THEME`]. Symlinks to directories count.
+fn subdirs(root: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let list = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            // d_type answers without a stat; only a symlink needs one.
+            .filter(|e| match e.file_type() {
+                Ok(t) if t.is_symlink() => e.path().is_dir(),
+                Ok(t) => t.is_dir(),
+                Err(_) => false,
+            })
+            .filter_map(|e| e.file_name().into_string().ok())
+            .take(MAX_FOUND_PER_THEME)
+            .collect()
+    };
+    for a in list(root) {
+        for b in list(&root.join(&a)) {
+            if out.len() >= MAX_FOUND_PER_THEME {
+                return out;
+            }
+            out.insert(format!("{a}/{b}"));
+        }
+        out.insert(a);
+    }
+    out
+}
+
+/// The `Inherits=` list and the directory sections of an index.theme.
+fn parse_index(text: &str) -> (Vec<String>, Vec<ThemeDir>) {
+    let mut section = "";
+    let mut head: HashMap<&str, &str> = HashMap::new();
+    let mut sections: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if section == "Icon Theme" {
+            head.insert(k, v);
+        } else if !section.is_empty()
+            && matches!(
+                k,
+                "Size" | "Scale" | "Type" | "MinSize" | "MaxSize" | "Threshold"
+            )
+        {
+            sections.entry(section).or_default().insert(k, v);
+        }
+    }
+    let list = |key: &str, cap: usize| -> Vec<&str> {
+        head.get(key)
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(cap)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let inherits = list("Inherits", MAX_INHERITS)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut dirs = Vec::new();
+    let mut listed = HashSet::new();
+    for rel in list("Directories", 2 * MAX_DIRS_PER_THEME)
+        .into_iter()
+        .chain(list("ScaledDirectories", 2 * MAX_DIRS_PER_THEME))
+    {
+        if dirs.len() >= MAX_DIRS_PER_THEME {
+            break;
+        }
+        // A directory name is relative and stays inside the theme.
+        if rel.starts_with('/')
+            || rel.split('/').any(|c| c == ".." || c.is_empty())
+            || !listed.insert(rel)
+        {
+            continue;
+        }
+        let Some(props) = sections.get(rel) else {
+            continue;
+        };
+        let num = |k: &str| props.get(k).and_then(|v| v.parse::<i32>().ok());
+        // Bounded so the distance arithmetic cannot overflow.
+        let Some(size) = num("Size").filter(|s| (1..=4096).contains(s)) else {
+            continue;
+        };
+        let kind = match props.get("Type").copied() {
+            Some("Fixed") => DirKind::Fixed,
+            Some("Scalable") => DirKind::Scalable,
+            _ => DirKind::Threshold,
+        };
+        dirs.push(ThemeDir {
+            rel: rel.to_string(),
+            size,
+            scale: num("Scale").unwrap_or(1).clamp(1, 16),
+            min: num("MinSize").unwrap_or(size).clamp(1, 4096),
+            max: num("MaxSize").unwrap_or(size).clamp(1, 4096),
+            threshold: num("Threshold").unwrap_or(2).clamp(0, 4096),
+            kind,
+        });
+    }
+    (inherits, dirs)
+}
+
+/// `gtk-icon-theme-name` from the `[Settings]` group of a GTK settings.ini.
+fn theme_from_settings_ini(text: &str) -> Option<String> {
+    let mut in_settings = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_settings = name.trim() == "Settings";
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "gtk-icon-theme-name" {
+            let v = v.trim().trim_matches('"');
+            return (icon_name(v) == Some(v)).then(|| v.to_string());
+        }
+    }
+    None
+}
+
+/// Read a REGULAR file of at most `cap` bytes.
+///
+/// Open NON-BLOCKING first, then stat the OPEN fd. A path-level stat-then-open is a
+/// TOCTOU: a user-writable icon theme could swap the file for a FIFO between the
+/// check and open(), and a blocking open() of a reader-less FIFO hangs the reading
+/// thread. O_NONBLOCK makes the open return at once for a FIFO, and fstat on the fd
+/// (not the path) then rejects anything that isn't a regular file. The read is
+/// capped so a hostile theme file can't balloon memory.
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .ok()?;
-    let opened_meta = f.metadata().ok()?;
-    if !opened_meta.is_file() || opened_meta.len() > MAX_ICON_BYTES {
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > cap {
         return None;
     }
-    // Drop O_NONBLOCK for the read itself (a regular file ignores it either way,
-    // but keep the read semantics ordinary).
-    use std::io::Read;
     let mut data = Vec::new();
-    f.take(MAX_ICON_BYTES).read_to_end(&mut data).ok()?;
+    f.take(cap).read_to_end(&mut data).ok()?;
+    Some(data)
+}
+
+/// Rasterize the icon file at `path` to `size`×`size` in this process (tests).
+#[cfg(test)]
+fn render_file(path: &Path, size: u16) -> Option<Vec<u8>> {
+    let data = read_capped(path, MAX_ICON_BYTES)?;
+    match icon_kind(path)? {
+        crate::iconhelper::Kind::Png => render_png_here(&data, size),
+        _ => render_svg_here(&data, size),
+    }
+}
+
+/// SVG parsing options for icon files from user-writable themes.
+///
+/// SECURITY: usvg's default `<image href>` handler treats the href as a file path
+/// and reads it with a blocking, uncapped `std::fs::read`, so an icon pointing at
+/// a FIFO hangs the reading thread and one pointing at /dev/zero exhausts memory.
+/// Its default inline-data handler also parses nested SVGs, which may be gzip.
+/// Only inline PNG data is accepted here; every other href draws nothing.
+/// An inline PNG must pass [`png_fits`] as well.
+fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime, data, _| {
+                (mime == "image/png" && png_fits(&data)).then_some(usvg::ImageKind::PNG(data))
+            }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+/// Render SVG `data` to `size`×`size` IN THIS PROCESS, behind the guard. Only
+/// the icon helper calls this for icon files (and the Core for its built-in
+/// icon); tests compare it with the helper's output.
+pub fn render_svg_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    render_svg_checked(data, size, true)
+}
+
+/// [`render_svg_here`] without the guard, so tests can show a decoder crash
+/// stays inside the helper. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn render_svg_unguarded_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    render_svg_checked(data, size, false)
+}
+
+fn render_svg_checked(data: &[u8], size: u16, guard: bool) -> Option<Vec<u8>> {
+    // usvg inflates gzip (SVGZ) data with no limit, so an 8 MiB file could grow
+    // to gigabytes. The resolver only returns .svg files, which are plain text.
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    if guard && !svg_fits(text) {
+        return None;
+    }
     let mut target = Pixmap::new(size as u32, size as u32)?;
     let dim = size as f32;
+    let tree = usvg::Tree::from_str(text, &svg_options()).ok()?;
+    let s = tree.size();
+    let scale = dim / s.width().max(s.height());
+    let tx = (dim - s.width() * scale) / 2.0;
+    let ty = (dim - s.height() * scale) / 2.0;
+    let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
+    resvg::render(&tree, transform, &mut target.as_mut());
+    // tiny_skia stores premultiplied RGBA, exactly what the overlay wants.
+    Some(target.data().to_vec())
+}
 
-    // Icon themes ship SVG or PNG (the Icon Theme spec also allows legacy XPM, which
-    // is effectively extinct and which we don't decode). Dispatch on the extension so
-    // an unsupported format is an explicit "no icon" rather than a silent PNG-decode
-    // failure on a file that wasn't a PNG in the first place.
-    let ext = path
-        .extension()
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "svg" || ext == "svgz" {
-        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
-        let s = tree.size();
-        let scale = dim / s.width().max(s.height());
-        let tx = (dim - s.width() * scale) / 2.0;
-        let ty = (dim - s.height() * scale) / 2.0;
-        let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
-        resvg::render(&tree, transform, &mut target.as_mut());
-    } else if ext == "png" {
-        let src = Pixmap::decode_png(&data).ok()?;
-        let (sw, sh) = (src.width() as f32, src.height() as f32);
-        let scale = (dim / sw).min(dim / sh);
-        let tx = (dim - sw * scale) / 2.0;
-        let ty = (dim - sh * scale) / 2.0;
-        let paint = PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..Default::default()
-        };
-        let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
-        target
-            .as_mut()
-            .draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
-    } else {
-        return None; // unsupported icon format (e.g. XPM)
+/// Is `data` a PNG whose header promises at most [`MAX_PNG_EDGE`] px a side?
+/// The decoder allocates its output from that header. Its text chunks stay
+/// compressed unless asked for, so the header bounds what it allocates.
+fn png_fits(data: &[u8]) -> bool {
+    // The signature, then the IHDR chunk, which must come first: its length,
+    // its type, then the width and height.
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if data.len() < 24 || data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
+        return false;
     }
+    let edge = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let (w, h) = (edge(16), edge(20));
+    (1..=MAX_PNG_EDGE).contains(&w) && (1..=MAX_PNG_EDGE).contains(&h)
+}
 
-    // tiny_skia stores premultiplied RGBA — exactly what the overlay wants.
+/// Is the SVG `text` within [`MAX_SVG_DEPTH`] and [`MAX_SVG_ELEMENTS`], counting
+/// what references copy in? This runs inside the icon helper, before usvg: it
+/// spares the helper's budget on hostile files and keeps decoding fast; the
+/// helper process, not this check, keeps the Core safe. Two byte scans run before
+/// any parse. [`declares_entities`] refuses a DTD that declares entities:
+/// roxmltree, usvg's XML parser, caps only the references nested under one
+/// top-level reference, so a 67 KB file of plain-text entities expands to
+/// gigabytes. [`markup_depth_fits`] refuses deep nesting: roxmltree recurses once
+/// per level. After that roxmltree parses it and the walk below has no
+/// recursion, so this check itself can neither overflow the stack nor blow up
+/// memory.
+///
+/// The count is conservative, never lower than what usvg builds. usvg copies a
+/// `<use>` target, an `feImage` target, and the content of a clip path, mask,
+/// filter or pattern for each element that uses them. Matching its exact rules
+/// (which of `href` and `xlink:href` wins, which units make a copy) would let any
+/// difference slip past the caps, as one did. So every reference counts: each
+/// `#` fragment in any attribute value, `href` in any namespace and `style`
+/// included, read every way svgtypes could read it ([`fragment_ids`]). A
+/// `<style>` sheet can attach its `url(#id)` targets to any element, so each
+/// element is counted as copying each of them once on top. Refused outright, as
+/// no icon on the dev machine uses them: a reference that reaches a `<marker>`
+/// (usvg copies a marker per path vertex, which a count of elements cannot
+/// bound); a reference cycle longer than an element naming itself (usvg only
+/// catches the shortest ones, and a longer one recurses up to its 1024-level
+/// cap); a sheet `url()` that reaches a clip path, mask, filter, pattern or
+/// marker (the guard cannot match selectors, so it cannot rule out a cycle
+/// through them); more than [`MAX_SVG_FRAGMENTS`] `#` characters; an id longer
+/// than [`MAX_SVG_ID_LEN`]; and broken XML.
+///
+/// Cost: linear in the file, every step bounded by a cap. The `#` count, the
+/// entity scan and the depth scan are single passes over the bytes. roxmltree
+/// stops at `nodes_limit`. Ids, attributes and `<style>` text are each read
+/// once. Each `#` reads at most [`MAX_SVG_ID_LEN`] + 1 bytes and yields at most
+/// eight candidates, and there are at most [`MAX_SVG_FRAGMENTS`] of them, so
+/// the references and the lookups (a candidate of a length no id has is never
+/// hashed) are bounded too. The walk pushes each element once per edge into
+/// it (its parent, and each reference to it) and finishes it once.
+fn svg_fits(text: &str) -> bool {
+    use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
+    let options = ParsingOptions {
+        allow_dtd: true,
+        // Text and comment nodes count here as well.
+        nodes_limit: (4 * MAX_SVG_ELEMENTS) as u32,
+        ..ParsingOptions::default()
+    };
+    let bytes = text.as_bytes();
+    let fragments = bytes.iter().filter(|&&b| b == b'#').count();
+    if fragments > MAX_SVG_FRAGMENTS || declares_entities(bytes) || !markup_depth_fits(bytes) {
+        return false;
+    }
+    let Ok(doc) = Document::parse_with_options(text, options) else {
+        return false;
+    };
+    // Every element each id names. usvg has two maps: `<use>` takes the first
+    // element whose first attribute named `id` (in any namespace) matches, and
+    // url() and href resolution take the last element whose `id` in one of
+    // four namespaces matches. Counting every element under every attribute
+    // named `id` covers both.
+    let mut ids: HashMap<&str, Vec<Node>> = HashMap::new();
+    let mut sheet_refs: Vec<&str> = Vec::new();
+    let mut elements_total = 0u64;
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        elements_total += 1;
+        for a in n.attributes().filter(|a| a.name() == "id") {
+            let id = a.value();
+            let named = ids.entry(id).or_default();
+            if id.len() > MAX_SVG_ID_LEN || named.len() >= MAX_SVG_ID_DUPLICATES {
+                return false;
+            }
+            if !named.contains(&n) {
+                named.push(n);
+            }
+        }
+        if n.tag_name().name() == "style" {
+            for t in n.descendants().filter_map(|t| t.text()) {
+                sheet_fragment_ids(t, &mut sheet_refs);
+            }
+        }
+    }
+    // The id lengths there are: a candidate of any other length is skipped
+    // before it is hashed.
+    let mut id_lens = [false; MAX_SVG_ID_LEN + 1];
+    for id in ids.keys() {
+        id_lens[id.len()] = true;
+    }
+    let named = |r: &str| r.len() <= MAX_SVG_ID_LEN && id_lens[r.len()];
+    sheet_refs.retain(|r| named(r));
+    // The elements each element's own references can reach, read once.
+    let mut refs_of: HashMap<NodeId, Vec<Node>> = HashMap::new();
+    let mut refs: Vec<&str> = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        refs.clear();
+        for a in n.attributes() {
+            fragment_ids(a.value(), &mut refs);
+        }
+        // Every element the id names but the referring one: usvg resolves to
+        // one of the others or to itself, and itself it does not copy.
+        let found: Vec<Node> = refs
+            .iter()
+            .filter(|r| named(r))
+            .filter_map(|r| ids.get(r))
+            .flatten()
+            .copied()
+            .filter(|t| *t != n)
+            .collect();
+        if !found.is_empty() {
+            refs_of.insert(n.id(), found);
+        }
+    }
+    let targets =
+        |n: Node<'_, '_>| -> &[Node] { refs_of.get(&n.id()).map(Vec::as_slice).unwrap_or(&[]) };
+    // usvg draws a marker only through a reference that reaches a `<marker>`.
+    let is_marker = |t: &Node| t.tag_name().name() == "marker";
+    // A style sheet's `url()` may apply to any element its selectors match,
+    // the elements inside the target included, which the guard cannot work
+    // out. usvg resolves clip paths, masks, filters, patterns and markers
+    // recursively and catches only the shortest cycles, so three clip paths
+    // whose contents the sheet points at each other overflow its stack. A
+    // sheet may therefore point at gradients (their stops render nothing, and
+    // their href chains are attributes the walk below checks) and at nothing
+    // usvg resolves recursively.
+    let recursive = |t: &Node| {
+        let tag = t.tag_name().name();
+        ["clipPath", "mask", "filter", "pattern", "marker"]
+            .iter()
+            .any(|k| tag.eq_ignore_ascii_case(k))
+    };
+    if sheet_refs
+        .iter()
+        .filter_map(|r| ids.get(r))
+        .flatten()
+        .any(recursive)
+        || doc
+            .descendants()
+            .filter(|n| n.is_element())
+            .any(|n| targets(n).iter().any(is_marker))
+    {
+        return false;
+    }
+    // What an element pulls in: its children, and every element its own
+    // references can reach (never itself: usvg skips a `<use>` of itself and
+    // unlinks a clip path, mask, filter or pattern that refers to itself).
+    let pulls = |n: Node<'_, '_>| -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = n
+            .children()
+            .filter(|c| c.is_element())
+            .map(|c| c.id())
+            .collect();
+        out.extend(targets(n).iter().map(|t| t.id()));
+        out
+    };
+    // Post-order walk with an explicit stack. Each element's cost is (elements,
+    // depth) with everything it pulls in.
+    let mut cost: HashMap<NodeId, (u64, u32)> = HashMap::new();
+    let mut open: HashSet<NodeId> = HashSet::new();
+    let mut stack: Vec<(NodeId, bool)> = vec![(doc.root_element().id(), false)];
+    while let Some((id, done)) = stack.pop() {
+        let Some(n) = doc.get_node(id) else {
+            return false;
+        };
+        if !done {
+            if cost.contains_key(&id) || !open.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            for p in pulls(n) {
+                if open.contains(&p) {
+                    // It pulls in an element on the path to itself: a cycle.
+                    return false;
+                }
+                if !cost.contains_key(&p) {
+                    stack.push((p, false));
+                }
+            }
+            continue;
+        }
+        let (mut elements, mut depth) = (1u64, 1u32);
+        for p in pulls(n) {
+            let Some(&(e, d)) = cost.get(&p) else {
+                return false;
+            };
+            elements = elements.saturating_add(e);
+            depth = depth.max(d.saturating_add(1));
+        }
+        if elements > MAX_SVG_ELEMENTS || depth > MAX_SVG_DEPTH {
+            return false;
+        }
+        open.remove(&id);
+        cost.insert(id, (elements, depth));
+    }
+    // The style sheet's targets, once per element on top of the tree.
+    let Some(&(mut elements, mut depth)) = cost.get(&doc.root_element().id()) else {
+        return false;
+    };
+    let count = elements_total;
+    let root_depth = depth;
+    for t in sheet_refs.iter().filter_map(|r| ids.get(r)).flatten() {
+        if let Some(&(e, d)) = cost.get(&t.id()) {
+            elements = elements.saturating_add(count.saturating_mul(e));
+            depth = depth.max(d.saturating_add(root_depth));
+        }
+    }
+    elements <= MAX_SVG_ELEMENTS && depth <= MAX_SVG_DEPTH
+}
+
+/// Every id a `#` fragment in `value` could name, for the guard's count.
+///
+/// usvg reads references with svgtypes after its CSS cascade: `IRI` for an
+/// `href` stops the id at a space, `FuncIRI` for `url()` at a space or `)`, or
+/// inside quotes at the closing quote and then trims trailing Unicode
+/// whitespace. Mirroring one exact reading would miss what another reads (a tab
+/// inside an id, a no-break space before a quote). Instead each `#` yields the
+/// run of text up to each of those stops, as is and with trailing whitespace
+/// trimmed: whatever svgtypes reads is one of them. roxmltree has decoded
+/// character references and simplecss decodes no CSS escapes, so a fragment
+/// usvg follows always shows as a literal `#` here.
+fn fragment_ids<'a>(value: &'a str, out: &mut Vec<&'a str>) {
+    for (at, _) in value.match_indices('#') {
+        fragment_runs(&value[at + 1..], out);
+    }
+}
+
+/// [`fragment_ids`] for a `<style>` sheet: only a `#` that opens a `url()`
+/// counts, as CSS cannot set an `href`. An id selector (`#layer1 { ... }`) is no
+/// reference.
+fn sheet_fragment_ids<'a>(sheet: &'a str, out: &mut Vec<&'a str>) {
+    for (at, _) in sheet.match_indices("url(") {
+        let rest = sheet[at + 4..].trim_start();
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest).trim_start();
+        if let Some(rest) = rest.strip_prefix('#') {
+            fragment_runs(rest, out);
+        }
+    }
+}
+
+/// The candidate ids at the start of `rest`, the text after a `#`.
+///
+/// Only the first [`MAX_SVG_ID_LEN`] + 1 bytes are read. No id is longer, so a
+/// run cut there either still holds the id (its trimmed form, when the id is
+/// followed by more whitespace than fits) or names none; the count stays a
+/// superset and the work per `#` constant.
+fn fragment_runs<'a>(rest: &'a str, out: &mut Vec<&'a str>) {
+    let mut end = rest.len().min(MAX_SVG_ID_LEN + 1);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &rest[..end];
+    // One pass for the first of each stop. They are ASCII, so every position
+    // found is a character boundary.
+    let mut first = [window.len(); 4];
+    for (i, b) in window.bytes().enumerate() {
+        let k = match b {
+            b' ' => 0,
+            b')' => 1,
+            b'"' => 2,
+            b'\'' => 3,
+            _ => continue,
+        };
+        first[k] = first[k].min(i);
+    }
+    // An IRI stops at a space, an unquoted FuncIRI at a space or ')', a quoted
+    // one at its quote.
+    let stops = [first[0], first[0].min(first[1]), first[2], first[3]];
+    let mut found: Vec<&str> = Vec::with_capacity(8);
+    for stop in stops {
+        let run = &window[..stop];
+        for id in [run, run.trim_end()] {
+            if !id.is_empty() && !found.contains(&id) {
+                found.push(id);
+            }
+        }
+    }
+    out.extend(found);
+}
+
+/// Does `text` declare an entity? roxmltree declares one only for an exact
+/// `<!ENTITY`, inside a DOCTYPE's internal subset wherever that DOCTYPE sits.
+/// This looks for those bytes in any case anywhere, so a comment that names
+/// it is refused too, and no spacing or placement can hide one. A plain
+/// `<!DOCTYPE svg PUBLIC ...>`, as Inkscape and Illustrator write, passes, and
+/// so do the predefined entities (`&amp;`) and character references, which
+/// cannot grow past the input. Two Breeze icons (kig and ktouch, Illustrator
+/// exports) declare entities for their styles; they get the fallback icon.
+fn declares_entities(text: &[u8]) -> bool {
+    text.windows(8).any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"))
+}
+
+/// Does the XML in `text` nest at most [`MAX_SVG_DEPTH`] elements deep? A byte
+/// scan, no parsing: it skips comments, CDATA, processing instructions and
+/// quoted attribute values. Entity text can hold elements that nest without
+/// showing up here, so a DTD with markup in any of its strings is refused.
+fn markup_depth_fits(text: &[u8]) -> bool {
+    let find = |from: usize, end: &[u8]| {
+        text[from..]
+            .windows(end.len())
+            .position(|w| w == end)
+            .map(|i| from + i + end.len())
+    };
+    let mut depth: u32 = 0;
+    let mut i = 0;
+    while let Some(at) = text[i..].iter().position(|&b| b == b'<').map(|p| i + p) {
+        let rest = &text[at..];
+        if rest.starts_with(b"<!--") {
+            let Some(next) = find(at + 4, b"-->") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"<![CDATA[") {
+            let Some(next) = find(at + 9, b"]]>") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"<?") {
+            let Some(next) = find(at + 2, b"?>") else {
+                return false;
+            };
+            i = next;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            let Some(next) = find(at + 2, b">") else {
+                return false;
+            };
+            i = next;
+        } else {
+            // A start tag or a declaration (<!DOCTYPE ...>, with an internal
+            // subset in brackets): scan to its end outside quotes and brackets.
+            let decl = rest.starts_with(b"<!");
+            let (mut quote, mut brackets, mut j) = (None, 0u32, at + 1);
+            let end = loop {
+                let Some(&b) = text.get(j) else { return false };
+                match (quote, b) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), b'<') if decl => return false,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(b),
+                    (None, b'[') if decl => brackets += 1,
+                    (None, b']') if decl => brackets = brackets.saturating_sub(1),
+                    (None, b'>') if brackets == 0 => break j,
+                    _ => {}
+                }
+                j += 1;
+            };
+            if !decl && text[end - 1] != b'/' {
+                depth += 1;
+                if depth > MAX_SVG_DEPTH {
+                    return false;
+                }
+            }
+            i = end + 1;
+        }
+    }
+    true
+}
+
+/// Decode PNG `data` to `size`×`size` IN THIS PROCESS. Only the icon helper
+/// calls this; tests compare it with the helper's output.
+pub fn render_png_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
+    if !png_fits(data) {
+        return None;
+    }
+    let mut target = Pixmap::new(size as u32, size as u32)?;
+    let dim = size as f32;
+    let src = Pixmap::decode_png(data).ok()?;
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    let scale = (dim / sw).min(dim / sh);
+    let tx = (dim - sw * scale) / 2.0;
+    let ty = (dim - sh * scale) / 2.0;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
+    target
+        .as_mut()
+        .draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
     Some(target.data().to_vec())
 }
 
@@ -106,18 +1116,951 @@ pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A scratch tree under the temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("icons-test-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, data).unwrap();
+            p
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn png(px: u32) -> Vec<u8> {
+        let mut p = Pixmap::new(px, px).unwrap();
+        p.fill(resvg::tiny_skia::Color::from_rgba8(200, 40, 40, 255));
+        p.encode_png().unwrap()
+    }
+
+    const SVG: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#3584e4"/></svg>"##;
+
+    /// A theme tree like a GNOME install: `Session` inherits `Parent`, which
+    /// inherits hicolor; Adwaita has the mimetype fallback; a second base (a
+    /// Flatpak export, searched first) has more hicolor icons and an index of its
+    /// own that lists only one directory.
+    fn tree() -> (Scratch, Resolver) {
+        let s = Scratch::new(
+            &format!("{:?}", std::thread::current().id())
+                .replace(|c: char| !c.is_alphanumeric(), ""),
+        );
+        s.write(
+            "usr/icons/Session/index.theme",
+            b"[Icon Theme]\nName=Session\nInherits=Parent,hicolor\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n",
+        );
+        s.write("usr/icons/Session/48x48/apps/themed.png", &png(48));
+        s.write(
+            "usr/icons/Parent/index.theme",
+            b"[Icon Theme]\nName=Parent\nInherits=hicolor\nDirectories=48x48/legacy,16x16/legacy\n\n[48x48/legacy]\nSize=48\nType=Fixed\n\n[16x16/legacy]\nSize=16\nType=Fixed\n",
+        );
+        s.write("usr/icons/Parent/48x48/legacy/legacy-name.png", &png(48));
+        s.write("usr/icons/Parent/16x16/legacy/legacy-name.png", &png(16));
+        s.write("usr/icons/Parent/16x16/legacy/small-only.png", &png(16));
+        s.write(
+            "usr/icons/Adwaita/index.theme",
+            b"[Icon Theme]\nName=Adwaita\nDirectories=scalable/mimetypes\n\n[scalable/mimetypes]\nSize=128\nMinSize=8\nMaxSize=512\nType=Scalable\n",
+        );
+        s.write(
+            "usr/icons/Adwaita/scalable/mimetypes/application-x-executable.svg",
+            SVG,
+        );
+        s.write(
+            "usr/icons/hicolor/index.theme",
+            b"[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps,scalable/apps\n\n[48x48/apps]\nSize=48\nType=Threshold\n\n[scalable/apps]\nSize=128\nMinSize=1\nMaxSize=256\nType=Scalable\n",
+        );
+        s.write(
+            "usr/icons/hicolor/scalable/apps/org.example.Vector.svg",
+            SVG,
+        );
+        s.write(
+            "usr/icons/hicolor/48x48/apps/org.example.Both.png",
+            &png(48),
+        );
+        s.write("usr/icons/hicolor/scalable/apps/org.example.Both.svg", SVG);
+        s.write(
+            "flatpak/icons/hicolor/index.theme",
+            b"[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n",
+        );
+        s.write(
+            "flatpak/icons/hicolor/scalable/apps/app.example.Flat.svg",
+            SVG,
+        );
+        s.write("pixmaps/legacy-app.png", &png(32));
+        // Loose icons straight in a base directory, as apps drop them into
+        // ~/.local/share/icons. A themed icon of the same name still wins.
+        s.write("usr/icons/loose-app.svg", SVG);
+        s.write("pixmaps/loose-app.png", &png(32));
+        s.write("flatpak/icons/flat-loose.png", &png(32));
+        s.write("usr/icons/themed.png", &png(32));
+        s.write("pixmaps/xpm-only.xpm", b"/* XPM */");
+        let bases = [
+            s.path("flatpak/icons"),
+            s.path("usr/icons"),
+            s.path("missing"),
+        ];
+        let r = Resolver::new("Session", &bases, &[s.path("pixmaps")]);
+        (s, r)
+    }
+
+    #[test]
+    fn the_chain_follows_inherits_then_adwaita_then_hicolor() {
+        let (_s, r) = tree();
+        assert_eq!(r.theme_names(), ["Session", "Parent", "Adwaita", "hicolor"]);
+    }
+
+    #[test]
+    fn names_resolve_through_the_chain() {
+        let (s, r) = tree();
+        let at = |rel: &str| Some(s.path(rel));
+        assert_eq!(
+            r.find("themed", 48),
+            at("usr/icons/Session/48x48/apps/themed.png")
+        );
+        assert_eq!(
+            r.find("legacy-name", 48),
+            at("usr/icons/Parent/48x48/legacy/legacy-name.png"),
+            "an inherited theme's legacy dir"
+        );
+        assert_eq!(
+            r.find("legacy-name", 16),
+            at("usr/icons/Parent/16x16/legacy/legacy-name.png"),
+            "the exact size wins"
+        );
+        assert_eq!(
+            r.find("small-only", 96),
+            at("usr/icons/Parent/16x16/legacy/small-only.png"),
+            "the closest size when none fits"
+        );
+        assert_eq!(
+            r.find("org.example.Vector", 96),
+            at("usr/icons/hicolor/scalable/apps/org.example.Vector.svg")
+        );
+        assert_eq!(
+            r.find("org.example.Both", 48),
+            at("usr/icons/hicolor/48x48/apps/org.example.Both.png"),
+            "PNG at the fitting size"
+        );
+        assert_eq!(
+            r.find("app.example.Flat", 48),
+            at("flatpak/icons/hicolor/scalable/apps/app.example.Flat.svg"),
+            "hicolor under a second base"
+        );
+        assert_eq!(
+            r.find("application-x-executable", 48),
+            at("usr/icons/Adwaita/scalable/mimetypes/application-x-executable.svg")
+        );
+        assert_eq!(
+            r.find("legacy-app", 48),
+            at("pixmaps/legacy-app.png"),
+            "unthemed pixmaps last"
+        );
+        assert_eq!(
+            r.find("legacy-app.png", 48),
+            at("pixmaps/legacy-app.png"),
+            "an extension on the name is dropped"
+        );
+        assert_eq!(r.find("xpm-only", 48), None, "XPM is never returned");
+        assert_eq!(r.find("nothing-here", 48), None);
+    }
+
+    #[test]
+    fn path_names_never_reach_the_filesystem() {
+        let (s, r) = tree();
+        let abs = s.path("pixmaps/legacy-app.png");
+        for bad in [
+            abs.to_str().unwrap(),
+            "../pixmaps/legacy-app",
+            "./legacy-app",
+            "a/../legacy-app",
+            "",
+            ".png",
+        ] {
+            assert_eq!(r.find(bad, 48), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn rendering_a_resolved_icon_fills_the_square() {
+        let (_s, r) = tree();
+        for name in ["themed", "org.example.Vector", "legacy-app"] {
+            let px = render_file(&r.find(name, 24).unwrap(), 24).unwrap();
+            assert_eq!(px.len(), 24 * 24 * 4, "{name}");
+            assert!(
+                px.iter().any(|&b| b != 0),
+                "{name} is not fully transparent"
+            );
+        }
+    }
+
+    #[test]
+    fn inherit_cycles_and_unknown_themes_end() {
+        let s = Scratch::new("cycle");
+        s.write(
+            "icons/A/index.theme",
+            b"[Icon Theme]\nInherits=B\nDirectories=d\n[d]\nSize=48\n",
+        );
+        s.write(
+            "icons/B/index.theme",
+            b"[Icon Theme]\nInherits=A,../escape,Nope\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("A", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["A", "B"]);
+        // A chain longer than the cap still ends in hicolor.
+        for i in 0..MAX_THEMES + 3 {
+            let body = format!(
+                "[Icon Theme]\nInherits=T{}\nDirectories=d\n[d]\nSize=48\n",
+                i + 1
+            );
+            s.write(&format!("icons/T{i}/index.theme"), body.as_bytes());
+        }
+        s.write(
+            "icons/hicolor/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let long = Resolver::new("T0", &[s.path("icons")], &[]);
+        let names = long.theme_names();
+        assert_eq!(names.len(), MAX_THEMES + 1);
+        assert_eq!(names.last(), Some(&HICOLOR));
+        let none = Resolver::new("Not-installed", &[s.path("icons")], &[]);
+        assert_eq!(
+            none.theme_names(),
+            [HICOLOR],
+            "an unknown theme leaves Adwaita and hicolor"
+        );
+        assert_eq!(none.find("anything", 48), None);
+    }
+
+    #[test]
+    fn loose_icons_in_base_dirs_come_before_pixmaps() {
+        let (s, r) = tree();
+        let at = |rel: &str| Some(s.path(rel));
+        assert_eq!(
+            r.find("loose-app", 48),
+            at("usr/icons/loose-app.svg"),
+            "a base dir before pixmaps"
+        );
+        assert_eq!(
+            r.find("flat-loose", 48),
+            at("flatpak/icons/flat-loose.png"),
+            "every base dir counts"
+        );
+        assert_eq!(
+            r.find("themed", 48),
+            at("usr/icons/Session/48x48/apps/themed.png"),
+            "themes first"
+        );
+        assert_eq!(r.find("../usr/icons/loose-app", 48), None);
+    }
+
+    #[test]
+    fn search_dirs_follow_the_spec_order() {
+        let home = PathBuf::from("/h");
+        let data_home = home.join(".local/share");
+        let data_dirs = [PathBuf::from("/flat"), PathBuf::from("/usr/share")];
+        let (bases, pixmaps) = search_dirs(Some(&home), Some(&data_home), &data_dirs);
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            bases,
+            p(&[
+                "/h/.local/share/icons",
+                "/h/.icons",
+                "/flat/icons",
+                "/usr/share/icons"
+            ])
+        );
+        assert_eq!(
+            pixmaps,
+            p(&[
+                "/h/.local/share/pixmaps",
+                "/flat/pixmaps",
+                "/usr/share/pixmaps",
+                "/usr/share/pixmaps"
+            ])
+        );
+        // The repeat goes when the directories are checked.
+        let s = Scratch::new("dirs");
+        std::fs::create_dir_all(s.path("a")).unwrap();
+        assert_eq!(
+            existing_dirs(&[s.path("a"), s.path("a"), s.path("gone")]),
+            [s.path("a")]
+        );
+    }
+
+    /// An accepted index whose Inherits= lists 100,000 themes that no base has:
+    /// the walk looks up a bounded number of names and still ends in hicolor.
+    #[test]
+    fn missing_parents_are_bounded() {
+        let s = Scratch::new("parents");
+        let mut index = String::from("[Icon Theme]\nInherits=");
+        for i in 0..100_000 {
+            index.push_str(&format!("m{i},"));
+        }
+        index.push_str("\nDirectories=d\n[d]\nSize=48\n");
+        assert!(
+            index.len() as u64 <= MAX_INDEX_BYTES,
+            "the index is accepted"
+        );
+        s.write("icons/Big/index.theme", index.as_bytes());
+        s.write(
+            "icons/hicolor/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("Big", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["Big", HICOLOR]);
+        assert!(
+            r.lookups <= MAX_INHERITS + 3,
+            "{} theme names looked up",
+            r.lookups
+        );
+        // Many themes that each list missing parents stay under the total cap.
+        for i in 0..40 {
+            let body = format!(
+                "[Icon Theme]\nInherits=gone-{i}-a,gone-{i}-b,T{}\nDirectories=d\n[d]\nSize=48\n",
+                i + 1
+            );
+            s.write(&format!("icons/T{i}/index.theme"), body.as_bytes());
+        }
+        let r = Resolver::new("T0", &[s.path("icons")], &[]);
+        assert!(
+            r.lookups <= MAX_THEME_LOOKUPS + 1,
+            "{} theme names looked up",
+            r.lookups
+        );
+        assert_eq!(r.theme_names().last(), Some(&HICOLOR));
+        // A real parent listed among missing ones is still found.
+        s.write(
+            "icons/Mixed/index.theme",
+            b"[Icon Theme]\nInherits=nope-1,nope-2,Real\nDirectories=d\n[d]\nSize=48\n",
+        );
+        s.write(
+            "icons/Real/index.theme",
+            b"[Icon Theme]\nDirectories=d\n[d]\nSize=48\n",
+        );
+        let r = Resolver::new("Mixed", &[s.path("icons")], &[]);
+        assert_eq!(r.theme_names(), ["Mixed", "Real", HICOLOR]);
+        let (inherits, _) = parse_index(&index);
+        assert_eq!(inherits.len(), MAX_INHERITS);
+    }
+
+    #[test]
+    fn index_parsing_keeps_valid_directories_only() {
+        let (inherits, dirs) = parse_index(
+            "# comment\n[Icon Theme]\nInherits = Adwaita , hicolor\nDirectories=a,/abs,b/../c,missing,s\nScaledDirectories=a@2\n\
+             [a]\nSize=24\nType=Fixed\n[/abs]\nSize=24\n[b/../c]\nSize=24\n[s]\nSize=99999\n[a@2]\nSize=24\nScale=2\n",
+        );
+        assert_eq!(inherits, ["Adwaita", "hicolor"]);
+        let rels: Vec<&str> = dirs.iter().map(|d| d.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            ["a", "a@2"],
+            "absolute, escaping, unlisted-size and absurd entries are dropped"
+        );
+        assert_eq!(
+            dirs[1].distance(48),
+            0,
+            "a 24 px @2 dir fits a 48 px request"
+        );
+        assert_eq!(dirs[0].distance(48), 24);
+    }
+
+    #[test]
+    fn settings_come_from_the_user_then_the_system() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let dirs = p(&["/etc/xdg", "/usr/local/etc/xdg"]);
+        assert_eq!(
+            settings_files(Some(Path::new("/h/.config")), &dirs),
+            p(&[
+                "/h/.config/gtk-4.0/settings.ini",
+                "/h/.config/gtk-3.0/settings.ini",
+                "/etc/xdg/gtk-4.0/settings.ini",
+                "/etc/xdg/gtk-3.0/settings.ini",
+                "/usr/local/etc/xdg/gtk-4.0/settings.ini",
+                "/usr/local/etc/xdg/gtk-3.0/settings.ini",
+            ])
+        );
+        assert_eq!(settings_files(None, &dirs).len(), 4);
+        let many: Vec<PathBuf> = (0..100).map(|i| PathBuf::from(format!("/d{i}"))).collect();
+        assert_eq!(settings_files(None, &many).len(), 2 * MAX_BASES, "bounded");
+    }
+
+    #[test]
+    fn settings_ini_names_the_theme() {
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name = Papirus-Dark\n"),
+            Some("Papirus-Dark".into())
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name=\"Papirus\"\n"),
+            Some("Papirus".into())
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Other]\ngtk-icon-theme-name=X\n"),
+            None
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-icon-theme-name=../../tmp\n"),
+            None
+        );
+        assert_eq!(
+            theme_from_settings_ini("[Settings]\ngtk-theme-name=Adwaita\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn svg_files_cannot_pull_in_other_files() {
+        let s = Scratch::new("href");
+        let target = s.write("red.png", &png(16));
+        let red = |px: &[u8]| px.chunks(4).any(|p| p[0] > 100 && p[3] > 0);
+        let by_path = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="{}"/></svg>"#,
+            target.display()
+        );
+        let px = render_svg_here(by_path.as_bytes(), 16).expect("the SVG itself renders");
+        assert!(!red(&px), "a file href is not followed");
+        // Inline PNG data still draws.
+        use base64::Engine;
+        let inline = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            base64::engine::general_purpose::STANDARD.encode(png(16))
+        );
+        assert!(
+            red(&render_svg_here(inline.as_bytes(), 16).unwrap()),
+            "an inline PNG draws"
+        );
+        // Gzip data is refused before usvg inflates it.
+        assert_eq!(render_svg_here(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], 16), None);
+    }
+
+    #[test]
+    fn svg_files_past_the_caps_are_refused() {
+        let svg = |body: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">{body}</svg>"#
+            )
+        };
+        let red = r##"<rect width="16" height="16" fill="#e01b24"/>"##;
+        let nested = |levels: usize| {
+            svg(&format!(
+                "{}{red}{}",
+                "<g>".repeat(levels),
+                "</g>".repeat(levels)
+            ))
+        };
+        let ok = |text: &str| {
+            render_svg_here(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0))
+        };
+
+        assert!(ok(&nested(40)), "ordinary nesting renders");
+        assert!(
+            !svg_fits(&nested(MAX_SVG_DEPTH as usize)),
+            "past the depth cap"
+        );
+        // Far past usvg's own cap: refused before usvg recurses through it.
+        assert_eq!(render_svg_here(nested(5_000).as_bytes(), 16), None);
+
+        // A <use> chain that doubles at every level: 2^30 copies from a tiny file.
+        let mut bomb = String::from(r#"<defs><g id="l0"><rect width="1" height="1"/></g>"#);
+        for i in 1..=30 {
+            let p = i - 1;
+            bomb.push_str(&format!(
+                r##"<g id="l{i}"><use xlink:href="#l{p}"/><use href="#l{p}"/></g>"##
+            ));
+        }
+        bomb.push_str(r##"</defs><use href="#l30"/>"##);
+        let bomb = svg(&bomb);
+        assert!(bomb.len() < 4096);
+        assert!(!svg_fits(&bomb), "the copies count");
+        assert_eq!(render_svg_here(bomb.as_bytes(), 16), None);
+        // A few <use> copies are fine, and one that copies its own ancestor ends.
+        assert!(ok(&svg(&format!(
+            r##"<defs><g id="r">{red}</g></defs><use href="#r"/><use href="#r"/>"##
+        ))));
+        assert!(
+            !svg_fits(&svg(r##"<g id="loop"><use href="#loop"/></g>"##)),
+            "a cycle is refused"
+        );
+        // Breeze icons give a path the id of the gradient it fills with. usvg's
+        // url() map keeps the last element per id, so #p is the gradient; the
+        // guard counts every element named p but the path itself.
+        assert!(svg_fits(&svg(
+            r##"<path id="p" d="M0 0H9V9z" fill="url(#p)"/><linearGradient id="p"/>"##
+        )));
+
+        let many = svg(&"<rect width=\"1\" height=\"1\"/>".repeat(MAX_SVG_ELEMENTS as usize + 1));
+        assert!(!svg_fits(&many), "past the element cap");
+        assert!(!svg_fits("<svg"), "broken XML");
+        // Comments, CDATA, quoted '>' and an Illustrator-style DTD do not
+        // confuse the depth scan; markup inside a DTD string is refused.
+        let dtd = r#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]>"#;
+        assert!(markup_depth_fits(
+            format!(r#"{dtd}<svg a="x>y"><!-- <g><g> --><![CDATA[<g>]]><g/><g></g></svg>"#)
+                .as_bytes()
+        ));
+        assert!(!markup_depth_fits(
+            br#"<!DOCTYPE svg [<!ENTITY deep "<g><g></g></g>">]><svg/>"#
+        ));
+        let deep: String = "<g>".repeat(MAX_SVG_DEPTH as usize + 1);
+        assert!(!markup_depth_fits(deep.as_bytes()));
+        assert!(markup_depth_fits(
+            "<g>".repeat(MAX_SVG_DEPTH as usize).as_bytes()
+        ));
+    }
+
+    /// A doubling chain of `levels` groups, each referring to the one below
+    /// twice through `link(target)`, then used once from the root.
+    fn chain(levels: usize, link: impl Fn(&str) -> String) -> String {
+        let mut body =
+            String::from(r#"<defs><g id="safe"/><g id="l0"><rect width="1" height="1"/></g>"#);
+        for i in 1..=levels {
+            let below = format!("l{}", i - 1);
+            body.push_str(&format!(
+                r#"<g id="l{i}">{}{}</g>"#,
+                link(&below),
+                link(&below)
+            ));
+        }
+        body.push_str(&format!("</defs>{}", link(&format!("l{levels}"))));
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">{body}</svg>"#
+        )
+    }
+
+    /// usvg prefers a plain `href` over `xlink:href` whichever comes first, and
+    /// skips spaces around the fragment. The guard must count what usvg follows,
+    /// or a small file expands past the caps inside usvg (a council finding: a
+    /// 1.6 KB file built 327,678 nodes in 12.5 s).
+    #[test]
+    fn every_reference_form_usvg_follows_is_counted() {
+        type Link = Box<dyn Fn(&str) -> String>;
+        let forms: [(&str, Link); 6] = [
+            (
+                "xlink first",
+                Box::new(|t| format!(r##"<use xlink:href="#safe" href="#{t}"/>"##)),
+            ),
+            (
+                "href first",
+                Box::new(|t| format!(r##"<use href="#{t}" xlink:href="#safe"/>"##)),
+            ),
+            (
+                "spaces",
+                Box::new(|t| format!(r##"<use href="  #{t}  "/>"##)),
+            ),
+            (
+                "spaces, xlink",
+                Box::new(|t| format!(r##"<use xlink:href=" #{t} "/>"##)),
+            ),
+            (
+                "clip path",
+                Box::new(|t| format!(r##"<g clip-path="url( '#{t}' )"/>"##)),
+            ),
+            (
+                "style",
+                Box::new(|t| format!(r##"<g style="filter:url(#{t})"/>"##)),
+            ),
+        ];
+        for (name, link) in forms {
+            let bomb = chain(30, link);
+            assert!(bomb.len() < 4096, "{name}: a small file");
+            assert!(!svg_fits(&bomb), "{name}: the copies count");
+            assert_eq!(render_svg_here(bomb.as_bytes(), 16), None, "{name}");
+        }
+        // A style sheet can attach a target to every element.
+        let sheet = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>g { clip-path: url(#big) }</style><defs><clipPath id="big">"##.to_string()
+            + &"<rect width=\"1\" height=\"1\"/>".repeat(400)
+            + "</clipPath></defs>"
+            + &"<g/>".repeat(400)
+            + "</svg>";
+        assert!(!svg_fits(&sheet), "400 elements each copying 400");
+        let marker = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><marker id="m"><rect width="1" height="1"/></marker><path d="M0 0L9 9" marker-mid="url(#m)"/></svg>"##;
+        assert!(!svg_fits(marker), "a marker in use is refused");
+        let unused = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><marker id="m"/></defs><path d="M0 0L9 9" style="marker:none"/></svg>"##;
+        assert!(
+            svg_fits(unused),
+            "an unused marker, as Inkscape leaves in defs, is fine"
+        );
+        let by_sheet = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>path { marker-mid: url(#m) }</style><marker id="m"/><path d="M0 0L9 9"/></svg>"##;
+        assert!(
+            !svg_fits(by_sheet),
+            "a marker through the style sheet is refused"
+        );
+        let cycle = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g id="a"><use href="#b"/></g><g id="b"><use href="#c"/></g><g id="c"><use href="#a"/></g></svg>"##;
+        assert!(!svg_fits(cycle), "a longer cycle is refused");
+    }
+
+    /// Entity expansion: roxmltree caps nested references only under one
+    /// top-level reference, so `&a;` repeated in a text node, each expanding
+    /// to 254 copies of `&b;`, grows without bound. The guard refuses the file
+    /// before any parse. The file here is small enough that even a parse would
+    /// stay under a megabyte, should the guard ever regress.
+    #[test]
+    fn entity_declarations_are_refused_before_parsing() {
+        let b = "x".repeat(64);
+        let a = "&b;".repeat(254);
+        let refs = "&a;".repeat(16);
+        let bomb = format!(
+            r#"<!DOCTYPE svg [<!ENTITY b "{b}"><!ENTITY a "{a}">]><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><text>{refs}</text></svg>"#
+        );
+        assert!(declares_entities(bomb.as_bytes()));
+        assert!(!svg_fits(&bomb));
+        assert_eq!(render_svg_here(bomb.as_bytes(), 16), None);
+        for hidden in [
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\" [\n  <!ENTITY\n a \"x\">\n]><svg/>",
+            "<!DOCTYPE svg [<!ENTITY % pe \"x\">]><svg/>",
+            "<!doctype svg [<!entity a \"x\">]><svg/>",
+        ] {
+            assert!(declares_entities(hidden.as_bytes()), "{hidden}");
+            assert!(!svg_fits(hidden), "{hidden}");
+        }
+        // What Inkscape and Illustrator write without an internal subset still
+        // renders, with predefined entities and character references.
+        let plain = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><title>A &amp; B &#x41;</title><rect width="16" height="16" fill="#3584e4"/></svg>"##;
+        assert!(!declares_entities(plain.as_bytes()));
+        assert!(render_svg_here(plain.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+    }
+
+    /// A council finding: three clip paths whose contents a style sheet
+    /// points at each other passed the guard and then overflowed usvg's stack
+    /// (exit 134). The guard cannot match selectors, so a sheet may point only
+    /// at things usvg does not resolve recursively. The file never reaches usvg
+    /// here: svg_fits refuses it first.
+    #[test]
+    fn style_sheet_cycles_are_refused() {
+        let cycle = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">"##,
+            r##"<style>.a{clip-path:url(#b)} .b{clip-path:url(#c)} .c{clip-path:url(#a)}</style>"##,
+            r##"<clipPath id="a"><rect class="a" width="9" height="9"/></clipPath>"##,
+            r##"<clipPath id="b"><rect class="b" width="9" height="9"/></clipPath>"##,
+            r##"<clipPath id="c"><rect class="c" width="9" height="9"/></clipPath>"##,
+            r##"<rect class="a" width="16" height="16" fill="#e01b24"/></svg>"##,
+        );
+        assert!(cycle.len() < 512);
+        assert!(!svg_fits(cycle));
+        for (kind, prop) in [
+            ("mask", "mask"),
+            ("filter", "filter"),
+            ("pattern", "fill"),
+            ("marker", "marker-mid"),
+        ] {
+            let text = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>path{{{prop}:url(#t)}}</style><{kind} id="t"/><path d="M0 0H9V9z"/></svg>"##
+            );
+            assert!(!svg_fits(&text), "{kind}");
+        }
+        // The same cycle through style attributes is caught by the walk.
+        let inline = cycle
+            .replace(r#"class="a""#, r##"style="clip-path:url(#b)""##)
+            .replace(r#"class="b""#, r##"style="clip-path:url(#c)""##)
+            .replace(r#"class="c""#, r##"style="clip-path:url(#a)""##);
+        assert!(!svg_fits(&inline), "style attributes");
+        // A deep chain through the sheet, with no cycle, is refused as well:
+        // the depth through selectors is as unknowable as a cycle.
+        let mut rules = String::new();
+        let mut clips = String::new();
+        for i in 0..100 {
+            let next = i + 1;
+            rules.push_str(&format!(".k{i}{{clip-path:url(#c{i})}}"));
+            clips.push_str(&format!(
+                r#"<clipPath id="c{i}"><rect class="k{next}" width="9" height="9"/></clipPath>"#
+            ));
+        }
+        let deep = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>{rules}</style>{clips}<rect class="k0" width="16" height="16"/></svg>"##
+        );
+        assert!(!svg_fits(&deep), "a deep sheet chain");
+        // A sheet may point at gradients, but a deep gradient href chain under
+        // it still meets the depth cap: hrefs are attributes the walk follows.
+        let mut grads =
+            String::from(r#"<linearGradient id="g0"><stop offset="0"/></linearGradient>"#);
+        for i in 1..=100 {
+            let prev = i - 1;
+            grads.push_str(&format!(r##"<linearGradient id="g{i}" href="#g{prev}"/>"##));
+        }
+        let chain = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>.s{{fill:url(#g100)}}</style>{grads}<rect class="s" width="16" height="16"/></svg>"##
+        );
+        assert!(!svg_fits(&chain), "a deep gradient chain");
+        // Gradients through a sheet, as Illustrator writes them, still render.
+        let gradient = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>.st0{fill:url(#SVGID_1_);}</style><linearGradient id="SVGID_1_"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient><rect class="st0" width="16" height="16"/></svg>"##;
+        assert!(render_svg_here(gradient.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0)));
+    }
+
+    /// Each `#` reads a bounded window, and a file with too many is refused
+    /// before parsing, so the guard is linear in the file. A council finding:
+    /// scanning the rest of the value per `#` took seconds for 10,000 of them.
+    /// A council finding: usvg's url() map keeps the last element per id and
+    /// reads `id` in four namespaces, while the guard counted the first element
+    /// under any `id`. A small decoy mask first, then the real one, used by
+    /// many elements, built 300,000 nodes or ran usvg out of memory. Every
+    /// element under every attribute named `id` counts now.
+    #[test]
+    fn every_element_an_id_names_is_counted() {
+        let rects = "<rect width=\"1\" height=\"1\"/>".repeat(1000);
+        let used = r##"<rect mask="url(#m)" width="16" height="16"/>"##.repeat(300);
+        let svg = |defs: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs>{defs}</defs>{used}</svg>"#
+            )
+        };
+        let duplicate = svg(&format!(r#"<mask id="m"/><mask id="m">{rects}</mask>"#));
+        assert!(!svg_fits(&duplicate), "the last of two masks with one id");
+        let namespaced = svg(&format!(
+            r#"<mask xmlns:z="urn:z" z:id="decoy" id="m">{rects}</mask>"#
+        ));
+        assert!(!svg_fits(&namespaced), "an id after a namespaced one");
+        let only_namespaced = svg(&format!(
+            r#"<mask xmlns:z="urn:z" id="decoy" z:id="m">{rects}</mask>"#
+        ));
+        assert!(!svg_fits(&only_namespaced), "a namespaced id");
+        // Too many elements sharing one id is refused, so the count stays linear.
+        let shared = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">{}</svg>"#,
+            r#"<g id="x"/>"#.repeat(MAX_SVG_ID_DUPLICATES + 1)
+        );
+        assert!(!svg_fits(&shared));
+    }
+
+    #[test]
+    fn fragment_scanning_is_bounded() {
+        // Ids of every length up to the cap, so no candidate is skipped by its
+        // length: the worst case for the lookups.
+        let ids: String = (1..=MAX_SVG_ID_LEN)
+            .map(|n| format!(r#"<rect id="{}" width="1" height="1"/>"#, "i".repeat(n)))
+            .collect();
+        let svg = |attr: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" data-value="{attr}">{ids}</svg>"#
+            )
+        };
+        // A 1 MB attribute of `#`: refused by the count before any parse.
+        let huge = svg(&"#".repeat(1_000_000));
+        let t = Instant::now();
+        assert!(!svg_fits(&huge), "too many fragments");
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "refused in {:?}",
+            t.elapsed()
+        );
+        // At the cap the scan still ends quickly, debug build included.
+        let t = Instant::now();
+        assert!(svg_fits(&svg(&"#".repeat(MAX_SVG_FRAGMENTS - 1))));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "scanned in {:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        let spaced: String = format!("#{} ", "x".repeat(250)).repeat(MAX_SVG_FRAGMENTS - 1);
+        assert!(svg_fits(&svg(&spaced)));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "scanned in {:?}",
+            t.elapsed()
+        );
+        // An id past the length cap is refused; one at it is read in full.
+        let long = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g id="{}"/></svg>"##,
+            "i".repeat(MAX_SVG_ID_LEN + 1)
+        );
+        assert!(!svg_fits(&long));
+        let full = format!("#{}", "i".repeat(MAX_SVG_ID_LEN));
+        let mut out = Vec::new();
+        fragment_ids(&full, &mut out);
+        assert!(out.iter().any(|id| id.len() == MAX_SVG_ID_LEN));
+        // A long whitespace tail before a quote still yields the trimmed id.
+        let tail = format!("url('#big{}')", " ".repeat(1000));
+        let mut out = Vec::new();
+        fragment_ids(&tail, &mut out);
+        assert!(out.contains(&"big"));
+    }
+
+    #[test]
+    fn fragments_yield_every_id_svgtypes_could_read() {
+        fn ids(v: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            fragment_ids(v, &mut out);
+            out
+        }
+        fn sheet(v: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            sheet_fragment_ids(v, &mut out);
+            out
+        }
+        // svgtypes' IRI stops only at a space, so a tab or newline stays in the
+        // id (an attribute holds them through &#9; and &#10;).
+        assert!(ids(" #a\tb ").contains(&"a\tb"));
+        assert!(ids("#a\nb").contains(&"a\nb"));
+        assert!(ids("#a)b").contains(&"a)b"), "IRI does not stop at ')'");
+        assert!(
+            ids("#id\t").contains(&"id\t"),
+            "a trailing tab is part of an IRI id"
+        );
+        assert!(ids("#id\t").contains(&"id"));
+        // FuncIRI: an unquoted id stops at ')' or a space; a quoted one at the
+        // quote, then loses trailing Unicode whitespace (a no-break space too).
+        assert!(ids("url(#a\tb)").contains(&"a\tb"));
+        assert!(ids("url( '#big\u{a0}' )").contains(&"big"));
+        assert!(ids("url(\" #a b \")").contains(&"a b"));
+        assert!(ids("fill:url(#g);stroke:#ff0000").contains(&"g"));
+        assert!(ids("data:image/png;base64,AAAA").is_empty());
+        assert!(sheet(".a{fill:url( \"#g\" )} #layer1 { opacity: 1 }").contains(&"g"));
+        assert!(
+            !sheet("#layer1 { opacity: 1 }").contains(&"layer1"),
+            "an id selector is no reference"
+        );
+    }
+
+    /// DeepSeek's measured attack: a wide fan-out, 100 references to one
+    /// 1,000-element group (100,000 copies from about 30 KB), in every form a
+    /// reference can take.
+    #[test]
+    fn wide_fan_out_is_counted_in_every_form() {
+        let group = format!(
+            r#"<g id="{{ID}}">{}</g>"#,
+            "<rect width=\"1\" height=\"1\"/>".repeat(1000)
+        );
+        let forms: [(&str, &str, &str); 9] = [
+            ("href", "big", r##"<use href="#big"/>"##),
+            ("xlink", "big", r##"<use xlink:href="#big"/>"##),
+            ("spaces", "big", r##"<use href="#big  "/>"##),
+            ("tab inside", "a&#9;b", r##"<use href="#a&#9;b"/>"##),
+            ("newline around", "big", "<use href=\"&#10; #big &#13;\"/>"),
+            (
+                "quoted url",
+                "big",
+                r##"<g clip-path="url( '#big&#160;' )"/>"##,
+            ),
+            ("unquoted url", "a&#9;b", r##"<g mask="url(#a&#9;b)"/>"##),
+            ("style", "big", r##"<g style="filter:url(#big)"/>"##),
+            (
+                "feImage",
+                "big",
+                r##"<filter><feImage href="#big"/></filter>"##,
+            ),
+        ];
+        for (name, id, link) in forms {
+            let text = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><defs>{}</defs>{}</svg>"#,
+                group.replace("{ID}", id),
+                link.repeat(100)
+            );
+            assert!(!svg_fits(&text), "{name}: 100 copies of 1,000 elements");
+        }
+        // The same group used a few times is fine.
+        let few = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs>{}</defs>{}</svg>"#,
+            group.replace("{ID}", "big"),
+            r##"<use href="#big"/>"##.repeat(10)
+        );
+        assert!(svg_fits(&few));
+        // A style sheet reaches every element.
+        let sheet = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>g {{ clip-path: url("#big") }}</style><defs>{}</defs>{}</svg>"##,
+            group.replace("{ID}", "big"),
+            "<g/>".repeat(100)
+        );
+        assert!(!svg_fits(&sheet), "sheet");
+    }
+
+    #[test]
+    fn ordinary_icons_with_references_still_render() {
+        let ok = |text: &str| {
+            render_svg_here(text.as_bytes(), 16).is_some_and(|p| p.iter().any(|&b| b != 0))
+        };
+        // <use> both ways, and a gradient through a style sheet, as Illustrator
+        // exports them.
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><defs><rect id="r" width="8" height="8" fill="#3584e4"/></defs><use href="#r"/><use xlink:href=" #r " x="8" y="8"/></svg>"##
+        ));
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><style>.a{fill:url(#g);}</style><linearGradient id="g"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient></defs><rect class="a" width="16" height="16"/><rect class="a" width="8" height="8"/></svg>"##
+        ));
+        assert!(ok(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><clipPath id="c"><circle cx="8" cy="8" r="8"/></clipPath></defs><rect width="16" height="16" fill="#e01b24" clip-path="url(#c)"/></svg>"##
+        ));
+    }
+
+    #[test]
+    fn png_headers_past_the_edge_cap_are_refused() {
+        assert!(png_fits(&png(16)));
+        assert!(png_fits(&png(MAX_PNG_EDGE)));
+        let mut big = png(16);
+        big[16..20].copy_from_slice(&8192u32.to_be_bytes());
+        assert!(!png_fits(&big), "a header claiming 8192 px");
+        assert_eq!(render_png_here(&big, 16), None);
+        assert!(!png_fits(&big[..20]), "truncated");
+        assert!(!png_fits(b"not a png at all, just some bytes"));
+        assert_eq!(render_png_here(&png(MAX_PNG_EDGE + 1), 16), None);
+        // The same cap holds for a PNG inlined in an SVG.
+        use base64::Engine;
+        let inline = |data: &[u8]| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="data:image/png;base64,{}"/></svg>"#,
+                base64::engine::general_purpose::STANDARD.encode(data)
+            )
+        };
+        let drawn = |data: &[u8]| {
+            render_svg_here(inline(data).as_bytes(), 16)
+                .unwrap()
+                .iter()
+                .any(|&b| b != 0)
+        };
+        assert!(drawn(&png(16)));
+        assert!(
+            !drawn(&png(MAX_PNG_EDGE + 1)),
+            "an oversized inline PNG draws nothing"
+        );
+    }
+
+    #[test]
+    fn a_fifo_is_never_read() {
+        let s = Scratch::new("fifo");
+        let fifo = s.path("hang.png");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_capped(&fifo, 1024),
+            None,
+            "returns at once instead of blocking"
+        );
+        assert_eq!(render_file(&fifo, 24), None);
+    }
+
     #[test]
     fn degenerate_inputs_are_none() {
         // Deterministic regardless of the host icon theme.
         assert!(render_app_icon("", 24).is_none());
         assert!(render_app_icon("org.gnome.Calculator", 0).is_none());
         assert!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24).is_none());
+        assert!(render_builtin_icon(0).is_none());
     }
 
     #[test]
     fn rejects_path_injected_app_ids() {
         // Client-controlled app_id must never be treated as a filesystem path
-        // (a FIFO/device there would block the render thread forever).
+        // (a FIFO/device there would block the icon worker forever).
         for bad in [
             "/etc/passwd",
             "/tmp/x/fifo",
@@ -134,15 +2077,45 @@ mod tests {
     }
 
     #[test]
-    fn resolved_icon_has_expected_size() {
-        // Only assert shape *if* an icon resolves — the CI image may have no themes.
-        if let Some(px) = render_app_icon("org.gnome.Calculator", 24) {
-            assert_eq!(
-                px.len(),
-                24 * 24 * 4,
-                "premultiplied RGBA at the requested size"
+    fn the_builtin_icon_renders() {
+        let px = render_builtin_icon(48).unwrap();
+        assert_eq!(px.len(), 48 * 48 * 4);
+        assert!(
+            px.chunks(4).filter(|p| p[3] != 0).count() > 48 * 48 / 2,
+            "covers most of the square"
+        );
+    }
+
+    // Needs this machine's icon themes (Adwaita, AdwaitaLegacy, hicolor and a
+    // Zen Browser Flatpak), so CI skips it. Run with
+    // `cargo test --lib icons -- --ignored` in a session whose XDG_DATA_DIRS
+    // lists the Flatpak exports.
+    #[test]
+    #[ignore = "needs the host's icon themes"]
+    fn host_desktop_icons_resolve() {
+        let t = Instant::now();
+        let r = Resolver::from_env();
+        eprintln!("chain {:?} built in {:?}", r.theme_names(), t.elapsed());
+        let t = Instant::now();
+        assert_eq!(r.find("definitely-not-a-real-app-id-xyz-12345", 48), None);
+        eprintln!("a full miss took {:?}", t.elapsed());
+        for name in [
+            "system-file-manager",
+            "org.gnome.Console",
+            "org.gnome.Nautilus",
+            "org.gnome.Calculator",
+            "app.zen_browser.zen",
+            "application-x-executable",
+        ] {
+            let path = find_icon_path(name, 48);
+            eprintln!("{name} -> {path:?}");
+            assert!(path.is_some(), "{name} resolves");
+            // Decoded in this process: unit tests have no helper.
+            let px = path.as_deref().and_then(|p| render_file(p, 48));
+            assert!(
+                px.is_some_and(|p| p.iter().any(|&b| b != 0)),
+                "{name} renders: {path:?}"
             );
-            assert!(px.iter().any(|&b| b != 0), "icon is not fully transparent");
         }
     }
 }
