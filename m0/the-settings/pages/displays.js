@@ -20,6 +20,7 @@ try {
 }
 
 import { heading, dim } from '../lib/widgets.js';
+import { screenNumber } from '../../the-theme/screen-numbers.js';
 
 const OUTPUTS_BUS = ['org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1'];
 // Matches the COMPOSITOR's revert watchdog (displays::REVERT_TIMEOUT_SECS).
@@ -190,7 +191,7 @@ function buildPanel(ctx) {
                 valign: Gtk.Align.CENTER,
             });
             badge.add_css_class('identify-badge');
-            const num = new Gtk.Label({ label: `${idx + 1}` });
+            const num = new Gtk.Label({ label: `${screenNumber(working, conn)}` });
             num.add_css_class('identify-number');
             badge.append(num);
             const name = new Gtk.Label({ label: displayLabel(working[idx]) });
@@ -294,7 +295,7 @@ function buildPanel(ctx) {
     canvas.set_draw_func((_area, cr) => {
         if (!working) return;
         const { scale, ox, oy } = canvasTransform();
-        const drawRect = (o, i, dx, dy, dim_) => {
+        const drawRect = (o, dx, dy, dim_) => {
             const s = logicalSize(o);
             const x = ox + o.x * scale + dx;
             const y = oy + o.y * scale + dy;
@@ -314,21 +315,21 @@ function buildPanel(ctx) {
             cr.setSourceRGBA(0.95, 0.95, 0.95, 1);
             cr.moveTo(x + w / 2 - 5, y + h / 2 + 5);
             cr.setFontSize(15);
-            cr.showText(`${i + 1}`);
+            cr.showText(`${screenNumber(working, o.name)}`);
         };
-        working.forEach((o, i) => {
+        working.forEach((o) => {
             if (!o.enabled || o.mirror_of) return;
-            drawRect(o, i, 0, 0, false);
+            drawRect(o, 0, 0, false);
         });
         let cascade = 0;
-        working.forEach((o, i) => {
+        working.forEach((o) => {
             if (!o.enabled || !o.mirror_of) return;
             const src = working.find((s) => s.name === o.mirror_of);
             if (!src) return;
             cascade += 8;
             const saved = { x: o.x, y: o.y };
             o.x = src.x; o.y = src.y;
-            drawRect(o, i, cascade, -cascade, true);
+            drawRect(o, cascade, -cascade, true);
             o.x = saved.x; o.y = saved.y;
         });
     });
@@ -367,11 +368,11 @@ function buildPanel(ctx) {
     // --- list + details ---
     const rebuildList = () => {
         clearChildren(list);
-        working.forEach((o, i) => {
+        working.forEach((o) => {
             const rowBtn = new Gtk.Button();
             rowBtn.add_css_class('flat');
             const h = new Gtk.Box({ spacing: 10 });
-            h.append(new Gtk.Label({ label: `${i + 1}`, width_chars: 2 }));
+            h.append(new Gtk.Label({ label: `${screenNumber(working, o.name)}`, width_chars: 2 }));
             const lbl = new Gtk.Label({ label: displayLabel(o), xalign: 0, hexpand: true });
             if (!o.enabled) lbl.add_css_class('dim-label');
             h.append(lbl);
