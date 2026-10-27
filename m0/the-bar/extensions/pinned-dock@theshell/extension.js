@@ -18,6 +18,7 @@ import {
 } from '../../indicators.js';
 import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
+import { touchedNames } from '../../filewatch.js';
 
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
@@ -547,14 +548,25 @@ export function enable(ctx) {
             null
         );
         let debounce = 0;
-        ctx.connect(monitor, 'changed', (_m, f) => {
-            const base = f && f.get_basename();
-            if (base !== 'pins.json' && base !== 'settings.json') return;
-            if (base === 'settings.json') readSettings();
-            if (debounce) GLib.source_remove(debounce);
+        let settingsTouched = false;
+        ctx.connect(monitor, 'changed', (_m, f, other, event) => {
+            // touchedNames also matches a temp file renamed onto pins.json, which
+            // is how the taskbar and GLib.file_set_contents write it.
+            const hit = touchedNames(['pins.json', 'settings.json'], f, other, event);
+            if (!hit.length) return;
+            if (hit.includes('settings.json')) settingsTouched = true;
+            if (debounce) ctx.timeoutRemove(debounce);
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
-                load();
+                const before = JSON.stringify([pins, settings]);
+                if (settingsTouched) readSettings();
+                settingsTouched = false;
+                const next = readPins();
+                // Our own writes come back through this monitor too. Skip the
+                // rebuild when nothing changed, so an open hover list stays open.
+                if (JSON.stringify([next, settings]) === before) return GLib.SOURCE_REMOVE;
+                pins = next;
+                render();
                 return GLib.SOURCE_REMOVE;
             });
         });

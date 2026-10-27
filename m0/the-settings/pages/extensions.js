@@ -11,6 +11,7 @@ import {
     page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
+import { isSafeUuid, pickInstallDirs } from '../../the-bar/install-dirs.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
 const BUILTIN_DIR = GLib.build_filenamev([ROOT, 'the-bar', 'extensions']);
@@ -100,11 +101,8 @@ function deleteRecursive(path) {
 
 // A uuid becomes a DIRECTORY NAME under the user root — reject anything
 // path-like before it can aim an install/delete at a parent directory.
-function safeUuid(uuid) {
-    return typeof uuid === 'string' &&
-        /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(uuid) &&
-        !uuid.includes('..');
-}
+// The bar pairs `.old-*` copies with the same rule (install-dirs.js).
+const safeUuid = isSafeUuid;
 
 function readManifest(dir) {
     try {
@@ -119,7 +117,7 @@ function readManifest(dir) {
 
 // `strict` makes a root that exists but cannot be read throw instead of
 // looking empty. A root that does not exist is empty either way.
-function scanRoot(root, origin, { strict = false } = {}) {
+function scanRoot(root, origin, { strict = false, keepDotNames = false } = {}) {
     const out = [];
     let en = null;
     try {
@@ -138,6 +136,8 @@ function scanRoot(root, origin, { strict = false } = {}) {
                 description: manifest?.description || (manifest ? '' : 'metadata.json is missing or invalid, so the bar skips this extension'),
                 version: manifest?.version || '',
                 broken: !manifest,
+                _dirName: info.get_name(),
+                _manifestUuid: manifest?.uuid ?? null,
             });
         }
     } catch (e) {
@@ -147,7 +147,14 @@ function scanRoot(root, origin, { strict = false } = {}) {
     } finally {
         try { en?.close(null); } catch (e) { /* closed */ }
     }
-    return out;
+    // The same folders the bar loads (the-bar/install-dirs.js): a placeInUserDir
+    // `.old-*` copy shows only when it is the only copy of its uuid, and every other
+    // dot name, `.staging-*` included, never shows. The archive scan keeps them all.
+    const keep = keepDotNames ? null : new Set(pickInstallDirs(
+        out.map((e) => ({ name: e._dirName, uuid: e._manifestUuid }))));
+    return out
+        .filter((e) => !keep || keep.has(e._dirName))
+        .map(({ _dirName, _manifestUuid, ...e }) => e);
 }
 
 // Where each uuid is placed, from the live config (for the "where is it" note).
@@ -484,7 +491,8 @@ async function installZip(zipPath, { expectUuid = null } = {}) {
         }
         let extRoot = staging;
         if (!readManifest(extRoot)) {
-            const entries = scanRoot(staging, 'staging');
+            // Inside the unpacked archive, not an extension root: keep any name.
+            const entries = scanRoot(staging, 'staging', { keepDotNames: true });
             const found = entries.find((e) => !e.broken);
             if (!found) throw new Error('No metadata.json found in the archive.');
             extRoot = found.path;
@@ -564,7 +572,15 @@ async function placeInUserDir(srcRoot, uuid) {
             throw e;
         }
         if (old) {
-            try { deleteRecursive(old); } catch (e) { /* stray .old- is harmless */ }
+            // A stray .old- copy is not harmless: when no real folder of its uuid
+            // is left (an uninstall later), the bar and this page take it as the
+            // install again (the-bar/install-dirs.js) and bring the old version
+            // back. Say so in the log; deleting it by hand is the fix.
+            try {
+                deleteRecursive(old);
+            } catch (e) {
+                logError(e, `the-settings: could not delete the replaced copy ${old}; remove it by hand, or uninstalling ${uuid} later brings it back`);
+            }
         }
     } catch (e) {
         try { deleteRecursive(staging); } catch (e2) { /* best effort */ }
@@ -1037,4 +1053,4 @@ export default {
 // which take the archive path with no UI around it. The shared-library home for
 // all of this comes with the monorepo restructure; until then the page is the
 // library.
-export { listArchive, installZip, readManifest, deleteRecursive };
+export { listArchive, installZip, readManifest, deleteRecursive, scanRoot };

@@ -171,5 +171,30 @@ check "control characters are stripped from human output" 0 \
 printf '{ "uuid": "esc@theshell", "name": "Evil\\nforged-row@theshell  v9", "api-version": 1 }' > "$T/data/theshell/bar/extensions/esc@theshell/metadata.json"
 check "a line feed in a name does not forge a row" 0 \
     "$(gjs -m "$CLI" list | grep -c '^forged-row')"
+# A failure after the registry fetch exits instead of hanging with its message
+# printed (fail() used to call imports.system.exit inside a promise job).
+check "install of a uuid no registry offers exits 1" 1 \
+    "$(timeout 30 gjs -m "$CLI" install nobody-offers@example >/dev/null 2>&1; echo $?)"
+# Leftovers of an interrupted install, judged like the bar does
+# (the-bar/install-dirs.js). A parked .old-* copy next to its real folder is
+# not listed; a lone one is the active copy and can be removed by its uuid; a
+# lone .staging-* copy may be half-copied and is never listed.
+U="$T/data/theshell/bar/extensions"
+mk() { mkdir -p "$U/$1"; printf '{ "uuid": "%s", "name": "Leftover", "version": "%s", "position": "end", "api-version": 1 }' "$2" "$3" > "$U/$1/metadata.json"; echo "export function enable() {}" > "$U/$1/extension.js"; }
+mk dup@example dup@example 2
+mk .old-a1 dup@example 1
+mk .old-b2 parked@example 1
+mk .staging-c3 staged@example 1
+LIST="$(gjs -m "$CLI" list --json)"
+check "a parked copy next to its real folder is not listed" "1 2" \
+    "$(echo "$LIST" | python3 -c 'import json,sys; c=[e for e in json.load(sys.stdin) if e["uuid"]=="dup@example"]; print(len(c), c[0]["version"])')"
+check "a lone parked copy is the active copy" "True .old-b2" \
+    "$(echo "$LIST" | python3 -c 'import json,sys,os; c=[e for e in json.load(sys.stdin) if e["uuid"]=="parked@example"]; print(c[0]["active"], os.path.basename(c[0]["path"]))')"
+check "a lone staging copy is not listed" 0 \
+    "$(echo "$LIST" | python3 -c 'import json,sys; print(sum(1 for e in json.load(sys.stdin) if e["uuid"]=="staged@example"))')"
+check "info calls a staging-only uuid neither installed nor offered (exit 1)" 1 \
+    "$(timeout 30 gjs -m "$CLI" info staged@example >/dev/null 2>&1; echo $?)"
+gjs -m "$CLI" remove parked@example >/dev/null
+check "remove takes a lone parked copy by its uuid" 0 "$([ -e "$U/.old-b2" ] && echo 1 || echo 0)"
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit $fail

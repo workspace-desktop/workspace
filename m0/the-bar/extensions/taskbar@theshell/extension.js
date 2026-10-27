@@ -35,6 +35,7 @@ import {
 } from '../../indicators.js';
 import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
+import { touchedNames } from '../../filewatch.js';
 
 const CORE_IFACE = `
 <node>
@@ -115,11 +116,14 @@ export function enable(ctx) {
             null
         );
         let debounce = 0;
-        ctx.connect(monitor, 'changed', (_m, f) => {
-            if (!f || f.get_basename() !== 'settings.json') return;
-            if (debounce) GLib.source_remove(debounce);
+        ctx.connect(monitor, 'changed', (_m, f, other, event) => {
+            // GLib.file_set_contents lands as a temp file renamed onto
+            // settings.json; touchedNames matches that too.
+            if (!touchedNames(['settings.json'], f, other, event).length) return;
+            if (debounce) ctx.timeoutRemove(debounce);
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
+                const before = JSON.stringify(settings);
                 try {
                     const [ok, bytes] = GLib.file_get_contents(settingsPath);
                     const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
@@ -131,7 +135,8 @@ export function enable(ctx) {
                 } catch (e) {
                     settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
                 }
-                rebuild();
+                // Our own writeSettings comes back here. It already rebuilt.
+                if (JSON.stringify(settings) !== before) rebuild();
                 return GLib.SOURCE_REMOVE;
             });
         });
@@ -168,11 +173,23 @@ export function enable(ctx) {
         GLib.mkdir_with_parents(pinsDir, 0o755);
         const pinsMonitor = Gio.File.new_for_path(pinsDir).monitor_directory(
             Gio.FileMonitorFlags.WATCH_MOVES, null);
-        ctx.connect(pinsMonitor, 'changed', (_m, file) => {
-            if (file && file.get_basename() === 'pins.json') {
+        // Debounced like the settings watcher: a file created in place (an editor,
+        // `echo >`) arrives as CREATED and then CHANGES_DONE_HINT.
+        let pinsDebounce = 0;
+        ctx.connect(pinsMonitor, 'changed', (_m, file, other, event) => {
+            // The taskbar's own writePins and the dock both write pins.json as a
+            // temp file renamed onto it, so the name is in `other`, not `file`.
+            if (!touchedNames(['pins.json'], file, other, event).length) return;
+            if (pinsDebounce) ctx.timeoutRemove(pinsDebounce);
+            pinsDebounce = ctx.timeoutAdd(150, () => {
+                pinsDebounce = 0;
+                const before = [...pinnedIds].sort().join('\n');
                 readPinned();
-                render();
-            }
+                // "Pin <app>" reaches the screen only through here. A reorder in the
+                // dock rewrites the file without changing the pinned set.
+                if ([...pinnedIds].sort().join('\n') !== before) render();
+                return GLib.SOURCE_REMOVE;
+            });
         });
         // Cancel on teardown or every hot reload leaks an inotify watch (Kimi).
         if (ctx.onCleanup) ctx.onCleanup(() => pinsMonitor.cancel());
@@ -394,10 +411,10 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
-    /// Write the pin list without a window where the file is half-written. The dock
-    /// reads this file on every change, and GLib.file_set_contents writes in place: a
-    /// crash or a full disk mid-write leaves truncated JSON, which the dock reads as
-    /// "no pins" and shows an empty dock.
+    /// Write the pin list as a temp file renamed over pins.json, so a reader never
+    /// sees half-written JSON. The dock reads truncated JSON as "no pins" and would
+    /// show an empty dock. The rename reaches the dock's monitor as one RENAMED
+    /// event with pins.json as the new name (see filewatch.js).
     ///
     /// This does NOT make the file safe against two writers. The dock keeps its own
     /// in-memory list and writes it whole, so a reorder there can still land on top of

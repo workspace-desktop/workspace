@@ -28,10 +28,67 @@ import GObject from 'gi://GObject';
 import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
+import { isDotName, pickInstallDirs } from './install-dirs.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
 const DEBOUNCE_MS = 150;
+
+// Live adds skip every dot name: the settings installer works in `.staging-*` and
+// `.old-*` folders, and the real name arrives 150 ms later. Startup discovery and
+// the restore scan use pickInstallDirs (install-dirs.js), which also accepts a
+// parked `.old-*` copy when it is the only copy of its uuid.
+const isInstallTemp = isDotName;
+
+/// The uuid in `dir`'s metadata.json, or null when it is missing or does not
+/// parse. No other validation: _readManifest does that before a load.
+function manifestUuid(dir) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([dir, 'metadata.json']));
+        const m = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+        return typeof m?.uuid === 'string' && m.uuid ? m.uuid : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/// The folders startup discovery loads from `root`: subdirectories with a
+/// metadata.json, in enumeration order, filtered by pickInstallDirs. A missing
+/// root gives an empty list.
+///
+/// Without that filter, a leftover `.old-<uuid>` had the same root rank as the
+/// real folder, so whichever came LAST in filesystem order won: the old code could
+/// end up mounted, and the other copy's enable() still ran first.
+export function extensionDirsIn(root) {
+    let en;
+    try {
+        en = Gio.File.new_for_path(root).enumerate_children(
+            'standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+    } catch (e) {
+        return []; // root missing — fine
+    }
+    const entries = [];
+    try {
+        let info;
+        while ((info = en.next_file(null)) !== null) {
+            if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
+            const name = info.get_name();
+            const manifestPath = GLib.build_filenamev([root, name, 'metadata.json']);
+            if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
+            // Only the uuid, to pair a parked copy with its real folder. A manifest
+            // that does not parse still loads (and fails) under its own name.
+            entries.push({ name, uuid: manifestUuid(GLib.build_filenamev([root, name])) });
+        }
+    } finally {
+        try {
+            en.close(null); // don't leak the dir fd
+        } catch (e) {}
+    }
+    return pickInstallDirs(entries).map((name) => GLib.build_filenamev([root, name]));
+}
 
 // Process-wide fault ledger (Stage 1 extension isolation). Shared across every
 // ExtensionHost in this bar process — a crash takes the whole process down, so
@@ -570,34 +627,12 @@ export class ExtensionHost {
                 return;
             }
         }
-        const dir = Gio.File.new_for_path(root);
-        let en;
-        try {
-            en = dir.enumerate_children(
-                'standard::name,standard::type',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-        } catch (e) {
-            return; // root missing — fine
-        }
-        try {
-            let info;
-            while ((info = en.next_file(null)) !== null) {
-                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-                const subdir = GLib.build_filenamev([root, info.get_name()]);
-                const manifestPath = GLib.build_filenamev([subdir, 'metadata.json']);
-                if (!Gio.File.new_for_path(manifestPath).query_exists(null)) continue;
-                try {
-                    await this._loadExtension(subdir);
-                } catch (e) {
-                    logError(e, `[bar/host] failed to load ${subdir}`);
-                }
-            }
-        } finally {
+        for (const subdir of extensionDirsIn(root)) {
             try {
-                en.close(null); // don't leak the dir fd
-            } catch (e) {}
+                await this._loadExtension(subdir);
+            } catch (e) {
+                logError(e, `[bar/host] failed to load ${subdir}`);
+            }
         }
     }
 
@@ -697,22 +732,83 @@ export class ExtensionHost {
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
 
     async _loadExtension(dir) {
+        // One owner per folder. Every load passes here (discovery, a hot edit or
+        // reconcile, the root settle, a restore, a re-enable), so this is where a
+        // folder that now names another uuid stops belonging to the extension
+        // mounted from it: an in-place uuid edit, or a parked folder that came back
+        // with another extension. The uuid as written counts (manifestUuid), even
+        // if the rest of the manifest fails validation and the load below throws.
+        // While no uuid can be read, the mounted one stays: a broken edit.
+        const onDisk = manifestUuid(dir);
+        if (onDisk !== null) this._retireOtherOwner(dir, onDisk);
+        // The uuid this load works on: _loadExtensionInner reads the same manifest
+        // synchronously before its first await. Read again after a failure, the
+        // folder could name another uuid by then and get blamed for this one.
+        let loadUuid = null;
+        try {
+            loadUuid = this._readManifest(dir).uuid;
+        } catch (e) { /* the inner load throws the same error */ }
         try {
             await this._loadExtensionInner(dir);
         } catch (e) {
+            this._forgetRenamedKnown(dir);
             // A failed load of an extension WITH fault history restores its
             // quarantine: a sibling bar's late discovery failing after the user's
             // re-enable otherwise leaves the editor showing "recovered" with no
             // retry control anywhere (bot review). Fresh extensions (no history)
             // keep the plain throw/log path.
-            try {
-                const uuid = this._readManifest(dir).uuid;
-                if (ledger().reason(uuid)) {
-                    ledger().requarantine(uuid, `load failed: ${e.message ?? e}`);
-                    notifyQuarantined(uuid);
-                }
-            } catch (e2) { /* manifest unreadable: nothing to attribute */ }
+            if (loadUuid && ledger().reason(loadUuid)) {
+                ledger().requarantine(loadUuid, `load failed: ${e.message ?? e}`);
+                notifyQuarantined(loadUuid);
+            }
             throw e;
+        }
+        this._forgetRenamedKnown(dir);
+    }
+
+    /// After a load of `dir`, whatever it did (mounted, returned early: hidden,
+    /// quarantined, outranked, stale; or threw): the load recorded `dir` in
+    /// _knownDirs/_names for the uuid it read before its import, and the folder
+    /// can name another uuid by now. A remembered folder that does not hold its
+    /// uuid any more would have the palette offer an extension that is not
+    /// there, and enabling it would load whatever the folder holds now. So for
+    /// every uuid remembered at `dir` that is not mounted from it and that the
+    /// folder no longer names (a readable, different uuid), drop the entry and
+    /// remember its next trusted copy in another root instead, if there is one.
+    /// When the folder's uuid cannot be read, the extension mounted from it is
+    /// its last-good owner and counts as the uuid it holds: the owner keeps its
+    /// entries, and other uuids remembered there are dropped the same way. With
+    /// nothing mounted from it, the folder keeps its entries, like a broken edit.
+    _forgetRenamedKnown(dir) {
+        let now = manifestUuid(dir);
+        if (now === null) {
+            const owner = this._byDir.get(dir);
+            if (owner === undefined || this._exts.get(owner)?.dir !== dir) return;
+            now = owner;
+        }
+        for (const [u, d] of [...this._knownDirs]) {
+            if (d !== dir || u === now || this._exts.get(u)?.dir === dir) continue;
+            this._knownDirs.delete(u);
+            this._names.delete(u);
+            for (let i = ROOTS.length - 1; i >= 0; i--) {
+                const cand = this._candidateDirFor(u, ROOTS[i]);
+                if (!cand || cand === dir) continue;
+                let m;
+                try {
+                    this._assertTrusted(cand, GLib.build_filenamev([cand, 'extension.js']));
+                    m = this._readManifest(cand);
+                } catch (e) {
+                    continue; // untrusted or invalid: never remembered
+                }
+                this._knownDirs.set(u, cand);
+                this._names.set(u, m.name);
+                if (!m.autoMount) this._optIn.add(u);
+                else this._optIn.delete(u);
+                break;
+            }
+            // No copy left: the opt-in flag came from the manifest that moved on.
+            if (!this._knownDirs.has(u)) this._optIn.delete(u);
+            log(`[bar/host] ${dir} now holds ${now}: no longer offering it as ${u}${this._knownDirs.has(u) ? ` (now ${this._knownDirs.get(u)})` : ''}`);
         }
     }
 
@@ -738,14 +834,16 @@ export class ExtensionHost {
         // Remember the winning dir (highest root rank) for this uuid — even when
         // hidden/unloaded — so the editor palette can offer it and re-enable
         // resolves the right dir.
+        // The opt-in flag follows the same copy. A lower-ranked load that started
+        // while a higher one was still importing must not overwrite it: the higher
+        // copy mounts, and _reconcilePlacement would read the lower manifest's flag.
         const prevKnown = this._knownDirs.get(uuid);
         if (!(prevKnown && prevKnown !== dir && rootRank(prevKnown) > rootRank(dir))) {
             this._knownDirs.set(uuid, dir);
             this._names.set(uuid, manifest.name); // survives teardown for the palette
+            if (!manifest.autoMount) this._optIn.add(uuid);
+            else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
         }
-
-        if (!manifest.autoMount) this._optIn.add(uuid);
-        else this._optIn.delete(uuid); // a manifest flipped back to auto-mount unblocks on reload
 
         // Hidden by an override (enabled:false) — or UNLISTED on an opt-in bar
         // (autoMount:false) or with an opt-in MANIFEST — → never import its code. If
@@ -837,17 +935,58 @@ export class ExtensionHost {
             return;
         }
 
+        // Root precedence again, against what is mounted NOW. `existing` was read
+        // before the import, and another load of this uuid can mount while the import
+        // runs. Example: the settings installer parks the user copy as `.old-*`, the
+        // unload restores the built-in, and the staged user copy lands under the real
+        // name and mounts before the built-in's import resolves. Mounting here would
+        // put the built-in over the newer user copy until a restart.
+        const current = this._exts.get(uuid);
+        if (current && current.dir !== dir && rootRank(current.dir) > rootRank(dir)) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: ${current.dir} outranks it`);
+            return;
+        }
+
+        // The folder as of now, not as of the manifest read before the import:
+        // its metadata.json can name another uuid by now (an edit, a replace), and
+        // another load can have mounted from it meanwhile. A folder that names
+        // another uuid makes this load stale, whoever owns the folder or not:
+        // drop the fresh instance and touch nothing (the load for that uuid, or
+        // the next event, settles the folder). While the folder still names this
+        // uuid, this uuid takes it and any other owner leaves first. While no uuid
+        // can be read, another uuid that owns the folder is its last-good owner:
+        // drop this load and keep that owner, its monitor and its remembered
+        // entries; its folder monitor reloads whichever uuid the folder names once
+        // metadata.json is readable again.
+        const nowOnDisk = manifestUuid(dir);
+        if (nowOnDisk !== null && nowOnDisk !== uuid) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: the folder now names ${nowOnDisk}`);
+            return;
+        }
+        const owner = this._byDir.get(dir);
+        if (nowOnDisk === null && owner !== undefined && owner !== uuid) {
+            ctx._dispose();
+            log(`[bar/ext] discarding in-flight load of ${uuid} from ${dir}: its metadata.json has no uuid to read and ${owner} owns it`);
+            return;
+        }
+        this._retireOtherOwner(dir, uuid);
+
         // New instance built clean — NOW retire the old + mount the new. Reuse the dir
         // monitor ONLY for a same-dir reload; an override from a different dir (USER
-        // replacing BUILTIN) must cancel the old monitor and watch the new dir.
-        const sameDir = existing?.dir === dir;
-        if (this._exts.has(uuid)) this._teardown(uuid, /*keepMonitor=*/ sameDir);
+        // replacing BUILTIN) must cancel the old monitor and watch the new dir. Both
+        // decisions use `current`: a stale `existing` could keep the other dir's
+        // monitor running and hand this entry a monitor that was already cancelled.
+        const sameDir = current?.dir === dir;
+        if (current) this._teardown(uuid, /*keepMonitor=*/ sameDir);
         // Mount at the placement override (or the manifest default) — so a reload/hot-save always
         // re-applies the override with no separate re-apply step.
         const slot = this._desiredSlot(uuid, manifest);
         const order = this._desiredOrder(uuid, manifest);
         this._mountInSlot(slot, order, widget);
-        const monitor = sameDir ? existing.monitor : this._watchExtensionDir(dir, uuid);
+        // A parked folder's entry has no monitor any more (_parkLoaded): watch again.
+        const monitor = sameDir && current.monitor ? current.monitor : this._watchExtensionDir(dir, uuid);
         this._exts.set(uuid, {
             dir,
             root: rootOf(dir) ?? BUILTIN_DIR,
@@ -865,7 +1004,7 @@ export class ExtensionHost {
             _settingsKey: JSON.stringify(this._placement.get(uuid)?.settings ?? {}),
         });
         this._byDir.set(dir, uuid);
-        log(`[bar/host] ${existing ? 'reloaded' : 'loaded'} ${uuid}`);
+        log(`[bar/host] ${current ? 'reloaded' : 'loaded'} ${uuid}`);
         this._notifyContentChanged();
     }
 
@@ -1247,7 +1386,8 @@ export class ExtensionHost {
         if (e.debounce) GLib.source_remove(e.debounce);
         if (!keepMonitor && e.monitor) e.monitor.cancel();
         this._exts.delete(uuid);
-        this._byDir.delete(e.dir);
+        // Only our own mapping: another uuid that owns the folder now keeps its.
+        if (this._byDir.get(e.dir) === uuid) this._byDir.delete(e.dir);
         this._notifyContentChanged();
     }
 
@@ -1351,6 +1491,13 @@ export class ExtensionHost {
                 timeouts.add(id);
                 return id;
             },
+            // Cancel a pending timeoutAdd/timeoutAddSeconds source early (a debounce
+            // restarting). A plain GLib.source_remove leaves the id in `timeouts`,
+            // and _dispose would later remove whatever source got that id next.
+            // Ids this ctx did not hand out, or that already fired, are ignored.
+            timeoutRemove: (id) => {
+                if (id && timeouts.delete(id)) GLib.source_remove(id);
+            },
             // Launching. Every app an extension starts goes through these, never
             // Gio.AppInfo.launch() / launch_default_for_uri(): the bar runs with
             // gtk4-layer-shell preloaded (fatal to GTK2/3 apps that inherit it), a
@@ -1453,9 +1600,38 @@ export class ExtensionHost {
         } catch (e) {
             return; // root may not exist; that's fine
         }
-        monitor.connect('changed', (_m, file, _other, event) => {
+        monitor.connect('changed', (_m, file, other, event) => {
             const E = Gio.FileMonitorEvent;
             const dir = file.get_path();
+            // With WATCH_MOVES a rename inside the root is ONE event: `file` is the
+            // old name, `other` the new. The settings installer replaces an
+            // extension in two renames: the live folder to `.old-*`, then its
+            // `.staging-*` copy onto the extension's name.
+            //
+            // A loaded folder renamed to a dot name is parked, not gone: keep it
+            // mounted and settle it in the same debounce as the add. If the name
+            // is back by then, the load builds the new instance before it retires
+            // the old one, so the item never disappears and no built-in flashes
+            // in. Only if it is still gone does the debounce unload it.
+            //
+            // Any other rename is the old name leaving and the new name arriving.
+            // _scheduleRootAdd skips dot names, so `.staging-*` and `.old-*` never
+            // load live. That includes a lone `.old-*` copy that is mounted itself
+            // (from startup or a restore): it cannot be parked, because the settle
+            // never runs for a dot name, so its rename is a plain removal and the
+            // restore picks what counts now.
+            if (event === E.RENAMED) {
+                const to = other && other.get_path();
+                if (to && isInstallTemp(GLib.path_get_basename(to)) && this._byDir.has(dir)
+                    && !isInstallTemp(GLib.path_get_basename(dir))) {
+                    this._parkLoaded(dir);
+                    this._scheduleRootAdd(dir);
+                    return;
+                }
+                this._unloadByDir(dir);
+                if (to) this._scheduleRootAdd(to);
+                return;
+            }
             if (event === E.CREATED || event === E.MOVED_IN) {
                 // A whole extension dir appeared — debounce (its files may not be there yet).
                 this._scheduleRootAdd(dir);
@@ -1654,25 +1830,95 @@ export class ExtensionHost {
 
     // A new dir appeared in a root: wait for its files to settle, then load it. Dedupe
     // per dir (a burst of CREATE events must not arm several loads of the same dir).
+    // Dot names are skipped: the settings installer fills `.staging-*` and parks the
+    // replaced copy as `.old-*`, and loading either ran code from a folder that was
+    // about to move or be deleted.
+    //
+    // The same debounce settles a parked folder (see _watchRoot): when it fires and
+    // nothing is at `dir` any more but an extension is still loaded from it, that
+    // extension really left.
     _scheduleRootAdd(dir) {
+        if (isInstallTemp(GLib.path_get_basename(dir))) return;
         const prev = this._pendingRootAdds.get(dir);
         if (prev) GLib.source_remove(prev);
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEBOUNCE_MS, () => {
             this._pendingRootAdds.delete(dir);
-            const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
-            if (Gio.File.new_for_path(manifestPath).query_exists(null)) {
-                this._loadExtension(dir).catch((err) =>
-                    logError(err, `[bar/host] failed to load new ${dir}`)
-                );
+            const parked = this._byDir.get(dir);
+            // Gone means no directory at the name: nothing there, a regular file, or
+            // a symlink that does not lead to a directory. IS_DIR follows symlinks,
+            // as discovery's enumeration does; the load below still runs the trust
+            // gate on whatever the name resolves to.
+            if (!GLib.file_test(dir, GLib.FileTest.IS_DIR)) {
+                // Whether or not an instance is still mounted from it (a hide during
+                // the debounce tears it down early), the folder is gone: drop what
+                // names it, or the editor palette keeps offering a missing folder.
+                this._unloadByDir(dir);
+                return GLib.SOURCE_REMOVE;
             }
+            const manifestPath = GLib.build_filenamev([dir, 'metadata.json']);
+            if (!Gio.File.new_for_path(manifestPath).query_exists(null)) {
+                // The folder is back without a manifest yet (a copy in progress, a
+                // staging folder without one, a hand edit). Like a broken manifest
+                // below: keep the last-good instance and watch the folder, so the
+                // manifest's arrival reloads it. A new folder without one waits for
+                // its own events.
+                if (parked) {
+                    log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no metadata.json yet`);
+                    this._rewatchParked(dir);
+                }
+                return GLib.SOURCE_REMOVE;
+            }
+            // If the name now holds a different extension, _loadExtension retires
+            // the parked one first (see there). A manifest without a uuid to read
+            // (bad JSON, none given) is a broken edit: the last-good instance
+            // stays mounted, the load rejects the copy, and _rewatchParked
+            // watches the folder again, so fixing metadata.json reloads it like
+            // any hot edit.
+            if (parked && manifestUuid(dir) === null) {
+                log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no uuid to read in metadata.json`);
+            }
+            this._loadExtension(dir)
+                .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
+                .finally(() => this._rewatchParked(dir));
             return GLib.SOURCE_REMOVE;
         });
         this._pendingRootAdds.set(dir, id);
     }
 
+    /// A loaded folder was renamed to a dot name. Its dir monitor followed the
+    /// folder to the new name, and a pending reconcile would find no extension.js
+    /// at the old path and unload it. Stop both; the root debounce settles it.
+    _parkLoaded(dir) {
+        const e = this._exts.get(this._byDir.get(dir));
+        if (!e) return;
+        if (e.debounce) {
+            GLib.source_remove(e.debounce);
+            e.debounce = 0;
+        }
+        if (e.monitor) {
+            e.monitor.cancel();
+            e.monitor = null;
+        }
+    }
+
+    /// After a parked folder's settle: when the load kept the old instance (the
+    /// new copy failed its trust check, its manifest or enable()), watch the folder
+    /// at its name again so a fix there still hot-reloads.
+    _rewatchParked(dir) {
+        const uuid = this._byDir.get(dir);
+        const e = uuid && this._exts.get(uuid);
+        if (this._disposed || !e || e.monitor || !GLib.file_test(dir, GLib.FileTest.IS_DIR)) return;
+        e.monitor = this._watchExtensionDir(dir, uuid);
+    }
+
     // Decide add/reload/remove from "does the entry file exist NOW?" — robust to
     // whichever raw event fired.
     _reconcile(uuid, dir) {
+        // An event from a folder this uuid is no longer mounted from (it moved to
+        // another folder, or another uuid took this one): not ours to act on. The
+        // folder's real owner has its own monitor.
+        const mounted = this._exts.get(uuid);
+        if (mounted && mounted.dir !== dir) return;
         const jsPath = GLib.build_filenamev([dir, 'extension.js']);
         if (!Gio.File.new_for_path(jsPath).query_exists(null)) {
             this._teardown(uuid, /*keepMonitor=*/ false);
@@ -1698,6 +1944,27 @@ export class ExtensionHost {
             (d) => typeof d === 'string' && (d === root || d.startsWith(prefix))
         );
         for (const dir of new Set(dirs)) this._unloadByDir(dir);
+    }
+
+    /// `dir` now holds `keepUuid`. If another uuid is mounted from it, that one
+    /// leaves like a removed folder: teardown (which cancels its folder monitor),
+    /// its _knownDirs and _names entries for `dir`, and the restore of its next
+    /// copy from another root. `keepUuid`'s own entries stay, so the load that
+    /// follows keeps what it recorded. Returns whether an owner was retired.
+    _retireOtherOwner(dir, keepUuid) {
+        const owner = this._byDir.get(dir);
+        if (owner === undefined || owner === keepUuid) return false;
+        log(`[bar/host] ${dir} now holds ${keepUuid}, not ${owner}: unloading ${owner}`);
+        if (this._exts.get(owner)?.dir === dir) this._teardown(owner, /*keepMonitor=*/ false);
+        else this._byDir.delete(dir); // a mapping with no matching entry
+        for (const [u, d] of this._knownDirs) {
+            if (d === dir && u !== keepUuid) {
+                this._knownDirs.delete(u);
+                this._names.delete(u);
+            }
+        }
+        this._restoreBuiltin(owner, dir).catch((e) => logError(e, `[bar/host] restore of ${owner} failed`));
+        return true;
     }
 
     _unloadByDir(dir) {
@@ -1757,19 +2024,14 @@ export class ExtensionHost {
         };
         const direct = check(GLib.build_filenamev([root, uuid]));
         if (direct) return direct;
-        let en = null;
+        // The same folders startup discovery would load, so a parked `.old-*` copy
+        // counts here only when it is the only copy of its uuid in this root.
         try {
-            en = Gio.File.new_for_path(root).enumerate_children(
-                'standard::name,standard::type', Gio.FileQueryInfoFlags.NONE, null);
-            let info;
-            while ((info = en.next_file(null))) {
-                if (info.get_file_type() !== Gio.FileType.DIRECTORY) continue;
-                const hit = check(GLib.build_filenamev([root, info.get_name()]));
+            for (const d of extensionDirsIn(root)) {
+                const hit = check(d);
                 if (hit) return hit;
             }
-        } catch (e) { /* absent root */ } finally {
-            try { en?.close(null); } catch (e) { /* closed */ }
-        }
+        } catch (e) { /* unreadable root */ }
         return null;
     }
 }
