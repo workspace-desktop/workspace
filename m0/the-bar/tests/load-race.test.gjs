@@ -666,8 +666,38 @@ export function enable(ctx) {
         `with the manifest unreadable, A's late import does not evict B (owners ${JSON.stringify(ownersOf(sfDir))})`);
     check(fsbMonitor && host._exts.get(FSB)?.monitor === fsbMonitor && !fsbMonitor.is_cancelled(), 'B keeps its folder monitor');
     check(host._knownDirs.get(FSB) === sfDir && host._names.has(FSB), `B stays remembered (${host._knownDirs.get(FSB)})`);
+    check(host._knownDirs.get(SLA) !== sfDir && !host._names.has(SLA)
+        && !host.listExtensions().some((e) => e.uuid === SLA),
+        `A is no longer offered at B's folder (A remembered at ${host._knownDirs.get(SLA)})`);
     check(JSON.stringify(visible('SLOW-A', 'FAST-B')) === '["FAST-B"]', `only B's widget shows (widgets ${JSON.stringify(visible('SLOW-A', 'FAST-B'))})`);
     invariants('18b manifest unreadable');
+
+    // 18c. Like 18b, but metadata.json goes unreadable while B's own import runs,
+    //      so B mounts and finishes its load with no uuid to read. A's load had
+    //      remembered the folder before its import. Once A's late load is
+    //      dropped, B is the folder's last-good owner and counts as the uuid it
+    //      holds: A must not stay remembered or offered at B's folder.
+    const SLA2 = 'slow2-a@test';
+    const FSB2 = 'fast2-b@test';
+    const sf2Dir = `${extraRoot}/slow-fast2`;
+    writeExt(sf2Dir, 'SLOW2-A', 700, { uuid: SLA2 });
+    const slowA2 = host._loadExtension(sf2Dir);
+    await wait(100); // A's import has read its extension.js by now
+    writeExt(sf2Dir, 'FAST2-B', 200, { uuid: FSB2 });
+    const fastB2 = host._loadExtension(sf2Dir);
+    await wait(50); // B's import is running
+    GLib.file_set_contents(`${sf2Dir}/metadata.json`, '{ "uuid": \n');
+    await fastB2;
+    check(JSON.stringify(ownersOf(sf2Dir)) === JSON.stringify([FSB2]), `B mounted (owners ${JSON.stringify(ownersOf(sf2Dir))})`);
+    invariants('18c B mounted, manifest unreadable');
+    await slowA2;
+    check(JSON.stringify(ownersOf(sf2Dir)) === JSON.stringify([FSB2]) && !host._exts.has(SLA2),
+        `A's late import is dropped (owners ${JSON.stringify(ownersOf(sf2Dir))})`);
+    check(host._knownDirs.get(SLA2) !== sf2Dir && !host._names.has(SLA2)
+        && !host.listExtensions().some((e) => e.uuid === SLA2),
+        `A is no longer offered at B's folder (A remembered at ${host._knownDirs.get(SLA2)})`);
+    check(host._knownDirs.get(FSB2) === sf2Dir && host._names.has(FSB2), `B keeps its entries (${host._knownDirs.get(FSB2)})`);
+    invariants('18c A dropped');
 
     //     A folder event for a uuid that is mounted from another folder is not
     //     that uuid's to act on: a reconcile for B from a folder without its

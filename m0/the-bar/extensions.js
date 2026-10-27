@@ -775,10 +775,17 @@ export class ExtensionHost {
     /// every uuid remembered at `dir` that is not mounted from it and that the
     /// folder no longer names (a readable, different uuid), drop the entry and
     /// remember its next trusted copy in another root instead, if there is one.
-    /// A folder whose uuid cannot be read keeps its entries, like a broken edit.
+    /// When the folder's uuid cannot be read, the extension mounted from it is
+    /// its last-good owner and counts as the uuid it holds: the owner keeps its
+    /// entries, and other uuids remembered there are dropped the same way. With
+    /// nothing mounted from it, the folder keeps its entries, like a broken edit.
     _forgetRenamedKnown(dir) {
-        const now = manifestUuid(dir);
-        if (now === null) return;
+        let now = manifestUuid(dir);
+        if (now === null) {
+            const owner = this._byDir.get(dir);
+            if (owner === undefined || this._exts.get(owner)?.dir !== dir) return;
+            now = owner;
+        }
         for (const [u, d] of [...this._knownDirs]) {
             if (d !== dir || u === now || this._exts.get(u)?.dir === dir) continue;
             this._knownDirs.delete(u);
