@@ -624,21 +624,39 @@ unsafe fn mark_listed_fds() -> bool {
         }
         // u64 for the 8-byte alignment of struct linux_dirent64.
         let mut buf = [0u64; 512];
+        let size = std::mem::size_of_val(&buf);
         let complete = loop {
             let n = libc::syscall(
                 libc::SYS_getdents64,
                 dir as libc::c_long,
                 buf.as_mut_ptr(),
-                std::mem::size_of_val(&buf),
+                size,
             );
-            if n <= 0 {
-                break n == 0;
+            if n < 0 {
+                // errno through its thread-local slot: no allocation, no lock.
+                if *libc::__errno_location() == libc::EINTR {
+                    continue;
+                }
+                break false;
+            }
+            if n == 0 {
+                break true;
+            }
+            // More than the buffer holds is no answer a kernel gives; the
+            // fd-number walk covers it.
+            if n as u64 > size as u64 {
+                break false;
             }
             let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize);
-            for fd in DirentFds(bytes) {
+            let whole = walk_dirents(bytes, |fd| {
                 if fd >= 3 && fd != dir {
                     mark_cloexec(fd);
                 }
+            });
+            // A malformed record leaves the rest of the buffer unread: report
+            // the walk incomplete, so the caller marks every fd number.
+            if !whole {
+                break false;
             }
         };
         libc::close(dir);
@@ -646,31 +664,31 @@ unsafe fn mark_listed_fds() -> bool {
     }
 }
 
-/// The fd numbers in a buffer of `linux_dirent64` records. Entries that are
-/// no number (`.` and `..`) are skipped; a malformed record ends the walk.
-struct DirentFds<'a>(&'a [u8]);
-
-impl Iterator for DirentFds<'_> {
-    type Item = libc::c_int;
-
-    fn next(&mut self) -> Option<libc::c_int> {
-        // d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1), d_name.
-        const NAME: usize = 19;
-        loop {
-            let reclen = match self.0.get(16..18) {
-                Some(&[lo, hi]) => u16::from_ne_bytes([lo, hi]) as usize,
-                _ => return None,
-            };
-            let (record, rest) = (self.0.get(..reclen)?, self.0.get(reclen..)?);
-            if reclen <= NAME {
-                return None;
-            }
-            self.0 = rest;
-            if let Some(fd) = parse_fd(record.get(NAME..)?) {
-                return Some(fd);
-            }
+/// Call `each` with the fd number of every `linux_dirent64` record in
+/// `bytes`; entries that are no number (`.` and `..`) are skipped. Returns
+/// whether the records fill `bytes` exactly. The lengths are not trusted: a
+/// `d_reclen` of zero, with no room for a name, or past the end stops the
+/// walk and returns false.
+fn walk_dirents(mut bytes: &[u8], mut each: impl FnMut(libc::c_int)) -> bool {
+    // d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1), d_name.
+    const NAME: usize = 19;
+    while !bytes.is_empty() {
+        let reclen = match bytes.get(16..18) {
+            Some(&[lo, hi]) => u16::from_ne_bytes([lo, hi]) as usize,
+            _ => return false,
+        };
+        if reclen <= NAME {
+            return false;
         }
+        let (Some(record), Some(rest)) = (bytes.get(..reclen), bytes.get(reclen..)) else {
+            return false;
+        };
+        if let Some(fd) = record.get(NAME..).and_then(parse_fd) {
+            each(fd);
+        }
+        bytes = rest;
     }
+    true
 }
 
 /// The fd number a /proc/self/fd entry names: decimal digits up to the NUL.
@@ -821,16 +839,32 @@ mod tests {
             rec[19..19 + name.len()].copy_from_slice(name);
             buf.extend_from_slice(&rec);
         }
-        assert_eq!(DirentFds(&buf).collect::<Vec<_>>(), [42]);
+        let walk = |bytes: &[u8]| {
+            let mut fds = Vec::new();
+            let whole = walk_dirents(bytes, |fd| fds.push(fd));
+            (fds, whole)
+        };
+        assert_eq!(walk(&buf), (vec![42], true));
+        assert_eq!(walk(&[]), (vec![], true), "an empty buffer is a complete walk");
+        // A record whose length runs past the end: incomplete.
         let mut cut = buf.clone();
         let mut rec = vec![0u8; 24];
         rec[16..18].copy_from_slice(&32u16.to_ne_bytes());
         rec[19..22].copy_from_slice(b"7\0\0");
         cut.extend_from_slice(&rec);
-        assert_eq!(DirentFds(&cut).collect::<Vec<_>>(), [42], "a record cut short ends the walk");
-        let mut zero = vec![0u8; 24];
-        zero[16..18].copy_from_slice(&0u16.to_ne_bytes());
-        assert_eq!(DirentFds(&zero).count(), 0, "a zero length ends the walk");
+        assert_eq!(walk(&cut), (vec![42], false), "a record cut short ends the walk incomplete");
+        // A zero length, and one with no room for a name: incomplete, and the
+        // records after them are not read.
+        for reclen in [0u16, 19] {
+            let mut bad = vec![0u8; 24];
+            bad[16..18].copy_from_slice(&reclen.to_ne_bytes());
+            bad.extend_from_slice(&buf);
+            assert_eq!(walk(&bad), (vec![], false), "d_reclen {reclen}");
+        }
+        // Fewer than a header's bytes left over: incomplete.
+        let mut tail = buf.clone();
+        tail.extend_from_slice(&[0u8; 10]);
+        assert_eq!(walk(&tail), (vec![42], false), "bytes left after the last record");
     }
 
     #[test]
