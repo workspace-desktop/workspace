@@ -273,6 +273,18 @@ fn the_helper_inherits_nothing_and_is_confined() {
     assert_eq!(limit("Max cpu time"), ["2", "3"]);
     assert_eq!(limit("Max core file size"), ["0", "0"]);
     assert_eq!(limit("Max open files"), ["16", "16"]);
+    // The helper raised its own OOM score before it turned non-dumpable. The
+    // file stays readable (mode 0644) for a non-dumpable process.
+    let oom_path = format!("/proc/{pid}/oom_score_adj");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let score = std::fs::read_to_string(&oom_path).unwrap();
+        if score.trim() == "1000" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "oom_score_adj stayed {}", score.trim());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // Ends at once on a malformed request, with the failure byte.
     child
         .stdin

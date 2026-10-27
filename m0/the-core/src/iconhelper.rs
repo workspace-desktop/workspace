@@ -9,7 +9,8 @@
 //! caps, then runs the Core's own executable again with [`HELPER_ARG`]. That
 //! helper reads a small header and the bytes on stdin, decodes them, writes
 //! exactly `px * px * 4` premultiplied RGBA bytes (or one [`FAILED`] byte) on
-//! stdout and exits. It opens no files and inherits no fds beyond 0 to 2.
+//! stdout and exits. It opens no file but its own oom_score_adj and inherits
+//! no fds beyond 0 to 2.
 //!
 //! The Core confines the helper before exec: an address space, CPU time and
 //! file limit, no core dumps, no new privileges, killed when its parent thread
@@ -175,6 +176,16 @@ pub fn is_helper_invocation() -> bool {
 /// The helper's main: decode one icon from stdin to stdout. Returns the exit
 /// code.
 pub fn helper_main() -> i32 {
+    // The first process the kernel kills under memory pressure: the Core's
+    // OOMScoreAdjust=-600 is inherited, and a helper is the cheapest process
+    // to lose. Raising one's own score needs no privilege. This comes before
+    // PR_SET_DUMPABLE: a non-dumpable process's /proc/self files belong to
+    // root, and it can no longer open this one for writing. Best effort: a
+    // failure leaves the inherited score.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/oom_score_adj")
+        .and_then(|mut f| f.write_all(b"1000"));
     // Not dumpable: a decoder crash starts no core dump handler at all
     // (RLIMIT_CORE 0 alone still makes the kernel run systemd-coredump, which
     // logs every crash). exec resets this flag, so the helper sets it itself.
