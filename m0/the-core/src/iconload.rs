@@ -17,6 +17,7 @@
 //! backoff, a few times at most, and then the last answer stays.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,9 @@ const RETRY_CAP: usize = 256;
 /// A retry record nobody acted on for this long belongs to a key no longer on
 /// screen, and goes when the table is full.
 const RETRY_FORGET: Duration = Duration::from_secs(300);
+
+/// Fallback rasters the worker keeps, one per edge length.
+const FALLBACK_RASTERS: usize = 4;
 
 /// Largest buffer scale an icon is rendered for. A 48 px icon at scale 3 is
 /// 144 px square, 81 KiB.
@@ -284,28 +288,62 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
 /// a helper process, so a hostile one costs a helper, not the Core. A panic in
 /// what still runs here (the theme lookup, the built-in icon) is caught, so the
 /// worker thread survives it and the icon counts as missing.
-fn rasterise(key: &IconKey) -> IconReply {
+fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
     use crate::iconhelper::Decoded;
     let size = key.px();
-    let (pixels, transient) = std::panic::catch_unwind(|| {
-        let mut transient = false;
-        for name in [key.name.as_str(), FALLBACK_ICON] {
-            match crate::icons::render_app_icon(name, size) {
-                Decoded::Pixels(p) => return (Some(p), transient),
-                Decoded::Failed => {}
-                Decoded::Transient => transient = true,
-            }
-            if !key.fallback {
-                return (None, transient);
-            }
+    let (pixels, transient) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let transient = match crate::icons::render_app_icon(&key.name, size) {
+            Decoded::Pixels(p) => return (Some(p), false),
+            Decoded::Failed => false,
+            Decoded::Transient => true,
+        };
+        if !key.fallback {
+            return (None, transient);
         }
-        (crate::icons::render_builtin_icon(size), transient)
-    })
+        let (pixels, fallback_transient) = fallbacks.get(size);
+        (pixels, transient || fallback_transient)
+    }))
     .unwrap_or_else(|_| {
         tracing::warn!(icon = %key.name, "icon worker: the decoder panicked; showing no icon");
         (None, false)
     });
     IconReply { key: key.clone(), pixels, transient }
+}
+
+/// The fallback icon's raster per edge length, so a name with no icon does not
+/// draw it again. Each entry holds the theme file it was drawn for (`None`:
+/// the theme has none, so the built-in icon), so a theme change is picked up.
+/// Lives on the worker thread.
+#[derive(Default)]
+struct FallbackRasters(Vec<(u16, Option<PathBuf>, Vec<u8>)>);
+
+impl FallbackRasters {
+    /// The theme's fallback icon at `px`, else the built-in one, and whether a
+    /// helper failure that may pass made it the built-in one. Only answers
+    /// without such a failure are kept.
+    fn get(&mut self, px: u16) -> (Option<Vec<u8>>, bool) {
+        use crate::iconhelper::Decoded;
+        let path = crate::icons::find_icon_path(FALLBACK_ICON, px);
+        if let Some((_, _, pixels)) = self.0.iter().find(|(s, p, _)| *s == px && *p == path) {
+            return (Some(pixels.clone()), false);
+        }
+        let themed = match &path {
+            Some(file) => crate::icons::render_icon_file(file, px),
+            None => Decoded::Failed,
+        };
+        let transient = themed == Decoded::Transient;
+        let Some(pixels) = themed.pixels().or_else(|| crate::icons::render_builtin_icon(px)) else {
+            return (None, transient);
+        };
+        if !transient {
+            self.0.retain(|(s, _, _)| *s != px);
+            if self.0.len() >= FALLBACK_RASTERS {
+                self.0.remove(0);
+            }
+            self.0.push((px, path, pixels.clone()));
+        }
+        (Some(pixels), transient)
+    }
 }
 
 /// The worker thread and its two channels, started on the first request.
@@ -382,8 +420,9 @@ impl IconWorker {
             .spawn(move || {
                 // Blocks in recv while idle: no wakeups. Ends when the compositor
                 // drops the request sender or the reply channel.
+                let mut fallbacks = FallbackRasters::default();
                 while let Ok(key) = req_rx.recv() {
-                    if reply_tx.send(rasterise(&key)).is_err() {
+                    if reply_tx.send(rasterise(&key, &mut fallbacks)).is_err() {
                         break;
                     }
                 }
@@ -482,22 +521,41 @@ mod tests {
     fn a_name_no_theme_has_still_gets_an_icon() {
         // Whatever the host's themes hold, the fallback or the built-in icon
         // answers, so the tile is never empty.
+        let mut fallbacks = FallbackRasters::default();
         let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 48, 1.0);
-        let reply = rasterise(&k);
+        let reply = rasterise(&k, &mut fallbacks);
         assert!(!reply.transient);
         let px = reply.pixels.expect("an icon");
         assert_eq!(px.len(), 48 * 48 * 4);
-        assert!(buffer_for(&k, Some(px)).is_some());
+        assert!(buffer_for(&k, Some(px.clone())).is_some());
         let bad = IconKey::new("/etc/passwd", 48, 2.0);
-        let px = rasterise(&bad).pixels.expect("a path name gets the fallback too");
-        assert_eq!(px.len(), 96 * 96 * 4);
+        let px2 = rasterise(&bad, &mut fallbacks).pixels.expect("a path name gets the fallback too");
+        assert_eq!(px2.len(), 96 * 96 * 4);
+        // The fallback is drawn once per edge length and then reused.
+        assert_eq!(fallbacks.0.len(), 2);
+        let again = rasterise(&IconKey::new("another-name-with-no-icon-xyz", 48, 1.0), &mut fallbacks);
+        assert_eq!(again.pixels.as_ref(), Some(&px));
+        assert_eq!(fallbacks.0.len(), 2);
+    }
+
+    #[test]
+    fn the_fallback_rasters_are_bounded() {
+        let mut fallbacks = FallbackRasters::default();
+        for px in 1..=10 {
+            assert!(fallbacks.get(px).0.is_some());
+        }
+        assert_eq!(fallbacks.0.len(), FALLBACK_RASTERS);
+        assert!(fallbacks.0.iter().any(|(s, _, _)| *s == 10), "the newest stays");
     }
 
     #[test]
     fn without_the_fallback_a_name_with_no_icon_gets_none() {
+        let mut fallbacks = FallbackRasters::default();
         let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 24, 1.0).without_fallback();
-        assert!(rasterise(&k).pixels.is_none());
-        assert!(rasterise(&IconKey::new("/etc/passwd", 24, 1.0).without_fallback()).pixels.is_none());
+        assert!(rasterise(&k, &mut fallbacks).pixels.is_none());
+        let path = IconKey::new("/etc/passwd", 24, 1.0).without_fallback();
+        assert!(rasterise(&path, &mut fallbacks).pixels.is_none());
+        assert!(fallbacks.0.is_empty(), "no fallback drawn for keys without one");
     }
 
     fn transient(key: &IconKey, pixels: Option<Vec<u8>>) -> IconReply {
