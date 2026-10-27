@@ -36,7 +36,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -66,9 +66,9 @@ const HELPER_CPU_SECONDS: (u64, u64) = (2, 3);
 /// The helper's file descriptor limit: stdin, stdout, stderr and the dynamic
 /// loader's opens during exec.
 const HELPER_FILES: u64 = 16;
-/// Fds the fd-by-fd fallback walks above the highest one open when the Core
-/// scanned its table, for fds other threads open before the fork.
-const FD_SCAN_MARGIN: libc::c_int = 64;
+/// The highest fd number the walk without /proc reaches: the kernel's
+/// default nr_open.
+const MAX_FD_WALK: libc::c_int = 1 << 20;
 
 #[cfg(target_env = "gnu")]
 type Resource = libc::__rlimit_resource_t;
@@ -479,20 +479,68 @@ pub fn spawn_helper(exe: &Path) -> std::io::Result<Child> {
 struct Confinement {
     parent: libc::pid_t,
     limits: [(Resource, libc::rlimit); 4],
-    /// Where the fd-by-fd CLOEXEC fallback stops. `None` on kernels with
-    /// `CLOSE_RANGE_CLOEXEC`, which need no fallback.
-    fd_loop_end: Option<libc::c_int>,
+    /// How the child marks its fds above 2. Tests force the fallbacks.
+    fd_walk: FdWalk,
+    /// Where the walk without /proc stops: the inherited RLIMIT_NOFILE hard
+    /// limit, at most [`MAX_FD_WALK`].
+    fd_walk_end: libc::c_int,
 }
 
 impl Confinement {
     fn here() -> Self {
+        let mut nofile = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit into a valid rlimit.
+        let fd_walk_end = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile) } == 0 {
+            nofile.rlim_max.min(MAX_FD_WALK as u64) as libc::c_int
+        } else {
+            MAX_FD_WALK
+        };
         Self {
             parent: std::process::id() as libc::pid_t,
             limits: helper_limits(),
-            fd_loop_end: (FORCE_FD_LOOP.load(Ordering::Relaxed) || !cloexec_range_works())
-                .then(fd_loop_end),
+            fd_walk: FdWalk::from_byte(FORCE_FD_WALK.load(Ordering::Relaxed)),
+            fd_walk_end,
         }
     }
+}
+
+/// How the child sets FD_CLOEXEC on every fd above 2. Each way falls back to
+/// the next when it fails.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FdWalk {
+    /// `close_range` with `CLOSE_RANGE_CLOEXEC`: Linux 5.11 and later, unless
+    /// a seccomp filter refuses it.
+    Range = 0,
+    /// Each fd /proc/self/fd lists.
+    Proc = 1,
+    /// Every fd number below the RLIMIT_NOFILE hard limit: complete without
+    /// /proc, but about 200 ms for 2^20 numbers.
+    Limit = 2,
+}
+
+impl FdWalk {
+    fn from_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Proc,
+            2 => Self::Limit,
+            _ => Self::Range,
+        }
+    }
+}
+
+/// Tests: the first way later spawns in this process try.
+static FORCE_FD_WALK: AtomicU8 = AtomicU8::new(FdWalk::Range as u8);
+
+/// Make every later spawn in this process start at `walk`, as on a kernel
+/// without `CLOSE_RANGE_CLOEXEC` or without /proc. For tests.
+#[doc(hidden)]
+pub fn force_fd_walk(walk: FdWalk) {
+    FORCE_FD_WALK.store(walk as u8, Ordering::Relaxed);
 }
 
 /// The helper's resource limits, each clamped to the hard limit the Core
@@ -528,64 +576,102 @@ fn clamp_limit(soft: u64, hard: u64, inherited_hard: u64) -> libc::rlimit {
     }
 }
 
-/// Does `close_range` take `CLOSE_RANGE_CLOEXEC` here (Linux 5.11 and later)?
-/// Asked once, on an fd range nothing is open in: a kernel that knows the flag
-/// returns 0, an older one EINVAL (5.9, 5.10) or ENOSYS.
-fn cloexec_range_works() -> bool {
-    static WORKS: OnceLock<bool> = OnceLock::new();
-    *WORKS.get_or_init(|| {
-        let top = (libc::c_uint::MAX - 1) as libc::c_long;
-        // SAFETY: marks no open fd: the range is above any fd table.
-        let r = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                top,
-                top,
-                libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
-            )
+/// Set FD_CLOEXEC on every fd above 2 that /proc/self/fd lists, except the
+/// directory's own fd, which is closed after. False when /proc cannot be read
+/// to the end, so the caller walks the fd numbers instead. Runs between fork
+/// and exec: only raw syscalls into a stack buffer, and parsing that cannot
+/// panic. Python's _posixsubprocess and systemd do the same in a forked child.
+///
+/// # Safety
+/// Only between fork and exec, or in a process whose fds may all become
+/// CLOEXEC.
+unsafe fn mark_listed_fds() -> bool {
+    // SAFETY: plain syscalls; the buffer outlives every getdents64 call.
+    unsafe {
+        let dir = libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if dir < 0 {
+            return false;
+        }
+        // u64 for the 8-byte alignment of struct linux_dirent64.
+        let mut buf = [0u64; 512];
+        let complete = loop {
+            let n = libc::syscall(
+                libc::SYS_getdents64,
+                dir as libc::c_long,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(&buf),
+            );
+            if n <= 0 {
+                break n == 0;
+            }
+            let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize);
+            for fd in DirentFds(bytes) {
+                if fd >= 3 && fd != dir {
+                    mark_cloexec(fd);
+                }
+            }
         };
-        r == 0
-    })
+        libc::close(dir);
+        complete
+    }
 }
 
-/// Tests: use the fd-by-fd fallback even where `CLOSE_RANGE_CLOEXEC` works.
-static FORCE_FD_LOOP: AtomicBool = AtomicBool::new(false);
+/// The fd numbers in a buffer of `linux_dirent64` records. Entries that are
+/// no number (`.` and `..`) are skipped; a malformed record ends the walk.
+struct DirentFds<'a>(&'a [u8]);
 
-/// Make every later spawn in this process take the fd-by-fd fallback, as on a
-/// kernel older than 5.11. For tests.
-#[doc(hidden)]
-pub fn force_fd_loop() {
-    FORCE_FD_LOOP.store(true, Ordering::Relaxed);
-}
+impl Iterator for DirentFds<'_> {
+    type Item = libc::c_int;
 
-/// One past the last fd the fallback marks: the highest fd open in this
-/// process plus [`FD_SCAN_MARGIN`]. Walking RLIMIT_NOFILE's hard limit instead
-/// (often 2^20) costs about 200 ms per spawn. Without /proc it is that limit,
-/// capped at 2^20.
-fn fd_loop_end() -> libc::c_int {
-    match highest_open_fd() {
-        Some(fd) => fd.saturating_add(FD_SCAN_MARGIN + 1),
-        None => {
-            let mut lim = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
+    fn next(&mut self) -> Option<libc::c_int> {
+        // d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1), d_name.
+        const NAME: usize = 19;
+        loop {
+            let reclen = match self.0.get(16..18) {
+                Some(&[lo, hi]) => u16::from_ne_bytes([lo, hi]) as usize,
+                _ => return None,
             };
-            // SAFETY: getrlimit into a valid rlimit.
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
-                lim.rlim_max.min(1 << 20) as libc::c_int
-            } else {
-                1 << 16
+            let (record, rest) = (self.0.get(..reclen)?, self.0.get(reclen..)?);
+            if reclen <= NAME {
+                return None;
+            }
+            self.0 = rest;
+            if let Some(fd) = parse_fd(record.get(NAME..)?) {
+                return Some(fd);
             }
         }
     }
 }
 
-/// The highest fd open in this process, from /proc/self/fd.
-fn highest_open_fd() -> Option<libc::c_int> {
-    std::fs::read_dir("/proc/self/fd")
-        .ok()?
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::c_int>().ok())
-        .max()
+/// The fd number a /proc/self/fd entry names: decimal digits up to the NUL.
+fn parse_fd(name: &[u8]) -> Option<libc::c_int> {
+    let mut fd: libc::c_int = 0;
+    let mut digits = 0;
+    for &b in name.iter().take_while(|&&b| b != 0) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        fd = fd.checked_mul(10)?.checked_add((b - b'0') as libc::c_int)?;
+        digits += 1;
+    }
+    (digits > 0).then_some(fd)
+}
+
+/// Set FD_CLOEXEC on `fd` if it is open.
+///
+/// # Safety
+/// As for [`mark_listed_fds`].
+unsafe fn mark_cloexec(fd: libc::c_int) {
+    // SAFETY: fcntl on an fd number; a closed one fails harmlessly.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
 }
 
 /// Runs in the child between fork and exec. std has already put the pipes on
@@ -598,21 +684,22 @@ fn confine(c: &Confinement) -> std::io::Result<()> {
         // sockets of the Core must never reach the helper, whether or not
         // they were opened with CLOEXEC. Marking them, not closing them, keeps
         // the CLOEXEC pipe std reports a failed exec on: std aborts the child
-        // when that pipe is gone. close_range needs Linux 5.11 for this flag;
-        // older kernels get it fd by fd, up to the bound the Core found.
-        let marked = c.fd_loop_end.is_none()
+        // when that pipe is gone. The child does it after the fork, so an fd
+        // another thread or an atfork handler opened just before is marked
+        // too. close_range needs Linux 5.11 for this flag and may be refused
+        // by seccomp; then the fds /proc lists are marked one by one, and
+        // without /proc every fd number below the hard limit.
+        let marked = (c.fd_walk == FdWalk::Range
             && libc::syscall(
                 libc::SYS_close_range,
                 3 as libc::c_long,
                 libc::c_uint::MAX as libc::c_long,
                 libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
-            ) == 0;
+            ) == 0)
+            || (c.fd_walk != FdWalk::Limit && mark_listed_fds());
         if !marked {
-            for fd in 3..c.fd_loop_end.unwrap_or(1 << 16) {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                }
+            for fd in 3..c.fd_walk_end {
+                mark_cloexec(fd);
             }
         }
         for (resource, lim) in &c.limits {
@@ -689,23 +776,45 @@ mod tests {
     }
 
     #[test]
-    fn the_cloexec_probe_matches_the_kernel() {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
-        let mut parts = release.trim().split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
-        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-        if version >= (5, 11) {
-            assert!(cloexec_range_works(), "Linux {release} has CLOSE_RANGE_CLOEXEC");
+    fn proc_fd_names_parse_without_surprises() {
+        assert_eq!(parse_fd(b"0\0"), Some(0));
+        assert_eq!(parse_fd(b"1048575\0\0\0"), Some(1_048_575));
+        assert_eq!(parse_fd(b"17"), Some(17), "no NUL before the record ends");
+        assert_eq!(parse_fd(b".\0"), None);
+        assert_eq!(parse_fd(b"..\0"), None);
+        assert_eq!(parse_fd(b"\0"), None);
+        assert_eq!(parse_fd(b"12a\0"), None);
+        assert_eq!(parse_fd(b"99999999999\0"), None, "past c_int");
+        // Records: "." then "42", then one cut short.
+        let mut buf = Vec::new();
+        for name in [&b".\0"[..], b"42\0"] {
+            let reclen = (19 + name.len()).next_multiple_of(8);
+            let mut rec = vec![0u8; reclen];
+            rec[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+            rec[19..19 + name.len()].copy_from_slice(name);
+            buf.extend_from_slice(&rec);
         }
+        assert_eq!(DirentFds(&buf).collect::<Vec<_>>(), [42]);
+        let mut cut = buf.clone();
+        let mut rec = vec![0u8; 24];
+        rec[16..18].copy_from_slice(&32u16.to_ne_bytes());
+        rec[19..22].copy_from_slice(b"7\0\0");
+        cut.extend_from_slice(&rec);
+        assert_eq!(DirentFds(&cut).collect::<Vec<_>>(), [42], "a record cut short ends the walk");
+        let mut zero = vec![0u8; 24];
+        zero[16..18].copy_from_slice(&0u16.to_ne_bytes());
+        assert_eq!(DirentFds(&zero).count(), 0, "a zero length ends the walk");
     }
 
     #[test]
-    fn the_fd_fallback_stops_above_the_highest_open_fd() {
-        let top = highest_open_fd().expect("/proc/self/fd");
-        // SAFETY: dup of stdin to a free fd, closed again below.
-        let high = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, top + 100) };
-        assert!(high > top);
-        assert!(highest_open_fd().unwrap() >= high);
-        assert!(fd_loop_end() > high);
+    fn listed_fds_get_cloexec() {
+        // SAFETY: a dup of stdin without CLOEXEC, closed below; CLOEXEC on
+        // this test process's other fds changes nothing for the tests.
+        let high = unsafe { libc::fcntl(0, libc::F_DUPFD, 700) };
+        assert!(high >= 700);
+        assert!(unsafe { mark_listed_fds() }, "/proc/self/fd reads");
+        let flags = unsafe { libc::fcntl(high, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
         unsafe { libc::close(high) };
     }
 

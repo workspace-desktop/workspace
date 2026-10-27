@@ -1,14 +1,17 @@
 //! Helper confinement where the Core's own environment is unusual: inherited
-//! hard limits below the helper's, and a kernel without CLOSE_RANGE_CLOEXEC.
+//! hard limits below the helper's, a kernel or seccomp filter without
+//! CLOSE_RANGE_CLOEXEC, no /proc, and an fd opened right before the fork.
 //! A test binary of its own: it lowers limits and forces the fd fallback for
 //! the whole process.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use the_core::iconhelper::{decode_with, spawn_helper, Decoded, Kind, DEADLINE};
+use the_core::iconhelper::{decode_with, force_fd_walk, spawn_helper, Decoded, FdWalk, Kind, DEADLINE};
 
 const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="9" height="9" fill="red"/></svg>"#;
 const CHILD_ENV: &str = "THESHELL_TEST_LOW_LIMITS";
@@ -69,35 +72,68 @@ fn with_low_limits() {
     );
 }
 
-/// On kernels older than 5.11 the fds above 2 get CLOEXEC one by one. A
-/// careless fd high up still does not reach the helper, and the walk stops
-/// near the highest open fd instead of RLIMIT_NOFILE's hard limit.
-#[test]
-fn the_fd_by_fd_fallback_marks_every_open_fd() {
-    the_core::iconhelper::force_fd_loop();
-    let mut pipe = [0; 2];
-    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
-    let [read_end, write_end] = pipe;
-    // The write end without CLOEXEC, far above the other fds.
-    let high = unsafe { libc::fcntl(write_end, libc::F_DUPFD, 900) };
-    assert!(high >= 900);
-    unsafe { libc::close(write_end) };
-    let mut child = spawn_helper(exe()).unwrap();
-    unsafe {
-        libc::close(high);
-        libc::fcntl(read_end, libc::F_SETFL, libc::O_NONBLOCK);
-    }
-    // Other spawns hold a copy only between their fork and exec.
-    let mut pfd = libc::pollfd { fd: read_end, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut pfd, 1, 2000) };
-    let mut byte = 0u8;
-    let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
-    assert_eq!(n, 0, "end of file, not EAGAIN: the helper holds no copy");
-    unsafe { libc::close(read_end) };
-    let _ = child.kill();
-    let _ = child.wait();
+/// Set by the test thread that wants an fd opened just before its next fork.
+static ARMED_THREAD: AtomicU64 = AtomicU64::new(0);
+/// The pipe the fork-prepare handler opened: the read end (CLOEXEC) and the
+/// write end at fd 900 or above, without CLOEXEC.
+static PIPE_READ: AtomicI32 = AtomicI32::new(-1);
+static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
-    // The fallback costs about what a spawn costs, not hundreds of ms.
+/// A pthread_atfork prepare handler: it runs in the forking thread right
+/// before fork, after anything the parent could have scanned. It acts once,
+/// and only for the thread that armed it, so forks in other tests of this
+/// binary are left alone.
+extern "C" fn open_fd_before_fork() {
+    let me = unsafe { libc::pthread_self() } as u64;
+    if ARMED_THREAD.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let mut pipe = [0; 2];
+    unsafe {
+        if libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            return;
+        }
+        let high = libc::fcntl(pipe[1], libc::F_DUPFD, 900);
+        libc::close(pipe[1]);
+        PIPE_READ.store(pipe[0], Ordering::SeqCst);
+        PIPE_WRITE.store(high, Ordering::SeqCst);
+    }
+}
+
+/// An fd opened between whatever the parent can see and the fork itself, high
+/// up and without CLOEXEC, must not reach the helper, whichever way the child
+/// marks its fds: close_range, the /proc/self/fd listing (kernels before 5.11,
+/// or seccomp refusing close_range), or every fd number (no /proc).
+#[test]
+fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        assert_eq!(unsafe { libc::pthread_atfork(Some(open_fd_before_fork), None, None) }, 0);
+    });
+    for walk in [FdWalk::Range, FdWalk::Proc, FdWalk::Limit] {
+        force_fd_walk(walk);
+        ARMED_THREAD.store(unsafe { libc::pthread_self() } as u64, Ordering::SeqCst);
+        let mut child = spawn_helper(exe()).unwrap();
+        assert_eq!(ARMED_THREAD.load(Ordering::SeqCst), 0, "{walk:?}: the handler ran");
+        let (read_end, high) = (PIPE_READ.swap(-1, Ordering::SeqCst), PIPE_WRITE.swap(-1, Ordering::SeqCst));
+        assert!(read_end >= 0 && high >= 900, "{walk:?}: the handler opened its pipe");
+        unsafe {
+            libc::close(high);
+            libc::fcntl(read_end, libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        // Other spawns hold a copy only between their fork and exec.
+        let mut pfd = libc::pollfd { fd: read_end, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut pfd, 1, 2000) };
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
+        assert_eq!(n, 0, "{walk:?}: end of file, not EAGAIN: the helper holds no copy");
+        unsafe { libc::close(read_end) };
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // The /proc walk costs about what a spawn costs.
+    force_fd_walk(FdWalk::Proc);
     let here = the_core::icons::render_svg_here(SVG.as_bytes(), 16).unwrap();
     let t = Instant::now();
     for _ in 0..5 {
@@ -107,4 +143,5 @@ fn the_fd_by_fd_fallback_marks_every_open_fd() {
         );
     }
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    force_fd_walk(FdWalk::Range);
 }
