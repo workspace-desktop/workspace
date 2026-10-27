@@ -365,7 +365,7 @@ function show() {
         destroyOverlays();
         return;
     }
-    const o = { screens: [], freezeQueue: [], freezesPending: 0, pointerSeen: false };
+    const o = { screens: [], freezeQueue: [], freezesPending: 0, pointerSeen: false, clearing: null };
     open = o;
     visible = true;
     for (const ov of overlays) {
@@ -395,6 +395,8 @@ function hide() {
     visible = false;
     region = null;
     dragS = null;
+    // A live capture still clearing the overlays (clearForLive) is off.
+    for (const h of o.clearing ?? []) h.cancel();
     // A copy: closing an overlay that never mapped destroys it at once. The pictures
     // let go of their frozen frames here, before the files are deleted below.
     for (const ov of [...overlays]) {
@@ -415,6 +417,27 @@ function hide() {
     // collection, which an idle resident process may not run for a long time.
     GLib.idle_add(GLib.PRIORITY_LOW, () => {
         system.gc();
+        return GLib.SOURCE_REMOVE;
+    });
+    if (!channel.ready) quitSoon();
+}
+
+/**
+ * End the resident process once the tool has closed without a control channel. A
+ * channel that went down stays down (control.js: the fd number may belong to another
+ * socket by then), and the next PrintScreen's spawn, which brings a fresh fd, would
+ * only activate this instance. Ended, the next spawn starts with a working channel.
+ */
+function quitSoon() {
+    // A moment for the notice to go out; opened again meanwhile, the next close
+    // tries again. Closes still painting their empty frames do not matter: the
+    // process ending frees every frame.
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        if (open) return GLib.SOURCE_REMOVE;
+        try {
+            Gio.DBus.session.flush_sync(null);
+        } catch (e) { /* the notice is best-effort */ }
+        app.quit();
         return GLib.SOURCE_REMOVE;
     });
 }
@@ -444,17 +467,65 @@ function closeOverlay(ov) {
     paintEmpty(ov, (released) => afterEmpty(ov, released, false));
 }
 
-/** The look of an overlay that is closing: empty, clear, 1% opacity, inert. */
-function emptyLook(ov) {
+/**
+ * The empty look: no content, clear, 1% opacity. A fully transparent GTK window paints
+ * no new frame at all, and the compositor keeps showing (and capturing) its last one;
+ * at 1% it paints, and what it paints is empty. `inert` (a close): it also gives up
+ * the keyboard and the clicks. Without (before a live capture), the home overlay
+ * keeps the keyboard, which the clipboard write needs.
+ */
+function emptyLook(ov, inert = true) {
     ov.picture.set_paintable(null);
     ov.picture.set_visible(false);
     ov.win.add_css_class('shot-closing');
     ov.root.set_visible(false);
     ov.win.set_sensitive(false);
-    // Closed means closed for input too, while the empty frame paints: the keyboard
-    // and the clicks go back to what is under the overlay.
-    setInert(ov, true);
+    if (inert) setInert(ov, true);
     ov.win.set_opacity(0.01);
+}
+
+/**
+ * cb('painted') once `ov` has painted two frames from now, cb('timeout') if it has not
+ * after CLOSE_GIVE_UP_MS, cb('canceled') after cancel(). The first paint can be a
+ * frame that was already under way, so the second is the one that shows what was set
+ * before the call, and by then the compositor has taken the first: it sent the frame
+ * callback that let the second one paint. cb runs from an idle callback, never inside
+ * the frame clock's signal. `clock` is the window's frame clock (it must be mapped).
+ */
+function awaitTwoPaints(ov, clock, cb) {
+    let paints = 0;
+    let handler = 0;
+    let retry = 0;
+    let giveUp = 0;
+    let done = false;
+    const finish = (how) => {
+        if (done) return;
+        done = true;
+        if (handler) clock.disconnect(handler);
+        if (retry) GLib.source_remove(retry);
+        if (giveUp) GLib.source_remove(giveUp);
+        handler = retry = giveUp = 0;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            cb(how);
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    handler = clock.connect('after-paint', () => {
+        // GTK paints only when asked, so the second frame has to be asked for.
+        if (++paints >= 2) finish('painted');
+        else ov.win.queue_draw();
+    });
+    retry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_RETRY_MS, () => {
+        ov.win.queue_draw();
+        return GLib.SOURCE_CONTINUE;
+    });
+    giveUp = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_GIVE_UP_MS, () => {
+        giveUp = 0;
+        finish('timeout');
+        return GLib.SOURCE_REMOVE;
+    });
+    ov.win.queue_draw();
+    return { cancel: () => finish('canceled') };
 }
 
 /**
@@ -464,51 +535,24 @@ function emptyLook(ov) {
  * destroying or opening again from there would take the surface away under it.
  */
 function paintEmpty(ov, done) {
-    emptyLook(ov);
+    emptyLook(ov, true);
     const clock = ov.win.get_mapped() ? ov.win.get_frame_clock() : null;
     if (!clock) {
         done(false);
         return;
     }
     closing += 1;
-    let paints = 0;
-    const c = { clock, handler: 0, retry: 0, giveUp: 0, done: false };
-    ov.closing = c;
-    const finish = (released) => {
-        if (c.done) return;
-        c.done = true;
-        if (c.handler) c.clock.disconnect(c.handler);
-        if (c.retry) GLib.source_remove(c.retry);
-        if (c.giveUp) GLib.source_remove(c.giveUp);
-        c.handler = c.retry = c.giveUp = 0;
-        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            ov.closing = null;
-            // Before the count drops: done may start another paint (a flush), and
-            // the tool opens again only once all of them are over.
-            done(released);
-            closing -= 1;
-            if (closing === 0 && reopenWanted) {
-                reopenWanted = false;
-                show();
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-    };
-    c.handler = clock.connect('after-paint', () => {
-        // GTK paints only when asked, so the second frame has to be asked for.
-        if (++paints >= 2) finish(true);
-        else ov.win.queue_draw();
+    ov.closing = awaitTwoPaints(ov, clock, (how) => {
+        ov.closing = null;
+        // Before the count drops: done may start another paint (a flush), and the
+        // tool opens again only once all of them are over.
+        done(how === 'painted');
+        closing -= 1;
+        if (closing === 0 && reopenWanted) {
+            reopenWanted = false;
+            show();
+        }
     });
-    c.retry = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_RETRY_MS, () => {
-        ov.win.queue_draw();
-        return GLib.SOURCE_CONTINUE;
-    });
-    c.giveUp = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CLOSE_GIVE_UP_MS, () => {
-        c.giveUp = 0;
-        finish(false);
-        return GLib.SOURCE_REMOVE;
-    });
-    ov.win.queue_draw();
 }
 
 /**
@@ -597,7 +641,9 @@ function resetOverlay(ov, s) {
 
 // Invisible but still mapped: the compositor denies set_selection from a
 // non-focused client, so the home overlay must keep its keyboard focus until the
-// capture lands on the clipboard. Fully transparent, so it can't photobomb.
+// capture lands on the clipboard. Enough for a capture served from a frozen frame;
+// a transparent window paints no new frame, though, so before a live capture the
+// overlays also paint an empty one (capture, clearForLive).
 function ghost() {
     if (!open) return;
     visible = false;
@@ -748,30 +794,90 @@ function loadScreens() {
     }
 }
 
-// Capture with the UI ghosted first (transparent, still mapped): the overlays
-// must not photobomb, but unmapping would drop keyboard focus and the
-// compositor denies clipboard writes from a non-focused client. collect()
-// finishes the hide once the clipboard is set. The Core renders on demand, so
-// a short settle delay is enough. `request(name)` builds the control line.
+// A live capture, with the UI out of the picture first: ghosted (still mapped,
+// because unmapping would drop keyboard focus and the compositor denies clipboard
+// writes from a non-focused client), and every overlay's empty frame painted
+// (clearForLive) before the request goes out. collect() finishes the hide once the
+// clipboard is set. `request(name)` builds the control line.
 function capture(o, request, screen) {
     ghost();
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
-        if (o !== open) return GLib.SOURCE_REMOVE;
+    clearForLive(o, (clear) => {
+        if (o !== open) {
+            notifyDropped();
+            return;
+        }
+        if (!clear) {
+            notify('Screenshot failed', 'Nothing was captured. The screen did not redraw in time ' +
+                'to leave the screenshot tool out of the picture.');
+            hide();
+            return;
+        }
         const name = `shot-${GLib.get_monotonic_time()}`;
         controlRequest(request(name), (path, err) => {
             if (o !== open) {
                 if (path) reapLater(path);
+                notifyDropped();
                 return;
             }
             if (err) {
                 logError(new Error(err), 'the-shot: capture failed');
+                notify('Screenshot failed', channel.ready
+                    ? `Nothing was captured. The compositor answered: ${err}`
+                    : 'Nothing was captured. The screenshot tool lost its connection to the ' +
+                      'compositor. The next screenshot starts it again.');
                 hide();
                 return;
             }
             collect(o, path, screen);
-        });
-        return GLib.SOURCE_REMOVE;
+        // Queued behind a freeze that is still landing: not sent at all if the tool
+        // has closed by then.
+        }, { wanted: () => o === open });
     });
+}
+
+/** The tool closed while a capture was under way: a screen came or went (show). */
+function notifyDropped() {
+    notify('Screenshot canceled',
+        'Nothing was captured. A screen was connected or disconnected during the capture.');
+}
+
+/**
+ * Take every overlay out of the picture before a live capture. ghost() only makes
+ * them transparent, and a fully transparent GTK window paints no new frame, so the
+ * Core would draw each overlay's last frame (the dim, the badge, the frame, maybe the
+ * pill) into the capture: only the overview's capture path leaves this namespace out
+ * (overview.rs). Each overlay paints the empty look instead (emptyLook, not inert, so
+ * the home overlay keeps the keyboard). cb(true) once every mapped overlay has painted
+ * it twice, cb(false) if one has not in CLOSE_GIVE_UP_MS or the tool closed. An
+ * overlay that is not mapped is on no screen, so it is in no picture either.
+ */
+function clearForLive(o, cb) {
+    const waits = [];
+    for (const s of o.screens) {
+        emptyLook(s.ov, false);
+        const clock = s.ov.win.get_mapped() ? s.ov.win.get_frame_clock() : null;
+        if (clock) waits.push([s.ov, clock]);
+    }
+    let left = waits.length;
+    let clear = true;
+    o.clearing = [];
+    if (!left) {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            o.clearing = null;
+            cb(true);
+            return GLib.SOURCE_REMOVE;
+        });
+        return;
+    }
+    for (const [ov, clock] of waits) {
+        o.clearing.push(awaitTwoPaints(ov, clock, (how) => {
+            if (how !== 'painted') clear = false;
+            if (--left === 0) {
+                o.clearing = null;
+                cb(clear);
+            }
+        }));
+    }
 }
 
 // How long Capture waits for a frozen frame that is still on its way before it
@@ -813,6 +919,7 @@ function captureNow(o) {
             whenLanded(p, PENDING_WAIT_MS, (landed) => {
                 if (o !== open) {
                     reapLater(p);
+                    notifyDropped();
                     return;
                 }
                 if (landed) {
@@ -1010,8 +1117,8 @@ function makeOverlay(target, monitor, home, layered) {
     frame.add_css_class('shot-chosen');
     root.add_overlay(frame);
     // The screen's number, as Settings → Displays shows it. It is part of the
-    // overlay, so it is transparent whenever a capture renders and never in a
-    // picture.
+    // overlay, which is transparent when a freeze renders and has painted an empty
+    // frame before any live capture (clearForLive), so it is never in a picture.
     const badge = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 2,
