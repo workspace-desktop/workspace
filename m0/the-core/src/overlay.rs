@@ -289,7 +289,9 @@ fn tab_icon(
         cache.icons.insert(slot, (key, answer.clone()));
         return answer;
     }
-    if icons.is_pending(&key) {
+    // Pending, or waiting out the backoff after a transient answer; the icon
+    // worker's reply arms the redraw for the retry.
+    if !icons.may_request(&key, now) {
         return None;
     }
     let times = &mut cache.icon_request_times;
@@ -891,6 +893,45 @@ mod tests {
         cache.forget_icons(&live, &[1u8].into_iter().collect());
         assert_eq!(cache.icons.len() as u64, TABS - 1);
         assert!(cache.icons.keys().all(|(win, s)| *s == 1 && *win != 0));
+    }
+
+    /// A helper that never answers (fork keeps failing): each tab icon is asked
+    /// a bounded number of times, spaced out by the backoff, and then the tabs
+    /// settle on no icon and stop asking.
+    #[test]
+    fn transient_tab_icons_retry_a_few_times_then_settle() {
+        use crate::iconload::{IconCache, IconKey, IconReply, Requested};
+        const TABS: u64 = 30;
+        let mut icons = IconCache::default();
+        let mut cache = TabChromeCache::default();
+        let mut now = std::time::Instant::now();
+        let mut asks: HashMap<IconKey, usize> = HashMap::new();
+        let mut quiet_frames = 0;
+        let mut frames = 0;
+        while quiet_frames < 200 {
+            frames += 1;
+            assert!(frames < 5000, "the tab icons never settle");
+            let mut asked: Vec<IconKey> = Vec::new();
+            cache.icon_retry_at = None;
+            for win in 0..TABS {
+                let mut request = |k: &IconKey| {
+                    asked.push(k.clone());
+                    Requested::Queued
+                };
+                let app_id = format!("org.example.App{win}");
+                assert!(tab_icon(win, &app_id, 20, 1.0, &mut icons, &mut request, &mut cache, now).is_none());
+            }
+            let quiet = asked.is_empty() && cache.icon_retry_at.is_none();
+            for k in asked {
+                *asks.entry(k.clone()).or_default() += 1;
+                let _ = icons.answer(IconReply { key: k, pixels: None, transient: true }, now);
+            }
+            quiet_frames = if quiet { quiet_frames + 1 } else { 0 };
+            now += std::time::Duration::from_millis(100);
+        }
+        assert_eq!(asks.len() as u64, TABS);
+        assert!(asks.values().all(|n| *n == 4), "four tries per key: {asks:?}");
+        assert_eq!(cache.icons.len() as u64, TABS, "every tab settled on its answer");
     }
 
     #[test]

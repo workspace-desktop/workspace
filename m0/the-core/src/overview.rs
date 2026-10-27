@@ -2883,7 +2883,7 @@ pub fn overview_elements(
                     crate::iconload::IconLookup::Missing => placeholder = true,
                     crate::iconload::IconLookup::Unknown => {
                         placeholder = true;
-                        if !state.icons.is_pending(&icon_key) {
+                        if state.icons.may_request(&icon_key, std::time::Instant::now()) {
                             use crate::iconload::Requested;
                             match state.icon_worker.request(&icon_key, &state.loop_handle) {
                                 Requested::Queued => state.icons.mark_pending(icon_key),

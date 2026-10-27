@@ -102,18 +102,30 @@ const BUILTIN_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width
 </svg>"##;
 
 /// Resolve `app_id` to an icon and rasterize it into a `size`×`size`
-/// premultiplied-RGBA buffer (`size*size*4` bytes), or `None` if no icon is found or
-/// it can't be decoded. The icon is scaled to fit and centred within the square.
-pub fn render_app_icon(app_id: &str, size: u16) -> Option<Vec<u8>> {
+/// premultiplied-RGBA buffer (`size*size*4` bytes). A name with no icon is
+/// [`Decoded::Failed`](crate::iconhelper::Decoded::Failed). The icon is scaled
+/// to fit and centred within the square.
+pub fn render_app_icon(app_id: &str, size: u16) -> crate::iconhelper::Decoded {
     if size == 0 {
-        return None;
+        return crate::iconhelper::Decoded::Failed;
     }
-    let path = resolver().find(app_id, size)?;
-    // The bytes are read here, with the caps; they are decoded only in a
-    // helper process (`crate::iconhelper`), never in the compositor.
-    let kind = icon_kind(&path)?;
-    let data = read_capped(&path, MAX_ICON_BYTES)?;
-    crate::iconhelper::decode(kind, &data, size)
+    match resolver().find(app_id, size) {
+        Some(path) => render_icon_file(&path, size),
+        None => crate::iconhelper::Decoded::Failed,
+    }
+}
+
+/// Rasterize the theme icon file at `path` like [`render_app_icon`]. The bytes
+/// are read here, with the caps; they are decoded only in a helper process
+/// (`crate::iconhelper`), never in the compositor.
+pub fn render_icon_file(path: &Path, size: u16) -> crate::iconhelper::Decoded {
+    let Some(kind) = icon_kind(path) else {
+        return crate::iconhelper::Decoded::Failed;
+    };
+    match read_capped(path, MAX_ICON_BYTES) {
+        Some(data) => crate::iconhelper::decode(kind, &data, size),
+        None => crate::iconhelper::Decoded::Failed,
+    }
 }
 
 /// What decodes the icon file at `path`. Icon themes ship SVG or PNG (the Icon
@@ -2051,9 +2063,10 @@ mod tests {
     #[test]
     fn degenerate_inputs_are_none() {
         // Deterministic regardless of the host icon theme.
-        assert!(render_app_icon("", 24).is_none());
-        assert!(render_app_icon("org.gnome.Calculator", 0).is_none());
-        assert!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24).is_none());
+        use crate::iconhelper::Decoded;
+        assert_eq!(render_app_icon("", 24), Decoded::Failed);
+        assert_eq!(render_app_icon("org.gnome.Calculator", 0), Decoded::Failed);
+        assert_eq!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24), Decoded::Failed);
         assert!(render_builtin_icon(0).is_none());
     }
 
@@ -2070,7 +2083,7 @@ mod tests {
             "a/../b",
         ] {
             assert!(
-                render_app_icon(bad, 24).is_none(),
+                render_app_icon(bad, 24) == crate::iconhelper::Decoded::Failed,
                 "path-like app_id must be rejected: {bad}"
             );
         }
