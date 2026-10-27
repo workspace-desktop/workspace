@@ -34,6 +34,7 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -80,12 +81,14 @@ type Resource = libc::c_int;
 pub enum Decoded {
     /// `px * px * 4` premultiplied RGBA bytes.
     Pixels(Vec<u8>),
-    /// The helper refused the bytes or died on them, or it is not a working
+    /// The helper refused the bytes or crashed on them (SIGSEGV, SIGABRT,
+    /// SIGBUS, SIGXCPU or any signal but SIGKILL), or it is not a working
     /// helper at all: asking again gives the same answer.
     Failed,
     /// No answer this time: no helper process could start (fork fails with
-    /// EAGAIN or ENOMEM under pressure), or it missed the deadline. A later
-    /// attempt may work.
+    /// EAGAIN or ENOMEM under pressure), it missed the deadline, or something
+    /// else killed it with SIGKILL before it replied (the kernel's OOM killer
+    /// picks a helper first). A later attempt may work.
     Transient,
 }
 
@@ -108,8 +111,12 @@ enum Failure {
     Spawn(std::io::Error),
     /// No full reply and exit within the deadline.
     Deadline,
-    /// It ended without a full reply: a decoder crash, or an executable that
-    /// is no helper.
+    /// SIGKILL ended it before a full reply, and not from the Core: the
+    /// Core's own kill at the deadline is [`Failure::Deadline`]. Under memory
+    /// pressure that is the OOM killer, which picks a helper first.
+    Killed,
+    /// It ended without a full reply by itself or on any other signal: a
+    /// decoder crash, or an executable that is no helper.
     NoReply(ExitStatus),
     /// A pipe, poll or thread call failed in the Core.
     Io(&'static str),
@@ -121,6 +128,7 @@ impl std::fmt::Display for Failure {
             Self::Refused => f.write_str("the helper could not decode the icon"),
             Self::Spawn(e) => write!(f, "the helper did not start: {e}"),
             Self::Deadline => write!(f, "the helper did not answer within {DEADLINE:?}"),
+            Self::Killed => f.write_str("SIGKILL ended the helper before it replied"),
             Self::NoReply(status) => write!(f, "the helper ended without a reply ({status})"),
             Self::Io(what) => f.write_str(what),
         }
@@ -261,10 +269,26 @@ pub fn decode_with(exe: &Path, kind: Kind, data: &[u8], px: u16, deadline: Durat
     }
     let result = run(exe, kind, data, px, deadline);
     note_health(exe, &result);
+    decoded(result)
+}
+
+/// What a helper run comes to for the icon worker.
+fn decoded(result: Result<Vec<u8>, Failure>) -> Decoded {
     match result {
         Ok(pixels) => Decoded::Pixels(pixels),
         Err(Failure::Refused | Failure::NoReply(_)) => Decoded::Failed,
-        Err(Failure::Spawn(_) | Failure::Deadline | Failure::Io(_)) => Decoded::Transient,
+        Err(Failure::Spawn(_) | Failure::Deadline | Failure::Killed | Failure::Io(_)) => {
+            Decoded::Transient
+        }
+    }
+}
+
+/// The failure for a helper that ended with `status` and no full reply.
+fn no_reply(status: ExitStatus) -> Failure {
+    if status.signal() == Some(libc::SIGKILL) {
+        Failure::Killed
+    } else {
+        Failure::NoReply(status)
     }
 }
 
@@ -281,7 +305,7 @@ fn run(exe: &Path, kind: Kind, data: &[u8], px: u16, deadline: Duration) -> Resu
         Reply::Refused if status.code() == Some(1) => Err(Failure::Refused),
         Reply::Late => Err(Failure::Deadline),
         Reply::Io(what) => Err(Failure::Io(what)),
-        _ => Err(Failure::NoReply(status)),
+        _ => Err(no_reply(status)),
     }
 }
 
@@ -378,12 +402,15 @@ fn talk(child: &mut Child, kind: Kind, data: &[u8], px: u16, until: Instant) -> 
         }
         let reply = read_until(&stdout, expected, until);
         match reply {
-            Reply::Pixels(_) if exited_by(child, until) => reply,
-            Reply::Pixels(_) => {
+            // A helper ends by itself once its reply is out. Waiting for that
+            // keeps the Core's own SIGKILL out of the exit status, so a SIGKILL
+            // there came from elsewhere ([`Failure::Killed`]).
+            Reply::Pixels(_) | Reply::Refused | Reply::Short if exited_by(child, until) => reply,
+            Reply::Pixels(_) | Reply::Refused | Reply::Short => {
                 let _ = child.kill();
                 Reply::Late
             }
-            _ => {
+            Reply::Late | Reply::Io(_) => {
                 let _ = child.kill();
                 reply
             }
@@ -816,6 +843,22 @@ mod tests {
         let flags = unsafe { libc::fcntl(high, libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
         unsafe { libc::close(high) };
+    }
+
+    #[test]
+    fn a_sigkill_without_a_reply_is_transient_and_other_ends_are_final() {
+        // Raw wait statuses: a signal number alone, or an exit code times 256.
+        let end = |raw: i32| decoded(Err(no_reply(ExitStatus::from_raw(raw))));
+        assert_eq!(end(libc::SIGKILL), Decoded::Transient, "OOM kill");
+        for signal in [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS, libc::SIGXCPU, libc::SIGTERM] {
+            assert_eq!(end(signal), Decoded::Failed, "signal {signal}");
+        }
+        assert_eq!(end(1 << 8), Decoded::Failed, "exit 1");
+        assert_eq!(end(127 << 8), Decoded::Failed, "exit 127");
+        assert_eq!(end(0), Decoded::Failed, "exit 0 without a reply");
+        // A kill still counts as a helper failure for the log.
+        let (_, warn) = health_step(HEALTH_QUIET, false);
+        assert!(warn);
     }
 
     #[test]

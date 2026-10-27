@@ -323,6 +323,26 @@ fn spawn_failures_are_transient_and_broken_executables_are_not() {
     }
 }
 
+/// The kernel's OOM killer ends a helper with SIGKILL before the deadline.
+/// That says nothing about the file, so the answer is worth another try. A
+/// stand-in executable kills itself the same way.
+#[test]
+fn a_helper_killed_by_sigkill_is_transient() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sigkill-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("killed-helper");
+    std::fs::write(&script, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let t = Instant::now();
+    let got = decode_with(&script, Kind::Svg, SVG.as_bytes(), 16, DEADLINE);
+    let took = t.elapsed();
+    std::fs::remove_file(&script).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(got, Decoded::Transient);
+    assert!(took < DEADLINE, "it ended by itself, not at the deadline: {took:?}");
+}
+
 /// A package upgrade unlinks the running Core. The Core runs its helper
 /// through `/proc/self/exe`, a link to the mapped file rather than a path, so
 /// exec still finds the deleted binary. `/proc/self/fd/N` resolves the same
