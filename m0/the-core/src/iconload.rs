@@ -11,9 +11,14 @@
 //! worker sends the pixels back over a calloop channel, the compositor thread wraps
 //! them in a `MemoryRenderBuffer` (the GL texture is still imported on the render
 //! thread, at draw time) and queues a redraw.
+//!
+//! A helper that could not answer this time (no process could start, or it
+//! missed the deadline) caches nothing: the key may be asked again after a
+//! backoff, a few times at most, and then the last answer stays.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
@@ -35,6 +40,23 @@ const QUEUE_DEPTH: usize = 16;
 
 /// Longest icon name kept: NAME_MAX for a file name.
 const MAX_NAME_LEN: usize = 255;
+
+/// How long a key waits before it is asked again after each transient answer.
+/// After the last wait the next answer stays, transient or not, so a helper
+/// that keeps failing costs four tries per key, not a request loop.
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(16),
+];
+
+/// Keys waiting for a retry at once. Past this a transient answer stays like
+/// any other, so the table cannot grow without bound.
+const RETRY_CAP: usize = 256;
+
+/// A retry record nobody acted on for this long belongs to a key no longer on
+/// screen, and goes when the table is full.
+const RETRY_FORGET: Duration = Duration::from_secs(300);
 
 /// Largest buffer scale an icon is rendered for. A 48 px icon at scale 3 is
 /// 144 px square, 81 KiB.
@@ -93,6 +115,10 @@ impl IconKey {
 pub struct IconReply {
     pub key: IconKey,
     pub pixels: Option<Vec<u8>>,
+    /// The helper could not answer for an icon file this time, so `pixels` may
+    /// be the fallback or nothing where the file would have drawn. The cache
+    /// asks again later instead of keeping it.
+    pub transient: bool,
 }
 
 /// What the paint pass gets for a key.
@@ -113,6 +139,9 @@ pub struct IconCache {
     entries: HashMap<IconKey, (u64, Option<MemoryRenderBuffer>)>,
     /// Keys queued to the worker and not answered yet, so a key is asked once.
     pending: HashSet<IconKey>,
+    /// Keys whose last answer was transient: the tries so far and when the
+    /// next one may start.
+    retries: HashMap<IconKey, (usize, Instant)>,
     /// Use counter: each lookup stamps its entry with the next value.
     clock: u64,
     cap: usize,
@@ -123,6 +152,7 @@ impl IconCache {
         Self {
             entries: HashMap::new(),
             pending: HashSet::new(),
+            retries: HashMap::new(),
             clock: 0,
             cap: cap.max(1),
         }
@@ -147,6 +177,48 @@ impl IconCache {
         self.pending.contains(key)
     }
 
+    /// May the paint pass queue `key` at `now`? Not while it is pending, nor
+    /// before its retry time after a transient answer.
+    pub fn may_request(&self, key: &IconKey, now: Instant) -> bool {
+        !self.pending.contains(key) && self.retries.get(key).is_none_or(|(_, at)| now >= *at)
+    }
+
+    /// Take the worker's answer for `key` at `now`. Returns when to draw again
+    /// if the answer was transient and the key gets another try; the caller
+    /// arms a redraw for then, since nothing else may draw at idle. Otherwise
+    /// the answer is stored and the caller redraws now.
+    pub fn answer(&mut self, reply: IconReply, now: Instant) -> Option<Instant> {
+        if reply.transient {
+            if let Some(at) = self.retry_later(&reply.key, now) {
+                return Some(at);
+            }
+        }
+        let buf = buffer_for(&reply.key, reply.pixels);
+        self.insert(reply.key, buf);
+        None
+    }
+
+    /// Note a transient answer for `key`: clear the pending mark and set the
+    /// next retry time, or `None` when the key has had its tries or the table
+    /// is full.
+    fn retry_later(&mut self, key: &IconKey, now: Instant) -> Option<Instant> {
+        self.pending.remove(key);
+        let tries = self.retries.get(key).map_or(0, |(n, _)| *n);
+        let Some(wait) = RETRY_BACKOFF.get(tries) else {
+            self.retries.remove(key);
+            return None;
+        };
+        if self.retries.len() >= RETRY_CAP && !self.retries.contains_key(key) {
+            self.retries.retain(|_, (_, at)| now.saturating_duration_since(*at) < RETRY_FORGET);
+            if self.retries.len() >= RETRY_CAP {
+                return None;
+            }
+        }
+        let at = now + *wait;
+        self.retries.insert(key.clone(), (tries + 1, at));
+        Some(at)
+    }
+
     pub fn mark_pending(&mut self, key: IconKey) {
         self.pending.insert(key);
     }
@@ -155,6 +227,7 @@ impl IconCache {
     /// entry when over the cap.
     pub fn insert(&mut self, key: IconKey, buf: Option<MemoryRenderBuffer>) {
         self.pending.remove(&key);
+        self.retries.remove(&key);
         self.clock += 1;
         self.entries.insert(key, (self.clock, buf));
         while self.entries.len() > self.cap {
@@ -211,21 +284,28 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
 /// a helper process, so a hostile one costs a helper, not the Core. A panic in
 /// what still runs here (the theme lookup, the built-in icon) is caught, so the
 /// worker thread survives it and the icon counts as missing.
-fn rasterise(key: &IconKey) -> Option<Vec<u8>> {
+fn rasterise(key: &IconKey) -> IconReply {
+    use crate::iconhelper::Decoded;
     let size = key.px();
-    std::panic::catch_unwind(|| {
-        let named = crate::icons::render_app_icon(&key.name, size);
-        if !key.fallback {
-            return named;
+    let (pixels, transient) = std::panic::catch_unwind(|| {
+        let mut transient = false;
+        for name in [key.name.as_str(), FALLBACK_ICON] {
+            match crate::icons::render_app_icon(name, size) {
+                Decoded::Pixels(p) => return (Some(p), transient),
+                Decoded::Failed => {}
+                Decoded::Transient => transient = true,
+            }
+            if !key.fallback {
+                return (None, transient);
+            }
         }
-        named
-            .or_else(|| crate::icons::render_app_icon(FALLBACK_ICON, size))
-            .or_else(|| crate::icons::render_builtin_icon(size))
+        (crate::icons::render_builtin_icon(size), transient)
     })
     .unwrap_or_else(|_| {
         tracing::warn!(icon = %key.name, "icon worker: the decoder panicked; showing no icon");
-        None
-    })
+        (None, false)
+    });
+    IconReply { key: key.clone(), pixels, transient }
 }
 
 /// The worker thread and its two channels, started on the first request.
@@ -303,8 +383,7 @@ impl IconWorker {
                 // Blocks in recv while idle: no wakeups. Ends when the compositor
                 // drops the request sender or the reply channel.
                 while let Ok(key) = req_rx.recv() {
-                    let pixels = rasterise(&key);
-                    if reply_tx.send(IconReply { key, pixels }).is_err() {
+                    if reply_tx.send(rasterise(&key)).is_err() {
                         break;
                     }
                 }
@@ -325,10 +404,21 @@ impl crate::state::TheCore {
     /// results or a stack tab asked for it in a paint pass, and requests are
     /// bounded there (five results per query, a rate limit for tabs), so the
     /// redraws are too. A reply nobody shows any more costs one frame.
+    ///
+    /// A transient reply draws at its retry time instead, which asks again if
+    /// the icon is still on screen. Each key gets a few such timers at most.
     pub fn icon_ready(&mut self, reply: IconReply) {
-        let buf = buffer_for(&reply.key, reply.pixels);
-        self.icons.insert(reply.key, buf);
-        self.queue_redraw();
+        let now = Instant::now();
+        let Some(at) = self.icons.answer(reply, now) else {
+            self.queue_redraw();
+            return;
+        };
+        let timer = calloop::timer::Timer::from_duration(at.saturating_duration_since(now));
+        // Without the timer, the next frame drawn for any other reason asks.
+        let _ = self.loop_handle.insert_source(timer, |_, _, data| {
+            data.state.queue_redraw();
+            calloop::timer::TimeoutAction::Drop
+        });
     }
 }
 
@@ -370,6 +460,7 @@ mod tests {
         let missing = IconKey::new("nothing", 48, 1.0);
         c.insert(missing.clone(), None);
         assert!(matches!(c.lookup(&missing), IconLookup::Missing), "a miss is cached, not retried");
+        assert!(c.may_request(&IconKey::new("other", 48, 1.0), Instant::now()));
     }
 
     #[test]
@@ -392,19 +483,79 @@ mod tests {
         // Whatever the host's themes hold, the fallback or the built-in icon
         // answers, so the tile is never empty.
         let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 48, 1.0);
-        let px = rasterise(&k).expect("an icon");
+        let reply = rasterise(&k);
+        assert!(!reply.transient);
+        let px = reply.pixels.expect("an icon");
         assert_eq!(px.len(), 48 * 48 * 4);
         assert!(buffer_for(&k, Some(px)).is_some());
         let bad = IconKey::new("/etc/passwd", 48, 2.0);
-        let px = rasterise(&bad).expect("a path name gets the fallback too");
+        let px = rasterise(&bad).pixels.expect("a path name gets the fallback too");
         assert_eq!(px.len(), 96 * 96 * 4);
     }
 
     #[test]
     fn without_the_fallback_a_name_with_no_icon_gets_none() {
         let k = IconKey::new("definitely-not-a-real-app-id-xyz-12345", 24, 1.0).without_fallback();
-        assert!(rasterise(&k).is_none());
-        assert!(rasterise(&IconKey::new("/etc/passwd", 24, 1.0).without_fallback()).is_none());
+        assert!(rasterise(&k).pixels.is_none());
+        assert!(rasterise(&IconKey::new("/etc/passwd", 24, 1.0).without_fallback()).pixels.is_none());
+    }
+
+    fn transient(key: &IconKey, pixels: Option<Vec<u8>>) -> IconReply {
+        IconReply { key: key.clone(), pixels, transient: true }
+    }
+
+    #[test]
+    fn a_transient_answer_is_retried_with_a_backoff_then_kept() {
+        let mut c = IconCache::new(4);
+        let k = IconKey::new("org.example.App", 2, 1.0);
+        let mut now = Instant::now();
+        assert!(c.may_request(&k, now));
+        let mut tries = 0;
+        loop {
+            c.mark_pending(k.clone());
+            assert!(!c.may_request(&k, now), "pending");
+            tries += 1;
+            let Some(at) = c.answer(transient(&k, Some(vec![7; 16])), now) else {
+                break;
+            };
+            assert!(!c.is_pending(&k), "a transient answer clears the pending mark");
+            assert!(matches!(c.lookup(&k), IconLookup::Unknown), "and caches nothing");
+            assert!(!c.may_request(&k, at - Duration::from_millis(1)), "not before the backoff");
+            assert!(c.may_request(&k, at));
+            now = at;
+        }
+        assert_eq!(tries, RETRY_BACKOFF.len() + 1);
+        assert!(matches!(c.lookup(&k), IconLookup::Ready(_)), "the last answer stays");
+        assert!(c.retries.is_empty());
+
+        // A final answer between tries ends the retries.
+        let k2 = IconKey::new("org.example.Two", 2, 1.0);
+        c.mark_pending(k2.clone());
+        assert!(c.answer(transient(&k2, None), now).is_some());
+        c.mark_pending(k2.clone());
+        let fine = IconReply { key: k2.clone(), pixels: Some(vec![1; 16]), transient: false };
+        assert!(c.answer(fine, now + Duration::from_secs(1)).is_none());
+        assert!(matches!(c.lookup(&k2), IconLookup::Ready(_)));
+        assert!(c.retries.is_empty());
+    }
+
+    #[test]
+    fn the_retry_table_is_bounded() {
+        let mut c = IconCache::new(4);
+        let now = Instant::now();
+        for i in 0..RETRY_CAP {
+            let k = IconKey::new(&format!("k{i}"), 2, 1.0);
+            assert!(c.answer(transient(&k, None), now).is_some());
+        }
+        // Full of fresh records: a new transient answer is kept instead.
+        let extra = IconKey::new("extra", 2, 1.0);
+        assert!(c.answer(transient(&extra, None), now).is_none());
+        assert!(matches!(c.lookup(&extra), IconLookup::Missing));
+        // Records nobody acted on for a while make room.
+        let later = now + RETRY_FORGET + Duration::from_secs(20);
+        let late = IconKey::new("late", 2, 1.0);
+        assert!(c.answer(transient(&late, None), later).is_some());
+        assert_eq!(c.retries.len(), 1);
     }
 
     #[test]

@@ -15,7 +15,17 @@
 //! file limit, no core dumps, no new privileges, killed when its parent thread
 //! dies. It waits [`DEADLINE`] at most for the reply, then kills and reaps the
 //! helper. A decoder that crashes, runs out of memory or loops costs one helper
-//! and shows the fallback icon; the Core carries on.
+//! and shows the fallback icon; the Core carries on. [`Decoded`] tells a file
+//! the helper cannot draw from a helper that could not answer this time, so
+//! the icon worker retries only the second kind.
+//!
+//! `/proc/self/exe` names the mapped executable, not a path, so the helper
+//! still starts after a package upgrade has unlinked or replaced the running
+//! binary: exec opens the deleted file the Core runs from (tested on Linux
+//! 7.3). The helper is then the same build as the Core, and the request format
+//! always matches. When the exec fails all the same (the Core started through
+//! ld.so, valgrind or heaptrack, where `/proc/self/exe` is the wrapper), icons
+//! show the fallback and the first failure is logged once.
 //!
 //! The SVG guard ([`crate::icons`]) still runs, inside the helper, as a fast
 //! check that refuses hostile files before usvg spends its CPU budget on them.
@@ -24,7 +34,8 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -54,6 +65,58 @@ const HELPER_CPU_SECONDS: (u64, u64) = (2, 3);
 /// The helper's file descriptor limit: stdin, stdout, stderr and the dynamic
 /// loader's opens during exec.
 const HELPER_FILES: u64 = 16;
+
+/// What a decode came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decoded {
+    /// `px * px * 4` premultiplied RGBA bytes.
+    Pixels(Vec<u8>),
+    /// The helper refused the bytes or died on them, or it is not a working
+    /// helper at all: asking again gives the same answer.
+    Failed,
+    /// No answer this time: no helper process could start (fork fails with
+    /// EAGAIN or ENOMEM under pressure), or it missed the deadline. A later
+    /// attempt may work.
+    Transient,
+}
+
+impl Decoded {
+    /// The pixels, or `None` for either failure.
+    pub fn pixels(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Pixels(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Why a helper gave no pixels.
+#[derive(Debug)]
+enum Failure {
+    /// It answered [`FAILED`]: the bytes are no icon it can draw. Normal.
+    Refused,
+    /// No process started, or the confinement before exec failed.
+    Spawn(std::io::Error),
+    /// No full reply and exit within the deadline.
+    Deadline,
+    /// It ended without a full reply: a decoder crash, or an executable that
+    /// is no helper.
+    NoReply(ExitStatus),
+    /// A pipe, poll or thread call failed in the Core.
+    Io(&'static str),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused => f.write_str("the helper could not decode the icon"),
+            Self::Spawn(e) => write!(f, "the helper did not start: {e}"),
+            Self::Deadline => write!(f, "the helper did not answer within {DEADLINE:?}"),
+            Self::NoReply(status) => write!(f, "the helper ended without a reply ({status})"),
+            Self::Io(what) => f.write_str(what),
+        }
+    }
+}
 
 /// What the bytes are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,29 +226,86 @@ fn request_header(kind: Kind, px: u16, len: u32) -> [u8; HEADER_LEN] {
     head
 }
 
-/// Decode `data` into a `px`×`px` premultiplied RGBA buffer in a helper, or
-/// `None` when no helper is set up, it fails, or it misses the deadline.
-pub fn decode(kind: Kind, data: &[u8], px: u16) -> Option<Vec<u8>> {
-    decode_with(helper_exe()?, kind, data, px, DEADLINE)
+/// Decode `data` into a `px`×`px` premultiplied RGBA buffer in a helper.
+/// Without a helper set up (unit tests) every decode fails.
+pub fn decode(kind: Kind, data: &[u8], px: u16) -> Decoded {
+    match helper_exe() {
+        Some(exe) => decode_with(exe, kind, data, px, DEADLINE),
+        None => Decoded::Failed,
+    }
 }
 
 /// [`decode`] with an explicit executable and deadline (tests).
-pub fn decode_with(
-    exe: &Path,
-    kind: Kind,
-    data: &[u8],
-    px: u16,
-    deadline: Duration,
-) -> Option<Vec<u8>> {
+pub fn decode_with(exe: &Path, kind: Kind, data: &[u8], px: u16, deadline: Duration) -> Decoded {
     if px == 0 || px > MAX_PX || data.len() as u64 > crate::icons::MAX_ICON_BYTES {
-        return None;
+        return Decoded::Failed;
     }
+    let result = run(exe, kind, data, px, deadline);
+    note_health(exe, &result);
+    match result {
+        Ok(pixels) => Decoded::Pixels(pixels),
+        Err(Failure::Refused | Failure::NoReply(_)) => Decoded::Failed,
+        Err(Failure::Spawn(_) | Failure::Deadline | Failure::Io(_)) => Decoded::Transient,
+    }
+}
+
+fn run(exe: &Path, kind: Kind, data: &[u8], px: u16, deadline: Duration) -> Result<Vec<u8>, Failure> {
     let start = Instant::now();
-    let mut child = spawn_helper(exe).ok()?;
+    let mut child = spawn_helper(exe).map_err(Failure::Spawn)?;
     let reply = talk(&mut child, kind, data, px, start + deadline);
     // `talk` killed it unless it exited in time. Always reap: no zombie stays.
-    let status = child.wait().ok()?;
-    reply.filter(|_| status.success())
+    let status = child
+        .wait()
+        .map_err(|_| Failure::Io("waiting for the helper failed"))?;
+    match reply {
+        Reply::Pixels(pixels) if status.success() => Ok(pixels),
+        Reply::Refused if status.code() == Some(1) => Err(Failure::Refused),
+        Reply::Late => Err(Failure::Deadline),
+        Reply::Io(what) => Err(Failure::Io(what)),
+        _ => Err(Failure::NoReply(status)),
+    }
+}
+
+/// Helper failures logged so far, so a broken helper costs two log lines, not
+/// one per icon. See [`health_step`].
+static HEALTH: AtomicU8 = AtomicU8::new(HEALTH_QUIET);
+const HEALTH_QUIET: u8 = 0;
+const HEALTH_WARNED: u8 = 1;
+const HEALTH_RECOVERED: u8 = 2;
+const HEALTH_SILENT: u8 = 3;
+
+/// The next log state after a decode in state `state`, and whether to warn.
+/// A helper that answers (pixels or a refusal) is working; anything else is a
+/// helper failure. The first failure warns; so does the first one after a
+/// later success; after that the log stays quiet.
+fn health_step(state: u8, working: bool) -> (u8, bool) {
+    match (state, working) {
+        (HEALTH_WARNED, true) => (HEALTH_RECOVERED, false),
+        (HEALTH_QUIET, false) => (HEALTH_WARNED, true),
+        (HEALTH_RECOVERED, false) => (HEALTH_SILENT, true),
+        (s, _) => (s, false),
+    }
+}
+
+fn note_health(exe: &Path, result: &Result<Vec<u8>, Failure>) {
+    let working = matches!(result, Ok(_) | Err(Failure::Refused));
+    let mut state = HEALTH.load(Ordering::Relaxed);
+    let warn = loop {
+        let (next, warn) = health_step(state, working);
+        if next == state {
+            break warn;
+        }
+        match HEALTH.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break warn,
+            Err(now) => state = now,
+        }
+    };
+    if let (true, Err(failure)) = (warn, result) {
+        tracing::warn!(
+            exe = %exe.display(),
+            "icon helper: {failure}; app icons show the fallback while this lasts (logged at most twice)"
+        );
+    }
 }
 
 /// Did the helper exit by `until`? Polls; the helper exits right after it
@@ -200,13 +320,29 @@ fn exited_by(child: &mut Child, until: Instant) -> bool {
     }
 }
 
+/// How the helper's reply ended.
+enum Reply {
+    /// Exactly the expected bytes, then end of file, and the helper exited.
+    Pixels(Vec<u8>),
+    /// The one [`FAILED`] byte, then end of file.
+    Refused,
+    /// End of file after anything else.
+    Short,
+    /// The deadline passed first.
+    Late,
+    /// A call in the Core failed.
+    Io(&'static str),
+}
+
 /// Send the request on a scoped writer thread, so a helper that stops reading
 /// cannot block the worker, and read the reply until `until`. Unless the helper
 /// replied in full and exited by then, it is killed before the scope joins the
 /// writer, which a broken pipe then ends.
-fn talk(child: &mut Child, kind: Kind, data: &[u8], px: u16, until: Instant) -> Option<Vec<u8>> {
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
+fn talk(child: &mut Child, kind: Kind, data: &[u8], px: u16, until: Instant) -> Reply {
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return Reply::Io("the helper's pipes are missing");
+    };
     let expected = px as usize * px as usize * 4;
     let head = request_header(kind, px, data.len() as u32);
     std::thread::scope(|s| {
@@ -219,35 +355,39 @@ fn talk(child: &mut Child, kind: Kind, data: &[u8], px: u16, until: Instant) -> 
         });
         if writer.is_err() {
             let _ = child.kill();
-            return None;
+            return Reply::Io("the icon request thread did not start");
         }
         let reply = read_until(&stdout, expected, until);
-        if reply.is_none() || !exited_by(child, until) {
-            let _ = child.kill();
-            return None;
+        match reply {
+            Reply::Pixels(_) if exited_by(child, until) => reply,
+            Reply::Pixels(_) => {
+                let _ = child.kill();
+                Reply::Late
+            }
+            _ => {
+                let _ = child.kill();
+                reply
+            }
         }
-        reply
     })
 }
 
 /// Read exactly `expected` bytes and then end of file from `pipe` by `until`.
-fn read_until(
-    pipe: &std::process::ChildStdout,
-    expected: usize,
-    until: Instant,
-) -> Option<Vec<u8>> {
+fn read_until(pipe: &std::process::ChildStdout, expected: usize, until: Instant) -> Reply {
     let fd = pipe.as_raw_fd();
     // SAFETY: fcntl on a pipe fd this function's caller owns.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return None;
+            return Reply::Io("the helper's pipe could not be made non-blocking");
         }
     }
     let mut out = Vec::with_capacity(expected);
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        let left = until.checked_duration_since(Instant::now())?;
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return Reply::Late;
+        };
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -260,7 +400,7 @@ fn read_until(
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            return Reply::Io("polling the helper's pipe failed");
         }
         if ready == 0 {
             continue;
@@ -275,14 +415,20 @@ fn read_until(
             ) {
                 continue;
             }
-            return None;
+            return Reply::Io("reading the helper's pipe failed");
         }
         if n == 0 {
-            return (out.len() == expected).then_some(out);
+            return if out.len() == expected {
+                Reply::Pixels(out)
+            } else if out == [FAILED] {
+                Reply::Refused
+            } else {
+                Reply::Short
+            };
         }
         out.extend_from_slice(&chunk[..n as usize]);
         if out.len() > expected {
-            return None;
+            return Reply::Short;
         }
     }
 }
@@ -401,6 +547,36 @@ mod tests {
     #[test]
     fn unit_tests_have_no_helper() {
         // The harness is not the Core: decoding fails instead of running it.
-        assert_eq!(decode(Kind::Png, b"x", 16), None);
+        assert_eq!(decode(Kind::Png, b"x", 16), Decoded::Failed);
+    }
+
+    #[test]
+    fn helper_failures_are_logged_twice_at_most() {
+        let mut state = HEALTH_QUIET;
+        let mut warnings = 0;
+        let mut run = |working: bool| {
+            let (next, warn) = health_step(state, working);
+            state = next;
+            warnings += warn as u32;
+            state
+        };
+        // Working helpers log nothing.
+        for _ in 0..9 {
+            run(true);
+        }
+        assert_eq!(run(true), HEALTH_QUIET);
+        // A broken helper logs its first failure only.
+        for _ in 0..9 {
+            run(false);
+        }
+        assert_eq!(run(false), HEALTH_WARNED);
+        // It works again, then fails again: one more warning, then silence.
+        run(true);
+        for _ in 0..10 {
+            run(false);
+            run(true);
+        }
+        assert_eq!(run(false), HEALTH_SILENT);
+        assert_eq!(warnings, 2);
     }
 }

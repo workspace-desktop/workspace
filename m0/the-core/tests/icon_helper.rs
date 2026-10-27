@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use the_core::iconhelper::{decode_with, spawn_helper, Kind, DEADLINE, HELPER_ARG};
+use the_core::iconhelper::{decode_with, spawn_helper, Decoded, Kind, DEADLINE, HELPER_ARG};
 
 fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_the-core"))
@@ -27,14 +27,14 @@ fn normal_icons_match_the_in_process_decode() {
         let here = the_core::icons::render_svg_here(SVG.as_bytes(), px).unwrap();
         assert_eq!(
             decode_with(exe(), Kind::Svg, SVG.as_bytes(), px, DEADLINE),
-            Some(here),
+            Decoded::Pixels(here),
             "svg {px}"
         );
         let data = png(64);
         let here = the_core::icons::render_png_here(&data, px).unwrap();
         assert_eq!(
             decode_with(exe(), Kind::Png, &data, px, DEADLINE),
-            Some(here),
+            Decoded::Pixels(here),
             "png {px}"
         );
     }
@@ -43,7 +43,7 @@ fn normal_icons_match_the_in_process_decode() {
     let here = the_core::icons::render_png_here(&largest, 144).unwrap();
     assert_eq!(
         decode_with(exe(), Kind::Png, &largest, 144, DEADLINE),
-        Some(here),
+        Decoded::Pixels(here),
         "1024 px png"
     );
     // A theme icon of this machine, when there is one.
@@ -65,7 +65,7 @@ fn normal_icons_match_the_in_process_decode() {
         };
         assert!(here.is_some(), "{file}");
         assert_eq!(
-            decode_with(exe(), kind, &data, 48, DEADLINE),
+            decode_with(exe(), kind, &data, 48, DEADLINE).pixels(),
             here,
             "{file}"
         );
@@ -148,7 +148,7 @@ fn hostile_inputs_fail_within_the_deadline() {
         let t = Instant::now();
         assert_eq!(
             decode_with(exe(), Kind::Svg, text.as_bytes(), 48, DEADLINE),
-            None,
+            Decoded::Failed,
             "{name}"
         );
         assert!(
@@ -190,11 +190,13 @@ fn decoder_crashes_stay_in_the_helper() {
     ];
     for (name, text) in &cases {
         let t = Instant::now();
-        assert_eq!(
-            decode_with(exe(), Kind::SvgUnguarded, text.as_bytes(), 48, DEADLINE),
-            None,
-            "{name}"
-        );
+        let got = decode_with(exe(), Kind::SvgUnguarded, text.as_bytes(), 48, DEADLINE);
+        // A crash is final; running out of time may pass, and is retried.
+        if name.starts_with("stack") {
+            assert_eq!(got, Decoded::Failed, "{name}");
+        } else {
+            assert!(got.pixels().is_none(), "{name}");
+        }
         assert!(
             t.elapsed() < DEADLINE + Duration::from_millis(500),
             "{name}: {:?}",
@@ -205,7 +207,8 @@ fn decoder_crashes_stay_in_the_helper() {
     let t = Instant::now();
     assert_eq!(
         decode_with(exe(), Kind::Svg, SVG.as_bytes(), 48, Duration::ZERO),
-        None
+        Decoded::Transient,
+        "a missed deadline may pass"
     );
     assert!(t.elapsed() < Duration::from_millis(500));
 }
@@ -288,6 +291,49 @@ fn the_helper_inherits_nothing_and_is_confined() {
     assert!(!child.wait().unwrap().success());
 }
 
+/// A helper that cannot start is worth another try later; an executable that
+/// is no helper (the Core under a wrapper such as valgrind) is not.
+#[test]
+fn spawn_failures_are_transient_and_broken_executables_are_not() {
+    let missing = Path::new("/nonexistent/the-core");
+    assert_eq!(
+        decode_with(missing, Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
+        Decoded::Transient
+    );
+    for not_a_helper in ["/usr/bin/true", "/usr/bin/false"] {
+        if Path::new(not_a_helper).exists() {
+            assert_eq!(
+                decode_with(Path::new(not_a_helper), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
+                Decoded::Failed,
+                "{not_a_helper}"
+            );
+        }
+    }
+}
+
+/// A package upgrade unlinks the running Core. The Core runs its helper
+/// through `/proc/self/exe`, a link to the mapped file rather than a path, so
+/// exec still finds the deleted binary. `/proc/self/fd/N` resolves the same
+/// way, and this test can point it at a deleted copy of the Core.
+#[test]
+fn a_deleted_helper_binary_still_runs() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("deleted-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("the-core");
+    std::fs::copy(exe(), &copy).unwrap();
+    let file = std::fs::File::open(&copy).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    let link = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+    let target = std::fs::read_link(&link).unwrap();
+    assert!(target.to_string_lossy().ends_with(" (deleted)"), "{target:?}");
+    let here = the_core::icons::render_svg_here(SVG.as_bytes(), 16).unwrap();
+    assert_eq!(
+        decode_with(Path::new(&link), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
+        Decoded::Pixels(here)
+    );
+}
+
 /// Time per icon, helper spawn included, and the helpers' peak memory. Run
 /// with `cargo test --release --test icon_helper -- --ignored --nocapture`.
 #[test]
@@ -302,7 +348,7 @@ fn measure_helper_cost() {
             let runs = 40;
             let t = Instant::now();
             for _ in 0..runs {
-                assert!(decode_with(exe(), kind, data, 96, DEADLINE).is_some());
+                assert!(matches!(decode_with(exe(), kind, data, 96, DEADLINE), Decoded::Pixels(_)));
             }
             let helper = t.elapsed() / runs;
             let t = Instant::now();
