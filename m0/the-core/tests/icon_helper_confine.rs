@@ -8,8 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::Once;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard, Once};
 
 use the_core::iconhelper::{decode_with, force_fd_walk, spawn_helper, Decoded, FdWalk, Kind, DEADLINE};
 
@@ -18,6 +17,14 @@ const CHILD_ENV: &str = "THESHELL_TEST_LOW_LIMITS";
 
 fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_the-core"))
+}
+
+/// The tests here that fork run one at a time. A plain child, such as the
+/// low-limits run of this binary, keeps every fd it inherits without CLOEXEC
+/// until it exits, so it must not fork while another test holds one open.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The soft and hard value of `name` in /proc/`pid`/limits.
@@ -31,6 +38,7 @@ fn limit(pid: u32, name: &str) -> Vec<String> {
 /// started with low limits would run the Core, and has it decode.
 #[test]
 fn low_inherited_limits_clamp_instead_of_failing() {
+    let _serial = one_at_a_time();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "with_low_limits", "--test-threads=1", "--nocapture"])
@@ -106,6 +114,7 @@ extern "C" fn open_fd_before_fork() {
 /// or seccomp refusing close_range), or every fd number (no /proc).
 #[test]
 fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
+    let _serial = one_at_a_time();
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
         assert_eq!(unsafe { libc::pthread_atfork(Some(open_fd_before_fork), None, None) }, 0);
@@ -121,9 +130,11 @@ fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
             libc::close(high);
             libc::fcntl(read_end, libc::F_SETFL, libc::O_NONBLOCK);
         }
-        // Other spawns hold a copy only between their fork and exec.
+        // No other test here forks while this one runs, so a copy of the
+        // write end could only be in the helper. The wait ends at the first
+        // end of file; the bound is for a loaded machine.
         let mut pfd = libc::pollfd { fd: read_end, events: libc::POLLIN, revents: 0 };
-        unsafe { libc::poll(&mut pfd, 1, 2000) };
+        unsafe { libc::poll(&mut pfd, 1, 30_000) };
         let mut byte = 0u8;
         let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
         assert_eq!(n, 0, "{walk:?}: end of file, not EAGAIN: the helper holds no copy");
@@ -132,16 +143,15 @@ fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
         let _ = child.wait();
     }
 
-    // The /proc walk costs about what a spawn costs.
+    // Decoding works through the /proc walk. What it costs per icon is in
+    // icon_helper.rs's ignored measurement, not a wall-clock bound here.
     force_fd_walk(FdWalk::Proc);
     let here = the_core::icons::render_svg_here(SVG.as_bytes(), 16).unwrap();
-    let t = Instant::now();
     for _ in 0..5 {
         assert_eq!(
             decode_with(exe(), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
             Decoded::Pixels(here.clone())
         );
     }
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     force_fd_walk(FdWalk::Range);
 }

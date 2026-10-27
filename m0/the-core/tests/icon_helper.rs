@@ -6,7 +6,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use the_core::iconhelper::{decode_with, spawn_helper, Decoded, Kind, DEADLINE, HELPER_ARG};
+use the_core::iconhelper::{
+    decode_with, force_fd_walk, spawn_helper, Decoded, FdWalk, Kind, DEADLINE, HELPER_ARG,
+};
 
 fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_the-core"))
@@ -20,20 +22,45 @@ fn png(px: u32) -> Vec<u8> {
 
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><linearGradient id="g"><stop offset="0" stop-color="#e01b24"/><stop offset="1" stop-color="#3584e4"/></linearGradient></defs><circle cx="8" cy="8" r="7" fill="url(#g)"/></svg>"##;
 
-/// A normal icon comes back exactly as the in-process decoder draws it.
+/// How long a test waits for something that normally takes milliseconds. The
+/// waits end as soon as it happens, so the bound only matters on failure; it
+/// is long enough that a loaded CI runner does not miss it.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Run `decode` again while it answers Transient for want of a run that
+/// counts, as told by `ran`, a few dozen times at most. A test that writes an
+/// executable can lose the race with another test's fork: the child holds a
+/// copy of the write fd until it execs, and exec of the file fails with
+/// ETXTBSY meanwhile, which decode_with answers like any spawn failure.
+fn retry_while_busy(mut decode: impl FnMut() -> Decoded, ran: impl Fn(&Decoded) -> bool) -> Decoded {
+    let mut got = decode();
+    for _ in 0..100 {
+        if ran(&got) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        got = decode();
+    }
+    got
+}
+
+/// A normal icon comes back exactly as the in-process decoder draws it. This
+/// checks the pixels, not the speed, so the decodes get [`PATIENCE`] instead
+/// of the real deadline: a loaded runner can take longer than 1.5 s for the
+/// largest PNG.
 #[test]
 fn normal_icons_match_the_in_process_decode() {
     for px in [16u16, 48, 144] {
         let here = the_core::icons::render_svg_here(SVG.as_bytes(), px).unwrap();
         assert_eq!(
-            decode_with(exe(), Kind::Svg, SVG.as_bytes(), px, DEADLINE),
+            decode_with(exe(), Kind::Svg, SVG.as_bytes(), px, PATIENCE),
             Decoded::Pixels(here),
             "svg {px}"
         );
         let data = png(64);
         let here = the_core::icons::render_png_here(&data, px).unwrap();
         assert_eq!(
-            decode_with(exe(), Kind::Png, &data, px, DEADLINE),
+            decode_with(exe(), Kind::Png, &data, px, PATIENCE),
             Decoded::Pixels(here),
             "png {px}"
         );
@@ -42,7 +69,7 @@ fn normal_icons_match_the_in_process_decode() {
     let largest = png(1024);
     let here = the_core::icons::render_png_here(&largest, 144).unwrap();
     assert_eq!(
-        decode_with(exe(), Kind::Png, &largest, 144, DEADLINE),
+        decode_with(exe(), Kind::Png, &largest, 144, PATIENCE),
         Decoded::Pixels(here),
         "1024 px png"
     );
@@ -65,7 +92,7 @@ fn normal_icons_match_the_in_process_decode() {
         };
         assert!(here.is_some(), "{file}");
         assert_eq!(
-            decode_with(exe(), kind, &data, 48, DEADLINE).pixels(),
+            decode_with(exe(), kind, &data, 48, PATIENCE).pixels(),
             here,
             "{file}"
         );
@@ -238,7 +265,7 @@ fn the_helper_inherits_nothing_and_is_confined() {
         revents: 0,
     };
     // SAFETY: one valid pollfd.
-    unsafe { libc::poll(&mut pfd, 1, 2000) };
+    unsafe { libc::poll(&mut pfd, 1, PATIENCE.as_millis() as i32) };
     let mut byte = 0u8;
     // SAFETY: a one-byte read from a pipe this test owns.
     let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
@@ -246,7 +273,7 @@ fn the_helper_inherits_nothing_and_is_confined() {
     unsafe { libc::close(read_end) };
     // The helper makes itself non-dumpable first thing, which turns its fd
     // table unreadable to this process.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     while std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok() {
         assert!(Instant::now() < deadline, "the helper stayed dumpable");
         std::thread::sleep(Duration::from_millis(5));
@@ -276,7 +303,7 @@ fn the_helper_inherits_nothing_and_is_confined() {
     // The helper raised its own OOM score before it turned non-dumpable. The
     // file stays readable (mode 0644) for a non-dumpable process.
     let oom_path = format!("/proc/{pid}/oom_score_adj");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let score = std::fs::read_to_string(&oom_path).unwrap();
         if score.trim() == "1000" {
@@ -325,22 +352,39 @@ fn spawn_failures_are_transient_and_broken_executables_are_not() {
 
 /// The kernel's OOM killer ends a helper with SIGKILL before the deadline.
 /// That says nothing about the file, so the answer is worth another try. A
-/// stand-in executable kills itself the same way.
+/// stand-in executable kills itself the same way, after it leaves a marker
+/// that shows it ran: a spawn failure would be Transient too.
 #[test]
 fn a_helper_killed_by_sigkill_is_transient() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sigkill-helper-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("killed-helper");
-    std::fs::write(&script, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+    let marker = dir.join("started");
+    // The helper runs with an empty environment, so the marker path is in the
+    // script; `:` and `kill` are shell builtins and need no PATH.
+    std::fs::write(&script, format!("#!/bin/sh\n: > '{}'\nkill -KILL $$\n", marker.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let t = Instant::now();
-    let got = decode_with(&script, Kind::Svg, SVG.as_bytes(), 16, DEADLINE);
-    let took = t.elapsed();
+    // A deadline far beyond the kill: an answer well before it came from the
+    // SIGKILL, not from the Core giving up.
+    let deadline = Duration::from_secs(60);
+    let mut took = Duration::ZERO;
+    let got = retry_while_busy(
+        || {
+            let t = Instant::now();
+            let got = decode_with(&script, Kind::Svg, SVG.as_bytes(), 16, deadline);
+            took = t.elapsed();
+            got
+        },
+        |_| marker.exists(),
+    );
+    let started = marker.exists();
+    let _ = std::fs::remove_file(&marker);
     std::fs::remove_file(&script).unwrap();
     std::fs::remove_dir(&dir).unwrap();
+    assert!(started, "the stand-in never ran");
     assert_eq!(got, Decoded::Transient);
-    assert!(took < DEADLINE, "it ended by itself, not at the deadline: {took:?}");
+    assert!(took < deadline / 2, "it ended by itself, not at the deadline: {took:?}");
 }
 
 /// A package upgrade unlinks the running Core. The Core runs its helper
@@ -352,6 +396,9 @@ fn a_deleted_helper_binary_still_runs() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("deleted-helper-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let copy = dir.join("the-core");
+    // The copy's write fd is CLOEXEC and closed when copy returns, before this
+    // test forks; only a child another test forked meanwhile may still hold
+    // it, until that child execs. retry_while_busy waits that out.
     std::fs::copy(exe(), &copy).unwrap();
     let file = std::fs::File::open(&copy).unwrap();
     std::fs::remove_file(&copy).unwrap();
@@ -360,10 +407,11 @@ fn a_deleted_helper_binary_still_runs() {
     let target = std::fs::read_link(&link).unwrap();
     assert!(target.to_string_lossy().ends_with(" (deleted)"), "{target:?}");
     let here = the_core::icons::render_svg_here(SVG.as_bytes(), 16).unwrap();
-    assert_eq!(
-        decode_with(Path::new(&link), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
-        Decoded::Pixels(here)
+    let got = retry_while_busy(
+        || decode_with(Path::new(&link), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
+        |got| *got != Decoded::Transient,
     );
+    assert_eq!(got, Decoded::Pixels(here));
 }
 
 /// Time per icon, helper spawn included, and the helpers' peak memory. Run
@@ -399,6 +447,19 @@ fn measure_helper_cost() {
         }
     };
     measure("small parent");
+    // The fd-by-fd fallbacks, as on a kernel without CLOSE_RANGE_CLOEXEC or
+    // a system without /proc. This forces them for the whole process, which
+    // leaves other tests correct, only slower.
+    for walk in [FdWalk::Proc, FdWalk::Limit] {
+        force_fd_walk(walk);
+        let runs = 10;
+        let t = Instant::now();
+        for _ in 0..runs {
+            assert!(matches!(decode_with(exe(), Kind::Svg, &svg, 96, DEADLINE), Decoded::Pixels(_)));
+        }
+        eprintln!("small parent: svg with the {walk:?} fd walk: helper {:?} per icon", t.elapsed() / runs);
+    }
+    force_fd_walk(FdWalk::Range);
     // fork copies the parent's page tables: measure again with about the
     // Core's resident memory (150 MB) touched in this process.
     let ballast = vec![1u8; 200 << 20];
