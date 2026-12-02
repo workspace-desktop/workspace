@@ -253,15 +253,19 @@ window.theshell-settings switch {
   border-radius: 99px;
 }
 
-/* A control that is not wired yet (plannedRow) or not available right now must
- * not look switched on: drop the accent fill and dim it. */
-window.theshell-settings switch:disabled,
-window.theshell-settings switch:checked:disabled {
+/* A control that is not wired yet (plannedRow) must not look switched on: no
+ * accent fill, dimmed. Only planned controls: a live switch that is on but
+ * briefly insensitive (Bluetooth while it powers up) keeps its on look. */
+window.theshell-settings switch.settings-planned,
+window.theshell-settings switch.settings-planned:checked {
   background: alpha(currentColor, 0.12);
   opacity: 0.5;
 }
-window.theshell-settings switch:disabled slider {
+window.theshell-settings switch.settings-planned slider {
   background: alpha(#eceaf0, 0.6);
+}
+window.theshell-settings switch:disabled {
+  opacity: 0.6;
 }
 window.theshell-settings button:disabled,
 window.theshell-settings dropdown:disabled > button {

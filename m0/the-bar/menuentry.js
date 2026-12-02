@@ -3,8 +3,10 @@
 // once, checked, and copied into a plain object; anything else is ignored.
 
 // The most entries one extension adds to a menu, and the most choices one entry
-// lists. Only that many are looked at, however long the array is.
-export const MAX_ENTRIES = 32;
+// lists. Only that many are looked at, however long the array is. The entry cap is
+// high because the tray flattens an app's whole menu into entries (a network applet
+// lists every connection); it only stops a runaway array.
+export const MAX_ENTRIES = 512;
 export const MAX_CHOICES = 12;
 
 // Read one property. A throwing getter counts as missing.

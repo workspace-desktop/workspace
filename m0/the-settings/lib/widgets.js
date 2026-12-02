@@ -184,7 +184,7 @@ const ClampLayout = GObject.registerClass(class SettingsClampLayout extends Gtk.
 });
 
 // A Gtk.Box holding `child`, at most `max` px wide and centred.
-function clamp(child, max) {
+export function clamp(child, max) {
     const holder = new Gtk.Box({ hexpand: true });
     holder.set_layout_manager(new ClampLayout(max));
     holder.append(child);
@@ -404,6 +404,7 @@ export function plannedRow(title, subtitle, control) {
     // A preview switch stays off: an "on" switch for a feature that does not
     // exist yet reads as a setting that is already active.
     if (control instanceof Gtk.Switch) control.set_active(false);
+    control.add_css_class('settings-planned');
     const h = row(title, subtitle, control);
     const badge = plannedBadge();
     // badge sits between the text and the disabled control

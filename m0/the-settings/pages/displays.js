@@ -19,7 +19,7 @@ try {
     LayerShell = null;
 }
 
-import { heading, dim } from '../lib/widgets.js';
+import { heading, dim, clamp, PAGE_MAX_WIDTH } from '../lib/widgets.js';
 import { screenNumber } from '../../the-theme/screen-numbers.js';
 
 const OUTPUTS_BUS = ['org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1'];
@@ -32,9 +32,8 @@ function buildPanel(ctx) {
         spacing: 12,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 24,
-        margin_end: 24,
-        halign: Gtk.Align.CENTER,
+        margin_start: 32,
+        margin_end: 32,
         hexpand: true,
     });
     box.set_size_request(380, -1);
@@ -694,7 +693,8 @@ function buildPanel(ctx) {
 
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-    scroller.set_child(box);
+    // Same width rule as every other page (widgets.js page()).
+    scroller.set_child(clamp(box, PAGE_MAX_WIDTH + 64));
     root = scroller;
     // Badges follow the page on and off screen.
     scroller.connect('map', () => refreshIdentify());
