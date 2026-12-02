@@ -1137,6 +1137,15 @@ function installHandleCss() {
             '.theshell-menu button.menu-item-destructive { color: #ff7b72; }' +
             '.theshell-menu button.menu-item-destructive:hover { background: alpha(#ff7b72, 0.14); }' +
             '.theshell-menu .menu-item-value { opacity: 0.6; margin-left: 16px; }' +
+            '.theshell-menu image.menu-item-value { margin-left: 4px; }' +
+            // The on/off state of a menu row: a small switch, drawn only.
+            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.22); }' +
+            '.theshell-menu switch.menu-switch slider { background: #ffffff; border: none; box-shadow: none; }' +
+            '.theshell-menu switch.menu-switch slider { min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; }' +
+            '.theshell-menu switch.menu-switch:checked { background: #3584e4; }' +
+            // An expanded choice list sits indented under its row.
+            '.theshell-menu .menu-choices { margin: 0 0 4px 8px; }' +
+            '.theshell-menu button.menu-choice { padding: 4px 12px; }' +
             '.theshell-menu .menu-title { font-weight: 700; font-size: 0.9em; opacity: 0.7; padding: 4px 12px 2px 12px; }' +
             '.theshell-context-menu separator { margin: 4px 8px; min-height: 1px; background: alpha(currentColor, 0.12); }' +
             '.theshell-menu.theshell-context-menu > contents { padding: 6px; border-radius: 12px; }' +

@@ -2,19 +2,25 @@
 // Run: node m0/the-bar/tests/menuentry.test.js
 import assert from 'node:assert/strict';
 
-import { normalizeEntry } from '../menuentry.js';
+import { normalizeEntry, MAX_CHOICES } from '../menuentry.js';
 
-assert.deepEqual(normalizeEntry({ label: 'Pin Files', activate() {} }), { label: 'Pin Files', value: null });
-assert.deepEqual(normalizeEntry({ label: 'Indicators', value: 'Bottom' }), { label: 'Indicators', value: 'Bottom' });
-// An on/off entry shows its state where a value would go.
-assert.deepEqual(normalizeEntry({ label: 'Reverse order', checked: false }), { label: 'Reverse order', value: 'Off' });
-assert.deepEqual(normalizeEntry({ label: 'Group windows', checked: true }), { label: 'Group windows', value: 'On' });
-// An explicit value wins over checked.
-assert.deepEqual(normalizeEntry({ label: 'x', value: 'Dots', checked: true }), { label: 'x', value: 'Dots' });
+const plain = { value: null, checked: null, choices: null };
+assert.deepEqual(normalizeEntry({ label: 'Pin Files', activate() {} }), { label: 'Pin Files', ...plain });
+assert.deepEqual(normalizeEntry({ label: 'Indicators', value: 'Bottom' }), { ...plain, label: 'Indicators', value: 'Bottom' });
+assert.deepEqual(normalizeEntry({ label: 'Reverse order', checked: false }), { ...plain, label: 'Reverse order', checked: false });
+assert.deepEqual(
+    normalizeEntry({ label: 'Style', choices: [{ label: 'Dots', selected: true }, { label: 'Solid' }, { label: 3 }, null] }),
+    { ...plain, label: 'Style', choices: [{ label: 'Dots', selected: true }, { label: 'Solid', selected: false }] });
+// Long lists are cut, and a list with nothing usable counts as no list.
+assert.equal(normalizeEntry({ label: 'x', choices: Array.from({ length: 40 }, (_, i) => ({ label: `${i}` })) }).choices.length, MAX_CHOICES);
+assert.equal(normalizeEntry({ label: 'x', choices: [{ label: 1 }] }).choices, null);
+assert.equal(normalizeEntry({ label: 'x', choices: 'abc' }).choices, null);
+// `selected` counts only when it is exactly true.
+assert.equal(normalizeEntry({ label: 'x', choices: [{ label: 'a', selected: 'yes' }] }).choices[0].selected, false);
 // Wrong types from extension code are dropped, never shown or thrown on.
-assert.deepEqual(normalizeEntry({ label: 42, value: 7, checked: 'yes' }), { label: '', value: null });
-assert.deepEqual(normalizeEntry({ label: 'x', value: '' }), { label: 'x', value: null });
-assert.deepEqual(normalizeEntry(null), { label: '', value: null });
-assert.deepEqual(normalizeEntry(undefined), { label: '', value: null });
+assert.deepEqual(normalizeEntry({ label: 42, value: 7, checked: 'yes' }), { label: '', ...plain });
+assert.deepEqual(normalizeEntry({ label: 'x', value: '' }), { label: 'x', ...plain });
+assert.deepEqual(normalizeEntry(null), { label: '', ...plain });
+assert.deepEqual(normalizeEntry(undefined), { label: '', ...plain });
 
 console.log('menuentry: ok');

@@ -514,37 +514,25 @@ export function enable(ctx) {
         });
     }
 
-    const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
-    // The menu shows the current value on the right; a click moves to the next one.
+    // Each indicator setting lists its values; the menu expands the list in place
+    // with the current one checked.
     const shown = (v) => (typeof v === 'string' && v ? v[0].toUpperCase() + v.slice(1) : '');
+    const choiceEntry = (label, values, key) => ({
+        label,
+        choices: values.map((v) => ({
+            label: shown(v),
+            selected: settings.indicators[key] === v,
+            activate: () => {
+                settings.indicators[key] = v;
+                writeSettings();
+                rebuild();
+            },
+        })),
+    });
     const indicatorEntries = () => [
-        {
-            label: 'Indicators',
-            value: shown(settings.indicators.position),
-            activate: () => {
-                settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
-                writeSettings();
-                rebuild();
-            },
-        },
-        {
-            label: 'Focused style',
-            value: shown(settings.indicators.focused),
-            activate: () => {
-                settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
-                writeSettings();
-                rebuild();
-            },
-        },
-        {
-            label: 'Running style',
-            value: shown(settings.indicators.running),
-            activate: () => {
-                settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
-                writeSettings();
-                rebuild();
-            },
-        },
+        choiceEntry('Indicators', INDICATOR_POSITIONS, 'position'),
+        choiceEntry('Focused style', INDICATOR_STYLES, 'focused'),
+        choiceEntry('Running style', INDICATOR_STYLES, 'running'),
     ];
 
     const directionEntry = () => ({

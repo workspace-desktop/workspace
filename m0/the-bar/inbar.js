@@ -29,7 +29,7 @@ import {
     extMoveToSlot,
 } from './items.js';
 import { makeChoiceRow } from './editor.js';
-import { menuItem, menuTitle, appendSeparator } from './menuitem.js';
+import { menuItem, menuChoices, menuTitle, appendSeparator } from './menuitem.js';
 import { spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 
 // Fixed-spacer stepper bounds — the same range the popup editor offers.
@@ -299,35 +299,54 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         // entries alone carry no title.
         if (custom.length || inEditMode()) box.append(menuTitle(e.name));
         if (custom.length) {
+            // Re-resolve at click time: the extension may have hot-reloaded or
+            // been torn down while the menu sat open — the captured activate
+            // would run a RETIRED instance against its disposed ctx and leak
+            // every resource it acquires.
+            //
+            // Matched on the entry's own id when it has one, because a label is
+            // not an identity. Every app's entry in the taskbar is called "Pin
+            // to Dock", so if the icons re-rendered while the menu sat open —
+            // a window opening is enough — position i at the same coordinates
+            // could be a DIFFERENT app whose entry passes a label check, and
+            // the click pinned an app the user never picked.
+            const freshEntry = (item, i) => {
+                const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
+                if (!fresh) return null;
+                const sameEntry = item.id || fresh.id
+                    ? fresh.id === item.id
+                    : fresh.label === item.label;
+                return sameEntry ? fresh : null;
+            };
+            const run = (fn, what) => {
+                try {
+                    fn();
+                } catch (err) {
+                    logError(err, `bar: '${what}' menu entry threw`);
+                }
+            };
             custom.forEach((item, i) => {
+                if (item.choices) {
+                    // A choice closes the menu like any other entry; the same
+                    // re-resolve applies, and the choice must still carry the
+                    // label the user clicked.
+                    box.append(menuChoices(item, (k) => {
+                        close();
+                        const fresh = freshEntry(item, i);
+                        const pick = fresh?.choices?.[k];
+                        if (!pick || pick.label !== item.choices[k].label) return;
+                        run(pick.activate, `${item.label}: ${pick.label}`);
+                    }));
+                    return;
+                }
                 const b = menuItem(item);
                 b.connect('clicked', () => {
                     // Close FIRST: an activate() that opens its own grabbing popover
                     // must not nest it under this menu's live grab (xdg-shell demands
                     // grabbing popups parent the topmost grabbing popup).
                     close();
-                    // Re-resolve at click time: the extension may have hot-reloaded or
-                    // been torn down while the menu sat open — the captured activate
-                    // would run a RETIRED instance against its disposed ctx and leak
-                    // every resource it acquires.
-                    //
-                    // Matched on the entry's own id when it has one, because a label is
-                    // not an identity. Every app's entry in the taskbar is called "Pin
-                    // to Dock", so if the icons re-rendered while the menu sat open —
-                    // a window opening is enough — position i at the same coordinates
-                    // could be a DIFFERENT app whose entry passes a label check, and
-                    // the click pinned an app the user never picked.
-                    const fresh = host.contextMenuFor(hit.uuid, lx, ly)[i];
-                    if (!fresh) return;
-                    const sameEntry = item.id || fresh.id
-                        ? fresh.id === item.id
-                        : fresh.label === item.label;
-                    if (!sameEntry) return;
-                    try {
-                        fresh.activate();
-                    } catch (err) {
-                        logError(err, `bar: '${item.label}' menu entry threw`);
-                    }
+                    const fresh = freshEntry(item, i);
+                    if (fresh) run(fresh.activate, item.label);
                 });
                 box.append(b);
             });

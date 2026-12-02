@@ -29,6 +29,7 @@ import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } 
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
+import { MAX_CHOICES } from './menuentry.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1247,11 +1248,21 @@ export class ExtensionHost {
             // exact failure this containment promises to prevent. activate is BOUND
             // to its own entry, so a plain-method `activate() { this.thing() }` keeps
             // working after the snapshot strips it off its object.
+            // A choice list (menuentry.js): each choice needs a string label and
+            // its own activate. An entry with usable choices needs no activate.
+            const choicesOf = (it) => {
+                if (!Array.isArray(it.choices)) return null;
+                const list = it.choices
+                    .filter((c) => c && typeof c.label === 'string' && typeof c.activate === 'function')
+                    .slice(0, MAX_CHOICES)
+                    .map((c) => ({ label: c.label, selected: c.selected === true, activate: c.activate.bind(c) }));
+                return list.length ? list : null;
+            };
             return items
-                .filter(
-                    (it) => it && typeof it.label === 'string' && typeof it.activate === 'function'
-                )
-                .map((it) => ({
+                .filter((it) => it && typeof it.label === 'string')
+                .map((it) => ({ it, choices: choicesOf(it) }))
+                .filter(({ it, choices }) => choices || typeof it.activate === 'function')
+                .map(({ it, choices }) => ({
                     label: it.label,
                     // Optional stable identity, for callers that re-resolve an entry
                     // later. A label is not an identity: every app's entry is called
@@ -1261,7 +1272,8 @@ export class ExtensionHost {
                     // on the right, and a check mark for on/off entries.
                     value: typeof it.value === 'string' ? it.value : null,
                     checked: typeof it.checked === 'boolean' ? it.checked : null,
-                    activate: it.activate.bind(it),
+                    choices,
+                    activate: typeof it.activate === 'function' ? it.activate.bind(it) : () => {},
                 }));
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
