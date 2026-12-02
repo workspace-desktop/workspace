@@ -145,49 +145,51 @@ export const runCmdWithInput = (argv, input, { timeoutMs = 0, env = null } = {})
 // cards start at the same place on every page.
 export const PAGE_MAX_WIDTH = 680;
 
-// Holds one child at most `max` px wide, centred in whatever space it gets.
-// GTK 4 has no max-width; libadwaita's AdwClamp does this, and the shell does not
-// depend on libadwaita.
-const Clamp = GObject.registerClass(class SettingsClamp extends Gtk.Widget {
-    _init(child, max) {
-        super._init({ hexpand: true });
+// Lays out a container's first child at most `max` px wide, centred in whatever
+// space the container gets. GTK 4 has no max-width; libadwaita's AdwClamp does this,
+// and the shell does not depend on libadwaita. A layout manager rather than a widget
+// subclass: the container stays a native Gtk.Box, which frees its child in C when it
+// is disposed (a JS dispose vfunc cannot run during garbage collection).
+const ClampLayout = GObject.registerClass(class SettingsClampLayout extends Gtk.LayoutManager {
+    _init(max) {
+        super._init();
         this._max = max;
-        this._child = child;
-        child.set_parent(this);
     }
 
-    vfunc_get_request_mode() {
+    vfunc_get_request_mode(_widget) {
         return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH;
     }
 
-    vfunc_measure(orientation, forSize) {
-        if (!this._child) return [0, 0, -1, -1];
+    vfunc_measure(widget, orientation, forSize) {
+        const child = widget.get_first_child();
+        if (!child) return [0, 0, -1, -1];
         if (orientation === Gtk.Orientation.HORIZONTAL) {
-            const [min, nat] = this._child.measure(orientation, forSize);
+            const [min, nat] = child.measure(orientation, forSize);
             return [min, Math.max(min, Math.min(nat, this._max)), -1, -1];
         }
         const width = forSize < 0 ? forSize : Math.min(forSize, this._max);
-        const [min, nat] = this._child.measure(orientation, width);
+        const [min, nat] = child.measure(orientation, width);
         return [min, nat, -1, -1];
     }
 
-    vfunc_size_allocate(width, height, baseline) {
-        if (!this._child) return;
-        const [childMin] = this._child.measure(Gtk.Orientation.HORIZONTAL, -1);
+    vfunc_allocate(widget, width, height, baseline) {
+        const child = widget.get_first_child();
+        if (!child) return;
+        const [childMin] = child.measure(Gtk.Orientation.HORIZONTAL, -1);
         const w = Math.max(childMin, Math.min(width, this._max));
         const x = Math.max(0, Math.floor((width - w) / 2));
         const t = new Gsk.Transform().translate(new Graphene.Point({ x, y: 0 }));
-        this._child.allocate(w, height, baseline, t);
-    }
-
-    vfunc_dispose() {
-        if (this._child) {
-            this._child.unparent();
-            this._child = null;
-        }
-        super.vfunc_dispose();
+        child.allocate(w, height, baseline, t);
     }
 });
+
+// A Gtk.Box holding `child`, at most `max` px wide and centred.
+function clamp(child, max) {
+    const holder = new Gtk.Box({ hexpand: true });
+    holder.set_layout_manager(new ClampLayout(max));
+    holder.append(child);
+    return holder;
+}
 
 // The standard page container: title, optional subtitle, then content groups.
 // Returned wrapped in a ScrolledWindow so long pages never clip; content fills
@@ -214,7 +216,7 @@ export function page(title, subtitle = null) {
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
     // The clamp counts the margins too, so the content itself is up to
     // PAGE_MAX_WIDTH - 64 px wide.
-    scroller.set_child(new Clamp(box, PAGE_MAX_WIDTH + 64));
+    scroller.set_child(clamp(box, PAGE_MAX_WIDTH + 64));
     return { widget: scroller, box };
 }
 
