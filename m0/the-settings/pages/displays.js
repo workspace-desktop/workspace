@@ -683,7 +683,7 @@ function buildPanel(ctx) {
                     // countdown, or has UNSAVED EDITS (a reload would silently
                     // discard them; they'll see fresh state after Apply/Revert).
                     if (signal === 'Changed' && !dragging && !revertTimerId && !dirty) reload();
-                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply your edits or reopen this page to refresh.');
+                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply your edits, or close and reopen Settings to refresh.');
                 });
                 reload();
             } catch (e) {

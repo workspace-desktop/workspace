@@ -195,7 +195,7 @@ function build(ctx) {
                 if (!shown) {
                     unavailableProfiles(holder, ppd
                         ? 'No power profiles are available on this hardware'
-                        : 'Power profiles service is not running');
+                        : 'power-profiles-daemon is not running');
                 }
                 const blank = Gtk.DropDown.new_from_strings(['5 minutes', '10 minutes', '15 minutes', 'Never']);
                 holder.append(group('Coming soon', [

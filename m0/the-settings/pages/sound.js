@@ -248,7 +248,7 @@ function build(ctx) {
             }
             if (!holder._ph) {
                 holder._ph = placeholder('audio-volume-high-symbolic', 'No audio service',
-                    'The audio service is not reachable from this session. Sound controls appear automatically when it is running.');
+                    'WirePlumber is not reachable from this session. Sound controls appear automatically when it is running.');
                 holder.append(holder._ph);
             }
         }

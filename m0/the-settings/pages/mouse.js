@@ -211,7 +211,7 @@ function build(ctx) {
         ]));
 
         // Extra buttons: one row per button the config knows a name for. A binding
-        // is written into `mouse.buttons`; "Send to the app" removes it.
+        // is written into `mouse.buttons`; "Send to app, default" removes it.
         const bound = cfg.mouse.buttons && typeof cfg.mouse.buttons === 'object' ? cfg.mouse.buttons : {};
         content.append(group('Extra mouse buttons', [
             dim('Most mice with side buttons report them as Back and Forward. Bound buttons do not reach apps.'),

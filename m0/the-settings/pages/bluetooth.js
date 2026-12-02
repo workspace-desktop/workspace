@@ -211,7 +211,7 @@ function build(ctx) {
             if (!haveAdapter) {
                 note.set_label('');
                 statusHolder.append(placeholder('bluetooth-active-symbolic', 'No Bluetooth adapter',
-                    'No Bluetooth adapter was found. Controls appear when an adapter is available.'));
+                    'No adapter found, or BlueZ is not running. Controls appear when an adapter is available.'));
                 return;
             }
 

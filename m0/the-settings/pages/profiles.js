@@ -317,7 +317,7 @@ function applyProfile(profile) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
-        return 'Could not save config.json. Check permissions or fix invalid JSON.';
+        return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';
     }
     return null;
 }

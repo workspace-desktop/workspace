@@ -266,7 +266,7 @@ function themeCard(t, isCurrent, onPick) {
  */
 function translucencyGroup(ctx) {
     const current = () => shellTranslucency(shellConfig());
-    const failed = 'Could not save settings. Check config.json permissions or formatting.';
+    const failed = 'Could not save settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';
     let reverting = false;
 
     let blurActive = false;
@@ -984,7 +984,7 @@ function build(ctx) {
             revertingRadius = true;
             spin.set_value(windowsCfg().radius);
             revertingRadius = false;
-            ctx.oops('Could not save settings. Check config.json permissions or formatting.');
+            ctx.oops('Could not save settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
         }, { min: 0, max: 64, step: 1 });
     const animR = switchRow('Animate windows', 'Animate windows when opening, closing, or moving',
         windowsCfg().animations, (on, sw) => {
