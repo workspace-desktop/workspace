@@ -36,8 +36,8 @@ function build(_ctx) {
     const clearBtn = new Gtk.Button({ label: 'Clear' });
     clearBtn.connect('clicked', () => proxy?.ClearHistoryRemote(() => {}));
     const liveGroup = group(null, [
-        row('Do Not Disturb', 'Banners are silenced; critical alerts break through; everything still lands in the history', dndSw),
-        row('Notification history', "Kept for this session; the bell on the bar shows it", clearBtn),
+        row('Do not disturb', 'Silence banners. Critical alerts still show, and everything stays in history', dndSw),
+        row('Notification history', 'Kept for this session and shown in the bar bell menu', clearBtn),
     ]);
 
     const sync = () => {
@@ -53,7 +53,7 @@ function build(_ctx) {
         note.set_label('');
         holder.append(placeholder('preferences-system-notifications-symbolic',
             'Notification service not running',
-            "In a full session the shell serves toasts and history itself. Nested under another desktop, the host owns notifications."));
+            'In a full session, the shell handles notifications and history. Nested under another desktop, the host handles them.'));
     };
 
     try {
@@ -74,7 +74,7 @@ function build(_ctx) {
                     }
                     proxy = p;
                     p.connectSignal('Changed', () => sync());
-                    note.set_label("Served by the-notifications: freedesktop spec, toasts top-right, history in the bell.");
+                    note.set_label('Notifications appear at the top right. History is in the bar bell menu.');
                     holder.append(liveGroup);
                     syncing = true;
                     dndSw.set_active(result?.[0] === true);
@@ -88,8 +88,8 @@ function build(_ctx) {
     const sounds = new Gtk.Switch({ active: true });
     const lock = new Gtk.Switch({ active: true });
     box.append(group('Coming soon', [
-        plannedRow('Notification sounds', 'Per the sound-name hint', sounds),
-        plannedRow('Per-app policies', 'Allow/silence individual apps', lock),
+        plannedRow('Notification sounds', 'Play the sound requested by an app', sounds),
+        plannedRow('Per-app rules', 'Allow or silence individual apps', lock),
     ]));
     return widget;
 }
@@ -98,10 +98,10 @@ export default {
     id: 'notifications',
     title: 'Notifications',
     icon: 'preferences-system-notifications-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['notification', 'banner', 'do not disturb', 'dnd', 'alerts', 'toast'],
     sections: [
-        { title: 'Do Not Disturb', keywords: ['dnd', 'silence', 'focus'] },
+        { title: 'Do not disturb', keywords: ['dnd', 'silence', 'focus'] },
         { title: 'Notification history', keywords: ['clear', 'center'] },
     ],
     build,

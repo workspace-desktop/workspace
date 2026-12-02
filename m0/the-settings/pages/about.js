@@ -13,7 +13,7 @@ const gb = (bytes) => `${(bytes / (1024 ** 3)).toFixed(1)} GB`;
 function cpuModel() {
     const info = readFile('/proc/cpuinfo') || '';
     const m = info.match(/model name\s*:\s*(.+)/);
-    if (!m) return 'unknown';
+    if (!m) return 'Unknown';
     const cores = (info.match(/^processor\s*:/gm) || []).length;
     return `${m[1].trim()}${cores ? ` × ${cores}` : ''}`;
 }
@@ -21,7 +21,7 @@ function cpuModel() {
 function memTotal() {
     const info = readFile('/proc/meminfo') || '';
     const m = info.match(/MemTotal:\s*(\d+)\s*kB/);
-    return m ? gb(parseInt(m[1], 10) * 1024) : 'unknown';
+    return m ? gb(parseInt(m[1], 10) * 1024) : 'Unknown';
 }
 
 // The version line for a BUILD-INFO file: key=value lines that the installer and
@@ -47,14 +47,14 @@ function build(_ctx) {
     const name = new Gtk.Label({ label: 'Workspace', xalign: 0 });
     name.add_css_class('about-hero-title');
     hero.append(name);
-    hero.append(dim('A from-scratch, GNOME-faithful desktop shell. It runs its own Wayland compositor, and every surface is an isolated process.'));
+    hero.append(dim('A Wayland desktop shell with its own compositor. Each shell component runs in its own process.'));
     box.append(hero);
 
     // An installed session has no git repository, and asking git there could answer
     // for a home directory kept in git. With a BUILD-INFO, git is never asked.
     const buildInfo = readFile(GLib.build_filenamev([ROOT, 'BUILD-INFO']));
-    const installed = buildInfo === null ? null : buildInfoLabel(buildInfo) || 'unknown build';
-    const shellVersion = infoRow('Shell version', installed || 'development checkout');
+    const installed = buildInfo === null ? null : buildInfoLabel(buildInfo) || 'Unknown build';
+    const shellVersion = infoRow('Shell version', installed || 'Development checkout');
     const windowing = infoRow('Windowing', `the-core (Wayland · ${GLib.getenv('WAYLAND_DISPLAY') || 'unknown socket'})`);
     box.append(group('Shell', [
         shellVersion,
@@ -89,11 +89,11 @@ function build(_ctx) {
     box.append(group('System', rows));
 
     box.append(group('Documentation', [
-        infoRow('Configuration', 'CONFIG.md covers bars, wallpaper, displays.json'),
-        infoRow('Theming', 'THEMING.md. One CSS file restyles everything'),
-        infoRow('Bar extensions', 'the-bar/EXTENSIONS.md. Every bar item is a hot-reloadable extension'),
+        infoRow('Configuration', 'CONFIG.md covers bars, wallpaper, and displays.json'),
+        infoRow('Theming', 'THEMING.md covers custom CSS themes'),
+        infoRow('Bar extensions', 'the-bar/EXTENSIONS.md covers bar extensions'),
     ]));
-    box.append(dim('Right-click any bar to edit it in place. Controls still marked "Planned" are designed and waiting on shell plumbing they can\'t fake — screen blanking and the lock screen, per-app camera and location permissions, custom shortcuts, active screen edges, and changing your password.'));
+    box.append(dim('Right-click any bar to edit it in place. Controls marked "Planned" are not wired up yet, including screen blanking, lock screen, per-app permissions, custom shortcuts, active screen edges, and password changes.'));
     return widget;
 }
 

@@ -27,7 +27,7 @@ let activeTrial = null;
  * away again.
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
-    if (activeTrial) return 'Decide on the change you just made first (Keep or Revert).';
+    if (activeTrial) return 'Choose Keep or Revert for the current change first.';
     const dir = takeSnapshot(reason, { allowEmpty: true });
     if (!dir) {
         // Applying without a way back is the one thing this must never do.
@@ -48,7 +48,7 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     // Modal over Settings: nothing else changes the arrangement until this is
     // answered, so the revert restores exactly what the trial replaced.
     const win = new Gtk.Window({
-        title: 'Keep the changes?',
+        title: 'Keep changes?',
         transient_for: parent,
         modal: parent !== null,
         resizable: false,
@@ -71,7 +71,7 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     // thumbnails delays the ticks, and the countdown must not stretch with it.
     const deadline = GLib.get_monotonic_time() + TRIAL_SECONDS * GLib.USEC_PER_SEC;
     const secondsLeft = () => Math.max(0, Math.ceil((deadline - GLib.get_monotonic_time()) / GLib.USEC_PER_SEC));
-    const text = () => `It goes back to how it was in ${secondsLeft()} seconds unless you keep it.`;
+    const text = () => `Reverts in ${secondsLeft()} seconds unless you keep it.`;
     const body = new Gtk.Label({ label: text(), xalign: 0, wrap: true });
     box.append(body);
 
@@ -101,7 +101,7 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     const revert = () => {
         stop();
         const err = applySnapshot({ dir }, files);
-        if (err && typeof ctx?.oops === 'function') ctx.oops(`The change could not be reverted. ${err}`);
+        if (err && typeof ctx?.oops === 'function') ctx.oops(`Could not revert the change. ${err}`);
         win.close();
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old

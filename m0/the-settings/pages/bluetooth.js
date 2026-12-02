@@ -61,8 +61,8 @@ function build(ctx) {
     box.append(statusHolder);
 
     // Devices
-    const devicesGroup = group('My Devices', []);
-    const availableGroup = group('Available Devices', []);
+    const devicesGroup = group('My devices', []);
+    const availableGroup = group('Available devices', []);
     const scanBtn = new Gtk.Button({ label: `Scan for ${SCAN_SECONDS}s` });
     const scanRow = row('Nearby devices', 'Put the device in pairing mode first', scanBtn);
 
@@ -211,7 +211,7 @@ function build(ctx) {
             if (!haveAdapter) {
                 note.set_label('');
                 statusHolder.append(placeholder('bluetooth-active-symbolic', 'No Bluetooth adapter',
-                    'BlueZ (bluetoothctl) found no controller in this session. Controls appear automatically when one is available.'));
+                    'No Bluetooth adapter was found. Controls appear when an adapter is available.'));
                 return;
             }
 
@@ -259,7 +259,7 @@ function build(ctx) {
                     dim(scanned.length ? 'No new devices found in the last scan.' : 'Scan to look for nearby devices.'));
             }
             statusHolder.append(availableGroup);
-            statusHolder.append(dim('Pairing uses "Just Works" (no passkey). A device that requires a displayed passkey needs the shell’s confirm agent, which is still to come.'));
+            statusHolder.append(dim('Pairs devices without a passkey. Devices that require a displayed passkey are not supported yet.'));
         } finally {
             refreshing = false;
         }
@@ -288,8 +288,8 @@ export default {
     keywords: ['bluetooth', 'pair', 'wireless', 'headphones', 'device', 'connect', 'scan'],
     sections: [
         { title: "Adapter", keywords: ["radio", "on off", "power"] },
-        { title: "My Devices", keywords: ["paired", "connect", "forget", "headphones"] },
-        { title: "Available Devices", keywords: ["scan", "pair", "nearby"] },
+        { title: "My devices", keywords: ["paired", "connect", "forget", "headphones"] },
+        { title: "Available devices", keywords: ["scan", "pair", "nearby"] },
     ],
     build,
 };

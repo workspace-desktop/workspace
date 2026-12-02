@@ -42,7 +42,7 @@ function fontRow(st, title, subtitle, key) {
 
 function build(ctx) {
     const { widget, box } = page('Fonts',
-        'These apply to every app that follows the desktop font settings.');
+        'Applies to apps that follow desktop font settings.');
 
     const st = ifaceSettings();
     if (!st) {
@@ -51,20 +51,20 @@ function build(ctx) {
     }
 
     box.append(group('Preferred fonts', [
-        fontRow(st, 'Interface text', 'Menus, buttons, the shell', 'font-name'),
-        fontRow(st, 'Document text', 'Reading and writing surfaces', 'document-font-name'),
+        fontRow(st, 'Interface text', 'Menus, buttons, and the shell', 'font-name'),
+        fontRow(st, 'Document text', 'Documents and text editors', 'document-font-name'),
         fontRow(st, 'Monospace text', 'Terminals and code', 'monospace-font-name'),
     ]));
 
     const HINTING = ['full', 'medium', 'slight', 'none'];
     const AA = ['rgba', 'grayscale', 'none'];
     box.append(group('Rendering', [
-        comboRow('Hinting', 'How strongly glyphs snap to the pixel grid',
+        comboRow('Hinting', 'How strongly letters snap to the pixel grid',
             ['Full', 'Medium', 'Slight', 'None'],
             Math.max(0, HINTING.indexOf(st.get_string('font-hinting'))),
             (idx) => st.set_string('font-hinting', HINTING[idx])),
-        comboRow('Antialiasing', 'Subpixel suits LCDs; greyscale is display-agnostic',
-            ['Subpixel (for LCD screens)', 'Standard (greyscale)', 'None'],
+        comboRow('Antialiasing', 'Subpixel fits LCD screens. Greyscale works on any display.',
+            ['Subpixel (LCD screens)', 'Standard (greyscale)', 'None'],
             Math.max(0, AA.indexOf(st.get_string('font-antialiasing'))),
             (idx) => st.set_string('font-antialiasing', AA[idx])),
     ]));
@@ -83,7 +83,7 @@ function build(ctx) {
         spin.set_value(st.get_double('text-scaling-factor'));
         applying = false;
     });
-    box.append(group('Size', [row('Text scaling factor', '1.00 = default; applies live', spin)]));
+    box.append(group('Size', [row('Text scaling factor', '1.00 is the default. Changes apply right away.', spin)]));
 
     return widget;
 }
@@ -92,7 +92,7 @@ export default {
     id: 'fonts',
     title: 'Fonts',
     icon: 'font-x-generic-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['font', 'text', 'size', 'scaling', 'hinting', 'antialiasing', 'accessibility', 'monospace'],
     sections: [
         { title: 'Preferred fonts', keywords: ['interface', 'document', 'monospace'] },

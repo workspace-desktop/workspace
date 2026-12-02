@@ -41,16 +41,16 @@ function repeatRow(title, subtitle, value, { min, max, step }, onCancel, onSet) 
 }
 
 const SHORTCUTS = [
-    ['Super (tap)', 'Toggle the overview'],
-    ['Super (double-tap)', 'Open the app grid'],
-    ['Super + Space', 'Open the app launcher'],
-    ['Super + T', 'Tile this workspace (BSP)'],
-    ['Super + M', 'Mixed layout (float + tile zones)'],
+    ['Super (tap)', 'Toggle overview'],
+    ['Super (double-tap)', 'Open app grid'],
+    ['Super + Space', 'Open app launcher'],
+    ['Super + T', 'Tile workspace (BSP)'],
+    ['Super + M', 'Mixed layout (floating and tiled zones)'],
     ['Super + G', 'Floating layout'],
-    ['Super + F', 'Float / unfloat the focused window'],
+    ['Super + F', 'Toggle floating for focused window'],
     ['Shift + Super + F', 'Always float this app'],
-    ['Print Screen', 'Screenshot UI'],
-    ['Esc', 'Close the overview'],
+    ['Print Screen', 'Open screenshot tool'],
+    ['Esc', 'Close overview'],
 ];
 
 function build(ctx) {
@@ -58,7 +58,7 @@ function build(ctx) {
 
     const layoutRow = infoRow('Layout', '…');
     const modelRow = infoRow('Model', '…');
-    box.append(group('Input Source', [layoutRow, modelRow]));
+    box.append(group('Input source', [layoutRow, modelRow]));
 
     (async () => {
         const res = await runCmd(['localectl', 'status']);
@@ -69,34 +69,34 @@ function build(ctx) {
             modelRow._value.set_label(model.trim());
         } else {
             layoutRow._value.set_label('us (fallback)');
-            modelRow._value.set_label('unknown');
+            modelRow._value.set_label('Unknown');
         }
     })();
 
-    box.append(group('Shell Shortcuts', SHORTCUTS.map(([k, d]) => infoRow(d, k))));
+    box.append(group('Shell shortcuts', SHORTCUTS.map(([k, d]) => infoRow(d, k))));
 
     const cancels = [];
     ctx.onTeardown(() => { for (const fn of cancels) fn(); });
     const kb = inputConfig().keyboard;
     const saveRepeat = (key, value) => {
         if (!setInputOption('keyboard', key, value)) {
-            ctx.oops('Could not save the repeat settings — config.json is unwritable or changed under us. Try again.');
+            ctx.oops('Could not save repeat settings. config.json could not be written or changed outside Settings. Try again.');
         }
     };
-    box.append(group('Key Repeat', [
-        repeatRow('Delay', 'How long a key is held before it starts repeating (ms)',
+    box.append(group('Key repeat', [
+        repeatRow('Delay', 'Milliseconds to hold a key before it repeats',
             kb.repeatDelay ?? DEFAULT_DELAY, { min: 100, max: 2000, step: 10 },
             (c) => cancels.push(c), (v) => saveRepeat('repeatDelay', v)),
-        repeatRow('Speed', 'Repeats per second once it starts',
+        repeatRow('Speed', 'Repeats per second',
             kb.repeatRate ?? DEFAULT_RATE, { min: 1, max: 100, step: 1 },
             (c) => cancels.push(c), (v) => saveRepeat('repeatRate', v)),
     ]));
 
-    const add = new Gtk.Button({ label: 'Add Shortcut…' });
+    const add = new Gtk.Button({ label: 'Add shortcut…' });
     box.append(group('Coming soon', [
-        plannedRow('Custom shortcuts', 'Bind commands and shell actions (Shortcuts1 bus interface)', add),
+        plannedRow('Custom shortcuts', 'Bind commands and shell actions', add),
     ]));
-    box.append(dim('Layout switching per-session and input-method support are on the long tail (M8+).'));
+    box.append(dim('Per-session layout switching and input methods are not wired up yet.'));
     return widget;
 }
 
@@ -110,7 +110,7 @@ export default {
         { title: "Keyboard layout", keywords: ["language", "xkb", "input source"] },
         { title: "Shell shortcuts", keywords: ["keybinding", "hotkey", "super"] },
         { title: "Custom shortcuts", keywords: ["keybinding", "bind"] },
-        { title: "Key Repeat", keywords: ["repeat rate", "delay", "speed", "hold"] },
+        { title: "Key repeat", keywords: ["repeat rate", "delay", "speed", "hold"] },
     ],
     build,
 };

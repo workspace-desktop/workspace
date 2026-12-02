@@ -97,7 +97,7 @@ function parseDevices(stdout, section) {
 }
 
 function deviceRow(title, section, onStatus) {
-    const dd = Gtk.DropDown.new_from_strings(['—']);
+    const dd = Gtk.DropDown.new_from_strings(['-']);
     let devices = [];
     let syncing = false;
     dd.connect('notify::selected', () => {
@@ -213,7 +213,7 @@ function build(ctx) {
     box.append(holder);
 
     let available = null; // tri-state: null = probing
-    const note = dim('Probing the audio service…');
+    const note = dim('Checking audio service…');
     holder.append(note);
 
     const out = volumeRow('Output volume', SINK, onStatus);
@@ -228,7 +228,7 @@ function build(ctx) {
         if (available === ok) return;
         available = ok;
         if (ok) {
-            note.set_label('Volumes and device switching apply instantly via WirePlumber.');
+            note.set_label('Volume and device changes apply immediately.');
             // The audio stack came (back) up: drop the no-audio banner.
             if (holder._ph) {
                 holder.remove(holder._ph);
@@ -248,7 +248,7 @@ function build(ctx) {
             }
             if (!holder._ph) {
                 holder._ph = placeholder('audio-volume-high-symbolic', 'No audio service',
-                    'WirePlumber (wpctl) is not reachable from this session. Sound controls appear automatically when the audio stack is running.');
+                    'The audio service is not reachable from this session. Sound controls appear automatically when it is running.');
                 holder.append(holder._ph);
             }
         }
@@ -268,7 +268,7 @@ function build(ctx) {
     });
     widget.connect('destroy', () => GLib.source_remove(poll));
 
-    box.append(dim('System sounds and per-application mixing arrive with the shell audio applet (M7).'));
+    box.append(dim('Per-app volume mixing is not available yet.'));
 
     // --- Alert sound (GNOME's None/Click/String/Swing/Hum set) ---
     // Selection persists as `shell.alertSound` in config.json; the
@@ -315,7 +315,7 @@ function build(ctx) {
                 if (!check.get_active()) return;
                 if (current() !== value) {
                     if (!patchShell({ alertSound: value })) {
-                        ctx.oops('Writing config.json failed. Check permissions and disk space.');
+                        ctx.oops('Could not save config.json. Check permissions and disk space.');
                         // Restore the persisted selection so the UI doesn't show
                         // a value that was never written (bot review).
                         const persisted = current();

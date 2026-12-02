@@ -181,12 +181,12 @@ function aspectUnder(widget) {
 
 // Shipped themes + swatch colors for the preview cards (bg, accent, text).
 export const THEMES = [
-    { id: 'stock', name: 'Stock', desc: 'The default look', file: null, sw: ['#241f31', '#3584e4', '#ffffff'] },
-    { id: 'nord', name: 'Nord', desc: 'Arctic blues', file: 'config/themes/nord.css', sw: ['#2e3440', '#88c0d0', '#eceff4'] },
-    { id: 'sunset', name: 'Sunset', desc: 'Warm gradients', file: 'config/themes/sunset.css', sw: ['#2a1a2e', '#ff7e79', '#ffe8d6'] },
-    { id: 'mono', name: 'Mono', desc: 'Flat near-black', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
-    { id: 'example', name: 'Starter', desc: 'Documented base to edit', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
-    { id: 'plan9', name: 'Plan 9', desc: 'rio and acme: pale yellow, greygreen', file: 'config/themes/plan9.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
+    { id: 'stock', name: 'Stock', desc: 'Default theme', file: null, sw: ['#241f31', '#3584e4', '#ffffff'] },
+    { id: 'nord', name: 'Nord', desc: 'Arctic blue palette', file: 'config/themes/nord.css', sw: ['#2e3440', '#88c0d0', '#eceff4'] },
+    { id: 'sunset', name: 'Sunset', desc: 'Warm gradient palette', file: 'config/themes/sunset.css', sw: ['#2a1a2e', '#ff7e79', '#ffe8d6'] },
+    { id: 'mono', name: 'Mono', desc: 'Flat near-black palette', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
+    { id: 'example', name: 'Starter', desc: 'Documented starter file', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
+    { id: 'plan9', name: 'Plan 9', desc: 'Pale yellow and grey-green', file: 'config/themes/plan9.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
 ];
 const themeSource = (t) => (t.file ? readFile(GLib.build_filenamev([ROOT, t.file])) : '');
 
@@ -266,15 +266,15 @@ function themeCard(t, isCurrent, onPick) {
  */
 function translucencyGroup(ctx) {
     const current = () => shellTranslucency(shellConfig());
-    const failed = 'Saving failed. The config may be corrupt, changed under you, or unwritable.';
+    const failed = 'Could not save settings. Check config.json permissions or formatting.';
     let reverting = false;
 
     let blurActive = false;
-    const note = dim('Blur is off right now. The compositor turns it off on software rendering '
-        + 'and when the GPU cannot keep up, so shell surfaces stay nearly opaque.');
+    const note = dim('Blur is off right now. The compositor disables it on software rendering '
+        + 'or when the GPU cannot keep up, so shell surfaces stay nearly opaque.');
     const syncNote = () => note.set_visible(current().blur && !blurActive);
 
-    const strengthR = sliderRow('Blur strength', 'How strongly the background behind shell surfaces is blurred',
+    const strengthR = sliderRow('Blur strength', 'Strength of the background blur behind shell surfaces',
         current().blurStrength, (v) => { if (!reverting) strengthWrite.call(Math.round(v)); },
         { min: MIN_STRENGTH, max: MAX_STRENGTH, step: 1, snap: true });
     strengthR._scale.set_draw_value(true);
@@ -288,7 +288,7 @@ function translucencyGroup(ctx) {
         ctx.oops(failed);
     });
 
-    const blurR = switchRow('Blur', 'Blur what is behind bars, menus, notifications, the launcher and the app grid',
+    const blurR = switchRow('Blur', 'Blur behind bars, menus, notifications, launcher, and app grid',
         current().blur, (on, sw) => {
             if (reverting) return;
             if (!patchShell({ blur: on })) {
@@ -303,7 +303,7 @@ function translucencyGroup(ctx) {
     strengthR.set_sensitive(current().blur);
 
     const pct = (v) => Math.round(v * 100);
-    const transR = sliderRow('Transparency', 'How much of what is behind shows through shell surfaces',
+    const transR = sliderRow('Transparency', 'How much background shows through shell surfaces',
         pct(current().transparency), (v) => { if (!reverting) transWrite.call(Math.round(v) / 100); },
         { min: 0, max: pct(MAX_TRANSPARENCY), step: 5, snap: true });
     transR._scale.set_draw_value(true);
@@ -353,7 +353,7 @@ function translucencyGroup(ctx) {
 
 function build(ctx) {
     const { widget, box } = page('Appearance',
-        'A theme is one CSS file. Picking one restyles every shell surface live; see THEMING.md.');
+        'Themes restyle every shell surface immediately using a single CSS file.');
 
     // --- Style ---
     const cards = new Gtk.FlowBox({
@@ -382,7 +382,7 @@ function build(ctx) {
                     reason: 'pre-theme',
                     what: `The ${picked.name} theme`,
                     apply: () => (applyTheme(picked) ? null
-                        : `Writing ${THEME_TARGET} failed. Check permissions and disk space.`),
+                        : `Could not write ${THEME_TARGET}. Check permissions and disk space.`),
                     onRevert: () => rebuildCards(),
                     files: ['theme.css'],
                 });
@@ -469,7 +469,7 @@ function build(ctx) {
             b.add_css_class('flat');
             b.connect('clicked', () => {
                 if (!patchShell({ accent: hex }))
-                    ctx.oops('Writing config.json failed. Check permissions and disk space.');
+                    ctx.oops('Could not save config.json. Check permissions and disk space.');
                 syncAccent();
             });
             swBtns.push([b, hex]);
@@ -496,7 +496,7 @@ function build(ctx) {
         const next = { ...wp(), ...patch };
         delete next.from_profile;
         const ok = writeConfigPatch({ wallpaper: next });
-        if (!ok) ctx.oops('Writing config.json failed. Check permissions and disk space.');
+        if (!ok) ctx.oops('Could not save config.json. Check permissions and disk space.');
         syncPreview();
         return ok;
     };
@@ -539,7 +539,7 @@ function build(ctx) {
             previewNote.set_label(`Image: ${img}`);
         } else if (c.source === 'folder') {
             previewFrame.set_visible(false);
-            const f = typeof c.folder === 'string' ? c.folder : (c.folder?.light || c.folder?.dark || '—');
+            const f = typeof c.folder === 'string' ? c.folder : (c.folder?.light || c.folder?.dark || '-');
             // Rotation lives INSIDE the folder object (the-wallpaper's contract).
             const rotation = (typeof c.folder === 'object' && c.folder?.rotation) || 'slideshow';
             previewNote.set_label(`Folder: ${f}   ·   ${rotation}`);
@@ -561,9 +561,9 @@ function build(ctx) {
         }
     };
 
-    const pickImage = new Gtk.Button({ label: 'Choose Image…' });
+    const pickImage = new Gtk.Button({ label: 'Choose image…' });
     pickImage.connect('clicked', () => {
-        const dialog = new Gtk.FileDialog({ title: 'Choose a wallpaper image' });
+        const dialog = new Gtk.FileDialog({ title: 'Choose wallpaper image' });
         dialog.open(ctx.getWindow(), null, (d, res) => {
             try {
                 const path = d.open_finish(res)?.get_path();
@@ -571,9 +571,9 @@ function build(ctx) {
             } catch (e) { /* dismissed */ }
         });
     });
-    const pickFolder = new Gtk.Button({ label: 'Choose Folder…' });
+    const pickFolder = new Gtk.Button({ label: 'Choose folder…' });
     pickFolder.connect('clicked', () => {
-        const dialog = new Gtk.FileDialog({ title: 'Choose a wallpaper folder' });
+        const dialog = new Gtk.FileDialog({ title: 'Choose wallpaper folder' });
         dialog.select_folder(ctx.getWindow(), null, (d, res) => {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
@@ -755,9 +755,9 @@ function build(ctx) {
         const folderMode = resolvesToFolder();
         if (folderMode && pickScreen !== 0 && pickWorkspace === 0) {
             ctx.oops(
-                'Per-monitor wallpapers need image mode — the folder slideshow draws the '
-                + 'same folder on every screen. Switch the source to a single image first, '
-                + 'or set this for a workspace instead.');
+                'Per-monitor wallpapers require image mode. Folder slideshow uses the '
+                + 'same folder on every screen. Pick a single image first, '
+                + 'or set a wallpaper for a workspace instead.');
             return;
         }
         patchScope({ source: 'image', default: next });
@@ -883,17 +883,17 @@ function build(ctx) {
         const entries = [];
         for (const [conn, v] of Object.entries(obj(w.outputs))) {
             const n = nameOfPath(v);
-            if (n) entries.push({ text: `${labelFor(conn)} — ${n}`, ws: null, conn });
+            if (n) entries.push({ text: `${labelFor(conn)}: ${n}`, ws: null, conn });
         }
         for (const [ws, scope] of Object.entries(obj(w.workspaces))) {
             const sc = obj(scope);
             const n = nameOfPath(sc.default);
-            if (n) entries.push({ text: `Workspace ${Number(ws) + 1} — ${n}`, ws: Number(ws), conn: null });
+            if (n) entries.push({ text: `Workspace ${Number(ws) + 1}: ${n}`, ws: Number(ws), conn: null });
             for (const [conn, v] of Object.entries(obj(sc.outputs))) {
                 const m = nameOfPath(v);
                 if (m) {
                     entries.push({
-                        text: `Workspace ${Number(ws) + 1} · ${labelFor(conn)} — ${m}`,
+                        text: `Workspace ${Number(ws) + 1} · ${labelFor(conn)}: ${m}`,
                         ws: Number(ws),
                         conn,
                     });
@@ -905,7 +905,7 @@ function build(ctx) {
             return;
         }
         overrideBox.set_visible(true);
-        overrideBox.append(dim('Overrides — these screens and workspaces ignore the wallpaper above'));
+        overrideBox.append(dim('Overrides: these screens and workspaces ignore the wallpaper above'));
         for (const e of entries) {
             const line = new Gtk.Box({ spacing: 8 });
             const lbl = new Gtk.Label({ label: e.text, xalign: 0, hexpand: true, ellipsize: 3 });
@@ -944,12 +944,12 @@ function build(ctx) {
         sw.set_active(value);
         reverting = false;
     };
-    const stacksR = switchRow('Use Stacks', 'macOS-style: group loose files into stacks by kind',
+    const stacksR = switchRow('Use stacks', 'Group loose desktop files into stacks by kind',
         desk().stacks === true, (on, sw) => {
             if (reverting) return;
             if (!patchDesktop({ stacks: on })) revert(sw, desk().stacks === true);
         });
-    const iconsR = switchRow('Show desktop icons', 'The contents of ~/Desktop, on the wallpaper',
+    const iconsR = switchRow('Show desktop icons', 'Show files from ~/Desktop on the wallpaper',
         desk().icons === true, (on, sw) => {
             if (reverting) return;
             // Only follow through on a LANDED write — a failed one is reverted
@@ -976,7 +976,7 @@ function build(ctx) {
         cfg.windows = { ...base, ...patch };
     });
     let revertingRadius = false;
-    const radiusR = spinRow('Rounded corners', 'Corner radius of app windows in pixels; 0 keeps them square',
+    const radiusR = spinRow('Rounded corners', 'Corner radius of app windows in pixels. Set 0 for square corners',
         windowsCfg().radius, (v, spin) => {
             if (revertingRadius) return;
             if (patchWindows({ radius: v })) return;
@@ -984,16 +984,16 @@ function build(ctx) {
             revertingRadius = true;
             spin.set_value(windowsCfg().radius);
             revertingRadius = false;
-            ctx.oops('Saving failed. The config may be corrupt, changed under you, or unwritable.');
+            ctx.oops('Could not save settings. Check config.json permissions or formatting.');
         }, { min: 0, max: 64, step: 1 });
-    const animR = switchRow('Animate windows', 'Windows grow in, shrink away, and glide when the layout moves them',
+    const animR = switchRow('Animate windows', 'Animate windows when opening, closing, or moving',
         windowsCfg().animations, (on, sw) => {
             if (reverting) return;
             if (!patchWindows({ animations: on })) revert(sw, windowsCfg().animations);
         });
     box.append(group('Windows', [radiusR, animR]));
 
-    box.append(dim('A wallpaper picked for one screen or one workspace with the choosers above is written to config.json (see CONFIG.md).'));
+    box.append(dim('Per-screen and per-workspace wallpapers are saved in config.json.'));
 
     // Which screen this window is on is only knowable once it is on one, so the
     // screen-shaped things are built against the largest monitor and corrected here.
@@ -1029,7 +1029,7 @@ export default {
     id: 'appearance',
     title: 'Appearance',
     icon: 'applications-graphics-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['theme', 'style', 'wallpaper', 'background', 'color', 'dark', 'css', 'desktop', 'icons', 'stacks',
         'blur', 'transparency', 'translucent', 'opacity', 'glass'],
     sections: [

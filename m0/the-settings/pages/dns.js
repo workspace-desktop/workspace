@@ -54,16 +54,16 @@ const RESOLVER_ADDRESS = '127.0.0.60';
 
 const STRATEGIES = ['failover', 'round-robin', 'adaptive', 'race'];
 const STRATEGY_LABELS = [
-    'Failover — in order, next one only on failure',
-    'Round-robin — rotate, one query each',
-    'Adaptive — whichever is answering fastest',
-    'Race — ask several at once, first answer wins',
+    'Failover (try next only on failure)',
+    'Round-robin (rotate per query)',
+    'Adaptive (prefer fastest server)',
+    'Race (query several, first answer wins)',
 ];
 const STRATEGY_NOTES = [
-    'Predictable. The second server really is a backup.',
-    'Spreads load, and splits your query history across providers.',
-    'Usually fastest in practice; least predictable.',
-    'Lowest latency and immune to one server stalling — but every server asked sees the query.',
+    'Uses servers in order. The next server is only used as a backup.',
+    'Spreads queries across servers and splits query history across providers.',
+    'Picks whichever server responds fastest. Order varies over time.',
+    'Lowest latency and avoids slow servers, but every queried server sees each lookup.',
 ];
 
 const PROTOCOLS = ['udp', 'tls', 'https'];
@@ -147,7 +147,7 @@ function build(ctx) {
         if (verb === 'status') return runCmd([ctlBin, 'status'], { timeoutMs: READ_TIMEOUT_MS });
         // Root only ever runs the installed, root-owned copy (see CTL_SYSTEM).
         if (!privilegedCtl) {
-            return { ok: false, stderr: 'the-resolver-ctl is not installed system-wide; run the session installer' };
+            return { ok: false, stderr: 'the-resolver-ctl is not installed system-wide. Run the session installer first.' };
         }
         if (stdin !== null) {
             // The helper reads the config from stdin, and pkexec does pass it
@@ -199,7 +199,7 @@ function build(ctx) {
         servers.forEach((server, index) => {
             const controls = new Gtk.Box({ spacing: 6 });
             const up = new Gtk.Button({ icon_name: 'go-up-symbolic', sensitive: index > 0 });
-            up.set_tooltip_text('Move up — order decides failover');
+            up.set_tooltip_text('Move up to raise failover priority');
             up.connect('clicked', () => {
                 [servers[index - 1], servers[index]] = [servers[index], servers[index - 1]];
                 renderServers();
@@ -239,9 +239,9 @@ function build(ctx) {
             const ip = address.get_text().trim();
             const protocol = PROTOCOLS[proto.get_selected()];
             const cert = certName.get_text().trim();
-            if (!ip) return ctx.oops('Enter the server’s IP address.');
+            if (!ip) return ctx.oops('Enter the server\'s IP address.');
             if (protocol !== 'udp' && !cert) {
-                return ctx.oops(`${PROTOCOL_LABELS[proto.get_selected()]} checks the server’s certificate, so it needs the name that certificate is issued for — for example dns.quad9.net.`);
+                return ctx.oops(`${PROTOCOL_LABELS[proto.get_selected()]} checks the server's certificate, so enter its certificate hostname, such as dns.quad9.net.`);
             }
             servers.push(protocol === 'udp' ? { address: ip, protocol }
                 : { address: ip, protocol, name: cert });
@@ -254,7 +254,7 @@ function build(ctx) {
         boxRow.append(proto);
         boxRow.append(certName);
         boxRow.append(add);
-        return row('Add a server', 'Encrypted servers need the name on their certificate', boxRow);
+        return row('Add server', 'Encrypted servers need the name on their certificate', boxRow);
     };
 
     const providerRow = () => {
@@ -287,7 +287,7 @@ function build(ctx) {
 
         if (!resolverBin || !ctlBin) {
             actionHolder.append(group(null, [row('Advanced DNS',
-                'the-resolver is not installed on this system, so the modes above and DNS-over-HTTPS are unavailable. Everything else on this page still applies.',
+                'the-resolver is not installed, so custom strategies and DNS-over-HTTPS are unavailable.',
                 dim('Unavailable'))]));
             return;
         }
@@ -295,16 +295,16 @@ function build(ctx) {
             // A checkout build can test settings but never switch the machine
             // over: the switch runs as root, and root runs the installed copy only.
             actionHolder.append(group(null, [row('Advanced DNS',
-                'the-resolver is built but not installed system-wide. Run the session installer (m0/session/install-systemd-session.sh); it installs the resolver, its polkit action and its system unit. Until then the settings above can be tested but not applied.',
+                'the-resolver is built but not installed system-wide. Run m0/session/install-systemd-session.sh to install it. Until then, you can test settings but not apply them.',
                 dim('Not installed'))]));
             return;
         }
 
         const on = unit.active;
         actionHolder.append(group(null, [
-            switchRow('Use Workspace’s resolver',
-                on ? `Active. This machine resolves through ${RESOLVER_ADDRESS}.`
-                   : 'Off. Your connection’s own DNS servers are in use.',
+            switchRow('Use Workspace resolver',
+                on ? `Active. Resolving through ${RESOLVER_ADDRESS}.`
+                   : 'Off. Using your connection\'s own DNS servers.',
                 on, (want, sw) => {
                     if (busy) return;
                     // Put the switch back; the real state comes from the system
@@ -322,7 +322,7 @@ function build(ctx) {
                     busy = false;
                     if (destroyed) return;
                     say(result.ok
-                        ? `These servers work — answered in ${result.ms} ms.`
+                        ? `These servers work. Answered in ${result.ms} ms.`
                         : `These servers did not resolve: ${result.why}`);
                 }),
         ]));
@@ -645,10 +645,9 @@ function build(ctx) {
                 // put it right — a later disable — has no backup to restore from.
                 ctx.oops(undone.ok
                     ? `Not switching over: ${failures.join(' ')}`
-                    : `Not switching over: ${failures.join(' ')} The resolver could not be `
-                      + `stopped again either (${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}), `
-                      + 'so it is still running. Your DNS was never repointed at it, so nothing '
-                      + 'is broken — stop it from here once that is sorted.');
+                    : `Not switching over: ${failures.join(' ')} Could not stop the resolver either (${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}), `
+                      + 'so it is still running. Your DNS was not changed, so nothing '
+                      + 'is broken. Stop it from here once that is fixed.');
                 say('');
                 return;
             }
@@ -663,22 +662,22 @@ function build(ctx) {
                 { timeoutMs: MUTATE_TIMEOUT_MS });
             if (destroyed) return;
             if (!check.ok) {
-                say('That did not work — putting your DNS back…');
+                say('Lookup failed. Restoring your previous DNS…');
                 const back = await restoreDns();
                 if (destroyed) return;
                 if (back.failed.length) {
                     // Same rule as the disable path: a profile still pointing at the
                     // resolver must not be stranded by stopping it. Leave it up.
                     ctx.oops(
-                        'The resolver started but the machine could not resolve through '
-                        + `it, and DNS could not be handed back for ${back.failed.join(', ')}. `
-                        + 'The resolver is still running so those connections keep working; '
-                        + 'their previous settings are still saved.'
+                        'The resolver started, but DNS lookup failed and previous settings could not be restored for '
+                        + `${back.failed.join(', ')}. `
+                        + 'The resolver is still running so those connections keep working. '
+                        + 'Their previous settings are still saved.'
                     );
                     return;
                 }
                 await ctl('disable');
-                ctx.oops('The resolver started but the machine could not resolve through it, so your previous DNS settings were restored.');
+                ctx.oops('The resolver started, but DNS lookup failed. Your previous DNS settings were restored.');
             } else if (failures.length) {
                 ctx.oops(`Some connections kept their own DNS: ${failures.join('; ')}`);
             }
@@ -691,7 +690,7 @@ function build(ctx) {
     const disableResolver = async () => {
         busy = true;
         try {
-            say('Restoring your connection’s DNS…');
+            say('Restoring your connection\'s DNS…');
             // Order matters: hand DNS back BEFORE stopping the resolver, so
             // there is never a moment pointing at something that isn't running.
             const { guessed, failed } = await restoreDns();
@@ -705,9 +704,9 @@ function build(ctx) {
                 // for than a machine that cannot resolve: leave it running and say so.
                 // Their originals are still recorded, so trying again can finish the job.
                 ctx.oops(
-                    `Could not hand DNS back for ${failed.join(', ')}, so the resolver is `
-                    + 'still running — turning it off now would leave those connections '
-                    + 'with no DNS at all. Their previous settings are still saved; try again.'
+                    `Could not restore DNS for ${failed.join(', ')}, so the resolver is `
+                    + 'still running. Turning it off now would leave those connections '
+                    + 'without DNS. Their previous settings are still saved. Try again.'
                 );
                 return;
             }
@@ -742,14 +741,14 @@ function build(ctx) {
                 for (const server of inUseServers) {
                     const ours = server.startsWith(RESOLVER_ADDRESS);
                     addRow(inUse._card, row(server,
-                        ours ? 'Workspace’s resolver' : 'From this connection', null));
+                        ours ? 'Workspace resolver' : 'From this connection', null));
                 }
             } else {
                 addRow(inUse._card, dim('No DNS servers reported by NetworkManager.'));
             }
             say(unit.active
-                ? 'Queries go through Workspace’s resolver.'
-                : 'Queries go straight to your connection’s DNS servers.');
+                ? 'Queries go through the Workspace resolver.'
+                : 'Queries go directly to your connection\'s DNS servers.');
             renderActions();
         } finally {
             refreshing = false;
@@ -767,8 +766,8 @@ function build(ctx) {
     });
     strategyHolder.append(group('How they are used', [strategyRow]));
     box.append(actionHolder);
-    box.append(dim('Servers are given as IP addresses, including for DNS-over-HTTPS: this is the resolver, so it cannot look a provider’s hostname up before it can resolve anything.'));
-    box.append(dim('Encrypted DNS hides your lookups from the network you are on — not from the server you send them to. Whoever answers your queries can see every name you ask for.'));
+    box.append(dim('Enter servers as IP addresses, even for DNS-over-HTTPS. Because this is the system resolver, it cannot look up a provider\'s hostname before resolving names.'));
+    box.append(dim('Encrypted DNS hides lookups from your local network, not from the DNS provider you choose.'));
 
     renderServers();
     refresh();

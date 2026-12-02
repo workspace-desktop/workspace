@@ -65,18 +65,18 @@ function appRow(label, types, onError) {
 }
 
 function build(ctx) {
-    const { widget, box } = page('Default Apps',
-        'Which application opens each kind of content. Applied system-wide (XDG mime defaults).');
+    const { widget, box } = page('Default apps',
+        'Choose which app opens each file or link type. Applies system-wide.');
 
     const rows = CATEGORIES.map(([label, types]) => appRow(label, types, (msg) => ctx.oops(msg)));
     box.append(group(null, rows));
-    box.append(dim('Startup applications have their own page (System → Startup Apps). Per-app permissions arrive with the portal permission store.'));
+    box.append(dim('Manage startup apps on the Startup apps page under System. Per-app permissions are not wired up yet.'));
     return widget;
 }
 
 export default {
     id: 'apps',
-    title: 'Default Apps',
+    title: 'Default apps',
     icon: 'application-x-executable-symbolic',
     group: 'System',
     keywords: ['default', 'browser', 'mime', 'handler', 'open with', 'mail', 'files'],

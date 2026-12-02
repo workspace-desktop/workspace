@@ -28,7 +28,7 @@ function screenChoices(current) {
                 const c = m.get_connector?.();
                 if (!c) continue;
                 const model = m.get_model?.() || '';
-                out.push({ value: c, label: model ? `${c} — ${model}` : c });
+                out.push({ value: c, label: model ? `${c}, ${model}` : c });
             }
         }
     } catch (e) { /* no display: just the two generic choices */ }
@@ -40,7 +40,7 @@ function screenChoices(current) {
 
 const EDGES = ['top', 'bottom', 'left', 'right'];
 const MODES = ['bar', 'dock', 'floating', 'free'];
-const MODE_LABELS = ['Bar (full edge)', 'Dock (content-sized)', 'Floating bar', 'Free (place anywhere)'];
+const MODE_LABELS = ['Bar (full edge)', 'Dock (fits content)', 'Floating bar', 'Free placement'];
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
 const BLURS = [null, true, false];
@@ -124,8 +124,8 @@ export function newBar(all) {
 }
 
 function build(ctx) {
-    const { widget, box } = page('Bars & Docks',
-        'Bars and docks are one primitive with modes. Changes apply live; right-click any bar to arrange its widgets in place.');
+    const { widget, box } = page('Bars & docks',
+        'Bars and docks share the same settings. Changes apply right away. Right-click any bar to arrange its widgets.');
 
     const listBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
     box.append(listBox);
@@ -159,8 +159,8 @@ function build(ctx) {
         });
         if (ok) return true;
         ctx.oops(missing
-            ? 'This bar changed or is gone in config.json. Reopen this page and retry; nothing was overwritten.'
-            : 'Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
+            ? 'This bar changed or was removed in config.json. Reopen this page and try again. Nothing was overwritten.'
+            : 'Could not save config.json. Reopen this page and try again, or check file permissions and disk space.');
         return false;
     };
 
@@ -196,13 +196,13 @@ function build(ctx) {
     // A "Remove This Bar" row. `locate(bars)` finds the entry to delete in the
     // config as it is inside the race guard, or -1 when it changed meanwhile.
     const removeRow = (title, locate) => {
-        const del = new Gtk.Button({ label: 'Remove This Bar' });
+        const del = new Gtk.Button({ label: 'Remove bar' });
         del.add_css_class('destructive-action');
         del.halign = Gtk.Align.END;
         del.connect('clicked', () => {
             const dialog = new Gtk.AlertDialog({
                 message: `Remove "${title}"?`,
-                detail: 'Its configuration (including placed widgets) is deleted from config.json.',
+                detail: 'Removes this bar and its placed widgets from config.json.',
                 buttons: ['Cancel', 'Remove'],
                 cancel_button: 0,
                 default_button: 0,
@@ -219,7 +219,7 @@ function build(ctx) {
                         return true;
                     });
                     if (removed) rebuild();
-                    else ctx.oops('Removing failed. The bar may already be gone, or the file changed under you; reopen this page and retry.');
+                    else ctx.oops('Could not remove the bar. It may already be gone, or config.json changed. Reopen this page and try again.');
                 } catch (e) { /* dismissed */ }
             });
         });
@@ -267,22 +267,22 @@ function build(ctx) {
                 switchRow('Enabled', null, bar.enabled !== false, (on) => {
                     patchThis({ enabled: on });
                 }),
-                comboRow('Edge', 'Which screen edge the bar lives on', EDGES.map((e) => e[0].toUpperCase() + e.slice(1)),
+                comboRow('Edge', 'Screen edge for this bar', EDGES.map((e) => e[0].toUpperCase() + e.slice(1)),
                     Math.max(0, EDGES.indexOf(bar.edge || 'top')),
                     (i) => patchThis({ edge: EDGES[i] })),
-                comboRow('Mode', 'Preset: how it sizes and reserves space', MODE_LABELS,
+                comboRow('Mode', 'How the bar sizes and reserves screen space', MODE_LABELS,
                     Math.max(0, MODES.indexOf(bar.mode || 'bar')),
                     (i) => { if (patchThis({ mode: MODES[i] })) rebuildSoon(); }),
-                spinRow('Thickness', 'Pixels across the bar (0 = automatic)', bar.size ?? 32,
+                spinRow('Thickness', 'Size in pixels, or 0 for automatic', bar.size ?? 32,
                     (v) => patchThis({ size: v }), { min: 0, max: 256, step: 2 }),
-                spinRow('Rounded corners', 'Corner radius in pixels; 0 keeps the corners square',
+                spinRow('Rounded corners', 'Corner radius in pixels, or 0 for square corners',
                     Number.isFinite(bar.radius) ? Math.max(0, Math.min(64, Math.round(bar.radius))) : modeRadius(bar),
                     (v) => patchThis({ radius: v }), { min: 0, max: 64, step: 1 }),
                 transparencyRow(bar, globalTransparency, (p) => patchThis((cur) => mergeBarTranslucency(cur, p)), track),
-                comboRow('Blur', 'Blur what is behind this bar', BLUR_LABELS,
+                comboRow('Blur', 'Blur the area behind this bar', BLUR_LABELS,
                     Math.max(0, BLURS.indexOf(barTranslucency(bar).blur)),
                     (i) => patchThis((cur) => mergeBarTranslucency(cur, { blur: BLURS[i] }))),
-                comboRow('Visibility', 'When the bar shows', REVEAL_LABELS,
+                comboRow('Visibility', 'When to show this bar', REVEAL_LABELS,
                     Math.max(0, REVEALS.indexOf(bar.reveal || 'always')),
                     (i) => patchThis({ reveal: REVEALS[i] })),
                 (() => {
@@ -290,12 +290,12 @@ function build(ctx) {
                     // A port the bar names that is not plugged in right now is still
                     // offered, so the current choice always shows as itself.
                     const screens = screenChoices(bar.output || 'primary');
-                    return comboRow('Screen', 'The main screen follows the primary; every screen gets its own copy',
+                    return comboRow('Screen', 'Main screen follows your primary display. Every screen puts a copy on each monitor.',
                         screens.map((c) => c.label),
                         Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
                         (i) => patchThis({ output: screens[i].value }));
                 })(),
-                row('Widgets', `${itemCount} placed. Right-click the bar itself to arrange them`, (() => {
+                row('Widgets', `${itemCount} placed. Right-click the bar to arrange them.`, (() => {
                     const l = new Gtk.Label({ label: '' });
                     l.add_css_class('dim-label');
                     return l;
@@ -304,8 +304,8 @@ function build(ctx) {
             if (!active) {
                 g._card.set_sensitive(false);
                 g.append(dim(statuses[idx] === 'duplicate'
-                    ? 'Duplicate id, ignored by the bar. Remove it, or give it its own id in config.json.'
-                    : 'No id, ignored by the bar. Remove it, or give it an id in config.json.'));
+                    ? 'Duplicate ID, ignored by the bar. Remove it or give it a unique ID in config.json.'
+                    : 'Missing ID, ignored by the bar. Remove it or add an ID in config.json.'));
             }
             // Remove button, tucked at the end of the card. Outside the
             // greyed card for an ignored entry, which can only be removed. An
@@ -330,7 +330,7 @@ function build(ctx) {
         mappedOnce = true;
     });
 
-    const add = new Gtk.Button({ label: 'Add Bar' });
+    const add = new Gtk.Button({ label: 'Add bar' });
     add.add_css_class('suggested-action');
     add.halign = Gtk.Align.START;
     add.connect('clicked', () => {
@@ -340,19 +340,19 @@ function build(ctx) {
             return;
         }
         if (writeConfigPatch({ bars: [...all, newBar(all)] })) rebuild();
-        else ctx.oops('Saving failed. Either the file changed under you (reopen this page and retry) or the write itself failed; check permissions and disk space.');
+        else ctx.oops('Could not save config.json. Reopen this page and try again, or check file permissions and disk space.');
     });
     box.append(add);
-    box.append(dim('Advanced fields like layer, length, alignment, margins and per-widget settings live in config.json. CONFIG.md documents every field.'));
+    box.append(dim('Advanced options like layer, length, alignment, margins, and widget settings are in config.json. See CONFIG.md for details.'));
 
     return widget;
 }
 
 export default {
     id: 'bars',
-    title: 'Bars & Docks',
+    title: 'Bars & docks',
     icon: 'view-grid-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['bar', 'panel', 'dock', 'taskbar', 'tray', 'widgets', 'edge', 'transparency', 'blur', 'radius'],
     sections: [
         { title: "Bar edge", keywords: ["top", "bottom", "position"] },

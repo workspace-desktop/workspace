@@ -14,15 +14,15 @@ import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../the-theme
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
-    'Mixed (float + tile zones)',
+    'Mixed (floating and tiled zones)',
     'Tiled (BSP)',
     'Rows',
     'Monocle (one at a time)',
     'Spiral',
     'Dwindle',
-    'Smeary (lanes side by side, scrolls sideways)',
-    'Smeary (lanes stacked, scrolls up and down)',
-    'Rio (Plan 9: sweep windows into place)',
+    'Smeary (side-by-side lanes, horizontal scroll)',
+    'Smeary (stacked lanes, vertical scroll)',
+    'Rio (sweep windows into place)',
     'Floating',
 ];
 
@@ -46,7 +46,7 @@ function offerPlan9Look(ctx) {
     if (!plan9 || plan9Declined || currentThemeId() === 'plan9') return;
     const dialog = new Gtk.AlertDialog({
         message: 'Switch to the Plan 9 look too?',
-        detail: 'Rio mode works with any theme. The Plan 9 theme gives bars and menus rio\'s pale yellow and greygreen. It can be kept or reverted within 30 seconds, and Appearance has it later too.',
+        detail: 'Rio works with any theme. The Plan 9 theme uses pale yellow and grey-green for bars and menus. You have 30 seconds to keep or revert it, and you can also find it in Appearance.',
         buttons: ['Not now', 'Switch'],
         cancel_button: 0,
         default_button: 1,
@@ -76,10 +76,10 @@ function offerPlan9Look(ctx) {
                         transparency: 0,
                         [TRANSPARENCY_MARK]: { name: 'Plan 9 look', previous: userTransparency(before) },
                     });
-                    if (!set) return 'Writing config.json failed. Check permissions and disk space.';
+                    if (!set) return 'Could not write config.json. Check permissions and disk space.';
                     if (applyTheme(plan9)) return null;
                     patchShell(undo); // nothing half-applied
-                    return 'Writing the theme failed. Check permissions and disk space.';
+                    return 'Could not write theme.css. Check permissions and disk space.';
                 },
                 // Only while the look's value is still in place: a transparency
                 // changed elsewhere during the countdown stays. Checked and
@@ -164,7 +164,7 @@ function build(ctx) {
         } finally {
             reverting = false;
         }
-        ctx.oops('That change was not saved: config.json is unreadable, was changed by another program, or could not be written.');
+        ctx.oops('Could not save config.json. It may be unreadable, unwritable, or changed outside Settings.');
         return false;
     };
     // Where the overview's workspace strip sits, and so which way workspaces
@@ -173,7 +173,7 @@ function build(ctx) {
     const stripIndex = (l) => Math.max(0, STRIPS.indexOf(typeof l.workspaceStrip === 'string' ? l.workspaceStrip : 'auto'));
     const stripRow = comboRow(
         'Workspace strip',
-        'A column beside a side bar switches workspaces up and down; a row on top switches sideways',
+        'A side column switches workspaces vertically. A top row switches sideways.',
         ['Follow the bar', 'Top', 'Left', 'Right'],
         stripIndex(layoutCfg),
         (i, dd) => {
@@ -181,8 +181,8 @@ function build(ctx) {
             saved(patchLayout({ workspaceStrip: STRIPS[i] }), () => dd.set_selected(stripIndex(layoutNow())));
         },
     );
-    box.append(group('Workspace behaviour', [
-        row('Workspaces', 'Dynamic grows as you use them, with one always empty at the end', policyControls),
+    box.append(group('Workspace behavior', [
+        row('Workspaces', 'Dynamic adds workspaces as needed and keeps one empty at the end', policyControls),
         stripRow,
     ]));
 
@@ -228,7 +228,7 @@ function build(ctx) {
     });
     tilingSwitchSync = tileSwitch;
     box.append(group('Tiling', [
-        row('New workspaces start tiled', 'Off: new workspaces are floating; per-workspace toggles below and in Quick Settings', tileSwitch),
+        row('New workspaces start tiled', 'When off, new workspaces start floating. You can still change each workspace below or in Quick Settings.', tileSwitch),
         modeRow,
         spinRow('Window gaps', 'Pixels between tiled windows', Number.isInteger(layoutCfg.gap) ? layoutCfg.gap : 4,
             (v, spin) => {
@@ -260,7 +260,7 @@ function build(ctx) {
     const modeIndex = (mode) => (typeof mode === 'string' && LAYOUTS.includes(mode) ? LAYOUTS.indexOf(mode) + 1 : 0);
     const otherScreensRow = comboRow(
         'Other screens',
-        'The layout every screen beside the main one runs, on every workspace',
+        'Layout used on secondary screens across all workspaces',
         ['Same as the main screen', ...LAYOUT_LABELS],
         modeIndex(outputModes().secondary),
         (i, dd) => {
@@ -375,12 +375,12 @@ function build(ctx) {
                     : l.maximizeToNewWorkspace === false ? 'inPlace' : 'auto');
             const current = maximiseMode(layoutCfg);
             return comboRow(
-                'Maximise',
-                'A workspace of its own is created on the fly and closed again when the window is restored — only on screens that have workspaces',
+                'Maximize',
+                'Creates a temporary workspace for the window and closes it on restore. Only applies to screens with workspaces.',
                 [
-                    'Automatic — own workspace when tiled next to others, else fill the screen',
+                    'Automatic (own workspace if tiled with others, else fill screen)',
                     'Fill the screen',
-                    'A workspace of its own',
+                    'Own workspace',
                 ],
                 MODES.indexOf(current),
                 (i, dd) => {
@@ -407,11 +407,11 @@ function build(ctx) {
             child = next;
         }
         // Layout PER WORKSPACE via SetLayout, seeded from the live
-        // Workspaces1.Layouts readback (falls back to "—" if unavailable).
+        // Workspaces1.Layouts readback (falls back to "-" if unavailable).
         const live = liveLayouts;
         for (let ws = 0; ws < wsCount; ws++) {
             const label = ws === active ? `Workspace ${ws + 1} · active` : `Workspace ${ws + 1}`;
-            const dd = Gtk.DropDown.new_from_strings(['—', ...LAYOUT_LABELS]);
+            const dd = Gtk.DropDown.new_from_strings(['-', ...LAYOUT_LABELS]);
             const liveIdx = LAYOUTS.indexOf(live[ws]);
             dd.set_selected(liveIdx >= 0 ? liveIdx + 1 : 0);
             dd.connect('notify::selected', () => {
@@ -429,7 +429,7 @@ function build(ctx) {
                         }
                     });
             });
-            const go = new Gtk.Button({ label: 'Switch To' });
+            const go = new Gtk.Button({ label: 'Switch to' });
             go.add_css_class('flat');
             go.connect('clicked', () => {
                 if (!proxy) return;
@@ -537,12 +537,12 @@ function build(ctx) {
     });
 
     const edges = new Gtk.Switch({ active: false });
-    box.append(group('Behaviour', [
-        row('Hot corner', 'The top-left corner opens the overview (always on)', dim('Built in')),
-        plannedRow('Active screen edges', 'Snap FLOATING windows by dragging to a screen edge. (Mixed-mode drag-retiling between windows is built in.)', edges),
+    box.append(group('Behavior', [
+        row('Hot corner', 'Top-left corner opens the overview. Always on.', dim('Built in')),
+        plannedRow('Active screen edges', 'Snap floating windows by dragging them to a screen edge. Drag-tiling between windows in Mixed mode already works.', edges),
     ]));
 
-    box.append(dim('Fullscreen apps get a workspace of their own under the dynamic policy, macOS-style.'));
+    box.append(dim('Under the dynamic policy, fullscreen apps open in their own workspace.'));
     return widget;
 }
 
@@ -550,7 +550,7 @@ export default {
     id: 'multitasking',
     title: 'Multitasking',
     icon: 'view-paged-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['workspace', 'tiling', 'layout', 'overview', 'windows', 'virtual desktop'],
     sections: [
         { title: "Workspace layout", keywords: ["tiling", "bsp", "floating", "mixed", "rows"] },
