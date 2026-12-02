@@ -133,20 +133,37 @@ export function refreshMagnify(box) {
     applyPlan(box);
 }
 
-// Make `btn` (a direct child of `box`) magnify `img` on hover. The whole row is
-// recomputed from one "hovered" pointer per box, so a leave that arrives after
-// the next icon's enter cannot strip the new icon's classes.
-export function attachMagnify(Gtk, box, btn, img) {
+// The motion handlers reach the button through their controller and the row
+// through the button's parent. A closure over either would keep every removed
+// dock button alive: the controller holds the closure and the button holds the
+// controller, and GJS cannot collect through that loop.
+function onMagnifyEnter(motion) {
+    const btn = motion.get_widget();
+    const box = btn?.get_parent();
+    if (!box) return;
+    box._magHover = btn;
+    applyPlan(box);
+}
+
+// A button already out of the row has nothing to update: refreshMagnify, or the
+// dock's rebuild, drops a hover that left the row.
+function onMagnifyLeave(motion) {
+    const btn = motion.get_widget();
+    const box = btn?.get_parent();
+    if (!box || box._magHover !== btn) return;
+    box._magHover = null;
+    applyPlan(box);
+}
+
+// Make `btn` (a direct child of `box`, appended before or after this call)
+// magnify `img` on hover. The whole row is recomputed from one "hovered"
+// pointer per box, so a leave that arrives after the next icon's enter cannot
+// strip the new icon's classes. `box` is not kept: the handlers find it as the
+// button's parent.
+export function attachMagnify(Gtk, _box, btn, img) {
     btn._magImage = img;
     const motion = new Gtk.EventControllerMotion();
-    motion.connect('enter', () => {
-        box._magHover = btn;
-        applyPlan(box);
-    });
-    motion.connect('leave', () => {
-        if (box._magHover !== btn) return;
-        box._magHover = null;
-        applyPlan(box);
-    });
+    motion.connect('enter', onMagnifyEnter);
+    motion.connect('leave', onMagnifyLeave);
     btn.add_controller(motion);
 }

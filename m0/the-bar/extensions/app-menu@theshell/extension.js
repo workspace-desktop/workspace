@@ -412,8 +412,11 @@ export function enable(ctx) {
             showApps(currentList());
         });
         ctx.connect(search, 'search-changed', () => showApps(currentList()));
+        // search-changed lags the text by GTK's search delay. Enter fills the
+        // grid now, so it launches what is shown.
         ctx.connect(search, 'activate', () => {
             const list = currentList();
+            showApps(list);
             if (list.length) launch(list[0], pop);
         });
 
