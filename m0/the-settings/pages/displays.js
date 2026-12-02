@@ -235,6 +235,7 @@ function buildPanel(ctx) {
     const mirrorBtn = new Gtk.ToggleButton({ label: 'Mirror', group: joinBtn });
     const modeBtns = new Gtk.Box({ spacing: 0 });
     modeBtns.add_css_class('linked');
+    modeBtns.add_css_class('settings-choice');
     modeBtns.append(joinBtn);
     modeBtns.append(mirrorBtn);
     modeRow.append(modeBtns);

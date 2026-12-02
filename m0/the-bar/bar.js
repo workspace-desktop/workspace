@@ -1130,6 +1130,16 @@ function installHandleCss() {
             '.theshell-menu row, .theshell-menu list { color: inherit; background: transparent; }' +
             '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
             '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
+            // Right-click menu rows (menuitem.js): one left edge, roomy targets,
+            // the current value dimmed on the right, a quiet section title.
+            '.theshell-menu button.menu-item { padding: 6px 12px; min-height: 22px; min-width: 180px; border-radius: 8px; }' +
+            '.theshell-menu button.menu-item:disabled { opacity: 0.55; }' +
+            '.theshell-menu button.menu-item-destructive { color: #ff7b72; }' +
+            '.theshell-menu button.menu-item-destructive:hover { background: alpha(#ff7b72, 0.14); }' +
+            '.theshell-menu .menu-item-value { opacity: 0.6; margin-left: 16px; }' +
+            '.theshell-menu .menu-title { font-weight: 700; font-size: 0.9em; opacity: 0.7; padding: 4px 12px 2px 12px; }' +
+            '.theshell-context-menu separator { margin: 4px 8px; min-height: 1px; background: alpha(currentColor, 0.12); }' +
+            '.theshell-menu.theshell-context-menu > contents { padding: 6px; border-radius: 12px; }' +
             // Calendar popover (the clock): quiet grid, lit today.
             '.cal-header { font-weight: 700; font-size: 1.06em; margin-bottom: 2px; }' +
             '.theshell-menu calendar { background: transparent; color: inherit; border: none; }' +

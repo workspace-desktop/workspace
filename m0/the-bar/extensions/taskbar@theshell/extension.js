@@ -515,9 +515,12 @@ export function enable(ctx) {
     }
 
     const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+    // The menu shows the current value on the right; a click moves to the next one.
+    const shown = (v) => (typeof v === 'string' && v ? v[0].toUpperCase() + v.slice(1) : '');
     const indicatorEntries = () => [
         {
-            label: `Indicators: ${settings.indicators.position}`,
+            label: 'Indicators',
+            value: shown(settings.indicators.position),
             activate: () => {
                 settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
                 writeSettings();
@@ -525,7 +528,8 @@ export function enable(ctx) {
             },
         },
         {
-            label: `Focused style: ${settings.indicators.focused}`,
+            label: 'Focused style',
+            value: shown(settings.indicators.focused),
             activate: () => {
                 settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
                 writeSettings();
@@ -533,7 +537,8 @@ export function enable(ctx) {
             },
         },
         {
-            label: `Running style: ${settings.indicators.running}`,
+            label: 'Running style',
+            value: shown(settings.indicators.running),
             activate: () => {
                 settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
                 writeSettings();
@@ -543,7 +548,8 @@ export function enable(ctx) {
     ];
 
     const directionEntry = () => ({
-        label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
+        label: 'Reverse order',
+        checked: !!settings.reverse,
         activate: () => {
             settings.reverse = !settings.reverse;
             writeSettings();
@@ -551,7 +557,8 @@ export function enable(ctx) {
         },
     });
     const groupEntry = () => ({
-        label: settings.group ? 'Group windows: on' : 'Group windows: off',
+        label: 'Group windows',
+        checked: !!settings.group,
         activate: () => {
             settings.group = !settings.group;
             writeSettings();

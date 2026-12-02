@@ -88,7 +88,10 @@ The `{ widget, ... }` return shape carries optional capabilities. Today:
   and again at activation time, so the entries can reflect live state. Throws are
   contained (a broken provider just yields no extra entries). Both `contextMenu` and
   each entry's `activate` are invoked with their OWN object as `this`, so plain
-  methods work, no arrow functions required.
+  methods work, no arrow functions required. Two optional display fields show a
+  setting's current state dimmed on the right: `value` (a string) for an entry that
+  steps through choices on each click, and `checked` (a boolean) for an on/off entry,
+  shown as "On" or "Off". Other types are ignored.
 
 ```js
 export function enable(ctx) {

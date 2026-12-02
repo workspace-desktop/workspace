@@ -436,8 +436,13 @@ function build(ctx) {
         lightBtn.set_sensitive(false);
         darkBtn.set_sensitive(false);
     }
-    schemeRow.append(lightBtn);
-    schemeRow.append(darkBtn);
+    // One linked pair, so the selected half reads as the choice.
+    const schemeBtns = new Gtk.Box({ spacing: 0 });
+    schemeBtns.add_css_class('linked');
+    schemeBtns.add_css_class('settings-choice');
+    schemeBtns.append(lightBtn);
+    schemeBtns.append(darkBtn);
+    schemeRow.append(schemeBtns);
     styleGroup.append(schemeRow);
 
     // --- Accent color ---

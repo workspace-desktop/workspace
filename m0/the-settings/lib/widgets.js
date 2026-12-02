@@ -5,6 +5,9 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import Graphene from 'gi://Graphene';
+import Gsk from 'gi://Gsk?version=4.0';
 import Gio from 'gi://Gio';
 
 import { mergeShell } from '../../the-theme/translucency.js';
@@ -138,18 +141,65 @@ export const runCmdWithInput = (argv, input, { timeoutMs = 0, env = null } = {})
 
 // --- page scaffolding -------------------------------------------------------------------
 
+// The widest a page's content gets. Every page fills up to this, so titles and
+// cards start at the same place on every page.
+export const PAGE_MAX_WIDTH = 680;
+
+// Holds one child at most `max` px wide, centred in whatever space it gets.
+// GTK 4 has no max-width; libadwaita's AdwClamp does this, and the shell does not
+// depend on libadwaita.
+const Clamp = GObject.registerClass(class SettingsClamp extends Gtk.Widget {
+    _init(child, max) {
+        super._init({ hexpand: true });
+        this._max = max;
+        this._child = child;
+        child.set_parent(this);
+    }
+
+    vfunc_get_request_mode() {
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH;
+    }
+
+    vfunc_measure(orientation, forSize) {
+        if (!this._child) return [0, 0, -1, -1];
+        if (orientation === Gtk.Orientation.HORIZONTAL) {
+            const [min, nat] = this._child.measure(orientation, forSize);
+            return [min, Math.max(min, Math.min(nat, this._max)), -1, -1];
+        }
+        const width = forSize < 0 ? forSize : Math.min(forSize, this._max);
+        const [min, nat] = this._child.measure(orientation, width);
+        return [min, nat, -1, -1];
+    }
+
+    vfunc_size_allocate(width, height, baseline) {
+        if (!this._child) return;
+        const [childMin] = this._child.measure(Gtk.Orientation.HORIZONTAL, -1);
+        const w = Math.max(childMin, Math.min(width, this._max));
+        const x = Math.max(0, Math.floor((width - w) / 2));
+        const t = new Gsk.Transform().translate(new Graphene.Point({ x, y: 0 }));
+        this._child.allocate(w, height, baseline, t);
+    }
+
+    vfunc_dispose() {
+        if (this._child) {
+            this._child.unparent();
+            this._child = null;
+        }
+        super.vfunc_dispose();
+    }
+});
+
 // The standard page container: title, optional subtitle, then content groups.
-// Returned wrapped in a ScrolledWindow so long pages never clip; content is
-// width-clamped and centered so rows don't stretch absurdly on wide windows.
+// Returned wrapped in a ScrolledWindow so long pages never clip; content fills
+// the pane up to PAGE_MAX_WIDTH and is centred beyond that.
 export function page(title, subtitle = null) {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 14,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 24,
-        margin_end: 24,
-        halign: Gtk.Align.CENTER,
+        margin_start: 32,
+        margin_end: 32,
         hexpand: true,
     });
     // Keep the floor LOW: at 150% scale a small screen has ~850 logical px
@@ -162,7 +212,9 @@ export function page(title, subtitle = null) {
 
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-    scroller.set_child(box);
+    // The clamp counts the margins too, so the content itself is up to
+    // PAGE_MAX_WIDTH - 64 px wide.
+    scroller.set_child(new Clamp(box, PAGE_MAX_WIDTH + 64));
     return { widget: scroller, box };
 }
 
@@ -347,6 +399,9 @@ export function placeholder(iconName, title, body) {
 // A disabled preview control row: shows the intended UI, wired to nothing.
 export function plannedRow(title, subtitle, control) {
     control.sensitive = false;
+    // A preview switch stays off: an "on" switch for a feature that does not
+    // exist yet reads as a setting that is already active.
+    if (control instanceof Gtk.Switch) control.set_active(false);
     const h = row(title, subtitle, control);
     const badge = plannedBadge();
     // badge sits between the text and the disabled control

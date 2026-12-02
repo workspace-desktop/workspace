@@ -634,7 +634,8 @@ export function enable(ctx) {
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar
     // with normal flow.
     const directionEntry = () => ({
-        label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
+        label: 'Reverse order',
+        checked: !!settings.reverse,
         activate: () => {
             settings.reverse = !settings.reverse;
             writeSettings();

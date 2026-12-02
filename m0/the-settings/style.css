@@ -142,8 +142,11 @@ window.theshell-settings headerbar windowcontrols button:active image {
 .settings-nav-group {
   font-size: 0.78em;
   font-weight: 700;
-  opacity: 0.55;
-  padding: 12px 12px 4px 12px;
+  /* An explicit colour: with a light GTK theme the inherited foreground is
+   * near-black, and these group names vanished into the dark sidebar. */
+  color: #e4e2ea;
+  opacity: 0.6;
+  padding: 14px 12px 4px 12px;
 }
 
 /* --- controls: dark, integrated — never the stock white GTK pills ----------- */
@@ -164,6 +167,17 @@ window.theshell-settings button:hover {
 window.theshell-settings button:active,
 window.theshell-settings button:checked {
   background: alpha(currentColor, 0.22);
+}
+
+/* A set of linked toggle buttons where exactly one is the current choice
+ * (Light/Dark, Join/Mirror): the chosen one takes the accent. */
+window.theshell-settings .settings-choice > button:checked {
+  background: #3584e4;
+  color: #ffffff;
+  border-color: transparent;
+}
+window.theshell-settings .settings-choice > button:checked:hover {
+  background: #4a90e9;
 }
 
 window.theshell-settings button.flat {
@@ -228,6 +242,21 @@ window.theshell-settings switch {
   border-radius: 99px;
 }
 
+/* A control that is not wired yet (plannedRow) or not available right now must
+ * not look switched on: drop the accent fill and dim it. */
+window.theshell-settings switch:disabled,
+window.theshell-settings switch:checked:disabled {
+  background: alpha(currentColor, 0.12);
+  opacity: 0.5;
+}
+window.theshell-settings switch:disabled slider {
+  background: alpha(#eceaf0, 0.6);
+}
+window.theshell-settings button:disabled,
+window.theshell-settings dropdown:disabled > button {
+  opacity: 0.5;
+}
+
 /* --- pages ------------------------------------------------------------------ */
 
 .settings-page-title {
@@ -288,7 +317,11 @@ window.theshell-settings switch {
 }
 
 .theme-card.selected {
-  background: alpha(currentColor, 0.12);
+  background: alpha(#3584e4, 0.16);
+  box-shadow: inset 0 0 0 2px #3584e4;
+}
+.theme-card.selected .theme-swatch {
+  border-color: alpha(#3584e4, 0.9);
 }
 
 /* About page hero */

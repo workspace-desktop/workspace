@@ -1257,6 +1257,10 @@ export class ExtensionHost {
                     // later. A label is not an identity: every app's entry is called
                     // "Pin to Dock".
                     id: typeof it.id === 'string' ? it.id : null,
+                    // Optional display fields (menuentry.js): the current value shown
+                    // on the right, and a check mark for on/off entries.
+                    value: typeof it.value === 'string' ? it.value : null,
+                    checked: typeof it.checked === 'boolean' ? it.checked : null,
                     activate: it.activate.bind(it),
                 }));
         } catch (err) {
