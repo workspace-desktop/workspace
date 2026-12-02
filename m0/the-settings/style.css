@@ -133,10 +133,14 @@ window.theshell-settings headerbar windowcontrols button:active image {
   opacity: 0.6;
 }
 
-.settings-sidebar row:selected .settings-nav-row,
+/* One fill on the selected row. Painting the row and its inner nav box both
+ * stacked two shades with a visible edge. */
 .settings-sidebar row:selected {
   background: alpha(currentColor, 0.18);
   border-radius: 8px;
+}
+.settings-sidebar row:selected .settings-nav-row {
+  background: none;
 }
 
 /* The line between sidebar and page: as quiet as the card borders, not the
