@@ -545,7 +545,7 @@ function appendExtensions(box, c, actions, set) {
                 const restore = (why) => {
                     reenable.set_sensitive(true);
                     reenable.set_label('Re-enable');
-                    reenable.set_tooltip_text(`Reload failed${why ? ` (${why})` : ''}. Check the log and try again.`);
+                    reenable.set_tooltip_text(`Reload failed${why ? `: ${why}` : ''}. Check the log and try again.`);
                 };
                 try {
                     Promise.resolve(actions.clearQuarantine(e.uuid)).then((ok) => {

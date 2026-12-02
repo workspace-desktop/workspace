@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Garden",
-  "description": "Top bar with overview and workspaces on the left, clock in the center, and tray and quick settings on the right. No dock.",
+  "description": "Top bar with overview and workspaces on the left, clock in the center, and tray and quick settings on the right. No dock on the desktop. The dash shows in the overview.",
   "config": {
     "version": 1,
     "bars": [

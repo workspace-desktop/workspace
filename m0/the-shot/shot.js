@@ -789,7 +789,7 @@ function collect(o, privatePath, screen) {
             notify(
                 'Screenshot failed',
                 screen
-                    ? `Nothing was captured. Screen ${screen.number} (${screen.label}) may have disconnected.`
+                    ? `Nothing was captured. Screen ${screen.number}, ${screen.label}, may have disconnected.`
                     : 'Nothing was captured. Check the session log for details.'
             );
             if (o === open) hide();
@@ -1332,7 +1332,7 @@ function buildPill() {
         sensitive: false,
     });
     cursorToggle.add_css_class('shot-icon');
-    cursorToggle.set_tooltip_text('Show cursor (not yet available)');
+    cursorToggle.set_tooltip_text('Show cursor, not available yet');
     cursorToggle.update_property([Gtk.AccessibleProperty.LABEL], ['Show cursor']);
     actions.append(cursorToggle);
     // The GNOME shutter: an unlabeled white circle — the affordance IS the shape.
@@ -1344,7 +1344,7 @@ function buildPill() {
     actions.append(snap);
     const videoBtn = new Gtk.Button({ icon_name: 'media-record-symbolic', sensitive: false });
     videoBtn.add_css_class('shot-icon');
-    videoBtn.set_tooltip_text('Screen recording (not yet available)');
+    videoBtn.set_tooltip_text('Screen recording, not available yet');
     videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 

@@ -280,8 +280,8 @@ app.connect('activate', () => {
                     body: `Its bars moved to ${landing}. Which bars do you want to keep?`,
                     timeoutMs: 0,
                     actions: [
-                        { key: 'this', label: `${landing} bars` },
-                        { key: 'unplugged', label: `${conn} bars` },
+                        { key: 'this', label: `Keep ${landing}'s bars` },
+                        { key: 'unplugged', label: `Keep ${conn}'s bars` },
                         { key: 'both', label: 'Both' },
                     ],
                     onAction: (key) => {

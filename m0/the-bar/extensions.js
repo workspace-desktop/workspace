@@ -174,7 +174,7 @@ function announceQuarantine(uuid) {
     sendNotification({
         summary: `${name} was disabled`,
         body: reason
-            ? `Disabled after repeated errors (${reason}). Other bar items still work.`
+            ? `Disabled after repeated errors: ${reason}. Other bar items still work.`
             : 'Disabled after repeated errors. Other bar items still work.',
         icon: 'dialog-warning-symbolic',
         actions: [{ key: 'reenable', label: 'Turn back on' }],
