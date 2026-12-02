@@ -887,6 +887,7 @@ impl XdgShellHandler for TheCore {
             let Some(initial_window_location) = self.space.element_location(&window) else {
                 return;
             };
+            self.cancel_pending_centre(&window);
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -1442,12 +1443,23 @@ impl TheCore {
     /// so it routes through DragTileGrab (re-tile/swap at the drop zone, or snap back);
     /// a FLOATING window gets the plain MoveSurfaceGrab. Shared by the client move
     /// request and the Super+left-drag shortcut.
+    /// The user started moving or resizing `window`: a one-shot centre still
+    /// pending for it (held back by an earlier grab) must not undo that later.
+    fn cancel_pending_centre(&mut self, window: &Window) {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        let out = self.output_name_for_window(window);
+        self.with_layout_on(&out, |layout, _space, _area| layout.cancel_recenter(id));
+    }
+
     pub(crate) fn start_window_move(
         &mut self,
         window: Window,
         start_data: PointerGrabStartData<Self>,
         serial: Serial,
     ) -> bool {
+        self.cancel_pending_centre(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(mut initial_window_location) = self.space.element_location(&window) else {
             return false;
@@ -1546,6 +1558,7 @@ impl TheCore {
         if !self.window_floats(&window) {
             return false;
         }
+        self.cancel_pending_centre(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(loc) = self.space.element_location(&window) else {
             return false;

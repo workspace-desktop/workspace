@@ -121,6 +121,10 @@ impl Layout for Floating {
         }
     }
 
+    fn cancel_recenter(&mut self, id: WinId) {
+        self.awaiting_size.remove(&id);
+    }
+
     fn settle_recenter(
         &mut self,
         space: &mut Space<Window>,
@@ -199,5 +203,20 @@ impl Layout for Floating {
             })
             .collect();
         LayoutSnapshot { items }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_move_cancels_the_pending_centre() {
+        let mut f = Floating::default();
+        f.awaiting_size.insert(7);
+        f.awaiting_size.insert(8);
+        f.cancel_recenter(7);
+        assert!(!f.awaiting_size.contains(&7), "the dragged window no longer waits");
+        assert!(f.awaiting_size.contains(&8), "other windows keep their centre");
     }
 }

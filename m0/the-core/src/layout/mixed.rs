@@ -348,6 +348,10 @@ impl Layout for Mixed {
         Self::should_float(window)
     }
 
+    fn cancel_recenter(&mut self, id: WinId) {
+        self.needs_recenter.remove(&id);
+    }
+
     fn is_user_decided(&self, id: WinId) -> bool {
         self.auto_handled.contains(&id)
     }
@@ -527,5 +531,15 @@ mod tests {
         // The tiled subset went into the tree (so it has tiles); floats() is the
         // per-window source of truth move_request consults.
         assert!(m.allows_floating(), "mixed permits floating");
+    }
+
+    #[test]
+    fn a_manual_move_cancels_the_pending_centre() {
+        let mut m = Mixed::from_snapshot(&LayoutSnapshot { items: vec![] }, TilingStrategy::Bsp);
+        m.needs_recenter.insert(4);
+        m.needs_recenter.insert(5);
+        m.cancel_recenter(4);
+        assert!(!m.needs_recenter.contains(&4), "the dragged dialog no longer waits");
+        assert!(m.needs_recenter.contains(&5), "other dialogs keep their centre");
     }
 }
