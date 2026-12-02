@@ -101,6 +101,11 @@ impl Mixed {
     /// work `area`), using the dialog's current size. Transient dialogs follow their
     /// parent; free-floated windows (no parent) are left where the user put them.
     pub(super) fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
+        // A window that went fullscreen or maximised (even before its first buffer)
+        // sits where that placed it; centring would pull it off the screen's origin.
+        if Self::is_fullscreen_or_maximized(dialog) {
+            return;
+        }
         let over = match Self::parent_window(space, dialog) {
             Some(p) => Rectangle::new(
                 space.element_location(p).unwrap_or(area.rect.loc),
@@ -119,6 +124,20 @@ impl Mixed {
             (over.loc.y + (over.size.h - size.h) / 2).clamp(r.loc.y, max_y),
         ));
         space.map_element(dialog.clone(), loc, false);
+    }
+
+    /// Whether `window` is fullscreen or maximised, in its current or its pending
+    /// (not yet acked) state.
+    fn is_fullscreen_or_maximized(window: &Window) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let Some(t) = window.toplevel() else {
+            return false;
+        };
+        let has = |states: &smithay::wayland::shell::xdg::ToplevelState| {
+            states.states.contains(XdgState::Fullscreen) || states.states.contains(XdgState::Maximized)
+        };
+        let pending = t.with_pending_state(|s| has(s));
+        pending || has(&t.current_state())
     }
 
     /// Whether `window` has drawn a buffer with a real size yet. Centring a window

@@ -134,10 +134,14 @@ impl Layout for Floating {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return false;
         };
-        // One-shot, on the first commit with a size. A window without a parent
-        // stays where map_new put it; a dialog moves over its parent. Later commits
-        // and user drags leave it alone.
-        if !Mixed::has_size(window) || !self.awaiting_size.remove(&id) {
+        // One-shot, on the first commit that has both a size and a parent: a dialog
+        // moves over its parent then. A client may set the parent a commit after its
+        // first buffer, so a window without one keeps waiting; it never moves on
+        // its own. A user move or resize ends the wait (cancel_recenter).
+        if !Mixed::has_size(window)
+            || window.toplevel().and_then(|t| t.parent()).is_none()
+            || !self.awaiting_size.remove(&id)
+        {
             return false;
         }
         let before = space.element_location(window);
