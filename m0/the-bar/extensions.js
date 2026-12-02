@@ -29,6 +29,7 @@ import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } 
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
+import { snapshotEntries } from './menuentry.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1241,24 +1242,15 @@ export class ExtensionHost {
         if (!e || typeof e.contextMenu !== 'function') return [];
         try {
             const items = e.contextMenu(x, y) || [];
-            if (!Array.isArray(items)) return [];
             // SNAPSHOT into plain objects: the caller re-reads .label outside this
             // guard, and a throwing getter there would break the whole menu — the
             // exact failure this containment promises to prevent. activate is BOUND
             // to its own entry, so a plain-method `activate() { this.thing() }` keeps
             // working after the snapshot strips it off its object.
-            return items
-                .filter(
-                    (it) => it && typeof it.label === 'string' && typeof it.activate === 'function'
-                )
-                .map((it) => ({
-                    label: it.label,
-                    // Optional stable identity, for callers that re-resolve an entry
-                    // later. A label is not an identity: every app's entry is called
-                    // "Pin to Dock".
-                    id: typeof it.id === 'string' ? it.id : null,
-                    activate: it.activate.bind(it),
-                }));
+            // Every field is read once and type-checked (menuentry.js), and
+            // only the first MAX_ENTRIES entries and MAX_CHOICES choices are
+            // looked at, whatever the extension returns.
+            return snapshotEntries(items);
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] contextMenu() threw`);
             return [];

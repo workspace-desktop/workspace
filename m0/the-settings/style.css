@@ -133,17 +133,31 @@ window.theshell-settings headerbar windowcontrols button:active image {
   opacity: 0.6;
 }
 
-.settings-sidebar row:selected .settings-nav-row,
+/* One fill on the selected row. Painting the row and its inner nav box both
+ * stacked two shades with a visible edge. */
 .settings-sidebar row:selected {
-  background: alpha(currentColor, 0.14);
+  background: alpha(currentColor, 0.18);
   border-radius: 8px;
+}
+.settings-sidebar row:selected .settings-nav-row {
+  background: none;
+}
+
+/* The line between sidebar and page: as quiet as the card borders, not the
+ * light theme's bright separator. */
+separator.settings-split-sep {
+  background: alpha(#eceaf0, 0.08);
+  min-width: 1px;
 }
 
 .settings-nav-group {
   font-size: 0.78em;
   font-weight: 700;
-  opacity: 0.55;
-  padding: 12px 12px 4px 12px;
+  /* An explicit colour: with a light GTK theme the inherited foreground is
+   * near-black, and these group names vanished into the dark sidebar. */
+  color: #e4e2ea;
+  opacity: 0.6;
+  padding: 14px 12px 4px 12px;
 }
 
 /* --- controls: dark, integrated — never the stock white GTK pills ----------- */
@@ -164,6 +178,17 @@ window.theshell-settings button:hover {
 window.theshell-settings button:active,
 window.theshell-settings button:checked {
   background: alpha(currentColor, 0.22);
+}
+
+/* A set of linked toggle buttons where exactly one is the current choice
+ * (Light/Dark, Join/Mirror): the chosen one takes the accent. */
+window.theshell-settings .settings-choice > button:checked {
+  background: #3584e4;
+  color: #ffffff;
+  border-color: transparent;
+}
+window.theshell-settings .settings-choice > button:checked:hover {
+  background: #4a90e9;
 }
 
 window.theshell-settings button.flat {
@@ -228,6 +253,27 @@ window.theshell-settings switch {
   border-radius: 99px;
 }
 
+/* A disabled switch is dimmed. */
+window.theshell-settings switch:disabled {
+  opacity: 0.6;
+}
+/* A control that is not wired yet (plannedRow) must not look switched on: no
+ * accent fill, dimmed further. Only planned controls: a live switch that is on
+ * but briefly insensitive (Bluetooth while it powers up) keeps its on look. This
+ * comes after the generic rule above so its opacity wins. */
+window.theshell-settings switch.settings-planned,
+window.theshell-settings switch.settings-planned:checked {
+  background: alpha(currentColor, 0.12);
+  opacity: 0.5;
+}
+window.theshell-settings switch.settings-planned slider {
+  background: alpha(#eceaf0, 0.6);
+}
+window.theshell-settings button:disabled,
+window.theshell-settings dropdown:disabled > button {
+  opacity: 0.5;
+}
+
 /* --- pages ------------------------------------------------------------------ */
 
 .settings-page-title {
@@ -263,6 +309,17 @@ window.theshell-settings switch {
   font-size: 0.86em;
 }
 
+/* A row whose title is the thing being chosen (a profile). */
+.settings-row-strong {
+  font-weight: 700;
+}
+
+/* Supporting text carries what a choice does: dim, but readable at scale 1
+ * (GTK's default dim is 0.55). */
+window.theshell-settings .dim-label {
+  opacity: 0.72;
+}
+
 .settings-badge {
   background: alpha(#e5a50a, 0.22);
   color: #f8d675;
@@ -288,7 +345,11 @@ window.theshell-settings switch {
 }
 
 .theme-card.selected {
-  background: alpha(currentColor, 0.12);
+  background: alpha(#3584e4, 0.16);
+  box-shadow: inset 0 0 0 2px #3584e4;
+}
+.theme-card.selected .theme-swatch {
+  border-color: alpha(#3584e4, 0.9);
 }
 
 /* About page hero */

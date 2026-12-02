@@ -56,8 +56,9 @@ const SHORTCUTS = [
 function build(ctx) {
     const { widget, box } = page('Keyboard');
 
-    const layoutRow = infoRow('Layout', '…');
-    const modelRow = infoRow('Model', '…');
+    // Filled in when localectl answers; until then the rows say so.
+    const layoutRow = infoRow('Layout', 'Loading…');
+    const modelRow = infoRow('Model', 'Loading…');
     box.append(group('Input source', [layoutRow, modelRow]));
 
     (async () => {

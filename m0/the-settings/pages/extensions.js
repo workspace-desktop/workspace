@@ -775,7 +775,8 @@ function build(ctx) {
 
         const entryRow = (e) => {
             const controls = new Gtk.Box({ spacing: 6 });
-            const open = new Gtk.Button({ label: 'Open folder' });
+            // An icon next to the trash icon, so the row's actions read as one set.
+            const open = new Gtk.Button({ icon_name: 'folder-open-symbolic', tooltip_text: 'Open folder' });
             open.add_css_class('flat');
             open.connect('clicked', () => openFolder(e.path));
             controls.append(open);
@@ -1016,7 +1017,6 @@ function build(ctx) {
         })();
     });
     const docs = new Gtk.Button({ label: 'Developer guide' });
-    docs.add_css_class('flat');
     docs.connect('clicked', () => openFolder(GLib.build_filenamev([ROOT, 'the-bar', 'EXTENSIONS.md'])));
     bar.append(install);
     bar.append(installDir);

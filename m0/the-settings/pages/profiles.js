@@ -356,7 +356,10 @@ function build(ctx) {
                     } catch (e) { /* dismissed */ }
                 });
             });
-            addRow(pg._card, row(p.name, p.description, apply));
+            const r = row(p.name, p.description, apply);
+            // The name is what the user compares by; the description supports it.
+            r._title.add_css_class('settings-row-strong');
+            addRow(pg._card, r);
         }
         box.append(pg);
     }
