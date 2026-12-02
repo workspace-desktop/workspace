@@ -19,14 +19,14 @@ const PPD_BUSES = [
 ];
 
 const PROFILE_LABELS = {
-    'power-saver': 'Power Saver',
+    'power-saver': 'Power saver',
     balanced: 'Balanced',
     performance: 'Performance',
 };
 const PROFILE_SUBTITLES = {
-    'power-saver': 'Longest battery life, lowest clocks',
-    balanced: 'The default: performance that scales with demand',
-    performance: 'Highest clocks; more heat and fan noise',
+    'power-saver': 'Save battery with lower performance',
+    balanced: 'Balance battery life and performance',
+    performance: 'Maximum performance, with more heat and fan noise',
 };
 
 // Build a proxy for whichever ppd name is on the bus; calls `done(proxy, name)`
@@ -67,7 +67,7 @@ function connectPpd(done) {
 // reports an empty `Profiles`. Either way the page must still have the Power
 // Mode section its search metadata advertises.
 function unavailableProfiles(holder, why) {
-    holder.append(group('Power Mode', [row('Power mode', why, dim('Unavailable'))]));
+    holder.append(group('Power mode', [row('Power mode', why, dim('Unavailable'))]));
 }
 
 // Returns false when the daemon offered nothing to show.
@@ -120,14 +120,14 @@ function powerProfiles(proxy, busName, holder, onTeardown, onError) {
         // ppd reports thermal/lap-detect throttling here; showing it explains
         // why "Performance" isn't performing.
         const why = read('PerformanceDegraded');
-        degraded.set_label(why ? `Performance is currently limited by the hardware (${why}).` : '');
+        degraded.set_label(why ? `Performance is currently limited by hardware: ${why}.` : '');
         degraded.set_visible(!!why);
     };
     sync();
     const sig = proxy.connect('g-properties-changed', sync);
     onTeardown(() => proxy.disconnect(sig));
 
-    holder.append(group('Power Mode', rows));
+    holder.append(group('Power mode', rows));
     holder.append(degraded);
     return true;
 }
@@ -194,12 +194,12 @@ function build(ctx) {
                     && powerProfiles(ppd, busName, holder, ctx.onTeardown, (msg) => ctx.oops(msg));
                 if (!shown) {
                     unavailableProfiles(holder, ppd
-                        ? 'power-profiles-daemon offers no profiles on this hardware'
-                        : 'power-profiles-daemon is not running on this system');
+                        ? 'No power profiles are available on this hardware'
+                        : 'power-profiles-daemon is not running');
                 }
                 const blank = Gtk.DropDown.new_from_strings(['5 minutes', '10 minutes', '15 minutes', 'Never']);
                 holder.append(group('Coming soon', [
-                    plannedRow('Screen blank', 'Turn displays off when idle (needs compositor DPMS)', blank),
+                    plannedRow('Screen blank', 'Turn displays off when idle', blank),
                 ]));
             });
         });
@@ -215,7 +215,7 @@ export default {
     keywords: ['battery', 'suspend', 'power', 'energy', 'blank', 'profile', 'performance'],
     sections: [
         { title: "Battery", keywords: ["charge", "percentage"] },
-        { title: "Power Mode", keywords: ["performance", "power saver", "profile", "balanced"] },
+        { title: "Power mode", keywords: ["performance", "power saver", "profile", "balanced"] },
         { title: "Screen blank", keywords: ["idle", "dpms", "timeout"] },
     ],
     build,

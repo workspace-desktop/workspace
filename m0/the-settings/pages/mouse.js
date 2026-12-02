@@ -48,14 +48,14 @@ const EXTRA_BUTTONS = [
     ['task', 'Task button'],
 ];
 const BUTTON_ACTIONS = [
-    ['none', 'Send to the app (default)'],
+    ['none', 'Send to app, default'],
     ['overview', 'Overview'],
     ['launcher', 'App launcher'],
     ['workspace-prev', 'Previous workspace'],
     ['workspace-next', 'Next workspace'],
-    ['minimize', 'Minimise the window'],
-    ['maximize', 'Maximise / restore the window'],
-    ['close', 'Close the window'],
+    ['minimize', 'Minimize window'],
+    ['maximize', 'Maximize or restore window'],
+    ['close', 'Close window'],
 ];
 
 // A speed slider bound to one device class. -1 .. 1 is libinput's own
@@ -83,7 +83,7 @@ function speedRow(title, current, onCancel, onSet) {
     // already moved past. (Gtk.Widget::destroy can't do this job — in GJS it is
     // emitted from dispose, which the JS wrapper's own reference postpones.)
     onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
-    return row(title, 'Slower ← → faster', scale);
+    return row(title, 'Left is slower, right is faster', scale);
 }
 // Scroll distance per notch / per finger-length, as a multiplier on what the
 // device reports. libinput has no such setting — the compositor scales the
@@ -104,12 +104,12 @@ function scrollRow(title, current, onCancel, onSet) {
         });
     });
     onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
-    return row(title, 'Shorter ← → further per notch', scale);
+    return row(title, 'Left is shorter, right is further per scroll step', scale);
 }
 
 function build(ctx) {
-    const { widget, box } = page('Mouse & Touchpad',
-        'Applies to every mouse (or every touchpad) at once and takes effect immediately.');
+    const { widget, box } = page('Mouse & touchpad',
+        'Applies to all mice or all touchpads right away.');
 
     let cfg = inputConfig();   // what the file says the user chose
     let live = null;           // what the hardware reports (null until it answers)
@@ -147,7 +147,7 @@ function build(ctx) {
 
     const set = (cls, key, value) => {
         if (!setInputOption(cls, key, value)) {
-            ctx.oops('Could not save the pointer settings — config.json is unwritable or changed under us. Try again.');
+            ctx.oops('Could not save pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
         }
         // Redraw either way, and never from inside the signal handler of the
         // widget we're about to destroy.
@@ -181,15 +181,15 @@ function build(ctx) {
         content.append(group('Mouse', [
             speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
                 (v) => set('mouse', 'speed', v)),
-            switchRow('Mouse acceleration', 'Off is a flat 1:1 profile — what most games and drawing tablets want',
+            switchRow('Mouse acceleration', 'Turn off for a flat 1:1 pointer profile.',
                 valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
             switchRow('Natural scrolling', 'Content follows the wheel',
                 valueOf('mouse', 'naturalScroll'), (on) => set('mouse', 'naturalScroll', on)),
             scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (c) => cancels.push(c),
                 (v) => set('mouse', 'scrollSpeed', v)),
-            switchRow('Left-handed', 'Swap the primary and secondary buttons',
+            switchRow('Left-handed', 'Swap primary and secondary buttons',
                 valueOf('mouse', 'leftHanded'), (on) => set('mouse', 'leftHanded', on)),
-            switchRow('Middle-click emulation', 'Left + right together acts as a middle click',
+            switchRow('Middle-click emulation', 'Press left and right together to middle-click',
                 valueOf('mouse', 'middleEmulation'), (on) => set('mouse', 'middleEmulation', on)),
         ]));
 
@@ -202,19 +202,19 @@ function build(ctx) {
                 valueOf('touchpad', 'naturalScroll'), (on) => set('touchpad', 'naturalScroll', on)),
             scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (c) => cancels.push(c),
                 (v) => set('touchpad', 'scrollSpeed', v)),
-            switchRow('Tap to click', 'Tapping the pad clicks, without pressing it down',
+            switchRow('Tap to click', 'Tap the touchpad to click',
                 valueOf('touchpad', 'tapToClick'), (on) => set('touchpad', 'tapToClick', on)),
-            switchRow('Two-finger scrolling', 'Off falls back to scrolling along the right edge',
+            switchRow('Two-finger scrolling', 'Turn off to scroll along the right edge instead',
                 valueOf('touchpad', 'twoFingerScroll'), (on) => set('touchpad', 'twoFingerScroll', on)),
-            switchRow('Disable while typing', 'Ignore the pad briefly after a keystroke',
+            switchRow('Disable while typing', 'Ignore touchpad input briefly while typing',
                 valueOf('touchpad', 'disableWhileTyping'), (on) => set('touchpad', 'disableWhileTyping', on)),
         ]));
 
         // Extra buttons: one row per button the config knows a name for. A binding
-        // is written into `mouse.buttons`; "Send to the app" removes it.
+        // is written into `mouse.buttons`; "Send to app, default" removes it.
         const bound = cfg.mouse.buttons && typeof cfg.mouse.buttons === 'object' ? cfg.mouse.buttons : {};
         content.append(group('Extra mouse buttons', [
-            dim('Most mice with side buttons report them as Back and Forward. A bound button never reaches the app.'),
+            dim('Most mice with side buttons report them as Back and Forward. Bound buttons do not reach apps.'),
             ...EXTRA_BUTTONS.map(([name, label]) => {
                 const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
                 return comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
@@ -233,22 +233,22 @@ function build(ctx) {
             buttonRow('Reset to hardware defaults',
                 customized
                     ? `${customized} setting${customized === 1 ? '' : 's'} customized`
-                    : 'Nothing customized — every device is on its own default',
+                    : 'All devices use hardware defaults',
                 'Reset', () => {
                     // Only the two pointer classes: this page doesn't own key repeat.
                     if (!clearInputOptions(['mouse', 'touchpad'])) {
-                        ctx.oops('Could not reset the pointer settings — config.json is unwritable or changed under us.');
+                        ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
                     }
                     rebuildSoon();
                 }),
         ]));
 
         if (!live) {
-            content.append(dim('The compositor did not report its input devices, so these controls show the shell’s defaults rather than your hardware’s. Saving still works.'));
+            content.append(dim('Could not read current hardware values from the compositor. Controls show default values, and saving still works.'));
         } else if (!live.mouse.present && !live.touchpad.present) {
-            content.append(dim('No pointing device is connected right now. Settings saved here apply as soon as one is.'));
+            content.append(dim('No pointing device is connected. Settings saved here apply once one connects.'));
         }
-        content.append(dim('Settings apply to all mice or all touchpads. Per-device tuning needs a stable device identity in the UI and is still to come.'));
+        content.append(dim('Settings apply to all mice or all touchpads. Per-device settings are not supported yet.'));
     }
 
     rebuild();
@@ -264,7 +264,7 @@ function build(ctx) {
 
 export default {
     id: 'mouse',
-    title: 'Mouse & Touchpad',
+    title: 'Mouse & touchpad',
     icon: 'input-mouse-symbolic',
     group: 'Hardware',
     keywords: ['pointer', 'cursor', 'touchpad', 'scroll', 'speed', 'tap', 'left-handed', 'acceleration'],

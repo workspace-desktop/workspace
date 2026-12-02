@@ -36,20 +36,20 @@ function build(_ctx) {
     hero.append(v);
     box.append(hero);
 
-    box.append(group('This Computer', [
+    box.append(group('This computer', [
         infoRow('Hostname', GLib.get_host_name()),
         infoRow('Home', GLib.get_home_dir()),
     ]));
 
     const pw = new Gtk.Button({ label: 'Change…' });
-    const addUser = new Gtk.Button({ label: 'Add User…' });
+    const addUser = new Gtk.Button({ label: 'Add user…' });
     const auto = new Gtk.Switch({ active: false });
     box.append(group('Coming soon', [
-        plannedRow('Password', 'Via accountsservice + the polkit agent (S3)', pw),
+        plannedRow('Password', 'Change your account password', pw),
         plannedRow('Other users', 'Create and manage accounts', addUser),
         plannedRow('Automatic login', null, auto),
     ]));
-    box.append(dim("User management needs privileged operations, which wait on the shell's polkit agent integration."));
+    box.append(dim('Account and password changes are not implemented yet.'));
     return widget;
 }
 

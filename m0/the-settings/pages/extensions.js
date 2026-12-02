@@ -742,7 +742,7 @@ export async function installFromRegistry(entry) {
 
 function build(ctx) {
     const { widget, box } = page('Extensions',
-        'Every bar widget is a hot-reloadable extension. Changes load live, no restart. An extension is two files; see the-bar/EXTENSIONS.md.');
+        'Bar widgets are extensions that reload immediately without restarting.');
 
     const status = dim('');
     const listHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
@@ -775,7 +775,7 @@ function build(ctx) {
 
         const entryRow = (e) => {
             const controls = new Gtk.Box({ spacing: 6 });
-            const open = new Gtk.Button({ label: 'Open Folder' });
+            const open = new Gtk.Button({ label: 'Open folder' });
             open.add_css_class('flat');
             open.connect('clicked', () => openFolder(e.path));
             controls.append(open);
@@ -824,7 +824,7 @@ function build(ctx) {
         };
 
         if (user.length) {
-            const g = group('Your Extensions', []);
+            const g = group('Your extensions', []);
             for (const e of user.sort((a, b) => a.name.localeCompare(b.name))) addRow(g._card, entryRow(e));
             listHolder.append(g);
         }
@@ -860,18 +860,18 @@ function build(ctx) {
                 const manifest = path.endsWith('.zip')
                     ? await installZip(path)
                     : await installFolder(path);
-                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
+                status.set_label(`Installed ${manifest.name}, ID ${manifest.uuid}. Auto-mount bars show it now. Add it to other bars from the bar editor.`);
                 rebuild();
             } catch (e) {
                 if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
             }
         }));
     });
-    const newBtn = new Gtk.Button({ label: 'New Extension…' });
+    const newBtn = new Gtk.Button({ label: 'New extension…' });
     newBtn.connect('clicked', () => {
         // Small name prompt.
         const w = new Gtk.Window({
-            transient_for: ctx.getWindow(), modal: true, title: 'New Extension', default_width: 360,
+            transient_for: ctx.getWindow(), modal: true, title: 'New extension', default_width: 360,
         });
         const v = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL, spacing: 12,
@@ -898,7 +898,7 @@ function build(ctx) {
                 // only mounts EXPLICIT items: place the new extension on the
                 // first enabled bar so "create" always means "visible".
                 const cfg = activeConfig();
-                let placedNote = 'it auto-mounts on your bar';
+                let placedNote = 'It auto-mounts on your bar';
                 if (cfg !== 'corrupt' && Array.isArray(cfg.bars)) {
                     const real = cfg.bars.filter((b) => b && typeof b === 'object');
                     const target = real.find((b) => b.enabled !== false && b.autoMount === false);
@@ -908,11 +908,11 @@ function build(ctx) {
                             ? { ...b, items: [...(b.items || []), { uuid, slot: 'end', order: 99 }] }
                             : b));
                         placedNote = writeConfigPatch({ bars })
-                            ? `placed on "${target.name || target.id}"`
-                            : 'add it to a bar via right-click → Edit bar';
+                            ? `Placed on "${target.name || target.id}"`
+                            : 'Right-click a bar and choose Edit bar to add it';
                     }
                 }
-                status.set_label(`Created ${uuid}. ${placedNote}; edit extension.js and save to see changes live.`);
+                status.set_label(`Created ${uuid}. ${placedNote}. Edit extension.js and save to see changes immediately.`);
                 rebuild();
                 openFolder(dest);
             } catch (e) {
@@ -924,34 +924,34 @@ function build(ctx) {
         cancel.connect('clicked', () => w.destroy());
         w.present();
     });
-    const installDir = new Gtk.Button({ label: 'From Folder…' });
+    const installDir = new Gtk.Button({ label: 'From folder…' });
     installDir.connect('clicked', () => {
         // A separate chooser: FileDialog.open() can't RETURN a directory
         // (activating one navigates into it) — select_folder can.
-        const dialog = new Gtk.FileDialog({ title: 'Install extension from a folder' });
+        const dialog = new Gtk.FileDialog({ title: 'Install extension from folder' });
         dialog.select_folder(ctx.getWindow(), null, guarded(async (d, res) => {
             try {
                 const path = d.select_folder_finish(res)?.get_path();
                 if (!path) return;
                 const manifest = await installFolder(path);
-                status.set_label(`Installed ${manifest.name} (${manifest.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
+                status.set_label(`Installed ${manifest.name}, ID ${manifest.uuid}. Auto-mount bars show it now. Add it to other bars from the bar editor.`);
                 rebuild();
             } catch (e) {
                 if (!`${e}`.includes('Dismissed')) ctx.oops(`Install failed: ${e.message}`);
             }
         }));
     });
-    const browse = new Gtk.Button({ label: 'Browse Registry…' });
+    const browse = new Gtk.Button({ label: 'Browse registry…' });
     browse.connect('clicked', () => {
         const w = new Gtk.Window({
-            transient_for: ctx.getWindow(), modal: true, title: 'Extension Registry',
+            transient_for: ctx.getWindow(), modal: true, title: 'Extension registry',
             default_width: 520, default_height: 480,
         });
         const v = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL, spacing: 10,
             margin_top: 14, margin_bottom: 14, margin_start: 14, margin_end: 14,
         });
-        const note = dim('Fetching the registry…');
+        const note = dim('Fetching registry…');
         v.append(note);
         const listBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
         const scroll = new Gtk.ScrolledWindow({ vexpand: true });
@@ -984,8 +984,8 @@ function build(ctx) {
                         btn.set_label('Installing…');
                         try {
                             const m = await installFromRegistry(entry);
-                            btn.set_label('Installed ✓');
-                            status.set_label(`Installed ${m.name} (${m.uuid}). Auto-mount bars pick it up now; add it to opt-in bars from their editor.`);
+                            btn.set_label('Installed');
+                            status.set_label(`Installed ${m.name}, ID ${m.uuid}. Auto-mount bars show it now. Add it to other bars from the bar editor.`);
                             rebuild();
                         } catch (e) {
                             btn.set_sensitive(true);
@@ -1015,7 +1015,7 @@ function build(ctx) {
             }
         })();
     });
-    const docs = new Gtk.Button({ label: 'Developer Guide' });
+    const docs = new Gtk.Button({ label: 'Developer guide' });
     docs.add_css_class('flat');
     docs.connect('clicked', () => openFolder(GLib.build_filenamev([ROOT, 'the-bar', 'EXTENSIONS.md'])));
     bar.append(install);
@@ -1028,7 +1028,7 @@ function build(ctx) {
     box.append(bar);
     box.append(status);
     box.append(listHolder);
-    box.append(dim('To share one, zip your extension folder, named after its uuid. Anyone installs it with the button above, or by dropping it into ~/.local/share/theshell/bar/extensions/. A user extension with a built-in uuid overrides that built-in.'));
+    box.append(dim('To share an extension, zip its folder using its uuid as the name. Install it with the button above or copy it to ~/.local/share/theshell/bar/extensions/. A user extension with the same uuid overrides a built-in one.'));
 
     rebuild();
     return widget;
@@ -1038,7 +1038,7 @@ export default {
     id: 'extensions',
     title: 'Extensions',
     icon: 'application-x-addon-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['extension', 'widget', 'addon', 'plugin', 'install', 'develop', 'bar'],
     sections: [
         { title: 'Install an extension', keywords: ['zip', 'addon', 'third party'] },
