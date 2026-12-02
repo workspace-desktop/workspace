@@ -242,7 +242,7 @@ function applyProfileOnTrial(ctx, p) {
     const before = readWorkspaceLayouts();
     return trialApply(ctx, {
         reason: 'pre-profile',
-        what: `The "${p.name}" workspace`,
+        what: `The "${p.name}" profile`,
         apply: () => {
             const err = applyProfile(p);
             if (!err) switchWorkspacesTo(mode);
@@ -257,7 +257,7 @@ function applyProfile(profile) {
     // able to corrupt config.json or wipe the theme.
     const cfg = profile.data?.config;
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
-        return 'This profile file is missing a valid config object; not applying it.';
+        return 'This profile file is missing a valid config object. Nothing was applied.';
     }
     const hasTheme = typeof profile.data.theme_css === 'string';
 
@@ -317,18 +317,18 @@ function applyProfile(profile) {
         if (hasTheme && previousTheme !== null) {
             try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
         }
-        return 'Writing config.json failed — it is unwritable, unparseable, or changed under us.';
+        return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';
     }
     return null;
 }
 
 function build(ctx) {
-    const { widget, box } = page('Shell Profiles',
-        'A profile is your whole arrangement: every bar, its widgets and their settings, the wallpaper, and the theme. Applying one reshapes the desktop live \u2014 except a wallpaper you chose yourself, which is always kept, and settings a profile does not carry (accent colour, workspace rules, pointer tuning), which stay yours.');
+    const { widget, box } = page('Shell profiles',
+        'Save and switch your bars, widgets, wallpaper, and theme. Applying a profile updates the desktop immediately. Wallpapers you chose yourself and settings a profile does not set, such as accent color, workspace rules, and pointer tuning, stay unchanged.');
 
     const saveBox = new Gtk.Box({ spacing: 8 });
     const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. "Work", "Streaming")', hexpand: true });
-    const saveBtn = new Gtk.Button({ label: 'Save Current Setup' });
+    const saveBtn = new Gtk.Button({ label: 'Save current setup' });
     saveBtn.add_css_class('suggested-action');
     saveBox.append(nameEntry);
     saveBox.append(saveBtn);
@@ -337,7 +337,7 @@ function build(ctx) {
     // --- Built-in presets: whole pre-made workspaces, shipped with the shell.
     const presets = listPresets();
     if (presets.length) {
-        const pg = group('Pre-made Workspaces', []);
+        const pg = group('Pre-made workspaces', []);
         for (const p of presets) {
             const apply = new Gtk.Button({ label: 'Apply' });
             apply.connect('clicked', () => {
@@ -356,7 +356,10 @@ function build(ctx) {
                     } catch (e) { /* dismissed */ }
                 });
             });
-            addRow(pg._card, row(p.name, p.description, apply));
+            const r = row(p.name, p.description, apply);
+            // The name is what the user compares by; the description supports it.
+            r._title.add_css_class('settings-row-strong');
+            addRow(pg._card, r);
         }
         box.append(pg);
     }
@@ -373,10 +376,10 @@ function build(ctx) {
         }
         const profiles = listProfiles();
         if (!profiles.length) {
-            listHolder.append(dim('No saved profiles yet. Set the shell up how you like it, then save it under a name.'));
+            listHolder.append(dim('No saved profiles yet. Arrange the shell how you like it, then save it under a name.'));
             return;
         }
-        const g = group('Saved Profiles', []);
+        const g = group('Saved profiles', []);
         for (const p of profiles) {
             const bars = Array.isArray(p.data.config?.bars) ? p.data.config.bars.filter((b) => b.enabled !== false).length : 0;
             const when = p.saved_at ? p.saved_at.slice(0, 10) : '';
@@ -386,7 +389,7 @@ function build(ctx) {
             apply.connect('clicked', () => {
                 const dialog = new Gtk.AlertDialog({
                     message: `Apply "${p.name}"?`,
-                    detail: 'Your current bars and theme are replaced; a wallpaper you chose yourself is kept (save your current setup as a profile first if you want it back).',
+                    detail: 'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup first if you want it back.',
                     buttons: ['Cancel', 'Apply'],
                     cancel_button: 0,
                     default_button: 1,
@@ -466,9 +469,9 @@ function build(ctx) {
             btn.connect('clicked', () => {
                 const d = new Gtk.AlertDialog({
                     message: 'Restore this point?',
-                    detail: 'Your bars, theme, workspaces and display arrangement go back to '
-                        + `how they were ${snapshotLabel(snap)}. What you have now is saved as `
-                        + 'a restore point first, so this can be undone.',
+                    detail: 'Your bars, theme, workspaces, and display layout return to '
+                        + `how they were ${snapshotLabel(snap)}. Your current setup is saved as `
+                        + 'a restore point first, so you can undo this.',
                     buttons: ['Cancel', 'Restore'],
                     cancel_button: 0,
                     default_button: 1,
@@ -480,8 +483,8 @@ function build(ctx) {
                     const err = applySnapshot(snap);
                     if (err) ctx.oops(err);
                     else {
-                        ctx.oops('Restored. The bars and wallpaper follow immediately; '
-                            + 'the display arrangement needs a log out and back in.');
+                        ctx.oops('Restored. Bars and wallpaper update immediately. '
+                            + 'Display layout updates after you sign out and back in.');
                     }
                     refreshRestore();
                 });
@@ -491,29 +494,29 @@ function build(ctx) {
             restoreBox.append(line);
         }
     };
-    const savePointBtn = new Gtk.Button({ label: 'Save a restore point now' });
+    const savePointBtn = new Gtk.Button({ label: 'Save restore point' });
     savePointBtn.connect('clicked', () => {
         if (takeSnapshot('manual')) refreshRestore();
         else ctx.oops('Could not save a restore point. Check ~/.local/state/workspace.');
     });
     const rg = group('Restore points', [row(
-        'Go back to a configuration that worked',
-        'Saved automatically after a session has been up for two minutes, and after three '
-        + 'crashes in a row the session restores the newest one by itself.',
+        'Return to a configuration that worked',
+        'Saved automatically after two minutes of uptime. After three '
+        + 'crashes in a row, the session restores the newest one.',
         savePointBtn)]);
     rg._card.append(restoreBox);
     box.append(rg);
     refreshRestore();
 
-    box.append(dim('Profiles are plain JSON in ~/.config/theshell/profiles/ and move between machines. Display layouts stay separate, per monitor set, on the Displays page; pointer, touchpad and keyboard tuning stays with the machine too.'));
+    box.append(dim('Profiles are JSON files in ~/.config/theshell/profiles/ that can move between machines. Display layouts and input tuning stay local to this machine.'));
     return widget;
 }
 
 export default {
     id: 'profiles',
-    title: 'Shell Profiles',
+    title: 'Shell profiles',
     icon: 'document-save-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['profile', 'preset', 'snapshot', 'backup', 'workspace configuration', 'save setup'],
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },

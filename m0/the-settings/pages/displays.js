@@ -19,7 +19,7 @@ try {
     LayerShell = null;
 }
 
-import { heading, dim } from '../lib/widgets.js';
+import { heading, dim, clamp, PAGE_MAX_WIDTH } from '../lib/widgets.js';
 import { screenNumber } from '../../the-theme/screen-numbers.js';
 
 const OUTPUTS_BUS = ['org.theshell.Core', '/org/theshell/Outputs', 'org.theshell.Outputs1'];
@@ -32,9 +32,8 @@ function buildPanel(ctx) {
         spacing: 12,
         margin_top: 28,
         margin_bottom: 36,
-        margin_start: 24,
-        margin_end: 24,
-        halign: Gtk.Align.CENTER,
+        margin_start: 32,
+        margin_end: 32,
         hexpand: true,
     });
     box.set_size_request(380, -1);
@@ -221,7 +220,7 @@ function buildPanel(ctx) {
     };
 
     const modeRow = new Gtk.Box({ spacing: 6 });
-    modeRow.append(new Gtk.Label({ label: 'Multiple Displays', xalign: 0, hexpand: true }));
+    modeRow.append(new Gtk.Label({ label: 'Multiple displays', xalign: 0, hexpand: true }));
     let canIdentify = false;
     try {
         canIdentify = !!LayerShell && LayerShell.is_supported();
@@ -235,6 +234,7 @@ function buildPanel(ctx) {
     const mirrorBtn = new Gtk.ToggleButton({ label: 'Mirror', group: joinBtn });
     const modeBtns = new Gtk.Box({ spacing: 0 });
     modeBtns.add_css_class('linked');
+    modeBtns.add_css_class('settings-choice');
     modeBtns.append(joinBtn);
     modeBtns.append(mirrorBtn);
     modeRow.append(modeBtns);
@@ -251,7 +251,7 @@ function buildPanel(ctx) {
     applyRow.append(applyBtn);
     const revertRow = new Gtk.Box({ spacing: 8, margin_top: 6, visible: false });
     const revertLabel = new Gtk.Label({ xalign: 0, hexpand: true });
-    const keepBtn = new Gtk.Button({ label: 'Keep Changes' });
+    const keepBtn = new Gtk.Button({ label: 'Keep changes' });
     keepBtn.add_css_class('suggested-action');
     const revertBtn = new Gtk.Button({ label: 'Revert' });
     revertRow.append(revertLabel);
@@ -441,7 +441,7 @@ function buildPanel(ctx) {
         const sources = working.filter((s) => s !== o && s.enabled && !s.mirror_of);
         const mirrorOpts = ['Extend (own area)', ...sources.map((s) => `Mirror ${displayLabel(s)}`)];
         const mirrorIdx = o.mirror_of ? sources.findIndex((s) => s.name === o.mirror_of) + 1 : 0;
-        details.append(choiceRow('Behaviour', mirrorOpts, mirrorIdx, (idx) => {
+        details.append(choiceRow('Behavior', mirrorOpts, mirrorIdx, (idx) => {
             const next = idx === 0 ? null : sources[idx - 1]?.name || null;
             if (next && enabledExtending().length <= 1) return; // last extender can't mirror
             o.mirror_of = next;
@@ -472,7 +472,7 @@ function buildPanel(ctx) {
             .filter((m) => o.mode && m.width === o.mode.width && m.height === o.mode.height)
             .sort((a, b) => b.refresh_mhz - a.refresh_mhz);
         const curRateIdx = Math.max(0, rates.findIndex((r) => o.mode && Math.abs(r.refresh_mhz - o.mode.refresh_mhz) <= 500));
-        details.append(choiceRow('Refresh Rate', rates.map((r) => hz(r.refresh_mhz)), curRateIdx, (idx) => {
+        details.append(choiceRow('Refresh rate', rates.map((r) => hz(r.refresh_mhz)), curRateIdx, (idx) => {
             const r = rates[idx];
             if (!r) return;
             o.mode = { width: o.mode.width, height: o.mode.height, refresh_mhz: r.refresh_mhz };
@@ -481,8 +481,8 @@ function buildPanel(ctx) {
 
         const orientations = [
             ['normal', 'Landscape'],
-            ['90', 'Portrait Right'],
-            ['270', 'Portrait Left'],
+            ['90', 'Portrait right'],
+            ['270', 'Portrait left'],
             ['180', 'Landscape (flipped)'],
         ];
         const curOr = Math.max(0, orientations.findIndex(([v]) => v === o.orientation));
@@ -652,8 +652,8 @@ function buildPanel(ctx) {
                     selectedName = working[0]?.name || null;
                 content.set_visible(true);
                 status.set_label(readOnly ?
-                    'Nested session. Read-only view.' :
-                    'Drag displays to arrange them, then Apply.');
+                    'Nested session. View only.' :
+                    'Drag displays to arrange them, then click Apply.');
                 dirty = false;
                 applyBtn.set_sensitive(false);
                 rebuildList();
@@ -683,7 +683,7 @@ function buildPanel(ctx) {
                     // countdown, or has UNSAVED EDITS (a reload would silently
                     // discard them; they'll see fresh state after Apply/Revert).
                     if (signal === 'Changed' && !dragging && !revertTimerId && !dirty) reload();
-                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply, or re-open to refresh.');
+                    else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply your edits, or close and reopen Settings to refresh.');
                 });
                 reload();
             } catch (e) {
@@ -693,7 +693,8 @@ function buildPanel(ctx) {
 
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-    scroller.set_child(box);
+    // Same width rule as every other page (widgets.js page()).
+    scroller.set_child(clamp(box, PAGE_MAX_WIDTH + 64));
     root = scroller;
     // Badges follow the page on and off screen.
     scroller.connect('map', () => refreshIdentify());
@@ -728,11 +729,11 @@ export default {
     id: 'displays',
     title: 'Displays',
     icon: 'video-display-symbolic',
-    group: 'Display & Shell',
+    group: 'Display & shell',
     keywords: ['monitor', 'screen', 'resolution', 'refresh', 'rotate', 'mirror', 'projector', 'layout'],
     sections: [
         { title: 'Resolution', keywords: ['mode', 'size'] },
-        { title: 'Refresh Rate', keywords: ['hz', 'hertz'] },
+        { title: 'Refresh rate', keywords: ['hz', 'hertz'] },
         { title: 'Orientation', keywords: ['rotate', 'portrait', 'landscape'] },
         { title: 'Mirror displays', keywords: ['clone', 'projector', 'duplicate'] },
         { title: 'Primary display', keywords: [] },

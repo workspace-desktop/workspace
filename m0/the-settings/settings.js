@@ -411,15 +411,58 @@ app.connect('activate', () => {
 
     const split = new Gtk.Box({ spacing: 0 });
     split.append(sidebarRevealer);
-    split.append(new Gtk.Separator({ orientation: Gtk.Orientation.VERTICAL }));
+    const splitSep = new Gtk.Separator({ orientation: Gtk.Orientation.VERTICAL });
+    splitSep.add_css_class('settings-split-sep');
+    split.append(splitSep);
     split.append(contentCol);
     win.set_child(split);
 
     // Page routing (`run-settings.sh sound`, gnome-control-center style) —
     // used at launch AND by later invocations via the command-line handler.
+    // A page opened by name can sit below the sidebar's fold (Keyboard on a short
+    // window): scroll its row into view once the sidebar has a size, so the
+    // sidebar shows where you are. Tries for about a second, then gives up. The
+    // timer goes when the window closes; `closed` keeps a late tick from touching
+    // the closed window.
+    let revealSource = 0;
+    let closed = false;
+    const stopReveal = () => {
+        if (revealSource) GLib.source_remove(revealSource);
+        revealSource = 0;
+    };
+    // Through the page teardowns: they run on close-request and on app shutdown.
+    teardowns.add(() => {
+        closed = true;
+        stopReveal();
+    });
+    const revealRow = (row) => {
+        stopReveal();
+        if (closed || !row) return;
+        let tries = 0;
+        revealSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+            if (closed) {
+                revealSource = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            const adj = navScroll.get_vadjustment();
+            const h = row.get_height();
+            if ((h <= 0 || adj.get_page_size() <= 0) && ++tries < 20) return GLib.SOURCE_CONTINUE;
+            revealSource = 0;
+            const [ok, , y] = row.translate_coordinates(nav, 0, 0);
+            if (!ok || h <= 0) return GLib.SOURCE_REMOVE;
+            const top = adj.get_value();
+            const page = adj.get_page_size();
+            if (y < top) adj.set_value(y);
+            else if (y + h > top + page) adj.set_value(y + h - page);
+            return GLib.SOURCE_REMOVE;
+        });
+    };
     selectPageById = (id) => {
         const idx = PAGES.findIndex((p) => p.id === `${id}`.toLowerCase());
-        if (idx >= 0) nav.select_row(nav.get_row_at_index(idx));
+        if (idx < 0) return;
+        const row = nav.get_row_at_index(idx);
+        nav.select_row(row);
+        revealRow(row);
     };
 
     // Open on Displays (the shell's flagship page) by default.

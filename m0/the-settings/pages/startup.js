@@ -95,8 +95,8 @@ function addApp(appInfo) {
 }
 
 function build(ctx) {
-    const { widget, box } = page('Startup Apps',
-        'These launch automatically when the shell session starts. Stored as standard XDG autostart entries.');
+    const { widget, box } = page('Startup apps',
+        'Apps that launch automatically when you sign in.');
 
     const listHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
     box.append(listHolder);
@@ -110,7 +110,7 @@ function build(ctx) {
         }
         const entries = listEntries();
         if (!entries.length) {
-            listHolder.append(dim('No startup applications configured.'));
+            listHolder.append(dim('No startup apps configured.'));
             return;
         }
         const g = group(null, []);
@@ -145,25 +145,25 @@ function build(ctx) {
     const addBox = new Gtk.Box({ spacing: 8 });
     const dd = Gtk.DropDown.new_from_strings(apps.map((a) => a.get_display_name()));
     dd.set_enable_search?.(true);
-    const addBtn = new Gtk.Button({ label: 'Add to Startup' });
+    const addBtn = new Gtk.Button({ label: 'Add to startup' });
     addBtn.add_css_class('suggested-action');
     addBtn.connect('clicked', () => {
         const app = apps[dd.get_selected()];
         if (!app) return;
         if (addApp(app)) rebuild();
-        else ctx.oops(`Could not create an autostart entry for ${app.get_display_name()}.`);
+        else ctx.oops(`Could not add ${app.get_display_name()} to startup.`);
     });
     addBox.append(dd);
     addBox.append(addBtn);
     box.append(addBox);
 
-    box.append(dim('Entries follow the XDG autostart spec (Hidden / OnlyShowIn honored), so they also work under other desktops.'));
+    box.append(dim('Saved as standard autostart entries, so they also work in other desktops.'));
     return widget;
 }
 
 export default {
     id: 'startup',
-    title: 'Startup Apps',
+    title: 'Startup apps',
     icon: 'system-run-symbolic',
     group: 'System',
     keywords: ['autostart', 'startup', 'login', 'boot', 'launch'],

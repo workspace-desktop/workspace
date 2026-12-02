@@ -524,36 +524,30 @@ export function enable(ctx) {
         });
     }
 
-    const cycle = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
+    // Each indicator setting lists its values; the menu expands the list in place
+    // with the current one checked.
+    const shown = (v) => (typeof v === 'string' && v ? v[0].toUpperCase() + v.slice(1) : '');
+    const choiceEntry = (label, values, key) => ({
+        label,
+        choices: values.map((v) => ({
+            label: shown(v),
+            selected: settings.indicators[key] === v,
+            activate: () => {
+                settings.indicators[key] = v;
+                writeSettings();
+                rebuild();
+            },
+        })),
+    });
     const indicatorEntries = () => [
-        {
-            label: `Indicators: ${settings.indicators.position}`,
-            activate: () => {
-                settings.indicators.position = cycle(INDICATOR_POSITIONS, settings.indicators.position);
-                writeSettings();
-                rebuild();
-            },
-        },
-        {
-            label: `Focused style: ${settings.indicators.focused}`,
-            activate: () => {
-                settings.indicators.focused = cycle(INDICATOR_STYLES, settings.indicators.focused);
-                writeSettings();
-                rebuild();
-            },
-        },
-        {
-            label: `Running style: ${settings.indicators.running}`,
-            activate: () => {
-                settings.indicators.running = cycle(INDICATOR_STYLES, settings.indicators.running);
-                writeSettings();
-                rebuild();
-            },
-        },
+        choiceEntry('Indicators', INDICATOR_POSITIONS, 'position'),
+        choiceEntry('Focused style', INDICATOR_STYLES, 'focused'),
+        choiceEntry('Running style', INDICATOR_STYLES, 'running'),
     ];
 
     const directionEntry = () => ({
-        label: settings.reverse ? 'Direction: normal' : 'Direction: reverse',
+        label: 'Reverse order',
+        checked: !!settings.reverse,
         activate: () => {
             settings.reverse = !settings.reverse;
             writeSettings();
@@ -561,7 +555,8 @@ export function enable(ctx) {
         },
     });
     const groupEntry = () => ({
-        label: settings.group ? 'Group windows: on' : 'Group windows: off',
+        label: 'Group windows',
+        checked: !!settings.group,
         activate: () => {
             settings.group = !settings.group;
             writeSettings();
