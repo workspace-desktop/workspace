@@ -91,9 +91,9 @@ The `{ widget, ... }` return shape carries optional capabilities. Today:
   methods work, no arrow functions required. Three optional fields describe
   settings. `checked` is a boolean and draws a small switch on an on/off entry.
   `value` is a string, a current value shown dimmed on the right. `choices` is a list
-  of up to 12 `{ label, selected, activate }` objects: the entry expands in place into
-  its values, with a check mark on the selected one, and needs no `activate` of its
-  own. Values of other types are ignored.
+  of up to 12 `{ label, selected, activate }` objects. Such an entry expands in place
+  into its values, with a check mark on the selected one, and needs no `activate` of
+  its own. Values of other types are ignored.
 
 ```js
 export function enable(ctx) {

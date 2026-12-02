@@ -167,7 +167,13 @@ const ClampLayout = GObject.registerClass(class SettingsClampLayout extends Gtk.
             const [min, nat] = child.measure(orientation, forSize);
             return [min, Math.max(min, Math.min(nat, this._max)), -1, -1];
         }
-        const width = forSize < 0 ? forSize : Math.min(forSize, this._max);
+        // Never ask the child about a width below its own minimum: allocate gives
+        // it at least that much anyway, and GTK warns otherwise.
+        let width = forSize;
+        if (forSize >= 0) {
+            const [childMin] = child.measure(Gtk.Orientation.HORIZONTAL, -1);
+            width = Math.max(childMin, Math.min(forSize, this._max));
+        }
         const [min, nat] = child.measure(orientation, width);
         return [min, nat, -1, -1];
     }
@@ -183,7 +189,9 @@ const ClampLayout = GObject.registerClass(class SettingsClampLayout extends Gtk.
     }
 });
 
-// A Gtk.Box holding `child`, at most `max` px wide and centred.
+// A Gtk.Box holding `child`, at most `max` px wide and centred. Its layout manager
+// is not a GtkBoxLayout, so never call Box methods (set_spacing, orientation) on the
+// returned holder: GTK would log invalid-cast criticals. Only append and remove.
 export function clamp(child, max) {
     const holder = new Gtk.Box({ hexpand: true });
     holder.set_layout_manager(new ClampLayout(max));
@@ -214,8 +222,8 @@ export function page(title, subtitle = null) {
 
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-    // The clamp counts the margins too, so the content itself is up to
-    // PAGE_MAX_WIDTH - 64 px wide.
+    // The clamp counts the box's 32 px margins on each side, so it gets
+    // PAGE_MAX_WIDTH + 64 and the content itself is up to PAGE_MAX_WIDTH wide.
     scroller.set_child(clamp(box, PAGE_MAX_WIDTH + 64));
     return { widget: scroller, box };
 }

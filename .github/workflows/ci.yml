@@ -391,6 +391,7 @@ jobs:
         run: |
           $AS_RUNNER node m0/the-bar/tests/homes.test.js
           $AS_RUNNER node m0/the-bar/tests/items.test.js
+          $AS_RUNNER node m0/the-bar/tests/menuentry.test.js
           $AS_RUNNER node m0/the-bar/tests/surface.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the

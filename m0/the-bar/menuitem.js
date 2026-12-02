@@ -13,9 +13,13 @@ import { normalizeEntry } from './menuentry.js';
 const MAX_LABEL_CHARS = 40;
 const MAX_VALUE_CHARS = 16;
 
+// Long labels are cut in the MIDDLE: the tray flattens nested app menus into
+// "Parent ▸ Leaf", and the leaf is the part that says what a click does. A label
+// that may be cut carries its full text as a tooltip.
 function rowLabel(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true, max_width_chars: MAX_LABEL_CHARS });
-    l.set_ellipsize(3 /* Pango END */);
+    l.set_ellipsize(2 /* Pango MIDDLE */);
+    if (text.length > MAX_LABEL_CHARS) l.set_tooltip_text(text);
     return l;
 }
 

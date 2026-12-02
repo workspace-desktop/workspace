@@ -316,7 +316,11 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 const sameEntry = item.id || fresh.id
                     ? fresh.id === item.id
                     : fresh.label === item.label;
-                return sameEntry ? fresh : null;
+                // A setting that changed while the menu sat open (another program
+                // wrote it) must not be flipped the other way from what the menu
+                // showed: the shown state has to still hold.
+                const sameState = fresh.checked === item.checked && fresh.value === item.value;
+                return sameEntry && sameState ? fresh : null;
             };
             const run = (fn, what) => {
                 try {

@@ -437,6 +437,7 @@ app.connect('activate', () => {
     });
     const revealRow = (row) => {
         stopReveal();
+        if (closed || !row) return;
         let tries = 0;
         revealSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
             if (closed) {
