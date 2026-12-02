@@ -90,7 +90,7 @@ impl Mixed {
     }
 
     /// The window `dialog`'s parent toplevel, if it has one mapped in `space`.
-    fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
+    pub(super) fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
         let parent = dialog.toplevel()?.parent()?;
         space
             .elements()
