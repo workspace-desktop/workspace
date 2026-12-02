@@ -1445,7 +1445,7 @@ impl TheCore {
     /// request and the Super+left-drag shortcut.
     /// The user started moving or resizing `window`: a one-shot centre still
     /// pending for it (held back by an earlier grab) must not undo that later.
-    fn cancel_pending_centre(&mut self, window: &Window) {
+    pub(crate) fn cancel_pending_centre(&mut self, window: &Window) {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
