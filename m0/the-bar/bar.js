@@ -1139,7 +1139,7 @@ function installHandleCss() {
             '.theshell-menu .menu-item-value { opacity: 0.78; margin-left: 16px; }' +
             '.theshell-menu image.menu-item-value { margin-left: 4px; }' +
             // The on/off state of a menu row: a small switch, drawn only.
-            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.32); }' +
+            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(#ffffff, 0.24); }' +
             '.theshell-menu switch.menu-switch slider { background: #ffffff; border: none; box-shadow: none; }' +
             '.theshell-menu switch.menu-switch slider { min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; }' +
             '.theshell-menu switch.menu-switch:checked { background: #3584e4; }' +
