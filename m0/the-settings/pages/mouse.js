@@ -48,7 +48,7 @@ const EXTRA_BUTTONS = [
     ['task', 'Task button'],
 ];
 const BUTTON_ACTIONS = [
-    ['none', 'Send to app (default)'],
+    ['none', 'Send to app, default'],
     ['overview', 'Overview'],
     ['launcher', 'App launcher'],
     ['workspace-prev', 'Previous workspace'],
@@ -147,7 +147,7 @@ function build(ctx) {
 
     const set = (cls, key, value) => {
         if (!setInputOption(cls, key, value)) {
-            ctx.oops('Could not save pointer settings. config.json could not be written or changed outside Settings. Try again.');
+            ctx.oops('Could not save pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
         }
         // Redraw either way, and never from inside the signal handler of the
         // widget we're about to destroy.
@@ -237,7 +237,7 @@ function build(ctx) {
                 'Reset', () => {
                     // Only the two pointer classes: this page doesn't own key repeat.
                     if (!clearInputOptions(['mouse', 'touchpad'])) {
-                        ctx.oops('Could not reset pointer settings. config.json could not be written or changed outside Settings.');
+                        ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
                     }
                     rebuildSoon();
                 }),

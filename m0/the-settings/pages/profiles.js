@@ -324,7 +324,7 @@ function applyProfile(profile) {
 
 function build(ctx) {
     const { widget, box } = page('Shell profiles',
-        'Save and switch your bars, widgets, wallpaper, and theme. Applying a profile updates the desktop immediately. Wallpapers you chose yourself and settings a profile does not set (accent color, workspace rules, pointer tuning) stay unchanged.');
+        'Save and switch your bars, widgets, wallpaper, and theme. Applying a profile updates the desktop immediately. Wallpapers you chose yourself and settings a profile does not set, such as accent color, workspace rules, and pointer tuning, stay unchanged.');
 
     const saveBox = new Gtk.Box({ spacing: 8 });
     const nameEntry = new Gtk.Entry({ placeholder_text: 'Profile name (e.g. "Work", "Streaming")', hexpand: true });

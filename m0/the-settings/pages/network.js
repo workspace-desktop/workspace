@@ -266,7 +266,7 @@ function build(ctx) {
         if (!vpns.length) addRow(g._card, dim('No VPN profiles configured.'));
         const add = new Gtk.Button({ label: 'Import…' });
         add.connect('clicked', importVpn);
-        addRow(g._card, row('Add VPN', 'Import an OpenVPN (.ovpn) or WireGuard (.conf) file', add));
+        addRow(g._card, row('Add VPN', 'Import an OpenVPN .ovpn or WireGuard .conf file', add));
         vpnHolder.append(g);
         vpnHolder.append(dim('Profiles that need a username or one-time code cannot prompt here yet. Connect those from your provider\'s app.'));
     };

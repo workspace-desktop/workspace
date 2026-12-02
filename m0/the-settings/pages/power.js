@@ -120,7 +120,7 @@ function powerProfiles(proxy, busName, holder, onTeardown, onError) {
         // ppd reports thermal/lap-detect throttling here; showing it explains
         // why "Performance" isn't performing.
         const why = read('PerformanceDegraded');
-        degraded.set_label(why ? `Performance is currently limited by hardware (${why}).` : '');
+        degraded.set_label(why ? `Performance is currently limited by hardware: ${why}.` : '');
         degraded.set_visible(!!why);
     };
     sync();

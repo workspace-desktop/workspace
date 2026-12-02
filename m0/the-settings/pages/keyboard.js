@@ -41,11 +41,11 @@ function repeatRow(title, subtitle, value, { min, max, step }, onCancel, onSet) 
 }
 
 const SHORTCUTS = [
-    ['Super (tap)', 'Toggle overview'],
-    ['Super (double-tap)', 'Open app grid'],
+    ['Tap Super', 'Toggle overview'],
+    ['Double-tap Super', 'Open app grid'],
     ['Super + Space', 'Open app launcher'],
-    ['Super + T', 'Tile workspace (BSP)'],
-    ['Super + M', 'Mixed layout (floating and tiled zones)'],
+    ['Super + T', 'Tile workspace, BSP'],
+    ['Super + M', 'Mixed layout, floating and tiled zones'],
     ['Super + G', 'Floating layout'],
     ['Super + F', 'Toggle floating for focused window'],
     ['Shift + Super + F', 'Always float this app'],
@@ -80,7 +80,7 @@ function build(ctx) {
     const kb = inputConfig().keyboard;
     const saveRepeat = (key, value) => {
         if (!setInputOption('keyboard', key, value)) {
-            ctx.oops('Could not save repeat settings. config.json could not be written or changed outside Settings. Try again.');
+            ctx.oops('Could not save repeat settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
         }
     };
     box.append(group('Key repeat', [

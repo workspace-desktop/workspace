@@ -64,7 +64,7 @@ function build(ctx) {
             Math.max(0, HINTING.indexOf(st.get_string('font-hinting'))),
             (idx) => st.set_string('font-hinting', HINTING[idx])),
         comboRow('Antialiasing', 'Subpixel fits LCD screens. Greyscale works on any display.',
-            ['Subpixel (LCD screens)', 'Standard (greyscale)', 'None'],
+            ['Subpixel, LCD screens', 'Standard, greyscale', 'None'],
             Math.max(0, AA.indexOf(st.get_string('font-antialiasing'))),
             (idx) => st.set_string('font-antialiasing', AA[idx])),
     ]));

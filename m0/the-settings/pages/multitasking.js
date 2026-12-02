@@ -14,15 +14,15 @@ import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../the-theme
 
 const LAYOUTS = ['mixed', 'tiled', 'rows', 'monocle', 'spiral', 'dwindle', 'smeary', 'smeary-vertical', 'rio', 'floating'];
 const LAYOUT_LABELS = [
-    'Mixed (floating and tiled zones)',
-    'Tiled (BSP)',
+    'Mixed, floating and tiled zones',
+    'Tiled, BSP',
     'Rows',
-    'Monocle (one at a time)',
+    'Monocle, one at a time',
     'Spiral',
     'Dwindle',
-    'Smeary (side-by-side lanes, horizontal scroll)',
-    'Smeary (stacked lanes, vertical scroll)',
-    'Rio (sweep windows into place)',
+    'Smeary, side-by-side lanes with horizontal scroll',
+    'Smeary, stacked lanes with vertical scroll',
+    'Rio, sweep windows into place',
     'Floating',
 ];
 
@@ -376,9 +376,9 @@ function build(ctx) {
             const current = maximiseMode(layoutCfg);
             return comboRow(
                 'Maximize',
-                'Creates a temporary workspace for the window and closes it on restore. Only applies to screens with workspaces.',
+                'With Own workspace, or Automatic when tiled with others, maximizing opens a temporary workspace and closes it on restore. Only applies to screens with workspaces.',
                 [
-                    'Automatic (own workspace if tiled with others, else fill screen)',
+                    'Automatic, own workspace when tiled with others, else fill screen',
                     'Fill the screen',
                     'Own workspace',
                 ],

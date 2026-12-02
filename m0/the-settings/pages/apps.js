@@ -66,7 +66,7 @@ function appRow(label, types, onError) {
 
 function build(ctx) {
     const { widget, box } = page('Default apps',
-        'Choose which app opens each file or link type. Applies system-wide.');
+        'Choose which app opens each file or link type. Applies to your account.');
 
     const rows = CATEGORIES.map(([label, types]) => appRow(label, types, (msg) => ctx.oops(msg)));
     box.append(group(null, rows));

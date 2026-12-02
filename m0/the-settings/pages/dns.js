@@ -54,10 +54,10 @@ const RESOLVER_ADDRESS = '127.0.0.60';
 
 const STRATEGIES = ['failover', 'round-robin', 'adaptive', 'race'];
 const STRATEGY_LABELS = [
-    'Failover (try next only on failure)',
-    'Round-robin (rotate per query)',
-    'Adaptive (prefer fastest server)',
-    'Race (query several, first answer wins)',
+    'Failover, try next only on failure',
+    'Round-robin, rotate per query',
+    'Adaptive, prefer fastest server',
+    'Race, query several and use the first answer',
 ];
 const STRATEGY_NOTES = [
     'Uses servers in order. The next server is only used as a backup.',
@@ -295,7 +295,7 @@ function build(ctx) {
             // A checkout build can test settings but never switch the machine
             // over: the switch runs as root, and root runs the installed copy only.
             actionHolder.append(group(null, [row('Advanced DNS',
-                'the-resolver is built but not installed system-wide. Run m0/session/install-systemd-session.sh to install it. Until then, you can test settings but not apply them.',
+                'the-resolver is built but not installed system-wide. Run m0/session/install-systemd-session.sh to install it.',
                 dim('Not installed'))]));
             return;
         }
@@ -645,8 +645,8 @@ function build(ctx) {
                 // put it right — a later disable — has no backup to restore from.
                 ctx.oops(undone.ok
                     ? `Not switching over: ${failures.join(' ')}`
-                    : `Not switching over: ${failures.join(' ')} Could not stop the resolver either (${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}), `
-                      + 'so it is still running. Your DNS was not changed, so nothing '
+                    : `Not switching over: ${failures.join(' ')} Could not stop the resolver either: ${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}. `
+                      + 'It is still running, and your DNS was not changed, so nothing '
                       + 'is broken. Stop it from here once that is fixed.');
                 say('');
                 return;
@@ -672,7 +672,7 @@ function build(ctx) {
                         'The resolver started, but DNS lookup failed and previous settings could not be restored for '
                         + `${back.failed.join(', ')}. `
                         + 'The resolver is still running so those connections keep working. '
-                        + 'Their previous settings are still saved.'
+                        + 'Where a profile could not be updated, its previous settings stay saved.'
                     );
                     return;
                 }
@@ -706,7 +706,7 @@ function build(ctx) {
                 ctx.oops(
                     `Could not restore DNS for ${failed.join(', ')}, so the resolver is `
                     + 'still running. Turning it off now would leave those connections '
-                    + 'without DNS. Their previous settings are still saved. Try again.'
+                    + 'without DNS. Where a profile could not be updated, its previous settings stay saved. Try again.'
                 );
                 return;
             }

@@ -197,7 +197,7 @@ function build(ctx) {
         runPrivileged(['timedatectl', 'set-ntp', on ? 'true' : 'false'],
             on ? 'Could not turn automatic time on' : 'Could not turn automatic time off');
     });
-    const ntpRow = row('Automatic time', 'Sync the clock over the network (NTP)', ntpControls);
+    const ntpRow = row('Automatic time', 'Sync the clock over the network with NTP', ntpControls);
 
     box.append(group(null, [clockRow, dateRow, tzRow, ntpRow]));
 
@@ -281,7 +281,7 @@ function build(ctx) {
                 return true;
             });
             if (!ok) {
-                ctx.oops('Could not save the clock format. config.json could not be written or changed outside Settings. Try again.');
+                ctx.oops('Could not save the clock format. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
                 return;
             }
             // Only now drop the clock popover's own override, so a failed write

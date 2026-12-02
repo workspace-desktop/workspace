@@ -40,7 +40,7 @@ function screenChoices(current) {
 
 const EDGES = ['top', 'bottom', 'left', 'right'];
 const MODES = ['bar', 'dock', 'floating', 'free'];
-const MODE_LABELS = ['Bar (full edge)', 'Dock (fits content)', 'Floating bar', 'Free placement'];
+const MODE_LABELS = ['Bar, full edge', 'Dock, fits content', 'Floating bar', 'Free placement'];
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
 const BLURS = [null, true, false];
@@ -290,7 +290,7 @@ function build(ctx) {
                     // A port the bar names that is not plugged in right now is still
                     // offered, so the current choice always shows as itself.
                     const screens = screenChoices(bar.output || 'primary');
-                    return comboRow('Screen', 'Main screen follows your primary display. Every screen puts a copy on each monitor.',
+                    return comboRow('Screen', 'Main screen follows your primary display. Every screen puts one copy of this bar on each monitor.',
                         screens.map((c) => c.label),
                         Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
                         (i) => patchThis({ output: screens[i].value }));
