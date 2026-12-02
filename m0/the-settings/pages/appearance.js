@@ -905,7 +905,7 @@ function build(ctx) {
             return;
         }
         overrideBox.set_visible(true);
-        overrideBox.append(dim('Overrides: these screens and workspaces ignore the wallpaper above'));
+        overrideBox.append(dim('Overrides. These screens and workspaces ignore the wallpaper above'));
         for (const e of entries) {
             const line = new Gtk.Box({ spacing: 8 });
             const lbl = new Gtk.Label({ label: e.text, xalign: 0, hexpand: true, ellipsize: 3 });
