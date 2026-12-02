@@ -74,6 +74,9 @@ export function enable(ctx) {
     };
     // The window the open menu acts on. When focus moves away from it the menu
     // closes, so its entries never act on a window the bar no longer names.
+    // Declared before anything can call showIdle(): a proxy that fails to build
+    // calls it synchronously during enable().
+    let menu = null;
     let menuFor = 0;
     const closeStaleMenu = (focusedId) => {
         if (menu?.get_visible() && menuFor !== focusedId) menu.popdown();
@@ -215,7 +218,6 @@ export function enable(ctx) {
         winCall('SetState', new GLib.Variant('(usb)', [id, state, value]), `SetState ${state}`);
     const closeWin = (id) => winCall('Close', new GLib.Variant('(u)', [id]), 'Close');
 
-    let menu = null;
     const menuEntries = (w) => {
         const name = appName(w.appId) || 'app';
         const siblings = w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }];
