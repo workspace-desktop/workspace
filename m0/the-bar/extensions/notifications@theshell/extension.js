@@ -96,7 +96,7 @@ export function enable(ctx) {
         const title = new Gtk.Label({ label: 'Notifications', xalign: 0, hexpand: true });
         title.add_css_class('cal-header');
         head.append(title);
-        const dndLabel = new Gtk.Label({ label: 'Do Not Disturb' });
+        const dndLabel = new Gtk.Label({ label: 'Do not disturb' });
         dndLabel.add_css_class('dim-label');
         head.append(dndLabel);
         const dndSw = new Gtk.Switch({ active: state.dnd, valign: Gtk.Align.CENTER });
@@ -162,7 +162,7 @@ export function enable(ctx) {
             scroll.set_child(list);
             v.append(scroll);
 
-            const clear = new Gtk.Button({ label: 'Clear All', halign: Gtk.Align.END });
+            const clear = new Gtk.Button({ label: 'Clear all', halign: Gtk.Align.END });
             clear.add_css_class('flat');
             clear.connect('clicked', () => {
                 proxy?.ClearHistoryRemote(() => {

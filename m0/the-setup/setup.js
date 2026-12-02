@@ -648,10 +648,10 @@ const pageBox = () => new Gtk.Box({
 function pageWelcome() {
     const b = pageBox();
     b.append(heading('Welcome to Workspace',
-        'Four questions, then you are done. Everything here can be changed later in Settings.'));
+        'Answer four short questions to set up your desktop. You can change any of these later in Settings.'));
     const note = new Gtk.Label({
-        label: 'This desktop is young. If something breaks, the log at\n' +
-               '~/.local/state/workspace/session.log is what makes it fixable.',
+        label: 'If something goes wrong, check the session log at\n' +
+               '~/.local/state/workspace/session.log.',
         xalign: 0, wrap: true,
     });
     note.add_css_class('dim-label');
@@ -661,8 +661,8 @@ function pageWelcome() {
 
 function pageLayout(presets) {
     const b = pageBox();
-    b.append(heading('Pick a layout',
-        'Each one is a complete arrangement of bars and docks. You can switch between them at any time.'));
+    b.append(heading('Choose a layout',
+        'Each layout sets up your bars and docks. You can switch anytime in Settings.'));
     const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
     list.add_css_class('boxed-list');
 
@@ -674,9 +674,9 @@ function pageLayout(presets) {
     // means, and calling it that would make Keep sound like a reset.
     const hasConfig = GLib.file_test(configPath, GLib.FileTest.EXISTS);
     keepBox.append(new Gtk.Label({
-        label: hasConfig ? 'Keep what I have' : 'Keep the default', xalign: 0 }));
+        label: hasConfig ? 'Keep current layout' : 'Keep default layout', xalign: 0 }));
     const keepSub = new Gtk.Label({
-        label: hasConfig ? 'Leave the bars and docks exactly as they are.'
+        label: hasConfig ? 'Leave your current bars and docks unchanged.'
                          : 'A top bar and a dock.', xalign: 0 });
     keepSub.add_css_class('dim-label');
     keepBox.append(keepSub);
@@ -714,7 +714,7 @@ function pageLayout(presets) {
 
 function pageAppearance() {
     const b = pageBox();
-    b.append(heading('Appearance', 'Light or dark, and a colour for the parts that highlight.'));
+    b.append(heading('Appearance', 'Choose a theme and accent color.'));
 
     const themeRow = new Gtk.Box({ spacing: 8 });
     themeRow.append(new Gtk.Label({ label: 'Theme', xalign: 0, hexpand: true }));
@@ -795,8 +795,8 @@ function pageWallpaper(wallpapers) {
     const b = pageBox();
     b.append(heading('Wallpaper',
         wallpapers.length
-            ? 'Pick one now, or keep what is there and choose your own later.'
-            : 'No wallpapers are installed with the shell yet. You can set one in Settings.'));
+            ? 'Choose a wallpaper, or keep the current one and change it later in Settings.'
+            : 'No built-in wallpapers are installed. You can choose an image later in Settings.'));
     if (!wallpapers.length) return b;
 
     const flow = new Gtk.FlowBox({
@@ -871,13 +871,12 @@ function pageWallpaper(wallpapers) {
 
 function pageBehaviour() {
     const b = pageBox();
-    b.append(heading('Screens', 'Only asked because it is hard to discover later.'));
+    b.append(heading('Monitors', 'Choose how workspaces behave on extra monitors.'));
     const row = new Gtk.Box({ spacing: 12 });
     const labels = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
-    labels.append(new Gtk.Label({ label: 'Workspaces on the main screen only', xalign: 0 }));
+    labels.append(new Gtk.Label({ label: 'Workspaces on primary monitor only', xalign: 0 }));
     const sub = new Gtk.Label({
-        label: 'Switching workspace changes the main screen and leaves the others alone. ' +
-               'Useful when a side monitor holds something you always want in view.',
+        label: 'Switching workspaces changes only the primary monitor and keeps other monitors fixed.',
         xalign: 0, wrap: true,
     });
     sub.add_css_class('dim-label');
@@ -900,17 +899,16 @@ function pageBehaviour() {
 function pageDone() {
     const b = pageBox();
     b.append(heading('Ready',
-        'This is already what you are looking at. Finish keeps it; closing this window ' +
-        'puts back what was there before.'));
+        'Your choices are already active. Click Finish to keep them, or close this window to restore your previous setup.'));
     const summary = new Gtk.Label({ xalign: 0, wrap: true });
     summary.add_css_class('dim-label');
     b.append(summary);
     b._refresh = () => {
-        const preset = choice.preset ? choice.preset : 'the default layout';
-        const wp = choice.wallpaper ? GLib.path_get_basename(choice.wallpaper) : 'unchanged';
+        const preset = choice.preset ? choice.preset : 'Default layout';
+        const wp = choice.wallpaper ? GLib.path_get_basename(choice.wallpaper) : 'Unchanged';
         summary.set_label(
             `Layout: ${preset}\nTheme: ${choice.theme}\nAccent: ${choice.accent || 'default'}\n` +
-            `Wallpaper: ${wp}\nWorkspaces on main screen only: ${choice.onlyPrimary ? 'yes' : 'no'}`);
+            `Wallpaper: ${wp}\nWorkspaces on primary monitor only: ${choice.onlyPrimary ? 'yes' : 'no'}`);
     };
     return b;
 }

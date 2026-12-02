@@ -598,7 +598,7 @@ export function enable(ctx) {
                 const info = desktopAppInfo(w.app_id);
                 if (info) {
                     entries.push({
-                        label: 'New Window',
+                        label: 'New window',
                         activate: () => {
                             // On the Core, in app.slice — see ctx.launchApp.
                             try { ctx.launchApp(info); } catch (e) {
@@ -613,7 +613,7 @@ export function enable(ctx) {
                     (bin) => GLib.find_program_in_path(bin) !== null);
                 if (store) {
                     entries.push({
-                        label: 'App Info',
+                        label: 'App info',
                         activate: () => {
                             try {
                                 const argv = store === 'gnome-software'
@@ -631,7 +631,7 @@ export function enable(ctx) {
             entries.push({
                 label: group.length > 1
                     ? `Quit ${w.app_id || 'app'} (${group.length} windows)`
-                    : `Close “${(w.title || w.app_id || 'window').slice(0, 28)}”`,
+                    : `Close "${(w.title || w.app_id || 'window').slice(0, 28)}"`,
                 activate: () => {
                     for (const g of group) {
                         proxy.CloseRemote(g.id, (_r, err) => {

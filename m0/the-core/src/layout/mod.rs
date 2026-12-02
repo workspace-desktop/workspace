@@ -435,6 +435,11 @@ pub trait Layout {
         false
     }
 
+    /// Drop a pending one-shot centre for window `id`: the user started moving or
+    /// resizing it, and a centre arriving after that would undo their placement.
+    /// Default: no-op (layouts that never centre keep nothing to drop).
+    fn cancel_recenter(&mut self, _id: WinId) {}
+
     /// Whether `window` SHOULD float under this layout's rules right now (dialog,
     /// fixed-size, or pinned-to-float). The authoritative target the per-app-float
     /// toggle flips windows to. Default: the layout's blanket `allows_floating`.
@@ -842,7 +847,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
-        None => Box::new(floating::Floating),
+        None => Box::new(floating::Floating::default()),
     }
 }
 

@@ -90,7 +90,7 @@ impl Mixed {
     }
 
     /// The window `dialog`'s parent toplevel, if it has one mapped in `space`.
-    fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
+    pub(super) fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
         let parent = dialog.toplevel()?.parent()?;
         space
             .elements()
@@ -101,6 +101,11 @@ impl Mixed {
     /// work `area`), using the dialog's current size. Transient dialogs follow their
     /// parent; free-floated windows (no parent) are left where the user put them.
     pub(super) fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
+        // A window that went fullscreen or maximised (even before its first buffer)
+        // sits where that placed it; centring would pull it off the screen's origin.
+        if Self::is_fullscreen_or_maximized(dialog) {
+            return;
+        }
         let over = match Self::parent_window(space, dialog) {
             Some(p) => Rectangle::new(
                 space.element_location(p).unwrap_or(area.rect.loc),
@@ -119,6 +124,27 @@ impl Mixed {
             (over.loc.y + (over.size.h - size.h) / 2).clamp(r.loc.y, max_y),
         ));
         space.map_element(dialog.clone(), loc, false);
+    }
+
+    /// Whether `window` is fullscreen or maximised, in its current or its pending
+    /// (not yet acked) state.
+    fn is_fullscreen_or_maximized(window: &Window) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        let Some(t) = window.toplevel() else {
+            return false;
+        };
+        let has = |states: &smithay::wayland::shell::xdg::ToplevelState| {
+            states.states.contains(XdgState::Fullscreen) || states.states.contains(XdgState::Maximized)
+        };
+        let pending = t.with_pending_state(|s| has(s));
+        pending || has(&t.current_state())
+    }
+
+    /// Whether `window` has drawn a buffer with a real size yet. Centring a window
+    /// before that uses a 0x0 size.
+    pub(super) fn has_size(window: &Window) -> bool {
+        let size = window.geometry().size;
+        size.w > 0 && size.h > 0
     }
 
     /// Whether a freshly mapped `window` should float rather than tile: it has a
@@ -326,8 +352,11 @@ impl Layout for Mixed {
             return false;
         };
         // One-shot: consume the pending-centre flag and centre once. Removing it here
-        // means later commits (and user drags) leave the dialog where it sits.
-        if !self.needs_recenter.remove(&id) {
+        // means later commits (and user drags) leave the dialog where it sits. A
+        // dialog's first commit carries no buffer yet, so it has no size; centring
+        // then would put its corner on the parent's centre. Keep the flag until the
+        // commit that gives it a size.
+        if !Self::has_size(window) || !self.needs_recenter.remove(&id) {
             return false;
         }
         Self::center_over_parent(space, area, window);
@@ -336,6 +365,10 @@ impl Layout for Mixed {
 
     fn wants_float(&self, window: &Window) -> bool {
         Self::should_float(window)
+    }
+
+    fn cancel_recenter(&mut self, id: WinId) {
+        self.needs_recenter.remove(&id);
     }
 
     fn is_user_decided(&self, id: WinId) -> bool {
@@ -517,5 +550,15 @@ mod tests {
         // The tiled subset went into the tree (so it has tiles); floats() is the
         // per-window source of truth move_request consults.
         assert!(m.allows_floating(), "mixed permits floating");
+    }
+
+    #[test]
+    fn a_manual_move_cancels_the_pending_centre() {
+        let mut m = Mixed::from_snapshot(&LayoutSnapshot { items: vec![] }, TilingStrategy::Bsp);
+        m.needs_recenter.insert(4);
+        m.needs_recenter.insert(5);
+        m.cancel_recenter(4);
+        assert!(!m.needs_recenter.contains(&4), "the dragged dialog no longer waits");
+        assert!(m.needs_recenter.contains(&5), "other dialogs keep their centre");
     }
 }

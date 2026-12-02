@@ -184,14 +184,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         };
         const term = terminalArgv();
         if (term) {
-            const termBtn = new Gtk.Button({ label: 'New Terminal' });
+            const termBtn = new Gtk.Button({ label: 'New terminal' });
             termBtn.connect('clicked', () => {
                 close();
                 spawnDetached(term);
             });
             list.append(termBtn);
         }
-        const settingsBtn = new Gtk.Button({ label: 'Workspace Settings…' });
+        const settingsBtn = new Gtk.Button({ label: 'Workspace settings…' });
         settingsBtn.connect('clicked', () => {
             close();
             const root = GLib.getenv('THESHELL_ROOT');
@@ -520,7 +520,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         list.append(makeTitle('Add here'));
         const add = (label, item, onBar = false) => {
             if (onBar) {
-                const mounted = new Gtk.Button({ label: `${label}  ✓` });
+                const mounted = new Gtk.Button({ label: `${label}, added` });
                 mounted.set_sensitive(false);
                 mounted.set_tooltip_text('Already on this bar');
                 list.append(mounted);
@@ -637,7 +637,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             margin_end: 6,
         });
         const add = (label, item, onBar = false) => {
-            const b = new Gtk.Button({ label: onBar ? `${label}  ✓` : label });
+            const b = new Gtk.Button({ label: onBar ? `${label}, added` : label });
             if (onBar) {
                 // Listed but inert: hiding already-mounted extensions made the menu
                 // look arbitrarily different per bar (an auto-mount bar has most of

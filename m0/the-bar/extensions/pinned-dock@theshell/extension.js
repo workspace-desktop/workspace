@@ -229,8 +229,8 @@ export function enable(ctx) {
                 }
                 ctx.log(`pinned-dock: no .desktop and no exec recorded for '${p.app}'`);
                 notify(
-                    `Can't start ${p.app}`,
-                    'This pin has no application entry. Re-pin it while the app is running to record how to launch it.'
+                    `Could not start ${p.app}`,
+                    'This pin has no launch command. Re-pin it while the app is running.'
                 );
                 return;
             }
@@ -655,7 +655,7 @@ export function enable(ctx) {
             const p = pinAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (p) {
                 const entries = [
-                    { label: 'New Window', activate: () => launch(p) },
+                    { label: 'New window', activate: () => launch(p) },
                 ];
                 const st = p.kind === 'app' ? runningByApp.get(idKey(p.app)) : null;
                 if (st && st.ids.length) {
@@ -675,7 +675,7 @@ export function enable(ctx) {
                 }
                 if (p.kind === 'app') {
                     entries.push({
-                        label: 'App Info…',
+                        label: 'App info…',
                         activate: () => {
                             try {
                                 const root = GLib.getenv('THESHELL_ROOT');
