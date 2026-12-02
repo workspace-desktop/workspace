@@ -72,14 +72,19 @@ export function enable(ctx) {
             icon.set_visible(false);
         }
     };
-    // The window the open menu acts on. When focus moves away from it the menu
-    // closes, so its entries never act on a window the bar no longer names.
-    // Declared before anything can call showIdle(): a proxy that fails to build
-    // calls it synchronously during enable().
+    // The window the open menu acts on. The menu's own popup takes keyboard
+    // focus, so while it is open the compositor reports no focused window; that
+    // is not a change. The menu closes when ANOTHER window gains focus or its
+    // window goes away, so its entries never act on a window the bar no longer
+    // names. Declared before anything can call showIdle(): a proxy that fails to
+    // build calls it synchronously during enable().
     let menu = null;
     let menuFor = 0;
+    const menuOpen = () => !!menu?.get_visible();
+    const targetAlive = () => allWins.some((w) => w.id === menuFor);
     const closeStaleMenu = (focusedId) => {
-        if (menu?.get_visible() && menuFor !== focusedId) menu.popdown();
+        if (!menuOpen()) return;
+        if ((focusedId && focusedId !== menuFor) || !targetAlive()) menu.popdown();
     };
     const showIdle = () => {
         focusedWin = null;
@@ -97,6 +102,8 @@ export function enable(ctx) {
             const str = (v) => (typeof v?.deep_unpack?.() === 'string' ? v.deep_unpack() : '');
             allWins = wins.map((w) => ({ id: w.id?.deep_unpack?.(), appId: str(w.app_id) }))
                 .filter((w) => Number.isInteger(w.id));
+            // Focus went to the open menu's popup: keep the label and the target.
+            if (!focused && winsVar && menuOpen() && targetAlive()) return;
             if (!focused || !winsVar) { showIdle(); return; }
             const win = wins.find((w) => w.id?.deep_unpack?.() === focused);
             if (!win) { showIdle(); return; }
@@ -264,8 +271,9 @@ export function enable(ctx) {
             b.add_css_class('flat');
             b.connect('clicked', () => {
                 menu.popdown();
-                // Focus can move between the last sync and this click.
-                if (focusedWin?.id === menuFor) act();
+                // Focus can move between the last sync and this click: act only
+                // if the target still exists and no other window took focus.
+                if (targetAlive() && (!focusedWin || focusedWin.id === menuFor)) act();
             });
             v.append(b);
         }
