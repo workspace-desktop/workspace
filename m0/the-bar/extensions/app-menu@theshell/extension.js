@@ -593,8 +593,10 @@ export function enable(ctx) {
         };
     };
 
-    // Recently used files, newest first, the Dash's source and filter: entries
-    // that still exist and that their app did not mark private.
+    // Recently used files, newest first, the Dash's source: entries their app did
+    // not mark private. Whether a file still exists is checked later, off the main
+    // loop (fillRecent), because RecentInfo.exists() stats the file right here and
+    // a stale entry on a hung network mount would freeze the whole bar.
     const recentFiles = (limit) => {
         const ts = (it) => {
             try {
@@ -609,7 +611,7 @@ export function enable(ctx) {
                 .get_items()
                 .filter((it) => {
                     try {
-                        return it.exists() && !it.get_private_hint();
+                        return !it.get_private_hint();
                     } catch (e) {
                         return false;
                     }
@@ -686,6 +688,12 @@ export function enable(ctx) {
             b.connect('clicked', () => launch(a, pop));
             return b;
         };
+        // "Recommended" shows only while there are recent files and no search.
+        const syncRecentHeading = () => {
+            const showRecent = !search.get_text().trim() && recent.get_first_child() !== null;
+            recentHead.set_visible(showRecent);
+            recent.set_visible(showRecent);
+        };
         const fillGrid = () => {
             clear(grid);
             const q = search.get_text().trim();
@@ -697,13 +705,52 @@ export function enable(ctx) {
                 empty.add_css_class('dim-label');
                 grid.append(empty);
             }
-            const showRecent = !q && recent.get_first_child() !== null;
-            recentHead.set_visible(showRecent);
-            recent.set_visible(showRecent);
+            syncRecentHeading();
         };
+        // At most RECENT_SHOWN entries, from at most RECENT_CHECKED candidates,
+        // checked one at a time with an async stat in GIO's worker threads. Each
+        // open cancels the previous check; a closed menu or a hot reload cancels it.
+        const RECENT_SHOWN = 6;
+        const RECENT_CHECKED = 18;
+        let recentCancel = null;
+        const stopRecent = () => {
+            recentCancel?.cancel();
+            recentCancel = null;
+        };
+        ctx.onCleanup(stopRecent);
         const fillRecent = () => {
+            stopRecent();
             clear(recent);
-            for (const f of recentFiles(6)) {
+            const cancel = new Gio.Cancellable();
+            recentCancel = cancel;
+            const queue = recentFiles(RECENT_CHECKED);
+            let shown = 0;
+            const next = () => {
+                if (cancel.is_cancelled() || shown >= RECENT_SHOWN || !queue.length) return;
+                const f = queue.shift();
+                // Only local files can be checked; anything else is shown as is,
+                // which is what RecentInfo.exists() did for them too.
+                if (!f.uri.startsWith('file://')) {
+                    addRecent(f);
+                    next();
+                    return;
+                }
+                Gio.File.new_for_uri(f.uri).query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
+                    GLib.PRIORITY_LOW, cancel, (file, res) => {
+                        let ok = false;
+                        try {
+                            file.query_info_finish(res);
+                            ok = true;
+                        } catch (e) {
+                            ok = false; // gone, unreadable, or cancelled
+                        }
+                        if (cancel.is_cancelled()) return;
+                        if (ok) addRecent(f);
+                        next();
+                    });
+            };
+            const addRecent = (f) => {
+                shown++;
                 const b = new Gtk.Button();
                 b.add_css_class('flat');
                 b.add_css_class('start-recent');
@@ -736,7 +783,9 @@ export function enable(ctx) {
                     }
                 });
                 recent.append(b);
-            }
+                syncRecentHeading();
+            };
+            next();
         };
         ctx.connect(search, 'search-changed', fillGrid);
         ctx.connect(search, 'activate', () => {
@@ -755,6 +804,7 @@ export function enable(ctx) {
                 fillGrid();
             },
             onClosed: () => {
+                stopRecent();
                 clear(grid);
                 clear(recent);
             },
