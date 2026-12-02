@@ -80,18 +80,24 @@ export function enable(ctx) {
     // build calls it synchronously during enable().
     let menu = null;
     let menuFor = 0;
-    // True from a FocusChanged to another window until the property read that
-    // follows it lands: focusedWin is stale meanwhile, so the menu does not open.
+    // True from a FocusChanged to another window until a property read SHOWS that
+    // window focused: focusedWin is stale meanwhile, so the menu does not open.
+    // A sync from the cache (the app-info timer) or an older reply cannot clear it,
+    // because neither shows the id the signal named.
     let focusStale = false;
+    let signaledFocus = null; // the id the last FocusChanged named, null before any
+    const settleFocus = (focused) => {
+        if (focusStale && focused === signaledFocus) focusStale = false;
+    };
     const menuOpen = () => !!menu?.get_visible();
     const targetAlive = () => allWins.some((w) => w.id === menuFor);
     const closeStaleMenu = (focusedId) => {
         if (!menuOpen()) return;
         if ((focusedId && focusedId !== menuFor) || !targetAlive()) menu.popdown();
     };
-    const showIdle = () => {
+    const showIdle = (focused = 0) => {
         focusedWin = null;
-        focusStale = false;
+        settleFocus(focused);
         closeStaleMenu(0);
         show('Workspace', '');
     };
@@ -108,14 +114,14 @@ export function enable(ctx) {
                 .filter((w) => Number.isInteger(w.id));
             // Focus went to the open menu's popup: keep the label and the target.
             if (!focused && winsVar && menuOpen() && targetAlive()) return;
-            if (!focused || !winsVar) { showIdle(); return; }
+            if (!focused || !winsVar) { showIdle(focused); return; }
             const win = wins.find((w) => w.id?.deep_unpack?.() === focused);
-            if (!win) { showIdle(); return; }
+            if (!win) { showIdle(focused); return; }
             const title = str(win.title);
             const appId = str(win.app_id);
             const states = win.states?.deep_unpack?.();
             focusedWin = { id: focused, appId, states: Array.isArray(states) ? states : [] };
-            focusStale = false;
+            settleFocus(focused);
             closeStaleMenu(focused);
             const text = appMode ? appName(appId) || title : title || appId;
             show(text || 'Workspace', appId);
@@ -157,6 +163,7 @@ export function enable(ctx) {
                 // in between must not act on the window that just lost focus.
                 ctx.subscribeSignal(proxy, 'FocusChanged', (_p, _s, args) => {
                     const id = Array.isArray(args) ? args[0] : 0;
+                    if (Number.isInteger(id)) signaledFocus = id;
                     if (Number.isInteger(id) && id !== 0 && id !== focusedWin?.id) focusStale = true;
                     if (Number.isInteger(id) && id !== 0 && id !== menuFor) {
                         menuFor = 0; // the open menu's entries now act on nothing
@@ -167,7 +174,12 @@ export function enable(ctx) {
                 ctx.subscribeSignal(proxy, 'Changed', () => refresher.request());
                 // A Core that restarts with no windows sends neither signal: the
                 // owner change is the cue to drop a title that is gone.
-                ctx.connect(proxy, 'notify::g-name-owner', () => refresher.request());
+                ctx.connect(proxy, 'notify::g-name-owner', () => {
+                    // A restarted Core starts its focus story anew.
+                    focusStale = false;
+                    signaledFocus = null;
+                    refresher.request();
+                });
                 refresher.request();
             });
     } catch (e) {
