@@ -1,7 +1,7 @@
 {
   "uuid": "pinned-dock@theshell",
   "name": "Pinned dock",
-  "description": "Pinned apps and files as square icons: click launches the app (or opens the file with its associated app) inside the shell. Right-click to unpin or pin a new file.",
+  "description": "Pinned apps and files as square icons: click launches the app (or opens the file with its associated app) inside the shell. Right-click to unpin or pin a new file. Set magnify to grow icons under the pointer.",
   "version": "1",
   "position": "start",
   "order": 10,

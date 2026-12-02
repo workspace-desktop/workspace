@@ -36,6 +36,7 @@ import {
 import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
+import { attachMagnify, installMagnifyCss, magnifiedPixelSize, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 
 const CORE_IFACE = `
 <node>
@@ -70,6 +71,9 @@ export function enable(ctx) {
     }
 
     const box = new Gtk.Box({ spacing: 2 });
+    // `magnify: true` (per placement): the hovered icon grows, see magnify.js.
+    const magnify = ctx.settings?.magnify === true;
+    if (magnify) installMagnifyCss({ Gtk, Gdk });
     let wins = []; // last Windows1 snapshot
     let rendered = []; // wins in on-screen order (reverse flips it) — hit tests index this
 
@@ -225,8 +229,9 @@ export function enable(ctx) {
         btn.set_valign(Gtk.Align.CENTER);
         const side = iconSide();
         const img = new Gtk.Image();
-        img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
+        img.set_pixel_size(magnify ? magnifiedPixelSize(side) : Math.max(16, side - 6)); // 16 = icon-theme floor
         btn.set_size_request(side, side);
+        if (magnify) attachMagnify(Gtk, box, btn, img);
         // Dash-to-Dock style indicator: position + per-state style from
         // settings, drawn over the button, never intercepting clicks.
         const overlay = new Gtk.Overlay();
@@ -299,6 +304,8 @@ export function enable(ctx) {
             shownKeys = [];
             builtFor = shape;
             box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
+            box._magHover = null;
+            if (magnify) setMagnifyEdge(box, ctx.barEdge);
         }
         // Only windows of UNPINNED apps get taskbar entries while the pinned
         // dock is present — its pins carry the indicator for the rest.
@@ -333,6 +340,9 @@ export function enable(ctx) {
                 prev = btn;
             }
         }
+        // An icon added, removed or moved changes the hovered one's neighbours.
+        // Renders follow window-list changes, never pointer motion.
+        if (magnify) refreshMagnify(box);
     };
 
     // The Windows property is served non-cached (EmitsChangedSignal=false), so read it

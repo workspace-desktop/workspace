@@ -3,12 +3,23 @@
 // name when nothing is focused. Click toggles the overview (the closest
 // analogue of clicking Unity's app-name area). auto-mount: false — placed by
 // presets or the bar editor, not on every bar.
+//
+// Per-placement settings (items[].settings):
+//   { "display": "app",   // default "title"; "app" shows the focused app's name
+//                         // in bold and no icon
+//     "menu": true }      // default false; a click opens the focused app's menu
+//                         // (New Window, Minimize, Maximize, Full Screen, Close
+//                         // Window, Quit) instead of the overview
 
 const WINDOWS_IFACE = `
 <node>
   <interface name="org.theshell.Windows1">
     <property name="Windows" type="aa{sv}" access="read"/>
     <property name="Focused" type="u" access="read"/>
+    <method name="Close"><arg type="u" direction="in"/></method>
+    <method name="SetState">
+      <arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="in"/>
+    </method>
     <signal name="Changed"/>
     <signal name="FocusChanged"><arg type="u" name="id"/></signal>
   </interface>
@@ -22,9 +33,13 @@ const MAX_CHARS = 60;
 export function enable(ctx) {
     const { Gtk, Gio, GLib } = ctx;
 
+    const appMode = ctx.settings?.display === 'app';
+    const withMenu = ctx.settings?.menu === true;
+
     const box = new Gtk.Box({ spacing: 8 });
     const icon = new Gtk.Image({ pixel_size: 16 });
     const label = new Gtk.Label({ label: 'Workspace', single_line_mode: true });
+    if (appMode) label.add_css_class('window-title-app');
     label.set_ellipsize?.(3 /* Pango.EllipsizeMode.END */);
     label.set_max_width_chars(MAX_CHARS);
     box.append(icon);
@@ -34,6 +49,9 @@ export function enable(ctx) {
     button.add_css_class('flat');
 
     let proxy = null;
+    // The focused window and every window, as last read: the app menu acts on them.
+    let focusedWin = null; // { id, appId, states }
+    let allWins = []; // [{ id, appId }]
     // What the widget shows now, so an update that changes nothing visible (another
     // window's title, any window's geometry) touches no widget.
     let shownText = null;
@@ -46,7 +64,7 @@ export function enable(ctx) {
         if (appId === shownApp) return;
         shownApp = appId;
         // Best-effort icon from the app id (matches the taskbar's approach).
-        const gicon = appId ? desktopAppInfo(appId)?.get_icon?.() : null;
+        const gicon = appId && !appMode ? desktopAppInfo(appId)?.get_icon?.() : null;
         if (gicon) {
             icon.set_from_gicon(gicon);
             icon.set_visible(true);
@@ -54,20 +72,30 @@ export function enable(ctx) {
             icon.set_visible(false);
         }
     };
-    const showIdle = () => show('Workspace', '');
+    const showIdle = () => {
+        focusedWin = null;
+        show('Workspace', '');
+    };
+    const appName = (appId) => (appId && desktopAppInfo(appId)?.get_display_name?.()) || appId;
     const sync = () => {
         if (!proxy) return;
         try {
             const focusedVar = proxy.get_cached_property('Focused');
             const winsVar = proxy.get_cached_property('Windows');
             const focused = focusedVar ? focusedVar.deep_unpack() : 0;
+            const wins = winsVar ? winsVar.deep_unpack() : [];
+            const str = (v) => (typeof v?.deep_unpack?.() === 'string' ? v.deep_unpack() : '');
+            allWins = wins.map((w) => ({ id: w.id?.deep_unpack?.(), appId: str(w.app_id) }))
+                .filter((w) => Number.isInteger(w.id));
             if (!focused || !winsVar) { showIdle(); return; }
-            const wins = winsVar.deep_unpack();
             const win = wins.find((w) => w.id?.deep_unpack?.() === focused);
             if (!win) { showIdle(); return; }
-            const title = win.title?.deep_unpack?.() || '';
-            const appId = win.app_id?.deep_unpack?.() || '';
-            show(title || appId || 'Workspace', appId);
+            const title = str(win.title);
+            const appId = str(win.app_id);
+            const states = win.states?.deep_unpack?.();
+            focusedWin = { id: focused, appId, states: Array.isArray(states) ? states : [] };
+            const text = appMode ? appName(appId) || title : title || appId;
+            show(text || 'Workspace', appId);
         } catch (e) {
             showIdle();
         }
@@ -157,15 +185,90 @@ export function enable(ctx) {
         });
     }
 
-    ctx.connect(button, 'clicked', () => {
+    const toggleOverview = () => {
         try {
             Gio.DBus.session.call(
                 'org.theshell.Core', '/org/theshell/Overview', 'org.theshell.Overview1',
                 'Toggle', null, null, Gio.DBusCallFlags.NONE, -1, null, null);
         } catch (e) { /* no overview: harmless */ }
+    };
+
+    // --- the focused app's menu (menu: true) ---------------------------------------
+    // Built at each open from the last window list, so it never offers an action
+    // for a window that has gone. Every action is a Windows1 call the Core
+    // authorizes for the bar; a failure is logged and nothing else happens.
+    const winCall = (method, args, what) => {
+        if (!proxy) return;
+        proxy.call(method, args, Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
+            try { p.call_finish(res); } catch (e) { ctx.logError(e, `window-title: ${what} failed`); }
+        });
+    };
+    const setState = (id, state, value) =>
+        winCall('SetState', new GLib.Variant('(usb)', [id, state, value]), `SetState ${state}`);
+    const closeWin = (id) => winCall('Close', new GLib.Variant('(u)', [id]), 'Close');
+
+    let menu = null;
+    const menuEntries = (w) => {
+        const name = appName(w.appId) || 'App';
+        const siblings = w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }];
+        const maximized = w.states.includes('maximized');
+        const fullscreen = w.states.includes('fullscreen');
+        const info = w.appId ? desktopAppInfo(w.appId) : null;
+        const out = [];
+        if (info) {
+            out.push(['New Window', () => {
+                try { ctx.launchApp(info); } catch (e) { ctx.logError(e, 'window-title: New Window failed'); }
+            }]);
+            out.push(null);
+        }
+        out.push(['Minimize', () => setState(w.id, 'minimized', true)]);
+        out.push([`Hide ${name}`, () => { for (const x of siblings) setState(x.id, 'minimized', true); }]);
+        out.push([maximized ? 'Restore Size' : 'Maximize', () => setState(w.id, 'maximized', !maximized)]);
+        out.push([fullscreen ? 'Leave Full Screen' : 'Full Screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
+        out.push(null);
+        out.push(['Close Window', () => closeWin(w.id)]);
+        out.push([siblings.length > 1 ? `Quit ${name} (${siblings.length} windows)` : `Quit ${name}`,
+            () => { for (const x of siblings) closeWin(x.id); }]);
+        return out;
+    };
+    const openMenu = () => {
+        if (!focusedWin) { toggleOverview(); return; }
+        if (!menu) {
+            menu = new Gtk.Popover({ has_arrow: false });
+            menu.add_css_class('theshell-menu');
+            menu.add_css_class('window-title-menu');
+            menu.set_parent(button);
+        }
+        menu.set_position(ctx.barEdge === 'bottom' ? Gtk.PositionType.TOP : Gtk.PositionType.BOTTOM);
+        if (menu.get_visible()) { menu.popdown(); return; }
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        for (const entry of menuEntries(focusedWin)) {
+            if (!entry) {
+                v.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+                continue;
+            }
+            const [text, act] = entry;
+            const b = new Gtk.Button({ child: new Gtk.Label({ label: text, xalign: 0 }) });
+            b.add_css_class('flat');
+            b.connect('clicked', () => { menu.popdown(); act(); });
+            v.append(b);
+        }
+        menu.set_child(v);
+        menu.popup();
+    };
+    ctx.onCleanup(() => {
+        if (!menu) return;
+        menu.popdown();
+        menu.unparent();
+        menu = null;
     });
 
-    return button;
+    ctx.connect(button, 'clicked', () => (withMenu ? openMenu() : toggleOverview()));
+
+    return {
+        widget: button,
+        contextMenu: () => (withMenu ? [{ label: 'Open overview', activate: toggleOverview }] : []),
+    };
 }
 
 export function disable() {}

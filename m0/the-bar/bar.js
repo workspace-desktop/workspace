@@ -1103,6 +1103,10 @@ function installHandleCss() {
             '.bar-surface:backdrop, .bar-surface:backdrop label, .bar-surface:backdrop image, .bar-surface:backdrop button { color: inherit; -gtk-icon-filter: none; opacity: 1; }' +
             // The screencast indicator (the clock's recording dot) is red on any bar.
             '.bar-surface image.screencast-indicator, .bar-surface:backdrop image.screencast-indicator { color: #e01b24; }' +
+            // The clock's two-line layout (time over date) fits a 40 px bar.
+            '.bar-surface label.clock-stacked-line { font-size: 0.85em; }' +
+            // window-title's `display: "app"`: the focused app's name in bold.
+            '.bar-surface label.window-title-app { font-weight: 700; }' +
             // Bar chrome discipline: widgets' buttons/dropdowns must sit flat on
             // the surface, never as stock white pill buttons — quiet by default,
             // a soft wash on hover. (Themes restyle via the same classes.)

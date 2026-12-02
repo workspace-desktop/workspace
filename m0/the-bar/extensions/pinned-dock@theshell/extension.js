@@ -19,6 +19,7 @@ import {
 import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
+import { attachMagnify, installMagnifyCss, magnifiedPixelSize, setMagnifyEdge } from '../../magnify.js';
 
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
@@ -42,6 +43,9 @@ export function enable(ctx) {
     }
 
     const box = new Gtk.Box({ spacing: 2 });
+    // `magnify: true` (per placement): the hovered icon grows, see magnify.js.
+    const magnify = ctx.settings?.magnify === true;
+    if (magnify) installMagnifyCss({ Gtk, Gdk });
     let pins = [];
     let rendered = []; // pins in on-screen order (reverse flips it) — hit tests index this
 
@@ -342,6 +346,8 @@ export function enable(ctx) {
             hoverLists.delete(pop);
         }
         for (let c = box.get_first_child(); c; c = box.get_first_child()) box.remove(c);
+        box._magHover = null;
+        if (magnify) setMagnifyEdge(box, ctx.barEdge);
         indicators = [];
         rendered = settings.reverse ? [...pins].reverse() : pins;
         for (const p of rendered) {
@@ -354,8 +360,9 @@ export function enable(ctx) {
             btn.set_valign(Gtk.Align.CENTER);
             const side = iconSide();
             const img = Gtk.Image.new_from_gicon(iconOf(p));
-            img.set_pixel_size(Math.max(16, side - 6)); // 16 = icon-theme floor
+            img.set_pixel_size(magnify ? magnifiedPixelSize(side) : Math.max(16, side - 6)); // 16 = icon-theme floor
             btn.set_size_request(side, side);
+            if (magnify) attachMagnify(Gtk, box, btn, img);
             const overlay = new Gtk.Overlay();
             overlay.set_child(img);
             const isLaunching = launching.has(pinKey(p));

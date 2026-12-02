@@ -518,7 +518,7 @@ export default {
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', keywords: ['restore', 'switch setup'] },
-        { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'continuous', 'eleven', 'infinite loop', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
         { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,

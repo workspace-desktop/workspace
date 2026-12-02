@@ -8,7 +8,9 @@
 //   { "format": "12h" | "24h",   // default 24h
 //     "seconds": true,           // default false (GNOME shows none)
 //     "date": false,             // default true; false = time only
-//     "weeks": true }            // default false; calendar week numbers
+//     "weeks": true,             // default false; calendar week numbers
+//     "layout": "stacked" }      // default one line; "stacked" puts the time
+//                                // over the short numeric date (the locale's %x)
 // The popover toggles override them, persisted per-instance in dataDir
 // (clock-prefs.json) — same local-state pattern as the dock's pins.
 //
@@ -70,21 +72,34 @@ export function enable(ctx) {
         }
     };
 
-    const fmtOf = () => {
-        const t = prefs.twelveHour
-            ? (prefs.seconds ? '%l:%M:%S %p' : '%l:%M %p')
-            : (prefs.seconds ? '%H:%M:%S' : '%H:%M');
-        return prefs.date ? `%a %e %b  ${t}` : t;
-    };
+    const timeFmt = () => (prefs.twelveHour
+        ? (prefs.seconds ? '%l:%M:%S %p' : '%l:%M %p')
+        : (prefs.seconds ? '%H:%M:%S' : '%H:%M'));
+    const fmtOf = () => (prefs.date ? `%a %e %b  ${timeFmt()}` : timeFmt());
 
+    // `layout: "stacked"` is fixed per placement (no popover toggle): the bar it
+    // sits on was sized for it.
+    const stacked = ctx.settings?.layout === 'stacked';
     const label = new Gtk.Label({ label: '' });
+    const dateLabel = new Gtk.Label({ label: '', visible: false });
+    if (stacked) {
+        label.add_css_class('clock-stacked-line');
+        dateLabel.add_css_class('clock-stacked-line');
+    }
     const castIcon = new Gtk.Image({ icon_name: SCREENCAST_ICON, pixel_size: 14, visible: false });
     castIcon.add_css_class('screencast-indicator');
     castIcon.set_tooltip_text(SCREENCAST_TOOLTIP);
     castIcon.update_property([Gtk.AccessibleProperty.LABEL], [SCREENCAST_TOOLTIP]);
     const row = new Gtk.Box({ spacing: 6 });
     row.append(castIcon);
-    row.append(label);
+    if (stacked) {
+        const lines = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, valign: Gtk.Align.CENTER });
+        lines.append(label);
+        lines.append(dateLabel);
+        row.append(lines);
+    } else {
+        row.append(label);
+    }
     const button = new Gtk.Button({ child: row });
     button.add_css_class('flat');
     // A button with its own child widget has to name itself (Gtk.Button.set_child):
@@ -102,13 +117,25 @@ export function enable(ctx) {
         describe();
     }, (e) => ctx.logError(e, 'clock: screencast indicator threw')));
 
-    const fmtNow = () =>
-        GLib.DateTime.new_now_local().format(fmtOf()).replace(/\s+/g, ' ').trim();
+    const tidy = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const fmtNow = () => GLib.DateTime.new_now_local().format(fmtOf());
     const render = () => {
-        const text = fmtNow();
-        if (text === lastLabel) return;
+        let text;
+        if (stacked) {
+            const now = GLib.DateTime.new_now_local();
+            const time = tidy(now.format(timeFmt()));
+            const date = prefs.date ? tidy(now.format('%x')) : '';
+            text = date ? `${time} ${date}` : time;
+            if (text === lastLabel) return;
+            label.set_label(time);
+            dateLabel.set_label(date);
+            dateLabel.set_visible(!!date);
+        } else {
+            text = tidy(fmtNow());
+            if (text === lastLabel) return;
+            label.set_label(text);
+        }
         lastLabel = text;
-        label.set_label(text);
         describe();
     };
 

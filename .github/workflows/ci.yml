@@ -400,6 +400,7 @@ jobs:
       - name: GJS modules on a private bus
         run: |
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/presets.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/filewatch.test.gjs

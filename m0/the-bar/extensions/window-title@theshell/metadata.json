@@ -1,7 +1,7 @@
 {
   "uuid": "window-title@theshell",
   "name": "Window Title",
-  "description": "The focused window's app icon and title in the bar — the Unity/macOS panel look. Click to open the overview.",
+  "description": "The focused window's app icon and title in the bar, the Unity panel look. Click to open the overview, or set menu to open the focused app's menu (New Window, Minimize, Quit and more).",
   "version": "1",
   "position": "start",
   "order": 5,
