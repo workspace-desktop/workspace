@@ -72,8 +72,15 @@ export function enable(ctx) {
             icon.set_visible(false);
         }
     };
+    // The window the open menu acts on. When focus moves away from it the menu
+    // closes, so its entries never act on a window the bar no longer names.
+    let menuFor = 0;
+    const closeStaleMenu = (focusedId) => {
+        if (menu?.get_visible() && menuFor !== focusedId) menu.popdown();
+    };
     const showIdle = () => {
         focusedWin = null;
+        closeStaleMenu(0);
         show('Workspace', '');
     };
     const appName = (appId) => (appId && desktopAppInfo(appId)?.get_display_name?.()) || appId;
@@ -94,6 +101,7 @@ export function enable(ctx) {
             const appId = str(win.app_id);
             const states = win.states?.deep_unpack?.();
             focusedWin = { id: focused, appId, states: Array.isArray(states) ? states : [] };
+            closeStaleMenu(focused);
             const text = appMode ? appName(appId) || title : title || appId;
             show(text || 'Workspace', appId);
         } catch (e) {
@@ -227,11 +235,13 @@ export function enable(ctx) {
         out.push([fullscreen ? 'Leave full screen' : 'Full screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
         out.push(null);
         out.push(['Close window', () => closeWin(w.id)]);
-        out.push([siblings.length > 1 ? `Quit ${name} (${siblings.length} windows)` : `Quit ${name}`,
+        out.push([siblings.length > 1 ? `Quit all ${siblings.length} ${name} windows` : `Quit ${name}`,
             () => { for (const x of siblings) closeWin(x.id); }]);
         return out;
     };
     const openMenu = () => {
+        // A second click closes an open menu, whatever has focus now.
+        if (menu?.get_visible()) { menu.popdown(); return; }
         if (!focusedWin) { toggleOverview(); return; }
         if (!menu) {
             menu = new Gtk.Popover({ has_arrow: false });
@@ -240,7 +250,7 @@ export function enable(ctx) {
             menu.set_parent(button);
         }
         menu.set_position(ctx.barEdge === 'bottom' ? Gtk.PositionType.TOP : Gtk.PositionType.BOTTOM);
-        if (menu.get_visible()) { menu.popdown(); return; }
+        menuFor = focusedWin.id;
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         for (const entry of menuEntries(focusedWin)) {
             if (!entry) {
@@ -250,7 +260,11 @@ export function enable(ctx) {
             const [text, act] = entry;
             const b = new Gtk.Button({ child: new Gtk.Label({ label: text, xalign: 0 }) });
             b.add_css_class('flat');
-            b.connect('clicked', () => { menu.popdown(); act(); });
+            b.connect('clicked', () => {
+                menu.popdown();
+                // Focus can move between the last sync and this click.
+                if (focusedWin?.id === menuFor) act();
+            });
             v.append(b);
         }
         menu.set_child(v);

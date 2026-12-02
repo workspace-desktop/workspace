@@ -619,11 +619,18 @@ export function enable(ctx) {
                 .sort((a, b) => ts(b) - ts(a))
                 .slice(0, limit)
                 .map((it) => ({
-                    uri: it.get_uri(),
+                    uri: (() => {
+                        try {
+                            return it.get_uri();
+                        } catch (e) {
+                            return null;
+                        }
+                    })(),
                     name: it.get_display_name() || it.get_short_name() || it.get_uri(),
                     mime: it.get_mime_type() || '',
                     when: ts(it),
-                }));
+                }))
+                .filter((f) => typeof f.uri === 'string' && f.uri !== '');
         } catch (e) {
             return [];
         }
@@ -737,19 +744,25 @@ export function enable(ctx) {
                 }
                 Gio.File.new_for_uri(f.uri).query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
                     GLib.PRIORITY_LOW, cancel, (file, res) => {
-                        let ok = false;
+                        // Runs from the main loop outside any guard: nothing may throw out.
                         try {
-                            file.query_info_finish(res);
-                            ok = true;
+                            let ok = false;
+                            try {
+                                file.query_info_finish(res);
+                                ok = true;
+                            } catch (e) {
+                                ok = false; // gone, unreadable, or cancelled
+                            }
+                            if (cancel.is_cancelled()) return;
+                            if (ok) addRecent(f);
+                            next();
                         } catch (e) {
-                            ok = false; // gone, unreadable, or cancelled
+                            ctx.logError(e, 'app-menu: recent files');
                         }
-                        if (cancel.is_cancelled()) return;
-                        if (ok) addRecent(f);
-                        next();
                     });
             };
             const addRecent = (f) => {
+                if (cancel.is_cancelled()) return;
                 shown++;
                 const b = new Gtk.Button();
                 b.add_css_class('flat');
