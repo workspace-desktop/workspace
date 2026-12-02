@@ -79,7 +79,7 @@ function update(mutator) {
     const target = ensureUserConfig();
     if (!target) {
         log('wallpaper-settings: no writable config; change not saved');
-        _status?.set_label('No writable config; this change was not saved.');
+        _status?.set_label('Could not save. No writable config file was found.');
         return false;
     }
     try {
@@ -88,7 +88,7 @@ function update(mutator) {
         const raw = ok ? JSON.parse(new TextDecoder().decode(bytes)) : {};
         // An array root would take the property and then lose it in stringify.
         if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-            _status?.set_label('This change was not saved: config.json is not a JSON object.');
+            _status?.set_label('Could not save. config.json is not a valid JSON object.');
             return false;
         }
         const wp = typeof raw.wallpaper === 'object' && raw.wallpaper !== null ? raw.wallpaper : {};
@@ -98,20 +98,20 @@ function update(mutator) {
         // written, or their change would be gone (see mtime.js).
         if (fileMtime(target) !== before) {
             log('wallpaper-settings: config.json changed under us; not overwriting');
-            _status?.set_label('Another program changed the config just now; this change was not saved. Try it again.');
+            _status?.set_label('Could not save. Another program changed the config file. Try again.');
             return false;
         }
         // file_set_contents reports a refused write as false, not as a throw.
         if (!GLib.file_set_contents(target, `${JSON.stringify(raw, null, 2)}\n`)) {
             log(`wallpaper-settings: could not write ${target}`);
-            _status?.set_label('This change was not saved: the config file could not be written.');
+            _status?.set_label('Could not save. Could not write the config file.');
             return false;
         }
         _status?.set_label(STATUS_OK);
         return true;
     } catch (e) {
         logError(e, 'wallpaper-settings: write failed');
-        _status?.set_label(`This change was not saved: ${e.message}`);
+        _status?.set_label(`Could not save: ${e.message}`);
         return false;
     }
 }

@@ -97,10 +97,14 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         box.append(makeTitle(`Edit "${c.name || c.id}"`));
 
         box.append(makeHeading('Edge'));
-        box.append(makeChoiceRow(['top', 'bottom', 'left', 'right'], c.edge, (edge) => set({ edge })));
+        box.append(makeChoiceRow(
+            [['Top', 'top'], ['Bottom', 'bottom'], ['Left', 'left'], ['Right', 'right']],
+            c.edge, (edge) => set({ edge })));
 
         box.append(makeHeading('Mode'));
-        box.append(makeChoiceRow(['bar', 'dock', 'floating', 'free'], c.mode, (mode) => set({ mode })));
+        box.append(makeChoiceRow(
+            [['Bar', 'bar'], ['Dock', 'dock'], ['Floating', 'floating'], ['Free', 'free']],
+            c.mode, (mode) => set({ mode })));
 
         box.append(makeHeading('Thickness'));
         const sizeRow = new Gtk.Box({ spacing: 6 });
@@ -120,7 +124,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
         posLabels.x = null;
         posLabels.y = null;
         if (c.mode === 'free') {
-            box.append(makeHeading('Position and size. Or drag the bar to move it'));
+            box.append(makeHeading('Position and size'));
             posLabels.x = makeGeomRow(box, 'X', c.x || 0, (v) => set({ x: clampPos(v) }));
             posLabels.y = makeGeomRow(box, 'Y', c.y || 0, (v) => set({ y: clampPos(v) }));
             makeGeomRow(box, 'W', c.width || 0, (v) => set({ width: clampPos(v) }), true);
@@ -521,14 +525,14 @@ function appendExtensions(box, c, actions, set) {
     for (const e of shown) {
         const row1 = new Gtk.Box({ spacing: 6 });
         const nameLabel = new Gtk.Label({ label: e.quarantined ? `⚠ ${e.name}` : e.name, xalign: 0, hexpand: true, max_width_chars: 16, single_line_mode: true });
-        if (e.quarantined) nameLabel.set_tooltip_text(`Auto-disabled after repeated faults: ${e.quarantineReason || 'crashed the bar'}`);
+        if (e.quarantined) nameLabel.set_tooltip_text(`Disabled after repeated errors: ${e.quarantineReason || 'crashed the bar'}`);
         row1.append(nameLabel);
         // A quarantined extension (auto-disabled after crashing/hanging the bar) gets
         // a Re-enable action that lifts the quarantine and reloads it (Stage 1 recovery).
         if (e.quarantined && typeof actions.clearQuarantine === 'function') {
             const reenable = new Gtk.Button({ label: 'Re-enable' });
             reenable.add_css_class('theshell-accent');
-            reenable.set_tooltip_text('Lift the quarantine and load this extension again');
+            reenable.set_tooltip_text('Reload and re-enable this extension');
             reenable.connect('clicked', () => {
                 // The reload is async — reflect it in place and clear the warning
                 // once it completes, so the row doesn't keep showing ⚠/Re-enable
@@ -541,7 +545,7 @@ function appendExtensions(box, c, actions, set) {
                 const restore = (why) => {
                     reenable.set_sensitive(true);
                     reenable.set_label('Re-enable');
-                    reenable.set_tooltip_text(`Reload failed${why ? ` (${why})` : ''} — check the log, then retry`);
+                    reenable.set_tooltip_text(`Reload failed${why ? ` (${why})` : ''}. Check the log and try again.`);
                 };
                 try {
                     Promise.resolve(actions.clearQuarantine(e.uuid)).then((ok) => {
@@ -567,7 +571,7 @@ function appendExtensions(box, c, actions, set) {
                                     if (!now?.quarantined) return;
                                     nameLabel.set_label(`⚠ ${e.name}`);
                                     nameLabel.set_tooltip_text(
-                                        `Auto-disabled after repeated faults: ${now.quarantineReason || 'load failed'}`);
+                                        `Disabled after repeated errors: ${now.quarantineReason || 'load failed'}`);
                                     if (!reenable.get_parent()) row1.append(reenable);
                                     restore(now.quarantineReason || '');
                                 } catch (err2) { /* editor may be gone */ }

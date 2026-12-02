@@ -1,7 +1,7 @@
 {
   "uuid": "taskbar@theshell",
   "name": "Taskbar",
-  "description": "The shell's running windows as square icons: hover for the title, click to focus (switching workspaces if needed), right-click to pin or close.",
+  "description": "Open windows as icons. Click to focus a window, or right-click to pin or close it.",
   "version": "1",
   "position": "start",
   "order": 20,

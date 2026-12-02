@@ -93,7 +93,7 @@ app.connect('activate', () => {
 
     // Fail fast if the compositor doesn't speak wlr-layer-shell.
     if (!LayerShell.is_supported()) {
-        printerr('the-bar: FATAL — compositor does not support wlr-layer-shell');
+        printerr('the-bar: FATAL: compositor does not support wlr-layer-shell');
         system.exit(1);
     }
 
@@ -276,12 +276,12 @@ app.connect('activate', () => {
                 const landing = orphanLanding.get(conn) ?? 'another screen';
                 orphanNotice.set(conn, 0);
                 sendNotification({
-                    summary: `Screen ${conn} was unplugged`,
-                    body: `Its bars are now on ${landing}, outside that screen's own. Keep which?`,
+                    summary: `Screen ${conn} disconnected`,
+                    body: `Its bars moved to ${landing}. Which bars do you want to keep?`,
                     timeoutMs: 0,
                     actions: [
-                        { key: 'this', label: `${landing}'s bars` },
-                        { key: 'unplugged', label: `${conn}'s bars` },
+                        { key: 'this', label: `${landing} bars` },
+                        { key: 'unplugged', label: `${conn} bars` },
                         { key: 'both', label: 'Both' },
                     ],
                     onAction: (key) => {

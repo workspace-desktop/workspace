@@ -20,7 +20,7 @@ const CATEGORIES = [
     ['Internet', 'network-workgroup-symbolic', ['Network']],
     ['Multimedia', 'applications-multimedia-symbolic', ['AudioVideo', 'Audio', 'Video']],
     ['Office', 'x-office-document-symbolic', ['Office']],
-    ['Science & Math', 'accessories-calculator-symbolic', ['Science', 'Math']],
+    ['Science and math', 'accessories-calculator-symbolic', ['Science', 'Math']],
     ['Settings', 'preferences-system-symbolic', ['Settings']],
     ['System', 'computer-symbolic', ['System']],
     ['Utilities', 'applications-utilities-symbolic', ['Utility']],
@@ -171,7 +171,7 @@ export function enable(ctx) {
         for (const r of rows) sidebar.remove(r);
         rows.length = 0;
         addRow('Favorites', 'starred-symbolic', null);
-        addRow('All Applications', 'view-grid-symbolic', () => true);
+        addRow('All applications', 'view-grid-symbolic', () => true);
         for (const [label, icon, matchers] of CATEGORIES) {
             if (!apps.some((a) => matchers.some((m) => a.categories.includes(m)))) continue;
             addRow(label, icon, (a) => matchers.some((m) => a.categories.includes(m)));
@@ -298,7 +298,7 @@ export function enable(ctx) {
     };
     addPower('Sleep', 'weather-clear-night-symbolic', 'Suspend', '');
     addPower('Restart', 'view-refresh-symbolic', 'Reboot', 'Restart the computer.');
-    addPower('Shut Down', 'system-shutdown-symbolic', 'PowerOff', 'Shut the computer down.');
+    addPower('Shut down', 'system-shutdown-symbolic', 'PowerOff', 'Shut down the computer.');
     powerRow.set_halign(Gtk.Align.END);
     v.append(powerRow);
 

@@ -789,8 +789,8 @@ function collect(o, privatePath, screen) {
             notify(
                 'Screenshot failed',
                 screen
-                    ? `Nothing was captured. Screen ${screen.number} (${screen.label}) may have been disconnected.`
-                    : 'Nothing was captured. The Core log has the reason.'
+                    ? `Nothing was captured. Screen ${screen.number} (${screen.label}) may have disconnected.`
+                    : 'Nothing was captured. Check the session log for details.'
             );
             if (o === open) hide();
         },
@@ -831,8 +831,7 @@ function capture(o, request, screen) {
             return;
         }
         if (!clear) {
-            notify('Screenshot failed', 'Nothing was captured. The screen did not redraw in time ' +
-                'to leave the screenshot tool out of the picture.');
+            notify('Screenshot failed', 'Nothing was captured. The screen did not finish redrawing in time.');
             hide();
             return;
         }
@@ -846,9 +845,8 @@ function capture(o, request, screen) {
             if (err) {
                 logError(new Error(err), 'the-shot: capture failed');
                 notify('Screenshot failed', channel.ready
-                    ? `Nothing was captured. The compositor answered: ${err}`
-                    : 'Nothing was captured. The screenshot tool lost its connection to the ' +
-                      'compositor. The next screenshot starts it again.');
+                    ? `Nothing was captured. ${err}`
+                    : 'Nothing was captured. Lost connection to the display server. Try taking another screenshot.');
                 hide();
                 return;
             }
@@ -1334,9 +1332,7 @@ function buildPill() {
         sensitive: false,
     });
     cursorToggle.add_css_class('shot-icon');
-    cursorToggle.set_tooltip_text(
-        'Show the cursor. Arrives with the TTY cursor plane; the nested compositor never draws it'
-    );
+    cursorToggle.set_tooltip_text('Show cursor (not yet available)');
     cursorToggle.update_property([Gtk.AccessibleProperty.LABEL], ['Show cursor']);
     actions.append(cursorToggle);
     // The GNOME shutter: an unlabeled white circle — the affordance IS the shape.
@@ -1348,7 +1344,7 @@ function buildPill() {
     actions.append(snap);
     const videoBtn = new Gtk.Button({ icon_name: 'media-record-symbolic', sensitive: false });
     videoBtn.add_css_class('shot-icon');
-    videoBtn.set_tooltip_text('Recording lands with wlr-screencopy (a real capture stream)');
+    videoBtn.set_tooltip_text('Screen recording (not yet available)');
     videoBtn.update_property([Gtk.AccessibleProperty.LABEL], ['Record']);
     actions.append(videoBtn);
 
@@ -1437,7 +1433,7 @@ function refreshUi() {
                 ? `Region: ${region.w}×${region.h}`
                 : 'Drag on any screen to select a region'
             : mode === 'window'
-              ? 'Pick a window (active workspace only), then Capture'
+              ? 'Pick a window on this workspace, then click Capture'
               : several && chosenTarget
                 ? `Captures screen ${chosenTarget.number}. Click a screen to choose another.`
                 : 'Captures the whole screen'
@@ -1509,7 +1505,7 @@ app.connect('activate', () => {
                      border: 1px solid rgba(255, 255, 255, 0.09);
                      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); }
         .shot-pill label { color: #eceaf0; }
-        /* The tool's buttons were stock GTK (light grey on the dark pill —
+        /* The tool's buttons were stock GTK (light grey on the dark pill,
          * unreadable). Same dark pill-button language as the shell popovers:
          * capsule shapes, real contrast, accent on the chosen mode/action,
          * and disabled states that read as disabled rather than broken. */
@@ -1541,7 +1537,7 @@ app.connect('activate', () => {
          * the others sit under a veil. */
         .shot-chosen { border: 4px solid #3584e4; }
         .shot-veil { background-color: rgba(0, 0, 0, 0.45); }
-        /* The number badges, drawn like the identify badges in Settings → Displays
+        /* The number badges, drawn like the identify badges in Settings > Displays
          * (identify-* in the-settings/style.css), with the chosen screen's in the
          * accent. */
         .identify-badge { background-color: rgba(0, 0, 0, 0.82); color: #ffffff;

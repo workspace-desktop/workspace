@@ -1,7 +1,7 @@
 {
   "uuid": "notifications@theshell",
   "name": "Notifications",
-  "description": "A bell with an unread badge; click for the notification center (history, clear, Do Not Disturb).",
+  "description": "Bell icon with an unread count. Click to view history, clear alerts, or toggle Do not disturb.",
   "version": "1",
   "position": "end",
   "order": 2,

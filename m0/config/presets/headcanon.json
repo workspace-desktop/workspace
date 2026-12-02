@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "headcanon",
-  "description": "The Ubuntu look. GNOME's top bar plus an always-visible dock on the left for pinned and running apps, with the app grid button at the bottom like Ubuntu's Show Applications.",
+  "description": "Top bar with a permanent left dock for pinned apps, open windows, and the app grid button.",
   "config": {
     "version": 1,
     "bars": [
