@@ -672,7 +672,7 @@ function build(ctx) {
                         'The resolver started, but DNS lookup failed and previous settings could not be restored for '
                         + `${back.failed.join(', ')}. `
                         + 'The resolver is still running so those connections keep working. '
-                        + 'Where a profile could not be updated, its previous settings stay saved.'
+                        + 'Existing backups are kept for profiles that could not be updated.'
                     );
                     return;
                 }
@@ -706,7 +706,7 @@ function build(ctx) {
                 ctx.oops(
                     `Could not restore DNS for ${failed.join(', ')}, so the resolver is `
                     + 'still running. Turning it off now would leave those connections '
-                    + 'without DNS. Where a profile could not be updated, its previous settings stay saved. Try again.'
+                    + 'without DNS. Existing backups are kept for profiles that could not be updated. Try again.'
                 );
                 return;
             }
