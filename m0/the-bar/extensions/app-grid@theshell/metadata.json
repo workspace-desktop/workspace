@@ -1,7 +1,7 @@
 {
   "uuid": "app-grid@theshell",
   "name": "App grid",
-  "description": "A button that opens the paginated application grid (the-grid).",
+  "description": "Button that opens the application grid.",
   "version": "1",
   "position": "start",
   "order": 30,

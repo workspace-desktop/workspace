@@ -51,16 +51,16 @@ function slugify(name) {
 function saveProfile(name) {
     const cfg = readFile(configPath());
     if (cfg === null) {
-        return 'config.json is unreadable, so a profile cannot be saved from it.';
+        return 'Could not read config.json, so the profile was not saved.';
     }
     let parsed;
     try {
         parsed = JSON.parse(cfg);
     } catch (e) {
-        return 'config.json is not valid JSON, so a profile cannot be saved from it.';
+        return 'config.json is not valid JSON, so the profile was not saved.';
     }
     if (!parsed || typeof parsed !== 'object') {
-        return 'config.json holds no configuration object, so a profile cannot be saved.';
+        return 'config.json has no configuration object, so the profile was not saved.';
     }
     try {
         GLib.mkdir_with_parents(PROFILES_DIR, 0o755);
@@ -152,17 +152,17 @@ function buildHud(app) {
         margin_start: 14,
         margin_end: 14,
     });
-    const title = new Gtk.Label({ label: 'Editing the Workspace layout' });
+    const title = new Gtk.Label({ label: 'Edit layout' });
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Right-click bars to add, move or remove items.',
+        label: 'Right-click a bar to add, move, or remove items.',
     });
     hint.add_css_class('dim-label');
     box.append(hint);
 
     const row = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
-    const save = new Gtk.Button({ label: 'Save & exit' });
+    const save = new Gtk.Button({ label: 'Save and exit' });
     save.add_css_class('suggested-action');
     const saveAs = new Gtk.Button({ label: 'Save as new profile…' });
     const cancel = new Gtk.Button({ label: 'Cancel' });

@@ -1,7 +1,7 @@
 {
   "uuid": "@UUID@",
   "name": "@NAME@",
-  "description": "A new bar extension. Edit extension.js — the bar hot-reloads on save.",
+  "description": "A new bar extension. Edit extension.js and save to reload it.",
   "version": "1",
   "position": "end",
   "order": 50,

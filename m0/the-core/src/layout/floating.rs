@@ -16,14 +16,24 @@
 //!   resolves the window under the cursor so the input seam can exist without
 //!   changing observable behaviour.
 
+use std::collections::HashSet;
+
 use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Point, Rectangle};
 
-use super::{DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction, set_placement};
+use super::mixed::Mixed;
+use super::{
+    DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction, WinId, set_placement,
+    window_state,
+};
 
-/// Today's behaviour behind the trait. Zero-sized; the `Space` is the model.
+/// Today's behaviour behind the trait. The `Space` is the model; the only state
+/// kept here is which new windows still wait for their first sized commit, so a
+/// dialog among them can be centred over its parent then.
 #[derive(Default)]
-pub struct Floating;
+pub struct Floating {
+    awaiting_size: HashSet<WinId>,
+}
 
 impl Layout for Floating {
     fn name(&self) -> &'static str {
@@ -89,15 +99,55 @@ impl Layout for Floating {
                 toplevel.send_pending_configure();
             }
         }
+        // A brand-new toplevel has not committed yet, so its parent (if it is a
+        // dialog) and its size are unknown. Remember it; settle_recenter centres it
+        // over its parent on the commit that brings its first buffer.
+        if window.toplevel().is_some_and(|t| !t.is_initial_configure_sent()) {
+            if let Some(id) = window_state(&window).map(|s| s.id) {
+                self.awaiting_size.insert(id);
+            }
+        }
         // Placement authoritative (the tiled layouts assert theirs the same way):
         // the arrange sweep above recognises this layout's windows by it.
         set_placement(&window, Placement::Floating);
         space.map_element(window, area.rect.loc, false);
     }
 
-    fn forget(&mut self, _window: &Window) {
+    fn forget(&mut self, window: &Window) {
         // The Space unmap (and inactive-workspace stash reaping) is done by the
-        // caller — see TheCore::remove_window — exactly as before.
+        // caller, see TheCore::remove_window.
+        if let Some(id) = window_state(window).map(|s| s.id) {
+            self.awaiting_size.remove(&id);
+        }
+    }
+
+    fn cancel_recenter(&mut self, id: WinId) {
+        self.awaiting_size.remove(&id);
+    }
+
+    fn settle_recenter(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        // One-shot, on the first commit that has a size and a parent mapped on this
+        // screen: a dialog moves over its parent then. A client may set the parent a
+        // commit after its first buffer, and the parent may sit on a hidden
+        // workspace, so until both hold the window keeps waiting; it never moves on
+        // its own. A user move or resize ends the wait (cancel_recenter).
+        if !Mixed::has_size(window)
+            || Mixed::parent_window(space, window).is_none()
+            || !self.awaiting_size.remove(&id)
+        {
+            return false;
+        }
+        let before = space.element_location(window);
+        Mixed::center_over_parent(space, area, window);
+        space.element_location(window) != before
     }
 
     fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
@@ -158,5 +208,20 @@ impl Layout for Floating {
             })
             .collect();
         LayoutSnapshot { items }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_move_cancels_the_pending_centre() {
+        let mut f = Floating::default();
+        f.awaiting_size.insert(7);
+        f.awaiting_size.insert(8);
+        f.cancel_recenter(7);
+        assert!(!f.awaiting_size.contains(&7), "the dragged window no longer waits");
+        assert!(f.awaiting_size.contains(&8), "other windows keep their centre");
     }
 }

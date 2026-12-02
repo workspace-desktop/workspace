@@ -13,7 +13,7 @@ const LENSES = [
     { id: 'home', icon: 'user-home-symbolic', label: 'Home' },
     { id: 'recent', icon: 'document-open-recent-symbolic', label: 'Recents' },
     { id: 'apps', icon: 'view-grid-symbolic', label: 'Applications' },
-    { id: 'files', icon: 'folder-documents-symbolic', label: 'Files & Folders' },
+    { id: 'files', icon: 'folder-documents-symbolic', label: 'Files and folders' },
     { id: 'videos', icon: 'video-x-generic-symbolic', label: 'Videos' },
     { id: 'music', icon: 'audio-x-generic-symbolic', label: 'Music' },
     { id: 'photos', icon: 'image-x-generic-symbolic', label: 'Photos' },
@@ -189,7 +189,7 @@ export function enable(ctx) {
     };
     sizeToMonitor();
 
-    const search = new Gtk.SearchEntry({ placeholder_text: 'Search your computer' });
+    const search = new Gtk.SearchEntry({ placeholder_text: 'Search apps and files' });
     search.add_css_class('dash-search');
     v.append(search);
 
@@ -298,7 +298,7 @@ export function enable(ctx) {
         l.add_css_class('dash-section-title');
         h.append(l);
         if (more > 0) {
-            const m = new Gtk.Label({ label: `‣ See ${more} more result${more === 1 ? '' : 's'}`, xalign: 0, valign: Gtk.Align.END });
+            const m = new Gtk.Label({ label: `See ${more} more result${more === 1 ? '' : 's'}`, xalign: 0, valign: Gtk.Align.END });
             m.add_css_class('dash-section-more');
             h.append(m);
         }

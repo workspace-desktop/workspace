@@ -106,7 +106,7 @@ function ledger() {
         if (stale) {
             const q = _ledger.hardStrike(stale.uuid, `crashed the bar during ${stale.phase}`);
             log(`[bar/ext] previous bar process crashed while running ${stale.uuid} (${stale.phase})`
-                + (q ? ' — now QUARANTINED after repeated crashes' : ''));
+                + (q ? ': now QUARANTINED after repeated crashes' : ''));
         }
     }
     return _ledger;
@@ -173,12 +173,12 @@ function announceQuarantine(uuid) {
     }
     const reason = ledger().reason(uuid);
     sendNotification({
-        summary: `${name} was turned off`,
+        summary: `${name} was disabled`,
         body: reason
-            ? `The bar disabled it after repeated faults (last: ${reason}). The rest of the bar keeps working.`
-            : 'The bar disabled it after repeated faults. The rest of the bar keeps working.',
+            ? `Disabled after repeated errors: ${reason}. Other bar items still work.`
+            : 'Disabled after repeated errors. Other bar items still work.',
         icon: 'dialog-warning-symbolic',
-        actions: [{ key: 'reenable', label: 'Turn it back on' }],
+        actions: [{ key: 'reenable', label: 'Turn back on' }],
         timeoutMs: 0,
         onAction: (key) => {
             if (key !== 'reenable') return;
@@ -416,7 +416,7 @@ function guard(uuid, fn) {
                     log(`[bar/ext ${uuid}] slow callback held the main loop `
                         + `${Math.round(cpuMs)}ms (${Math.round(wallMs)}ms on the clock, `
                         + `${Math.round(waitedMs)}ms of it queued for a CPU)`
-                        + (q ? ' — now QUARANTINED (repeated jank)' : ''));
+                        + (q ? ': now QUARANTINED (repeated jank)' : ''));
                     // Newly quarantined → tear it down now (deferred past this
                     // callback), so a chronically-janky extension actually stops
                     // blocking the bar instead of lingering until some unrelated
@@ -428,7 +428,7 @@ function guard(uuid, fn) {
                         _starvedLoggedAt.set(uuid, now);
                         log(`[bar/ext ${uuid}] callback took ${Math.round(wallMs)}ms on the `
                             + `clock but spent ${Math.round(waitedMs)}ms of it queued for a `
-                            + `CPU — the machine was busy, not the extension; no strike`);
+                            + `CPU; the machine was busy, not the extension, so no strike`);
                     }
                 }
             }

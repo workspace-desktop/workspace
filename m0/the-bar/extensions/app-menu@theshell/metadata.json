@@ -1,7 +1,7 @@
 {
   "uuid": "app-menu@theshell",
   "name": "Application Launcher",
-  "description": "Plasma Kickoff-style start menu: category sidebar, searchable app grid, and power actions in a compact panel anchored to the bar.",
+  "description": "Start menu with categories, app search, and power actions.",
   "version": "1",
   "position": "start",
   "order": 0,

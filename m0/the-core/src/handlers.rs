@@ -887,6 +887,7 @@ impl XdgShellHandler for TheCore {
             let Some(initial_window_location) = self.space.element_location(&window) else {
                 return;
             };
+            self.cancel_pending_centre(&window);
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -1442,12 +1443,23 @@ impl TheCore {
     /// so it routes through DragTileGrab (re-tile/swap at the drop zone, or snap back);
     /// a FLOATING window gets the plain MoveSurfaceGrab. Shared by the client move
     /// request and the Super+left-drag shortcut.
+    /// The user started moving or resizing `window`: a one-shot centre still
+    /// pending for it (held back by an earlier grab) must not undo that later.
+    pub(crate) fn cancel_pending_centre(&mut self, window: &Window) {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        let out = self.output_name_for_window(window);
+        self.with_layout_on(&out, |layout, _space, _area| layout.cancel_recenter(id));
+    }
+
     pub(crate) fn start_window_move(
         &mut self,
         window: Window,
         start_data: PointerGrabStartData<Self>,
         serial: Serial,
     ) -> bool {
+        self.cancel_pending_centre(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(mut initial_window_location) = self.space.element_location(&window) else {
             return false;
@@ -1546,6 +1558,7 @@ impl TheCore {
         if !self.window_floats(&window) {
             return false;
         }
+        self.cancel_pending_centre(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(loc) = self.space.element_location(&window) else {
             return false;
@@ -2088,8 +2101,10 @@ impl<K> GateMemory<K> {
 }
 
 /// The inputs `maybe_autofloat` decides from: the app_id (per-app float pins),
-/// the parent (a dialog), the size limits (a fixed-size window) and the arrange
-/// epoch (an arrange may move the window into a layout that has not placed it).
+/// the parent (a dialog), the size limits (a fixed-size window), the arrange
+/// epoch (an arrange may move the window into a layout that has not placed it),
+/// and whether the window has a size yet (the settle centre waits for its first
+/// sized commit, which otherwise changes none of the other inputs).
 #[derive(Debug)]
 struct AutofloatKey {
     app_id: Option<String>,
@@ -2097,6 +2112,7 @@ struct AutofloatKey {
     min_size: (i32, i32),
     max_size: (i32, i32),
     epoch: u64,
+    sized: bool,
 }
 
 struct AutofloatSeen(std::cell::RefCell<GateMemory<AutofloatKey>>);
@@ -2108,6 +2124,9 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
         return false;
     };
     let parent = toplevel.parent().map(|p| p.id());
+    // Read before with_states: Window::geometry takes the same surface lock.
+    let size = window.geometry().size;
+    let sized = size.w > 0 && size.h > 0;
     with_states(toplevel.wl_surface(), |states| {
         let (min_size, max_size) = {
             let mut cached = states
@@ -2135,6 +2154,7 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
                     && k.max_size == max_size
                     && k.app_id.as_deref() == app_id
                     && k.parent == parent
+                    && k.sized == sized
             },
             || AutofloatKey {
                 app_id: app_id.map(str::to_string),
@@ -2142,6 +2162,7 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
                 min_size,
                 max_size,
                 epoch,
+                sized,
             },
             grabbed,
         )

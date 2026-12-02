@@ -121,7 +121,7 @@ function build(ctx) {
             wifiHolder.append(rescanBtn);
             return;
         }
-        const g = group('Wi-Fi Networks', []);
+        const g = group('Wi-Fi networks', []);
         const seen = new Set();
         const nets = res.stdout.trim().split('\n')
             .map(splitTerse)
@@ -146,7 +146,7 @@ function build(ctx) {
                 run.then((r) => {
                     if (destroyed) return;
                     note.set_label(r.ok ? `Connected to ${ssid}.` :
-                        `Could not connect to ${ssid}: ${r.timedOut ? 'it timed out'
+                        `Could not connect to ${ssid}: ${r.timedOut ? 'timed out'
                             : (r.stderr || r.stdout).trim().split('\n')[0]}`);
                     refresh();
                     scanWifi(false);
@@ -186,7 +186,7 @@ function build(ctx) {
         if (destroyed) return;
         if (!res.ok) {
             const why = res.timedOut
-                ? 'it did not finish in time'
+                ? 'timed out'
                 : (res.stderr || res.stdout).trim().split('\n').filter(Boolean).pop() || 'unknown error';
             ctx.oops(`${failLabel}: ${why}`);
         }
@@ -195,7 +195,7 @@ function build(ctx) {
     };
 
     const importVpn = () => {
-        const dialog = new Gtk.FileDialog({ title: 'Import a VPN configuration' });
+        const dialog = new Gtk.FileDialog({ title: 'Import VPN configuration' });
         const filter = new Gtk.FileFilter({ name: 'VPN configurations' });
         for (const { suffix } of IMPORTABLE) filter.add_suffix(suffix.slice(1));
         const filters = Gio.ListStore.new(Gtk.FileFilter);
@@ -266,9 +266,9 @@ function build(ctx) {
         if (!vpns.length) addRow(g._card, dim('No VPN profiles configured.'));
         const add = new Gtk.Button({ label: 'Import…' });
         add.connect('clicked', importVpn);
-        addRow(g._card, row('Add a VPN', 'Import an OpenVPN (.ovpn) or WireGuard (.conf) file', add));
+        addRow(g._card, row('Add VPN', 'Import an OpenVPN .ovpn or WireGuard .conf file', add));
         vpnHolder.append(g);
-        vpnHolder.append(dim('Profiles that need a username or one-time code prompt for it on connect; connect those from your provider’s app until the shell has a secret agent.'));
+        vpnHolder.append(dim('Profiles that need a username or one-time code cannot prompt here yet. Connect those from your provider\'s app.'));
     };
 
     let refreshing = false;
@@ -288,7 +288,7 @@ function build(ctx) {
         if (!res.ok) {
             note.set_label('');
             statusHolder.append(placeholder('network-wireless-symbolic', 'Network status unavailable',
-                'NetworkManager (nmcli) is not reachable from this session. Live status appears automatically when it is.'));
+                'NetworkManager is not reachable from this session. Status appears automatically when it is.'));
             return;
         }
         note.set_label('Live status from NetworkManager.');

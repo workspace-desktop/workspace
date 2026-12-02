@@ -30,7 +30,7 @@ const TZ_NAME = /^[A-Za-z][A-Za-z0-9+_-]*(\/[A-Za-z0-9+_-]+){0,2}$/;
 // Modal time-zone picker: the full tzdata list, filtered as you type.
 function pickTimezone(parent, current, onPick) {
     const win = new Gtk.Window({
-        transient_for: parent, modal: true, title: 'Time Zone',
+        transient_for: parent, modal: true, title: 'Time zone',
         default_width: 380, default_height: 480,
     });
     const v = new Gtk.Box({
@@ -165,7 +165,7 @@ function currentFormat(config) {
 }
 
 function build(ctx) {
-    const { widget, box } = page('Date & Time');
+    const { widget, box } = page('Date & time');
 
     // timedatectl can block for a while on the polkit prompt; the page may be
     // gone by the time it returns.
@@ -183,7 +183,7 @@ function build(ctx) {
     const tzControls = new Gtk.Box({ spacing: 10 });
     tzControls.append(tzValue);
     tzControls.append(tzBtn);
-    const tzRow = row('Time zone', 'Changing it asks for authorization on the shell’s secure prompt', tzControls);
+    const tzRow = row('Time zone', 'Asks for administrator permission', tzControls);
 
     const ntpValue = new Gtk.Label({ label: '…', xalign: 1 });
     ntpValue.add_css_class('dim-label');
@@ -197,7 +197,7 @@ function build(ctx) {
         runPrivileged(['timedatectl', 'set-ntp', on ? 'true' : 'false'],
             on ? 'Could not turn automatic time on' : 'Could not turn automatic time off');
     });
-    const ntpRow = row('Automatic time', 'Keep the clock synchronized over the network (NTP)', ntpControls);
+    const ntpRow = row('Automatic time', 'Sync the clock over the network with NTP', ntpControls);
 
     box.append(group(null, [clockRow, dateRow, tzRow, ntpRow]));
 
@@ -237,14 +237,14 @@ function build(ctx) {
             const ntp = /NTP=yes/.test(res.stdout);
             const sync = /NTPSynchronized=yes/.test(res.stdout);
             currentTz = TZ_NAME.test(tz) ? tz : null;
-            tzValue.set_label(currentTz || 'unknown');
-            ntpValue.set_label(ntp ? (sync ? 'synchronized' : 'not synchronized') : 'off');
+            tzValue.set_label(currentTz || 'Unknown');
+            ntpValue.set_label(ntp ? (sync ? 'Synchronized' : 'Not synchronized') : 'Off');
             ntpSyncing = true;
             ntpSwitch.set_active(ntp);
             ntpSyncing = false;
         } else {
             tzValue.set_label(GLib.DateTime.new_now_local().get_timezone_abbreviation());
-            ntpValue.set_label('unknown');
+            ntpValue.set_label('Unknown');
         }
     };
 
@@ -281,7 +281,7 @@ function build(ctx) {
                 return true;
             });
             if (!ok) {
-                ctx.oops('Could not save the clock format — config.json is unwritable, unparseable, or changed under us. Try again.');
+                ctx.oops('Could not save the clock format. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
                 return;
             }
             // Only now drop the clock popover's own override, so a failed write
@@ -323,7 +323,7 @@ function build(ctx) {
 
 export default {
     id: 'datetime',
-    title: 'Date & Time',
+    title: 'Date & time',
     icon: 'alarm-symbolic',
     group: 'System',
     keywords: ['time', 'date', 'clock', 'timezone', 'ntp'],

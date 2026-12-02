@@ -185,14 +185,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         };
         const term = terminalArgv();
         if (term) {
-            const termBtn = menuItem({ label: 'New Terminal' });
+            const termBtn = menuItem({ label: 'New terminal' });
             termBtn.connect('clicked', () => {
                 close();
                 spawnDetached(term);
             });
             list.append(termBtn);
         }
-        const settingsBtn = menuItem({ label: 'Workspace Settings…' });
+        const settingsBtn = menuItem({ label: 'Workspace settings…' });
         settingsBtn.connect('clicked', () => {
             close();
             const root = GLib.getenv('THESHELL_ROOT');

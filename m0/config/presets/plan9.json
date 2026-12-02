@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Plan 9",
-  "description": "Rio's way. Windows float; Super + right button opens rio's menu: New sweeps a rectangle and you pick what opens in it, then Resize, Move, Delete and Hide. One bottom bar keeps the tray and the clock.",
+  "description": "Floating windows with the rio menu on Super + right-click for New, Resize, Move, Delete, and Hide. Includes a bottom bar with tray and clock.",
   "config": {
     "version": 1,
     "layout": {

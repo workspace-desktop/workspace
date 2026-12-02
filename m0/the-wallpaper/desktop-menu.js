@@ -74,7 +74,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
                 '..', 'the-placeholder', 'run-placeholder.sh',
             ]);
     })();
-    box.append(item('New Window', {
+    box.append(item('New window', {
         enabled: GLib.file_test(placeholderScript, GLib.FileTest.IS_EXECUTABLE),
         onClick: () => {
             try {
@@ -92,7 +92,7 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     box.append(sep());
     const term = ['ptyxis', 'kgx', 'gnome-terminal', 'foot', 'konsole', 'alacritty', 'xterm']
         .find((bin) => GLib.find_program_in_path(bin) !== null);
-    box.append(item('New Terminal', {
+    box.append(item('New terminal', {
         enabled: !!term,
         onClick: () => {
             try {
@@ -104,13 +104,13 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
     }));
     box.append(sep());
     if (onEditMode) {
-        box.append(item('Enter Edit Mode', {
+        box.append(item('Edit desktop layout', {
             onClick: () => onEditMode(),
         }));
         box.append(sep());
     }
     box.append(
-        item('Change Wallpaper…', {
+        item('Change wallpaper…', {
             onClick: () => {
                 try {
                     // The REAL settings app, Appearance page — not the legacy

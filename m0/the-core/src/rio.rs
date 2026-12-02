@@ -370,6 +370,8 @@ impl TheCore {
                         });
                     }
                     RioAction::Move => {
+                        // The user places it now; a pending dialog centre must not undo it.
+                        self.cancel_pending_centre(&window);
                         let initial = self.space.element_location(&window).unwrap_or_default();
                         self.space.raise_element(&window, true);
                         self.rio.phase = Some(RioPhase::Moving { window, start: pos, initial });
@@ -469,6 +471,8 @@ impl TheCore {
     /// drops that state first: under it a client ignores the configure's size.
     fn place_window_at(&mut self, window: &Window, rect: Rectangle<i32, Logical>) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        // A placement the user swept wins over a pending dialog centre.
+        self.cancel_pending_centre(window);
         self.space.map_element(window.clone(), rect.loc, true);
         self.update_preferred_scale_of(window);
         crate::layout::set_premaximize_geometry(window, None);

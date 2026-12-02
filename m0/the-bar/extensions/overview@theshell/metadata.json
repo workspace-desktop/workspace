@@ -1,7 +1,7 @@
 {
   "uuid": "overview@theshell",
   "name": "Overview",
-  "description": "An Activities-style button that toggles the window overview (exposé).",
+  "description": "Button that opens and closes the window overview.",
   "version": "1",
   "position": "start",
   "order": 0,
