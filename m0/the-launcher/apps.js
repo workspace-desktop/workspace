@@ -259,6 +259,9 @@ export function openUriOnCore(uri, { contentType = null } = {}) {
             spawnOnCore(handler, [path]);
             return;
         }
+        // The caller knew the type to keep this off a synchronous file query; the
+        // GIO fallback below would query the file anyway.
+        if (typeof contentType === 'string' && contentType !== '') throw new Error(`nothing opens ${uri}`);
     } else {
         const scheme = GLib.uri_parse_scheme(uri);
         const handler = scheme ? Gio.AppInfo.get_default_for_uri_scheme(scheme) : null;

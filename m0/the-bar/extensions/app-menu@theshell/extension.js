@@ -412,6 +412,7 @@ export function enable(ctx) {
             showApps(currentList());
         });
         ctx.connect(search, 'search-changed', () => showApps(currentList()));
+        ctx.connect(search, 'stop-search', () => pop.popdown());
         // search-changed lags the text by GTK's search delay. Enter fills the
         // grid now, so it launches what is shown.
         ctx.connect(search, 'activate', () => {
@@ -571,6 +572,8 @@ export function enable(ctx) {
             if (entry?.app) launch(entry.app, pop);
         });
         ctx.connect(search, 'search-changed', fillList);
+        // Escape in the focused entry reaches GtkSearchEntry first.
+        ctx.connect(search, 'stop-search', () => pop.popdown());
         // search-changed lags the text by GTK's search delay. Enter fills the
         // list now and launches its first app, so it launches what the list shows.
         ctx.connect(search, 'activate', () => {
@@ -757,6 +760,10 @@ export function enable(ctx) {
             recentTimer = 0;
         };
         ctx.onCleanup(stopRecent);
+        // URIs whose existence check has not answered yet, across opens. A check
+        // stuck on a hung mount keeps its GIO worker even after its deadline, so
+        // the same URI is not checked again until that one returns.
+        const pendingChecks = new Set();
         const fillRecent = () => {
             stopRecent();
             clear(recent);
@@ -776,6 +783,11 @@ export function enable(ctx) {
                     next();
                     return;
                 }
+                if (pendingChecks.has(f.uri)) {
+                    next(); // still stuck from an earlier open: skip it
+                    return;
+                }
+                pendingChecks.add(f.uri);
                 // The first of the answer and the deadline settles the check; the
                 // other one does nothing. A cancelled run returns before touching
                 // the timer: stopRecent removed it, and the id may belong to the
@@ -798,6 +810,7 @@ export function enable(ctx) {
                 });
                 file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
                     GLib.PRIORITY_LOW, cancel, (src, res) => {
+                        pendingChecks.delete(f.uri);
                         // Runs from the main loop outside any guard: nothing may throw out.
                         try {
                             let ok = false;
@@ -855,6 +868,7 @@ export function enable(ctx) {
             next();
         };
         ctx.connect(search, 'search-changed', fillGrid);
+        ctx.connect(search, 'stop-search', () => pop.popdown());
         // search-changed lags the text by GTK's search delay. Enter fills the
         // grid now and launches its first cell, so it launches what is shown.
         ctx.connect(search, 'activate', () => {

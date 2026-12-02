@@ -80,6 +80,9 @@ export function enable(ctx) {
     // build calls it synchronously during enable().
     let menu = null;
     let menuFor = 0;
+    // True from a FocusChanged to another window until the property read that
+    // follows it lands: focusedWin is stale meanwhile, so the menu does not open.
+    let focusStale = false;
     const menuOpen = () => !!menu?.get_visible();
     const targetAlive = () => allWins.some((w) => w.id === menuFor);
     const closeStaleMenu = (focusedId) => {
@@ -88,6 +91,7 @@ export function enable(ctx) {
     };
     const showIdle = () => {
         focusedWin = null;
+        focusStale = false;
         closeStaleMenu(0);
         show('Workspace', '');
     };
@@ -111,6 +115,7 @@ export function enable(ctx) {
             const appId = str(win.app_id);
             const states = win.states?.deep_unpack?.();
             focusedWin = { id: focused, appId, states: Array.isArray(states) ? states : [] };
+            focusStale = false;
             closeStaleMenu(focused);
             const text = appMode ? appName(appId) || title : title || appId;
             show(text || 'Workspace', appId);
@@ -152,6 +157,7 @@ export function enable(ctx) {
                 // in between must not act on the window that just lost focus.
                 ctx.subscribeSignal(proxy, 'FocusChanged', (_p, _s, args) => {
                     const id = Array.isArray(args) ? args[0] : 0;
+                    if (Number.isInteger(id) && id !== 0 && id !== focusedWin?.id) focusStale = true;
                     if (Number.isInteger(id) && id !== 0 && id !== menuFor) {
                         menuFor = 0; // the open menu's entries now act on nothing
                         closeStaleMenu(id);
@@ -264,6 +270,9 @@ export function enable(ctx) {
     const openMenu = () => {
         // A second click closes an open menu, whatever has focus now.
         if (menu?.get_visible()) { menu.popdown(); return; }
+        // Focus moved and the window list has not caught up: wait for it rather
+        // than build a menu for the window that just lost focus.
+        if (focusStale) return;
         if (!focusedWin) { toggleOverview(); return; }
         if (!menu) {
             menu = new Gtk.Popover({ has_arrow: false });
