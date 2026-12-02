@@ -1138,11 +1138,13 @@ function installHandleCss() {
             '.theshell-menu button.menu-item-destructive:hover { background: alpha(#ff7b72, 0.14); }' +
             '.theshell-menu .menu-item-value { opacity: 0.78; margin-left: 16px; }' +
             '.theshell-menu image.menu-item-value { margin-left: 4px; }' +
-            // The on/off state of a menu row: a small switch, drawn only.
-            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(#ffffff, 0.24); }' +
-            '.theshell-menu switch.menu-switch slider { background: #ffffff; border: none; box-shadow: none; }' +
-            '.theshell-menu switch.menu-switch slider { min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; }' +
+            // The on/off state of a menu row: a small switch, drawn only. Its
+            // colours follow the menu's text colour, so it reads on dark and
+            // light panels alike; on it takes the accent.
+            '.theshell-menu switch.menu-switch { color: inherit; min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.24); }' +
+            '.theshell-menu switch.menu-switch slider { color: inherit; min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; border: none; box-shadow: none; background: currentColor; }' +
             '.theshell-menu switch.menu-switch:checked { background: #3584e4; }' +
+            '.theshell-menu switch.menu-switch:checked slider { background: #ffffff; }' +
             // An expanded choice list sits indented under its row.
             '.theshell-menu .menu-choices { margin: 0 0 4px 8px; }' +
             '.theshell-menu button.menu-choice { padding: 4px 12px; }' +

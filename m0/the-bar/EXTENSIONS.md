@@ -94,6 +94,9 @@ The `{ widget, ... }` return shape carries optional capabilities. Today:
   of up to 12 `{ label, selected, activate }` objects. Such an entry expands in place
   into its values, with a check mark on the selected one, and needs no `activate` of
   its own. Values of other types are ignored.
+  At click time the entry is read again and runs only if it still has the same
+  `id` (or label), `value` and `checked` as the menu showed, so an entry whose value
+  changes on its own ignores a click that lands right after a change.
 
 ```js
 export function enable(ctx) {

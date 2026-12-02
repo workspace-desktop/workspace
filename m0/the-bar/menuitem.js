@@ -12,6 +12,8 @@ import { normalizeEntry } from './menuentry.js';
 
 const MAX_LABEL_CHARS = 40;
 const MAX_VALUE_CHARS = 16;
+// Tray labels come from other apps with no length limit.
+const MAX_TOOLTIP_CHARS = 300;
 
 // Long labels are cut in the MIDDLE: the tray flattens nested app menus into
 // "Parent ▸ Leaf", and the leaf is the part that says what a click does. A label
@@ -19,7 +21,7 @@ const MAX_VALUE_CHARS = 16;
 function rowLabel(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true, max_width_chars: MAX_LABEL_CHARS });
     l.set_ellipsize(2 /* Pango MIDDLE */);
-    if (text.length > MAX_LABEL_CHARS) l.set_tooltip_text(text);
+    if (text.length > MAX_LABEL_CHARS) l.set_tooltip_text(text.slice(0, MAX_TOOLTIP_CHARS));
     return l;
 }
 
@@ -35,7 +37,11 @@ export function menuItem(entry, { destructive = false } = {}) {
     const { label, value, checked } = normalizeEntry(entry);
     const b = new Gtk.Button();
     b.add_css_class('menu-item');
-    if (destructive) b.add_css_class('menu-item-destructive');
+    if (destructive) {
+        // destructive-action too: the shipped themes and user themes style that.
+        b.add_css_class('destructive-action');
+        b.add_css_class('menu-item-destructive');
+    }
     const row = new Gtk.Box({ spacing: 8 });
     row.append(rowLabel(label));
     if (value !== null) row.append(valueLabel(value));
