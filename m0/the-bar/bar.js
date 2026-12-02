@@ -1136,10 +1136,10 @@ function installHandleCss() {
             '.theshell-menu button.menu-item:disabled { opacity: 0.55; }' +
             '.theshell-menu button.menu-item-destructive { color: #ff7b72; }' +
             '.theshell-menu button.menu-item-destructive:hover { background: alpha(#ff7b72, 0.14); }' +
-            '.theshell-menu .menu-item-value { opacity: 0.6; margin-left: 16px; }' +
+            '.theshell-menu .menu-item-value { opacity: 0.78; margin-left: 16px; }' +
             '.theshell-menu image.menu-item-value { margin-left: 4px; }' +
             // The on/off state of a menu row: a small switch, drawn only.
-            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.22); }' +
+            '.theshell-menu switch.menu-switch { min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.32); }' +
             '.theshell-menu switch.menu-switch slider { background: #ffffff; border: none; box-shadow: none; }' +
             '.theshell-menu switch.menu-switch slider { min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; }' +
             '.theshell-menu switch.menu-switch:checked { background: #3584e4; }' +
@@ -1183,7 +1183,7 @@ function installHandleCss() {
             '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +
             '.quick-settings .qs-sub-row { border-radius: 12px; }' +
             '.quick-settings .qs-sub-row { padding: 6px 8px; }' +
-            '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.7; }' +
+            '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.82; }' +
             '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
             '.quick-settings .qs-pill:checked { background: #3584e4; color: #ffffff; }' +

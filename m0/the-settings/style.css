@@ -299,6 +299,11 @@ window.theshell-settings dropdown:disabled > button {
   font-size: 0.86em;
 }
 
+/* A row whose title is the thing being chosen (a profile). */
+.settings-row-strong {
+  font-weight: 700;
+}
+
 /* Supporting text carries what a choice does: dim, but readable at scale 1
  * (GTK's default dim is 0.55). */
 window.theshell-settings .dim-label {
