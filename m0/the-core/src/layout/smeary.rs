@@ -1007,9 +1007,14 @@ impl Layout for Smeary {
         true
     }
 
+    fn cancel_recenter(&mut self, id: WinId) {
+        self.needs_recenter.remove(&id);
+    }
+
     fn settle_recenter(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) -> bool {
         let Some(id) = window_state(window).map(|s| s.id) else { return false };
-        if !self.needs_recenter.remove(&id) {
+        // Wait for the commit that gives the dialog a size (see Mixed::settle_recenter).
+        if !Mixed::has_size(window) || !self.needs_recenter.remove(&id) {
             return false;
         }
         Mixed::center_over_parent(space, area, window);
