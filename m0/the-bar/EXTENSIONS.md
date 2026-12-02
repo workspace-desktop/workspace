@@ -129,7 +129,7 @@ Handed fresh to `enable()` on every (re)load:
   `ctx.connect(obj, sig, cb)`, `ctx.subscribeSignal(proxy, name, cb)`, `ctx.onCleanup(fn)`.
   Cancel a pending timer with `ctx.timeoutRemove(id)`, not `GLib.source_remove(id)`:
   the host keeps the id until the timer fires, and frees it again on reload.
-- **Launching:** `ctx.launchApp(appInfo, paths?)`, `ctx.openUri(uri)`,
+- **Launching:** `ctx.launchApp(appInfo, paths?)`, `ctx.openUri(uri, { contentType }?)` (pass the MIME type when you know it, which skips a synchronous file query),
   `ctx.spawnDetached(argv, label?, env?)`, where `env` is a list of `NAME=value` strings
   added to the child's environment. Always these, never `Gio.AppInfo.launch()` /
   `launch_default_for_uri()` or a plain `Gio.Subprocess`: the bar runs with the layer-shell

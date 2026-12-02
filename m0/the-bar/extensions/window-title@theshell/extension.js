@@ -147,7 +147,17 @@ export function enable(ctx) {
                 // Properties are EmitsChangedSignal=false, so the proxy's cache never
                 // updates on its own: each signal re-reads them. Changed covers a
                 // title change without a focus change, which a 3 s poll used to.
-                ctx.subscribeSignal(proxy, 'FocusChanged', () => refresher.request());
+                // The signal carries the new focus id. Act on it at once: the
+                // property read that follows is async, and a click on an open menu
+                // in between must not act on the window that just lost focus.
+                ctx.subscribeSignal(proxy, 'FocusChanged', (_p, _s, args) => {
+                    const id = Array.isArray(args) ? args[0] : 0;
+                    if (Number.isInteger(id) && id !== 0 && id !== menuFor) {
+                        menuFor = 0; // the open menu's entries now act on nothing
+                        closeStaleMenu(id);
+                    }
+                    refresher.request();
+                });
                 ctx.subscribeSignal(proxy, 'Changed', () => refresher.request());
                 // A Core that restarts with no windows sends neither signal: the
                 // owner change is the cue to drop a title that is gone.
@@ -227,7 +237,10 @@ export function enable(ctx) {
 
     const menuEntries = (w) => {
         const name = appName(w.appId) || 'app';
-        const siblings = w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }];
+        // The app's windows when the action runs: one may open or close while the
+        // menu is open. With no app id only the target is known.
+        const siblingsNow = () => (w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }]);
+        const siblings = siblingsNow();
         const maximized = w.states.includes('maximized');
         const fullscreen = w.states.includes('fullscreen');
         const info = w.appId ? desktopAppInfo(w.appId) : null;
@@ -239,13 +252,13 @@ export function enable(ctx) {
             out.push(null);
         }
         out.push(['Minimize', () => setState(w.id, 'minimized', true)]);
-        out.push([`Hide ${name}`, () => { for (const x of siblings) setState(x.id, 'minimized', true); }]);
+        out.push([`Hide ${name}`, () => { for (const x of siblingsNow()) setState(x.id, 'minimized', true); }]);
         out.push([maximized ? 'Restore size' : 'Maximize', () => setState(w.id, 'maximized', !maximized)]);
         out.push([fullscreen ? 'Leave full screen' : 'Full screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
         out.push(null);
         out.push(['Close window', () => closeWin(w.id)]);
         out.push([siblings.length > 1 ? `Quit all ${siblings.length} ${name} windows` : `Quit ${name}`,
-            () => { for (const x of siblings) closeWin(x.id); }]);
+            () => { for (const x of siblingsNow()) closeWin(x.id); }]);
         return out;
     };
     const openMenu = () => {
@@ -258,7 +271,10 @@ export function enable(ctx) {
             menu.add_css_class('window-title-menu');
             menu.set_parent(button);
         }
-        menu.set_position(ctx.barEdge === 'bottom' ? Gtk.PositionType.TOP : Gtk.PositionType.BOTTOM);
+        // Open away from the bar's edge, as the other bar menus do.
+        const away = { top: Gtk.PositionType.BOTTOM, bottom: Gtk.PositionType.TOP,
+            left: Gtk.PositionType.RIGHT, right: Gtk.PositionType.LEFT };
+        menu.set_position(away[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
         menuFor = focusedWin.id;
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         for (const entry of menuEntries(focusedWin)) {
@@ -267,7 +283,11 @@ export function enable(ctx) {
                 continue;
             }
             const [text, act] = entry;
-            const b = new Gtk.Button({ child: new Gtk.Label({ label: text, xalign: 0 }) });
+            // App names come from .desktop files: a long one is cut in the middle
+            // so the menu stays a sensible width.
+            const l = new Gtk.Label({ label: text, xalign: 0, max_width_chars: 36 });
+            l.set_ellipsize(2 /* Pango MIDDLE */);
+            const b = new Gtk.Button({ child: l });
             b.add_css_class('flat');
             b.connect('clicked', () => {
                 menu.popdown();

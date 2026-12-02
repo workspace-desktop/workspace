@@ -237,7 +237,10 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
 // layer-shell shim, fatal to GTK2/3 apps) and can DBus-activate the handler on the
 // HOST session when nested. Falls back to GIO when no handler is registered —
 // launching beats refusing. Throws when nothing can open it.
-export function openUriOnCore(uri) {
+// `contentType`, when the caller already knows it (a recent-files entry carries
+// its MIME type), skips the file query: that query is synchronous, and a file on
+// a hung network mount would freeze the caller's main loop.
+export function openUriOnCore(uri, { contentType = null } = {}) {
     const file = Gio.File.new_for_uri(uri);
     if (file.get_path() !== null) {
         const path = file.get_path();
@@ -245,8 +248,10 @@ export function openUriOnCore(uri) {
         // content type to ask for; the GIO fallback below gets to say so.
         let handler = null;
         try {
-            const info = file.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
-            handler = Gio.AppInfo.get_default_for_type(info.get_content_type(), false);
+            const type = typeof contentType === 'string' && contentType !== ''
+                ? contentType
+                : file.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null).get_content_type();
+            handler = Gio.AppInfo.get_default_for_type(type, false);
         } catch (e) {
             handler = null;
         }

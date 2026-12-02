@@ -10,8 +10,8 @@ import Gio from 'gi://Gio';
 
 import { resolveBar } from '../config.js';
 import { INDICATOR_STYLES, normalizeIndicators } from '../indicators.js';
-import { magnifiedPixelSize, magnifyPlan, MAGNIFY_SCALE } from '../magnify.js';
-import { headingOf, rankMatches } from '../extensions/app-menu@theshell/extension.js';
+import { dockIconSize, magnifyCss, magnifyFit, magnifyPlan, MAGNIFY_SCALE, MAX_LIFT } from '../magnify.js';
+import { groupByHeading, headingOf, rankMatches } from '../extensions/app-menu@theshell/extension.js';
 
 let failures = 0;
 function check(name, ok) {
@@ -66,9 +66,25 @@ check('magnify: hovered and neighbours', JSON.stringify(magnifyPlan(5, 2))
     === JSON.stringify([null, 'dock-mag-2', 'dock-mag-1', 'dock-mag-2', null]));
 check('magnify: first icon has one neighbour', JSON.stringify(magnifyPlan(3, 0))
     === JSON.stringify(['dock-mag-1', 'dock-mag-2', null]));
-for (const side of [20, 42, 64, 90]) {
-    check(`magnify: a ${side}px square holds the grown icon`, magnifiedPixelSize(side) * MAGNIFY_SCALE <= side || magnifiedPixelSize(side) === 16);
+// Every side from a 24 px bar (20 px buttons) up: the grown, lifted icon stays
+// inside the square, or magnification is off and the icon is the plain size.
+let fitsAll = true;
+for (let side = 14; side <= 120; side++) {
+    const fit = magnifyFit(side);
+    if (fit) {
+        const ok = fit.size >= 16 && fit.lift >= 0 && fit.lift <= MAX_LIFT
+            && (MAGNIFY_SCALE * fit.size) / 2 + fit.lift <= side / 2
+            && dockIconSize(side, true) === fit.size;
+        if (!ok) { fitsAll = false; print(`  side ${side}: ${JSON.stringify(fit)}`); }
+    } else if (dockIconSize(side, true) !== dockIconSize(side, false)) {
+        fitsAll = false;
+    }
 }
+check('magnify: the grown icon fits every side, or magnify is off', fitsAll);
+check('magnify: a 24px bar (20px square) does not magnify', magnifyFit(20) === null);
+check('magnify: a thin square grows without the full lift', magnifyFit(24)?.lift < MAX_LIFT);
+check('magnify: a 48px bar gets the full lift', magnifyFit(42)?.lift === MAX_LIFT);
+check('magnify: CSS has a rule for every lift', [0, 1, 2, 3, 4].every((n) => magnifyCss().includes(`.dock-lift-${n} image.dock-mag-1`)));
 
 // Start-menu search order: prefix, then word prefix, then substring.
 const apps = ['Text Editor', 'Firefox', 'Files', 'Console', 'GNOME Terminal']
@@ -79,6 +95,11 @@ check('search: word prefix before description match',
 check('search: limit', rankMatches(apps, 'e', 2).length === 2);
 check('search: empty query lists nothing', rankMatches(apps, '  ').length === 0);
 check('headings: letters and #', headingOf('files') === 'F' && headingOf('7-Zip') === '#' && headingOf('Écran') === 'E');
+check('headings: a letter that uppercases to two files under #', headingOf('ßeta') === '#');
+check('headings: one section per letter, in list order', JSON.stringify(
+    groupByHeading(['7-Zip', 'Alfa', 'Zulu', 'Ångström', 'Écran'].map((name) => ({ name })))
+        .map((r) => r.letter ?? r.app.name))
+    === JSON.stringify(['#', '7-Zip', 'A', 'Alfa', 'Ångström', 'E', 'Écran', 'Z', 'Zulu']));
 
 check('indicators: pill is a style', INDICATOR_STYLES.includes('pill'));
 check('indicators: pill survives normalizing', normalizeIndicators({ focused: 'pill', running: 'pill' }).running === 'pill');

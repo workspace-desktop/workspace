@@ -36,7 +36,7 @@ import {
 import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
 import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
-import { attachMagnify, installMagnifyCss, magnifiedPixelSize, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
+import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 
 const CORE_IFACE = `
 <node>
@@ -229,9 +229,10 @@ export function enable(ctx) {
         btn.set_valign(Gtk.Align.CENTER);
         const side = iconSide();
         const img = new Gtk.Image();
-        img.set_pixel_size(magnify ? magnifiedPixelSize(side) : Math.max(16, side - 6)); // 16 = icon-theme floor
+        img.set_pixel_size(dockIconSize(side, magnify));
         btn.set_size_request(side, side);
-        if (magnify) attachMagnify(Gtk, box, btn, img);
+        // A bar too thin to fit a grown icon gets plain ones.
+        if (magnify && magnifyFit(side)) attachMagnify(Gtk, box, btn, img);
         // Dash-to-Dock style indicator: position + per-state style from
         // settings, drawn over the button, never intercepting clicks.
         const overlay = new Gtk.Overlay();
@@ -305,7 +306,7 @@ export function enable(ctx) {
             builtFor = shape;
             box.set_orientation(vert ? Gtk.Orientation.VERTICAL : Gtk.Orientation.HORIZONTAL);
             box._magHover = null;
-            if (magnify) setMagnifyEdge(box, ctx.barEdge);
+            if (magnify) setMagnifyEdge(box, ctx.barEdge, iconSide());
         }
         // Only windows of UNPINNED apps get taskbar entries while the pinned
         // dock is present — its pins carry the indicator for the rest.

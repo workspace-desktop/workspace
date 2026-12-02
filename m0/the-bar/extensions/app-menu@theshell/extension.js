@@ -8,7 +8,7 @@
 //    alphabetical list of every app with letter headings, and a grid of large
 //    pinned tiles on the right.
 //  - "centered": opens over the middle of the screen. A search field, a
-//    "Pinned" grid of app icons, a "Recommended" list of recently used files
+//    "Pinned" grid of app icons, a "Recent files" list
 //    (Gtk.RecentManager, the source the Dash uses; the section stays hidden
 //    when there are none), and Settings and Power at the bottom.
 //
@@ -82,9 +82,32 @@ export function rankMatches(apps, query, limit = Infinity) {
 
 // The heading letter an app files under in the "tiles" list: A to Z (an
 // accented letter files under its base letter), or "#" for anything else.
+// The test is on the whole uppercased string: "ß" uppercases to "SS", which is
+// not one letter.
 export function headingOf(name) {
     const c = `${name}`.trim().normalize('NFD').charAt(0).toUpperCase();
-    return c >= 'A' && c <= 'Z' ? c : '#';
+    return /^[A-Z]$/.test(c) ? c : '#';
+}
+
+// The "tiles" list rows: apps grouped under their heading letter, "#" first
+// and then A to Z, keeping the given order inside each group. The locale sort
+// puts "Ångström" after "Zulu" in some locales, so grouping by the sorted
+// order alone would give two A sections.
+export function groupByHeading(apps) {
+    const groups = new Map();
+    for (const a of apps) {
+        const h = headingOf(a.name);
+        if (!groups.has(h)) groups.set(h, []);
+        groups.get(h).push(a);
+    }
+    // "#" sorts before "A" in plain code unit order.
+    const keys = [...groups.keys()].sort();
+    const rows = [];
+    for (const k of keys) {
+        rows.push({ letter: k });
+        for (const a of groups.get(k)) rows.push({ app: a });
+    }
+    return rows;
 }
 
 export function enable(ctx) {
@@ -535,16 +558,8 @@ export function enable(ctx) {
         const fillList = () => {
             const q = search.get_text().trim();
             const shown = q ? rankMatches(apps, q) : apps;
-            const next = [];
-            let letter = null;
-            for (const a of shown) {
-                if (!q && headingOf(a.name) !== letter) {
-                    letter = headingOf(a.name);
-                    next.push({ letter });
-                }
-                next.push({ app: a });
-            }
-            setRows(next);
+            // Search results keep their rank order and get no headings.
+            setRows(q ? shown.map((a) => ({ app: a })) : groupByHeading(shown));
             noApps.set_visible(!shown.length);
             listScroll.set_visible(shown.length > 0);
         };
@@ -553,8 +568,12 @@ export function enable(ctx) {
             if (entry?.app) launch(entry.app, pop);
         });
         ctx.connect(search, 'search-changed', fillList);
+        // search-changed lags the text by GTK's search delay. Enter fills the
+        // list now and launches its first app, so it launches what the list shows.
         ctx.connect(search, 'activate', () => {
-            const first = rankMatches(apps, search.get_text(), 1)[0];
+            if (!search.get_text().trim()) return;
+            fillList();
+            const first = rows.find((r) => r.app)?.app;
             if (first) launch(first, pop);
         });
 
@@ -695,17 +714,20 @@ export function enable(ctx) {
             b.connect('clicked', () => launch(a, pop));
             return b;
         };
-        // "Recommended" shows only while there are recent files and no search.
+        // "Recent files" shows only while there are recent files and no search.
         const syncRecentHeading = () => {
             const showRecent = !search.get_text().trim() && recent.get_first_child() !== null;
             recentHead.set_visible(showRecent);
             recent.set_visible(showRecent);
         };
+        // The apps the grid shows, in order.
+        let gridShown = [];
         const fillGrid = () => {
             clear(grid);
             const q = search.get_text().trim();
             pinnedHead.set_label(q ? 'Results' : 'Pinned');
             const shown = q ? rankMatches(apps, q, 18) : favoriteApps().slice(0, 18);
+            gridShown = shown;
             for (const a of shown) grid.append(cell(a));
             if (!shown.length) {
                 const empty = new Gtk.Label({ label: q ? 'No apps' : 'No pinned apps', margin_top: 24 });
@@ -717,12 +739,19 @@ export function enable(ctx) {
         // At most RECENT_SHOWN entries, from at most RECENT_CHECKED candidates,
         // checked one at a time with an async stat in GIO's worker threads. Each
         // open cancels the previous check; a closed menu or a hot reload cancels it.
+        // A stat on a hung network mount can block its worker for minutes and
+        // ignores the cancellable, so each check also has a deadline: past it the
+        // file is skipped, and the late answer is dropped.
         const RECENT_SHOWN = 6;
         const RECENT_CHECKED = 18;
+        const RECENT_DEADLINE_MS = 2000;
         let recentCancel = null;
+        let recentTimer = 0;
         const stopRecent = () => {
             recentCancel?.cancel();
             recentCancel = null;
+            if (recentTimer) ctx.timeoutRemove(recentTimer);
+            recentTimer = 0;
         };
         ctx.onCleanup(stopRecent);
         const fillRecent = () => {
@@ -736,26 +765,46 @@ export function enable(ctx) {
                 if (cancel.is_cancelled() || shown >= RECENT_SHOWN || !queue.length) return;
                 const f = queue.shift();
                 // Only local files can be checked; anything else is shown as is,
-                // which is what RecentInfo.exists() did for them too.
-                if (!f.uri.startsWith('file://')) {
+                // which is what RecentInfo.exists() did for them too. GIO compares
+                // the scheme without case, so "FILE:///x" and "file:/x" are local.
+                const file = Gio.File.new_for_uri(f.uri);
+                if (!file.has_uri_scheme('file')) {
                     addRecent(f);
                     next();
                     return;
                 }
-                Gio.File.new_for_uri(f.uri).query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
-                    GLib.PRIORITY_LOW, cancel, (file, res) => {
+                // The first of the answer and the deadline settles the check; the
+                // other one does nothing. A cancelled run returns before touching
+                // the timer: stopRecent removed it, and the id may belong to the
+                // next run by now.
+                let settled = false;
+                const settle = (ok) => {
+                    if (settled) return;
+                    settled = true;
+                    if (cancel.is_cancelled()) return;
+                    // Only one check runs at a time, so the pending timer is this one's.
+                    if (recentTimer) ctx.timeoutRemove(recentTimer);
+                    recentTimer = 0;
+                    if (ok) addRecent(f);
+                    next();
+                };
+                recentTimer = ctx.timeoutAdd(RECENT_DEADLINE_MS, () => {
+                    recentTimer = 0;
+                    settle(false); // the host guards timer callbacks
+                    return GLib.SOURCE_REMOVE;
+                });
+                file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE,
+                    GLib.PRIORITY_LOW, cancel, (src, res) => {
                         // Runs from the main loop outside any guard: nothing may throw out.
                         try {
                             let ok = false;
                             try {
-                                file.query_info_finish(res);
+                                src.query_info_finish(res);
                                 ok = true;
                             } catch (e) {
                                 ok = false; // gone, unreadable, or cancelled
                             }
-                            if (cancel.is_cancelled()) return;
-                            if (ok) addRecent(f);
-                            next();
+                            settle(ok);
                         } catch (e) {
                             ctx.logError(e, 'app-menu: recent files');
                         }
@@ -790,7 +839,9 @@ export function enable(ctx) {
                 b.connect('clicked', () => {
                     pop.popdown();
                     try {
-                        ctx.openUri(f.uri);
+                        // The entry's MIME type spares the launcher a
+                        // synchronous file query (a hung mount would freeze the bar).
+                        ctx.openUri(f.uri, { contentType: f.mime || null });
                     } catch (e) {
                         ctx.logError(e, 'app-menu: could not open a recent file');
                     }
@@ -801,9 +852,12 @@ export function enable(ctx) {
             next();
         };
         ctx.connect(search, 'search-changed', fillGrid);
+        // search-changed lags the text by GTK's search delay. Enter fills the
+        // grid now and launches its first cell, so it launches what is shown.
         ctx.connect(search, 'activate', () => {
-            const q = search.get_text().trim();
-            const first = q ? rankMatches(apps, q, 1)[0] : null;
+            if (!search.get_text().trim()) return;
+            fillGrid();
+            const first = gridShown[0];
             if (first) launch(first, pop);
         });
 
@@ -818,12 +872,15 @@ export function enable(ctx) {
             },
             onClosed: () => {
                 stopRecent();
+                gridShown = [];
                 clear(grid);
                 clear(recent);
             },
         };
     };
 
+    // The search field's popover (search: true), which shares the app inventory.
+    let searchPop = null;
     const panel = style === 'tiles' ? buildTiles() : style === 'centered' ? buildCentered() : buildKickoff();
     pop.set_child(panel.child);
     // The cells hold icon textures; dropping them while the menu is closed keeps
@@ -831,7 +888,8 @@ export function enable(ctx) {
     // The inventory goes too: the next open scans again.
     ctx.connect(pop, 'closed', () => {
         panel.onClosed();
-        apps = [];
+        // The search popover shares the inventory; keep it while that one is open.
+        if (!searchPop?.get_visible()) apps = [];
     });
 
     // "centered": point the popover at the middle of the bar's screen instead of
@@ -897,6 +955,7 @@ export function enable(ctx) {
         field.update_property([Gtk.AccessibleProperty.LABEL], ['Search apps']);
 
         const spop = new Gtk.Popover({ has_arrow: false });
+        searchPop = spop;
         spop.add_css_class('theshell-menu');
         spop.add_css_class('start-search');
         spop.set_parent(field);
@@ -929,16 +988,21 @@ export function enable(ctx) {
             empty.set_visible(!shown.length);
         };
         ctx.connect(entry, 'search-changed', fill);
+        // search-changed lags the text by GTK's search delay. Enter fills the
+        // results now and launches the first row, so it launches what is shown.
         ctx.connect(entry, 'activate', () => {
-            const first = rankMatches(apps, entry.get_text(), 1)[0];
+            fill();
+            const first = results.get_row_at_index(0)?._app;
             if (first) launch(first, spop);
         });
+        // Escape in the field.
+        ctx.connect(entry, 'stop-search', () => spop.popdown());
         ctx.connect(results, 'row-activated', (_l, row) => {
             if (row?._app) launch(row._app, spop);
         });
         ctx.connect(spop, 'closed', () => {
             clear(results);
-            apps = [];
+            if (!pop.get_visible()) apps = [];
         });
         ctx.connect(field, 'clicked', () => {
             if (spop.get_visible()) {
