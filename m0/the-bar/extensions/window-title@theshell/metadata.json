@@ -1,7 +1,7 @@
 {
   "uuid": "window-title@theshell",
   "name": "Window Title",
-  "description": "The focused window's app icon and title in the bar, the Unity panel look. Click to open the overview, or set menu to open the focused app's menu (New Window, Minimize, Quit and more).",
+  "description": "Shows the focused window's icon and title, or just the app name. Click to open the overview or the focused app's menu.",
   "version": "1",
   "position": "start",
   "order": 5,

@@ -502,7 +502,7 @@ export function enable(ctx) {
         const listScroll = new Gtk.ScrolledWindow({ vexpand: true });
         listScroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
         listScroll.set_child(list);
-        const noApps = new Gtk.Label({ label: 'No applications', margin_top: 24, visible: false, vexpand: true, valign: Gtk.Align.START });
+        const noApps = new Gtk.Label({ label: 'No apps', margin_top: 24, visible: false, vexpand: true, valign: Gtk.Align.START });
         noApps.add_css_class('dim-label');
         listCol.append(noApps);
         listCol.append(listScroll);
@@ -650,7 +650,7 @@ export function enable(ctx) {
         grid.set_size_request(-1, 190);
         v.append(grid);
 
-        const recentHead = new Gtk.Label({ label: 'Recommended', xalign: 0 });
+        const recentHead = new Gtk.Label({ label: 'Recent files', xalign: 0 });
         recentHead.add_css_class('start-heading');
         v.append(recentHead);
         const recent = new Gtk.FlowBox({
@@ -701,7 +701,7 @@ export function enable(ctx) {
             const shown = q ? rankMatches(apps, q, 18) : favoriteApps().slice(0, 18);
             for (const a of shown) grid.append(cell(a));
             if (!shown.length) {
-                const empty = new Gtk.Label({ label: q ? 'No applications' : 'Nothing pinned', margin_top: 24 });
+                const empty = new Gtk.Label({ label: q ? 'No apps' : 'No pinned apps', margin_top: 24 });
                 empty.add_css_class('dim-label');
                 grid.append(empty);
             }
@@ -893,7 +893,7 @@ export function enable(ctx) {
         sv.append(entry);
         const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE });
         sv.append(results);
-        const empty = new Gtk.Label({ label: 'Type to search your apps', margin_top: 12, margin_bottom: 12 });
+        const empty = new Gtk.Label({ label: 'Type to search apps', margin_top: 12, margin_bottom: 12 });
         empty.add_css_class('dim-label');
         sv.append(empty);
         spop.set_child(sv);
@@ -912,7 +912,7 @@ export function enable(ctx) {
                 results.append(row);
             }
             results.set_visible(shown.length > 0);
-            empty.set_label(q ? 'No applications' : 'Type to search your apps');
+            empty.set_label(q ? 'No apps' : 'Type to search apps');
             empty.set_visible(!shown.length);
         };
         ctx.connect(entry, 'search-changed', fill);

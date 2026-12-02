@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Continuous",
-  "description": "One dark, flat taskbar along the bottom of the screen. From the left: the start menu with your apps listed A to Z and pinned tiles beside them, a search field, then pinned and running apps with a line under each open one. Tray, quick settings, a two-line clock and notifications sit on the right.",
+  "description": "Dark bottom taskbar with a start button, search field, and pinned and open apps on the left. The start menu shows an A to Z app list beside pinned tiles. Tray, quick settings, a two-line clock, and notifications are on the right.",
   "config": {
     "version": 1,
     "bars": [

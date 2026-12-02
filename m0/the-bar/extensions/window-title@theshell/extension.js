@@ -209,24 +209,24 @@ export function enable(ctx) {
 
     let menu = null;
     const menuEntries = (w) => {
-        const name = appName(w.appId) || 'App';
+        const name = appName(w.appId) || 'app';
         const siblings = w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }];
         const maximized = w.states.includes('maximized');
         const fullscreen = w.states.includes('fullscreen');
         const info = w.appId ? desktopAppInfo(w.appId) : null;
         const out = [];
         if (info) {
-            out.push(['New Window', () => {
+            out.push(['New window', () => {
                 try { ctx.launchApp(info); } catch (e) { ctx.logError(e, 'window-title: New Window failed'); }
             }]);
             out.push(null);
         }
         out.push(['Minimize', () => setState(w.id, 'minimized', true)]);
         out.push([`Hide ${name}`, () => { for (const x of siblings) setState(x.id, 'minimized', true); }]);
-        out.push([maximized ? 'Restore Size' : 'Maximize', () => setState(w.id, 'maximized', !maximized)]);
-        out.push([fullscreen ? 'Leave Full Screen' : 'Full Screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
+        out.push([maximized ? 'Restore size' : 'Maximize', () => setState(w.id, 'maximized', !maximized)]);
+        out.push([fullscreen ? 'Leave full screen' : 'Full screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
         out.push(null);
-        out.push(['Close Window', () => closeWin(w.id)]);
+        out.push(['Close window', () => closeWin(w.id)]);
         out.push([siblings.length > 1 ? `Quit ${name} (${siblings.length} windows)` : `Quit ${name}`,
             () => { for (const x of siblings) closeWin(x.id); }]);
         return out;

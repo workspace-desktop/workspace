@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Eleven",
-  "description": "A translucent taskbar along the bottom with the start button and your pinned and running apps in the middle, a short pill under each open one. The start menu opens above the middle of the screen with search, pinned apps and recent files. Tray, quick settings and a two-line clock sit on the right.",
+  "description": "Translucent bottom taskbar with the start button, pinned apps, and open apps in the center. The start menu opens above the center with search, pinned apps, and recent files. Tray, quick settings, a two-line clock, and notifications are on the right.",
   "config": {
     "version": 1,
     "bars": [

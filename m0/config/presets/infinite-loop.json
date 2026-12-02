@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "Infinite Loop",
-  "description": "A thin, translucent menu bar at the top: the app grid button, the focused app's name with a small menu for that app, then tray, quick settings and the clock. A floating dock at the bottom holds pinned and running apps with a dot under each open one, and icons grow as the pointer passes over them.",
+  "description": "Thin translucent top menu bar with the app grid button and active app menu on the left, and tray, quick settings, clock, and notifications on the right. A floating bottom dock holds pinned and open apps, with icons that grow on hover.",
   "config": {
     "version": 1,
     "bars": [

@@ -1,7 +1,7 @@
 {
   "uuid": "app-menu@theshell",
   "name": "Application Launcher",
-  "description": "A start menu in one of three styles: Kickoff (category sidebar and app grid), tiles (apps A to Z beside pinned tiles), or centered (search, pinned apps and recent files). Can add a search field next to its button.",
+  "description": "Start menu with app search, power actions, and three layouts: categories, an A to Z list with pinned tiles, or a centered menu with recent files. Can also add a search field next to the button.",
   "version": "1",
   "position": "start",
   "order": 0,
