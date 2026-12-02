@@ -707,7 +707,7 @@ function buildHeader(ctx, life) {
         const badge = new Gtk.Image({ icon_name: 'system-shutdown-symbolic', pixel_size: 16 });
         badge.add_css_class('qs-power-badge');
         head.append(badge);
-        const title = new Gtk.Label({ label: 'Power Off', xalign: 0 });
+        const title = new Gtk.Label({ label: 'Power', xalign: 0 });
         title.add_css_class('qs-power-title');
         head.append(title);
         mbox.append(head);
@@ -782,9 +782,9 @@ function buildHeader(ctx, life) {
     };
     addAction('Suspend', 'Suspend', false, '');
     addAction('Restart…', 'Reboot', true, 'Restart the computer.');
-    addAction('Power Off…', 'PowerOff', true, 'Shut the computer down.');
+    addAction('Power off…', 'PowerOff', true, 'Shut down the computer.');
     mbox.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
-    addAction('Log Out…', 'exit', true, 'Log out of the Workspace session and return to the login screen.');
+    addAction('Log out…', 'exit', true, 'End your session and return to the login screen.');
 
     menu.set_child(mbox);
     ctx.connect(power, 'clicked', () => menu.popup());
@@ -1463,8 +1463,8 @@ function buildToggleGrid(ctx, life) {
                             applying = false;
                             b.set_sensitive(true);
                             b.set_tooltip_text(on
-                                ? 'Tiling on this workspace is turned on. Click to turn off.'
-                                : 'Tiling on this workspace is turned off. Click to turn on.');
+                                ? 'Tiling is on for this workspace. Click to turn off.'
+                                : 'Tiling is off for this workspace. Click to turn on.');
                             b._activeWs = active;
                             const cur = layouts[active] || 'floating';
                             for (const [m, r] of modeRows) r.check.set_visible(m === cur);
@@ -1557,7 +1557,7 @@ function buildToggleGrid(ctx, life) {
                     });
                     detail.append(rowBtn);
                 }
-                const settings = new Gtk.Button({ label: 'Network Settings…' });
+                const settings = new Gtk.Button({ label: 'Network settings…' });
                 settings.add_css_class('flat');
                 settings.add_css_class('qs-sub-row');
                 ctx.connect(settings, 'clicked', () => openSettingsPage(ctx, 'network'));
@@ -1579,7 +1579,7 @@ function buildToggleGrid(ctx, life) {
         const src = Gio.SettingsSchemaSource.get_default();
         if (src && src.lookup('org.gnome.desktop.interface', true)) {
             const st = Gio.Settings.new('org.gnome.desktop.interface');
-            const { w, b } = pill('weather-clear-night-symbolic', 'Dark Style');
+            const { w, b } = pill('weather-clear-night-symbolic', 'Dark style');
             const sync = () => b.set_active(st.get_string('color-scheme') === 'prefer-dark');
             sync();
             ctx.connect(b, 'toggled', () => {
@@ -1596,7 +1596,7 @@ function buildToggleGrid(ctx, life) {
         const src = Gio.SettingsSchemaSource.get_default();
         if (src && src.lookup('org.gnome.settings-daemon.plugins.color', true)) {
             const st = Gio.Settings.new('org.gnome.settings-daemon.plugins.color');
-            const { w, b } = pill('night-light-symbolic', 'Night Light');
+            const { w, b } = pill('night-light-symbolic', 'Night light');
             const sync = () => b.set_active(st.get_boolean('night-light-enabled'));
             sync();
             ctx.connect(b, 'toggled', () => {
@@ -1617,7 +1617,7 @@ function buildToggleGrid(ctx, life) {
   <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
   <signal name="Changed"/>
 </interface></node>`);
-        const { w, b } = pill('notifications-disabled-symbolic', 'Do Not Disturb');
+        const { w, b } = pill('notifications-disabled-symbolic', 'Do not disturb');
         b.set_sensitive(false); // until the daemon answers — a click before the
         // handler exists would flip the visual with nothing behind it
         let applying = false;
@@ -1683,7 +1683,7 @@ function buildToggleGrid(ctx, life) {
                     none.add_css_class('qs-sub-dim');
                     detail.append(none);
                 }
-                const settings = new Gtk.Button({ label: 'Bluetooth Settings…' });
+                const settings = new Gtk.Button({ label: 'Bluetooth settings…' });
                 settings.add_css_class('flat');
                 settings.add_css_class('qs-sub-row');
                 ctx.connect(settings, 'clicked', () => openSettingsPage(ctx, 'bluetooth'));
@@ -1718,7 +1718,7 @@ function buildToggleGrid(ctx, life) {
     hasExe(ctx, life, 'powerprofilesctl', (ok) => {
         if (!ok || !life.alive()) return;
         const detail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
-        const { w, b, sub, rev, syncChecked } = pill('power-profile-balanced-symbolic', 'Power Mode', detail);
+        const { w, b, sub, rev, syncChecked } = pill('power-profile-balanced-symbolic', 'Power mode', detail);
         b.set_sensitive(false);
         let order = ['balanced'];
         const rebuildDetail = (current) => {
@@ -2151,7 +2151,7 @@ export function enable(ctx) {
         btn.set_child(strip);
         camIcon.set_tooltip_text('Camera or screen capture in use');
         micIcon.set_tooltip_text('Microphone in use');
-        dndIcon.set_tooltip_text('Do Not Disturb');
+        dndIcon.set_tooltip_text('Do not disturb');
 
         const wifiStrengthIcon = (signal) => {
             if (signal > 80) return 'network-wireless-signal-excellent-symbolic';

@@ -1,7 +1,7 @@
 {
   "uuid": "tray@theshell",
   "name": "System tray",
-  "description": "StatusNotifierItem / AppIndicator tray: app icons with real menus.",
+  "description": "System tray icons and menus for background apps.",
   "version": "1",
   "position": "end",
   "order": 90,

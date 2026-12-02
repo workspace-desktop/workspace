@@ -116,14 +116,14 @@ export function enable(ctx) {
                     } else {
                         ui.label.set_label(GLib.path_get_basename(path).split('.')[0]);
                         ui.label.add_css_class('dim-label');
-                        ui.button.set_tooltip_text((stderr || 'script failed').trim().slice(0, 200));
+                        ui.button.set_tooltip_text((stderr || 'Script failed').trim().slice(0, 200));
                         ui.menu = [];
                     }
                 } catch (e) { /* teardown race: ignore */ }
             });
         } catch (e) {
             ui.running = false;
-            ui.label.set_label('script?');
+            ui.label.set_label('Script error');
             ui.label.add_css_class('dim-label');
             ui.button.set_tooltip_text(`${e.message}`);
         }
@@ -225,7 +225,7 @@ export function enable(ctx) {
     };
 
     // Empty state: a subtle chip so the widget is discoverable after placing it.
-    const placeholder = new Gtk.Label({ label: '⌁ scripts' });
+    const placeholder = new Gtk.Label({ label: 'Scripts' });
     placeholder.add_css_class('dim-label');
     box.append(placeholder);
 
@@ -236,14 +236,14 @@ export function enable(ctx) {
         widget: box,
         contextMenu: () => [
             {
-                label: 'Open Scripts Folder',
+                label: 'Open scripts folder',
                 activate: () => {
                     try {
                         ctx.openUri(GLib.filename_to_uri(scriptsDir, null));
                     } catch (e) { ctx.logError(e, 'script-widget: open folder failed'); }
                 },
             },
-            { label: 'Refresh All', activate: () => { for (const [p, ui] of items) runScript(p, ui); } },
+            { label: 'Refresh all', activate: () => { for (const [p, ui] of items) runScript(p, ui); } },
         ],
     };
 }

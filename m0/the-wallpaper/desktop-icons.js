@@ -240,8 +240,8 @@ function makeTile(entry, { onTrash }) {
                 b.connect('clicked', () => { p.popdown(); cb(); });
                 list.append(b);
             };
-            item(entry.isDir ? 'Open Folder' : 'Open', () => launchEntry(entry));
-            item('Move to Trash', () => {
+            item(entry.isDir ? 'Open folder' : 'Open', () => launchEntry(entry));
+            item('Move to trash', () => {
                 try {
                     Gio.File.new_for_path(entry.path).trash(null);
                 } catch (e) {

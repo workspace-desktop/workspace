@@ -488,7 +488,7 @@ app.connect('activate', () => {
                             padding: 2px 14px; box-shadow: none; }
         entry.grid-search image { color: #aab0bb; }
         entry.grid-search placeholder { color: #9aa0ab; }
-        /* The grid floats over a dark overlay — its chrome must read dark too, not
+        /* The grid floats over a dark overlay, so its chrome must read dark too, not
            stock light theme buttons. Translucent pills, accent for the active sort. */
         .sort-bar button { min-height: 24px; padding: 2px 16px; border-radius: 999px;
                            border: none; box-shadow: none; background: rgba(255, 255, 255, 0.08);
@@ -914,7 +914,7 @@ app.connect('activate', () => {
             };
             if (isFolder) {
                 item('Open', () => openFolderView(fid));
-                item('Dissolve folder', () => {
+                item('Ungroup folder', () => {
                     delete layout.folders[fid];
                     layout.order = layout.order.filter((t) => t !== token);
                     saveLayout(layout);
@@ -933,7 +933,7 @@ app.connect('activate', () => {
                         }
                     });
                 } else {
-                    item('New folder with this', () => {
+                    item('Create folder', () => {
                         makeFolder([token], a.name.split(' ')[0]);
                         rebuild();
                     });
@@ -1019,7 +1019,7 @@ app.connect('activate', () => {
         for (let c = sortBar.get_first_child(); c; c = sortBar.get_first_child()) sortBar.remove(c);
         for (const [label, mode] of [
             ['Custom', 'custom'],
-            ['A–Z', 'alpha'],
+            ['A to Z', 'alpha'],
             ['Newest', 'newest'],
             ['Oldest', 'oldest'],
         ]) {

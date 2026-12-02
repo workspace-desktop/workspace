@@ -1,7 +1,7 @@
 {
   "uuid": "system-control@theshell",
   "name": "System Control",
-  "description": "A GNOME-quick-settings-style panel: brightness, volume, network, media, and a shutdown button. Each control appears only when its subsystem is available.",
+  "description": "Quick settings for brightness, volume, network, media, and power. Controls appear only when available on this machine.",
   "version": "1",
   "position": "end",
   "order": 50,

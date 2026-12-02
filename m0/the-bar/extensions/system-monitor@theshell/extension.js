@@ -167,7 +167,7 @@ export function enable(ctx) {
         if (shown.mem) parts.push(`▣ ${last.mem}%`);
         if (shown.net) parts.push(`↓${rate(last.down)} ↑${rate(last.up)}`);
         if (shown.temp && last.temp) parts.push(`${Math.round(last.temp)}°`);
-        label.set_label(parts.join('  ') || 'sysmon');
+        label.set_label(parts.join('  ') || 'Monitor');
     };
     const readTemp = () => {
         hottest((t) => {
@@ -197,7 +197,7 @@ export function enable(ctx) {
         const row = (t) => v.append(new Gtk.Label({ label: t, xalign: 0 }));
         row(`CPU: ${last.cpu}%`);
         row(`Memory: ${last.mem}%`);
-        row(`Network: ↓${rate(last.down)}/s  ↑${rate(last.up)}/s`);
+        row(`Network: down ${rate(last.down)}/s, up ${rate(last.up)}/s`);
         if (shown.temp && last.temp) row(`Hottest sensor: ${Math.round(last.temp)}°C`);
         popover.set_child(v);
         popover.popup();
@@ -219,9 +219,9 @@ export function enable(ctx) {
         widget: button,
         contextMenu: () => [
             toggle('cpu', 'CPU'),
-            toggle('mem', 'Memory'),
-            toggle('net', 'Network'),
-            toggle('temp', 'Temperature'),
+            toggle('mem', 'memory'),
+            toggle('net', 'network'),
+            toggle('temp', 'temperature'),
         ],
     };
 }
