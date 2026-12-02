@@ -121,6 +121,13 @@ impl Mixed {
         space.map_element(dialog.clone(), loc, false);
     }
 
+    /// Whether `window` has drawn a buffer with a real size yet. Centring a window
+    /// before that uses a 0x0 size.
+    pub(super) fn has_size(window: &Window) -> bool {
+        let size = window.geometry().size;
+        size.w > 0 && size.h > 0
+    }
+
     /// Whether a freshly mapped `window` should float rather than tile: it has a
     /// parent (a dialog/file-picker), or it advertises a fixed size (min == max,
     /// both set) so it can never be resized into a tile.
@@ -326,8 +333,11 @@ impl Layout for Mixed {
             return false;
         };
         // One-shot: consume the pending-centre flag and centre once. Removing it here
-        // means later commits (and user drags) leave the dialog where it sits.
-        if !self.needs_recenter.remove(&id) {
+        // means later commits (and user drags) leave the dialog where it sits. A
+        // dialog's first commit carries no buffer yet, so it has no size; centring
+        // then would put its corner on the parent's centre. Keep the flag until the
+        // commit that gives it a size.
+        if !Self::has_size(window) || !self.needs_recenter.remove(&id) {
             return false;
         }
         Self::center_over_parent(space, area, window);

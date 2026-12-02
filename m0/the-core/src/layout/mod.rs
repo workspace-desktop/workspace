@@ -842,7 +842,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
-        None => Box::new(floating::Floating),
+        None => Box::new(floating::Floating::default()),
     }
 }
 
