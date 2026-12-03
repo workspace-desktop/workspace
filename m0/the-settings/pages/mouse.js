@@ -125,11 +125,13 @@ function build(ctx) {
     };
 
     let pendingRebuild = 0;
+    let reads = 0; // only the newest read may redraw the page
     // The Core answers ReloadInput before it has applied the settings, so a read
     // straight after it can still report the old ones.
     const RELOAD_SETTLE_MS = 150;
     const rebuildSoon = () => {
         if (destroyed) return;
+        reads += 1; // a read still under way asked before this change
         // Counted from the latest change, or an earlier wait would end too soon for it.
         if (pendingRebuild) GLib.source_remove(pendingRebuild);
         pendingRebuild = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RELOAD_SETTLE_MS, () => {
@@ -144,8 +146,9 @@ function build(ctx) {
     // and after a failed save.
     const refresh = async () => {
         cfg = inputConfig();
+        const read = ++reads;
         const reported = await inputState();
-        if (destroyed) return;
+        if (destroyed || read !== reads) return;
         if (reported) live = reported;
         rebuild();
     };
