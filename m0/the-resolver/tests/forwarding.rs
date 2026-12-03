@@ -242,6 +242,69 @@ async fn every_strategy_resolves() {
     }
 }
 
+/// Like `a_truncated_udp_answer_is_retried_over_tcp`, but `race` asks two such
+/// upstreams at once, so both truncated answers arrive for the same lookup.
+#[tokio::test]
+async fn a_race_retries_truncated_answers_over_tcp() {
+    let mut addrs = Vec::new();
+    for ip in ["127.0.0.2:0", "127.0.0.3:0"] {
+        let (real_addr, real) = upstream().await;
+        tokio::spawn(async move {
+            let mut s = real;
+            let _ = s.block_until_done().await;
+        });
+        let truncating = UdpSocket::bind(ip).await.unwrap();
+        let addr = truncating.local_addr().unwrap();
+        let tcp_listener = TcpListener::bind(addr).await.unwrap();
+        addrs.push(addr);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = tcp_listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let Ok(mut real) = tokio::net::TcpStream::connect(real_addr).await else { return };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut real).await;
+                });
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((len, from)) = truncating.recv_from(&mut buf).await else { return };
+                let Ok(query) = hickory_proto::op::Message::from_vec(&buf[..len]) else { continue };
+                let mut reply = hickory_proto::op::Message::new(
+                    query.metadata.id,
+                    hickory_proto::op::MessageType::Response,
+                    query.metadata.op_code,
+                );
+                reply.metadata.truncation = true;
+                reply.metadata.recursion_desired = query.metadata.recursion_desired;
+                for q in query.queries.iter() {
+                    reply.add_query(q.clone());
+                }
+                let _ = truncating.send_to(&reply.to_vec().unwrap(), from).await;
+            }
+        });
+    }
+    let listen = free_port().await;
+    let config = the_resolver::config::Config::parse(&format!(
+        r#"{{"listen":["{listen}"],"strategy":"race","servers":[
+            {{"address":"{}","port":{},"protocol":"udp"}},{{"address":"{}","port":{},"protocol":"udp"}}]}}"#,
+        addrs[0].ip(), addrs[0].port(), addrs[1].ip(), addrs[1].port()
+    ))
+    .unwrap();
+    let handler = the_resolver::handler::Reloadable::new(
+        the_resolver::handler::build_catalog(&config).unwrap(),
+    );
+    let mut server = the_resolver::server::serve(&config, handler).await.unwrap();
+    tokio::spawn(async move {
+        let _ = server.block_until_done().await;
+    });
+    let answers = ask(listen, Protocol::Udp)
+        .await
+        .unwrap_or_else(|e| panic!("a race lost a truncated answer: {e}"));
+    assert_eq!(answers, vec![ANSWER]);
+}
+
 /// An upstream whose UDP side only ever answers "truncated, ask over TCP" and
 /// whose TCP side on the same port is the real zone. A plain upstream has to
 /// follow the truncation to TCP, or every answer too big for a datagram fails.
