@@ -71,10 +71,11 @@ node m0/the-bar/tests/winlist.test.js
 dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
 dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
+dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
 ```
 
-The last four are not in `.github/workflows/ci.yml` yet. `taskbar.test.gjs` and
-`load-race.test.gjs` need `gtk4-broadwayd`, which comes from the `libgtk-4-bin`
+The last five are not in `.github/workflows/ci.yml` yet. `taskbar.test.gjs`,
+`load-race.test.gjs` and `mouse-reset.test.gjs` need `gtk4-broadwayd`, which comes from the `libgtk-4-bin`
 package, and the CI image does not install it yet. Adding them takes three edits
 to ci.yml: add `libgtk-4-bin` to the `apt-get install` list of the JavaScript job,
 then
@@ -89,13 +90,15 @@ under "Pure logic under node", and
           dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
           dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
           dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
+          dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
 ```
 
 under "GJS modules on a private bus". `taskbar.test.gjs` runs the taskbar and the
 pinned dock on a private headless display (`gtk4-broadwayd`) against a fake Core.
 `load-race.test.gjs` runs two overlapping loads of one extension in a real
-extension host on the same kind of display. Both start `gtk4-broadwayd` with
-`--unixsocket`, so it opens no TCP port. Without `gtk4-broadwayd` they print
+extension host on the same kind of display. `mouse-reset.test.gjs` resets the Mouse &
+touchpad page there while a hardware read is under way. All three start
+`gtk4-broadwayd` with `--unixsocket`, so it opens no TCP port. Without `gtk4-broadwayd` they print
 `SKIP:` and exit 77, so in CI a missing package fails the step instead of passing it.
 
 The notification authorization/daemon wrappers create private buses; the daemon
