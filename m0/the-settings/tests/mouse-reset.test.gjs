@@ -73,6 +73,8 @@ async function runChild() {
     // the reset (on), every later one at once with the value after it (off).
     const LATE_MS = 900;
     const reads = [];
+    const held = []; // answers the test lets go by hand, once it has set holding
+    let holding = false;
     let lastReload = 0;
     const state = (natural) => JSON.stringify({
         mouse: { present: true, naturalScroll: false, scrollSpeed: 1, buttons: {} },
@@ -84,6 +86,10 @@ async function runChild() {
         GetInputStateAsync(_params, invocation) {
             const first = reads.length === 0;
             reads.push(now());
+            if (holding) {
+                held.push(() => invocation.return_value(new GLib.Variant('(s)', [state(first)])));
+                return;
+            }
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, first ? LATE_MS : 1, () => {
                 invocation.return_value(new GLib.Variant('(s)', [state(first)]));
                 return GLib.SOURCE_REMOVE;
@@ -100,7 +106,10 @@ async function runChild() {
     const { default: page } = await import('../pages/mouse.js');
     const teardowns = [];
     const win = new Gtk.Window();
-    win.set_child(page.build({ getWindow: () => win, oops: (m) => { throw new Error(m); }, onTeardown: (fn) => teardowns.push(fn) }));
+    const openPage = () => win.set_child(page.build({
+        getWindow: () => win, oops: (m) => { throw new Error(m); }, onTeardown: (fn) => teardowns.push(fn),
+    }));
+    openPage();
     win.present();
 
     const all = (w, f, out = []) => {
@@ -132,6 +141,27 @@ async function runChild() {
 
     await wait(Math.max(0, LATE_MS + 300 - (now() - opened)));
     assert(!natural().get_active(), 'the late first answer must not bring back the old value');
+
+    for (const fn of teardowns.splice(0)) fn();
+
+    // A first answer that arrives during the reset must not enable the controls early.
+    GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
+        JSON.stringify({ bars: [], input: { touchpad: { naturalScroll: true } } }));
+    reads.length = 0;
+    holding = true;
+    openPage();
+    const until = async (ok, what) => {
+        for (let i = 0; i < 100 && !ok(); i++) await wait(20);
+        assert(ok(), what);
+    };
+    await until(() => held.length === 1, 'the page reads the hardware when it opens');
+    reset();
+    held.shift()();
+    await until(() => held.length === 1, 'the reset reads the hardware again');
+    assert(!natural().is_sensitive(), 'the controls stay disabled until the reset has its own answer');
+    held.shift()();
+    await until(() => natural().is_sensitive(), 'the controls come back after the reset');
+    assert(!natural().get_active(), 'and show the hardware: off');
 
     for (const fn of teardowns) fn();
     print('mouse-reset.test.gjs: all assertions passed');
