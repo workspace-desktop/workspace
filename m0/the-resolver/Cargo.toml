@@ -30,14 +30,14 @@ path = "src/bin/ctl.rs"
 #
 # `*-ring` rather than `*-aws-lc-rs`: ring builds without cmake/nasm, which
 # keeps the from-source path on the distro matrix (Leap, Tumbleweed) simple.
-hickory-resolver = { version = "0.26.1", default-features = false, features = [
+hickory-resolver = { version = "0.26.4", default-features = false, features = [
     "tokio",
     "tls-ring",       # DNS-over-TLS
     "https-ring",     # DNS-over-HTTPS
     "webpki-roots",   # a trust anchor set that does not depend on the host store
 ] }
-hickory-server = { version = "0.26.1", default-features = false, features = ["resolver"] }
-hickory-proto = { version = "0.26.1", default-features = false }
+hickory-server = { version = "0.26.4", default-features = false, features = ["resolver"] }
+hickory-proto = { version = "0.26.4", default-features = false }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
