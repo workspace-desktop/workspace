@@ -191,6 +191,7 @@ function build(ctx) {
 
     function rebuild() {
         clear();
+        content.set_sensitive(true);
 
         content.append(group('Mouse', [
             speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
@@ -249,6 +250,8 @@ function build(ctx) {
             if (!clearInputOptions(['mouse', 'touchpad'])) {
                 ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
             }
+            // An edit made before the redraw would be dropped with its slider.
+            content.set_sensitive(false);
             rebuildSoon();
         });
         content.append(group(null, [resetRow]));
