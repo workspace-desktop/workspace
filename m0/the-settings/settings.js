@@ -471,4 +471,7 @@ app.connect('activate', () => {
     win.present();
 });
 
-app.run(['the-settings', ...ARGV]);
+// runAsync, not run: displays.js has a top-level await, so this module runs inside
+// a promise job. A blocking run() there keeps every later promise from continuing,
+// and the pages wait forever for answers they already have.
+await app.runAsync(['the-settings', ...ARGV]);
