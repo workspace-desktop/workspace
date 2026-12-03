@@ -243,6 +243,8 @@ function build(ctx) {
             }),
         ]));
         resetRow = buttonRow('Reset to hardware defaults', customizedText(), 'Reset', () => {
+            // A slider save still waiting for its debounce would undo the reset.
+            for (const cancel of cancels) cancel();
             // Only the two pointer classes: this page doesn't own key repeat.
             if (!clearInputOptions(['mouse', 'touchpad'])) {
                 ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
