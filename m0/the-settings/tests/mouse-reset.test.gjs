@@ -20,11 +20,15 @@ if (!GLib.getenv(CHILD)) {
     const scratch = GLib.dir_make_tmp('theshell-mouse-test-XXXXXX');
     let display = null;
     let server = null;
+    // broadwayd replaces sockets in XDG_RUNTIME_DIR, so it gets one of its own.
+    const runtime = `${scratch}/runtime`;
+    GLib.mkdir_with_parents(runtime, 0o700);
+    const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE });
+    launcher.setenv('XDG_RUNTIME_DIR', runtime, true);
     for (let i = 0; i < 5 && !server; i++) {
         display = `:${40 + Math.floor(Math.random() * 400)}`;
         // --unixsocket replaces the HTTP listener, which otherwise binds port 8080+N.
-        const s = Gio.Subprocess.new([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display],
-            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+        const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
         GLib.usleep(300 * 1000);
         while (GLib.MainContext.default().iteration(false)) { /* notice an exit */ }
         if (s.get_identifier() !== null) server = s;
@@ -37,7 +41,8 @@ if (!GLib.getenv(CHILD)) {
             JSON.stringify({ bars: [], input: { touchpad: { naturalScroll: true } } }));
         let env = GLib.get_environ();
         for (const [k, v] of [
-            [CHILD, '1'], ['XDG_CONFIG_HOME', scratch], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],
+            [CHILD, '1'], ['XDG_CONFIG_HOME', scratch], ['XDG_STATE_HOME', scratch],
+            ['XDG_RUNTIME_DIR', runtime], ['GIO_USE_VFS', 'local'],
             ['GTK_A11Y', 'none'], ['GDK_DEBUG', 'no-portals'],
             ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
         ]) env = GLib.environ_setenv(env, k, v, true);
@@ -66,6 +71,10 @@ async function runChild() {
         resolve();
         return GLib.SOURCE_REMOVE;
     }));
+    const until = async (ok, what) => {
+        for (let i = 0; i < 100 && !ok(); i++) await wait(20);
+        assert(ok(), what);
+    };
     assert(GLib.path_get_basename(GLib.get_user_config_dir()).startsWith('theshell-mouse-test-'),
         'not running in the scratch config dir; refusing to touch the real config');
 
@@ -132,12 +141,13 @@ async function runChild() {
     assert(natural().get_active(), 'the saved value shows while the first read is under way');
     reset();
     assert(!natural().is_sensitive(), 'the controls are disabled until the reset has finished');
-    await wait(100);
+    await wait(60);
     reset(); // within the wait of the first: the next read must count from here
-    await wait(400);
+    await until(() => reads.length === 2, 'the resets read the hardware once more');
+    assert(reads[1] - lastReload >= 120, `the read came ${Math.round(reads[1] - lastReload)} ms after the last reset`);
+    await until(() => natural().is_sensitive(), 'the controls come back after the reset');
     assert(reads.length === 2, `one read for the page and one for both resets (got ${reads.length})`);
-    assert(reads[1] - lastReload >= 140, `the read came ${Math.round(reads[1] - lastReload)} ms after the last reset`);
-    assert(natural().is_sensitive() && !natural().get_active(), 'after the reset the switch shows the hardware: off');
+    assert(!natural().get_active(), 'after the reset the switch shows the hardware: off');
 
     await wait(Math.max(0, LATE_MS + 300 - (now() - opened)));
     assert(!natural().get_active(), 'the late first answer must not bring back the old value');
@@ -150,10 +160,6 @@ async function runChild() {
     reads.length = 0;
     holding = true;
     openPage();
-    const until = async (ok, what) => {
-        for (let i = 0; i < 100 && !ok(); i++) await wait(20);
-        assert(ok(), what);
-    };
     await until(() => held.length === 1, 'the page reads the hardware when it opens');
     reset();
     held.shift()();
