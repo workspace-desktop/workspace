@@ -9,32 +9,130 @@
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::config::ProtocolConfig;
+use hickory_server::net::NetError;
 use hickory_server::proto::op::{Header, HeaderCounts, Metadata, ResponseCode};
-use hickory_server::proto::rr::{LowerName, Name};
+use hickory_server::proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_server::net::runtime::Time;
-use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandler, ResponseInfo};
 use hickory_server::store::forwarder::{ForwardConfig, ForwardZoneHandler};
 use hickory_server::net::runtime::TokioRuntimeProvider;
 use hickory_server::net::xfer::Protocol;
-use hickory_server::zone_handler::{Catalog, MessageResponseBuilder};
+use hickory_server::zone_handler::{
+    AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupError, LookupOptions,
+    MessageResponseBuilder, ZoneHandler, ZoneType,
+};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
 
 /// Build the forwarding catalog for a config: one handler, rooted at `.`, so
-/// every query goes upstream.
+/// every query goes upstream. A `race` gets a second one behind it, see
+/// [`TruncatedRace`].
 pub fn build_catalog(config: &Config) -> Result<Catalog, String> {
-    let forward = ForwardConfig {
-        name_servers: config.name_servers(),
-        options: Some(config.resolver_opts()),
+    let build = |forward| {
+        ForwardZoneHandler::builder_with_config(forward, TokioRuntimeProvider::default())
+            .build()
+            .map_err(|e| format!("could not build the forwarder: {e}"))
     };
-    let handler = ForwardZoneHandler::builder_with_config(forward, TokioRuntimeProvider::default())
-        .build()
-        .map_err(|e| format!("could not build the forwarder: {e}"))?;
+    let name_servers = config.name_servers();
+    let options = config.resolver_opts();
+    let mut handlers: Vec<Arc<dyn ZoneHandler>> = vec![Arc::new(build(ForwardConfig {
+        name_servers: name_servers.clone(),
+        options: Some(options.clone()),
+    })?)];
+
+    if options.num_concurrent_reqs > 1 {
+        let mut over_tcp = name_servers;
+        for server in &mut over_tcp {
+            server.connections.retain(|c| c.protocol != ProtocolConfig::Udp);
+        }
+        over_tcp.retain(|server| !server.connections.is_empty());
+        if !over_tcp.is_empty() {
+            let mut options = options;
+            // These answers are the big ones, and `cacheSize` is capped so that one
+            // cache of them fits the service's memory limit. A second would not.
+            options.cache_size = 0;
+            handlers.push(Arc::new(TruncatedRace(build(ForwardConfig {
+                name_servers: over_tcp,
+                options: Some(options),
+            })?)));
+        }
+    }
 
     let mut catalog = Catalog::new();
-    catalog.upsert(LowerName::from(Name::root()), vec![Arc::new(handler)]);
+    catalog.upsert(LowerName::from(Name::root()), handlers);
     Ok(catalog)
+}
+
+/// Asks again over TCP when a `race` ends in a truncated answer.
+///
+/// hickory 0.26.2 and later retry over TCP after the first truncated answer of a
+/// lookup and give up on the second. A race gets both from the same round, so a
+/// name with a big answer failed whenever two plain upstreams were raced. The
+/// catalog shows this handler the race's result, and it replaces only that error.
+struct TruncatedRace(ForwardZoneHandler);
+
+#[async_trait::async_trait]
+impl ZoneHandler for TruncatedRace {
+    fn zone_type(&self) -> ZoneType {
+        self.0.zone_type()
+    }
+
+    fn axfr_policy(&self) -> AxfrPolicy {
+        self.0.axfr_policy()
+    }
+
+    fn origin(&self) -> &LowerName {
+        self.0.origin()
+    }
+
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        request_info: Option<&RequestInfo<'_>>,
+        lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        self.0.lookup(name, rtype, request_info, lookup_options).await
+    }
+
+    async fn consult(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        request_info: Option<&RequestInfo<'_>>,
+        lookup_options: LookupOptions,
+        last_result: LookupControlFlow<AuthLookup>,
+    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
+        if !matches!(
+            last_result,
+            LookupControlFlow::Continue(Err(LookupError::NetError(NetError::Truncated)))
+        ) {
+            return (last_result, None);
+        }
+        (self.0.lookup(name, rtype, request_info, lookup_options).await, None)
+    }
+
+    async fn search(
+        &self,
+        request: &Request,
+        lookup_options: LookupOptions,
+    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
+        self.0.search(request, lookup_options).await
+    }
+
+    async fn nsec_records(
+        &self,
+        name: &LowerName,
+        lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        self.0.nsec_records(name, lookup_options).await
+    }
+
+    fn metrics_label(&self) -> &'static str {
+        self.0.metrics_label()
+    }
 }
 
 /// The live catalog, replaceable at runtime.
