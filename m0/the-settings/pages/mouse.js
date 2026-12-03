@@ -129,7 +129,9 @@ function build(ctx) {
     // straight after it can still report the old ones.
     const RELOAD_SETTLE_MS = 150;
     const rebuildSoon = () => {
-        if (destroyed || pendingRebuild) return;
+        if (destroyed) return;
+        // Counted from the latest change, or an earlier wait would end too soon for it.
+        if (pendingRebuild) GLib.source_remove(pendingRebuild);
         pendingRebuild = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RELOAD_SETTLE_MS, () => {
             pendingRebuild = 0;
             if (destroyed) return GLib.SOURCE_REMOVE;
