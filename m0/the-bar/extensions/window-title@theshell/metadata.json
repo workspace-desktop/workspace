@@ -1,7 +1,7 @@
 {
   "uuid": "window-title@theshell",
   "name": "Window Title",
-  "description": "Shows the focused window's icon and title. Click to open the overview.",
+  "description": "Shows the focused window's icon and title, or just the app name. Click to open the overview or the focused app's menu.",
   "version": "1",
   "position": "start",
   "order": 5,

@@ -1,7 +1,7 @@
 {
   "uuid": "pinned-dock@theshell",
   "name": "Pinned dock",
-  "description": "Pinned apps and files. Click to open them, or right-click to unpin or pin a file.",
+  "description": "Pinned apps and files. Click to open them, or right-click to unpin or pin a file. Can grow icons on hover.",
   "version": "1",
   "position": "start",
   "order": 10,

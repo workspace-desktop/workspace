@@ -40,6 +40,12 @@ Widgets:
 |---|---|
 | `.taskbar-item` | dock icon squares (pinned dock, taskbar, app-grid button) |
 | `.taskbar-active` / `.taskbar-active-v` | focused-window accent (horizontal / vertical bars) |
+| `.dock-magnify` / `.dock-mag-1` / `.dock-mag-2` | a dock row with `magnify` on; the hovered icon's image and its neighbours' images (the size comes from `-gtk-icon-transform`) |
+| `.start-tiles` / `.start-centered` / `.start-kickoff` | the app menu's popover in each style |
+| `.start-tile` / `.start-cell` / `.start-list` / `.start-heading` | the app menu's pinned tiles (tiles style), pinned cells (centered style), A to Z list and section headings |
+| `.start-search-field` | the search field the app menu adds next to its button |
+| `.window-title-app` / `.window-title-menu` | window-title's bold app name and its app menu |
+| `.clock-stacked-line` | each line of the two-line clock |
 | `.bar-insert-point` | edit-mode "+" markers |
 | `.bar-resize-handle` | edit-mode thickness handle |
 | `.grid-cell` / `.grid-label` | app grid cells and their labels |

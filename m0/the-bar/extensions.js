@@ -1497,7 +1497,11 @@ export class ExtensionHost {
             // under a systemd session apps belong in app.slice so a compositor
             // restart cannot take them down. All three throw on failure.
             launchApp: (info, paths = []) => spawnOnCore(info, paths),
-            openUri: (uri) => openUriOnCore(uri),
+            // `opts.contentType` (a string) lets the caller skip a synchronous
+            // file query; anything else is ignored.
+            openUri: (uri, opts) => openUriOnCore(uri, {
+                contentType: typeof opts?.contentType === 'string' ? opts.contentType : null,
+            }),
             spawnDetached: (argv, label, extraEnv = []) => spawnArgvOnCore(argv, label, null, extraEnv),
             timeoutAddSeconds: (s, cb) => {
                 let id = 0;

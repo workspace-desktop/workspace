@@ -4,14 +4,15 @@
 // a click-transparent DrawingArea overlaid on the icon button.
 //
 // Styles (Dash-to-Dock names): dots, squares, dashes, segmented, solid,
-// ciliora, metro. Dots/squares/dashes repeat per open window (capped at 4);
-// segmented splits a full-length bar into that many pieces; solid/metro are
-// single bars; ciliora is a leading dot plus a bar.
+// ciliora, metro, plus pill. Dots/squares/dashes repeat per open window (capped
+// at 4); segmented splits a full-length bar into that many pieces; solid/metro
+// are single bars; ciliora is a leading dot plus a bar; pill is one short
+// centered capsule, longer on the focused app than on a running one.
 //
 // Shared source (imported cross-component like the-launcher's apps.js), NOT a
 // separate process.
 
-export const INDICATOR_STYLES = ['dots', 'squares', 'dashes', 'segmented', 'solid', 'ciliora', 'metro'];
+export const INDICATOR_STYLES = ['dots', 'squares', 'dashes', 'segmented', 'solid', 'ciliora', 'metro', 'pill'];
 export const INDICATOR_POSITIONS = ['bottom', 'top', 'left', 'right'];
 
 // {position, focused, running} with Dash-to-Dock-ish defaults; accepts any
@@ -154,6 +155,9 @@ export function makeIndicator({ Gtk, GLib }, state) {
             dot(7 + r, r);
         } else if (style === 'metro') {
             put(3, L - 6, TH + 1.5, 0);
+        } else if (style === 'pill') {
+            const len = Math.min(st.focused ? 16 : 6, L - 6);
+            put((L - len) / 2, len, TH, TH / 2);
         }
     });
     return area;

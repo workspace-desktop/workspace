@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "name": "Continuous",
+  "description": "Dark bottom taskbar with a start button, search field, and pinned and open apps on the left. The start menu shows an A to Z app list beside pinned tiles. Tray, quick settings, a two-line clock, and notifications are on the right.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "continuous-taskbar",
+        "name": "Taskbar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "bottom",
+        "size": 40,
+        "radius": 0,
+        "transparency": 0.1,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "app-menu@theshell",
+            "slot": "start",
+            "order": 0,
+            "settings": {
+              "style": "tiles",
+              "search": true
+            }
+          },
+          {
+            "uuid": "pinned-dock@theshell",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ],
+              "indicators": {
+                "position": "bottom",
+                "focused": "metro",
+                "running": "metro"
+              }
+            }
+          },
+          {
+            "uuid": "taskbar@theshell",
+            "slot": "start",
+            "order": 2,
+            "settings": {
+              "indicators": {
+                "position": "bottom",
+                "focused": "metro",
+                "running": "metro"
+              }
+            }
+          },
+          {
+            "uuid": "tray@theshell",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@theshell",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "clock@theshell",
+            "slot": "end",
+            "order": 2,
+            "settings": {
+              "layout": "stacked"
+            }
+          },
+          {
+            "uuid": "notifications@theshell",
+            "slot": "end",
+            "order": 3
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": "/* Continuous: flat and square, a near-black taskbar. */\n@define-color theshell_surface_tint #1f1f1f;\n@define-color theshell_panel_tint #2b2b2b;\n.bar-surface { color: #ffffff; }\n.bar-surface button, .taskbar-item { border-radius: 0; }\n.theshell-menu > contents { border-radius: 0; border: none; }\n.start-tile { background: rgba(53, 132, 228, 0.55); }\n.start-tile:hover { background: rgba(53, 132, 228, 0.75); }\n"
+}

@@ -1,7 +1,7 @@
 {
   "uuid": "app-menu@theshell",
   "name": "Application Launcher",
-  "description": "Start menu with categories, app search, and power actions.",
+  "description": "Start menu with app search, power actions, and three layouts: categories, an A to Z list with pinned tiles, or a centered menu with recent files. Can also add a search field next to the button.",
   "version": "1",
   "position": "start",
   "order": 0,

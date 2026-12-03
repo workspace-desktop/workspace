@@ -1,7 +1,7 @@
 {
   "uuid": "clock@theshell",
   "name": "Clock",
-  "description": "Date and time with a calendar popover. Shows a red dot while an app shares the screen. Supports 12h or 24h format, seconds, and date.",
+  "description": "Date and time with a calendar popover. Shows a red dot while an app shares the screen. Supports 12h or 24h format, seconds, date, and a stacked two-line layout.",
   "version": "1",
   "position": "center",
   "order": 0,
