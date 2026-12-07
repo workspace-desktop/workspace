@@ -28,7 +28,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
-            CompositorClientState, CompositorHandler, CompositorState,
+            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
         },
         output::OutputHandler,
         selection::{
@@ -118,6 +118,18 @@ impl CompositorHandler for TheCore {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        // GTK changes its cursor image (arrow to hand, say) with wl_surface.offset
+        // instead of a new set_cursor. The protocol moves the hotspot by that offset;
+        // without it the picture sits beside the point that takes the click.
+        with_states(surface, |states| {
+            use smithay::input::pointer::CursorImageSurfaceData;
+            if let Some(cursor) = states.data_map.get::<CursorImageSurfaceData>() {
+                let delta = states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take();
+                if let (Some(delta), Ok(mut attrs)) = (delta, cursor.lock()) {
+                    attrs.hotspot -= delta;
+                }
+            }
+        });
         // A client cursor (an animated one, say) changed what a cursor capture
         // shows. Only checked while a screencopy is held.
         if !self.screencopy_held.is_empty() {
