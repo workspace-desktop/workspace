@@ -125,9 +125,16 @@ function build(ctx) {
     };
 
     let pendingRebuild = 0;
+    let reads = 0; // only the newest read may redraw the page
+    // The Core answers ReloadInput before it has applied the settings, so a read
+    // straight after it can still report the old ones.
+    const RELOAD_SETTLE_MS = 150;
     const rebuildSoon = () => {
-        if (destroyed || pendingRebuild) return;
-        pendingRebuild = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        if (destroyed) return;
+        reads += 1; // a read still under way asked before this change
+        // Counted from the latest change, or an earlier wait would end too soon for it.
+        if (pendingRebuild) GLib.source_remove(pendingRebuild);
+        pendingRebuild = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RELOAD_SETTLE_MS, () => {
             pendingRebuild = 0;
             if (destroyed) return GLib.SOURCE_REMOVE;
             refresh();
@@ -135,12 +142,13 @@ function build(ctx) {
         });
     };
 
-    // Re-read both sources, then redraw. Called after every save so the controls
-    // show what actually took effect, not what we asked for.
+    // Re-read both sources, then redraw. Called when the page opens, after a reset
+    // and after a failed save.
     const refresh = async () => {
         cfg = inputConfig();
+        const read = ++reads;
         const reported = await inputState();
-        if (destroyed) return;
+        if (destroyed || read !== reads) return;
         if (reported) live = reported;
         rebuild();
     };
@@ -148,10 +156,21 @@ function build(ctx) {
     const set = (cls, key, value) => {
         if (!setInputOption(cls, key, value)) {
             ctx.oops('Could not save pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
+            // Put the control back to the value still in force. Never from inside
+            // the signal handler of the widget we're about to destroy.
+            rebuildSoon();
+            return;
         }
-        // Redraw either way, and never from inside the signal handler of the
-        // widget we're about to destroy.
-        rebuildSoon();
+        // The control already shows the new value. A redraw here would replace it
+        // under the user's hand: a slider drag would end, a switch would lose focus.
+        cfg = inputConfig();
+        resetRow?._subtitle.set_label(customizedText());
+    };
+
+    let resetRow = null;
+    const customizedText = () => {
+        const n = Object.keys(cfg.mouse).length + Object.keys(cfg.touchpad).length;
+        return n ? `${n} setting${n === 1 ? '' : 's'} customized` : 'All devices use hardware defaults';
     };
 
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
@@ -177,6 +196,7 @@ function build(ctx) {
 
     function rebuild() {
         clear();
+        content.set_sensitive(true);
 
         content.append(group('Mouse', [
             speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
@@ -219,7 +239,7 @@ function build(ctx) {
                 const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
                 return comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
                     // From the file as it is NOW, not the render-time snapshot: two
-                    // picks before the idle rebuild must not undo each other.
+                    // picks in a row must not undo each other.
                     const latest = inputConfig().mouse.buttons;
                     const next = { ...(latest && typeof latest === 'object' ? latest : {}) };
                     if (BUTTON_ACTIONS[i][0] === 'none') delete next[name];
@@ -228,20 +248,18 @@ function build(ctx) {
                 });
             }),
         ]));
-        const customized = Object.keys(cfg.mouse).length + Object.keys(cfg.touchpad).length;
-        content.append(group(null, [
-            buttonRow('Reset to hardware defaults',
-                customized
-                    ? `${customized} setting${customized === 1 ? '' : 's'} customized`
-                    : 'All devices use hardware defaults',
-                'Reset', () => {
-                    // Only the two pointer classes: this page doesn't own key repeat.
-                    if (!clearInputOptions(['mouse', 'touchpad'])) {
-                        ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
-                    }
-                    rebuildSoon();
-                }),
-        ]));
+        resetRow = buttonRow('Reset to hardware defaults', customizedText(), 'Reset', () => {
+            // A slider save still waiting for its debounce would undo the reset.
+            for (const cancel of cancels) cancel();
+            // Only the two pointer classes: this page doesn't own key repeat.
+            if (!clearInputOptions(['mouse', 'touchpad'])) {
+                ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
+            }
+            // An edit made before the redraw would be dropped with its slider.
+            content.set_sensitive(false);
+            rebuildSoon();
+        });
+        content.append(group(null, [resetRow]));
 
         if (!live) {
             content.append(dim('Could not read current hardware values from the compositor. Controls show default values, and saving still works.'));

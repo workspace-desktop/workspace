@@ -47,6 +47,8 @@ const BLURS = [null, true, false];
 const BLUR_LABELS = ['Use global', 'On', 'Off'];
 // The radius a bar gets from its mode when it sets none (the-bar/config.js MODES).
 const modeRadius = (bar) => (bar.mode === 'dock' || bar.mode === 'floating' ? 12 : 0);
+// 0 is automatic: what the bar uses for a dock or a free bar with no size of its own.
+const modeSize = (bar) => (bar.mode === 'dock' || bar.mode === 'free' ? 0 : 32);
 
 /**
  * The "Transparency" row: Use global, or Custom with a 0..80% slider. The
@@ -273,7 +275,7 @@ function build(ctx) {
                 comboRow('Mode', 'How the bar sizes and reserves screen space', MODE_LABELS,
                     Math.max(0, MODES.indexOf(bar.mode || 'bar')),
                     (i) => { if (patchThis({ mode: MODES[i] })) rebuildSoon(); }),
-                spinRow('Thickness', 'Size in pixels, or 0 for automatic', bar.size ?? 32,
+                spinRow('Thickness', 'Size in pixels, or 0 for automatic', bar.size ?? modeSize(bar),
                     (v) => patchThis({ size: v }), { min: 0, max: 256, step: 2 }),
                 spinRow('Rounded corners', 'Corner radius in pixels, or 0 for square corners',
                     Number.isFinite(bar.radius) ? Math.max(0, Math.min(64, Math.round(bar.radius))) : modeRadius(bar),

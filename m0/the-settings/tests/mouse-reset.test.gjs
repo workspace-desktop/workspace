@@ -1,0 +1,174 @@
+// The Mouse & touchpad page against a fake org.theshell.Core on a PRIVATE bus and a
+// private headless display (gtk4-broadwayd): a hardware read that answers late must
+// not undo a Reset, and a second Reset restarts the wait before the next read.
+// Run: dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
+// Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import System from 'system';
+
+const CHILD = 'THESHELL_MOUSE_TEST_CHILD';
+if (!GLib.getenv(CHILD)) {
+    // GLib reads the XDG dirs once per process and GTK needs a display, so the test
+    // runs itself again with a scratch config and its own broadway display.
+    const broadwayd = GLib.find_program_in_path('gtk4-broadwayd');
+    if (!broadwayd) {
+        printerr('SKIP: mouse-reset.test.gjs needs gtk4-broadwayd (Debian/Ubuntu: libgtk-4-bin)');
+        System.exit(77);
+    }
+    const scratch = GLib.dir_make_tmp('theshell-mouse-test-XXXXXX');
+    let display = null;
+    let server = null;
+    // broadwayd replaces sockets in XDG_RUNTIME_DIR, so it gets one of its own.
+    const runtime = `${scratch}/runtime`;
+    GLib.mkdir_with_parents(runtime, 0o700);
+    const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE });
+    launcher.setenv('XDG_RUNTIME_DIR', runtime, true);
+    for (let i = 0; i < 5 && !server; i++) {
+        display = `:${40 + Math.floor(Math.random() * 400)}`;
+        // --unixsocket replaces the HTTP listener, which otherwise binds port 8080+N.
+        const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
+        GLib.usleep(300 * 1000);
+        while (GLib.MainContext.default().iteration(false)) { /* notice an exit */ }
+        if (s.get_identifier() !== null) server = s;
+        else s.wait(null);
+    }
+    if (!server) throw new Error('could not start gtk4-broadwayd');
+    try {
+        GLib.mkdir_with_parents(`${scratch}/theshell`, 0o700);
+        GLib.file_set_contents(`${scratch}/theshell/config.json`,
+            JSON.stringify({ bars: [], input: { touchpad: { naturalScroll: true } } }));
+        let env = GLib.get_environ();
+        for (const [k, v] of [
+            [CHILD, '1'], ['XDG_CONFIG_HOME', scratch], ['XDG_STATE_HOME', scratch],
+            ['XDG_RUNTIME_DIR', runtime], ['GIO_USE_VFS', 'local'],
+            ['GTK_A11Y', 'none'], ['GDK_DEBUG', 'no-portals'],
+            ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
+        ]) env = GLib.environ_setenv(env, k, v, true);
+        for (const k of ['WAYLAND_DISPLAY', 'DISPLAY', 'THESHELL_CONFIG']) env = GLib.environ_unsetenv(env, k);
+        const self = GLib.filename_from_uri(import.meta.url)[0];
+        const [, out, err, status] = GLib.spawn_sync(null,
+            [GLib.find_program_in_path('gjs') ?? 'gjs', '-m', self], env, GLib.SpawnFlags.DEFAULT, null);
+        const text = (bytes) => new TextDecoder().decode(bytes).trim();
+        if (text(out)) print(text(out));
+        if (text(err)) printerr(text(err));
+        GLib.spawn_check_wait_status(status);
+    } finally {
+        // Only the broadwayd this test started, by its own handle.
+        server.force_exit();
+        server.wait(null);
+        Gio.Subprocess.new(['rm', '-rf', '--', scratch], Gio.SubprocessFlags.NONE).wait(null);
+    }
+} else {
+    await runChild();
+}
+
+async function runChild() {
+    const assert = (ok, message) => { if (!ok) throw new Error(message); };
+    const now = () => GLib.get_monotonic_time() / 1000;
+    const wait = (ms) => new Promise((resolve) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+    const until = async (ok, what) => {
+        for (let i = 0; i < 100 && !ok(); i++) await wait(20);
+        assert(ok(), what);
+    };
+    assert(GLib.path_get_basename(GLib.get_user_config_dir()).startsWith('theshell-mouse-test-'),
+        'not running in the scratch config dir; refusing to touch the real config');
+
+    // The fake Core: the first read answers 900 ms late with the value from before
+    // the reset (on), every later one at once with the value after it (off).
+    const LATE_MS = 900;
+    const reads = [];
+    const held = []; // answers the test lets go by hand, once it has set holding
+    let holding = false;
+    let lastReload = 0;
+    const state = (natural) => JSON.stringify({
+        mouse: { present: true, naturalScroll: false, scrollSpeed: 1, buttons: {} },
+        touchpad: { present: true, naturalScroll: natural, scrollSpeed: 1, buttons: {} },
+    });
+    const core = Gio.DBusExportedObject.wrapJSObject(`<node><interface name="org.theshell.Core1">
+      <method name="GetInputState"><arg type="s" direction="out"/></method><method name="ReloadInput"/>
+    </interface></node>`, {
+        GetInputStateAsync(_params, invocation) {
+            const first = reads.length === 0;
+            reads.push(now());
+            if (holding) {
+                held.push(() => invocation.return_value(new GLib.Variant('(s)', [state(first)])));
+                return;
+            }
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, first ? LATE_MS : 1, () => {
+                invocation.return_value(new GLib.Variant('(s)', [state(first)]));
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        ReloadInput() { lastReload = now(); },
+    });
+    core.export(Gio.DBus.session, '/org/theshell/Core');
+    await new Promise((resolve, reject) => Gio.DBus.session.own_name('org.theshell.Core',
+        Gio.BusNameOwnerFlags.DO_NOT_QUEUE, resolve, () => reject(new Error('org.theshell.Core is taken (not a private bus?)'))));
+
+    const Gtk = (await import('gi://Gtk?version=4.0')).default;
+    Gtk.init();
+    const { default: page } = await import('../pages/mouse.js');
+    const teardowns = [];
+    const win = new Gtk.Window();
+    const openPage = () => win.set_child(page.build({
+        getWindow: () => win, oops: (m) => { throw new Error(m); }, onTeardown: (fn) => teardowns.push(fn),
+    }));
+    openPage();
+    win.present();
+
+    const all = (w, f, out = []) => {
+        for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+            if (f(c)) out.push(c);
+            all(c, f, out);
+        }
+        return out;
+    };
+    // The touchpad's switch is the second "Natural scrolling" row.
+    const natural = () => {
+        let r = all(win, (c) => c instanceof Gtk.Label && c.get_label() === 'Natural scrolling')[1];
+        while (!all(r, (c) => c instanceof Gtk.Switch).length) r = r.get_parent();
+        return all(r, (c) => c instanceof Gtk.Switch)[0];
+    };
+    const reset = () => all(win, (c) => c instanceof Gtk.Button && c.get_label() === 'Reset')[0].emit('clicked');
+
+    const opened = now();
+    await wait(100);
+    assert(natural().get_active(), 'the saved value shows while the first read is under way');
+    reset();
+    assert(!natural().is_sensitive(), 'the controls are disabled until the reset has finished');
+    await wait(60);
+    reset(); // within the wait of the first: the next read must count from here
+    await until(() => reads.length === 2, 'the resets read the hardware once more');
+    assert(reads[1] - lastReload >= 120, `the read came ${Math.round(reads[1] - lastReload)} ms after the last reset`);
+    await until(() => natural().is_sensitive(), 'the controls come back after the reset');
+    assert(reads.length === 2, `one read for the page and one for both resets (got ${reads.length})`);
+    assert(!natural().get_active(), 'after the reset the switch shows the hardware: off');
+
+    await wait(Math.max(0, LATE_MS + 300 - (now() - opened)));
+    assert(!natural().get_active(), 'the late first answer must not bring back the old value');
+
+    for (const fn of teardowns.splice(0)) fn();
+
+    // A first answer that arrives during the reset must not enable the controls early.
+    GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']),
+        JSON.stringify({ bars: [], input: { touchpad: { naturalScroll: true } } }));
+    reads.length = 0;
+    holding = true;
+    openPage();
+    await until(() => held.length === 1, 'the page reads the hardware when it opens');
+    reset();
+    held.shift()();
+    await until(() => held.length === 1, 'the reset reads the hardware again');
+    assert(!natural().is_sensitive(), 'the controls stay disabled until the reset has its own answer');
+    held.shift()();
+    await until(() => natural().is_sensitive(), 'the controls come back after the reset');
+    assert(!natural().get_active(), 'and show the hardware: off');
+
+    for (const fn of teardowns) fn();
+    print('mouse-reset.test.gjs: all assertions passed');
+}
