@@ -61,10 +61,8 @@ Use headings, lists, and punctuation where they make the information easier to r
 
 ## Review
 
-Feature and fix pull requests target `develop`. Configured GitHub review apps may post correctness
-findings. The AI security workflow runs separately when its credentials are
-available; a skipped reviewer is not a security approval. Fork pull requests do
-not receive repository secrets.
+Feature and fix pull requests target `develop`. Configured GitHub review apps,
+Codex among them, may post correctness and security findings.
 
 Address valid findings with a fix. For a false positive, explain the relevant code
 and evidence. Maintainers review the patch and its checks before merging. Automated
