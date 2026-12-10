@@ -1,11 +1,7 @@
-# Three AI reviewers read every pull request for security problems and malicious
+# Two AI reviewers read every pull request for security problems and malicious
 # intent only. They post one sticky comment each, updated on every push. They run
 # next to, not instead of, the general review bots and a human read.
 #
-#   GPT-6 Astra   OpenAI, through the Codex CLI with a ChatGPT subscription
-#                 (secret CODEX_AUTH_JSON = the auth.json that `codex login`
-#                 writes; it is held by a proxy process, never by the CLI), or
-#                 through the API (secret OPENAI_API_KEY) when no auth.json is set.
 #   Kimi K3       Moonshot API (secret MOONSHOT_API_KEY).
 #   GLM-5.3-Flash Z.ai API (secret ZAI_API_KEY).
 #
@@ -13,11 +9,7 @@
 # green on forks, where secrets are never available. The event is pull_request, not
 # pull_request_target, so a pull request from a fork never runs with the secrets.
 # The script and prompt are checked out from the PR's base and the diff is fetched over
-# the GitHub API as data. The pull request's tree is checked out only for Codex to
-# read. Codex runs it as codex-review in a read-only sandbox, where the model's shell
-# could still run a file from it, but without root, the Docker socket or the secrets.
-# The review script itself comes from the base branch and runs as root; if that
-# copy predates codex-review (CODEX_RUN_AS), the Codex review refuses to start.
+# the GitHub API as data. Nothing from the pull request's tree is checked out or run.
 #
 # That does not cover this file. A pull request from a branch of this repository can
 # change this workflow, and its version is the one that runs, with the secrets. The
@@ -58,13 +50,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - reviewer: astra
-            label: GPT-6 Astra
-            model: gpt-6-astra
-            api_base: https://api.openai.com/v1
-            # reasoning_effort is the chat-completions spelling; Codex gets the
-            # same setting through CODEX_CONFIG below.
-            extra: '{"reasoning_effort":"high"}'
           - reviewer: kimi
             label: Kimi K3
             model: kimi-k3
@@ -81,36 +66,26 @@ jobs:
       - name: Start from an empty work directory
         run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
-      # Reviews before this change made their Codex home under $RUNNER_TEMP, owned by
-      # codex-review. The runner cannot delete them, and a later review could read
-      # the transcripts in them.
-      - name: Remove Codex homes an earlier review left in the runner's temp
-        run: rm -rf "$RUNNER_TEMP"/codex-????????????
-
       # Secrets cannot be read in a job-level `if`, so the decision is made here and
       # every later step keys off it.
       - name: Which credential is available?
         id: creds
         env:
-          CODEX_AUTH_JSON: ${{ matrix.reviewer == 'astra' && secrets.CODEX_AUTH_JSON || '' }}
-          OPENAI_API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || '' }}
           MOONSHOT_API_KEY: ${{ matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || '' }}
           ZAI_API_KEY: ${{ matrix.reviewer == 'glm' && secrets.ZAI_API_KEY || '' }}
         run: |
           mode=skip
-          if [ -n "$CODEX_AUTH_JSON" ]; then mode=codex
-          elif [ -n "$OPENAI_API_KEY$MOONSHOT_API_KEY$ZAI_API_KEY" ]; then mode=api
-          fi
+          if [ -n "$MOONSHOT_API_KEY$ZAI_API_KEY" ]; then mode=api; fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = skip ]; then
             echo "::notice title=${{ matrix.label }} skipped::No credential for this reviewer is configured (expected on pull requests from forks)."
           fi
 
-      - name: Tools the checkout and the sign-in proxy need
+      - name: Tools the checkout needs
         if: steps.creds.outputs.mode != 'skip'
         run: |
           apt-get -o Acquire::Retries=5 update
-          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git jq
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git
 
       # The script and prompt run from the BASE BRANCH of the pull request, never
       # from the pull request itself: a change to .github/scripts in the PR must not
@@ -123,15 +98,6 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
-      # Codex may open files for context while it reads the diff. It gets the merged
-      # tree in a separate directory, in a read-only sandbox, with none of this job's
-      # credentials in its environment.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        if: steps.creds.outputs.mode == 'codex'
-        with:
-          path: pr-tree
-          persist-credentials: false
-
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         if: steps.creds.outputs.mode != 'skip'
         with:
@@ -139,102 +105,21 @@ jobs:
           # Its post-job step would run npm as root in the checkout.
           package-manager-cache: false
 
-      # Pinned, and installed in a step that holds no secret: an npm package can run
-      # scripts at install time, and nothing of ours should be in reach when it does.
-      - name: Codex CLI
-        if: steps.creds.outputs.mode == 'codex'
-        run: npm install -g --ignore-scripts @openai/codex@0.154.0
-
-      # The sign-in never touches the CLI. It goes, over stdin, to a small proxy
-      # running as a different user, which holds it in memory and adds the
-      # credential headers on the way to the ChatGPT backend. Codex talks to
-      # 127.0.0.1 through a custom provider with no auth of its own, from an empty
-      # CODEX_HOME. The CLI runs as codex-review, a user of its own, and the
-      # commands the model runs are sandboxed read-only on top of that. That user
-      # cannot open the Docker socket, read this job's environment, or read the
-      # memory of the proxy, which runs as nobody and gets the sign-in only on stdin.
-      # Same shape as the proxy OpenAI's codex-action starts for API keys.
-      - name: Sign-in proxy for Codex
-        if: steps.creds.outputs.mode == 'codex'
-        env:
-          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
-        run: |
-          set -eu
-          # The review script comes from the pull request's base branch and runs as
-          # root. A base whose ai-review.mjs predates CODEX_RUN_AS would start the CLI
-          # as root next to the Docker socket, so the review stops here instead.
-          if ! grep -q CODEX_RUN_AS .github/scripts/ai-review.mjs; then
-            echo "::error::the base branch's ai-review.mjs would run Codex as root; it needs the version from develop first"
-            exit 1
-          fi
-          for v in $(printf '%s' "$CODEX_AUTH_JSON" | jq -r '[.. | strings | select(length > 20)] | .[]'); do
-            echo "::add-mask::$v"
-          done
-          # The log is opened by this shell and inherited by the proxy as descriptors,
-          # so it stays owned by root and readable at the end of the job. The proxy
-          # runs from a world-readable copy under /tmp, so it does not depend on the
-          # modes of the runner's work directory.
-          proxy="$(mktemp -d /tmp/codex-proxy.XXXXXXXX)"
-          chmod 755 "$proxy"
-          install -m 644 .github/scripts/codex-proxy.mjs "$proxy/codex-proxy.mjs"
-          log="$RUNNER_TEMP/codex-proxy.log"
-          # setpriv keeps the environment, so the sign-in is removed from it here.
-          printf '%s' "$CODEX_AUTH_JSON" | env -u CODEX_AUTH_JSON setpriv --reuid=nobody --regid=nogroup --clear-groups -- setsid nohup "$(command -v node)" "$proxy/codex-proxy.mjs" 8791 >"$log" 2>&1 &
-          for i in $(seq 1 50); do grep -q listening "$log" && break; sleep 0.2; done
-          grep -q listening "$log" || { echo "codex-proxy did not start:"; cat "$log"; exit 1; }
-          # Inside the container, which is discarded at the end of the job. Under
-          # $RUNNER_TEMP, a host directory, the transcript would outlive the job.
-          home="$(mktemp -d /tmp/codex-home.XXXXXXXX)"
-          # The container runs as root with the host's Docker socket mounted, so the
-          # CLI gets a user of its own that can reach neither (see ai-review.mjs).
-          useradd --system --no-create-home --shell /usr/sbin/nologin codex-review
-          # Its system uid and gid are picked inside the container, and the socket
-          # belongs to a group on the host. Stop if the two ever line up.
-          if setpriv --reuid="$(id -u codex-review)" --regid="$(id -g codex-review)" --clear-groups -- test -w /var/run/docker.sock; then
-            echo "::error::codex-review can write the Docker socket"; exit 1
-          fi
-          chown codex-review: "$home"
-          echo "CODEX_RUN_AS=$(id -u codex-review):$(id -g codex-review)" >> "$GITHUB_ENV"
-          echo "CODEX_HOME=$home" >> "$GITHUB_ENV"
-          echo "CODEX_PROXY_LOG=$log" >> "$GITHUB_ENV"
-
       - name: Review
         if: steps.creds.outputs.mode != 'skip'
         env:
-          MODE: ${{ steps.creds.outputs.mode }}
           REVIEWER: ${{ matrix.reviewer }}
           LABEL: ${{ matrix.label }}
           MODEL: ${{ matrix.model }}
           API_BASE: ${{ matrix.api_base }}
           API_EXTRA_BODY: ${{ matrix.extra }}
-          API_KEY: ${{ matrix.reviewer == 'astra' && secrets.OPENAI_API_KEY || matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || secrets.ZAI_API_KEY }}
-          CODEX_CONFIG: |
-            model_reasoning_effort="high"
-            model_provider="ci-proxy"
-            model_providers.ci-proxy.name="ci-proxy"
-            model_providers.ci-proxy.base_url="http://127.0.0.1:8791"
-            model_providers.ci-proxy.wire_api="responses"
-          REPO_DIR: ${{ github.workspace }}/pr-tree
+          API_KEY: ${{ matrix.reviewer == 'kimi' && secrets.MOONSHOT_API_KEY || secrets.ZAI_API_KEY }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_TOKEN: ${{ github.token }}
           MAX_DIFF_CHARS: ${{ vars.AI_REVIEW_MAX_DIFF_CHARS || '400000' }}
         run: node .github/scripts/ai-review.mjs
 
-      - name: Proxy log
-        if: always() && steps.creds.outputs.mode == 'codex'
-        run: cat "$CODEX_PROXY_LOG" 2>/dev/null || true
-
-      # Post-job steps run git as root in the checkouts. Codex, the commands it ran
-      # and the proxy may still be running, so stop every codex-review and nobody
-      # process, give the directory back to root, and only then empty it.
-      - name: Stop repository code and remove the checkout
+      # Leaves the runner's work directory empty for the next job.
+      - name: Remove the checkout
         if: always()
-        run: |
-          for user in codex-review nobody; do
-            id -u "$user" >/dev/null 2>&1 || continue
-            for _ in 1 2 3; do
-              setpriv --reuid="$(id -u "$user")" --regid="$(id -g "$user")" --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
-            done
-          done
-          chown -R 0:0 "$GITHUB_WORKSPACE"
-          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete

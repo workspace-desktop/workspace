@@ -2,16 +2,13 @@
 // Security and maliciousness review of a pull request by one AI model, posted as a
 // single sticky comment (updated in place on every push, one comment per reviewer).
 //
-// Two ways to reach a model:
-//   MODE=api    any OpenAI-compatible chat completions endpoint (Moonshot, Z.ai,
-//               OpenAI, ...). Needs API_BASE, API_KEY, MODEL.
-//   MODE=codex  the Codex CLI, so a ChatGPT subscription can be used instead of
-//               API billing. Needs CODEX_HOME (an empty directory: the sign-in lives
-//               in codex-proxy.mjs, and CODEX_CONFIG points the CLI at it), MODEL.
+// The model is reached through any OpenAI-compatible chat completions endpoint
+// (Moonshot, Z.ai, ...).
 //
-// Common inputs (environment):
+// Inputs (environment):
 //   REVIEWER        short name used in the comment marker, e.g. "kimi"
 //   LABEL           human name shown in the comment header, e.g. "Kimi K3"
+//   MODEL, API_BASE, API_KEY   which model, at which endpoint, with which key
 //   GITHUB_REPOSITORY, PR_NUMBER, GITHUB_TOKEN   which PR, and how to talk to GitHub
 //   API_EXTRA_BODY  optional JSON merged into the request body (reasoning knobs)
 //   MAX_DIFF_CHARS  cap on the diff sent to the model (default 400000)
@@ -21,16 +18,13 @@
 // not run. Failure is also written into the sticky comment, so a missing review is
 // never mistaken for a clean one.
 
-import { readFile, writeFile, mkdtemp, chown } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const env = process.env;
 const REVIEWER = need('REVIEWER');
 const LABEL = env.LABEL || REVIEWER;
-const MODE = env.MODE || 'api';
 const MODEL = need('MODEL');
 const REPO = need('GITHUB_REPOSITORY');
 const PR = Number(need('PR_NUMBER'));
@@ -220,11 +214,8 @@ async function buildPrompt({ pr, diff }) {
 
 // --- Credential scrubbing ---------------------------------------------------------------
 
-// Codex runs shell commands in a read-only sandbox, which blocks writes and network
-// but not reads. The sign-in is therefore kept out of its reach entirely (see
-// codex-proxy.mjs); this scrubber is the second layer, over the two outputs a
-// prompt-injected review could still try to use: the review comment and the job
-// log. The API mode never spawns anything and needs neither.
+// A prompt-injected review could try to post a credential in the review comment.
+// Nothing in a clean review looks like a token, so anything that does is redacted.
 const SECRET_SHAPES = [
     /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWTs (ChatGPT access/id tokens)
     /"(?:access_token|refresh_token|id_token|OPENAI_API_KEY)"\s*:\s*"[^"]+"/g,
@@ -270,70 +261,6 @@ async function viaApi(prompt) {
     }
 }
 
-// CODEX_RUN_AS=uid:gid starts the CLI as that user. A self-hosted job container
-// runs as root and holds the host's Docker socket, and root can also read this
-// process's environment, which has the GitHub token. A separate user reaches none
-// of them, so the review refuses to hand the model a root shell.
-function codexUser() {
-    const m = /^(\d+):(\d+)$/.exec(env.CODEX_RUN_AS || '');
-    if (m) {
-        const [uid, gid] = [Number(m[1]), Number(m[2])];
-        if (uid === 0) throw new Error('CODEX_RUN_AS must not be root');
-        return { uid, gid };
-    }
-    if (process.getuid?.() === 0) throw new Error('refusing to run Codex as root; set CODEX_RUN_AS');
-    return null;
-}
-
-async function viaCodex(prompt) {
-    const codexHome = need('CODEX_HOME');
-    const user = codexUser();
-    const dir = await mkdtemp(join(tmpdir(), 'ai-review-'));
-    if (user) await chown(dir, user.uid, user.gid);
-    const out = join(dir, 'review.md');
-    const args = [
-        'exec',
-        '--model', MODEL,
-        '--sandbox', 'read-only',
-        '--cd', env.REPO_DIR || process.cwd(),
-        '--skip-git-repo-check',
-        '--ephemeral',
-        '--ignore-user-config',
-        '--color', 'never',
-        '--output-last-message', out,
-    ];
-    for (const kv of (env.CODEX_CONFIG || '').split('\n').map((s) => s.trim()).filter(Boolean)) args.push('-c', kv);
-    args.push('-');
-    // Codex's transcript (every command it ran and what came back) is captured,
-    // scrubbed and only then echoed to the job log, never streamed raw.
-    const transcript = [];
-    // setpriv drops root's supplementary groups as well and fails if it cannot.
-    // spawn's own uid and gid options only try to.
-    const [cmd, argv] = user
-        ? ['setpriv', [`--reuid=${user.uid}`, `--regid=${user.gid}`, '--clear-groups', '--', 'codex', ...args]]
-        : ['codex', args];
-    const code = await new Promise((resolve, reject) => {
-        // Only what the CLI needs. The job's GitHub token and API keys stay out of
-        // the model's reach, sandbox or not.
-        const child = spawn(cmd, argv, {
-            env: { PATH: env.PATH, HOME: user ? codexHome : env.HOME, TMPDIR: env.TMPDIR, LANG: 'C.UTF-8', CODEX_HOME: codexHome },
-            stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        child.stdout.on('data', (d) => transcript.push(d));
-        child.stderr.on('data', (d) => transcript.push(d));
-        child.on('error', reject);
-        child.on('close', resolve);
-        child.stdin.end(prompt);
-    });
-    const log = scrub(Buffer.concat(transcript).toString('utf8'));
-    console.error(log.text.split('\n').slice(-60).join('\n'));
-    if (log.hits) console.error(`ai-review: ${log.hits} credential-shaped fragment(s) redacted from the Codex transcript`);
-    if (code !== 0) throw new Error(`codex exec exited ${code}`);
-    const text = await readFile(out, 'utf8').catch(() => '');
-    if (!text.trim()) throw new Error('codex produced no final message');
-    return { text, usage: null };
-}
-
 // --- Main ----------------------------------------------------------------------------
 
 function verdictOf(text) {
@@ -356,7 +283,7 @@ function render({ pr, review, meta, error }) {
                 '',
                 `**The reviewer's output contained ${cleaned.hits} credential-shaped fragment(s), redacted here.** ` +
                 'Nothing in a clean review looks like a token. Treat this pull request as hostile until read by a person, ' +
-                'and rotate the reviewer credential (`codex login` again and replace `CODEX_AUTH_JSON`).',
+                "and rotate this reviewer's API key.",
                 '',
             );
         }
@@ -368,13 +295,13 @@ function render({ pr, review, meta, error }) {
 
 const ctx = await pullRequest().catch((e) => { console.error(`ai-review: ${e.message}`); process.exit(1); });
 const { text: prompt, meta } = await buildPrompt(ctx);
-console.error(`ai-review: ${LABEL} via ${MODE}, ${prompt.length} chars of prompt, ${meta.fileCount} files${meta.truncated ? ' (truncated)' : ''}`);
+console.error(`ai-review: ${LABEL} (${MODEL}), ${prompt.length} chars of prompt, ${meta.fileCount} files${meta.truncated ? ' (truncated)' : ''}`);
 if (env.PROMPT_OUT) await writeFile(env.PROMPT_OUT, prompt);
 
 let review = null;
 let error = null;
 try {
-    review = MODE === 'codex' ? await viaCodex(prompt) : await viaApi(prompt);
+    review = await viaApi(prompt);
 } catch (e) {
     error = e.message;
     console.error(`ai-review: ${error}`);
