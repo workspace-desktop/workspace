@@ -10,7 +10,9 @@ import { cleanFolders, HOME } from '../lib/security/scan.js';
 import { commandRow, liveSwitch, plain, section, talkingRow } from '../lib/security/rows.js';
 import { setUnit } from '../lib/security/units.js';
 
-const limits = (s) => `It checks files up to ${plain(s.maxSize).replace(/^(\d+)M$/i, '$1 MB')} in the locations listed here. It only recognizes known viruses. `
+const limits = (s) => (s.maxSize === '0' ? 'Monitoring has no size limit.'
+    : `It checks files up to ${plain(s.maxSize).replace(/^(\d+)M$/i, '$1 MB')} in the locations listed here.`)
+    + ' It only recognizes known viruses. '
     + 'The scanner it needs keeps about 1 GB of memory in use, and for a moment twice that when the definitions update.';
 
 /** { widget, show(clam) } */
@@ -45,17 +47,23 @@ export function monitoringSection(system, refresh) {
                 return;
             }
             const s = onAccessState(clam.conf, unit);
-            if (!s.ready && !unit.active) {
-                const folder = cleanFolders([GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) || HOME])[0] || HOME;
-                rows(`setup ${folder} ${s.mounts}`, () => [commandRow('Set up monitoring',
-                    s.mounts ? 'This command keeps the file systems in the ClamAV settings and lets the scanner read private files. It reports finds without moving them.'
-                        : 'This command adds your downloads folder and lets the scanner read private files. It reports finds without moving them. Change the folder if you want another one.',
-                    onAccessSetupCommand({
-                        folder, conf: clam.conf, confPath: clam.confPath, unit, scannerUnit: clam.scanner.unit,
-                    }))]);
-                return;
+            if (!s.ready) {
+                const folder = s.mounts || (unit.active && s.folders.length) ? ''
+                    : cleanFolders([GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)])[0] || HOME;
+                const command = onAccessSetupCommand({
+                    folder, conf: clam.conf, confPath: clam.confPath, unit, scannerUnit: clam.scanner.unit,
+                });
+                const action = folder ? `adds your ${folder === HOME ? 'home' : 'downloads'} folder` : 'keeps the current locations';
+                const hint = unit.active && !s.excluded ? "Exclude the scanner's own account so it does not scan its own reads. " : '';
+                rows(`setup ${unit.active} ${hint} ${command}`, () => [
+                    ...(unit.active ? [toggle, scope] : []),
+                    commandRow('Set up monitoring', `${hint}This command ${action} and lets the scanner read private files. It reports finds without moving them.`
+                        + (folder ? ' Change the folder if you want another one.' : ''), command),
+                ]);
+                if (!unit.active) return;
+            } else {
+                rows('switch', () => [toggle, scope]);
             }
-            rows('switch', () => [toggle, scope]);
             const scannerOff = !clam.scanner?.active && !unit.active;
             toggle.set({
                 on: unit.active || unit.busy,

@@ -301,14 +301,21 @@ schedule._dropdown.set_selected(0);
 await until(() => !user.units[timer].active && !GLib.file_test(written, GLib.FileTest.EXISTS), 'Off removes it again');
 
 ok(shows('sudo sh -c') && !rowOf('Watch folders all the time'), 'monitoring without a setup shows the command, not a switch');
+ok(shows('adds your home folder') && !shows('your downloads folder'), 'without a downloads folder the command names the home folder');
 GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /home/a\nOnAccessExcludeUname clamav\n`);
 root.set('clamav-clamonacc.service', { exec: ['/usr/sbin/clamonacc', '-F', '--fdpass'] });
 await until(() => rowOf('Watch folders all the time')?._switch.sensitive, 'after the setup there is a switch');
 rowOf('Watch folders all the time')._switch.set_active(true);
 await until(() => rowOf('Watch folders all the time')._switch.active, 'that turns monitoring on');
+GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /home/a\nOnAccessMaxFileSize 0\n`);
+root.set('clamav-clamonacc.service', { active: true });
+await until(() => shows('no size limit') && !shows('up to 0'), 'a zero monitoring limit allows any size');
+ok(rowOf('Watch folders all the time')._switch.active && shows("scanner's own account") && shows('sudo sh -c'),
+    'active monitoring without an exclusion keeps the switch and shows how to fix it');
 GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /ignored\nOnAccessMountPath /mnt\nOnAccessExcludeUname clamav\nOnAccessPrevention yes\n`);
 root.set('clamav-clamonacc.service', { active: true });
 await until(() => shows('File systems: /mnt') && !shows('/ignored') && shows('without blocking access'), 'mount monitoring overrides folders and prevention');
+ok(!shows('sudo sh -c'), 'the setup command goes away when monitoring is ready');
 root.set('clamav-daemon.service', { active: false });
 root.set('clamav-clamonacc.service', { active: false });
 await until(() => !rowOf('Watch folders all the time')._switch.sensitive && shows('Turn on "Keep the scanner ready" first'), 'without the scanner it is off and says why');
