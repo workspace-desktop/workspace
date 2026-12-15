@@ -90,7 +90,7 @@ export function mount(ctx, widget, box) {
             rows('missing', () => [missingTool('USBGuard', WHAT, 'usbguard')]);
         } else if (!daemon.active) {
             rows(`setup ${hasBridgeUnit}`, () => [
-                talkingRow('USB protection is off', 'New USB devices may stay blocked until you restart the computer.'),
+                talkingRow('USB protection is off', 'USBGuard is not running. If you just turned it off, new USB devices may stay blocked until you restart the computer.'),
                 commandRow('Turn it on', 'Plug in your keyboard, your mouse and everything else you use first. '
                     + 'This command writes a list that allows all devices connected right now, and only then starts the protection. '
                     + 'Without that list, you could lose access to your keyboard and mouse. Run the whole command in a terminal:', Guard.setupCommand(hasBridgeUnit)),
