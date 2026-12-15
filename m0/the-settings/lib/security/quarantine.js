@@ -17,7 +17,7 @@ const move = (from, to) => new Promise((resolve, reject) => {
 });
 
 const regularFile = (path) => Gio.File.new_for_path(path)
-    .query_info('standard::type,unix::mode', NOFOLLOW, null);
+    .query_info('standard::type,unix::mode,id::file', NOFOLLOW, null);
 
 /** Move one find into the quarantine folder. Rejects when the file cannot be moved. */
 export async function quarantine({ path, virus }) {
@@ -36,8 +36,17 @@ export async function quarantine({ path, virus }) {
         await move(path, stored);
     } catch (e) {
         // A move across file systems can copy the file but fail to remove the original.
-        if (GLib.file_test(path, GLib.FileTest.EXISTS)) GLib.unlink(stored);
-        if (!GLib.file_test(stored, GLib.FileTest.EXISTS)) GLib.unlink(at(`${id}.json`));
+        // For local files GIO builds the file ID from the device and inode.
+        const original = info.get_attribute_string('id::file');
+        try {
+            if (original && regularFile(path).get_attribute_string('id::file') === original) GLib.unlink(stored);
+        } catch { /* Keep the copy if we cannot check the original. */ }
+        try {
+            regularFile(stored);
+            GLib.chmod(stored, 0o400);
+        } catch (error) {
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) GLib.unlink(at(`${id}.json`));
+        }
         throw e;
     }
     if (GLib.chmod(stored, 0o400) !== 0) {

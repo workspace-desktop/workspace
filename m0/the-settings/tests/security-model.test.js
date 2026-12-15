@@ -1,6 +1,7 @@
 // The parsers and rules behind the Security pages, for every distribution variant.
 // Needs no bus and no display: gjs -m m0/the-settings/tests/security-model.test.js
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 const scratch = GLib.dir_make_tmp('security-model-XXXXXX');
@@ -182,6 +183,23 @@ if (GLib.file_test('/dev/shm', GLib.FileTest.IS_DIR) && sh('test -w /dev/shm && 
         GLib.unlink(`${dir}/original`);
         GLib.rmdir(dir);
     }
+}
+// A different file can take the old name before the move reports an error.
+const local = Object.getPrototypeOf(Gio.File.new_for_path(bad));
+const finishMove = local.move_finish;
+try {
+    local.move_finish = function (result) {
+        finishMove.call(this, result);
+        write(bad, 'new');
+        throw new Error('Move failed');
+    };
+    const moved = await Quarantine.quarantine({ path: bad, virus: 'V' }).then(() => true, () => false);
+    const [copy] = Quarantine.listQuarantine();
+    same([moved, read(bad), copy && read(`${Scan.QUARANTINE_DIR}/${copy.id}.file`)], [false, 'new', 'virus'],
+        'a replacement at the old name does not cost the original file or its note');
+    Quarantine.deleteForGood(copy);
+} finally {
+    local.move_finish = finishMove;
 }
 const chmod = GLib.chmod;
 try {
