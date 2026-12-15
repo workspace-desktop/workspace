@@ -4,6 +4,8 @@
 // wallpaper follows ownership — picture by owner, the rest by mention.
 //
 //   gjs -m the-settings/tests/profile-apply.test.js
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import System from 'system';
 import { arrangementToApply } from '../pages/profiles.js';
 
@@ -106,6 +108,21 @@ check('user-owned picture beats a profile picture', out7.wallpaper.default === '
 const out8 = arrangementToApply({}, preset, 'Asthma');
 check('empty current: the preset applies as-is', out8.wallpaper.mode === 'fill' && out8.shell === undefined);
 check('empty current, no wallpaper anywhere: none invented', arrangementToApply({}, noWp, 'Bare').wallpaper === undefined);
+
+// Applying the shipped Workspace preset keeps user settings intact.
+{
+    const here = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+    const wsPath = GLib.build_filenamev([here, '..', '..', 'config', 'presets', 'workspace.json']);
+    const [, bytes] = GLib.file_get_contents(wsPath);
+    const ws = JSON.parse(new TextDecoder().decode(bytes));
+    const applied = arrangementToApply(current, ws.config, ws.name);
+    check('workspace preset applies two bars', Array.isArray(applied.bars) && applied.bars.length === 2);
+    check('workspace preset keeps user accent, input, and wallpaper',
+        applied.shell?.accent === '#ed5b00'
+        && applied.input?.mouse?.speed === 0.4
+        && applied.wallpaper?.default === '/home/me/pic.png'
+        && applied.wallpaper?.desktop?.icons === true);
+}
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
 print('all profile-apply checks passed');
