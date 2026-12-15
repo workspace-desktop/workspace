@@ -261,7 +261,7 @@ same(parseDevice(3, '').allowed, false, 'an empty rule is not allowed');
 write(`${scratch}/usb/usbguard`, '#!/bin/sh\nexit ${FAIL:-0}\n');
 write(`${scratch}/usb/sudo`, '#!/bin/sh\nexec "$@"\n');
 write(`${scratch}/usb/systemctl`, '#!/bin/sh\necho "$@" >> "$LOG"\n');
-write(`${scratch}/usb/install`, '#!/bin/sh\necho "install" >> "$LOG"\n');
+write(`${scratch}/usb/install`, '#!/bin/sh\ncat "$4" > "$LOG.rules"\necho "install" >> "$LOG"\n');
 sh('chmod +x "$1"/*', `${scratch}/usb`);
 write(`${scratch}/usb/devices/usb1/idVendor`, '1d6b');
 write(`${scratch}/usb/devices/1-2/idVendor`, '1234');
@@ -279,10 +279,13 @@ const policy = (lines) => {
 policy('echo "allow id 1d6b:0002"');
 same(setup(false).err.includes('Setup stopped'), true, 'a policy that missed the keyboard stops setup');
 same(GLib.file_test(`${scratch}/usb-log`, GLib.FileTest.EXISTS), false, 'without all rules the setup command never starts USBGuard');
-policy('echo "allow id 1d6b:0002"\necho "allow id 1234:5678"');
+const deviceRule = String.raw`allow id 1234:5678 name "Keyboard parent-hash \"fake\"" hash "own="`;
+policy(`printf "%s\\n" 'allow id 1d6b:0002' '${deviceRule} parent-hash "hub=" with-interface 03:01:01'`);
 for (const bridge of [false, true]) {
     const units = bridge ? 'usbguard.service usbguard-dbus.service' : 'usbguard.service';
     same(setup(bridge).ok, true, 'setup asks for rules without port numbers');
+    same(read(`${scratch}/usb-log.rules`), `allow id 1d6b:0002\n${deviceRule} with-interface 03:01:01\n`,
+        'the rule keeps the device hash and the quoted name but drops the hub hash');
     same(read(`${scratch}/usb-log`).trim().split('\n').slice(-4),
         ['install', 'unmask usbguard.service', `enable ${units}`, `restart ${units}`], 'setup writes the rules first and starts only installed units');
 }

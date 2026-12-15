@@ -26,6 +26,7 @@ export function setupCommand(bridge) {
 new=$(mktemp /tmp/usbguard.XXXXXXXXXX)
 trap "unlink \\"$new\\"" EXIT
 usbguard generate-policy -P > "$new"
+sed -i "s/ parent-hash \\"[^\\"]*\\"//g" "$new"
 set -- /sys/bus/usb/devices/*/idVendor
 if ! test -f "$1" || test "$(grep -c "^allow " "$new")" != "$#"; then
     echo "USBGuard could not list every USB device. Setup stopped." >&2
