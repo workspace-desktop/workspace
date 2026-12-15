@@ -110,6 +110,13 @@ export function mountOf(path) {
     return `${fs.point} ${fs.root} ${diskNumber(`${fs.source}`)}`;
 }
 
+/** The real folder of a file, behind any links. */
+export function folderOf(path) {
+    const fd = GLib.open(`${GLib.path_get_dirname(path)}/.`, 0, 0);
+    if (fd < 0) return '';
+    try { return GLib.file_read_link(`/proc/self/fd/${fd}`); } finally { GLib.close(fd); }
+}
+
 /** Another disk, or none, is where the one with this report was. */
 export const diskAway = ({ path, mount }) => !!mount && mountOf(path) !== mount;
 

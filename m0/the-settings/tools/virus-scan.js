@@ -141,7 +141,7 @@ async function run(scan, choice, progress, earlier, unix) {
         if (r.kind === 'found') {
             scan.found += 1;
             if (scan.finds.length < Scan.MAX_FINDS)
-                scan.finds.push({ path: r.path, virus: r.virus, mount: Scan.mountOf(r.path) });
+                scan.finds.push({ path: r.path, virus: r.virus, folder: Scan.folderOf(r.path), mount: Scan.mountOf(r.path) });
         }
         progress.soon();
     });

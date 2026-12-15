@@ -176,6 +176,19 @@ sh('ln "$1" "$2"', bad, `${scratch}/second`);
 same([await Quarantine.quarantine({ path: bad, virus: 'V' }).then(() => '', (e) => e.message.split(',')[0]), sh('stat -c %a "$1"', bad).out],
     ['This file has more than one name', '755\n'], 'a file with a second name keeps its place and mode');
 GLib.unlink(`${scratch}/second`);
+// The folder of a find turns into a link to a folder with a file of the same name.
+write(`${scratch}/found/key`, 'virus');
+write(`${scratch}/private/key`, 'precious');
+const swapped = { path: `${scratch}/found/key`, virus: 'V', folder: Scan.folderOf(`${scratch}/found/key`), mount: Scan.mountOf(`${scratch}/found/key`) };
+GLib.rename(`${scratch}/found`, `${scratch}/found.old`);
+sh('ln -s "$1" "$2"', `${scratch}/private`, `${scratch}/found`);
+same([(await Quarantine.quarantine(swapped).then(() => '', (e) => e.message)).split('.')[0], read(`${scratch}/private/key`), Quarantine.listQuarantine()],
+    ['The folder has changed since the scan', 'precious', []], 'a link in place of the folder cannot move another file');
+GLib.unlink(`${scratch}/found`);
+GLib.rename(`${scratch}/found.old`, `${scratch}/found`);
+await Quarantine.quarantine(swapped);
+for (const item of Quarantine.listQuarantine()) Quarantine.deleteForGood(item);
+same(GLib.file_test(swapped.path, GLib.FileTest.EXISTS), false, 'in the unchanged folder it moves');
 
 // A report stays while the disk is away, and goes when only the folder is gone.
 const lost = `${scratch}/lost/file`;

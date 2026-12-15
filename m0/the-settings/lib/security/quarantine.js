@@ -4,7 +4,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { QUARANTINE_DIR, writeJson } from './scan.js';
+import { diskAway, QUARANTINE_DIR, writeJson } from './scan.js';
 
 const OCCUPIED = 'There is already a file with this name in the old place.';
 const occupied = (path) => GLib.file_test(path, GLib.FileTest.EXISTS) || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
@@ -39,11 +39,25 @@ const openFolder = (path) => {
 };
 
 /** Move one find into the quarantine folder. Rejects when the file cannot be moved. */
-export async function quarantine({ path, virus }) {
-    const info = regularFile(path);
-    if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('This is not a normal file any more.');
-    if (info.get_attribute_uint32('unix::nlink') > 1)
-        throw new Error('This file has more than one name, so moving it would not close it off. It stays where it is.');
+export async function quarantine(find) {
+    const { path, virus } = find;
+    const fd = openFolder(path);
+    try {
+        // Everything goes through the open folder. A link that replaces it after the
+        // scan could otherwise move a file that nobody reported.
+        const folder = GLib.file_read_link(`/proc/self/fd/${fd}`);
+        if ((find.folder && find.folder !== folder) || diskAway(find))
+            throw new Error('The folder has changed since the scan. Scan it again first.');
+        const source = `/proc/self/fd/${fd}/${GLib.path_get_basename(path)}`;
+        const info = regularFile(source);
+        if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('This is not a normal file any more.');
+        if (info.get_attribute_uint32('unix::nlink') > 1)
+            throw new Error('This file has more than one name, so moving it would not close it off. It stays where it is.');
+        await store(source, info, { path, folder, virus });
+    } finally { GLib.close(fd); }
+}
+
+async function store(source, info, note) {
     GLib.mkdir_with_parents(QUARANTINE_DIR, 0o700);
     if (GLib.chmod(QUARANTINE_DIR, 0o700) !== 0)
         throw new Error('Settings could not make the quarantine folder private.');
@@ -51,20 +65,16 @@ export async function quarantine({ path, virus }) {
     const mode = info.get_attribute_uint32('unix::mode') & 0o777;
     // The note about where the file came from is written first: a moved file without
     // it could not go back.
-    const fd = openFolder(path);
-    try {
-        const folder = GLib.file_read_link(`/proc/self/fd/${fd}`);
-        writeJson(at(`${id}.json`), { path, folder, virus, mode, moved: Math.floor(Date.now() / 1000) });
-    } finally { GLib.close(fd); }
+    writeJson(at(`${id}.json`), { ...note, mode, moved: Math.floor(Date.now() / 1000) });
     const stored = at(`${id}.file`);
     try {
-        await move(path, stored);
+        await move(source, stored);
     } catch (e) {
         // A move across file systems can copy the file but fail to remove the original.
         // For local files GIO builds the file ID from the device and inode.
         const original = info.get_attribute_string('id::file');
         try {
-            if (original && regularFile(path).get_attribute_string('id::file') === original) GLib.unlink(stored);
+            if (original && regularFile(source).get_attribute_string('id::file') === original) GLib.unlink(stored);
         } catch { /* Keep the copy if we cannot check the original. */ }
         try {
             regularFile(stored);
@@ -75,7 +85,7 @@ export async function quarantine({ path, virus }) {
         throw e;
     }
     if (GLib.chmod(stored, 0o400) !== 0) {
-        await move(stored, path);
+        await move(stored, source);
         GLib.unlink(at(`${id}.json`));
         throw new Error('Settings could not change the file permissions. The file is back in its original folder.');
     }
