@@ -140,7 +140,12 @@ same([files[Service.SCHEDULED_UNIT].includes('ConditionACPower=true'), files[Ser
 if (GLib.find_program_in_path('systemd-analyze')) {
     for (const [name, text] of Object.entries(files)) write(`${scratch}/units/${name}`, text);
     const check = sh('cd "$1" && exec systemd-analyze --user verify ./*.timer ./*.service', `${scratch}/units`);
-    same([check.ok, check.err], [true, ''], 'systemd accepts the unit files');
+    // A container without a system bus can print unrelated diagnostics.
+    const warnings = (text) => text.split('\n').filter((line) => Object.keys(files).some((name) => line.includes(name)));
+    same([check.ok, warnings(check.err)], [true, []], 'systemd accepts the unit files');
+    const warning = `${Service.TIMER_UNIT}:4: Unknown key`;
+    same(warnings(`Failed to connect to system bus: No such file or directory\n${warning}\n`), [warning],
+        'the system bus warning does not hide a unit warning');
 }
 
 // --- quarantine ---

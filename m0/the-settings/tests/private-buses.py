@@ -69,7 +69,7 @@ def run_test(root, inherited, command):
     for candidate in set(filter(None, ";".join(inherited).split(";"))):
         try:
             host_guids.add(auth_guid(candidate))
-        except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError, TimeoutError):
             pass  # The host bus may be absent or inaccessible in CI.
     if guids[0] == guids[1] or host_guids.intersection(guids):
         raise RuntimeError("The test needs two distinct buses, separate from the host buses")
