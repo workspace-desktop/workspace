@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run one test with two private buses, no D-Bus activation, and a temporary home."""
+"""Run one test with two private buses, no D-Bus activation, and a temporary home.
+
+Check inherited addresses with DBUS_SYSTEM_BUS_ADDRESS=tcp:host=127.0.0.1,port=1 python3 tests/private-buses.py true
+"""
 
 import os
 from pathlib import Path
@@ -67,6 +70,8 @@ def run_test(root, inherited, command):
         raise RuntimeError("The test bus advertised a different authentication GUID")
     host_guids = set()
     for candidate in set(filter(None, ";".join(inherited).split(";"))):
+        if not candidate.startswith("unix:"):
+            continue
         try:
             host_guids.add(auth_guid(candidate))
         except (FileNotFoundError, ConnectionRefusedError, PermissionError, TimeoutError):
