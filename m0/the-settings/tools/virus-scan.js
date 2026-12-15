@@ -43,13 +43,20 @@ const readAll = async (stream, onBytes) => {
     }
 };
 
-/** How many files `find` lists. */
+/** Count normal files and names with a line break in one filesystem walk. */
 const countFiles = async (args) => {
-    let n = 0;
-    const child = spawn([...args, '-printf', '.'], Gio.SubprocessFlags.STDERR_SILENCE);
-    await readAll(child.get_stdout_pipe(), (b) => { n += b.get_size(); });
+    let total = 0;
+    let oddNames = 0;
+    const child = spawn(args, Gio.SubprocessFlags.STDERR_SILENCE);
+    await readAll(child.get_stdout_pipe(), (b) => {
+        const arr = b.toArray();
+        let odd = 0;
+        for (let i = 0; i < arr.length; i++) if (arr[i] === 111 /* 'o' */) odd += 1;
+        oddNames += odd;
+        total += arr.length - odd;
+    });
     await exit(child);
-    return n;
+    return { total, oddNames };
 };
 
 const serviceAnswers = async () => {
@@ -86,7 +93,7 @@ const keepEarlier = (scan, earlier, seen) => {
     scan.finds = [...scan.finds, ...kept].slice(0, Scan.MAX_FINDS);
 };
 
-async function run(scan, choice) {
+async function run(scan, choice, progress) {
     const missing = choice.folders.filter((f) => !GLib.file_test(f, GLib.FileTest.IS_DIR));
     choice.folders = choice.folders.filter((f) => !missing.includes(f));
     if (!choice.folders.length) throw new Error('The folder to scan is not there.');
@@ -95,10 +102,12 @@ async function run(scan, choice) {
     if (scan.engine === 'program' && !GLib.find_program_in_path('clamscan'))
         throw new Error('The scanner service does not answer, and the clamscan program is not installed.');
 
-    scan.total = await countFiles(Scan.findArgs(choice));
-    scan.oddNames = await countFiles(Scan.findArgs(choice, { odd: true }));
+    const counts = await countFiles(Scan.countFindArgs(choice));
+    scan.total = counts.total;
+    scan.oddNames = counts.oddNames;
     if (cancelled) return;
     scan.state = 'scanning';
+    progress.now();
 
     let fatal = '';
     let scanner;
@@ -126,9 +135,11 @@ async function run(scan, choice) {
         }
         scan.scanned += 1;
         if (r.kind === 'unreadable') scan.unreadable += 1;
-        if (r.kind !== 'found') return;
-        scan.found += 1;
-        if (scan.finds.length < Scan.MAX_FINDS) scan.finds.push({ path: r.path, virus: r.virus });
+        if (r.kind === 'found') {
+            scan.found += 1;
+            if (scan.finds.length < Scan.MAX_FINDS) scan.finds.push({ path: r.path, virus: r.virus });
+        }
+        progress.soon();
     });
     await readAll(scanner.get_stdout_pipe(), (b) => lines.push(b.toArray()));
     lines.end();
@@ -164,20 +175,47 @@ async function main() {
         total: 0, scanned: 0, unreadable: 0, oddNames: 0, found: 0, finds: [], error: '',
     };
     const save = () => Scan.writeJson(Scan.PROGRESS_PATH, scan);
-    save();
-    const ticker = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 1, () => {
-        save();
-        return GLib.SOURCE_CONTINUE;
-    });
+    // Write progress only when the scan actually moves, at most once a second, so an
+    // idle wait on the scanner causes no timer wakeups or tmpfs rewrites.
+    let flushTimer = 0;
+    let dirty = false;
+    const progress = {
+        now() {
+            dirty = false;
+            if (flushTimer) {
+                GLib.source_remove(flushTimer);
+                flushTimer = 0;
+            }
+            save();
+        },
+        soon() {
+            dirty = true;
+            if (flushTimer) return;
+            flushTimer = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 1, () => {
+                flushTimer = 0;
+                if (dirty) {
+                    dirty = false;
+                    save();
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        stop() {
+            dirty = false;
+            if (flushTimer) GLib.source_remove(flushTimer);
+            flushTimer = 0;
+        },
+    };
+    progress.now();
 
     try {
-        await run(scan, choice);
+        await run(scan, choice, progress);
         if (cancelled) scan.state = 'cancelled';
     } catch (e) {
         scan.state = cancelled ? 'cancelled' : 'failed';
         scan.error = cancelled ? '' : `${e.message}`.split('\n')[0];
     }
-    GLib.source_remove(ticker);
+    progress.stop();
     for (const c of children) c.force_exit();
     scan.finished = Math.floor(Date.now() / 1000);
     const { found } = scan;

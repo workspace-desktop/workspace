@@ -110,6 +110,8 @@ const choice = { folders: [tree], exclude: [`${tree}/skip [me]`] };
 const find = (options) => sh('exec "$@"', ...Scan.findArgs(choice, options), '-printf', '%f|').out.split('|').filter(Boolean).sort();
 same(find(), ['-dash', 'a.txt', 'c.txt', 'd'], 'a folder to leave out is matched by name, not as a pattern');
 same(find({ odd: true }), ['new\nline'], 'names with a line break are counted apart');
+const combined = sh('exec "$@"', ...Scan.countFindArgs(choice)).out;
+same([combined.replace(/[^.]/g, '').length, combined.replace(/[^o]/g, '').length], [4, 1], 'single find pass counts normal and line-break names');
 same(Scan.programArgs(choice).includes(`--exclude-dir=^${tree}/skip \\[me\\](/|$)`), true, 'clamscan gets an escaped expression');
 same(Scan.cleanFolders(['/a/../b', '/b', 'relative', '/x\ny', 7]), ['/b'], 'only plain absolute folders are kept');
 same(Scan.cleanFolders(null), [], 'a broken list is empty');

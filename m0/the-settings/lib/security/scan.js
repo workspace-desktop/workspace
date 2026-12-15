@@ -94,6 +94,13 @@ export function findArgs({ folders, exclude }, { odd = false } = {}) {
         '-type', 'f', ...(odd ? [] : ['!']), '-path', '*\n*'];
 }
 
+/** One find walk that prints 'o' for names with a line break and '.' for every other file. */
+export function countFindArgs({ folders, exclude }) {
+    const prune = exclude.flatMap((p, i) => [...(i ? ['-o'] : []), '-path', globEscape(p)]);
+    return ['find', ...folders, ...(prune.length ? ['(', ...prune, ')', '-prune', '-o'] : []),
+        '-type', 'f', '(', '-path', '*\n*', '-printf', 'o', '-o', '-printf', '.', ')'];
+}
+
 /** Through the scanner service: many small calls that cost nothing to start. */
 export const serviceArgs = () => ['xargs', '-0', '-r', '-n', '256',
     'clamdscan', '--fdpass', '--no-summary', '--stdout', '--'];
@@ -120,17 +127,18 @@ export function parseLine(line) {
 /** Splits output that arrives in pieces into lines, on bytes, so a character that
  * arrives in two halves stays whole. Bytes that are not UTF-8 become U+FFFD. */
 export function lineReader(onLine) {
-    const decoder = new TextDecoder();
     let rest = [];
     const decode = (last) => {
+        if (!rest.length) return UTF8.decode(last);
         const all = new Uint8Array(rest.reduce((n, p) => n + p.length, 0) + last.length);
         let at = 0;
-        for (const p of [...rest, last]) {
+        for (const p of rest) {
             all.set(p, at);
             at += p.length;
         }
+        all.set(last, at);
         rest = [];
-        return decoder.decode(all);
+        return UTF8.decode(all);
     };
     return {
         push(bytes) {
@@ -139,6 +147,7 @@ export function lineReader(onLine) {
             if (end + 1 < bytes.length) rest.push(bytes.slice(end + 1));
         },
         end() {
+            if (!rest.length) return;
             const line = decode(new Uint8Array());
             if (line) onLine(line);
         },
