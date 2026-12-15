@@ -13,7 +13,7 @@ import * as Service from '../lib/security/scan-service.js';
 import { installCommand } from '../lib/security/distro.js';
 import { setUnit, watchUnits } from '../lib/security/units.js';
 import {
-    commandRow, fileRow, liveSwitch, missingTool, pickFolder, refresher, section, talkingRow, workButton,
+    commandRow, fileRow, liveSwitch, missingTool, pickFolder, plain, refresher, section, talkingRow, workButton,
 } from '../lib/security/rows.js';
 import { findsSection } from './virus-finds.js';
 import { monitoringSection } from './virus-monitoring.js';
@@ -23,13 +23,21 @@ const WHAT = 'ClamAV compares files with a list of known viruses.';
 const when = (seconds) => GLib.DateTime.new_from_unix_local(seconds)?.format('%e %b, %H:%M').trim() || '';
 const files = (n) => (n === 1 ? '1 file' : `${n.toLocaleString('en-US')} files`);
 
-/** One sentence on a finished scan. */
 export function describeResult(r) {
     if (!r) return 'No scan has run yet.';
     const at = when(r.finished);
-    if (r.state === 'failed') return `The scan on ${at} did not finish. ${r.error}`;
     if (r.state === 'cancelled') return `You stopped the scan on ${at} after ${files(r.scanned)}.`;
-    const parts = [`Last scan on ${at}: ${files(r.scanned)}, ${r.found ? `${r.found} reported` : 'nothing found'}.`];
+    const issues = r.issues || [];
+    const partial = issues.length || r.unreadable || r.oddNames || r.finds?.length;
+    const outcome = r.found || partial ? `${r.found} reported` : 'nothing found';
+    const parts = [r.state === 'failed' ? `The scan on ${at} did not finish. ${plain(r.error)}`
+        : `Last scan on ${at}: ${files(r.scanned)}, ${outcome}.`];
+    if (r.finds?.length > r.found) parts.push('The list also includes earlier reports.');
+    for (const issue of issues) {
+        if (issue.reason === 'missing') parts.push(`The scan skipped ${plain(issue.path)} because it was unavailable.`);
+        if (issue.reason === 'walk') parts.push('Some folders could not be read and were not checked.');
+        if (issue.reason === 'scanner') parts.push('ClamAV reported an error and may have skipped some content.');
+    }
     if (r.unreadable) parts.push(`${files(r.unreadable)} could not be read.`);
     if (r.oddNames) parts.push(`${files(r.oddNames)} with a line break in the name ${r.oddNames === 1 ? 'was' : 'were'} skipped, which is unusual.`);
     return parts.join(' ');
@@ -193,7 +201,7 @@ export function mount(ctx, widget, box) {
     const scanGroup = section('Scan', 'Looks through your files once. It reads them and changes nothing.');
     for (const r of [scan, schedule]) addRow(scanGroup._card, r);
 
-    const finds = findsSection(ctx, () => showScan());
+    const finds = findsSection(ctx, () => finds.show(Scan.readScan(Scan.RESULT_PATH)));
     const monitoring = monitoringSection(system, reader.ask);
     const part = (key) => [() => Scan.loadChoice()[key], (list) => Scan.saveChoice({ ...Scan.loadChoice(), [key]: list })];
     for (const w of [

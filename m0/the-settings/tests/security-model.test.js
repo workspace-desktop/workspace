@@ -112,6 +112,10 @@ const choice = { folders: [tree], exclude: [`${tree}/skip [me]`] };
 const find = (options) => sh('exec "$@"', ...Scan.findArgs(choice, options), '-printf', '%f|').out.split('|').filter(Boolean).sort();
 same(find(), ['-dash', 'a.txt', 'c.txt', 'd'], 'a folder to leave out is matched by name, not as a pattern');
 same(find({ odd: true }), ['new\nline'], 'names with a line break are counted apart');
+sh('ln -s "$1" "$2"', tree, `${scratch}/chosen`);
+const linked = { folders: [`${scratch}/chosen`], exclude: [] };
+same(sh('exec "$@"', ...Scan.countFindArgs(linked)).out.length, 6, 'the count follows a chosen folder link');
+same(sh('exec "$@"', ...Scan.findArgs(linked), '-printf', '.').out, '.....', 'the service follows the chosen link too');
 const combined = sh('exec "$@"', ...Scan.countFindArgs(choice)).out;
 same([combined.replace(/[^.]/g, '').length, combined.replace(/[^o]/g, '').length], [4, 1], 'single find pass counts normal and line-break names');
 same(Scan.programArgs(choice).includes(`--exclude-dir=^${tree}/skip \\[me\\](/|$)`), true, 'clamscan gets an escaped expression');
@@ -125,6 +129,7 @@ same(Scan.loadChoice(), { folders: ['/a'], exclude: [] }, 'an empty list to leav
 write(Scan.RESULT_PATH, '{"state":"odd","finds":[{"path":1},{"path":"/a","virus":"V"}],"scanned":-4}');
 same([Scan.readScan(Scan.RESULT_PATH).state, Scan.readScan(Scan.RESULT_PATH).finds, Scan.readScan(Scan.RESULT_PATH).scanned],
     ['failed', [{ path: '/a', virus: 'V' }], 0], 'a damaged result file reads as failed');
+same(Scan.readScan(Scan.RESULT_PATH).issues, [], 'older scan results have no recorded gaps');
 same(Scan.readScan('/nonexistent'), null, 'no result yet');
 
 // --- systemd ---

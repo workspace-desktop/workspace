@@ -162,6 +162,11 @@ button('Stop').emit('clicked');
 await until(() => button('Scan now') && shows('You stopped the scan'), 'Stop ends it');
 GLib.unlink(`${files}/SLOW.txt`);
 const originalPath = GLib.getenv('PATH');
+const during = `${files}/during`;
+GLib.file_set_contents(during, 'x');
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: [{ path: during, virus: 'Test' }] });
+open(virus);
+await until(() => button('Move to quarantine'), 'a previous find is available before a new scan');
 Mock.fakePrograms(`${HOME}/ping`, {
     clamdscan: 'echo ping > "$HOME/pinging"; exec sleep 30',
     clamscan: 'exit 1',
@@ -169,9 +174,62 @@ Mock.fakePrograms(`${HOME}/ping`, {
 });
 button('Scan now').emit('clicked');
 await until(() => button('Stop') && GLib.file_test(`${HOME}/pinging`, GLib.FileTest.EXISTS), 'the service check is running');
+button('Move to quarantine').emit('clicked');
+await until(() => button('Stop') && button('Put back') && !button('Move to quarantine'), 'quarantine updates during a scan');
 button('Stop').emit('clicked');
 await until(() => button('Scan now') && shows('You stopped the scan') && shows('after 0 files'), 'Stop ends the service check');
 ok(!GLib.file_test(`${HOME}/walked`, GLib.FileTest.EXISTS), 'a cancelled service check never starts find');
+GLib.setenv('PATH', originalPath, true);
+// Scan with both engines. Run the same worker a scheduled scan would use.
+const scanAgain = async (choice) => {
+    Scan.saveChoice(choice);
+    const worker = Gio.Subprocess.new(argv.slice(0, 3), Gio.SubprocessFlags.NONE);
+    await new Promise((resolve) => worker.wait_async(null, resolve));
+    return Scan.readScan(Scan.RESULT_PATH);
+};
+const skipped = `${files}/skip/device`;
+const locked = `${files}/locked`;
+const missing = `${HOME}/unplugged`;
+GLib.mkdir_with_parents(skipped, 0o700);
+GLib.mkdir_with_parents(locked, 0o700);
+const prior = [`${files}/a.txt`, `${files}/unreadable`, `${skipped}/VIRUS`, `${locked}/old`];
+for (const path of prior) GLib.file_set_contents(path, 'x');
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: prior.map((path) => ({ path, virus: 'Test' })) });
+const selection = { folders: [files, skipped, missing], exclude: [`${files}/skip`] };
+Mock.fakePrograms(`${HOME}/service`, { clamdscan: Mock.FAKE_SCANNER.replace('  *VIRUS*)', '  *unreadable) echo "$f: Access denied";;\n  *VIRUS*)') });
+GLib.chmod(locked, 0);
+try {
+    const service = await scanAgain(selection);
+    ok(service.engine === 'service' && service.total === 2 && service.found === 0, 'a chosen folder under an exclusion stays out of the service scan');
+    ok(service.finds.map((f) => f.path).join() === prior.slice(1).join(), 'only an earlier report with a clean answer disappears');
+    await until(() => shows('Some folders could not be read') && shows(missing) && !shows('nothing found'), 'the service reports unreadable and unplugged folders');
+    GLib.setenv('PATH', originalPath, true);
+    Mock.fakePrograms(`${HOME}/program`, {
+        clamscan: 'echo "LibClamAV Error: partial archive"; echo "$HOME/files/a.txt: OK"; exit ${STATUS:-0}',
+    });
+    const program = await scanAgain(selection);
+    ok(program.engine === 'program' && program.state === 'done' && program.issues.some((i) => i.reason === 'scanner'),
+        'a library error does not fail a completed clamscan run');
+    await until(() => shows('Some folders could not be read') && shows('skipped some content'), 'the program reports unreadable folders too');
+    GLib.setenv('STATUS', '2', true);
+    const failed = await scanAgain(selection);
+    ok(failed.scanned === 1 && failed.state === 'failed', 'exit status 2 fails a scan even after a file was checked');
+} finally {
+    GLib.chmod(locked, 0o700);
+    GLib.unsetenv('STATUS');
+    GLib.setenv('PATH', originalPath, true);
+}
+Mock.fakePrograms(`${HOME}/walk`, {
+    clamdscan: Mock.FAKE_SCANNER,
+    find: 'case "$*" in *-print0*) printf "%s\\0" "$HOME/files/a.txt"; exit 1;; *) printf .;; esac',
+});
+const raced = await scanAgain({ folders: [files], exclude: [] });
+ok(raced.issues.some((i) => i.reason === 'walk'), 'the service reports a failed walk even after a successful count');
+GLib.setenv('PATH', originalPath, true);
+Mock.fakePrograms(`${HOME}/badname`, { clamscan: 'printf "/bad\\377: Test.Report FOUND\\n"; exit 1' });
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done' });
+await scanAgain(selection);
+await until(() => shows('Test.Report') && shows('cannot move this file') && !button('Move to quarantine'), 'a find with invalid UTF-8 is visible without a move button');
 GLib.setenv('PATH', originalPath, true);
 user.mode = 'fail';
 button('Scan now').emit('clicked');

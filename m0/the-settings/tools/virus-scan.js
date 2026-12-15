@@ -55,8 +55,7 @@ const countFiles = async (args) => {
         oddNames += odd;
         total += arr.length - odd;
     });
-    await exit(child);
-    return { total, oddNames };
+    return { total, oddNames, status: await exit(child) };
 };
 
 const serviceAnswers = async () => {
@@ -84,19 +83,14 @@ const notify = (found) => new Promise((resolve) => {
         });
 });
 
-// Earlier finds stay listed while the file exists, unless this scan looked at it again.
-const keepEarlier = (scan, earlier, seen) => {
-    const covered = (p) => scan.state === 'done' && seen.some((f) => f === '/' || p === f || p.startsWith(`${f}/`));
-    const listed = new Set(scan.finds.map((f) => f.path));
-    const kept = (earlier?.finds || []).filter((f) => !listed.has(f.path) && !covered(f.path)
-        && GLib.file_test(f.path, GLib.FileTest.EXISTS));
-    scan.finds = [...scan.finds, ...kept].slice(0, Scan.MAX_FINDS);
-};
-
-async function run(scan, choice, progress) {
-    const missing = choice.folders.filter((f) => !GLib.file_test(f, GLib.FileTest.IS_DIR));
-    choice.folders = choice.folders.filter((f) => !missing.includes(f));
-    if (!choice.folders.length) throw new Error('The folder to scan is not there.');
+async function run(scan, choice, progress, earlier) {
+    choice.folders = choice.folders.filter((f) => {
+        if (Scan.under(f, choice.exclude)) return false;
+        if (GLib.file_test(f, GLib.FileTest.IS_DIR)) return true;
+        scan.issues.push({ reason: 'missing', path: f });
+        return false;
+    });
+    if (!choice.folders.length) throw new Error('No folders are available to scan.');
 
     scan.engine = await serviceAnswers() ? 'service' : 'program';
     if (cancelled) return;
@@ -104,6 +98,7 @@ async function run(scan, choice, progress) {
         throw new Error('The scanner service does not answer, and the clamscan program is not installed.');
 
     const counts = await countFiles(Scan.countFindArgs(choice));
+    if (counts.status && !cancelled) scan.issues.push({ reason: 'walk' });
     scan.total = counts.total;
     scan.oddNames = counts.oddNames;
     if (cancelled) return;
@@ -112,10 +107,11 @@ async function run(scan, choice, progress) {
 
     let fatal = '';
     let scanner;
+    let walk;
     if (scan.engine === 'service') {
         const find = spawn([...Scan.findArgs(choice), '-print0'], Gio.SubprocessFlags.STDERR_SILENCE);
         scanner = spawn(Scan.serviceArgs(), Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
-        exit(find);
+        walk = exit(find);
         scanner.get_stdin_pipe().splice_async(find.get_stdout_pipe(),
             Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
             GLib.PRIORITY_DEFAULT, null, (s, res) => {
@@ -134,6 +130,9 @@ async function run(scan, choice, progress) {
             if (scan.engine === 'service') scanner.force_exit();
             return;
         }
+        // Only a clean answer about this file clears an earlier report.
+        if (r.kind === 'clean' && earlier.has(r.path) && Scan.under(r.path, choice.folders)
+            && !Scan.under(r.path, choice.exclude)) earlier.delete(r.path);
         scan.scanned += 1;
         if (r.kind === 'unreadable') scan.unreadable += 1;
         if (r.kind === 'found') {
@@ -145,8 +144,13 @@ async function run(scan, choice, progress) {
     await readAll(scanner.get_stdout_pipe(), (b) => lines.push(b.toArray()));
     lines.end();
     const status = await exit(scanner);
+    const walkStatus = walk && await walk;
     if (cancelled) return;
-    if (fatal) throw new Error(fatal);
+    if (walkStatus && !counts.status) scan.issues.push({ reason: 'walk' });
+    if (scan.engine === 'program' && status > 1)
+        throw new Error(fatal || 'ClamAV stopped with an error. Some files may not have been checked.');
+    if (fatal && (scan.engine === 'service' || !scan.scanned)) throw new Error(fatal);
+    if (fatal) scan.issues.push({ reason: 'scanner' });
     if (status >= 124 || (scan.total > 0 && scan.scanned === 0))
         throw new Error('The scanner stopped without an answer.');
     scan.state = 'done';
@@ -169,11 +173,12 @@ async function main() {
     const choice = Scan.loadChoice();
     if (folders.length) Object.assign(choice, { folders, exclude: [] });
     choice.exclude = [...choice.exclude, Scan.QUARANTINE_DIR];
-    const seen = [...choice.folders];
+    const previous = Scan.readScan(Scan.RESULT_PATH)?.finds || [];
+    const earlier = new Set(previous.map((f) => f.path));
 
     const scan = {
         state: 'counting', scheduled, engine: 'program', started: Math.floor(Date.now() / 1000), finished: 0,
-        total: 0, scanned: 0, unreadable: 0, oddNames: 0, found: 0, finds: [], error: '',
+        total: 0, scanned: 0, unreadable: 0, oddNames: 0, found: 0, finds: [], issues: [], error: '',
     };
     const save = () => Scan.writeJson(Scan.PROGRESS_PATH, scan);
     // Write progress only when the scan actually moves, at most once a second, so an
@@ -210,7 +215,7 @@ async function main() {
     progress.now();
 
     try {
-        await run(scan, choice, progress);
+        await run(scan, choice, progress, earlier);
         if (cancelled) scan.state = 'cancelled';
     } catch (e) {
         scan.state = cancelled ? 'cancelled' : 'failed';
@@ -220,7 +225,10 @@ async function main() {
     for (const c of children) c.force_exit();
     scan.finished = Math.floor(Date.now() / 1000);
     const { found } = scan;
-    keepEarlier(scan, Scan.readScan(Scan.RESULT_PATH), seen);
+    const listed = new Set(scan.finds.map((f) => f.path));
+    const kept = previous.filter((f) => !listed.has(f.path) && (scan.state !== 'done' || earlier.has(f.path))
+        && Scan.stillReported(f));
+    scan.finds = [...scan.finds, ...kept].slice(0, Scan.MAX_FINDS);
     Scan.writeJson(Scan.RESULT_PATH, scan);
     GLib.unlink(Scan.PROGRESS_PATH);
     if (found > 0 && !cancelled) await notify(found);

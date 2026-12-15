@@ -72,13 +72,30 @@ export function readScan(file) {
         scanned: count(d.scanned),
         unreadable: count(d.unreadable),
         oddNames: count(d.oddNames),
-        found: Math.max(count(d.found), finds.length),
+        issues: (Array.isArray(d.issues) ? d.issues : []).filter((i) => i?.reason === 'walk'
+            || i?.reason === 'scanner' || (i?.reason === 'missing' && usable(i.path))),
+        found: Number.isSafeInteger(d.found) ? count(d.found) : finds.length,
         finds,
         error: typeof d.error === 'string' ? d.error.slice(0, 300) : '',
     };
 }
 
 // --- how the tools are called ------------------------------------------------------
+
+export const under = (path, folders) => folders.some((f) => f === '/' || path === f || path.startsWith(`${f}/`));
+
+// A replacement character can stand for several different names. Never move a guess.
+export const uncertainName = (path) => path.includes('\ufffd');
+
+export function stillReported({ path }) {
+    if (uncertainName(path)) return true;
+    try {
+        Gio.File.new_for_path(path).query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        return true;
+    } catch (e) {
+        return e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED) ?? false;
+    }
+}
 
 const globEscape = (p) => p.replace(/[\\*?[\]]/g, '\\$&');
 const regexEscape = (p) => p.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
@@ -90,14 +107,14 @@ const regexEscape = (p) => p.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
  */
 export function findArgs({ folders, exclude }, { odd = false } = {}) {
     const prune = exclude.flatMap((p, i) => [...(i ? ['-o'] : []), '-path', globEscape(p)]);
-    return ['find', ...folders, ...(prune.length ? ['(', ...prune, ')', '-prune', '-o'] : []),
+    return ['find', '-H', ...folders, '-ignore_readdir_race', ...(prune.length ? ['(', ...prune, ')', '-prune', '-o'] : []),
         '-type', 'f', ...(odd ? [] : ['!']), '-path', '*\n*'];
 }
 
 /** One find walk that prints 'o' for names with a line break and '.' for every other file. */
 export function countFindArgs({ folders, exclude }) {
     const prune = exclude.flatMap((p, i) => [...(i ? ['-o'] : []), '-path', globEscape(p)]);
-    return ['find', ...folders, ...(prune.length ? ['(', ...prune, ')', '-prune', '-o'] : []),
+    return ['find', '-H', ...folders, '-ignore_readdir_race', ...(prune.length ? ['(', ...prune, ')', '-prune', '-o'] : []),
         '-type', 'f', '(', '-path', '*\n*', '-printf', 'o', '-o', '-printf', '.', ')'];
 }
 
@@ -117,7 +134,8 @@ export function parseLine(line) {
     if (!line.startsWith('/')) return null;
     const found = /^(.+): (\S+) FOUND$/.exec(line);
     if (found) return { kind: 'found', path: found[1], virus: found[2] };
-    if (/: (OK|Empty file)$/.test(line)) return { kind: 'clean' };
+    const clean = /: (OK|Empty file)$/.exec(line);
+    if (clean) return { kind: 'clean', path: line.slice(0, clean.index) };
     if (/: (Excluded|Symbolic link)$/.test(line)) return null;
     if (/: .*(ERROR|[Ff]ailed to open|[Aa]ccess denied|[Pp]ermission denied|No such file|Can't access)/.test(line))
         return { kind: 'unreadable' };

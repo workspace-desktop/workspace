@@ -3,6 +3,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
+import { stillReported, uncertainName } from '../lib/security/scan.js';
 import { addRow, clearCard } from '../lib/widgets.js';
 import { deleteForGood, listQuarantine, putBack, quarantine } from '../lib/security/quarantine.js';
 import { confirm, fileRow, plain, section, workButton } from '../lib/security/rows.js';
@@ -35,6 +36,8 @@ export function findsSection(ctx, changed) {
     };
 
     const reportedRow = (find) => {
+        if (uncertainName(find.path))
+            return fileRow(plain(find.path), `Reported as ${plain(find.virus)}. Settings cannot move this file because it could not read the full name.`);
         const r = named(find, [
             workButton('Move to quarantine', () => r, async () => {
                 await quarantine(find);
@@ -64,7 +67,7 @@ export function findsSection(ctx, changed) {
     return {
         widget,
         show(result) {
-            const finds = (result?.finds || []).filter((f) => GLib.file_test(f.path, GLib.FileTest.EXISTS));
+            const finds = (result?.finds || []).filter(stillReported);
             const items = listQuarantine();
             // Rebuilding the same list would lose the focus and a message in a row.
             const key = JSON.stringify([finds, items.map((i) => i.id)]);
