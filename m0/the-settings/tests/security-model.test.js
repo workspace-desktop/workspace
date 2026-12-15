@@ -155,6 +155,39 @@ same([read(bad), sh('stat -c %a "$1"', bad).out, Quarantine.listQuarantine()], [
 sh('ln -s "$1" "$2"', bad, `${scratch}/link`);
 same(await Quarantine.quarantine({ path: `${scratch}/link`, virus: 'V' }).then(() => 'moved', () => 'refused'), 'refused', 'a link is not moved');
 
+// A cross-device move copies first. A read-only folder prevents the final unlink.
+if (GLib.file_test('/dev/shm', GLib.FileTest.IS_DIR) && sh('test -w /dev/shm && test "$(id -u)" != 0').ok) {
+    const dir = sh('mktemp -d /dev/shm/security-test-XXXXXX').out.trim();
+    if (!dir) throw new Error('Cannot create a test folder');
+    try {
+        write(`${dir}/original`, 'virus');
+        GLib.chmod(dir, 0o500);
+        const moved = await Quarantine.quarantine({ path: `${dir}/original`, virus: 'V' }).then(() => true, () => false);
+        same([moved, read(`${dir}/original`), sh('ls -A "$1"', Scan.QUARANTINE_DIR).out], [false, 'virus', ''],
+            'a failed move leaves no copy in quarantine');
+    } finally {
+        GLib.chmod(dir, 0o700);
+        GLib.unlink(`${dir}/original`);
+        GLib.rmdir(dir);
+    }
+}
+const chmod = GLib.chmod;
+try {
+    GLib.chmod = (path, mode) => mode === 0o400 ? -1 : chmod(path, mode);
+    same(await Quarantine.quarantine({ path: bad, virus: 'V' }).then(() => true, () => false), false,
+        'quarantine reports a failure to remove execute permission');
+    GLib.chmod = chmod;
+    await Quarantine.quarantine({ path: bad, virus: 'V' });
+    const [item] = Quarantine.listQuarantine();
+    GLib.chmod = () => -1;
+    same(await Quarantine.putBack(item).then(() => true, () => false), false, 'a failure to restore permissions is reported');
+    same(Quarantine.listQuarantine(), [item], 'the saved mode stays available for a retry');
+    GLib.chmod = chmod;
+    await Quarantine.putBack(item);
+} finally {
+    GLib.chmod = chmod;
+}
+
 // --- USBGuard ---
 const rule = 'block id 046d:c52b serial "" name "USB \\"Receiver\\" <b>\\x0a" hash "a=" with-interface { 03:01:01 03:01:02 } with-connect-type "hotplug"';
 const keyboard = parseDevice(7, rule);

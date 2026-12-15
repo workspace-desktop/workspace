@@ -24,19 +24,27 @@ export async function quarantine({ path, virus }) {
     const info = regularFile(path);
     if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('This is not a normal file any more.');
     GLib.mkdir_with_parents(QUARANTINE_DIR, 0o700);
-    GLib.chmod(QUARANTINE_DIR, 0o700);
+    if (GLib.chmod(QUARANTINE_DIR, 0o700) !== 0)
+        throw new Error('Settings could not make the quarantine folder private.');
     const id = GLib.uuid_string_random();
     const mode = info.get_attribute_uint32('unix::mode') & 0o777;
     // The note about where the file came from is written first: a moved file without
     // it could not go back.
     writeJson(at(`${id}.json`), { path, virus, mode, moved: Math.floor(Date.now() / 1000) });
+    const stored = at(`${id}.file`);
     try {
-        await move(path, at(`${id}.file`));
+        await move(path, stored);
     } catch (e) {
-        GLib.unlink(at(`${id}.json`));
+        // A move across file systems can copy the file but fail to remove the original.
+        if (GLib.file_test(path, GLib.FileTest.EXISTS)) GLib.unlink(stored);
+        if (!GLib.file_test(stored, GLib.FileTest.EXISTS)) GLib.unlink(at(`${id}.json`));
         throw e;
     }
-    GLib.chmod(at(`${id}.file`), 0o400);
+    if (GLib.chmod(stored, 0o400) !== 0) {
+        await move(stored, path);
+        GLib.unlink(at(`${id}.json`));
+        throw new Error('Settings could not change the file permissions. The file is back in its original folder.');
+    }
 }
 
 /** The files in quarantine, newest first. */
@@ -63,7 +71,10 @@ export async function putBack({ id, path, mode }) {
         throw new Error('There is already a file with this name in the old place.');
     GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
     await move(at(`${id}.file`), path);
-    GLib.chmod(path, mode);
+    if (GLib.chmod(path, mode) !== 0) {
+        await move(path, at(`${id}.file`));
+        throw new Error('Settings could not restore the file permissions. The file is still in quarantine.');
+    }
     GLib.unlink(at(`${id}.json`));
 }
 
