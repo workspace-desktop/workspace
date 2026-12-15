@@ -178,6 +178,10 @@ if (GLib.file_test('/dev/shm', GLib.FileTest.IS_DIR) && sh('test -w /dev/shm && 
         const moved = await Quarantine.quarantine({ path: `${dir}/original`, virus: 'V' }).then(() => true, () => false);
         same([moved, read(`${dir}/original`), sh('ls -A "$1"', Scan.QUARANTINE_DIR).out], [false, 'virus', ''],
             'a failed move leaves no copy in quarantine');
+        GLib.chmod(dir, 0o700);
+        await Quarantine.quarantine({ path: `${dir}/original`, virus: 'V' });
+        await Quarantine.putBack(Quarantine.listQuarantine()[0]);
+        same(read(`${dir}/original`), 'virus', 'a file can go back across file systems');
     } finally {
         GLib.chmod(dir, 0o700);
         GLib.unlink(`${dir}/original`);
@@ -217,6 +221,32 @@ try {
 } finally {
     GLib.chmod = chmod;
 }
+
+const oldDir = `${scratch}/old`;
+const oldFile = `${oldDir}/sample`;
+write(oldFile, 'original');
+await Quarantine.quarantine({ path: oldFile, virus: 'V' });
+const [saved] = Quarantine.listQuarantine();
+const finishCopy = local.copy_finish;
+try {
+    local.copy_finish = function (result) {
+        finishCopy.call(this, result);
+        throw new Error('No space left');
+    };
+    const restored = await Quarantine.putBack(saved).then(() => true, () => false);
+    same([restored, sh('ls -A "$1"', oldDir).out, Quarantine.listQuarantine()], [false, '', [saved]],
+        'a failed restore leaves no partial file and keeps the note for a retry');
+} finally {
+    local.copy_finish = finishCopy;
+}
+sh('mv "$1" "$1.saved" && ln -s "$2" "$1"', oldDir, tree);
+const redirected = await Quarantine.putBack(saved).then(() => true, () => false);
+same([redirected, GLib.file_test(`${tree}/sample`, GLib.FileTest.EXISTS), Quarantine.listQuarantine()], [false, false, [saved]],
+    'putting back refuses a link to a different folder');
+GLib.unlink(oldDir);
+GLib.rename(`${oldDir}.saved`, oldDir);
+await Quarantine.putBack(saved);
+same(read(oldFile), 'original', 'the restore can be retried in the original folder');
 
 // --- USBGuard ---
 const rule = 'block id 046d:c52b serial "" name "USB \\"Receiver\\" <b>\\x0a" hash "a=" with-interface { 03:01:01 03:01:02 } with-connect-type "hotplug"';
