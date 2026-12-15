@@ -87,13 +87,15 @@ export const under = (path, folders) => folders.some((f) => f === '/' || path ==
 // A replacement character can stand for several different names. Never move a guess.
 export const uncertainName = (path) => path.includes('\ufffd');
 
-export function stillReported({ path }) {
+export function stillReported({ path, folder }, issues = []) {
     if (uncertainName(path)) return true;
     try {
         Gio.File.new_for_path(path).query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         return true;
     } catch (e) {
-        return e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED) ?? false;
+        return e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED)
+            || (usable(folder) && !GLib.file_test(folder, GLib.FileTest.IS_DIR))
+            || issues.some((i) => i.reason === 'missing' && under(path, [i.path]));
     }
 }
 

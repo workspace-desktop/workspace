@@ -32,7 +32,8 @@ export function describeResult(r) {
     const outcome = r.found || partial ? `${r.found} reported` : 'nothing found';
     const parts = [r.state === 'failed' ? `The scan on ${at} did not finish. ${plain(r.error)}`
         : `Last scan on ${at}: ${files(r.scanned)}, ${outcome}.`];
-    if (r.finds?.length > r.found) parts.push('The list also includes earlier reports.');
+    if (r.finds?.slice(r.found).some((f) => Scan.stillReported(f, issues)))
+        parts.push('The list also includes earlier reports.');
     for (const issue of issues) {
         if (issue.reason === 'missing') parts.push(`The scan skipped ${plain(issue.path)} because it was unavailable.`);
         if (issue.reason === 'walk') parts.push('Some folders could not be read and were not checked.');
@@ -201,7 +202,7 @@ export function mount(ctx, widget, box) {
     const scanGroup = section('Scan', 'Looks through your files once. It reads them and changes nothing.');
     for (const r of [scan, schedule]) addRow(scanGroup._card, r);
 
-    const finds = findsSection(ctx, () => finds.show(Scan.readScan(Scan.RESULT_PATH)));
+    const finds = findsSection(ctx, () => showScan(true));
     const monitoring = monitoringSection(system, reader.ask);
     const part = (key) => [() => Scan.loadChoice()[key], (list) => Scan.saveChoice({ ...Scan.loadChoice(), [key]: list })];
     for (const w of [
@@ -212,14 +213,14 @@ export function mount(ctx, widget, box) {
         monitoring.widget,
     ]) body.append(w);
 
-    const showScan = () => {
+    const showScan = (changed = false) => {
         if (!clam) return;
         const result = Scan.readScan(Scan.RESULT_PATH);
         scan.show({
             running, progress: Scan.readScan(Scan.PROGRESS_PATH), result,
             installed: clam.installed, definitions: clam.definitions,
         });
-        if (!running) finds.show(result);
+        if (!running || changed) finds.show(result);
     };
 
     let socketRow = null;

@@ -134,13 +134,16 @@ async function run(scan, choice, progress, earlier, unix) {
             return;
         }
         // Only a clean answer about this file clears an earlier report.
-        if (r.kind === 'clean' && earlier.has(r.path) && Scan.under(r.path, choice.folders)
+        if (r.kind === 'clean' && earlier.has(r.path) && !Scan.uncertainName(r.path) && Scan.under(r.path, choice.folders)
             && !Scan.under(r.path, choice.exclude)) earlier.delete(r.path);
         scan.scanned += 1;
         if (r.kind === 'unreadable') scan.unreadable += 1;
         if (r.kind === 'found') {
             scan.found += 1;
-            if (scan.finds.length < Scan.MAX_FINDS) scan.finds.push({ path: r.path, virus: r.virus });
+            if (scan.finds.length < Scan.MAX_FINDS) {
+                const folder = choice.folders.find((f) => Scan.under(r.path, [f]));
+                scan.finds.push({ path: r.path, virus: r.virus, folder });
+            }
         }
         progress.soon();
     });
@@ -231,8 +234,13 @@ async function main() {
     scan.finished = Math.floor(Date.now() / 1000);
     const { found } = scan;
     const listed = new Set(scan.finds.map((f) => f.path));
-    const kept = previous.filter((f) => !listed.has(f.path) && (scan.state !== 'done' || earlier.has(f.path))
-        && Scan.stillReported(f));
+    const complete = scan.state === 'done' && !scan.issues.length && !scan.unreadable;
+    const kept = previous.filter((f) => {
+        if (listed.has(f.path)) return false;
+        if (Scan.uncertainName(f.path))
+            return !complete || !Scan.under(f.path, choice.folders) || Scan.under(f.path, choice.exclude);
+        return (scan.state !== 'done' || earlier.has(f.path)) && Scan.stillReported(f, scan.issues);
+    });
     scan.finds = [...scan.finds, ...kept].slice(0, Scan.MAX_FINDS);
     Scan.writeJson(Scan.RESULT_PATH, scan);
     GLib.unlink(Scan.PROGRESS_PATH);

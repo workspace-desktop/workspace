@@ -170,9 +170,9 @@ GLib.unlink(`${files}/SLOW.txt`);
 const originalPath = GLib.getenv('PATH');
 const during = `${files}/during`;
 GLib.file_set_contents(during, 'x');
-Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: [{ path: during, virus: 'Test' }] });
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', found: 0, finds: [{ path: during, virus: 'Test' }] });
 open(virus);
-await until(() => button('Move to quarantine'), 'a previous find is available before a new scan');
+await until(() => button('Move to quarantine') && shows('earlier reports'), 'a previous find is available before a new scan');
 Mock.fakePrograms(`${HOME}/ping`, {
     clamdscan: 'echo ping > "$HOME/pinging"; exec sleep 30',
     clamscan: 'exit 1',
@@ -213,7 +213,8 @@ GLib.mkdir_with_parents(skipped, 0o700);
 GLib.mkdir_with_parents(locked, 0o700);
 const prior = [`${files}/a.txt`, `${files}/unreadable`, `${skipped}/VIRUS`, `${locked}/old`];
 for (const path of prior) GLib.file_set_contents(path, 'x');
-Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: prior.map((path) => ({ path, virus: 'Test' })) });
+const unplugged = `${missing}/on-disk`;
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: [...prior, unplugged].map((path) => ({ path, virus: 'Test' })) });
 const selection = { folders: [files, skipped, missing], exclude: [`${files}/skip`] };
 Mock.fakePrograms(`${HOME}/service`, { clamdscan: Mock.FAKE_SCANNER.replace('  *VIRUS*)', '  *unreadable) echo "ERROR: Can\'t access file $f";;\n  *VIRUS*)') });
 GLib.chmod(locked, 0);
@@ -221,7 +222,8 @@ try {
     const service = await scanAgain(selection);
     ok(service.engine === 'service' && service.total === 2 && service.found === 0, 'a chosen folder under an exclusion stays out of the service scan');
     ok(service.state === 'done' && service.unreadable === 1, 'a file that disappeared does not stop the service scan');
-    ok(service.finds.map((f) => f.path).join() === prior.slice(1).join(), 'only an earlier report with a clean answer disappears');
+    ok(service.finds.map((f) => f.path).join() === [...prior.slice(1), unplugged].join(), 'only an earlier report with a clean answer disappears');
+    await until(() => shows('on-disk'), 'the earlier report stays visible while its disk is missing');
     await until(() => shows('Some folders could not be read') && shows(missing) && !shows('nothing found'), 'the service reports unreadable and unplugged folders');
     GLib.setenv('PATH', originalPath, true);
     Mock.fakePrograms(`${HOME}/program`, {
@@ -259,6 +261,17 @@ Mock.fakePrograms(`${HOME}/short`, { clamdscan: 'test "$1" = --ping && exit 0; e
 const short = await scanAgain(small);
 ok(short.scanned === 1 && short.issues[0]?.reason === 'scanner', 'missing replies warn even when xargs exits with 123');
 GLib.setenv('PATH', originalPath, true);
+const uncertain = { path: `${folder}/bad\ufffd`, virus: 'Old' };
+Scan.writeJson(Scan.RESULT_PATH, { finds: [uncertain] });
+Mock.fakePrograms(`${HOME}/collision`, { clamscan: 'printf "$HOME/small/bad\\377: OK\\n$HOME/small/gone: Access denied\\n"' });
+ok((await scanAgain(small)).finds.length === 1, 'a clean answer for an ambiguous name cannot clear an earlier report');
+GLib.setenv('PATH', originalPath, true);
+ok(!(await scanAgain(small)).finds.length, 'a full scan clears an ambiguous name it did not report again');
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', found: 0, finds: [{ path: `${folder}/gone`, virus: 'Old' }] });
+open(virus);
+await until(() => shows('earlier reports') && button('Move to quarantine'), 'the summary mentions the earlier report');
+button('Move to quarantine').emit('clicked');
+await until(() => !shows('earlier reports') && !button('Move to quarantine'), 'moving the last earlier report updates the summary');
 Mock.fakePrograms(`${HOME}/walk`, {
     clamdscan: Mock.FAKE_SCANNER,
     find: 'case "$*" in *-print0*) printf "%s\\0" "$HOME/files/a.txt"; exit 1;; *) printf .;; esac',
