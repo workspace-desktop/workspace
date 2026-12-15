@@ -46,12 +46,16 @@ import startup from './pages/startup.js';
 import profiles from './pages/profiles.js';
 import extensions from './pages/extensions.js';
 import fonts from './pages/fonts.js';
+import virusScanning from './pages/virus-scanning.js';
+import usbSecurity from './pages/usb-security.js';
+import systemSnapshots from './pages/system-snapshots.js';
 
 // Sidebar order (groups appear in first-page order).
 const PAGES = [
     network, dns, bluetooth,
     displays, appearance, fonts, bars, extensions, profiles, multitasking, notifications,
     sound, power, keyboard, mouse,
+    virusScanning, usbSecurity, systemSnapshots,
     apps, startup, datetime, users, privacy, about,
 ];
 
