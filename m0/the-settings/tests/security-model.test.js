@@ -14,7 +14,7 @@ const Units = await import('../lib/security/units.js');
 const Service = await import('../lib/security/scan-service.js');
 const Quarantine = await import('../lib/security/quarantine.js');
 const Snap = await import('../lib/security/snapper.js');
-const { parseDevice, SETUP_COMMAND } = await import('../lib/security/usbguard.js');
+const { parseDevice, setupCommand } = await import('../lib/security/usbguard.js');
 const { distroFamily, installCommand } = await import('../lib/security/distro.js');
 
 let count = 0;
@@ -40,6 +40,7 @@ same(['cachyos|arch', 'fedora|', 'opensuse-tumbleweed|opensuse suse', 'ubuntu|de
 same(installCommand('clamav', 'fedora'), 'sudo dnf install clamav clamd clamav-freshclam', 'Fedora splits ClamAV into three packages');
 same(installCommand('usbguard', 'debian').startsWith('sudo systemctl mask usbguard.service && '), true,
     'Debian would start USBGuard without rules, so it is masked before the installation');
+same(installCommand('usbguard', 'suse'), 'sudo zypper install usbguard usbguard-tools', 'openSUSE needs the command line tools too');
 same(installCommand('snapper', null), null, 'no made-up command on an unknown distribution');
 
 // --- definitions ---
@@ -167,12 +168,29 @@ write(`${scratch}/usb/sudo`, '#!/bin/sh\nexec "$@"\n');
 write(`${scratch}/usb/systemctl`, '#!/bin/sh\necho "$@" >> "$LOG"\n');
 write(`${scratch}/usb/install`, '#!/bin/sh\necho "install" >> "$LOG"\n');
 sh('chmod +x "$1"/*', `${scratch}/usb`);
-for (const fail of ['1', '0'])
-    sh(`export PATH="$1/usb:$PATH" LOG="$1/usb-log" FAIL=${fail}\n${SETUP_COMMAND}`, scratch);
-same(GLib.file_test(`${scratch}/usb-log`, GLib.FileTest.EXISTS), false, 'without rules the setup command never starts USBGuard');
-write(`${scratch}/usb/usbguard`, '#!/bin/sh\necho "allow id 1:1"\n');
-sh(`chmod +x "$1/usb/usbguard"; export PATH="$1/usb:$PATH" LOG="$1/usb-log"\n${SETUP_COMMAND}`, scratch);
-same(read(`${scratch}/usb-log`).split('\n').slice(0, 2), ['install', 'unmask usbguard.service'], 'with rules it writes them first');
+write(`${scratch}/usb/devices/usb1/idVendor`, '1d6b');
+write(`${scratch}/usb/devices/1-2/idVendor`, '1234');
+const setup = (bridge, fail = 0) => {
+    const command = setupCommand(bridge).replace('/sys/bus/usb/devices', `${scratch}/usb/devices`)
+        .replace('/etc/usbguard', `${scratch}/usb`).replace('/tmp/usbguard.', `${scratch}/usb/tmp.`);
+    same(sh('bash -n -c "$1"', command).ok, true, 'the USB setup command parses');
+    return sh(`export PATH="$1/usb:$PATH" LOG="$1/usb-log" FAIL=${fail}\n${command}`, scratch);
+};
+for (const fail of [1, 0]) setup(true, fail);
+const policy = (lines) => {
+    write(`${scratch}/usb/usbguard`, `#!/bin/sh\ntest "$*" = "generate-policy -P" || exit 1\n${lines}\n`);
+    GLib.chmod(`${scratch}/usb/usbguard`, 0o755);
+};
+policy('echo "allow id 1d6b:0002"');
+same(setup(false).err.includes('Setup stopped'), true, 'a policy that missed the keyboard stops setup');
+same(GLib.file_test(`${scratch}/usb-log`, GLib.FileTest.EXISTS), false, 'without all rules the setup command never starts USBGuard');
+policy('echo "allow id 1d6b:0002"\necho "allow id 1234:5678"');
+for (const bridge of [false, true]) {
+    const units = bridge ? 'usbguard.service usbguard-dbus.service' : 'usbguard.service';
+    same(setup(bridge).ok, true, 'setup asks for rules without port numbers');
+    same(read(`${scratch}/usb-log`).trim().split('\n').slice(-4),
+        ['install', 'unmask usbguard.service', `enable ${units}`, `restart ${units}`], 'setup writes the rules first and starts only installed units');
+}
 
 // --- snapper ---
 const mounts = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n31 30 0:26 /@home /home rw shared:2 - btrfs /dev/a rw\n'

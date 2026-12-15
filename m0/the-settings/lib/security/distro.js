@@ -16,7 +16,7 @@ const PACKAGES = {
         suse: 'clamav',
         debian: 'clamav clamav-daemon clamdscan',
     },
-    usbguard: { arch: 'usbguard', fedora: 'usbguard usbguard-dbus', suse: 'usbguard', debian: 'usbguard' },
+    usbguard: { arch: 'usbguard', fedora: 'usbguard usbguard-dbus', suse: 'usbguard usbguard-tools', debian: 'usbguard' },
     snapper: { arch: 'snapper', fedora: 'snapper', suse: 'snapper', debian: 'snapper' },
 };
 

@@ -15,7 +15,7 @@ import {
     commandRow, confirm, liveSwitch, missingTool, plain, refresher, section, talkingRow, workButton,
 } from '../lib/security/rows.js';
 
-const WHAT = 'USBGuard blocks every USB device you plug in until you allow it.';
+const WHAT = 'USBGuard can block new USB devices until you allow them.';
 
 const describe = (d) => [d.allowed ? 'Allowed' : 'Blocked', d.kinds.join(', ') || 'Unknown kind', d.usbId]
     .filter(Boolean).join(' · ');
@@ -48,6 +48,7 @@ function deviceRow(d, system, ctx, refresh) {
 export function mount(ctx, widget, box) {
     const { system } = Gio.DBus;
     let bridge = false;
+    let hasBridgeUnit = false;
     let shown = '';
 
     const guard = section('USB protection', `${WHAT} Devices that are already allowed keep working.`);
@@ -61,8 +62,8 @@ export function mount(ctx, widget, box) {
         // Turning it on goes through the setup command, which writes the rules first.
         if (want) return;
         if (!await confirm(ctx.getWindow(), 'Turn off USB protection?',
-            'New USB devices stay blocked until you restart the computer. After that, every USB device works again.', 'Turn off')) return;
-        await setUnit(system, Guard.DAEMON_UNIT, false, { also: [Guard.BRIDGE_UNIT] }).finally(reader.ask);
+            'New USB devices may stay blocked until you restart the computer.', 'Turn off')) return;
+        await setUnit(system, Guard.DAEMON_UNIT, false, { also: hasBridgeUnit ? [Guard.BRIDGE_UNIT] : [] }).finally(reader.ask);
     });
 
     const rows = (key, list) => {
@@ -83,18 +84,19 @@ export function mount(ctx, widget, box) {
         }
         if (closed()) return;
         guard.set_visible(true);
-        const installed = daemon.exists || !!GLib.find_program_in_path('usbguard');
+        hasBridgeUnit = bridgeUnit.exists;
+        const installed = daemon.active || !!GLib.find_program_in_path('usbguard');
         if (!installed) {
             rows('missing', () => [missingTool('USBGuard', WHAT, 'usbguard')]);
         } else if (!daemon.active) {
-            rows('setup', () => [
-                talkingRow('USB protection is off', 'Every USB device works as soon as you plug it in.'),
+            rows(`setup ${hasBridgeUnit}`, () => [
+                talkingRow('USB protection is off', 'New USB devices may stay blocked until you restart the computer.'),
                 commandRow('Turn it on', 'Plug in your keyboard, your mouse and everything else you use first. '
                     + 'This command writes a list that allows all devices connected right now, and only then starts the protection. '
-                    + 'Without that list, your keyboard and mouse would stop working. Run the whole command in a terminal:', Guard.SETUP_COMMAND),
+                    + 'Without that list, you could lose access to your keyboard and mouse. Run the whole command in a terminal:', Guard.setupCommand(hasBridgeUnit)),
             ]);
         } else {
-            rows(`on ${bridge}`, () => [toggle, ...(bridge ? [] : [commandRow('Show the devices here',
+            rows(`on ${bridge} ${hasBridgeUnit}`, () => [toggle, ...(bridge ? [] : [commandRow('Show the devices here',
                 bridgeUnit.exists ? 'The part of USBGuard that answers Settings is not running. This command starts it:'
                     : 'The part of USBGuard that answers Settings is missing. It is often in a package called usbguard-dbus.',
                 bridgeUnit.exists ? `sudo systemctl enable --now ${Guard.BRIDGE_UNIT}` : null)])]);

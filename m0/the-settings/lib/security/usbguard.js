@@ -20,15 +20,22 @@ export const BLOCK = 1;
  * Each step runs only after the one before it worked, and the old rules stay beside
  * the new ones as rules.conf~.
  */
-export const SETUP_COMMAND = `sudo sh -c 'set -e
-new=$(mktemp)
-usbguard generate-policy > "$new"
-test -s "$new"
+export function setupCommand(bridge) {
+    const units = bridge ? 'usbguard.service usbguard-dbus.service' : 'usbguard.service';
+    return `sudo sh -c 'set -e
+new=$(mktemp /tmp/usbguard.XXXXXXXXXX)
+trap "unlink \\"$new\\"" EXIT
+usbguard generate-policy -P > "$new"
+set -- /sys/bus/usb/devices/*/idVendor
+if ! test -f "$1" || test "$(grep -c "^allow " "$new")" != "$#"; then
+    echo "USBGuard could not list every USB device. Setup stopped." >&2
+    exit 1
+fi
 install -b -m 600 "$new" /etc/usbguard/rules.conf
-rm "$new"
 systemctl unmask usbguard.service
-systemctl enable usbguard.service usbguard-dbus.service
-systemctl restart usbguard.service usbguard-dbus.service'`;
+systemctl enable ${units}
+systemctl restart ${units}'`;
+}
 
 const KINDS = [
     ['03', 'Keyboard, mouse or other input'],
@@ -76,7 +83,7 @@ export function parseDevice(id, rule) {
         name: (attrs.name?.[0] || '').replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ').trim().slice(0, 80),
         usbId: /^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$/.test(usbId) ? usbId : '',
         kinds: KINDS.filter(([c]) => has(c)).map(([, label]) => label),
-        isInput: has('03'),
+        isInput: has('03') || has('e0'),
         isHub: has('09'),
         isStorage: has('08'),
         // The computer's own USB ports appear as devices of the Linux Foundation.

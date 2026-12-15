@@ -100,7 +100,7 @@ export class FakeSystemd {
             GetAll: ([wanted]) => {
                 const u = this.units[name] || { missing: true };
                 return v('(a{sv})', [wanted.endsWith('.Unit') ? {
-                    LoadState: v('s', u.missing ? 'not-found' : 'loaded'),
+                    LoadState: v('s', u.missing ? 'not-found' : u.masked ? 'masked' : 'loaded'),
                     ActiveState: v('s', u.state || (u.active ? 'active' : 'inactive')),
                     UnitFileState: v('s', u.enabled ? 'enabled' : 'disabled'),
                 } : {
@@ -214,6 +214,7 @@ export const DEVICES = () => [
     [5, 'allow id 046d:c52b name "USB Receiver" with-interface { 03:01:01 03:01:02 }'],
     [6, 'allow id 0781:5581 name "SanDisk Ultra" with-interface 08:06:50'],
     [9, 'block id 1234:5678 name "Free <b>iPhone</b> \\x1bcharger" with-interface { 03:01:01 08:06:50 }'],
+    [8, 'allow id 1234:0001 name "Bluetooth" with-interface e0:01:01'],
     [7, 'allow id 05e3:0610 name "USB2.1 Hub" with-interface 09:00:01'],
 ];
 

@@ -185,11 +185,14 @@ open(virus);
 await until(() => shows('The update service is not installed.') && shows('Add the missing services'), 'a service in a separate package gets an install command');
 
 // --- USB ---
+root.set('usbguard.service', { masked: true });
 open(usb);
-await until(() => shows('It is not installed'), 'a missing USBGuard shows one row');
+await until(() => shows('It is not installed'), 'a mask left by a failed USBGuard installation does not count as installed');
 ok(shows('Workspace never starts a program from a disk'), 'the disk facts are there without USBGuard');
-root.set('usbguard.service', { active: false });
+Mock.fakePrograms(`${HOME}/usb`, { usbguard: 'exit 1' });
+root.set('usbguard.service', { active: false, masked: false });
 await until(() => shows('USB protection is off') && shows('usbguard generate-policy'), 'turned off, the setup command writes the rules first');
+ok(shows('may stay blocked until you restart') && !shows('usbguard-dbus.service'), 'the off state warns about restart and omits the missing bridge');
 ok(!rowOf('Block new USB devices'), 'and there is no switch that could lock the keyboard');
 const guard = new Mock.FakeGuard(system, Mock.DEVICES());
 root.set('usbguard.service', { active: true, enabled: true });
@@ -202,6 +205,7 @@ await until(() => (wrong ||= shows('answers Settings is')) || rowOf('SanDisk Ult
 ok(!wrong, 'and never claims that a part is missing');
 ok(!shows('xHCI') && shows('Free <b>iPhone</b>'), 'names are plain text and the ports of the computer are left out');
 ok(!button('Block', rowOf('USB Receiver')).sensitive && shows('you could lock yourself out'), 'a keyboard cannot be blocked');
+ok(!button('Block', rowOf('Bluetooth')).sensitive, 'a Bluetooth keyboard keeps its adapter');
 ok(!button('Block', rowOf('USB2.1 Hub')).sensitive, 'a hub cannot be blocked');
 guard.refuse = true;
 button('Always allow').emit('clicked');
@@ -219,6 +223,12 @@ await wait(200);
 ok(protection._switch.active && root.units['usbguard.service'].active, 'Cancel keeps the protection on');
 guard.vanish();
 await until(() => !rowOf('SanDisk Ultra'), 'the list goes when the service goes');
+
+root.calls.length = 0;
+protection._switch.set_active(false);
+await answer('Turn off');
+await until(() => shows('USB protection is off'), 'turning off works without the bridge unit');
+ok(!root.calls.some((c) => c.includes('usbguard-dbus.service')), 'no call tries to disable the missing bridge');
 
 // --- snapshots ---
 open(snapshots, { mountinfo: Mock.EXT4 });
