@@ -21,6 +21,13 @@ const unescapeMount = (s) => s.replace(/\\([0-7]{3})/g, (_m, o) => String.fromCh
 
 /** The type of the file system that holds `path`, from /proc/self/mountinfo. */
 export function fileSystemOf(path, mountinfo) {
+    // The kernel resolves links in every component, including a linked parent of home.
+    const fd = GLib.open(`${path}/.`, 0, 0);
+    if (fd >= 0) {
+        try { path = GLib.file_read_link(`/proc/self/fd/${fd}`); }
+        catch (e) { return { point: '', type: null }; }
+        finally { GLib.close(fd); }
+    }
     let best = { point: '', type: null };
     for (const line of `${mountinfo || ''}`.split('\n')) {
         const [left, right] = line.split(' - ');
@@ -41,21 +48,22 @@ const decode = (s) => s.replace(/\\\\|(?:\\x[\da-f]{2})+/gi, (part) => part === 
     : new TextDecoder().decode(Uint8Array.from(part.match(/[\da-f]{2}/gi), (hex) => parseInt(hex, 16))));
 
 const on = (v) => v === 'yes';
-const limit = (v) => (/^\d+(-\d+)?$/.test(v || '') && v !== '0' ? v : null);
+const limit = (v) => (/^\d+(-\d+)?$/.test(v || '') ? v : null);
 
 /** A snapper configuration as the page needs it. */
-export function parseConfig([name, subvolume, values]) {
+export function parseConfig([name, subvolume, raw]) {
+    const values = Object.fromEntries(Object.entries(raw).map(([key, value]) => [decode(key), decode(value)]));
     return {
         name: decode(name),
         subvolume: decode(subvolume),
-        users: decode(values.ALLOW_USERS || '').split(/\s+/).filter(Boolean),
+        users: (values.ALLOW_USERS || '').split(/\s+/).filter(Boolean),
         timeline: on(values.TIMELINE_CREATE),
         timelineCleanup: on(values.TIMELINE_CLEANUP),
         numberCleanup: on(values.NUMBER_CLEANUP),
         numberLimit: limit(values.NUMBER_LIMIT),
         limits: ['hourly', 'daily', 'weekly', 'monthly', 'yearly']
             .map((unit) => [unit, limit(values[`TIMELINE_LIMIT_${unit.toUpperCase()}`])])
-            .filter(([, n]) => n),
+            .filter(([, n]) => n && n !== '0'),
     };
 }
 
@@ -96,7 +104,7 @@ export function unpackSnapshots(reply, limit = 10) {
             type: TYPES[type] || '',
             date: Number(entry.get_child_value(3).get_int64()),
             description: decode(entry.get_child_value(5).get_string()[0]),
-            cleanup: entry.get_child_value(6).get_string()[0],
+            cleanup: decode(entry.get_child_value(6).get_string()[0]),
         };
     });
     return { total, newest };

@@ -243,6 +243,10 @@ const mounts = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n31 30 0:26 /@home 
     + '32 31 8:1 / /home/a\\040b rw - ext4 /dev/b rw\n33 30 0:3 / /homework rw - tmpfs t rw\n';
 same([Snap.fileSystemOf('/', mounts), Snap.fileSystemOf('/home/x', mounts), Snap.fileSystemOf('/home/a b', mounts).type, Snap.fileSystemOf('/x', '').type],
     [{ point: '/', type: 'btrfs' }, { point: '/home', type: 'btrfs' }, 'ext4', null], 'file systems from mountinfo');
+same(Snap.fileSystemOf(`${scratch}/chosen/sub`, `${mounts}34 1 0:4 / ${tree} rw - ext4 /dev/c rw\n`).type, 'ext4',
+    'a linked parent of the home folder uses the target mount');
+same(['0', undefined].map((n) => Snap.parseConfig(['root', '/', n ? { NUMBER_LIMIT: n } : {}]).numberLimit), ['0', null],
+    'a cleanup limit of zero differs from an absent limit');
 const config = Snap.parseConfig(['root', '/', {
     ALLOW_USERS: 'anna', TIMELINE_CREATE: 'no', TIMELINE_CLEANUP: 'yes', NUMBER_CLEANUP: 'yes', NUMBER_LIMIT: '2-50', TIMELINE_LIMIT_DAILY: '7', TIMELINE_LIMIT_YEARLY: '0',
 }]);
@@ -252,7 +256,7 @@ same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'AL
 const rawSnapshots = new GLib.Variant('(a(uquxussa{ss}))', [[
     [0, 0, 0, -1, 0, 'current', '', {}],
     [5, 1, 0, 1797000500, 0, 'before', 'number', { important: 'yes' }],
-    [12, 2, 5, 1797001200, 0, 'after', 'number', {}],
+    [12, 2, 5, 1797001200, 0, 'after', 'n\\x75mber', {}],
     [3, 0, 0, 1797000300, 0, 'timeline', 'timeline', {}],
     [9, 0, 0, 1797000900, 0, 'mid', 'number', {}],
 ]]);

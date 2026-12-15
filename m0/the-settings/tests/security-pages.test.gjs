@@ -339,6 +339,9 @@ await until(() => shows('number 14') && shows('4 older snapshots') && !shows('AL
 ok(shows('2-50') && !shows('newer ones') && shows('When cleanup runs'), 'cleanup limits do not promise a lifetime');
 ok(!shows('Only updates') && shows('skip the hourly snapshots'), 'hourly snapshots do not depend on update hooks');
 ok(shows('pacman -Syu <b>linux</b>'), 'descriptions are plain text');
+snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '0' })];
+snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
+await until(() => !shows('2-50') && shows('0 for snapshots marked for cleanup'), 'cleanup can have a limit of zero');
 rowOf('Take a snapshot every hour')._switch.set_active(true);
 await until(() => rowOf('Take a snapshot every hour')._switch.active, 'hourly snapshots turn on');
 snapper.broken = true;
