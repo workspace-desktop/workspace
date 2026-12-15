@@ -118,7 +118,7 @@ async function run(scan, choice, progress, earlier, unix) {
         input.splice_async(find.get_stdout_pipe(),
             Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
             GLib.PRIORITY_DEFAULT, null, (s, res) => {
-                try { s.splice_finish(res); } catch (e) { if (!cancelled && !fatal) fatal = 'The list of files could not be read.'; }
+                try { s.splice_finish(res); } catch (e) { if (!cancelled && !fatal) fatal = 'The scanner stopped before it had the whole list of files.'; }
             });
     } else {
         scanner = spawn(Scan.programArgs(choice), Gio.SubprocessFlags.STDERR_MERGE);
@@ -237,6 +237,8 @@ async function main() {
     const complete = scan.state === 'done' && !scan.issues.length && !scan.unreadable;
     const kept = previous.filter((f) => {
         if (listed.has(f.path)) return false;
+        // The answers of this scan are about another disk.
+        if (Scan.diskAway(f)) return true;
         if (Scan.uncertainName(f.path))
             return !complete || !Scan.under(f.path, choice.folders) || Scan.under(f.path, choice.exclude);
         return (scan.state !== 'done' || earlier.has(f.path)) && Scan.stillReported(f);

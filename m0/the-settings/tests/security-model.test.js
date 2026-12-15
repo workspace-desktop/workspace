@@ -67,8 +67,9 @@ same([Clam.onAccessState(full, suse).blocks, Clam.onAccessState(full, suse).fold
 same(Clam.onAccessState(Clam.parseClamdConf('OnAccessIncludePath /x'), suse).ready, false, 'without an excluded account it would scan its own reads');
 const excluding = (line) => Clam.onAccessState(Clam.parseClamdConf(`User nobody\nOnAccessIncludePath /x\n${line}`), suse).excluded;
 const nobody = sh('id -u nobody').out.trim();
-same(['OnAccessExcludeUname nobody', `OnAccessExcludeUID ${nobody}`, 'OnAccessExcludeUname editor', 'OnAccessExcludeRootUID yes', 'OnAccessExcludeUID 1'].map(excluding),
-    [true, true, false, false, false], "only the scanner's own account counts as excluded");
+same(['OnAccessExcludeUname nobody', `OnAccessExcludeUID ${nobody}`, 'OnAccessExcludeUname editor', 'OnAccessExcludeRootUID yes', 'OnAccessExcludeUID 1',
+    `OnAccessExcludeUID 0\nOnAccessExcludeUID ${nobody}`].map(excluding),
+    [true, true, false, false, false, false], "only the scanner's own account counts as excluded");
 
 // Run each setup command with a fake sudo against a copy of /etc, then read the result.
 write(`${scratch}/bin/sudo`, '#!/bin/sh\nshift 2\nscript=$(printf "%s" "$1" | sed "s|/etc/systemd|$ETC/systemd|g"); shift\nPATH="$FAKE:$PATH" exec sh -c "$script" "$@"\n');
@@ -178,8 +179,9 @@ GLib.unlink(`${scratch}/second`);
 
 // A report stays while the disk is away, and goes when only the folder is gone.
 const lost = `${scratch}/lost/file`;
-same([Scan.stillReported({ path: lost, mount: Scan.mountOf(lost) }), Scan.stillReported({ path: lost, mount: '/run/media/stick' }), Scan.stillReported({ path: bad })],
-    [false, true, true], 'a deleted folder ends a report and a missing disk does not');
+same([Scan.stillReported({ path: lost, mount: Scan.mountOf(lost) }), Scan.stillReported({ path: lost, mount: `${Scan.mountOf(lost)}2` }), Scan.stillReported({ path: bad })],
+    [false, true, true], 'a deleted folder ends a report, and another disk in the same place does not');
+same(Scan.mountOf(lost), Scan.mountOf(`${scratch}/lost/deeper/file`), 'the same disk has the same number');
 
 // A cross-device move copies first. A read-only folder prevents the final unlink.
 if (GLib.file_test('/dev/shm', GLib.FileTest.IS_DIR) && sh('test -w /dev/shm && test "$(id -u)" != 0').ok) {
@@ -265,6 +267,14 @@ try {
     same([late.startsWith('There is already'), read(oldFile), sh('ls -A "$1"', oldDir).out, Quarantine.listQuarantine()],
         [true, 'saved meanwhile', 'sample\n', [saved]], 'a file saved during the restore is not replaced');
     GLib.unlink(oldFile);
+    GLib.chmod = (path, mode) => {
+        const changed = plainChmod(path, mode);
+        GLib.unlink(path);
+        return changed;
+    };
+    const gone = await Quarantine.putBack(saved).then(() => '', (e) => e.message);
+    same([gone.includes('still in quarantine'), GLib.file_test(oldFile, GLib.FileTest.EXISTS), Quarantine.listQuarantine()],
+        [true, false, [saved]], 'when another program takes the new file, the copy in quarantine stays');
     GLib.chmod = (...args) => { plainChmod(Scan.QUARANTINE_DIR, 0o500); return plainChmod(...args); };
     const stuck = await Quarantine.putBack(saved).then(() => '', (e) => e.message);
     same([stuck.startsWith('The file is back'), read(oldFile)], [GLib.get_user_name() !== 'root', 'original'],
@@ -323,7 +333,7 @@ for (const bridge of [false, true]) {
 const mounts = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n31 30 0:26 /@home /home rw shared:2 - btrfs /dev/a rw\n'
     + '32 31 8:1 / /home/a\\040b rw - ext4 /dev/b rw\n33 30 0:3 / /homework rw - tmpfs t rw\n';
 same([Snap.fileSystemOf('/', mounts), Snap.fileSystemOf('/home/x', mounts), Snap.fileSystemOf('/home/a b', mounts).type, Snap.fileSystemOf('/x', '').type],
-    [{ point: '/', type: 'btrfs', path: '/' }, { point: '/home', type: 'btrfs', path: '/home/x' }, 'ext4', null], 'file systems from mountinfo');
+    [{ point: '/', type: 'btrfs', root: '/@', source: '/dev/a', path: '/' }, { point: '/home', type: 'btrfs', root: '/@home', source: '/dev/a', path: '/home/x' }, 'ext4', null], 'file systems from mountinfo');
 same(Snap.fileSystemOf(`${scratch}/chosen/sub`, `${mounts}34 1 0:4 / ${tree} rw - ext4 /dev/c rw\n`).type, 'ext4',
     'a linked parent of the home folder uses the target mount');
 same(Snap.fileSystemOf(`${scratch}/chosen/sub`, mounts).path, `${tree}/sub`, 'a linked home keeps its resolved path for Snapper');

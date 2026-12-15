@@ -89,21 +89,39 @@ export const under = (path, folders) => folders.some((f) => f === '/' || path ==
 // A replacement character can stand for several different names. Never move a guess.
 export const uncertainName = (path) => path.includes('\ufffd');
 
-/** Where the disk that holds `path` is mounted, also when the last folders are gone. */
-export function mountOf(path) {
-    do path = GLib.path_get_dirname(path); while (!GLib.file_test(path, GLib.FileTest.IS_DIR));
-    return fileSystemOf(path, new TextDecoder().decode(GLib.file_get_contents('/proc/self/mountinfo')[1])).point;
+const DISKS = '/dev/disk/by-uuid';
+/** The number a file system got when it was made. A disk keeps it in every port. */
+function diskNumber(source) {
+    let device = source;
+    try { device = GLib.file_read_link(source); } catch (e) { /* not a link */ }
+    device = GLib.path_get_basename(device);
+    try {
+        const dir = GLib.Dir.open(DISKS, 0);
+        for (let name = dir.read_name(); name !== null; name = dir.read_name())
+            if (GLib.path_get_basename(GLib.file_read_link(`${DISKS}/${name}`)) === device) return name;
+    } catch (e) { /* a system without these links */ }
+    return source;
 }
 
+/** Which disk holds `path` and where it is mounted, also when the last folders are gone. */
+export function mountOf(path) {
+    do path = GLib.path_get_dirname(path); while (!GLib.file_test(path, GLib.FileTest.IS_DIR));
+    const fs = fileSystemOf(path, new TextDecoder().decode(GLib.file_get_contents('/proc/self/mountinfo')[1]));
+    return `${fs.point} ${fs.root} ${diskNumber(`${fs.source}`)}`;
+}
+
+/** Another disk, or none, is where the one with this report was. */
+export const diskAway = ({ path, mount }) => !!mount && mountOf(path) !== mount;
+
 /** A missing file is gone, unless its disk is not here to tell. */
-export function stillReported({ path, mount }) {
-    if (uncertainName(path)) return true;
+export function stillReported(find) {
+    if (uncertainName(find.path)) return true;
     try {
-        Gio.File.new_for_path(path).query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        Gio.File.new_for_path(find.path).query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         return true;
     } catch (e) {
         return e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED)
-            || (!!mount && mountOf(path) !== mount);
+            || diskAway(find);
     }
 }
 

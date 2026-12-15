@@ -273,6 +273,9 @@ ok((await scanAgain(small)).finds.length === 1, 'a clean answer for an ambiguous
 GLib.setenv('PATH', originalPath, true);
 Scan.writeJson(Scan.RESULT_PATH, { finds: [uncertain] });
 ok(!(await scanAgain(small)).finds.length, 'a full scan clears an ambiguous name it did not report again');
+const away = [uncertain, { path: `${folder}/ok`, virus: 'Old' }].map((f) => ({ ...f, mount: 'another disk' }));
+Scan.writeJson(Scan.RESULT_PATH, { finds: away });
+ok((await scanAgain(small)).finds.length === 2, 'a scan of another disk in the same place clears nothing');
 Scan.writeJson(Scan.RESULT_PATH, { state: 'done', found: 0, finds: [{ path: `${folder}/gone`, virus: 'Old' }] });
 open(virus);
 await until(() => shows('earlier reports') && button('Move to quarantine'), 'the summary mentions the earlier report');

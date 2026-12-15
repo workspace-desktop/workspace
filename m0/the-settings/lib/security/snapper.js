@@ -31,12 +31,12 @@ export function fileSystemOf(path, mountinfo) {
     let best = { point: '', type: null };
     for (const line of `${mountinfo || ''}`.split('\n')) {
         const [left, right] = line.split(' - ');
-        const point = left?.split(' ')[4];
+        const [root, point] = left?.split(' ').slice(3, 5) ?? [];
         if (!right || !point) continue;
         const p = unescapeMount(point);
         const holds = p === '/' || path === p || path.startsWith(`${p}/`);
         // The same folder can be mounted over: the later line is the one in use.
-        if (holds && p.length >= best.point.length) best = { point: p, type: right.split(' ')[0] };
+        if (holds && p.length >= best.point.length) best = { point: p, type: right.split(' ')[0], root, source: right.split(' ')[1] };
     }
     return { ...best, path };
 }

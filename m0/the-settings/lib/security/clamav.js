@@ -98,9 +98,10 @@ export function onAccessState(conf, unit) {
     const mounts = !!conf.onaccessmountpath?.length;
     const folders = (mounts ? conf.onaccessmountpath : conf.onaccessincludepath) || [];
     const runsAs = conf.user?.at(-1) || 'root';
-    // Root has its own option, because ClamAV ignores a 0 in the list of numbers.
+    // Root has its own option. A 0 in the list of numbers turns the whole list off.
+    const numbers = (conf.onaccessexcludeuid || []).map(Number);
     const excluded = !!conf.onaccessexcludeuname?.includes(runsAs)
-        || (runsAs === 'root' ? yes(conf, 'onaccessexcluderootuid') : !!conf.onaccessexcludeuid?.includes(userId(runsAs)));
+        || (runsAs === 'root' ? yes(conf, 'onaccessexcluderootuid') : !numbers.includes(0) && numbers.includes(Number(userId(runsAs))));
     const canRead = runsAs === 'root' || args.includes('--fdpass') || args.includes('--stream');
     const moves = args.find((a) => a.startsWith('--move='))?.slice('--move='.length) || null;
     return {

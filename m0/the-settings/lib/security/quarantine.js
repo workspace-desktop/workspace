@@ -25,8 +25,9 @@ const regularFile = (path) => Gio.File.new_for_path(path)
 // be lost. mv lets the kernel refuse.
 const renameNew = (from, to) => new Promise((resolve, reject) => {
     Gio.Subprocess.new(['mv', '--no-clobber', '--no-target-directory', '--', from, to], Gio.SubprocessFlags.STDERR_SILENCE)
-        .wait_async(null, () => {
-            if (!GLib.file_test(from, GLib.FileTest.EXISTS)) resolve();
+        .wait_async(null, (mv) => {
+            // Some versions of mv also report success when they leave the file alone.
+            if (mv.get_successful() && !GLib.file_test(from, GLib.FileTest.EXISTS) && occupied(to)) resolve();
             else reject(new Error(occupied(to) ? OCCUPIED : 'Settings could not restore the file. It is still in quarantine.'));
         });
 });
@@ -116,7 +117,7 @@ export async function putBack({ id, path, folder, mode }) {
                 Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, GLib.PRIORITY_DEFAULT, null, null, (f, res) => {
                     try { resolve(f.copy_finish(res)); } catch (e) {
                         if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) temp = null;
-                        reject(e);
+                        reject(new Error('Settings could not write to the original folder. The file is still in quarantine.'));
                     }
                 });
         });
