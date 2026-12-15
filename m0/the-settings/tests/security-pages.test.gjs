@@ -1,0 +1,255 @@
+// The Security pages against fake systemd, snapper, USBGuard and ClamAV programs.
+// Run: python3 -B tests/private-buses.py --broadway gjs -m tests/security-pages.test.gjs
+
+import Gtk from 'gi://Gtk?version=4.0';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import System from 'system';
+
+import { privateBuses } from './private-buses.js';
+import * as Mock from './security-mocks.js';
+
+const { wait } = Mock;
+const { system, session } = privateBuses();
+const HOME = GLib.get_home_dir();
+const DB = `${HOME}/db`;
+const ETC = `${HOME}/root`;
+Mock.fakePrograms(`${HOME}/bin`, {});
+GLib.mkdir_with_parents(`${ETC}/etc/clamav`, 0o755);
+GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, Mock.ARCH_CONF);
+
+const virus = (await import('../pages/virus-scanning.js')).default;
+const usb = (await import('../pages/usb-security.js')).default;
+const snapshots = (await import('../pages/system-snapshots.js')).default;
+const Scan = await import('../lib/security/scan.js');
+
+Gtk.init();
+let count = 0;
+const ok = (condition, what) => {
+    if (!condition) throw new Error(`FAILED: ${what}\n${text()}`);
+    print(`ok ${++count} - ${what}`);
+};
+const until = async (test, what) => {
+    for (let i = 0; i < 400; i++) {
+        if (test()) return ok(true, what);
+        await wait(25);
+    }
+    return ok(false, what);
+};
+
+const window = new Gtk.Window({ default_width: 900, default_height: 700 });
+let teardowns = [];
+const open = (pageModule, extra = {}) => {
+    teardowns.forEach((fn) => fn());
+    teardowns = [];
+    window.set_child(pageModule.build({
+        getWindow: () => window, oops: (m) => { throw new Error(m); }, onTeardown: (fn) => teardowns.push(fn),
+        clamav: { dbDir: DB, confDir: ETC }, ...extra,
+    }));
+    window.present();
+};
+function* all(w) {
+    if (!w || !w.visible) return;
+    yield w;
+    for (let c = w.get_first_child(); c; c = c.get_next_sibling()) yield* all(c);
+}
+const top = () => [...all(window.get_child())];
+const text = () => top().filter((w) => w instanceof Gtk.Label).map((l) => l.label).join('\n');
+const shows = (s) => text().includes(s);
+const rowOf = (title) => top().find((w) => w._title?.label === title);
+const button = (label, from = window.get_child()) => [...all(from)].find((w) => w instanceof Gtk.Button && w.label === label);
+const answer = async (label) => {
+    const list = Gtk.Window.get_toplevels();
+    for (let i = 0; i < 200; i++) {
+        for (let n = 0; n < list.get_n_items(); n++) {
+            const w = list.get_item(n);
+            const b = w !== window && w.visible && button(label, w);
+            if (b) return b.emit('clicked');
+        }
+        await wait(20);
+    }
+    throw new Error(`no dialog with ${label}`);
+};
+
+const root = new Mock.FakeSystemd(system, Mock.ARCH_UNITS());
+const user = new Mock.FakeSystemd(session, {});
+
+// --- virus scanning ---
+open(virus);
+await until(() => shows('It is not installed'), 'a missing ClamAV shows one row');
+ok(!button('Scan now'), 'and no controls that cannot work');
+
+Mock.fakePrograms(`${HOME}/bin2`, { clamdscan: Mock.FAKE_SCANNER, clamscan: Mock.FAKE_SCANNER });
+open(virus);
+await until(() => shows('There are none yet'), 'missing definitions are explained');
+ok(!button('Scan now').sensitive && shows('A scan needs the virus definitions first.'), 'the scan button is off and says why');
+
+Mock.writeDefinitions(DB, 9);
+await until(() => shows('9 days old') && shows('This is too old'), 'old definitions appear by themselves, with a warning');
+Mock.writeDefinitions(DB, 1);
+await until(() => shows('1 day old') && !shows('This is too old'), 'an update shows at once');
+
+const updates = rowOf('Automatic updates');
+ok(updates._switch.active, 'the switch shows the running service');
+root.mode = 'refuse';
+updates._switch.set_active(false);
+ok(updates._switch.active && !updates._switch.sensitive, 'a click changes nothing until systemd answers');
+await until(() => shows('Permission was not given'), 'a refusal says why');
+await wait(300);
+ok(updates._switch.active && updates._switch.sensitive && shows('Permission was not given'), 'the switch stays on and usable');
+root.mode = 'fail';
+updates._switch.set_active(false);
+await until(() => shows('Unit <b>x</b> has a bad setting.'), 'a failure shows the text of systemd without markup');
+root.mode = 'slow';
+updates._switch.set_active(false);
+await wait(300);
+ok(shows('Waiting for the system') && updates._switch.active, 'a slow answer keeps the old state');
+await until(() => shows('The list gets older every day') && !updates._switch.active, 'and the new state follows');
+root.mode = 'ok';
+root.calls.length = 0;
+rowOf('Keep the scanner ready')._switch.set_active(false);
+await until(() => shows('Each scan then loads the definitions itself'), 'the scanner service turns off');
+ok(root.calls.includes('Stop clamav-daemon.socket replace'), 'with the socket that would start it again');
+ok(root.interactive, 'every system change lets polkit ask');
+root.set('clamav-daemon.service', { active: true });
+await until(() => rowOf('Keep the scanner ready')._switch.active, 'a change made elsewhere shows up');
+
+// A real run of tools/virus-scan.js with a fake scanner.
+const files = `${HOME}/files`;
+for (const f of ['a.txt', 'VIRUS <b>x.txt', 'line\nbreak']) {
+    GLib.mkdir_with_parents(files, 0o755);
+    GLib.file_set_contents(`${files}/${f}`, 'x');
+}
+Scan.saveChoice({ folders: [files], exclude: [] });
+let child = null;
+user.onTransient = (argv) => { child = Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE); };
+user.onStop = () => child.send_signal(15);
+open(virus);
+await until(() => button('Scan now')?.sensitive, 'ready to scan');
+button('Scan now').emit('clicked');
+await until(() => button('Stop'), 'the page follows the running scan');
+await until(() => shows('2 files, 1 reported') && shows('1 file with a line break in the name was skipped'), 'and shows its result');
+ok(user.transient[2].some(([k, v]) => k === 'Nice' && v === 19), 'the scan runs with the lowest priority');
+const find = `${files}/VIRUS <b>x.txt`;
+ok(shows('VIRUS <b>x.txt') && shows(`In ${files}. Reported as`) && GLib.file_test(find, GLib.FileTest.EXISTS), 'the find is listed as plain text and still there');
+button('Move to quarantine').emit('clicked');
+await until(() => button('Put back') && !button('Move to quarantine'), 'it moves to quarantine on request');
+ok(!GLib.file_test(find, GLib.FileTest.EXISTS), 'the file is gone from its folder');
+button('Put back').emit('clicked');
+await answer('Put back');
+await until(() => GLib.file_test(find, GLib.FileTest.EXISTS) && button('Move to quarantine'), 'and comes back');
+button('Move to quarantine').emit('clicked');
+await until(() => button('Delete'), 'again in quarantine');
+button('Delete').emit('clicked');
+await answer('Cancel');
+await wait(200);
+ok(!!button('Delete'), 'Cancel deletes nothing');
+button('Delete').emit('clicked');
+await answer('Delete');
+await until(() => !button('Delete'), 'deleting takes a second yes');
+
+GLib.file_set_contents(`${files}/SLOW.txt`, 'x');
+button('Scan now').emit('clicked');
+await until(() => button('Stop') && shows('of 2 files checked'), 'a slow scan shows progress');
+button('Stop').emit('clicked');
+await until(() => button('Scan now') && shows('You stopped the scan'), 'Stop ends it');
+GLib.unlink(`${files}/SLOW.txt`);
+user.mode = 'fail';
+button('Scan now').emit('clicked');
+await until(() => shows('has a bad setting'), 'a scan that cannot start says why');
+user.mode = 'ok';
+
+const timer = 'workspace-virus-scan-scheduled.timer';
+const schedule = rowOf('Scan on a schedule');
+schedule._dropdown.set_selected(2);
+ok(schedule._dropdown.selected === 0, 'the schedule changes only with systemd');
+const written = `${GLib.get_user_config_dir()}/systemd/user/${timer}`;
+await until(() => user.units[timer]?.active && GLib.file_test(written, GLib.FileTest.EXISTS), 'the weekly timer is written and started');
+user.set(timer, { props: { TimersCalendar: new GLib.Variant('a(sst)', [['OnCalendar', 'Mon *-*-* 13:00:00', 0]]), NextElapseUSecRealtime: new GLib.Variant('t', 1797800000e6) } });
+await until(() => schedule._dropdown.selected === 2 && shows('Next scan on'), 'and the row follows it');
+schedule._dropdown.set_selected(0);
+await until(() => !user.units[timer].active && !GLib.file_test(written, GLib.FileTest.EXISTS), 'Off removes it again');
+
+ok(shows('sudo sh -c') && !rowOf('Watch folders all the time'), 'monitoring without a setup shows the command, not a switch');
+GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /home/a\nOnAccessExcludeUname clamav\n`);
+root.set('clamav-clamonacc.service', { exec: ['/usr/sbin/clamonacc', '-F', '--fdpass'] });
+await until(() => rowOf('Watch folders all the time')?._switch.sensitive, 'after the setup there is a switch');
+rowOf('Watch folders all the time')._switch.set_active(true);
+await until(() => rowOf('Watch folders all the time')._switch.active, 'that turns monitoring on');
+root.set('clamav-daemon.service', { active: false });
+root.set('clamav-clamonacc.service', { active: false });
+await until(() => !rowOf('Watch folders all the time')._switch.sensitive && shows('Turn on "Keep the scanner ready" first'), 'without the scanner it is off and says why');
+
+root.set('clamav-freshclam.service', { missing: true });
+open(virus);
+await until(() => shows('The update service is not installed.') && shows('Add the missing services'), 'a service in a separate package gets an install command');
+
+// --- USB ---
+open(usb);
+await until(() => shows('It is not installed'), 'a missing USBGuard shows one row');
+ok(shows('Workspace never starts a program from a disk'), 'the disk facts are there without USBGuard');
+root.set('usbguard.service', { active: false });
+await until(() => shows('USB protection is off') && shows('usbguard generate-policy'), 'turned off, the setup command writes the rules first');
+ok(!rowOf('Block new USB devices'), 'and there is no switch that could lock the keyboard');
+const guard = new Mock.FakeGuard(system, Mock.DEVICES());
+root.set('usbguard.service', { active: true, enabled: true });
+await until(() => rowOf('Block new USB devices') && shows('often in a package called usbguard-dbus'), 'without the D-Bus part it says so');
+guard.appear();
+await until(() => rowOf('SanDisk Ultra'), 'the devices appear');
+let wrong = false;
+open(usb);
+await until(() => (wrong ||= shows('answers Settings is')) || rowOf('SanDisk Ultra'), 'a page that opens later finds them too');
+ok(!wrong, 'and never claims that a part is missing');
+ok(!shows('xHCI') && shows('Free <b>iPhone</b>'), 'names are plain text and the ports of the computer are left out');
+ok(!button('Block', rowOf('USB Receiver')).sensitive && shows('you could lock yourself out'), 'a keyboard cannot be blocked');
+ok(!button('Block', rowOf('USB2.1 Hub')).sensitive, 'a hub cannot be blocked');
+guard.refuse = true;
+button('Always allow').emit('clicked');
+await until(() => shows('Permission was not given'), 'a refused permission says why');
+guard.refuse = false;
+button('Always allow').emit('clicked');
+await until(() => !button('Always allow') && guard.calls.at(-1)?.join() === '9,0,true', 'allowing a device');
+button('Block', rowOf('SanDisk Ultra')).emit('clicked');
+await answer('Block');
+await until(() => guard.calls.at(-1).join() === '6,1,true' && button('Allow once'), 'blocking a disk takes a second yes');
+const protection = rowOf('Block new USB devices');
+protection._switch.set_active(false);
+await answer('Cancel');
+await wait(200);
+ok(protection._switch.active && root.units['usbguard.service'].active, 'Cancel keeps the protection on');
+guard.vanish();
+await until(() => !rowOf('SanDisk Ultra'), 'the list goes when the service goes');
+
+// --- snapshots ---
+open(snapshots, { mountinfo: Mock.EXT4 });
+await until(() => shows('No, it is on ext4'), 'ext4 cannot do it');
+ok(!shows('snapper'), 'and nothing about snapper is offered');
+open(snapshots, { mountinfo: Mock.BTRFS });
+await until(() => shows('It is not installed'), 'a missing snapper shows one row');
+Mock.fakePrograms(`${HOME}/bin3`, { snapper: 'exit 1' });
+const snapper = new Mock.FakeSnapper(system, [], Mock.SNAPSHOTS(14));
+open(snapshots, { mountinfo: Mock.BTRFS });
+await until(() => shows("sudo snapper -c 'root' create-config '/'"), 'without a configuration there is a command');
+snapper.configs = [Mock.CONFIG({ TIMELINE_CREATE: 'no' })];
+snapper.denied = true;
+snapper.signal('ConfigCreated', new GLib.Variant('(s)', ['root']));
+await until(() => shows('ALLOW_USERS=') && shows('TIMELINE_CREATE=yes'), 'without access there are commands');
+ok(!rowOf('Take a snapshot every hour')._switch.sensitive && shows('Run the command below first'), 'the hourly switch is off and says why');
+snapper.denied = false;
+snapper.configs = [Mock.CONFIG()];
+snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
+await until(() => shows('number 14') && shows('4 older snapshots') && !shows('ALLOW_USERS='), 'with access the newest snapshots are listed');
+ok(shows('pacman -Syu <b>linux</b>'), 'descriptions are plain text');
+rowOf('Take a snapshot every hour')._switch.set_active(true);
+await until(() => rowOf('Take a snapshot every hour')._switch.active, 'hourly snapshots turn on');
+snapper.broken = true;
+button('Create').emit('clicked');
+await until(() => shows('The system reported an error: create snapshot failed.'), 'a failed snapshot says why');
+snapper.broken = false;
+button('Create').emit('clicked');
+await until(() => shows('number 15') && shows('Created in Settings'), 'a new snapshot appears');
+
+teardowns.forEach((fn) => fn());
+window.destroy();
+print(`security-pages: ${count} checks passed`);
+System.exit(0);
