@@ -190,9 +190,22 @@ GLib.setenv('PATH', originalPath, true);
 const scanAgain = async (choice) => {
     Scan.saveChoice(choice);
     const worker = Gio.Subprocess.new(argv.slice(0, 3), Gio.SubprocessFlags.NONE);
+    const timeout = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
+        worker.force_exit();
+        return GLib.SOURCE_REMOVE;
+    });
     await new Promise((resolve) => worker.wait_async(null, resolve));
+    if (worker.get_if_signaled()) throw new Error('The scan stalled or was killed.');
+    GLib.source_remove(timeout);
     return Scan.readScan(Scan.RESULT_PATH);
 };
+// Each batch fills the output pipe while find still has more names to send.
+const large = `${HOME}/large`;
+GLib.mkdir_with_parents(large, 0o700);
+const long = 'x'.repeat(210);
+for (let i = 0; i < 3000; i++) GLib.file_set_contents(`${large}/${long}${i}`, 'x');
+const many = await scanAgain({ folders: [large], exclude: [] });
+ok(many.engine === 'service' && many.state === 'done' && many.scanned === 3000, 'a long list cannot block the service scan');
 const skipped = `${files}/skip/device`;
 const locked = `${files}/locked`;
 const missing = `${HOME}/unplugged`;

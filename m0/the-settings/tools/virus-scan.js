@@ -83,7 +83,7 @@ const notify = (found) => new Promise((resolve) => {
         });
 });
 
-async function run(scan, choice, progress, earlier) {
+async function run(scan, choice, progress, earlier, unix) {
     choice.folders = choice.folders.filter((f) => {
         if (Scan.under(f, choice.exclude)) return false;
         if (GLib.file_test(f, GLib.FileTest.IS_DIR)) return true;
@@ -112,7 +112,10 @@ async function run(scan, choice, progress, earlier) {
         const find = spawn([...Scan.findArgs(choice), '-print0'], Gio.SubprocessFlags.STDERR_SILENCE);
         scanner = spawn(Scan.serviceArgs(), Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
         walk = exit(find);
-        scanner.get_stdin_pipe().splice_async(find.get_stdout_pipe(),
+        // Keep reading answers while xargs waits for clamdscan to finish a batch.
+        const input = scanner.get_stdin_pipe();
+        unix.set_fd_nonblocking(input.get_fd(), true);
+        input.splice_async(find.get_stdout_pipe(),
             Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
             GLib.PRIORITY_DEFAULT, null, (s, res) => {
                 try { s.splice_finish(res); } catch (e) { if (!cancelled && !fatal) fatal = 'The list of files could not be read.'; }
@@ -158,10 +161,11 @@ async function run(scan, choice, progress, earlier) {
 
 async function main() {
     // First, so that Stop right after the start is not missed.
-    // GLib 2.80 moved this function. Older systems still have it in GLib.
-    const onSignal = await import('gi://GLibUnix')
-        .then((m) => m.default.signal_add).catch(() => GLib.unix_signal_add);
-    onSignal(GLib.PRIORITY_HIGH, 15 /* SIGTERM */, () => {
+    // Before GLib 2.80 the Unix functions were in GLib.
+    const unix = await import('gi://GLibUnix').then((m) => m.default).catch(() => ({
+        signal_add: GLib.unix_signal_add, set_fd_nonblocking: GLib.unix_set_fd_nonblocking,
+    }));
+    unix.signal_add(GLib.PRIORITY_HIGH, 15 /* SIGTERM */, () => {
         cancelled = true;
         for (const c of children) c.force_exit();
         return GLib.SOURCE_CONTINUE;
@@ -215,7 +219,7 @@ async function main() {
     progress.now();
 
     try {
-        await run(scan, choice, progress, earlier);
+        await run(scan, choice, progress, earlier, unix);
         if (cancelled) scan.state = 'cancelled';
     } catch (e) {
         scan.state = cancelled ? 'cancelled' : 'failed';
