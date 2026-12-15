@@ -127,18 +127,17 @@ export function parseLine(line) {
 /** Splits output that arrives in pieces into lines, on bytes, so a character that
  * arrives in two halves stays whole. Bytes that are not UTF-8 become U+FFFD. */
 export function lineReader(onLine) {
+    const decoder = new TextDecoder();
     let rest = [];
     const decode = (last) => {
-        if (!rest.length) return UTF8.decode(last);
         const all = new Uint8Array(rest.reduce((n, p) => n + p.length, 0) + last.length);
         let at = 0;
-        for (const p of rest) {
+        for (const p of [...rest, last]) {
             all.set(p, at);
             at += p.length;
         }
-        all.set(last, at);
         rest = [];
-        return UTF8.decode(all);
+        return decoder.decode(all);
     };
     return {
         push(bytes) {
@@ -147,7 +146,6 @@ export function lineReader(onLine) {
             if (end + 1 < bytes.length) rest.push(bytes.slice(end + 1));
         },
         end() {
-            if (!rest.length) return;
             const line = decode(new Uint8Array());
             if (line) onLine(line);
         },
