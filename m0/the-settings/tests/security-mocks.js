@@ -84,7 +84,7 @@ export class FakeSystemd {
             }),
             StartTransientUnit: change((args) => {
                 this.transient = args;
-                this.onTransient?.(args[2].find(([k]) => k === 'ExecStart')[1][0][1]);
+                this.onTransient?.(args[2].find(([k]) => k === 'ExecStartEx')[1][0][1]);
                 return v('(o)', ['/job/1']);
             }),
         });
@@ -186,6 +186,7 @@ export function fakePrograms(dir, programs) {
         GLib.chmod(`${dir}/${name}`, 0o755);
     }
     for (const name of ['find', 'xargs', 'gjs', 'sh', 'cat', 'sleep']) {
+        if (name in programs) continue;
         const real = GLib.find_program_in_path(name);
         if (real) Gio.File.new_for_path(`${dir}/${name}`).make_symbolic_link(real, null);
     }

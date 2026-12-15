@@ -23,7 +23,7 @@ export function startScan(bus, folders = []) {
     return startTransient(bus, SCAN_UNIT, [
         ['Description', v('s', 'Virus scan started in Settings')],
         ['Type', v('s', 'exec')],
-        ['ExecStart', v('a(sasb)', [[argv[0], argv, false]])],
+        ['ExecStartEx', v('a(sasas)', [[argv[0], argv, ['no-env-expand']]])],
         ['Nice', v('i', 19)],
         ['IOSchedulingClass', v('i', 3)],
         ['CPUWeight', v('t', 20)],

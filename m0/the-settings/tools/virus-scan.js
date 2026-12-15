@@ -99,6 +99,7 @@ async function run(scan, choice, progress) {
     if (!choice.folders.length) throw new Error('The folder to scan is not there.');
 
     scan.engine = await serviceAnswers() ? 'service' : 'program';
+    if (cancelled) return;
     if (scan.engine === 'program' && !GLib.find_program_in_path('clamscan'))
         throw new Error('The scanner service does not answer, and the clamscan program is not installed.');
 

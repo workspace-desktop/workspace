@@ -115,6 +115,12 @@ ok(root.interactive, 'every system change lets polkit ask');
 root.set('clamav-daemon.service', { active: true });
 await until(() => rowOf('Keep the scanner ready')._switch.active, 'a change made elsewhere shows up');
 
+const Service = await import('../lib/security/scan-service.js');
+const literal = '/folder/${HOME}/%h';
+await Service.startScan(session, [literal]);
+const [[, argv, flags]] = user.transient[2].find(([key]) => key === 'ExecStartEx')[1];
+ok(argv.at(-1) === literal && flags.includes('no-env-expand'), 'systemd gets a literal folder name');
+
 // A real run of tools/virus-scan.js with a fake scanner.
 const files = `${HOME}/files`;
 for (const f of ['a.txt', 'VIRUS <b>x.txt', 'line\nbreak']) {
@@ -155,6 +161,18 @@ await until(() => button('Stop') && shows('of 2 files checked'), 'a slow scan sh
 button('Stop').emit('clicked');
 await until(() => button('Scan now') && shows('You stopped the scan'), 'Stop ends it');
 GLib.unlink(`${files}/SLOW.txt`);
+const originalPath = GLib.getenv('PATH');
+Mock.fakePrograms(`${HOME}/ping`, {
+    clamdscan: 'echo ping > "$HOME/pinging"; exec sleep 30',
+    clamscan: 'exit 1',
+    find: 'echo walk > "$HOME/walked"',
+});
+button('Scan now').emit('clicked');
+await until(() => button('Stop') && GLib.file_test(`${HOME}/pinging`, GLib.FileTest.EXISTS), 'the service check is running');
+button('Stop').emit('clicked');
+await until(() => button('Scan now') && shows('You stopped the scan') && shows('after 0 files'), 'Stop ends the service check');
+ok(!GLib.file_test(`${HOME}/walked`, GLib.FileTest.EXISTS), 'a cancelled service check never starts find');
+GLib.setenv('PATH', originalPath, true);
 user.mode = 'fail';
 button('Scan now').emit('clicked');
 await until(() => shows('has a bad setting'), 'a scan that cannot start says why');
