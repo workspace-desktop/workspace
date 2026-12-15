@@ -198,7 +198,9 @@ try {
 const rule = 'block id 046d:c52b serial "" name "USB \\"Receiver\\" <b>\\x0a" hash "a=" with-interface { 03:01:01 03:01:02 } with-connect-type "hotplug"';
 const keyboard = parseDevice(7, rule);
 same([keyboard.allowed, keyboard.name, keyboard.usbId, keyboard.isInput, keyboard.isStorage], [false, 'USB "Receiver" <b>', '046d:c52b', true, false], 'a USBGuard device rule');
-same(parseDevice(1, 'allow id 1d6b:0002 name "xHCI" with-interface 09:00:00').isPort, true, 'the ports of the computer');
+same(parseDevice(1, 'allow id 1d6b:0002 name "xHCI" via-port "usb1" with-interface 09:00:00').isPort, true, 'the ports of the computer');
+same(parseDevice(4, 'allow id 1d6b:0002 name "Device" via-port "1-3" with-interface 09:00:00').isPort, false,
+    'an external device with the root hub ID stays visible');
 same(parseDevice(2, 'allow id 0781:5581 name "with-interface { 03:01:01 }" with-interface 08:06:50').isInput, false, 'a device name cannot fake its kind');
 same(parseDevice(3, '').allowed, false, 'an empty rule is not allowed');
 // Every step of the setup has to stop the rest when it fails.

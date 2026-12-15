@@ -51,14 +51,14 @@ export function mount(ctx, widget, box) {
     let hasBridgeUnit = false;
     let shown = '';
 
-    const guard = section('USB protection', `${WHAT} Devices that are already allowed keep working.`);
+    const guard = section('USB protection', WHAT);
     const devices = section('Connected devices', 'Blocked devices come first. "Always allow" remembers the device.');
     devices.set_visible(false);
     const reading = dim('Checking USBGuard…');
     for (const w of [reading, guard, devices]) box.append(w);
     guard.set_visible(false);
 
-    const toggle = liveSwitch('Block new USB devices', 'Reading…', async (want) => {
+    const toggle = liveSwitch('USBGuard', 'Reading…', async (want) => {
         // Turning it on goes through the setup command, which writes the rules first.
         if (want) return;
         if (!await confirm(ctx.getWindow(), 'Turn off USB protection?',
@@ -103,8 +103,8 @@ export function mount(ctx, widget, box) {
             toggle.set({
                 on: true,
                 usable: true,
-                text: daemon.startsAtBoot ? `On. A new device stays off until you allow it${bridge ? ' below' : ''}.`
-                    : 'On, but only until the next restart of the computer.',
+                text: daemon.startsAtBoot ? 'On. USBGuard applies its rules when you plug in a device.'
+                    : 'On. Automatic startup is off.',
             });
         }
         showDevices(list, problem);

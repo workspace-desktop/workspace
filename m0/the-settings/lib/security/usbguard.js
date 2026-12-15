@@ -86,8 +86,8 @@ export function parseDevice(id, rule) {
         isInput: has('03') || has('e0'),
         isHub: has('09'),
         isStorage: has('08'),
-        // The computer's own USB ports appear as devices of the Linux Foundation.
-        isPort: /^1d6b:/i.test(usbId),
+        // Linux assigns root hubs a port such as usb1. Devices choose their own IDs.
+        isPort: /^usb\d+$/.test(attrs['via-port']?.[0] || ''),
     };
 }
 

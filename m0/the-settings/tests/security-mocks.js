@@ -211,7 +211,7 @@ export const ARCH_UNITS = () => ({
 });
 
 export const DEVICES = () => [
-    [1, 'allow id 1d6b:0002 name "xHCI Host Controller" with-interface 09:00:00'],
+    [1, 'allow id 1d6b:0002 name "xHCI Host Controller" via-port "usb1" with-interface 09:00:00'],
     [5, 'allow id 046d:c52b name "USB Receiver" with-interface { 03:01:01 03:01:02 }'],
     [6, 'allow id 0781:5581 name "SanDisk Ultra" with-interface 08:06:50'],
     [9, 'block id 1234:5678 name "Free <b>iPhone</b> \\x1bcharger" with-interface { 03:01:01 08:06:50 }'],
