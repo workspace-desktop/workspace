@@ -13,7 +13,8 @@ const PATH = '/org/opensuse/Snapper';
 export const TIMELINE_TIMER = 'snapper-timeline.timer';
 export const CLEANUP_TIMER = 'snapper-cleanup.timer';
 
-const snapper = (bus, method, params = null) => call(bus, { name: NAME, path: PATH, iface: NAME, method, params });
+const snapper = (bus, method, params = null, unpack) =>
+    call(bus, { name: NAME, path: PATH, iface: NAME, method, params, ...(unpack ? { unpack } : {}) });
 
 // mountinfo writes a space as \040 and so on.
 const unescapeMount = (s) => s.replace(/\\([0-7]{3})/g, (_m, o) => String.fromCharCode(parseInt(o, 8)));
@@ -59,13 +60,46 @@ export async function listConfigs(bus) {
 
 const TYPES = ['single', 'before a change', 'after a change'];
 
+/**
+ * Pick the `limit` snapshots with the largest positive numbers straight from the D-Bus
+ * reply without unpacking older entries or the unused userdata maps.
+ */
+export function unpackSnapshots(reply, limit = 10) {
+    const arr = reply.get_child_value(0);
+    const len = arr.n_children();
+    const top = [];
+    let total = 0;
+    // Snapper normally returns snapshots in ascending order; scanning backwards keeps
+    // the top list settled after the first `limit` entries.
+    for (let i = len - 1; i >= 0; i--) {
+        const num = arr.get_child_value(i).get_child_value(0).get_uint32();
+        if (num <= 0) continue;
+        total += 1;
+        if (limit <= 0) continue;
+        if (top.length === limit && num <= top[limit - 1][0]) continue;
+        let at = top.length;
+        while (at > 0 && num > top[at - 1][0]) at -= 1;
+        top.splice(at, 0, [num, i]);
+        if (top.length > limit) top.pop();
+    }
+    const newest = top.map(([num, idx]) => {
+        const entry = arr.get_child_value(idx);
+        const type = entry.get_child_value(1).get_uint16();
+        return {
+            num,
+            type: TYPES[type] || '',
+            date: Number(entry.get_child_value(3).get_int64()),
+            description: entry.get_child_value(5).get_string()[0],
+            cleanup: entry.get_child_value(6).get_string()[0],
+        };
+    });
+    return { total, newest };
+}
+
 /** The newest snapshots of a configuration, newest first. Number 0 is the running system. */
-export async function listSnapshots(bus, config, limit = 10) {
-    const [rows] = await snapper(bus, 'ListSnapshots', new GLib.Variant('(s)', [config]));
-    const all = rows.filter(([num]) => num > 0).map(([num, type, , date, , description, cleanup]) => ({
-        num, type: TYPES[type] || '', date: Number(date), description: `${description}`, cleanup,
-    })).sort((a, b) => b.num - a.num);
-    return { total: all.length, newest: all.slice(0, limit) };
+export function listSnapshots(bus, config, limit = 10) {
+    return snapper(bus, 'ListSnapshots', new GLib.Variant('(s)', [config]),
+        (reply) => unpackSnapshots(reply, limit));
 }
 
 /** Create a snapshot that the clean-up by number removes when enough newer ones exist. */

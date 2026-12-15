@@ -182,6 +182,20 @@ const config = Snap.parseConfig(['root', '/', {
 }]);
 same([config.timeline, config.numberLimit, config.limits], [false, 50, [['daily', 7]]], 'a snapper configuration');
 same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'ALLOW_USERS=anna silas' SYNC_ACL=yes", 'access keeps the users who have it');
+const rawSnapshots = new GLib.Variant('(a(uquxussa{ss}))', [[
+    [0, 0, 0, -1, 0, 'current', '', {}],
+    [5, 1, 0, 1797000500, 0, 'before', 'number', { important: 'yes' }],
+    [12, 2, 5, 1797001200, 0, 'after', 'number', {}],
+    [3, 0, 0, 1797000300, 0, 'timeline', 'timeline', {}],
+    [9, 0, 0, 1797000900, 0, 'mid', 'number', {}],
+]]);
+same(Snap.unpackSnapshots(rawSnapshots, 2), {
+    total: 4,
+    newest: [
+        { num: 12, type: 'after a change', date: 1797001200, description: 'after', cleanup: 'number' },
+        { num: 9, type: 'single', date: 1797000900, description: 'mid', cleanup: 'number' },
+    ],
+}, 'snapshot unpacking skips snapshot 0 and keeps only the newest entries');
 
 // GJS uses a whole processor core while a top-level await waits, so a scan must not.
 const runner = read(GLib.filename_from_uri(import.meta.url)[0].replace(/tests\/[^/]*$/, 'tools/virus-scan.js'));
