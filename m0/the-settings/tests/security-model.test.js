@@ -76,6 +76,7 @@ for (const [name, unit, user] of [['arch', arch, 'clamav'], ['fedora', fedora, '
     const command = Clam.onAccessSetupCommand({
         folder, conf: Clam.parseClamdConf(read(`${etc}/clamd.conf`)), confPath: `${etc}/clamd.conf`, unit, scannerUnit: 'clamd.service',
     });
+    same(sh('bash -n -c "$1"', command).ok, true, `${name}: the monitoring command parses`);
     const run = sh(`export PATH="$1/bin:$PATH" FAKE="$1/bin" ETC="$2"\n${command}`, scratch, etc);
     if (!run.ok) throw new Error(`${name}: ${run.err}`);
     const exec = read(`${etc}/systemd/system/${unit.unit}.d/workspace.conf`).trim().split('\n').at(-1);

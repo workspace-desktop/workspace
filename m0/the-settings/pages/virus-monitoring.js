@@ -10,7 +10,7 @@ import { cleanFolders, HOME } from '../lib/security/scan.js';
 import { commandRow, liveSwitch, plain, section, talkingRow } from '../lib/security/rows.js';
 import { setUnit } from '../lib/security/units.js';
 
-const limits = (s) => `It checks files up to ${plain(s.maxSize).replace(/^(\d+)M$/i, '$1 MB')} and only in these folders. It does not check USB disks, and it knows only listed viruses. `
+const limits = (s) => `It checks files up to ${plain(s.maxSize).replace(/^(\d+)M$/i, '$1 MB')} in the locations listed here. It only recognizes known viruses. `
     + 'The scanner it needs keeps about 1 GB of memory in use, and for a moment twice that when the definitions update.';
 
 /** { widget, show(clam) } */
@@ -47,8 +47,9 @@ export function monitoringSection(system, refresh) {
             const s = onAccessState(clam.conf, unit);
             if (!s.ready && !unit.active) {
                 const folder = cleanFolders([GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) || HOME])[0] || HOME;
-                rows(`setup ${folder}`, () => [commandRow('Set up monitoring',
-                    'ClamAV watches nothing until an administrator names a folder. This command names your downloads folder, lets the scanner read it, and makes it report finds without moving them. Change the folder if you want another one. The switch appears here afterwards.',
+                rows(`setup ${folder} ${s.mounts}`, () => [commandRow('Set up monitoring',
+                    s.mounts ? 'This command keeps the file systems in the ClamAV settings and lets the scanner read private files. It reports finds without moving them.'
+                        : 'This command adds your downloads folder and lets the scanner read private files. It reports finds without moving them. Change the folder if you want another one.',
                     onAccessSetupCommand({
                         folder, conf: clam.conf, confPath: clam.confPath, unit, scannerUnit: clam.scanner.unit,
                     }))]);
@@ -61,13 +62,13 @@ export function monitoringSection(system, refresh) {
                 usable: !scannerOff,
                 text: scannerOff ? 'Turn on "Keep the scanner ready" first. Monitoring sends every file to it.'
                     : unit.failed ? 'It tried to start and failed. Turn it on to try again.'
-                        : unit.active ? `On. ${s.blocks ? 'A reported file cannot be opened.' : 'A reported file can still be opened. The report goes to the ClamAV log.'}`
+                        : unit.active ? `On. ${s.blocks ? 'A reported file cannot be opened.' : 'Monitoring reports finds without blocking access.'}`
                             : 'Off.',
             });
             scope.say(s.deletes ? 'This service is set up to delete what it finds by itself.'
                 : s.moves ? `This service is set up to move what it finds to ${plain(s.moves)} by itself.`
                     : unit.active && !s.canRead ? 'The scanner cannot read private files in your home folder the way this service is set up.' : '');
-            scope.tell(`${s.folders.length ? `Folders: ${s.folders.map(plain).join(', ')}. ` : 'No folder is named, so nothing is watched. '}${limits(s)}`);
+            scope.tell(`${s.folders.length ? `${s.mounts ? 'File systems' : 'Folders'}: ${s.folders.map(plain).join(', ')}. ` : 'No folder is named, so nothing is watched. '}${limits(s)}`);
         },
     };
 }

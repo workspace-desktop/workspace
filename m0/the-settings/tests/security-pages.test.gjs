@@ -84,11 +84,12 @@ open(virus);
 await until(() => shows('There are none yet'), 'missing definitions are explained');
 ok(!button('Scan now').sensitive && shows('A scan needs the virus definitions first.'), 'the scan button is off and says why');
 
-Mock.writeDefinitions(DB, 9);
-await until(() => shows('9 days old') && shows('This is too old'), 'old definitions appear by themselves, with a warning');
+Mock.writeDefinitions(DB, 9, 'daily.cvd');
+await until(() => shows('9 days old') && shows('This is too old'), 'the first daily.cvd download appears by itself, with an age warning');
 Mock.writeDefinitions(DB, 1);
 await until(() => shows('1 day old') && !shows('This is too old'), 'an update shows at once');
 
+ok(shows('If your account cannot reach it'), 'a running service does not promise immediate scans');
 const updates = rowOf('Automatic updates');
 ok(updates._switch.active, 'the switch shows the running service');
 root.mode = 'refuse';
@@ -176,6 +177,9 @@ root.set('clamav-clamonacc.service', { exec: ['/usr/sbin/clamonacc', '-F', '--fd
 await until(() => rowOf('Watch folders all the time')?._switch.sensitive, 'after the setup there is a switch');
 rowOf('Watch folders all the time')._switch.set_active(true);
 await until(() => rowOf('Watch folders all the time')._switch.active, 'that turns monitoring on');
+GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /ignored\nOnAccessMountPath /mnt\nOnAccessExcludeUname clamav\nOnAccessPrevention yes\n`);
+root.set('clamav-clamonacc.service', { active: true });
+await until(() => shows('File systems: /mnt') && !shows('/ignored') && shows('without blocking access'), 'mount monitoring overrides folders and prevention');
 root.set('clamav-daemon.service', { active: false });
 root.set('clamav-clamonacc.service', { active: false });
 await until(() => !rowOf('Watch folders all the time')._switch.sensitive && shows('Turn on "Keep the scanner ready" first'), 'without the scanner it is off and says why');

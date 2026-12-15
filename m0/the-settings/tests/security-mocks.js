@@ -231,8 +231,8 @@ export const BTRFS = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n';
 export const EXT4 = '30 1 8:1 / / rw shared:1 - ext4 /dev/a rw\n';
 
 /** A definitions file made `days` ago. */
-export function writeDefinitions(dir, days) {
+export function writeDefinitions(dir, days, name = 'daily.cld') {
     GLib.mkdir_with_parents(dir, 0o755);
     const built = Math.floor(Date.now() / 1000) - days * 86400;
-    GLib.file_set_contents(`${dir}/daily.cld`, `ClamAV-VDB:14 Dec 2026 06-24 +0000:28211:355834:90:X:X:b:${built}   `);
+    GLib.file_set_contents(`${dir}/${name}`, `ClamAV-VDB:14 Dec 2026 06-24 +0000:28211:355834:90:X:X:b:${built}   `);
 }

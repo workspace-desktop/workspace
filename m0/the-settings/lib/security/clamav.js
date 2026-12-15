@@ -20,6 +20,7 @@ const CONF_FOR = {
 };
 
 export const DB_DIR = '/var/lib/clamav';
+export const DAILY_FILES = ['daily.cld', 'daily.cvd'];
 /** ClamAV itself warns when its definitions are more than 7 days old. */
 export const OLD_AFTER_DAYS = 7;
 
@@ -52,7 +53,7 @@ const readStart = (path, bytes) => new Promise((resolve) => {
 /** The daily definitions on disk, or null when there are none. */
 export async function readDefinitions(dir = DB_DIR) {
     const found = [];
-    for (const name of ['daily.cld', 'daily.cvd'])
+    for (const name of DAILY_FILES)
         found.push(parseDefinitionsHeader(await readStart(GLib.build_filenamev([dir, name]), 512)));
     return found.filter(Boolean).sort((a, b) => b.built - a.built)[0] || null;
 }
@@ -87,7 +88,8 @@ export const execArgs = (unit) => unit?.type?.ExecStart?.[0]?.[1] || [];
  */
 export function onAccessState(conf, unit) {
     const args = execArgs(unit);
-    const folders = [...(conf.onaccessincludepath || []), ...(conf.onaccessmountpath || [])];
+    const mounts = !!conf.onaccessmountpath?.length;
+    const folders = (mounts ? conf.onaccessmountpath : conf.onaccessincludepath) || [];
     const runsAs = conf.user?.at(-1) || 'root';
     const excluded = !!conf.onaccessexcludeuname?.length || !!conf.onaccessexcludeuid?.length
         || yes(conf, 'onaccessexcluderootuid');
@@ -95,11 +97,12 @@ export function onAccessState(conf, unit) {
     const moves = args.find((a) => a.startsWith('--move='))?.slice('--move='.length) || null;
     return {
         folders,
+        mounts,
         runsAs,
         excluded,
         canRead,
         ready: folders.length > 0 && excluded && canRead,
-        blocks: yes(conf, 'onaccessprevention'),
+        blocks: !mounts && yes(conf, 'onaccessprevention'),
         moves,
         deletes: args.some((a) => a === '--remove' || a === '--remove=yes'),
         maxSize: conf.onaccessmaxfilesize?.at(-1) || '5M',
@@ -109,7 +112,8 @@ export function onAccessState(conf, unit) {
 // Run by sh with the folder, the scanner's account, the config file, the unit to
 // change, the scanner unit and the new command line as arguments.
 const SETUP_SCRIPT = `set -e
-printf "\\n%s\\n%s\\n" "OnAccessIncludePath $1" "OnAccessExcludeUname $2" >> "$3"
+if test -n "$1"; then printf "\\n%s\\n" "OnAccessIncludePath $1" >> "$3"; fi
+printf "\\n%s\\n" "OnAccessExcludeUname $2" >> "$3"
 mkdir -p "/etc/systemd/system/$4.d"
 printf "%s\\n" "[Service]" "ExecStart=" "ExecStart=$6" > "/etc/systemd/system/$4.d/workspace.conf"
 systemctl daemon-reload
@@ -124,7 +128,7 @@ export function onAccessSetupCommand({ folder, conf, confPath, unit, scannerUnit
     const args = execArgs(unit).filter((a) => !/^--(move|copy|remove)\b/.test(a));
     if (!args.length) args.push('/usr/sbin/clamonacc', '-F');
     if (!args.includes('--fdpass')) args.push('--fdpass');
-    const values = [folder, conf.user?.at(-1) || 'root', confPath, unit.unit, scannerUnit, args.map(execQuote).join(' ')];
+    const values = [conf.onaccessmountpath?.length ? '' : folder, conf.user?.at(-1) || 'root', confPath, unit.unit, scannerUnit, args.map(execQuote).join(' ')];
     return `sudo sh -c ${GLib.shell_quote(SETUP_SCRIPT)} sh ${values.map((v) => GLib.shell_quote(v)).join(' ')}`;
 }
 

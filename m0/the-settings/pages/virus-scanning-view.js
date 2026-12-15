@@ -239,7 +239,7 @@ export function mount(ctx, widget, box) {
             usable: !noSocket || clam.scanner.active,
             text: noSocket && !clam.scanner.active ? 'Off. It has to be set up once with the command below.'
                 : clam.scanner.busy ? 'Loading the definitions. This takes up to a minute.'
-                    : clam.scanner.active ? 'On. Scans start at once. It keeps about 1 GB of memory in use.'
+                    : clam.scanner.active ? 'On. The service uses about 1 GB of memory. If your account cannot reach it, scans try to load the definitions separately.'
                         : clam.scanner.failed ? 'It tried to start and failed. Turn it on to try again.'
                             : 'Off. Each scan then loads the definitions itself, and needs about 1 GB of memory only while it runs.',
         } : { on: false, usable: false, text: 'The scanner service is not installed. Scans work without it.' });
@@ -268,7 +268,7 @@ export function mount(ctx, widget, box) {
     const stops = [
         watchUnits(system, Clam.ALL_UNITS, reader.ask),
         watchUnits(session, [Service.TIMER_UNIT], reader.ask),
-        Scan.watchFile(GLib.build_filenamev([ctx.clamav?.dbDir ?? Clam.DB_DIR, 'daily.cld']), reader.ask),
+        ...Clam.DAILY_FILES.map((name) => Scan.watchFile(GLib.build_filenamev([ctx.clamav?.dbDir ?? Clam.DB_DIR, name]), reader.ask)),
         Scan.watchFile(Scan.PROGRESS_PATH, () => { if (widget.get_mapped()) showScan(); }),
     ];
     const name = Gio.bus_watch_name_on_connection(session, Scan.BUS_NAME, Gio.BusNameWatcherFlags.NONE,
