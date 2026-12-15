@@ -9,6 +9,8 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { resolveBar } from '../config.js';
+import { resolveHomes } from '../homes.js';
+import { deriveSurface } from '../surface.js';
 import { INDICATOR_STYLES, normalizeIndicators } from '../indicators.js';
 import { dockIconSize, magnifyCss, magnifyFit, magnifyPlan, MAGNIFY_SCALE, MAX_LIFT } from '../magnify.js';
 import { groupByHeading, headingOf, rankMatches } from '../extensions/app-menu@theshell/extension.js';
@@ -36,7 +38,7 @@ for (let info = en.next_file(null); info; info = en.next_file(null)) {
 }
 en.close(null);
 names.sort();
-check('presets are shipped', names.length >= 8);
+check('presets are shipped', names.length >= 9);
 
 const BRANDS = /microsoft|apple|mac ?os|windows ?(10|11)/i;
 for (const file of names) {
@@ -103,6 +105,36 @@ check('headings: one section per letter, in list order', JSON.stringify(
 
 check('indicators: pill is a style', INDICATOR_STYLES.includes('pill'));
 check('indicators: pill survives normalizing', normalizeIndicators({ focused: 'pill', running: 'pill' }).running === 'pill');
+
+// Workspace preset: floating top bar + primary-only left dock, both reserving
+// space so windows and bars keep clear of one another.
+{
+    const ws = JSON.parse(read(GLib.build_filenamev([presetDir, 'workspace.json'])));
+    check('workspace: name is Workspace', ws.name === 'Workspace');
+    const resolved = ws.config.bars.map(resolveBar);
+    const top = resolved.find((b) => b && b.edge === 'top');
+    const dock = resolved.find((b) => b && b.edge === 'left');
+    check('workspace: has floating top bar and left dock', Boolean(top && dock));
+    check('workspace: top bar is floating, slightly thicker, and reserves space',
+        top?.mode === 'floating' && top?.size > 32 && top?.margin?.top > 0
+        && top?.radius > 0 && top?.exclusive === 'auto'
+        && deriveSurface(top).exclusiveZone === 'auto-natural');
+    check('workspace: left dock is primary-only, full-height, and reserves space',
+        dock?.output === 'primary' && dock?.length === 'fill'
+        && dock?.exclusive === 'auto' && deriveSurface(dock).exclusiveZone === 'auto-natural');
+    const dockItems = dock?.items ?? [];
+    check('workspace: left dock places pinned-dock and taskbar at start, app-grid at end',
+        dockItems.some((i) => i.uuid === 'pinned-dock@theshell' && i.slot === 'start')
+        && dockItems.some((i) => i.uuid === 'taskbar@theshell' && i.slot === 'start')
+        && dockItems.some((i) => i.uuid === 'app-grid@theshell' && i.slot === 'end'));
+    const twoScreens = [
+        { connector: 'DP-1', width: 2560, height: 1440 },
+        { connector: 'DP-2', width: 1920, height: 1080 },
+    ];
+    const homes = resolveHomes(resolved, twoScreens, 'DP-1');
+    check('workspace: both bars stay on the primary screen in a two-screen setup',
+        homes.length === 2 && homes.every((h) => h.connector === 'DP-1' && h.orphanOf === null));
+}
 
 if (failures) {
     print(`${failures} check(s) failed`);
