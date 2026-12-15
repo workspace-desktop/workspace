@@ -1,0 +1,191 @@
+// The parsers and rules behind the Security pages, for every distribution variant.
+// Needs no bus and no display: gjs -m m0/the-settings/tests/security-model.test.js
+
+import GLib from 'gi://GLib';
+
+const scratch = GLib.dir_make_tmp('security-model-XXXXXX');
+for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR']) {
+    GLib.mkdir_with_parents(`${scratch}/${key}`, 0o700);
+    GLib.setenv(key, `${scratch}/${key}`, true);
+}
+const Clam = await import('../lib/security/clamav.js');
+const Scan = await import('../lib/security/scan.js');
+const Units = await import('../lib/security/units.js');
+const Service = await import('../lib/security/scan-service.js');
+const Quarantine = await import('../lib/security/quarantine.js');
+const Snap = await import('../lib/security/snapper.js');
+const { parseDevice, SETUP_COMMAND } = await import('../lib/security/usbguard.js');
+const { distroFamily, installCommand } = await import('../lib/security/distro.js');
+
+let count = 0;
+const same = (actual, expected, what) => {
+    const [a, b] = [JSON.stringify(actual), JSON.stringify(expected)];
+    if (a !== b) throw new Error(`${what}\n  got      ${a}\n  expected ${b}`);
+    print(`ok ${++count} - ${what}`);
+};
+const sh = (script, ...args) => {
+    const [, out, err, status] = GLib.spawn_sync(null, ['sh', '-c', script, 'sh', ...args], null, GLib.SpawnFlags.SEARCH_PATH, null);
+    const text = (b) => new TextDecoder().decode(b);
+    return { out: text(out), err: text(err), ok: status === 0 };
+};
+const write = (path, text) => {
+    GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+    GLib.file_set_contents(path, text);
+};
+const read = (path) => new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+
+// --- distributions ---
+same(['cachyos|arch', 'fedora|', 'opensuse-tumbleweed|opensuse suse', 'ubuntu|debian', 'linuxmint|ubuntu debian', 'nixos|']
+    .map((s) => distroFamily(...s.split('|'))), ['arch', 'fedora', 'suse', 'debian', 'debian', null], 'distribution families');
+same(installCommand('clamav', 'fedora'), 'sudo dnf install clamav clamd clamav-freshclam', 'Fedora splits ClamAV into three packages');
+same(installCommand('usbguard', 'debian').startsWith('sudo systemctl mask usbguard.service && '), true,
+    'Debian would start USBGuard without rules, so it is masked before the installation');
+same(installCommand('snapper', null), null, 'no made-up command on an unknown distribution');
+
+// --- definitions ---
+const header = 'ClamAV-VDB:14 Dec 2026 06-24 +0000:28211:355834:90:X:X:svc.clamav-publisher:1797229495      ';
+same(Clam.parseDefinitionsHeader(header), { version: 28211, signatures: 355834, built: 1797229495 }, 'definitions header');
+same(['', 'nonsense', 'ClamAV-VDB:a:b:c', header.replace('1797229495', 'soon')].map(Clam.parseDefinitionsHeader),
+    [null, null, null, null], 'broken definitions headers');
+same([0, 1, 7, 8].map((d) => Clam.definitionsAge({ built: 1000 }, 1000 + d * 86400).old), [false, false, false, true], 'older than 7 days is too old');
+
+// --- clamd.conf and monitoring, per package ---
+const service = (line) => ({ unit: 'clamav-clamonacc.service', type: { ExecStart: [[line.split(' ')[0], line.split(' '), false]] } });
+const arch = service('/usr/sbin/clamonacc -F --log=/var/log/clamav/clamonacc.log --move=/root/quarantine');
+const fedora = service('/usr/sbin/clamonacc -F --config-file=/etc/clamd.d/scan.conf');
+const suse = { ...service('/usr/sbin/clamonacc --ping 30:10 --wait --fdpass'), unit: 'clamonacc.service' };
+const conf = Clam.parseClamdConf('# User nobody\nUser clamav\n#OnAccessIncludePath /home\nLocalSocket /run/clamav/clamd.ctl\n');
+same(conf, { user: ['clamav'], localsocket: ['/run/clamav/clamd.ctl'] }, 'comments in clamd.conf are not settings');
+const fresh = Clam.onAccessState(conf, arch);
+same([fresh.ready, fresh.canRead, fresh.moves], [false, false, '/root/quarantine'], 'a fresh Arch or Debian setup is not ready and moves finds');
+const full = Clam.parseClamdConf('User vscan\nOnAccessIncludePath /home/a/My Files\nonaccessexcludeuname vscan\nOnAccessPrevention yes');
+same(Clam.onAccessState(full, suse).ready, true, 'openSUSE passes files to the scanner, so it is ready');
+same(Clam.onAccessState(full, fedora).ready, false, 'Fedora does not, so private files stay unread');
+same([Clam.onAccessState(full, suse).blocks, Clam.onAccessState(full, suse).folders], [true, ['/home/a/My Files']], 'prevention and folders');
+same(Clam.onAccessState(Clam.parseClamdConf('OnAccessIncludePath /x'), suse).ready, false, 'without an excluded account it would scan its own reads');
+
+// Run each setup command with a fake sudo against a copy of /etc, then read the result.
+write(`${scratch}/bin/sudo`, '#!/bin/sh\nshift 2\nscript=$(printf "%s" "$1" | sed "s|/etc/systemd|$ETC/systemd|g"); shift\nPATH="$FAKE:$PATH" exec sh -c "$script" "$@"\n');
+write(`${scratch}/bin/systemctl`, '#!/bin/sh\necho "$@" >> "$ETC/calls"\n');
+sh('chmod +x "$1"/*', `${scratch}/bin`);
+for (const [name, unit, user] of [['arch', arch, 'clamav'], ['fedora', fedora, 'clamscan'], ['suse', suse, 'vscan']]) {
+    const etc = `${scratch}/${name} etc`;
+    write(`${etc}/clamd.conf`, `User ${user}`);
+    const folder = `/home/o'neil/a "b" $(touch ${etc}/owned)`;
+    const command = Clam.onAccessSetupCommand({
+        folder, conf: Clam.parseClamdConf(read(`${etc}/clamd.conf`)), confPath: `${etc}/clamd.conf`, unit, scannerUnit: 'clamd.service',
+    });
+    const run = sh(`export PATH="$1/bin:$PATH" FAKE="$1/bin" ETC="$2"\n${command}`, scratch, etc);
+    if (!run.ok) throw new Error(`${name}: ${run.err}`);
+    const exec = read(`${etc}/systemd/system/${unit.unit}.d/workspace.conf`).trim().split('\n').at(-1);
+    const after = { ...unit, type: { ExecStart: [['', exec.replace('ExecStart=', '').split(' '), false]] } };
+    const state = Clam.onAccessState(Clam.parseClamdConf(read(`${etc}/clamd.conf`)), after);
+    same([state.ready, state.folders, state.runsAs, state.moves], [true, [folder], user, null], `${name}: the setup command makes monitoring ready`);
+    same(GLib.file_test(`${etc}/owned`, GLib.FileTest.EXISTS), false, `${name}: a folder name is never run as a command`);
+    same(read(`${etc}/calls`), 'daemon-reload\ntry-restart clamd.service\n', `${name}: it reloads systemd and the scanner`);
+}
+write(`${scratch}/scan.conf`, '#LocalSocket /run/clamd.scan/clamd.sock\n');
+sh(Clam.socketCommand(`${scratch}/scan.conf`).replace('sudo ', ''));
+same(Clam.parseClamdConf(read(`${scratch}/scan.conf`)).localsocket, ['/run/clamd.scan/clamd.sock'], 'Fedora: the socket command turns the line on');
+
+// --- scanner output ---
+same([
+    '/a/eicar: x FOUND.txt: Eicar-Test-Signature FOUND', '/a/ok: OK', '/a/x: Foo FOUND: OK', '/a/empty: Empty file', '/a/link: Symbolic link',
+    '/a/noread: Failed to open file', '/a/noread: Access denied', 'line: X FOUND', 'ERROR: Could not connect to clamd on LocalSocket /x: No such file',
+    'LibClamAV Error: cl_load: No such file', 'WARNING: /a/pipe: Not supported file type', '',
+].map((l) => Scan.parseLine(l)?.kind ?? null),
+['found', 'clean', 'clean', 'clean', null, 'unreadable', 'unreadable', null, 'fatal', 'fatal', null, null], 'lines of clamscan and clamdscan');
+same(Scan.parseLine('/a/eicar: x FOUND.txt: Eicar-Test-Signature FOUND').path, '/a/eicar: x FOUND.txt', 'a path may hold the words of a result');
+const lines = [];
+const reader = Scan.lineReader((l) => lines.push(l));
+const bytes = new TextEncoder().encode('/ä: OK\n/b: OK\n/last');
+for (const b of bytes) reader.push(new Uint8Array([b]));
+reader.end();
+same(lines, ['/ä: OK', '/b: OK', '/last'], 'output in single bytes keeps its characters');
+
+// --- what find lists ---
+const tree = `${scratch}/tree`;
+for (const f of ['a.txt', '-dash', 'skip [me]/b.txt', 'skip m/c.txt', 'new\nline', 'sub/d']) write(`${tree}/${f}`, 'x');
+const choice = { folders: [tree], exclude: [`${tree}/skip [me]`] };
+const find = (options) => sh('exec "$@"', ...Scan.findArgs(choice, options), '-printf', '%f|').out.split('|').filter(Boolean).sort();
+same(find(), ['-dash', 'a.txt', 'c.txt', 'd'], 'a folder to leave out is matched by name, not as a pattern');
+same(find({ odd: true }), ['new\nline'], 'names with a line break are counted apart');
+same(Scan.programArgs(choice).includes(`--exclude-dir=^${tree}/skip \\[me\\](/|$)`), true, 'clamscan gets an escaped expression');
+same(Scan.cleanFolders(['/a/../b', '/b', 'relative', '/x\ny', 7]), ['/b'], 'only plain absolute folders are kept');
+same(Scan.cleanFolders(null), [], 'a broken list is empty');
+
+// --- files Settings keeps ---
+same(Scan.loadChoice().folders, [GLib.get_home_dir()], 'the home folder is the default');
+Scan.saveChoice({ folders: ['/a', '/a'], exclude: [] });
+same(Scan.loadChoice(), { folders: ['/a'], exclude: [] }, 'an empty list to leave out stays empty');
+write(Scan.RESULT_PATH, '{"state":"odd","finds":[{"path":1},{"path":"/a","virus":"V"}],"scanned":-4}');
+same([Scan.readScan(Scan.RESULT_PATH).state, Scan.readScan(Scan.RESULT_PATH).finds, Scan.readScan(Scan.RESULT_PATH).scanned],
+    ['failed', [{ path: '/a', virus: 'V' }], 0], 'a damaged result file reads as failed');
+same(Scan.readScan('/nonexistent'), null, 'no result yet');
+
+// --- systemd ---
+same(Units.unitPath('clamd@scan.service'), '/org/freedesktop/systemd1/unit/clamd_40scan_2eservice', 'unit paths as systemd writes them');
+same(Units.execQuote('/a b/%h$x"\\'), '"/a b/%%h$$x\\"\\\\"', 'ExecStart quoting');
+const files = Service.scheduleFiles('weekly');
+same([files[Service.SCHEDULED_UNIT].includes('ConditionACPower=true'), files[Service.TIMER_UNIT].includes('OnCalendar=Mon *-*-* 13:00')], [true, true], 'the weekly timer');
+if (GLib.find_program_in_path('systemd-analyze')) {
+    for (const [name, text] of Object.entries(files)) write(`${scratch}/units/${name}`, text);
+    const check = sh('cd "$1" && exec systemd-analyze --user verify ./*.timer ./*.service', `${scratch}/units`);
+    same([check.ok, check.err], [true, ''], 'systemd accepts the unit files');
+}
+
+// --- quarantine ---
+const bad = `${scratch}/bad <b>file</b>`;
+write(bad, 'virus');
+sh('chmod 755 "$1"', bad);
+await Quarantine.quarantine({ path: bad, virus: 'V' });
+const [kept] = Quarantine.listQuarantine();
+const stored = `${Scan.QUARANTINE_DIR}/${kept.id}.file`;
+same([GLib.file_test(bad, GLib.FileTest.EXISTS), kept.path, sh('stat -c %a "$1" "$2"', stored, Scan.QUARANTINE_DIR).out], [false, bad, '400\n700\n'],
+    'a quarantined file leaves its place and cannot run');
+write(bad, 'newer');
+const refused = await Quarantine.putBack(kept).then(() => '', (e) => e.message);
+same([refused.startsWith('There is already'), read(bad)], [true, 'newer'], 'putting back never replaces a file');
+GLib.unlink(bad);
+await Quarantine.putBack(kept);
+same([read(bad), sh('stat -c %a "$1"', bad).out, Quarantine.listQuarantine()], ['virus', '755\n', []], 'putting back restores the file and its mode');
+sh('ln -s "$1" "$2"', bad, `${scratch}/link`);
+same(await Quarantine.quarantine({ path: `${scratch}/link`, virus: 'V' }).then(() => 'moved', () => 'refused'), 'refused', 'a link is not moved');
+
+// --- USBGuard ---
+const rule = 'block id 046d:c52b serial "" name "USB \\"Receiver\\" <b>\\x0a" hash "a=" with-interface { 03:01:01 03:01:02 } with-connect-type "hotplug"';
+const keyboard = parseDevice(7, rule);
+same([keyboard.allowed, keyboard.name, keyboard.usbId, keyboard.isInput, keyboard.isStorage], [false, 'USB "Receiver" <b>', '046d:c52b', true, false], 'a USBGuard device rule');
+same(parseDevice(1, 'allow id 1d6b:0002 name "xHCI" with-interface 09:00:00').isPort, true, 'the ports of the computer');
+same(parseDevice(2, 'allow id 0781:5581 name "with-interface { 03:01:01 }" with-interface 08:06:50').isInput, false, 'a device name cannot fake its kind');
+same(parseDevice(3, '').allowed, false, 'an empty rule is not allowed');
+// Every step of the setup has to stop the rest when it fails.
+write(`${scratch}/usb/usbguard`, '#!/bin/sh\nexit ${FAIL:-0}\n');
+write(`${scratch}/usb/sudo`, '#!/bin/sh\nexec "$@"\n');
+write(`${scratch}/usb/systemctl`, '#!/bin/sh\necho "$@" >> "$LOG"\n');
+write(`${scratch}/usb/install`, '#!/bin/sh\necho "install" >> "$LOG"\n');
+sh('chmod +x "$1"/*', `${scratch}/usb`);
+for (const fail of ['1', '0'])
+    sh(`export PATH="$1/usb:$PATH" LOG="$1/usb-log" FAIL=${fail}\n${SETUP_COMMAND}`, scratch);
+same(GLib.file_test(`${scratch}/usb-log`, GLib.FileTest.EXISTS), false, 'without rules the setup command never starts USBGuard');
+write(`${scratch}/usb/usbguard`, '#!/bin/sh\necho "allow id 1:1"\n');
+sh(`chmod +x "$1/usb/usbguard"; export PATH="$1/usb:$PATH" LOG="$1/usb-log"\n${SETUP_COMMAND}`, scratch);
+same(read(`${scratch}/usb-log`).split('\n').slice(0, 2), ['install', 'unmask usbguard.service'], 'with rules it writes them first');
+
+// --- snapper ---
+const mounts = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n31 30 0:26 /@home /home rw shared:2 - btrfs /dev/a rw\n'
+    + '32 31 8:1 / /home/a\\040b rw - ext4 /dev/b rw\n33 30 0:3 / /homework rw - tmpfs t rw\n';
+same([Snap.fileSystemOf('/', mounts), Snap.fileSystemOf('/home/x', mounts), Snap.fileSystemOf('/home/a b', mounts).type, Snap.fileSystemOf('/x', '').type],
+    [{ point: '/', type: 'btrfs' }, { point: '/home', type: 'btrfs' }, 'ext4', null], 'file systems from mountinfo');
+const config = Snap.parseConfig(['root', '/', {
+    ALLOW_USERS: 'anna', TIMELINE_CREATE: 'no', TIMELINE_CLEANUP: 'yes', NUMBER_CLEANUP: 'yes', NUMBER_LIMIT: '2-50', TIMELINE_LIMIT_DAILY: '7', TIMELINE_LIMIT_YEARLY: '0',
+}]);
+same([config.timeline, config.numberLimit, config.limits], [false, 50, [['daily', 7]]], 'a snapper configuration');
+same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'ALLOW_USERS=anna silas' SYNC_ACL=yes", 'access keeps the users who have it');
+
+// GJS uses a whole processor core while a top-level await waits, so a scan must not.
+const runner = read(GLib.filename_from_uri(import.meta.url)[0].replace(/tests\/[^/]*$/, 'tools/virus-scan.js'));
+same(/^(?:await|\S.*[=(] *await)\b/m.test(runner), false, 'the scan waits in a main loop');
+
+GLib.spawn_sync(null, ['rm', '-rf', '--', scratch], null, GLib.SpawnFlags.SEARCH_PATH, null);
+print(`security-model: ${count} checks passed`);
