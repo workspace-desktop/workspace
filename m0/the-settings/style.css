@@ -242,6 +242,21 @@ window.theshell-settings spinbutton:disabled text {
   color: alpha(#eceaf0, 0.4);
 }
 
+/* Security pages: a command to copy, and the line that says what went wrong. */
+.settings-command {
+  background: alpha(#000000, 0.28);
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.settings-command label {
+  font-family: monospace;
+  font-size: 0.9em;
+}
+.settings-problem {
+  color: #f8d675;
+}
+
 window.theshell-settings entry {
   background: alpha(currentColor, 0.08);
   color: inherit;
