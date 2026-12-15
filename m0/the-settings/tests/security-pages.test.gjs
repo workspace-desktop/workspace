@@ -266,6 +266,7 @@ Scan.writeJson(Scan.RESULT_PATH, { finds: [uncertain] });
 Mock.fakePrograms(`${HOME}/collision`, { clamscan: 'printf "$HOME/small/bad\\377: OK\\n$HOME/small/gone: Access denied\\n"' });
 ok((await scanAgain(small)).finds.length === 1, 'a clean answer for an ambiguous name cannot clear an earlier report');
 GLib.setenv('PATH', originalPath, true);
+Scan.writeJson(Scan.RESULT_PATH, { finds: [uncertain] });
 ok(!(await scanAgain(small)).finds.length, 'a full scan clears an ambiguous name it did not report again');
 Scan.writeJson(Scan.RESULT_PATH, { state: 'done', found: 0, finds: [{ path: `${folder}/gone`, virus: 'Old' }] });
 open(virus);
