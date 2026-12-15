@@ -32,12 +32,13 @@ export function describeResult(r) {
     const outcome = r.found || partial ? `${r.found} reported` : 'nothing found';
     const parts = [r.state === 'failed' ? `The scan on ${at} did not finish. ${plain(r.error)}`
         : `Last scan on ${at}: ${files(r.scanned)}, ${outcome}.`];
-    if (r.finds?.slice(r.found).some((f) => Scan.stillReported(f, issues)))
+    if (r.finds?.slice(r.found).some((f) => Scan.stillReported(f)))
         parts.push('The list also includes earlier reports.');
     for (const issue of issues) {
         if (issue.reason === 'missing') parts.push(`The scan skipped ${plain(issue.path)} because it was unavailable.`);
         if (issue.reason === 'walk') parts.push('Some folders could not be read and were not checked.');
         if (issue.reason === 'scanner') parts.push('ClamAV reported an error and may have skipped some content.');
+        if (issue.reason === 'unanswered') parts.push('Some files were not checked. They may have been moved or deleted during the scan.');
     }
     if (r.unreadable) parts.push(`${files(r.unreadable)} could not be read.`);
     if (r.oddNames) parts.push(`${files(r.oddNames)} with a line break in the name ${r.oddNames === 1 ? 'was' : 'were'} skipped, which is unusual.`);

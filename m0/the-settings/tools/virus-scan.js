@@ -140,10 +140,8 @@ async function run(scan, choice, progress, earlier, unix) {
         if (r.kind === 'unreadable') scan.unreadable += 1;
         if (r.kind === 'found') {
             scan.found += 1;
-            if (scan.finds.length < Scan.MAX_FINDS) {
-                const folder = choice.folders.find((f) => Scan.under(r.path, [f]));
-                scan.finds.push({ path: r.path, virus: r.virus, folder });
-            }
+            if (scan.finds.length < Scan.MAX_FINDS)
+                scan.finds.push({ path: r.path, virus: r.virus, mount: Scan.mountOf(r.path) });
         }
         progress.soon();
     });
@@ -152,12 +150,14 @@ async function run(scan, choice, progress, earlier, unix) {
     const status = await exit(scanner);
     const walkStatus = walk && await walk;
     if (cancelled) return;
-    if (walkStatus && !counts.status) scan.issues.push({ reason: 'walk' });
     if (scan.engine === 'program' && (status > 2 || (status === 2 && !scan.scanned)))
         throw new Error(fatal || 'ClamAV stopped with an error. Some files may not have been checked.');
     if (fatal && (scan.engine === 'service' || !scan.scanned)) throw new Error(fatal);
     const unexplained = status === 2 && !scan.unreadable && !counts.status;
-    if (fatal || unexplained || scan.scanned < scan.total) scan.issues.push({ reason: 'scanner' });
+    // When the scanner dies, find fails too. That says nothing about the folders.
+    if (walkStatus && !counts.status) scan.issues.push({ reason: 'walk' });
+    if (fatal || unexplained) scan.issues.push({ reason: 'scanner' });
+    else if (scan.scanned < scan.total) scan.issues.push({ reason: 'unanswered' });
     if (status >= 124 || (scan.total > 0 && scan.scanned === 0))
         throw new Error('The scanner stopped without an answer.');
     scan.state = 'done';
@@ -239,7 +239,7 @@ async function main() {
         if (listed.has(f.path)) return false;
         if (Scan.uncertainName(f.path))
             return !complete || !Scan.under(f.path, choice.folders) || Scan.under(f.path, choice.exclude);
-        return (scan.state !== 'done' || earlier.has(f.path)) && Scan.stillReported(f, scan.issues);
+        return (scan.state !== 'done' || earlier.has(f.path)) && Scan.stillReported(f);
     });
     scan.finds = [...scan.finds, ...kept].slice(0, Scan.MAX_FINDS);
     Scan.writeJson(Scan.RESULT_PATH, scan);

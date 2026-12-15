@@ -6,22 +6,34 @@ import GLib from 'gi://GLib';
 
 import { QUARANTINE_DIR, writeJson } from './scan.js';
 
+const OCCUPIED = 'There is already a file with this name in the old place.';
+const occupied = (path) => GLib.file_test(path, GLib.FileTest.EXISTS) || GLib.file_test(path, GLib.FileTest.IS_SYMLINK);
 const at = (name) => GLib.build_filenamev([QUARANTINE_DIR, name]);
 const NOFOLLOW = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
 
-const move = (from, to, flags = 0) => new Promise((resolve, reject) => {
+const move = (from, to) => new Promise((resolve, reject) => {
     Gio.File.new_for_path(from).move_async(Gio.File.new_for_path(to),
-        Gio.FileCopyFlags.NOFOLLOW_SYMLINKS | flags, GLib.PRIORITY_DEFAULT, null, null, (f, res) => {
+        Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, GLib.PRIORITY_DEFAULT, null, null, (f, res) => {
             try { resolve(f.move_finish(res)); } catch (e) { reject(e); }
         });
 });
 
 const regularFile = (path) => Gio.File.new_for_path(path)
-    .query_info('standard::type,unix::mode,id::file', NOFOLLOW, null);
+    .query_info('standard::type,unix::mode,unix::nlink,id::file', NOFOLLOW, null);
+
+// GIO checks for a file in the way before it renames, so a file saved in between would
+// be lost. mv lets the kernel refuse.
+const renameNew = (from, to) => new Promise((resolve, reject) => {
+    Gio.Subprocess.new(['mv', '--no-clobber', '--no-target-directory', '--', from, to], Gio.SubprocessFlags.STDERR_SILENCE)
+        .wait_async(null, () => {
+            if (!GLib.file_test(from, GLib.FileTest.EXISTS)) resolve();
+            else reject(new Error(occupied(to) ? OCCUPIED : 'Settings could not restore the file. It is still in quarantine.'));
+        });
+});
 
 const openFolder = (path) => {
     const fd = GLib.open(`${GLib.path_get_dirname(path)}/.`, 0, 0);
-    if (fd < 0) throw new Error('Settings could not open the original folder.');
+    if (fd < 0) throw new Error('Settings could not open the original folder. If it is gone, create it again first.');
     return fd;
 };
 
@@ -29,6 +41,8 @@ const openFolder = (path) => {
 export async function quarantine({ path, virus }) {
     const info = regularFile(path);
     if (info.get_file_type() !== Gio.FileType.REGULAR) throw new Error('This is not a normal file any more.');
+    if (info.get_attribute_uint32('unix::nlink') > 1)
+        throw new Error('This file has more than one name, so moving it would not close it off. It stays where it is.');
     GLib.mkdir_with_parents(QUARANTINE_DIR, 0o700);
     if (GLib.chmod(QUARANTINE_DIR, 0o700) !== 0)
         throw new Error('Settings could not make the quarantine folder private.');
@@ -88,14 +102,14 @@ export function listQuarantine() {
 /** Put a file back where it was. Never replaces a file that is there now. */
 export async function putBack({ id, path, folder, mode }) {
     const fd = openFolder(path);
-    const dir = `/proc/self/fd/${fd}`;
+    // With the process number, because mv opens this path too.
+    const dir = `/proc/${new Gio.Credentials().get_unix_pid()}/fd/${fd}`;
     const target = `${dir}/${GLib.path_get_basename(path)}`;
     let temp;
     try {
         if (GLib.file_read_link(dir) !== folder)
             throw new Error('The original folder has changed. The file is still in quarantine.');
-        if (GLib.file_test(target, GLib.FileTest.EXISTS) || GLib.file_test(target, GLib.FileTest.IS_SYMLINK))
-            throw new Error('There is already a file with this name in the old place.');
+        if (occupied(target)) throw new Error(OCCUPIED);
         temp = `${dir}/.workspace-${GLib.uuid_string_random()}`;
         await new Promise((resolve, reject) => {
             Gio.File.new_for_path(at(`${id}.file`)).copy_async(Gio.File.new_for_path(temp),
@@ -108,9 +122,11 @@ export async function putBack({ id, path, folder, mode }) {
         });
         if (GLib.chmod(temp, mode) !== 0)
             throw new Error('Settings could not restore the file permissions. The file is still in quarantine.');
-        await move(temp, target, Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE);
+        await renameNew(temp, target);
         temp = null;
-        deleteForGood({ id });
+        try { deleteForGood({ id }); } catch {
+            throw new Error('The file is back in its old place, but the copy in quarantine could not be deleted.');
+        }
     } finally {
         if (temp) GLib.unlink(temp);
         GLib.close(fd);

@@ -52,7 +52,7 @@ export function mount(ctx, widget, box) {
     let shown = '';
 
     const guard = section('USB protection', WHAT);
-    const devices = section('Connected devices', 'Blocked devices come first. "Always allow" remembers the device.');
+    const devices = section('Connected devices', 'Blocked devices come first. "Always allow" remembers the device. On another USB hub you may have to allow it again.');
     devices.set_visible(false);
     const reading = dim('Checking USBGuard…');
     for (const w of [reading, guard, devices]) box.append(w);

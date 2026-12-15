@@ -214,7 +214,8 @@ GLib.mkdir_with_parents(locked, 0o700);
 const prior = [`${files}/a.txt`, `${files}/unreadable`, `${skipped}/VIRUS`, `${locked}/old`];
 for (const path of prior) GLib.file_set_contents(path, 'x');
 const unplugged = `${missing}/on-disk`;
-Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: [...prior, unplugged].map((path) => ({ path, virus: 'Test' })) });
+Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: [...prior.map((path) => ({ path, virus: 'Test' })),
+    { path: unplugged, virus: 'Test', mount: missing }] });
 const selection = { folders: [files, skipped, missing], exclude: [`${files}/skip`] };
 Mock.fakePrograms(`${HOME}/service`, { clamdscan: Mock.FAKE_SCANNER.replace('  *VIRUS*)', '  *unreadable) echo "ERROR: Can\'t access file $f";;\n  *VIRUS*)') });
 GLib.chmod(locked, 0);
@@ -259,7 +260,11 @@ ok(unexplained.state === 'done' && unexplained.issues[0]?.reason === 'scanner', 
 GLib.setenv('PATH', originalPath, true);
 Mock.fakePrograms(`${HOME}/short`, { clamdscan: 'test "$1" = --ping && exit 0; echo "$HOME/small/ok: OK"; echo "no reply from clamd"; exit 2' });
 const short = await scanAgain(small);
-ok(short.scanned === 1 && short.issues[0]?.reason === 'scanner', 'missing replies warn even when xargs exits with 123');
+ok(short.scanned === 1 && short.issues[0]?.reason === 'unanswered', 'missing replies warn even when xargs exits with 123');
+GLib.setenv('PATH', originalPath, true);
+Mock.fakePrograms(`${HOME}/vanished`, { clamscan: 'echo "$HOME/small/ok: OK"' });
+const vanished = await scanAgain(small);
+ok(vanished.state === 'done' && vanished.issues.map((i) => i.reason).join() === 'unanswered', 'a file deleted during the scan is not called a scanner error');
 GLib.setenv('PATH', originalPath, true);
 const uncertain = { path: `${folder}/bad\ufffd`, virus: 'Old' };
 Scan.writeJson(Scan.RESULT_PATH, { finds: [uncertain] });
@@ -310,7 +315,7 @@ rowOf('Watch folders all the time')._switch.set_active(true);
 await until(() => rowOf('Watch folders all the time')._switch.active, 'that turns monitoring on');
 GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /home/a\nOnAccessMaxFileSize 0\n`);
 root.set('clamav-clamonacc.service', { active: true });
-await until(() => shows('no size limit') && !shows('up to 0'), 'a zero monitoring limit allows any size');
+await until(() => shows('adds no size limit') && !shows('up to 0'), 'a zero monitoring limit allows any size');
 ok(rowOf('Watch folders all the time')._switch.active && shows("scanner's own account") && shows('sudo sh -c'),
     'active monitoring without an exclusion keeps the switch and shows how to fix it');
 GLib.file_set_contents(`${ETC}/etc/clamav/clamd.conf`, `${Mock.ARCH_CONF}OnAccessIncludePath /ignored\nOnAccessMountPath /mnt\nOnAccessExcludeUname clamav\nOnAccessPrevention yes\n`);

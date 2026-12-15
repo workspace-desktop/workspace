@@ -4,6 +4,8 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import { fileSystemOf } from './snapper.js';
+
 const path = (...parts) => GLib.build_filenamev(parts);
 export const HOME = GLib.get_home_dir();
 export const CONFIG_PATH = path(GLib.get_user_config_dir(), 'theshell', 'virus-scan.json');
@@ -73,7 +75,7 @@ export function readScan(file) {
         unreadable: count(d.unreadable),
         oddNames: count(d.oddNames),
         issues: (Array.isArray(d.issues) ? d.issues : []).filter((i) => i?.reason === 'walk'
-            || i?.reason === 'scanner' || (i?.reason === 'missing' && usable(i.path))),
+            || i?.reason === 'scanner' || i?.reason === 'unanswered' || (i?.reason === 'missing' && usable(i.path))),
         found: Number.isSafeInteger(d.found) ? count(d.found) : finds.length,
         finds,
         error: typeof d.error === 'string' ? d.error.slice(0, 300) : '',
@@ -87,15 +89,21 @@ export const under = (path, folders) => folders.some((f) => f === '/' || path ==
 // A replacement character can stand for several different names. Never move a guess.
 export const uncertainName = (path) => path.includes('\ufffd');
 
-export function stillReported({ path, folder }, issues = []) {
+/** Where the disk that holds `path` is mounted, also when the last folders are gone. */
+export function mountOf(path) {
+    do path = GLib.path_get_dirname(path); while (!GLib.file_test(path, GLib.FileTest.IS_DIR));
+    return fileSystemOf(path, new TextDecoder().decode(GLib.file_get_contents('/proc/self/mountinfo')[1])).point;
+}
+
+/** A missing file is gone, unless its disk is not here to tell. */
+export function stillReported({ path, mount }) {
     if (uncertainName(path)) return true;
     try {
         Gio.File.new_for_path(path).query_info('standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         return true;
     } catch (e) {
         return e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED)
-            || (usable(folder) && !GLib.file_test(folder, GLib.FileTest.IS_DIR))
-            || issues.some((i) => i.reason === 'missing' && under(path, [i.path]));
+            || (!!mount && mountOf(path) !== mount);
     }
 }
 

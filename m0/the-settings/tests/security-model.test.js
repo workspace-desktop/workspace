@@ -65,6 +65,10 @@ same(Clam.onAccessState(full, suse).ready, true, 'openSUSE passes files to the s
 same(Clam.onAccessState(full, fedora).ready, false, 'Fedora does not, so private files stay unread');
 same([Clam.onAccessState(full, suse).blocks, Clam.onAccessState(full, suse).folders], [true, ['/home/a/My Files']], 'prevention and folders');
 same(Clam.onAccessState(Clam.parseClamdConf('OnAccessIncludePath /x'), suse).ready, false, 'without an excluded account it would scan its own reads');
+const excluding = (line) => Clam.onAccessState(Clam.parseClamdConf(`User nobody\nOnAccessIncludePath /x\n${line}`), suse).excluded;
+const nobody = sh('id -u nobody').out.trim();
+same(['OnAccessExcludeUname nobody', `OnAccessExcludeUID ${nobody}`, 'OnAccessExcludeUname editor', 'OnAccessExcludeRootUID yes', 'OnAccessExcludeUID 1'].map(excluding),
+    [true, true, false, false, false], "only the scanner's own account counts as excluded");
 
 // Run each setup command with a fake sudo against a copy of /etc, then read the result.
 write(`${scratch}/bin/sudo`, '#!/bin/sh\nshift 2\nscript=$(printf "%s" "$1" | sed "s|/etc/systemd|$ETC/systemd|g"); shift\nPATH="$FAKE:$PATH" exec sh -c "$script" "$@"\n');
@@ -167,6 +171,15 @@ await Quarantine.putBack(kept);
 same([read(bad), sh('stat -c %a "$1"', bad).out, Quarantine.listQuarantine()], ['virus', '755\n', []], 'putting back restores the file and its mode');
 sh('ln -s "$1" "$2"', bad, `${scratch}/link`);
 same(await Quarantine.quarantine({ path: `${scratch}/link`, virus: 'V' }).then(() => 'moved', () => 'refused'), 'refused', 'a link is not moved');
+sh('ln "$1" "$2"', bad, `${scratch}/second`);
+same([await Quarantine.quarantine({ path: bad, virus: 'V' }).then(() => '', (e) => e.message.split(',')[0]), sh('stat -c %a "$1"', bad).out],
+    ['This file has more than one name', '755\n'], 'a file with a second name keeps its place and mode');
+GLib.unlink(`${scratch}/second`);
+
+// A report stays while the disk is away, and goes when only the folder is gone.
+const lost = `${scratch}/lost/file`;
+same([Scan.stillReported({ path: lost, mount: Scan.mountOf(lost) }), Scan.stillReported({ path: lost, mount: '/run/media/stick' }), Scan.stillReported({ path: bad })],
+    [false, true, true], 'a deleted folder ends a report and a missing disk does not');
 
 // A cross-device move copies first. A read-only folder prevents the final unlink.
 if (GLib.file_test('/dev/shm', GLib.FileTest.IS_DIR) && sh('test -w /dev/shm && test "$(id -u)" != 0').ok) {
@@ -245,6 +258,22 @@ same([redirected, GLib.file_test(`${tree}/sample`, GLib.FileTest.EXISTS), Quaran
     'putting back refuses a link to a different folder');
 GLib.unlink(oldDir);
 GLib.rename(`${oldDir}.saved`, oldDir);
+const plainChmod = GLib.chmod;
+try {
+    GLib.chmod = (...args) => { write(oldFile, 'saved meanwhile'); return plainChmod(...args); };
+    const late = await Quarantine.putBack(saved).then(() => '', (e) => e.message);
+    same([late.startsWith('There is already'), read(oldFile), sh('ls -A "$1"', oldDir).out, Quarantine.listQuarantine()],
+        [true, 'saved meanwhile', 'sample\n', [saved]], 'a file saved during the restore is not replaced');
+    GLib.unlink(oldFile);
+    GLib.chmod = (...args) => { plainChmod(Scan.QUARANTINE_DIR, 0o500); return plainChmod(...args); };
+    const stuck = await Quarantine.putBack(saved).then(() => '', (e) => e.message);
+    same([stuck.startsWith('The file is back'), read(oldFile)], [GLib.get_user_name() !== 'root', 'original'],
+        'a copy that stays in quarantine is mentioned');
+} finally {
+    GLib.chmod = plainChmod;
+    GLib.chmod(Scan.QUARANTINE_DIR, 0o700);
+    GLib.unlink(oldFile);
+}
 await Quarantine.putBack(saved);
 same(read(oldFile), 'original', 'the restore can be retried in the original folder');
 
@@ -279,13 +308,13 @@ const policy = (lines) => {
 policy('echo "allow id 1d6b:0002"');
 same(setup(false).err.includes('Setup stopped'), true, 'a policy that missed the keyboard stops setup');
 same(GLib.file_test(`${scratch}/usb-log`, GLib.FileTest.EXISTS), false, 'without all rules the setup command never starts USBGuard');
-const deviceRule = String.raw`allow id 1234:5678 name "Keyboard parent-hash \"fake\"" hash "own="`;
-policy(`printf "%s\\n" 'allow id 1d6b:0002' '${deviceRule} parent-hash "hub=" with-interface 03:01:01'`);
+const deviceRule = String.raw`allow id 1234:5678 name "Keyboard parent-hash \"fake\" with-connect-type \"fake\"" hash "own="`;
+policy(`printf "%s\\n" 'allow id 1d6b:0002' '${deviceRule} parent-hash "hub=" with-interface { 03:01:01 03:01:02 } with-connect-type "unknown"'`);
 for (const bridge of [false, true]) {
     const units = bridge ? 'usbguard.service usbguard-dbus.service' : 'usbguard.service';
     same(setup(bridge).ok, true, 'setup asks for rules without port numbers');
-    same(read(`${scratch}/usb-log.rules`), `allow id 1d6b:0002\n${deviceRule} with-interface 03:01:01\n`,
-        'the rule keeps the device hash and the quoted name but drops the hub hash');
+    same(read(`${scratch}/usb-log.rules`), `allow id 1d6b:0002\n${deviceRule} with-interface { 03:01:01 03:01:02 }\n`,
+        'the rule keeps the device hash and the quoted name but drops the hub and the kind of port');
     same(read(`${scratch}/usb-log`).trim().split('\n').slice(-4),
         ['install', 'unmask usbguard.service', `enable ${units}`, `restart ${units}`], 'setup writes the rules first and starts only installed units');
 }

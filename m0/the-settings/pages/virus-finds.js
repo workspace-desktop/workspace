@@ -67,7 +67,7 @@ export function findsSection(ctx, changed) {
     return {
         widget,
         show(result) {
-            const finds = (result?.finds || []).filter((f) => stillReported(f, result.issues));
+            const finds = (result?.finds || []).filter((f) => stillReported(f));
             const items = listQuarantine();
             // Rebuilding the same list would lose the focus and a message in a row.
             const key = JSON.stringify([finds, items.map((i) => i.id)]);

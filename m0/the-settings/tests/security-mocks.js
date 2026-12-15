@@ -178,14 +178,14 @@ export class FakeGuard {
     vanish() { release(this.bus, GUARD); }
 }
 
-/** Put fake programs into `dir` and make it the only PATH entry besides the system's find and xargs. */
+/** Put fake programs into `dir` and make it the only PATH entry besides a few of the system's programs. */
 export function fakePrograms(dir, programs) {
     GLib.mkdir_with_parents(dir, 0o755);
     for (const [name, body] of Object.entries(programs)) {
         GLib.file_set_contents(`${dir}/${name}`, `#!/bin/sh\n${body}\n`);
         GLib.chmod(`${dir}/${name}`, 0o755);
     }
-    for (const name of ['find', 'xargs', 'gjs', 'sh', 'cat', 'sleep']) {
+    for (const name of ['find', 'xargs', 'gjs', 'sh', 'cat', 'sleep', 'mv']) {
         if (name in programs) continue;
         const real = GLib.find_program_in_path(name);
         if (real) Gio.File.new_for_path(`${dir}/${name}`).make_symbolic_link(real, null);

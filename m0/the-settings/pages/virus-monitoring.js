@@ -10,7 +10,7 @@ import { cleanFolders, HOME } from '../lib/security/scan.js';
 import { commandRow, liveSwitch, plain, section, talkingRow } from '../lib/security/rows.js';
 import { setUnit } from '../lib/security/units.js';
 
-const limits = (s) => (s.maxSize === '0' ? 'Monitoring has no size limit.'
+const limits = (s) => (s.maxSize === '0' ? "Monitoring adds no size limit, but the scanner's own limits still apply."
     : `It checks files up to ${plain(s.maxSize).replace(/^(\d+)M$/i, '$1 MB')} in the locations listed here.`)
     + ' It only recognizes known viruses. '
     + 'The scanner it needs keeps about 1 GB of memory in use, and for a moment twice that when the definitions update.';

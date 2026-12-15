@@ -78,6 +78,13 @@ export function parseClamdConf(text) {
 
 const yes = (conf, key) => /^(yes|true|1)$/i.test(conf[key]?.at(-1) || '');
 
+const userId = (name) => {
+    try {
+        const users = new TextDecoder().decode(GLib.file_get_contents('/etc/passwd')[1]).split('\n');
+        return users.map((l) => l.split(':')).find((u) => u[0] === name)?.[2];
+    } catch (e) { return undefined; }
+};
+
 /** The command line of a service from systemd's ExecStart property. */
 export const execArgs = (unit) => unit?.type?.ExecStart?.[0]?.[1] || [];
 
@@ -91,8 +98,9 @@ export function onAccessState(conf, unit) {
     const mounts = !!conf.onaccessmountpath?.length;
     const folders = (mounts ? conf.onaccessmountpath : conf.onaccessincludepath) || [];
     const runsAs = conf.user?.at(-1) || 'root';
-    const excluded = !!conf.onaccessexcludeuname?.length || !!conf.onaccessexcludeuid?.length
-        || yes(conf, 'onaccessexcluderootuid');
+    // Root has its own option, because ClamAV ignores a 0 in the list of numbers.
+    const excluded = !!conf.onaccessexcludeuname?.includes(runsAs)
+        || (runsAs === 'root' ? yes(conf, 'onaccessexcluderootuid') : !!conf.onaccessexcludeuid?.includes(userId(runsAs)));
     const canRead = runsAs === 'root' || args.includes('--fdpass') || args.includes('--stream');
     const moves = args.find((a) => a.startsWith('--move='))?.slice('--move='.length) || null;
     return {
