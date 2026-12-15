@@ -13,6 +13,6 @@ export default {
         { title: 'Going back to a snapshot', keywords: ['restore', 'rollback', 'undo'] },
     ],
     build: lazyPage('System snapshots',
-        'A snapshot remembers how all files on a disk were at one moment. It helps after a bad update or a deleted file. It is on the same disk, so it is not a backup.',
+        'A snapshot saves one Btrfs subvolume at a point in time. It leaves out nested subvolumes. It stays on the same file system, so keep a separate backup.',
         'Checking snapper…', () => import('./system-snapshots-view.js')),
 };

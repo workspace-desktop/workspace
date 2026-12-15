@@ -233,6 +233,7 @@ ok(!root.calls.some((c) => c.includes('usbguard-dbus.service')), 'no call tries 
 // --- snapshots ---
 open(snapshots, { mountinfo: Mock.EXT4 });
 await until(() => shows('No, it is on ext4'), 'ext4 cannot do it');
+ok(shows('nested subvolumes') && shows('rollback instructions') && !shows('new installation'), 'snapshot scope and rollback are explained');
 ok(!shows('snapper'), 'and nothing about snapper is offered');
 open(snapshots, { mountinfo: Mock.BTRFS });
 await until(() => shows('It is not installed'), 'a missing snapper shows one row');
@@ -246,9 +247,12 @@ snapper.signal('ConfigCreated', new GLib.Variant('(s)', ['root']));
 await until(() => shows('ALLOW_USERS=') && shows('TIMELINE_CREATE=yes'), 'without access there are commands');
 ok(!rowOf('Take a snapshot every hour')._switch.sensitive && shows('Run the command below first'), 'the hourly switch is off and says why');
 snapper.denied = false;
-snapper.configs = [Mock.CONFIG()];
+snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '2-50' })];
+root.set('snapper-cleanup.timer', { active: false });
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
 await until(() => shows('number 14') && shows('4 older snapshots') && !shows('ALLOW_USERS='), 'with access the newest snapshots are listed');
+ok(shows('2-50') && !shows('newer ones') && shows('When cleanup runs'), 'cleanup limits do not promise a lifetime');
+ok(!shows('Only updates') && shows('skip the hourly snapshots'), 'hourly snapshots do not depend on update hooks');
 ok(shows('pacman -Syu <b>linux</b>'), 'descriptions are plain text');
 rowOf('Take a snapshot every hour')._switch.set_active(true);
 await until(() => rowOf('Take a snapshot every hour')._switch.active, 'hourly snapshots turn on');
@@ -258,6 +262,11 @@ await until(() => shows('The system reported an error: create snapshot failed.')
 snapper.broken = false;
 button('Create').emit('clicked');
 await until(() => shows('number 15') && shows('Created in Settings'), 'a new snapshot appears');
+
+top().find((w) => w instanceof Gtk.Entry).set_text('München\\test');
+button('Create').emit('clicked');
+await until(() => shows('number 16') && shows('München\\test'), 'the page decodes snapshot descriptions');
+ok(snapper.snapshots.at(-1).description === 'M\\xc3\\xbcnchen\\\\test', 'Snapper gets escaped UTF-8 bytes and backslashes');
 
 teardowns.forEach((fn) => fn());
 window.destroy();

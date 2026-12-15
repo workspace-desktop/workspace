@@ -17,24 +17,22 @@ const when = (seconds) => GLib.DateTime.new_from_unix_local(seconds)?.format('%e
 
 const CALL = { '/': 'System', [GLib.get_home_dir()]: 'Home folder', '/home': 'Home folders' };
 const label = (config) => (CALL[config.subvolume] ? CALL[config.subvolume] : plain(config.subvolume));
-const PERIOD = { hourly: 'hour', daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' };
-
-/** What the limits of a configuration keep, as a sentence. */
-export function describeLimits(config) {
-    const kept = config.limits.map(([unit, n]) => `${n} from the last ${PERIOD[unit]}s`);
+const describeLimits = (config) => {
     const parts = [];
-    if (config.timelineCleanup && kept.length) parts.push(`Of the hourly snapshots it keeps ${kept.join(', ')}.`);
-    if (config.numberCleanup && config.numberLimit) parts.push(`Of the others it keeps the newest ${config.numberLimit}.`);
-    return parts.length ? parts.join(' ') : 'No limit is set, so old snapshots stay until somebody deletes them.';
-}
+    if (config.timelineCleanup && config.limits.length)
+        parts.push(config.limits.map(([unit, n]) => `${n} ${unit}`).join(', '));
+    if (config.numberCleanup && config.numberLimit)
+        parts.push(`${config.numberLimit} for snapshots marked for cleanup by number`);
+    return parts.length ? `When cleanup runs, Snapper applies limits of ${parts.join(' and ')}. Free space can affect how many it keeps.`
+        : 'No limits for hourly snapshots or cleanup by number are listed here.';
+};
 
 const describe = (s) => (s.description === 'timeline' ? 'Hourly snapshot'
     : s.description ? plain(s.description).slice(0, 120) : 'Without a description');
 
 /** The card of one snapper configuration. */
 function configCard(config, system, refresh) {
-    const g = section(`${label(config)} snapshots`, config.subvolume === '/' ? 'These keep the system and its programs. A home folder on its own volume is not in them.'
-        : `These keep the files in ${plain(config.subvolume)}.`);
+    const g = section(`${label(config)} snapshots`, `These cover the subvolume at ${plain(config.subvolume)}. They leave out other file systems and nested subvolumes.`);
     const newest = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
     const name = new Gtk.Entry({ placeholder_text: 'Name (optional)', max_length: 80, width_chars: 16 });
     const create = talkingRow('Create a snapshot now', null, new Gtk.Box({ spacing: 6 }));
@@ -51,13 +49,12 @@ function configCard(config, system, refresh) {
         clearCard(g._card);
         if (state.denied) {
             addRow(g._card, commandRow('Give yourself access',
-                'Only the administrator can see and create these snapshots now. This command adds your account. After that you can also delete snapshots without a password.',
+                'Your account cannot access these snapshots. This command adds your account. After that you can also delete snapshots without a password.',
                 Snap.accessCommand(next, GLib.get_user_name())));
         } else if (state.problem) {
             addRow(g._card, talkingRow('The snapshots could not be read', state.problem));
         } else {
-            create.tell(next.numberCleanup && next.numberLimit
-                ? `It stays until there are ${next.numberLimit} newer ones.` : 'It stays until somebody deletes it.');
+            create.tell(next.numberCleanup ? 'Snapper may remove this snapshot during cleanup.' : '');
             addRow(g._card, create);
             clearCard(newest);
             for (const s of state.newest) {
@@ -69,7 +66,7 @@ function configCard(config, system, refresh) {
                 addRow(newest, talkingRow(`${state.total - state.newest.length} older snapshots`, 'Only the newest are listed here.'));
             addRow(g._card, newest);
         }
-        addRow(g._card, talkingRow('What is kept', describeLimits(next)));
+        addRow(g._card, talkingRow('Cleanup limits', describeLimits(next)));
     };
     return g;
 }
@@ -84,14 +81,14 @@ export function mount(ctx, widget, box) {
     const support = section('Can this computer do it', 'Snapshots need the file system Btrfs.');
     for (const p of places) {
         addRow(support._card, talkingRow(p.path === '/' ? 'System' : 'Home folder', p.fs.type === 'btrfs'
-            ? 'Yes, it is on Btrfs.' : `No, it is on ${plain(p.fs.type || 'an unknown file system')}. This can only change with a new installation.`));
+            ? 'Yes, it is on Btrfs.' : `No, it is on ${plain(p.fs.type || 'an unknown file system')}.`));
     }
     box.append(support);
     if (btrfs.length) addSnapper(ctx, box, system, btrfs);
 
     const other = section('Good to know', 'What this page does not do.');
-    addRow(other._card, talkingRow('Going back to a snapshot', 'Settings does not do this. On openSUSE, choose a read-only snapshot in the boot menu. '
-        + 'On other systems, some boot menus list snapshots too, and the program Btrfs Assistant can restore them.'));
+    addRow(other._card, talkingRow('Going back to a snapshot', 'Settings cannot restore snapshots. On openSUSE, booting a read-only snapshot lets you check it. '
+        + 'To keep that version, follow the openSUSE rollback instructions and restart.'));
     addRow(other._card, talkingRow('Restore points of Workspace', 'Workspace also saves its own settings, such as your bars, screens and theme. '
         + 'That is separate and works on every file system. You find it under Shell profiles.'));
     box.append(other);
@@ -157,7 +154,7 @@ function addSnapper(ctx, box, system, btrfs) {
             usable: takes.exists && anyTimeline,
             text: !takes.exists ? 'This snapper package has no timer for it.'
                 : !anyTimeline ? 'Off. Run the command below first.'
-                    : takes.active ? 'On.' : 'Off. Only updates and you create snapshots.',
+                    : takes.active ? 'On.' : 'Off. Snapper will skip the hourly snapshots.',
         });
         cleanup.set({
             on: removes.active,

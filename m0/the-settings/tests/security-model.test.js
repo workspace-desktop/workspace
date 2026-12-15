@@ -233,7 +233,8 @@ same([Snap.fileSystemOf('/', mounts), Snap.fileSystemOf('/home/x', mounts), Snap
 const config = Snap.parseConfig(['root', '/', {
     ALLOW_USERS: 'anna', TIMELINE_CREATE: 'no', TIMELINE_CLEANUP: 'yes', NUMBER_CLEANUP: 'yes', NUMBER_LIMIT: '2-50', TIMELINE_LIMIT_DAILY: '7', TIMELINE_LIMIT_YEARLY: '0',
 }]);
-same([config.timeline, config.numberLimit, config.limits], [false, 50, [['daily', 7]]], 'a snapper configuration');
+same([config.timeline, config.numberLimit, config.limits], [false, '2-50', [['daily', '7']]], 'a snapper configuration');
+same(Snap.parseConfig(['root', '/M\\xc3\\xbcnchen', {}]).subvolume, '/München', 'Snapper sends escaped folder names');
 same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'ALLOW_USERS=anna silas' SYNC_ACL=yes", 'access keeps the users who have it');
 const rawSnapshots = new GLib.Variant('(a(uquxussa{ss}))', [[
     [0, 0, 0, -1, 0, 'current', '', {}],

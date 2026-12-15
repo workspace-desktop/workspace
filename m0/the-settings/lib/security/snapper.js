@@ -34,22 +34,28 @@ export function fileSystemOf(path, mountinfo) {
     return best;
 }
 
+// Snapper doubles backslashes and writes each non-ASCII byte as \xNN on D-Bus.
+const encode = (s) => Array.from(new TextEncoder().encode(s), (b) =>
+    b === 92 ? '\\\\' : b > 127 ? `\\x${b.toString(16)}` : String.fromCharCode(b)).join('');
+const decode = (s) => s.replace(/\\\\|(?:\\x[\da-f]{2})+/gi, (part) => part === '\\\\' ? '\\'
+    : new TextDecoder().decode(Uint8Array.from(part.match(/[\da-f]{2}/gi), (hex) => parseInt(hex, 16))));
+
 const on = (v) => v === 'yes';
-const number = (v) => (/^\d+(-\d+)?$/.test(v || '') ? Number(v.split('-').at(-1)) : 0);
+const limit = (v) => (/^\d+(-\d+)?$/.test(v || '') && v !== '0' ? v : null);
 
 /** A snapper configuration as the page needs it. */
 export function parseConfig([name, subvolume, values]) {
     return {
-        name,
-        subvolume,
-        users: `${values.ALLOW_USERS || ''}`.split(/\s+/).filter(Boolean),
+        name: decode(name),
+        subvolume: decode(subvolume),
+        users: decode(values.ALLOW_USERS || '').split(/\s+/).filter(Boolean),
         timeline: on(values.TIMELINE_CREATE),
         timelineCleanup: on(values.TIMELINE_CLEANUP),
         numberCleanup: on(values.NUMBER_CLEANUP),
-        numberLimit: number(values.NUMBER_LIMIT),
+        numberLimit: limit(values.NUMBER_LIMIT),
         limits: ['hourly', 'daily', 'weekly', 'monthly', 'yearly']
-            .map((unit) => [unit, number(values[`TIMELINE_LIMIT_${unit.toUpperCase()}`])])
-            .filter(([, n]) => n > 0),
+            .map((unit) => [unit, limit(values[`TIMELINE_LIMIT_${unit.toUpperCase()}`])])
+            .filter(([, n]) => n),
     };
 }
 
@@ -89,7 +95,7 @@ export function unpackSnapshots(reply, limit = 10) {
             num,
             type: TYPES[type] || '',
             date: Number(entry.get_child_value(3).get_int64()),
-            description: entry.get_child_value(5).get_string()[0],
+            description: decode(entry.get_child_value(5).get_string()[0]),
             cleanup: entry.get_child_value(6).get_string()[0],
         };
     });
@@ -98,14 +104,14 @@ export function unpackSnapshots(reply, limit = 10) {
 
 /** The newest snapshots of a configuration, newest first. Number 0 is the running system. */
 export function listSnapshots(bus, config, limit = 10) {
-    return snapper(bus, 'ListSnapshots', new GLib.Variant('(s)', [config]),
+    return snapper(bus, 'ListSnapshots', new GLib.Variant('(s)', [encode(config)]),
         (reply) => unpackSnapshots(reply, limit));
 }
 
-/** Create a snapshot that the clean-up by number removes when enough newer ones exist. */
+/** Mark the snapshot for cleanup by number. */
 export async function createSnapshot(bus, config, description) {
     const [num] = await snapper(bus, 'CreateSingleSnapshot',
-        new GLib.Variant('(sssa{ss})', [config, description, 'number', {}]));
+        new GLib.Variant('(sssa{ss})', [encode(config), encode(description), 'number', {}]));
     return num;
 }
 
