@@ -215,11 +215,12 @@ const prior = [`${files}/a.txt`, `${files}/unreadable`, `${skipped}/VIRUS`, `${l
 for (const path of prior) GLib.file_set_contents(path, 'x');
 Scan.writeJson(Scan.RESULT_PATH, { state: 'done', finds: prior.map((path) => ({ path, virus: 'Test' })) });
 const selection = { folders: [files, skipped, missing], exclude: [`${files}/skip`] };
-Mock.fakePrograms(`${HOME}/service`, { clamdscan: Mock.FAKE_SCANNER.replace('  *VIRUS*)', '  *unreadable) echo "$f: Access denied";;\n  *VIRUS*)') });
+Mock.fakePrograms(`${HOME}/service`, { clamdscan: Mock.FAKE_SCANNER.replace('  *VIRUS*)', '  *unreadable) echo "ERROR: Can\'t access file $f";;\n  *VIRUS*)') });
 GLib.chmod(locked, 0);
 try {
     const service = await scanAgain(selection);
     ok(service.engine === 'service' && service.total === 2 && service.found === 0, 'a chosen folder under an exclusion stays out of the service scan');
+    ok(service.state === 'done' && service.unreadable === 1, 'a file that disappeared does not stop the service scan');
     ok(service.finds.map((f) => f.path).join() === prior.slice(1).join(), 'only an earlier report with a clean answer disappears');
     await until(() => shows('Some folders could not be read') && shows(missing) && !shows('nothing found'), 'the service reports unreadable and unplugged folders');
     GLib.setenv('PATH', originalPath, true);
@@ -231,13 +232,33 @@ try {
         'a library error does not fail a completed clamscan run');
     await until(() => shows('Some folders could not be read') && shows('skipped some content'), 'the program reports unreadable folders too');
     GLib.setenv('STATUS', '2', true);
-    const failed = await scanAgain(selection);
-    ok(failed.scanned === 1 && failed.state === 'failed', 'exit status 2 fails a scan even after a file was checked');
+    const partial = await scanAgain(selection);
+    ok(partial.scanned === 1 && partial.state === 'done', 'exit status 2 keeps the files already checked');
 } finally {
     GLib.chmod(locked, 0o700);
     GLib.unsetenv('STATUS');
     GLib.setenv('PATH', originalPath, true);
 }
+const small = { folders: [`${HOME}/small`], exclude: [] };
+const [folder] = small.folders;
+GLib.mkdir_with_parents(folder, 0o700);
+for (const name of ['ok', 'gone']) GLib.file_set_contents(`${folder}/${name}`, 'x');
+Mock.fakePrograms(`${HOME}/partial`, { clamscan: `echo "$HOME/small/ok: OK"
+echo "$HOME/small/gone: Access denied"
+exit 2` });
+Scan.writeJson(Scan.RESULT_PATH, { finds: [{ path: `${folder}/ok`, virus: 'Test' }] });
+const partial = await scanAgain(small);
+ok(partial.state === 'done' && partial.unreadable === 1 && !partial.issues.length && !partial.finds.length,
+    'an unreadable file explains status 2 and a clean answer clears a report');
+GLib.setenv('PATH', originalPath, true);
+Mock.fakePrograms(`${HOME}/errors`, { clamscan: 'echo "$HOME/small/ok: OK"; echo "$HOME/small/gone: OK"; exit 2' });
+const unexplained = await scanAgain(small);
+ok(unexplained.state === 'done' && unexplained.issues[0]?.reason === 'scanner', 'unexplained status 2 warns about skipped content');
+GLib.setenv('PATH', originalPath, true);
+Mock.fakePrograms(`${HOME}/short`, { clamdscan: 'test "$1" = --ping && exit 0; echo "$HOME/small/ok: OK"; echo "no reply from clamd"; exit 2' });
+const short = await scanAgain(small);
+ok(short.scanned === 1 && short.issues[0]?.reason === 'scanner', 'missing replies warn even when xargs exits with 123');
+GLib.setenv('PATH', originalPath, true);
 Mock.fakePrograms(`${HOME}/walk`, {
     clamdscan: Mock.FAKE_SCANNER,
     find: 'case "$*" in *-print0*) printf "%s\\0" "$HOME/files/a.txt"; exit 1;; *) printf .;; esac',

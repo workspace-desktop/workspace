@@ -150,10 +150,11 @@ async function run(scan, choice, progress, earlier, unix) {
     const walkStatus = walk && await walk;
     if (cancelled) return;
     if (walkStatus && !counts.status) scan.issues.push({ reason: 'walk' });
-    if (scan.engine === 'program' && status > 1)
+    if (scan.engine === 'program' && (status > 2 || (status === 2 && !scan.scanned)))
         throw new Error(fatal || 'ClamAV stopped with an error. Some files may not have been checked.');
     if (fatal && (scan.engine === 'service' || !scan.scanned)) throw new Error(fatal);
-    if (fatal) scan.issues.push({ reason: 'scanner' });
+    const unexplained = status === 2 && !scan.unreadable && !counts.status;
+    if (fatal || unexplained || scan.scanned < scan.total) scan.issues.push({ reason: 'scanner' });
     if (status >= 124 || (scan.total > 0 && scan.scanned === 0))
         throw new Error('The scanner stopped without an answer.');
     scan.state = 'done';

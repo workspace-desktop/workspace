@@ -123,13 +123,14 @@ export const serviceArgs = () => ['xargs', '-0', '-r', '-n', '256',
     'clamdscan', '--fdpass', '--no-summary', '--stdout', '--'];
 
 /** Without the service: one call, because each start loads all the definitions. */
-export const programArgs = ({ folders, exclude }) => ['clamscan', '--recursive', '--no-summary', '--stdout',
+export const programArgs = ({ folders, exclude }) => ['clamscan', '--recursive', '--max-dir-recursion=2048', '--no-summary', '--stdout',
     '--exclude=\n', '--exclude-dir=\n',
     ...exclude.flatMap((p) => [`--exclude-dir=^${regexEscape(p)}(/|$)`, `--exclude=^${regexEscape(p)}$`]),
     '--', ...folders];
 
 /** One line of scanner output: { kind: 'clean' | 'found' | 'unreadable' | 'fatal' }, or null. */
 export function parseLine(line) {
+    if (line.startsWith("ERROR: Can't access file ")) return { kind: 'unreadable' };
     if (/^(ERROR|LibClamAV Error): /.test(line)) return { kind: 'fatal', text: line.slice(0, 300) };
     if (!line.startsWith('/')) return null;
     const found = /^(.+): (\S+) FOUND$/.exec(line);

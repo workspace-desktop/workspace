@@ -119,6 +119,7 @@ same(sh('exec "$@"', ...Scan.findArgs(linked), '-printf', '.').out, '.....', 'th
 const combined = sh('exec "$@"', ...Scan.countFindArgs(choice)).out;
 same([combined.replace(/[^.]/g, '').length, combined.replace(/[^o]/g, '').length], [4, 1], 'single find pass counts normal and line-break names');
 same(Scan.programArgs(choice).includes(`--exclude-dir=^${tree}/skip \\[me\\](/|$)`), true, 'clamscan gets an escaped expression');
+same(Scan.programArgs(choice).includes('--max-dir-recursion=2048'), true, 'clamscan descends beyond the default 15 levels');
 same(Scan.cleanFolders(['/a/../b', '/b', 'relative', '/x\ny', 7]), ['/b'], 'only plain absolute folders are kept');
 same(Scan.cleanFolders(null), [], 'a broken list is empty');
 
