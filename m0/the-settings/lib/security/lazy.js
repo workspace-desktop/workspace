@@ -12,8 +12,8 @@ export const lazyPage = (title, intro, waiting, load) => (ctx) => {
     ctx.onTeardown(() => { closed = true; });
     load().then(({ mount }) => {
         if (closed) return;
-        box.remove(note);
         mount(ctx, widget, box);
+        box.remove(note);
     }).catch((e) => {
         logError(e, `the-settings: ${title} did not load`);
         if (!closed) note.set_label(`This page could not be loaded. ${e.message}`);

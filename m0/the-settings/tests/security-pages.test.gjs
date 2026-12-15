@@ -74,6 +74,12 @@ const answer = async (label) => {
 const root = new Mock.FakeSystemd(system, Mock.ARCH_UNITS());
 const user = new Mock.FakeSystemd(session, {});
 
+const { lazyPage } = await import('../lib/security/lazy.js');
+open({ build: lazyPage('Broken page', 'Test', 'Loading', async () => ({
+    mount() { throw new Error('test mount failure'); },
+})) });
+await until(() => shows('This page could not be loaded. test mount failure'), 'an error while building a page stays visible');
+
 // --- virus scanning ---
 open(virus);
 await until(() => shows('It is not installed'), 'a missing ClamAV shows one row');
