@@ -38,7 +38,7 @@ export function fileSystemOf(path, mountinfo) {
         // The same folder can be mounted over: the later line is the one in use.
         if (holds && p.length >= best.point.length) best = { point: p, type: right.split(' ')[0] };
     }
-    return best;
+    return { ...best, path };
 }
 
 // Snapper doubles backslashes and writes each non-ASCII byte as \xNN on D-Bus.
@@ -58,6 +58,7 @@ export function parseConfig([name, subvolume, raw]) {
         subvolume: decode(subvolume),
         users: (values.ALLOW_USERS || '').split(/\s+/).filter(Boolean),
         timeline: on(values.TIMELINE_CREATE),
+        cleanupOff: values.TIMELINE_CLEANUP === 'no' && values.NUMBER_CLEANUP === 'no',
         timelineCleanup: on(values.TIMELINE_CLEANUP),
         numberCleanup: on(values.NUMBER_CLEANUP),
         numberLimit: limit(values.NUMBER_LIMIT),
@@ -127,8 +128,11 @@ const q = GLib.shell_quote;
 export const createConfigCommand = (name, path) => `sudo snapper -c ${q(name)} create-config ${q(path)}`;
 export const timelineCommand = (config) => `sudo snapper -c ${q(config.name)} set-config TIMELINE_CREATE=yes`;
 /** Keeps the users who already have access. */
-export const accessCommand = (config, user) => `sudo snapper -c ${q(config.name)} set-config `
-    + `${q(`ALLOW_USERS=${[...new Set([...config.users, user])].join(' ')}`)} SYNC_ACL=yes`;
+export function accessCommand(config, user) {
+    const users = [...new Set([...config.users, user])];
+    if (users.some((name) => /[\s\\]/.test(name))) return null;
+    return `sudo snapper -c ${q(config.name)} set-config ${q(`ALLOW_USERS=${users.join(' ')}`)} SYNC_ACL=yes`;
+}
 
 export function watchSnapshots(bus, changed) {
     const sub = bus.signal_subscribe(NAME, NAME, null, PATH, null, Gio.DBusSignalFlags.NONE, () => changed());

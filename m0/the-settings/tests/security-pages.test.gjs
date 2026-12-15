@@ -384,6 +384,9 @@ snapper.denied = true;
 snapper.signal('ConfigCreated', new GLib.Variant('(s)', ['root']));
 await until(() => shows('ALLOW_USERS=') && shows('TIMELINE_CREATE=yes'), 'without access there are commands');
 ok(!rowOf('Take a snapshot every hour')._switch.sensitive && shows('Run the command below first'), 'the hourly switch is off and says why');
+snapper.configs = [Mock.CONFIG({ ALLOW_USERS: 'first\\\\ last' })];
+snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
+await until(() => shows('administrator') && !shows('ALLOW_USERS='), 'an escaped account needs an administrator to grant access');
 snapper.denied = false;
 snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '2-50' })];
 root.set('snapper-cleanup.timer', { active: false });
@@ -395,6 +398,9 @@ ok(shows('pacman -Syu <b>linux</b>'), 'descriptions are plain text');
 snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '0' })];
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
 await until(() => !shows('2-50') && shows('0 for snapshots marked for cleanup'), 'cleanup can have a limit of zero');
+snapper.configs = [Mock.CONFIG({ TIMELINE_CLEANUP: 'no', NUMBER_CLEANUP: 'no' })];
+snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
+await until(() => shows('can fill the disk') && shows('Both cleanup methods are off'), 'disabled cleanup differs from a zero limit');
 rowOf('Take a snapshot every hour')._switch.set_active(true);
 await until(() => rowOf('Take a snapshot every hour')._switch.active, 'hourly snapshots turn on');
 snapper.broken = true;
@@ -408,6 +414,18 @@ top().find((w) => w instanceof Gtk.Entry).set_text('München\\test');
 button('Create').emit('clicked');
 await until(() => shows('number 16') && shows('München\\test'), 'the page decodes snapshot descriptions');
 ok(snapper.snapshots.at(-1).description === 'M\\xc3\\xbcnchen\\\\test', 'Snapper gets escaped UTF-8 bytes and backslashes');
+
+const getHome = GLib.get_home_dir;
+try {
+    Gio.File.new_for_path(`${HOME}/linked`).make_symbolic_link(files, null);
+    GLib.get_home_dir = () => `${HOME}/linked`;
+    snapper.configs = [{ ...Mock.CONFIG(), subvolume: files }];
+    open(snapshots, { mountinfo: `${Mock.EXT4}31 30 0:26 /@home ${HOME} rw - btrfs /dev/a rw\n` });
+    await until(() => shows('number 16'), 'a linked home has a Snapper configuration');
+    ok(!shows('create-config'), 'the resolved home needs no duplicate configuration');
+} finally {
+    GLib.get_home_dir = getHome;
+}
 
 teardowns.forEach((fn) => fn());
 window.destroy();

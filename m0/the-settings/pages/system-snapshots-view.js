@@ -18,6 +18,7 @@ const when = (seconds) => GLib.DateTime.new_from_unix_local(seconds)?.format('%e
 const CALL = { '/': 'System', [GLib.get_home_dir()]: 'Home folder', '/home': 'Home folders' };
 const label = (config) => (CALL[config.subvolume] ? CALL[config.subvolume] : plain(config.subvolume));
 const describeLimits = (config) => {
+    if (config.cleanupOff) return 'Both cleanup methods are off, so snapshots can fill the disk.';
     const parts = [];
     if (config.timelineCleanup && config.limits.length)
         parts.push(config.limits.map(([unit, n]) => `${n} ${unit}`).join(', '));
@@ -48,9 +49,10 @@ function configCard(config, system, refresh) {
     g.show = (next, state) => {
         clearCard(g._card);
         if (state.denied) {
-            addRow(g._card, commandRow('Give yourself access',
+            const command = Snap.accessCommand(next, GLib.get_user_name());
+            addRow(g._card, command ? commandRow('Give yourself access',
                 'Your account cannot access these snapshots. This command adds your account. After that you can also delete snapshots without a password.',
-                Snap.accessCommand(next, GLib.get_user_name())));
+                command) : talkingRow('Snapshot access', 'An administrator needs to add your account to Snapper.'));
         } else if (state.problem) {
             addRow(g._card, talkingRow('The snapshots could not be read', state.problem));
         } else {
@@ -138,7 +140,7 @@ function addSnapper(ctx, box, system, btrfs) {
             return;
         }
 
-        const uncovered = btrfs.filter((p) => !configs.some((c) => c.subvolume === p.fs.point || c.subvolume === p.path))
+        const uncovered = btrfs.filter((p) => !configs.some((c) => [p.fs.point, p.path, p.fs.path].includes(c.subvolume)))
             .filter((p, i, all) => all.findIndex((o) => o.fs.point === p.fs.point) === i);
         const noTimeline = configs.filter((c) => !c.timeline);
         const anyTimeline = noTimeline.length < configs.length;

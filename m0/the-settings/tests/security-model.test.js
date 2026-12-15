@@ -294,9 +294,10 @@ for (const bridge of [false, true]) {
 const mounts = '30 1 0:25 /@ / rw shared:1 - btrfs /dev/a rw\n31 30 0:26 /@home /home rw shared:2 - btrfs /dev/a rw\n'
     + '32 31 8:1 / /home/a\\040b rw - ext4 /dev/b rw\n33 30 0:3 / /homework rw - tmpfs t rw\n';
 same([Snap.fileSystemOf('/', mounts), Snap.fileSystemOf('/home/x', mounts), Snap.fileSystemOf('/home/a b', mounts).type, Snap.fileSystemOf('/x', '').type],
-    [{ point: '/', type: 'btrfs' }, { point: '/home', type: 'btrfs' }, 'ext4', null], 'file systems from mountinfo');
+    [{ point: '/', type: 'btrfs', path: '/' }, { point: '/home', type: 'btrfs', path: '/home/x' }, 'ext4', null], 'file systems from mountinfo');
 same(Snap.fileSystemOf(`${scratch}/chosen/sub`, `${mounts}34 1 0:4 / ${tree} rw - ext4 /dev/c rw\n`).type, 'ext4',
     'a linked parent of the home folder uses the target mount');
+same(Snap.fileSystemOf(`${scratch}/chosen/sub`, mounts).path, `${tree}/sub`, 'a linked home keeps its resolved path for Snapper');
 same(['0', undefined].map((n) => Snap.parseConfig(['root', '/', n ? { NUMBER_LIMIT: n } : {}]).numberLimit), ['0', null],
     'a cleanup limit of zero differs from an absent limit');
 const config = Snap.parseConfig(['root', '/', {
@@ -305,6 +306,10 @@ const config = Snap.parseConfig(['root', '/', {
 same([config.timeline, config.numberLimit, config.limits], [false, '2-50', [['daily', '7']]], 'a snapper configuration');
 same(Snap.parseConfig(['root', '/M\\xc3\\xbcnchen', {}]).subvolume, '/München', 'Snapper sends escaped folder names');
 same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'ALLOW_USERS=anna silas' SYNC_ACL=yes", 'access keeps the users who have it');
+same(['first last', 'domain\\user'].map((name) => Snap.accessCommand(config, name)), [null, null],
+    'a space or backslash in the new account needs an administrator');
+same(Snap.accessCommand(Snap.parseConfig(['root', '/', { ALLOW_USERS: 'anna first\\\\ last' }]), 'silas'), null,
+    'an escaped name in the list prevents a command that would split it');
 const rawSnapshots = new GLib.Variant('(a(uquxussa{ss}))', [[
     [0, 0, 0, -1, 0, 'current', '', {}],
     [5, 1, 0, 1797000500, 0, 'before', 'number', { important: 'yes' }],
