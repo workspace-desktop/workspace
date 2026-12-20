@@ -237,6 +237,17 @@ const cases = {
         sync(paths, off);
         check(!there(paths.qtConf) && !there(paths.qtEnv), 'our file stayed');
     },
+    'a closed folder keeps the record for the next try': () => {
+        const { paths } = home();
+        sync(paths, { gtk: false });
+        const colors = GLib.path_get_dirname(paths.qtColors);
+        GLib.chmod(colors, 0);
+        sync(paths, off);
+        check(there(paths.record), 'the record is gone');
+        GLib.chmod(colors, 0o755);
+        sync(paths, off);
+        check(!there(paths.qtColors) && !there(paths.record), 'our file stayed');
+    },
     'a broken record harms nothing': () => {
         const { root, paths } = home();
         put(join(root, 'data', 'precious'), 'keep');

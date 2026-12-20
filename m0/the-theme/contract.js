@@ -184,7 +184,7 @@ const tokenColor = (token) => token.replace(/-/g, '_');
 // `var(--theshell-x)` becomes the named color `@theshell_x`. A `var()` with a
 // fallback is left alone: named colors have no fallback form.
 function translateVars(text) {
-    return text.replace(/"[^"\n]*"|'[^'\n]*'|var\(\s*--(theshell-[a-z0-9-]+)\s*\)/g,
+    return text.replace(/\/\*[^]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|var\(\s*--(theshell-[a-z0-9-]+)\s*\)/g,
         (m, token) => (token ? `@${tokenColor(token)}` : m));
 }
 

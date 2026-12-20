@@ -23,6 +23,13 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
     assert.deepEqual(warnings, []);
 }
 {
+    // comments and strings keep their text, a string with an escaped quote too
+    const { css } = translateTheme(String.raw`.x { /* var(--theshell-accent) */ color: var(--theshell-accent); --a: "\" var(--theshell-accent)"; }`);
+    assert.match(css, /color: @theshell_accent;/);
+    assert.ok(css.includes(String.raw`"\" var(--theshell-accent)"`), css);
+    assert.ok(!css.includes('/*') || css.includes('/* var(--theshell-accent) */'), css);
+}
+{
     // a theme's own custom properties stay in :root for the toolkit
     const { css, warnings } = translateTheme(':root { --my-glow: #f00; --theshell-accent: #0f0; }');
     assert.equal(squash(css), '@define-color theshell_accent #0f0; :root { --my-glow: #f00; }');

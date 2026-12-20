@@ -78,7 +78,13 @@ function write(path, text) {
 
 // A file that stays behind stops the removal, so the record stays and the next try finds it.
 function unlink(path) {
-    if (GLib.unlink(path) !== 0 && exists(path)) throw new Error(`could not remove ${path}`);
+    try {
+        Gio.File.new_for_path(path).delete(null);
+    } catch (e) {
+        // Any other error can hide a file that is still there, such as a closed folder.
+        const { NOT_FOUND, NOT_DIRECTORY } = Gio.IOErrorEnum;
+        if (![NOT_FOUND, NOT_DIRECTORY].some((code) => e.matches(Gio.IOErrorEnum, code))) throw e;
+    }
 }
 
 // Removes a file of ours, unless somebody changed it since.
