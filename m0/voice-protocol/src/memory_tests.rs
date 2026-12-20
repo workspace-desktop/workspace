@@ -259,6 +259,14 @@ fn the_file_is_private_and_survives_a_restart() {
     let again = Store::at(s.0.dir.clone()).load().unwrap();
     assert_eq!(again.facts, filled().facts);
     assert_eq!(again.requests, filled().requests);
+    // A change that nobody could read back changes nothing, also next to damage.
+    let broken = |m: &mut Memory| m.last_id = u64::MAX;
+    assert!(s.0.change(broken).is_err());
+    assert_eq!(s.0.load().unwrap().facts, filled().facts);
+    let d = Scratch::new("damaged-change");
+    fs::create_dir_all(&d.0.dir).unwrap();
+    fs::write(d.0.path(), "{").unwrap();
+    assert!(d.0.change(broken).is_err() && d.0.path().exists());
     // The file has no field for any kind of permission.
     let text = s.disk().to_lowercase();
     for word in ["consent", "approved", "confirm", "task"] {

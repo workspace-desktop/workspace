@@ -23,7 +23,7 @@ cannot equip a missing bucket.
   newest picture and discard pending replies when replacing the plan.
 * On every new picture call `play.decide(&frame, now_ns, sight)`. It
   releases input on late evidence or a pixel hazard, and on an unknown scene
-  unless a confirmed tree is in reach.
+  unless a confirmed tree is in reach or a retreat from a monster is not over.
   A picture expires at 120 ms and a model observation at 350 ms.
   Each hold lasts at most 180 ms. Keep the task deadline and cancellation
   checks in the caller. A refresh requests one new plan on an unknown

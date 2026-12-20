@@ -818,18 +818,20 @@ impl Store {
         let state = if read.is_some() {
             State::Fine
         } else {
-            fs::rename(self.path(), self.damaged())?;
-            fs::set_permissions(self.damaged(), fs::Permissions::from_mode(0o600))?;
             State::Damaged
         };
         let old = read.unwrap_or_default();
         let mut new = old.clone();
         let result = change(&mut new);
+        // `read` would take a file like this for damaged.
+        if new != old && !new.is_sound() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if state == State::Damaged {
+            fs::rename(self.path(), self.damaged())?;
+            fs::set_permissions(self.damaged(), fs::Permissions::from_mode(0o600))?;
+        }
         if new != old {
-            // `read` would take a file like this for damaged.
-            if !new.is_sound() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
             self.write(&mut new)?;
         }
         Ok((new, result, state))

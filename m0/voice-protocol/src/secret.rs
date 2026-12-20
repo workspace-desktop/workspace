@@ -440,10 +440,11 @@ fn given(text: &str, all: &[Said]) -> bool {
     (0..all.len()).any(|at| match name(all, at) {
         Some(_) if !question && value_before(&all[..at]) => true,
         // "Is my password hunter2?"
-        Some(Name::Word) if question => all[at + 1..]
-            .iter()
-            .take(3)
-            .any(|w| mixed(&w.low) && !w.product),
+        Some(Name::Word) if question => {
+            let after = &all[at + 1..];
+            !after.first().is_some_and(|w| has(THINGS, &w.low))
+                && after.iter().take(3).any(|w| mixed(&w.low) && !w.product)
+        }
         Some(Name::Word) => word_after(all, at),
         Some(Name::Digits) => digits_after(all, at) >= if question { 4 } else { 3 },
         None => false,
@@ -709,6 +710,7 @@ mod tests {
             "How do I change my password?",
             "My password is wrong",
             "Is my password safe?",
+            "Is my password manager using argon2?",
             "What is an IBAN?",
             "Which credit card is the best for travel?",
             "Wie ändere ich mein WLAN-Passwort?",
