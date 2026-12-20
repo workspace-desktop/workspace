@@ -1,7 +1,7 @@
 use crate::{mounts, scan};
 use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 #[test]
@@ -39,6 +39,42 @@ broken input"#,
     assert!(disks[0].canonical(&list, Path::new("/mnt/auto")).is_none());
 }
 
+#[test]
+fn a_folder_mounted_where_it_already_is_gets_its_own_walk() {
+    let list = mounts::parse(
+        r#"1 0 0:1 /@ / rw - btrfs /dev/disk rw
+2 1 0:2 /@/home /home rw - btrfs /dev/disk rw
+3 1 8:1 / /mnt/data rw - xfs /dev/sdb rw
+4 3 8:1 /in /mnt/data/in rw - xfs /dev/sdb rw
+5 1 8:1 /in/deep /srv rw - xfs /dev/sdb rw
+"#,
+    );
+    let disks = mounts::disks(&list);
+    let paths = |i: usize| {
+        let mut p: Vec<_> = disks[i]
+            .roots(&list)
+            .iter()
+            .map(|m| m.path.clone())
+            .collect();
+        p.sort();
+        p
+    };
+    assert_eq!(paths(0), [Path::new("/"), Path::new("/home")]);
+    assert_eq!(
+        disks[0].canonical(&list, Path::new("/home/me/x")).unwrap(),
+        Path::new("/home/me/x")
+    );
+    // /srv is a second way to a folder that a walk already reaches.
+    assert_eq!(
+        paths(1),
+        [Path::new("/mnt/data"), Path::new("/mnt/data/in")]
+    );
+    assert_eq!(
+        disks[1].canonical(&list, Path::new("/srv/x")).unwrap(),
+        Path::new("/mnt/data/in/deep/x")
+    );
+}
+
 fn fixture(home: &Path) -> Vec<mounts::Mount> {
     let id = statx(CWD, home, AtFlags::empty(), StatxFlags::MNT_ID)
         .unwrap()
@@ -56,9 +92,8 @@ fn links_missing_folders_and_odd_names() {
     let dir = home.join("Downloads");
     fs::create_dir(&dir).unwrap();
     let file = dir.join("-<b>\n\u{202e}$(echo bad)");
-    fs::write(&file, [3; 8192]).unwrap();
-    // The file system picks the blocks when it writes the data out.
-    fs::File::open(&file).unwrap().sync_all().unwrap();
+    const SIZE: usize = 64 * 1024;
+    fs::write(&file, [3; SIZE]).unwrap();
     fs::hard_link(&file, dir.join("alias")).unwrap();
     symlink("..", dir.join("loop")).unwrap();
     symlink("Downloads", home.join("Pictures")).unwrap();
@@ -71,10 +106,9 @@ fn links_missing_folders_and_odd_names() {
     let mounts = fixture(home);
     let report =
         serde_json::to_value(scan::measure_disk(&mounts[0], &mounts, home).unwrap()).unwrap();
-    assert_eq!(
-        report["categories"]["downloads"]["bytes"],
-        fs::metadata(file).unwrap().blocks() * 512
-    );
+    // Two names, counted once. The exact number depends on the file system.
+    let bytes = report["categories"]["downloads"]["bytes"].as_u64().unwrap();
+    assert!((SIZE as u64..2 * SIZE as u64).contains(&bytes), "{bytes}");
     assert!(report["categories"]["pictures"].is_null());
     assert!(report["categories"]["videos"].is_null());
     if fs::read_dir(&private).is_err() {

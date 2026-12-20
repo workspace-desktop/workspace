@@ -92,23 +92,29 @@ pub fn disks(mounts: &[Mount]) -> Vec<&Mount> {
 }
 
 impl Mount {
-    // Each directory belongs to just one walk, even with nested bind mounts.
+    // Each directory belongs to just one walk, even with nested bind mounts. A
+    // walk stops at every mount point, so it only stands in for a mount whose
+    // folder it can reach.
     pub fn roots<'a>(&self, mounts: &'a [Mount]) -> Vec<&'a Mount> {
-        let mut roots: Vec<&Mount> = mounts
+        let mut all: Vec<&Mount> = mounts
             .iter()
             .filter(|m| m.visible && m.device == self.device)
             .collect();
-        roots.retain(|m| {
-            !mounts.iter().any(|r| {
-                r.visible
-                    && r.device == self.device
-                    && r.root != m.root
-                    && m.root.starts_with(&r.root)
-            })
-        });
-        let mut unique = std::collections::HashSet::new();
-        roots.retain(|m| unique.insert(&m.root));
+        all.sort_by_key(|m| m.root.components().count());
+        let mut roots: Vec<&Mount> = Vec::new();
+        for m in all {
+            if !roots.iter().any(|r| r.reach(mounts, &m.root).is_some()) {
+                roots.push(m);
+            }
+        }
         roots
+    }
+
+    /// Where this mount shows the folder `inner` of its device, unless another
+    /// mount covers that place.
+    fn reach(&self, mounts: &[Mount], inner: &Path) -> Option<PathBuf> {
+        let path = self.path.join(inner.strip_prefix(&self.root).ok()?);
+        (covering(mounts, &path)?.id == self.id).then_some(path)
     }
 
     pub fn canonical(&self, mounts: &[Mount], path: &Path) -> Option<PathBuf> {
@@ -117,12 +123,9 @@ impl Mount {
             return None;
         }
         let relative = m.root.join(path.strip_prefix(&m.path).ok()?);
-        self.roots(mounts).iter().find_map(|r| {
-            relative
-                .strip_prefix(&r.root)
-                .ok()
-                .map(|suffix| r.path.join(suffix))
-        })
+        self.roots(mounts)
+            .iter()
+            .find_map(|r| r.reach(mounts, &relative))
     }
 
     pub fn open(&self) -> Result<OwnedFd> {

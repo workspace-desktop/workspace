@@ -550,6 +550,13 @@ impl Store {
 
 /// Delete the history. SQLite's own side files go too.
 pub fn delete(file: &Path) -> Result<()> {
+    // Hold the file while it goes, so a save that is running ends first. A file
+    // that is no database has nobody to wait for.
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE);
+    if let Ok(db) = &db {
+        db.busy_timeout(Duration::from_secs(5))?;
+        let _ = db.execute_batch("BEGIN EXCLUSIVE");
+    }
     for end in ["-journal", "-wal", "-shm", ""] {
         let mut name = file.as_os_str().to_owned();
         name.push(end);
@@ -711,6 +718,26 @@ mod tests {
         delete(&file).unwrap();
         assert!(!file.exists());
         delete(&file).unwrap();
+    }
+
+    #[test]
+    fn deleting_waits_for_a_running_save_and_takes_a_broken_file_too() {
+        let (_dir, file, mut s) = store();
+        let tx =
+            s.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+        tx.execute("INSERT INTO counts VALUES (1, 'use', 'x', 1, 0, 0)", [])
+            .unwrap();
+        let path = file.clone();
+        let gone = std::thread::spawn(move || delete(&path).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(file.exists(), "it did not wait");
+        tx.commit().unwrap();
+        gone.join().unwrap();
+        assert!(!file.exists());
+        std::fs::write(&file, "no database").unwrap();
+        delete(&file).unwrap();
+        assert!(!file.exists());
     }
 
     #[test]

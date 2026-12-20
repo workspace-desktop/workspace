@@ -497,7 +497,7 @@ impl System {
         let file = self.at(path);
         let dir = file.parent().ok_or("no folder")?;
         make_dir(dir)?;
-        let temp = file.with_extension("workspace-new");
+        let temp = file.with_extension(format!("workspace-new-{}", std::process::id()));
         let _ = std::fs::remove_file(&temp);
         let done = std::fs::OpenOptions::new()
             .write(true)

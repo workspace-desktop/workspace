@@ -176,6 +176,10 @@ impl Place {
             space.drive = Some(Default::default());
         }
         let opened = space.open(true).and_then(|fd| {
+            check(
+                self.how == How::Create || file_id(&fd)? == self.identity,
+                MOVED,
+            )?;
             space.identity = space.id(&fd)?;
             if space.drive.is_some() {
                 space.drive = Some(Drive::read(space, &fd)?.choices());

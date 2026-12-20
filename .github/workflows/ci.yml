@@ -201,7 +201,7 @@ jobs:
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libsqlite3-dev \
             fonts-dejavu-core
           # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
