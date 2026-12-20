@@ -414,14 +414,15 @@ pub fn watch_logs() {
         });
 }
 
-fn watch(dir: &Path) -> std::io::Result<()> {
+/// Tell about writes in `dir`.
+fn observe(dir: &Path) -> std::io::Result<std::fs::File> {
     // SAFETY: a plain syscall; the descriptor is owned below.
     let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if raw < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw` is a new descriptor that nothing else owns.
-    let mut events = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let events = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: `path` is a valid C string for the duration of the call.
     let wd = unsafe {
@@ -434,6 +435,11 @@ fn watch(dir: &Path) -> std::io::Result<()> {
     if wd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(events)
+}
+
+fn watch(dir: &Path) -> std::io::Result<()> {
+    let mut events = observe(dir)?;
     loop {
         // A file that nobody has open is kept a moment, for the report that reads it.
         let wait = if tidy(dir, KEEP) { 30_000 } else { -1 };
@@ -469,11 +475,14 @@ fn lease(file: &std::fs::File) -> bool {
 fn tidy(dir: &Path, keep: Duration) -> bool {
     let mut waits = false;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(file) = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(entry.path())
-        else {
+        // Opened for reading: closing a file that was open for writing would wake
+        // `watch` again, every second while an app runs.
+        let open = |options: &mut std::fs::OpenOptions| {
+            options
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())
+        };
+        let Ok(file) = open(std::fs::OpenOptions::new().read(true)) else {
             continue;
         };
         let Ok(meta) = file.metadata() else { continue };
@@ -490,7 +499,7 @@ fn tidy(dir: &Path, keep: Duration) -> bool {
                 waits = true;
             }
         } else if meta.len() > MAX_LOG {
-            let _ = file.set_len(0);
+            let _ = open(std::fs::OpenOptions::new().write(true)).and_then(|f| f.set_len(0));
         }
     }
     waits
@@ -610,6 +619,9 @@ mod tests {
         std::fs::write(&big, vec![b'x'; MAX_LOG as usize + 1]).unwrap();
         assert!(!tidy(&dir, Duration::ZERO));
         assert_eq!(std::fs::metadata(&big).unwrap().len(), 0, "emptied");
+        let mut events = observe(&dir).unwrap();
+        assert!(!tidy(&dir, Duration::ZERO));
+        assert!(events.read(&mut [0; 64]).is_err(), "a look wakes nobody");
         app.kill().unwrap();
         app.wait().unwrap();
         assert!(
