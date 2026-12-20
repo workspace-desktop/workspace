@@ -36,7 +36,7 @@
 //! needs; a mode change on that screen ends the recording.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -318,21 +318,24 @@ enum Msg {
     Start { w: usize, h: usize, fps: u32 },
     /// A frame, `w * h * 4` bytes of top-down RGBA, at `pts` nanoseconds.
     Frame { pts: u64, data: Vec<u8> },
-    /// The last frame again, at `pts`: the stop time.
-    Repeat { pts: u64 },
 }
 
 /// Write `msgs` to `out` until the channel closes or a write fails (the recorder
-/// went away). Frame buffers go back to `free` once written. Sets `failed` on a
-/// write error.
+/// went away), then the last frame again at `stop`, the stop time, unless that is 0.
+/// Frame buffers go back to `free` once written. Sets `failed` on a write error.
 fn write_stream(
     mut out: impl Write,
     msgs: Receiver<Msg>,
     free: SyncSender<Vec<u8>>,
     failed: Arc<AtomicBool>,
+    stop: Arc<AtomicU64>,
     frame_ns: u64,
 ) {
     let mut last: Option<Vec<u8>> = None;
+    let frame = |out: &mut dyn Write, pts, data: &[u8]| {
+        out.write_all(&gdp_header(GDP_BUFFER, data.len() as u32, pts, frame_ns))
+            .and_then(|()| out.write_all(data))
+    };
     let fail = |e: std::io::Error| {
         tracing::warn!(error = %e, "recording: the recorder stopped reading");
         failed.store(true, Ordering::SeqCst);
@@ -341,25 +344,22 @@ fn write_stream(
         let result = match msg {
             Msg::Start { w, h, fps } => out.write_all(&gdp_preamble(w, h, fps)),
             Msg::Frame { pts, data } => {
-                let r = out
-                    .write_all(&gdp_header(GDP_BUFFER, data.len() as u32, pts, frame_ns))
-                    .and_then(|()| out.write_all(&data));
+                let r = frame(&mut out, pts, &data);
                 // Keep this one for the stop; the one before goes back to the pool.
                 if let Some(old) = last.replace(data) {
                     let _ = free.try_send(old);
                 }
                 r
             }
-            Msg::Repeat { pts } => match last.as_ref() {
-                Some(data) => out
-                    .write_all(&gdp_header(GDP_BUFFER, data.len() as u32, pts, frame_ns))
-                    .and_then(|()| out.write_all(data)),
-                None => Ok(()),
-            },
         };
         if let Err(e) = result.and_then(|()| out.flush()) {
             fail(e);
             return;
+        }
+    }
+    if let (Some(data), pts @ 1..) = (last, stop.load(Ordering::SeqCst)) {
+        if let Err(e) = frame(&mut out, pts, &data).and_then(|()| out.flush()) {
+            fail(e);
         }
     }
 }
@@ -373,6 +373,8 @@ pub struct Recording {
     /// The screen being recorded, by connector (the nested backend has one, and
     /// names it too).
     output: String,
+    /// Where that screen was at the start. `region` means another picture once it moves.
+    screen: Rectangle<i32, Logical>,
     /// The recorded area in global logical coordinates.
     region: Rectangle<i32, Logical>,
     pointer: bool,
@@ -387,7 +389,13 @@ pub struct Recording {
     tx: Option<SyncSender<Msg>>,
     free: Receiver<Vec<u8>>,
     allocated: usize,
+    /// The buffer for the next frame.
+    spare: Option<Vec<u8>>,
+    /// The encoder was behind, so the newest picture is not in the video yet.
+    owed: bool,
     failed: Arc<AtomicBool>,
+    /// The time of the last frame, set once at the stop (write_stream).
+    stop: Arc<AtomicU64>,
     timer: Option<RegistrationToken>,
     recorder: Option<std::process::Child>,
     frames: u64,
@@ -427,13 +435,13 @@ impl CaptureSink for FrameSink<'_> {
                 self.resized = true;
                 return false;
             }
-            Some(_) if damage.is_empty() => return false, // nothing changed: no frame
+            Some(_) if damage.is_empty() && !self.rec.owed => return false, // nothing changed
             _ => {}
         }
         if size.0 == 0 || size.1 == 0 {
             return false;
         }
-        true
+        self.rec.take_buffer()
     }
 
     fn pixels(&mut self, pixels: &[u8], size: Size<i32, BufferCoord>) {
@@ -443,18 +451,8 @@ impl CaptureSink for FrameSink<'_> {
         if pixels.len() < src_stride * size.h.max(0) as usize || w == 0 || h == 0 {
             return;
         }
-        // A free buffer, or a new one while the pool is not full; else the encoder
-        // is behind and this frame is dropped.
-        let mut buf = match self.rec.free.try_recv() {
-            Ok(b) => b,
-            Err(_) if self.rec.allocated < POOL => {
-                self.rec.allocated += 1;
-                Vec::new()
-            }
-            Err(_) => {
-                self.rec.dropped += 1;
-                return;
-            }
+        let Some(mut buf) = self.rec.spare.take() else {
+            return;
         };
         buf.clear();
         buf.reserve_exact(row * h);
@@ -562,12 +560,13 @@ impl TheCore {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(2);
         let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(POOL);
         let failed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicU64::new(0));
         let frame_ns = interval.as_nanos() as u64;
         let spawned = {
-            let failed = failed.clone();
+            let (failed, stop) = (failed.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("the-core-recording".into())
-                .spawn(move || write_stream(writer, rx, free_tx, failed, frame_ns))
+                .spawn(move || write_stream(writer, rx, free_tx, failed, stop, frame_ns))
                 .map_err(|e| format!("no writer thread: {e}"))
         };
         let timer = spawned.and_then(|_| {
@@ -588,6 +587,7 @@ impl TheCore {
         self.recording = Some(Recording {
             owner,
             output: output.name(),
+            screen: geo,
             region,
             pointer,
             target: None,
@@ -598,7 +598,10 @@ impl TheCore {
             tx: Some(tx),
             free: free_rx,
             allocated: 0,
+            spare: None,
+            owed: false,
             failed,
+            stop,
             timer: Some(timer),
             recorder: Some(recorder),
             frames: 0,
@@ -630,8 +633,13 @@ impl TheCore {
                 }
             }
         }
-        if end.is_none() && !self.space.outputs().any(|o| o.name() == rec.output) {
-            end = Some("its screen was disconnected");
+        if end.is_none() {
+            let screen = self.space.outputs().find(|o| o.name() == rec.output);
+            match screen.and_then(|o| self.space.output_geometry(o)) {
+                None => end = Some("its screen was disconnected"),
+                Some(now) if now != rec.screen => end = Some("its screen moved or changed size"),
+                Some(_) => {}
+            }
         }
         if end.is_none() {
             if let Some(hook) = self.capture_hook.clone() {
@@ -699,15 +707,10 @@ impl TheCore {
         };
         if let Some(tx) = rec.tx.take() {
             if rec.size.is_some() {
+                // The writer repeats the last frame at this time once it has written
+                // what is queued. Nothing here waits for a slow encoder.
                 let pts = rec.started.elapsed().as_nanos() as u64;
-                // Blocking is fine here: the channel holds one message and the
-                // writer drains it, or has failed and dropped its end.
-                // Locking must never wait for the encoder to drain its pipe.
-                if self.locked() {
-                    let _ = tx.try_send(Msg::Repeat { pts });
-                } else {
-                    let _ = tx.send(Msg::Repeat { pts });
-                }
+                rec.stop.store(pts, Ordering::SeqCst);
             }
             drop(tx); // the writer finishes and closes the pipe
         }
@@ -750,6 +753,24 @@ impl TheCore {
 }
 
 impl Recording {
+    /// Have a buffer for the next frame: a free one, or a new one while the pool is
+    /// not full. False while the encoder is behind. The picture of that moment is
+    /// then owed and read again later, also when nothing changes on the screen.
+    fn take_buffer(&mut self) -> bool {
+        if self.spare.is_none() {
+            self.spare = self.free.try_recv().ok();
+        }
+        if self.spare.is_none() && self.allocated < POOL {
+            self.allocated += 1;
+            self.spare = Some(Vec::new());
+        }
+        if self.spare.is_none() {
+            self.dropped += u64::from(!self.owed);
+            self.owed = true;
+        }
+        self.spare.is_some()
+    }
+
     /// Hand a frame to the writer. Returns why the recording must end, if it must.
     fn send_frame(
         &mut self,
@@ -778,14 +799,15 @@ impl Recording {
         match tx.try_send(Msg::Frame { pts, data }) {
             Ok(()) => {
                 self.frames += 1;
+                self.owed = false;
                 None
             }
             Err(TrySendError::Full(Msg::Frame { data, .. })) => {
                 // The writer is busy with the frame before: drop this one, keep
                 // the buffer.
-                self.dropped += 1;
-                self.allocated = self.allocated.saturating_sub(1);
-                drop(data);
+                self.dropped += u64::from(!self.owed);
+                self.owed = true;
+                self.spare = Some(data);
                 None
             }
             Err(_) => Some("the writer is gone"),
@@ -964,10 +986,10 @@ mod tests {
             data: vec![2; 16],
         })
         .unwrap();
-        tx.send(Msg::Repeat { pts: 900 }).unwrap();
         drop(tx);
         let mut out = Vec::new();
-        write_stream(&mut out, rx, free_tx, failed.clone(), 16);
+        let stop = Arc::new(AtomicU64::new(900));
+        write_stream(&mut out, rx, free_tx, failed.clone(), stop, 16);
         assert!(!failed.load(Ordering::SeqCst));
         let p = packets(&out);
         let types: Vec<u16> = p.iter().map(|(t, ..)| *t).collect();
@@ -997,6 +1019,70 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_the_encoder_had_no_room_for_is_read_again() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let (free_tx, free) = std::sync::mpsc::sync_channel(POOL);
+        let mut rec = Recording {
+            owner: 1,
+            output: "DP-1".into(),
+            screen: Rectangle::new((0, 0).into(), (2, 2).into()),
+            region: Rectangle::new((0, 0).into(), (2, 2).into()),
+            pointer: false,
+            target: None,
+            started: Instant::now(),
+            interval: Duration::ZERO,
+            fps: 60,
+            size: None,
+            tx: Some(tx),
+            free,
+            allocated: 0,
+            spare: None,
+            owed: false,
+            failed: Arc::default(),
+            stop: Arc::default(),
+            timer: None,
+            recorder: None,
+            frames: 0,
+            dropped: 0,
+            ticks: 0,
+            busy: Duration::ZERO,
+            busiest: Duration::ZERO,
+        };
+        let changed = [Rectangle::new((0, 0).into(), (2, 2).into())];
+        // One tick: the picture `n`, with or without a change on the screen.
+        let tick = |rec: &mut Recording, damage: &[_], n: u8| {
+            let mut sink = FrameSink {
+                rec,
+                resized: false,
+                frame: None,
+            };
+            if sink.damage(damage, (2, 2).into()) {
+                sink.pixels(&[n; 16], (2, 2).into());
+            }
+            let Some((data, size)) = sink.frame.take() else {
+                return false;
+            };
+            assert_eq!(rec.send_frame(n.into(), data, size), None);
+            !rec.owed
+        };
+        assert!(tick(&mut rec, &changed, 1));
+        assert!(!tick(&mut rec, &[], 1), "nothing changed, nothing is sent");
+        // The stream's start and frame 1 wait for the encoder. 2 finds no room.
+        assert!(!tick(&mut rec, &changed, 2));
+        assert!(!tick(&mut rec, &[], 2), "still no room");
+        assert!(matches!(rx.recv(), Ok(Msg::Start { .. })));
+        assert!(
+            tick(&mut rec, &[], 2),
+            "now it is sent, without a new change"
+        );
+        assert!(!tick(&mut rec, &[], 2), "and only once");
+        assert!(matches!(rx.recv(), Ok(Msg::Frame { pts: 1, .. })));
+        assert!(matches!(rx.recv(), Ok(Msg::Frame { pts: 2, .. })));
+        assert_eq!((rec.frames, rec.dropped), (2, 1));
+        drop(free_tx);
+    }
+
+    #[test]
     fn a_closed_pipe_marks_the_recording_failed() {
         struct Closed;
         impl Write for Closed {
@@ -1017,7 +1103,7 @@ mod tests {
         })
         .unwrap();
         drop(tx);
-        write_stream(Closed, rx, free_tx, failed.clone(), 16);
+        write_stream(Closed, rx, free_tx, failed.clone(), Arc::default(), 16);
         assert!(failed.load(Ordering::SeqCst));
     }
 }

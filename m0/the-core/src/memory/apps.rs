@@ -651,12 +651,18 @@ impl Target {
         if !self.reason.is_empty() {
             return None;
         }
+        // Take hold of all of them first. Once the owner is gone its children have
+        // another parent, and `pin` would no longer know them.
+        let pinned: Vec<_> = self
+            .members
+            .iter()
+            .map(|p| (p.pid, if p.shell { p.pin_own() } else { p.pin() }))
+            .collect();
         let mut sent = Vec::new();
-        for p in &self.members {
-            let pinned = if p.shell { p.pin_own() } else { p.pin() };
-            match pinned {
+        for (pid, fd) in pinned {
+            match fd {
                 Some(fd) if pidfd_send_signal(&fd, Signal::KILL).is_ok() => {
-                    sent.push((p.pid, Arc::new(fd)));
+                    sent.push((pid, Arc::new(fd)));
                 }
                 _ if sent.is_empty() => return None,
                 _ => {}
@@ -1284,6 +1290,45 @@ mod tests {
             child.kill().unwrap();
         }
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn force_close_also_ends_the_children_of_the_window() {
+        use std::io::BufRead;
+        let mut owner = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 21 & echo $!; wait; :"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(owner.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let first = line.trim().parse().unwrap();
+        // Until then it is still a copy of the shell.
+        while std::fs::read_to_string(format!("/proc/{first}/comm")).unwrap() != "sleep\n" {
+            std::thread::yield_now();
+        }
+        let exists = |pid: u32| Identity::read(pid).map(|(p, _)| p);
+        let members = vec![exists(owner.id()).unwrap(), exists(first).unwrap()];
+        let spared = members[0].protected();
+        let t = Target {
+            name: "Shell".into(),
+            reason: "",
+            note: "",
+            members,
+            x11: None,
+        };
+        let sent = t.kill();
+        if spared {
+            owner.kill().unwrap();
+            owner.wait().unwrap();
+            // SAFETY: plain system call on the process this test started.
+            unsafe { libc::kill(first as i32, libc::SIGKILL) };
+            return;
+        }
+        assert_eq!(sent.unwrap().len(), 2);
+        owner.wait().unwrap();
     }
 
     #[test]
