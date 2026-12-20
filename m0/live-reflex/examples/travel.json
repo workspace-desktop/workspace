@@ -1,0 +1,10 @@
+{
+  "burning": {"question": "Are flames covering the lower screen?", "action": "pour"},
+  "lava": {"question": "Are glowing orange pools on ground?", "action": "stop"},
+  "falling": {"question": "Is the ground approaching quickly?", "action": "jump"},
+  "water": {"question": "Is there a body of water?", "action": "swim"},
+  "monster": {"question": "Is a monster nearby?", "action": "flee"},
+  "cave": {"question": "Is it dark in front?", "action": "search"},
+  "tree": {"question": "Is a tree trunk visible?", "action": "harvest"},
+  "walking": {"question": "Is the path clear?", "action": "advance"}
+}

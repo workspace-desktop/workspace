@@ -1,0 +1,188 @@
+//! Spoken website names and addresses. Only a public https address comes out.
+
+const SITES: [(&str, &str); 46] = [
+    ("amazon", "amazon.com"),
+    ("arch wiki", "wiki.archlinux.org"),
+    ("bbc", "bbc.com"),
+    ("bing", "bing.com"),
+    ("bluesky", "bsky.app"),
+    ("chatgpt", "chatgpt.com"),
+    ("chat gpt", "chatgpt.com"),
+    ("claude", "claude.ai"),
+    ("codeberg", "codeberg.org"),
+    ("duckduckgo", "duckduckgo.com"),
+    ("duck duck go", "duckduckgo.com"),
+    ("ebay", "ebay.com"),
+    ("facebook", "facebook.com"),
+    ("flathub", "flathub.org"),
+    ("github", "github.com"),
+    ("git hub", "github.com"),
+    ("gitlab", "gitlab.com"),
+    ("gmail", "mail.google.com"),
+    ("google", "google.com"),
+    ("google calendar", "calendar.google.com"),
+    ("google docs", "docs.google.com"),
+    ("google drive", "drive.google.com"),
+    ("google maps", "maps.google.com"),
+    ("hacker news", "news.ycombinator.com"),
+    ("heise", "heise.de"),
+    ("hugging face", "huggingface.co"),
+    ("imdb", "imdb.com"),
+    ("instagram", "instagram.com"),
+    ("linkedin", "linkedin.com"),
+    ("netflix", "netflix.com"),
+    ("openstreetmap", "openstreetmap.org"),
+    ("pinterest", "pinterest.com"),
+    ("reddit", "reddit.com"),
+    ("soundcloud", "soundcloud.com"),
+    ("spiegel online", "spiegel.de"),
+    ("spotify", "open.spotify.com"),
+    ("stack overflow", "stackoverflow.com"),
+    ("stackoverflow", "stackoverflow.com"),
+    ("tagesschau", "tagesschau.de"),
+    ("tiktok", "tiktok.com"),
+    ("twitch", "twitch.tv"),
+    ("twitter", "x.com"),
+    ("whatsapp", "web.whatsapp.com"),
+    ("wikipedia", "wikipedia.org"),
+    ("youtube", "youtube.com"),
+    ("you tube", "youtube.com"),
+];
+
+/// Endings a person says aloud. "Report dot pdf" is a file, not a website.
+const ENDINGS: [&str; 34] = [
+    "ai", "app", "art", "at", "be", "blog", "ca", "ch", "cloud", "co", "com", "de", "dev", "edu",
+    "es", "eu", "fm", "fr", "gov", "info", "io", "it", "jp", "me", "net", "news", "nl", "org",
+    "page", "shop", "tv", "uk", "us", "xyz",
+];
+
+/// The address of a well known website. Never guess the address of another.
+pub fn site(name: &str) -> Option<&'static str> {
+    let name = name.trim().to_lowercase();
+    let name = name
+        .strip_prefix("the ")
+        .or(name.strip_prefix("my "))
+        .unwrap_or(&name);
+    SITES
+        .iter()
+        .find(|(site, _)| *site == name)
+        .map(|(_, address)| *address)
+}
+
+/// `github.com/rust-lang` from "https://github.com/rust-lang" or "GitHub dot com".
+/// No user name, port, number address or local name.
+pub fn address(text: &str) -> Option<String> {
+    let text = text.trim().to_lowercase();
+    let text = text
+        .strip_prefix("https://")
+        .or(text.strip_prefix("http://"))
+        .unwrap_or(&text);
+    let text = text.trim_end_matches(['.', '?', '!', ',', '/']);
+    let joined = text
+        .split_ascii_whitespace()
+        .map(|w| match w {
+            "dot" | "punkt" => ".",
+            "slash" => "/",
+            w => w,
+        })
+        .collect::<Vec<_>>();
+    // Without "dot" or "slash" a space separates two things.
+    if joined.len() > 1 && !joined.iter().any(|w| *w == "." || *w == "/") {
+        return None;
+    }
+    let joined = joined.concat();
+    let (host, path) = joined.split_once('/').unwrap_or((&joined, ""));
+    let labels: Vec<_> = host.split('.').collect();
+    let valid = |label: &&str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if host.len() > 200
+        || labels.len() < 2
+        || !labels.iter().all(valid)
+        || !labels.last().is_some_and(|end| ENDINGS.contains(end))
+        || path.len() > 200
+        || path.contains("..")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+    {
+        return None;
+    }
+    Some(if path.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host}/{path}")
+    })
+}
+
+/// Search words as the value of a query field.
+pub fn search_url(query: &str) -> String {
+    let mut url = String::from("https://duckduckgo.com/?q=");
+    for b in query.trim().bytes() {
+        match b {
+            b' ' => url.push('+'),
+            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => url.push(char::from(b)),
+            b => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_come_out() {
+        for (text, want) in [
+            ("GitHub dot com", "github.com"),
+            ("https://github.com/", "github.com"),
+            (
+                "http://github.com/rust-lang/rust",
+                "github.com/rust-lang/rust",
+            ),
+            ("wiki.archlinux.org", "wiki.archlinux.org"),
+            ("bbc dot co dot uk", "bbc.co.uk"),
+            ("github dot com slash rust", "github.com/rust"),
+        ] {
+            assert_eq!(address(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "file:///tmp/a",
+            "javascript:alert(1)",
+            "localhost",
+            "127.0.0.1",
+            "192.168.1.1",
+            "router.local",
+            "report.pdf",
+            "main.rs",
+            "user@github.com",
+            "github.com:8080",
+            "github.com/?q=a",
+            "a..com",
+            "-a.com",
+            "ftp://a.com",
+            "github",
+            "my github.com",
+            "node.js",
+            "github.com/../x",
+            "",
+        ] {
+            assert_eq!(address(text), None, "{text}");
+        }
+        for (_, address_) in SITES {
+            assert_eq!(address(address_).as_deref(), Some(address_));
+        }
+        assert_eq!(
+            search_url(" a&b=ü c "),
+            "https://duckduckgo.com/?q=a%26b%3D%C3%BC+c"
+        );
+        assert_eq!(site("The GitHub"), Some("github.com"));
+        assert_eq!(site("my bank"), None);
+    }
+}
