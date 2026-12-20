@@ -245,6 +245,13 @@ jobs:
         working-directory: m0/the-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Scratch space, storage and usage helpers
+        run: |
+          for crate in the-scratch the-storage the-usage; do
+            $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
+            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
+          done
+
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
       # directory back to root, and only then empty it.
@@ -521,7 +528,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [the-core, the-resolver]
+        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage]
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.

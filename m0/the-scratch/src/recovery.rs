@@ -1,0 +1,356 @@
+// One record per active rename. Each level reuses its slot, so a crash
+// leaves at most one path to restore, even in a tree of millions of files.
+// Only the marked item itself waits for the disk. Inside it a power cut can
+// lose the old name of a file that was about to be deleted.
+use super::{child, display, Run, CHANGED};
+use crate::{
+    check, directory, file_id,
+    settings::{self, Settings},
+    Result,
+};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Error, ErrorKind};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{FileExt, MetadataExt},
+};
+use std::path::{Component, Path, PathBuf};
+
+const BLOCK: u64 = 2048;
+const FIRST: u64 = 16384;
+const MAX: u64 = FIRST + 95 * BLOCK;
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    name: Vec<u8>,
+    nonce: u64,
+    identity: String,
+    parent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    area: Option<String>,
+}
+
+fn offset(depth: u8) -> u64 {
+    match depth {
+        0 => 0,
+        n => FIRST + u64::from(n - 1) * BLOCK,
+    }
+}
+
+fn slot(nonce: u64) -> String {
+    format!(".workspace-scratch-{nonce:016x}")
+}
+
+fn random() -> Result<u64> {
+    getrandom::u64().map_err(|_| Error::other("No random name available."))
+}
+
+/// Why a hidden name could not get its old name back.
+pub(super) enum Stuck {
+    /// It is still there. Try again next time. Holds the folder on the drive.
+    Waiting(Error, PathBuf),
+    /// The folder it was in is gone, or the recovery file makes no sense.
+    Lost(PathBuf),
+}
+
+impl From<Stuck> for Error {
+    fn from(stuck: Stuck) -> Self {
+        match stuck {
+            Stuck::Waiting(e, _) => e,
+            Stuck::Lost(_) => Self::other(CHANGED),
+        }
+    }
+}
+
+fn lost(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("-lost-"))
+}
+
+fn open(dir: &File, name: &OsStr) -> Result<File> {
+    let journal = File::from(fs::openat(
+        dir,
+        name,
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o600),
+    )?);
+    let meta = journal.metadata()?;
+    check(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.mode() & 0o077 == 0
+            && meta.len() <= MAX,
+        "Cannot verify the scratch recovery file.",
+    )?;
+    Ok(journal)
+}
+
+pub(super) fn sync_dir(dir: &File) -> Result<()> {
+    child(dir, Path::new("."), OFlags::RDONLY | OFlags::DIRECTORY)?.sync_all()
+}
+
+/// Every recovery file of this folder, the current one first. `-wait-` files
+/// hold names that an earlier run could not restore yet, `-lost-` files names
+/// in a folder that went away and may come back.
+fn journals(cfg: &Settings) -> Result<Vec<PathBuf>> {
+    let main = format!("claim-{}", cfg.identity);
+    let mut found = vec![settings::state().join(&main)];
+    for entry in match std::fs::read_dir(settings::state()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(found),
+        entries => entries?,
+    } {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let waiting = name
+            .strip_prefix(&main)
+            .is_some_and(|rest| rest.starts_with("-wait-") || rest.starts_with("-lost-"));
+        if waiting {
+            found.push(settings::state().join(name));
+        }
+    }
+    found[1..].sort();
+    Ok(found)
+}
+
+/// Did an interrupted cleanup leave hidden names that can still come back?
+pub fn pending(cfg: &Settings) -> Result<bool> {
+    for path in journals(cfg)?.iter().filter(|p| !lost(p)) {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.len() > 0 => return Ok(true),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
+    Ok(false)
+}
+
+impl Run<'_> {
+    pub(super) fn open_journal(&mut self) -> Result<()> {
+        if !self.delete {
+            self.report.pending = pending(self.cfg)?;
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(settings::state())?;
+        let dir = directory(&settings::state())?;
+        let journals = journals(self.cfg)?;
+        // Take the oldest troubles first. The current file stays open at the end.
+        for (i, path) in journals.iter().enumerate().rev() {
+            let name = path.file_name().ok_or_else(|| Error::other(CHANGED))?;
+            let mut journal = open(&dir, name)?;
+            if journal.metadata()?.len() > 0 {
+                self.journal = Some(journal.try_clone()?);
+                let keep = match self.restore() {
+                    Ok(restored) => {
+                        self.report.restored |= restored;
+                        None
+                    }
+                    // A single folder has nothing else to go on with.
+                    Err(Stuck::Waiting(e, _)) if self.drive.is_none() => return Err(e),
+                    Err(Stuck::Waiting(e, area)) => {
+                        self.report.blocked.push((display(&area), e.to_string()));
+                        self.stuck.insert(area);
+                        Some("wait")
+                    }
+                    // Say it only once.
+                    Err(Stuck::Lost(_)) if lost(path) => Some("lost"),
+                    Err(Stuck::Lost(area)) => {
+                        self.report.lost.push(display(&area));
+                        Some("lost")
+                    }
+                };
+                self.journal = None;
+                let same = keep.is_some_and(|word| {
+                    let text = name.to_string_lossy();
+                    i > 0 && text.contains(&format!("-{word}-"))
+                });
+                if let (Some(word), false) = (keep, same) {
+                    let aside = format!("claim-{}-{word}-{:016x}", self.cfg.identity, random()?);
+                    fs::renameat_with(&dir, name, &dir, aside, RenameFlags::NOREPLACE)?;
+                    if i == 0 {
+                        journal = open(&dir, name)?;
+                    }
+                }
+                if i > 0 && keep.is_none() {
+                    fs::unlinkat(&dir, name, AtFlags::empty())?;
+                }
+            }
+            if i == 0 {
+                // The state folder and scratch files can live on different drives.
+                journal.sync_all()?;
+                self.journal = Some(journal);
+            }
+        }
+        sync_dir(&dir)?;
+        // The lock may have just created the state folder and its parents.
+        for parent in settings::state().ancestors().skip(1) {
+            match sync_dir(&directory(parent)?) {
+                // We can read every folder we just created.
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => (),
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn journal(&self) -> Result<&File> {
+        self.journal
+            .as_ref()
+            .ok_or_else(|| Error::other("Missing scratch recovery file."))
+    }
+
+    pub(super) fn clear_journal(&self) -> Result<()> {
+        self.journal()?.set_len(0)?;
+        self.journal()?.sync_data()
+    }
+
+    fn area_key(&self, path: &Path, depth: u8) -> Result<Option<String>> {
+        if self.drive.is_none() || depth != 0 {
+            return Ok(None);
+        }
+        let name = path.iter().next().ok_or_else(|| Error::other(CHANGED))?;
+        Ok(Some(self.area(Path::new(name))?.key.clone()))
+    }
+
+    pub(super) fn prepare(
+        &self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        depth: u8,
+    ) -> Result<String> {
+        check(depth < 96, CHANGED)?;
+        let name = if depth == 0 {
+            path.as_os_str()
+        } else {
+            path.file_name().ok_or_else(|| Error::other(CHANGED))?
+        };
+        let entry = Record {
+            name: name.as_bytes().to_vec(),
+            nonce: random()?,
+            identity: file_id(fd)?,
+            parent: file_id(parent)?,
+            area: self.area_key(path, depth)?,
+        };
+        let mut bytes = serde_json::to_vec(&entry)?;
+        bytes.push(b'\n');
+        check(
+            bytes.len() as u64 <= offset(depth + 1) - offset(depth),
+            "The name is too long to recover.",
+        )?;
+        self.journal()?.write_all_at(&bytes, offset(depth))?;
+        if depth == 0 {
+            self.journal()?.sync_data()?;
+        }
+        Ok(slot(entry.nonce))
+    }
+
+    /// Restore from the inside out. A missing slot means the process stopped
+    /// before renaming or after unlinking. Never infer ownership from a name.
+    /// This deletes nothing, so it also works in a folder that is off.
+    pub(super) fn restore(&self) -> std::result::Result<bool, Stuck> {
+        let mut top = PathBuf::new();
+        self.restoring.set(true);
+        let result = self.restore_names(&mut top);
+        self.restoring.set(false);
+        result.map_err(|e| {
+            let gone = e.kind() == ErrorKind::NotFound;
+            if gone || e.kind() == ErrorKind::InvalidData {
+                Stuck::Lost(top)
+            } else {
+                Stuck::Waiting(e, top)
+            }
+        })
+    }
+
+    fn restore_names(&self, top: &mut PathBuf) -> Result<bool> {
+        let file = self.journal()?;
+        let size = file.metadata()?.len();
+        check(size <= MAX, "Invalid scratch recovery file.")?;
+        let mut buf = vec![0; size as usize];
+        file.read_exact_at(&mut buf, 0)?;
+        let invalid = || Error::new(ErrorKind::InvalidData, CHANGED);
+        let gone = || Error::new(ErrorKind::NotFound, CHANGED);
+        let mut prefix = PathBuf::new();
+        let mut stack = Vec::new();
+        for depth in 0..96 {
+            let at = offset(depth) as usize;
+            if at >= buf.len() {
+                break;
+            }
+            let end = buf.len().min(offset(depth + 1) as usize);
+            let Some(len) = buf[at..end].iter().position(|b| *b == b'\n') else {
+                // Only the first name waits for the disk before its rename.
+                break;
+            };
+            let entry: Record = match serde_json::from_slice(&buf[at..at + len]) {
+                Err(_) if depth > 0 => break, // Not written before a power cut.
+                other => other.map_err(|_| invalid())?,
+            };
+            let path = Path::new(OsStr::from_bytes(&entry.name));
+            let names = path.components().count();
+            if !path.components().all(|c| matches!(c, Component::Normal(_)))
+                || names == 0
+                || (depth > 0 && names != 1)
+            {
+                return Err(invalid());
+            }
+            let name = path.file_name().ok_or_else(invalid)?.to_owned();
+            if depth == 0 {
+                prefix = path.parent().unwrap_or(Path::new("")).to_owned();
+                *top = path.iter().next().unwrap_or_default().into();
+                // Another folder took its place, or none did.
+                if entry.area != self.area_key(path, depth).map_err(|_| gone())? {
+                    return Err(gone());
+                }
+            }
+            let parent = self.parent_at(&prefix)?;
+            if entry.parent != file_id(&parent)? {
+                if depth == 0 {
+                    return Err(gone());
+                }
+                break;
+            }
+            let hidden = slot(entry.nonce);
+            let fd = match child(&parent, Path::new(&hidden), OFlags::PATH) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    sync_dir(&parent)?;
+                    break;
+                }
+                other => other?,
+            };
+            check(entry.identity == file_id(&fd)?, CHANGED)?;
+            prefix.push(&hidden);
+            let dir =
+                fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
+            stack.push((parent, prefix.clone(), fd, hidden, name));
+            if !dir {
+                break;
+            }
+        }
+        let restored = !stack.is_empty();
+        for (dir, path, fd, hidden, name) in stack.into_iter().rev() {
+            // Cancellation stops deletion but must still undo our renames.
+            self.same_root()?;
+            self.same_entry(&dir, &path, &fd)?;
+            fs::renameat_with(&dir, &hidden, &dir, &name, RenameFlags::NOREPLACE).map_err(
+                |_| {
+                    Error::other(format!(
+                        "Could not restore {}. Check the original name.",
+                        display(&path)
+                    ))
+                },
+            )?;
+            sync_dir(&dir)?;
+        }
+        self.clear_journal()?;
+        Ok(restored)
+    }
+}
