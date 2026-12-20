@@ -72,18 +72,19 @@ pub fn site(name: &str) -> Option<&'static str> {
 /// `github.com/rust-lang` from "https://github.com/rust-lang" or "GitHub dot com".
 /// No user name, port, number address or local name.
 pub fn address(text: &str) -> Option<String> {
-    let text = text.trim().to_lowercase();
-    let text = text
-        .strip_prefix("https://")
-        .or(text.strip_prefix("http://"))
-        .unwrap_or(&text);
-    let text = text.trim_end_matches(['.', '?', '!', ',', '/']);
+    let text = text.trim();
+    let scheme = ["https://", "http://"].iter().find(|s| {
+        text.get(..s.len())
+            .is_some_and(|t| t.eq_ignore_ascii_case(s))
+    });
+    let text = &text[scheme.map_or(0, |s| s.len())..];
+    let text = text.trim_end_matches(['.', '?', '!', ',']);
     let joined = text
         .split_ascii_whitespace()
-        .map(|w| match w {
+        .map(|w| match w.to_ascii_lowercase().as_str() {
             "dot" | "punkt" => ".",
             "slash" => "/",
-            w => w,
+            _ => w,
         })
         .collect::<Vec<_>>();
     // Without "dot" or "slash" a space separates two things.
@@ -92,6 +93,8 @@ pub fn address(text: &str) -> Option<String> {
     }
     let joined = joined.concat();
     let (host, path) = joined.split_once('/').unwrap_or((&joined, ""));
+    // Only the host is the same in upper case.
+    let host = host.to_ascii_lowercase();
     let labels: Vec<_> = host.split('.').collect();
     let valid = |label: &&str| {
         (1..=63).contains(&label.len())
@@ -114,7 +117,7 @@ pub fn address(text: &str) -> Option<String> {
         return None;
     }
     Some(if path.is_empty() {
-        host.to_owned()
+        host
     } else {
         format!("{host}/{path}")
     })
@@ -149,6 +152,10 @@ mod tests {
             ("wiki.archlinux.org", "wiki.archlinux.org"),
             ("bbc dot co dot uk", "bbc.co.uk"),
             ("github dot com slash rust", "github.com/rust"),
+            (
+                "https://GitHub.com/Smithay/smithay/",
+                "github.com/Smithay/smithay/",
+            ),
         ] {
             assert_eq!(address(text).as_deref(), Some(want), "{text}");
         }

@@ -98,9 +98,18 @@ struct Said {
     product: bool,
 }
 
+/// "PIN:4711" and "password=hunter2" are two words, "18:30" and "https://" one.
+fn assigned(own: &str) -> impl Iterator<Item = &str> {
+    let at = own.find([':', '=']).filter(|at| {
+        own[..*at].chars().all(char::is_alphabetic) && own[at + 1..].starts_with(|c: char| c != '/')
+    });
+    let (name, value) = own.split_at(at.map_or(own.len(), |at| at + 1));
+    [name, value].into_iter().filter(|w| !w.is_empty())
+}
+
 fn split(text: &str) -> Vec<Said> {
     let mut all: Vec<Said> = vec![];
-    for own in text.split_whitespace() {
+    for own in text.split_whitespace().flat_map(assigned) {
         let Some(low) = words(own).pop() else {
             continue;
         };
@@ -302,7 +311,10 @@ fn counts(words: &[Said]) -> bool {
         let each = text.map_or("", |w| w.low.as_str()).bytes();
         all = each.map(|b| (u64::from(b), 1)).collect();
     }
-    let step = |by: i64| all.windows(2).all(|w| w[1].0 as i64 - w[0].0 as i64 == by);
+    let step = |by: i128| {
+        all.windows(2)
+            .all(|w| i128::from(w[1].0) - i128::from(w[0].0) == by)
+    };
     all.len() > 2 && (step(1) || step(-1))
 }
 
@@ -427,7 +439,12 @@ fn given(text: &str, all: &[Said]) -> bool {
     }
     (0..all.len()).any(|at| match name(all, at) {
         Some(_) if !question && value_before(&all[..at]) => true,
-        Some(Name::Word) => !question && word_after(all, at),
+        // "Is my password hunter2?"
+        Some(Name::Word) if question => all[at + 1..]
+            .iter()
+            .take(3)
+            .any(|w| mixed(&w.low) && !w.product),
+        Some(Name::Word) => word_after(all, at),
         Some(Name::Digits) => digits_after(all, at) >= if question { 4 } else { 3 },
         None => false,
     })
@@ -682,6 +699,9 @@ mod tests {
             "Sonnenblume ist mein Passwort",
             "4711 is my pin",
             "The door code's 4821",
+            "PIN:4711",
+            "password=hunter2",
+            "Is my password hunter2?",
         ] {
             assert_eq!(secret(text), Some(Secret::Given), "{text}");
         }
@@ -740,6 +760,7 @@ mod tests {
             "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15",
             "2, 3, 5, 7, 11, 13, 17, 19, 23, 29.",
             "It is 18 30",
+            "It is 18:30, see https://example.com/4711",
             "15 30",
             "Ten twenty",
             "My code is 1200 lines long",

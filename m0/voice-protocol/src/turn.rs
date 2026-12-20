@@ -167,8 +167,9 @@ impl Turn {
         self.stage = match (&self.stage, &message.body) {
             (Stage::Starting, Body::Ready {}) => Stage::Ready,
             (Stage::Listening(start), Body::Live {}) => Stage::Live(*start),
-            // A partial may cross Stop in flight. It cannot authorize a
+            // Live and a partial may cross Stop in flight. A partial cannot authorize a
             // submission or replace the final transcript.
+            (Stage::Stopping, Body::Live {}) => return Ok(()),
             (Stage::Live(_) | Stage::Stopping, Body::Level { .. }) => return Ok(()),
             (Stage::Live(_) | Stage::Stopping, Body::Partial { revision, .. })
                 if *revision > self.revision =>
@@ -202,10 +203,11 @@ impl Turn {
             (Stage::Closed, Body::Transcript { text, .. }) => Stage::Transcribed(text.clone()),
             (
                 Stage::Submitted {
-                    workspace_count, ..
+                    workspace_count,
+                    schema,
                 },
                 Body::Text { .. },
-            ) => {
+            ) if *schema != Schema::Settled => {
                 // A stream that started as plain text cannot end in an action.
                 Stage::Submitted {
                     schema: Schema::ReplyOnly,
@@ -239,7 +241,10 @@ impl Turn {
                 tool.validate(*workspace_count)?;
                 Stage::Done
             }
-            (Stage::Cancelling, Body::Cancelled {}) => Stage::Done,
+            (Stage::Cancelling, Body::Cancelled {}) => {
+                self.muting = false;
+                Stage::Done
+            }
             (Stage::New | Stage::Cancelling | Stage::Done | Stage::Quit, _) => {
                 return Err(ProtocolError::InvalidTransition)
             }

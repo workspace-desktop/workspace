@@ -741,6 +741,8 @@ fn transition_matrix_checks_both_directions() {
                 Body::Text { .. } | Body::LocalResult(_) => step == 8,
                 Body::Stop { .. } => step == 3 || step == 4,
                 Body::Cancelled {} => false,
+                // It may cross Stop.
+                Body::Live {} => step == index || step == 5,
                 _ => step == index,
             };
             assert_eq!(actual.is_ok(), allowed, "step {step}, {body:?}");
@@ -929,6 +931,12 @@ fn muting_closes_the_microphone_and_keeps_the_answer() {
         }
         assert!(turn.is_finished());
     }
+    // A cancelled turn has let go of the microphone.
+    let mut turn = submitted();
+    turn.on_core(&message(Body::Mute {})).unwrap();
+    turn.on_core(&message(Body::Cancel {})).unwrap();
+    turn.on_helper(&message(Body::Cancelled {})).unwrap();
+    assert!(!turn.is_muting() && turn.is_finished());
     for step in 0..=8 {
         assert!(advance(step).on_core(&message(Body::Mute {})).is_err());
     }

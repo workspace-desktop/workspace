@@ -103,6 +103,7 @@ impl Play {
         if scores.len() != 8 || scores.iter().any(|p| !(0.0..=1.0).contains(p)) {
             self.observed = Some(at_ns);
             self.active = None;
+            self.retreat = None;
             return Err("Invalid evidence");
         }
         // Urgent hazards take precedence over a clear path or a visible tree.
@@ -172,7 +173,7 @@ impl Play {
         if let Some(start) = self.retreat {
             let elapsed = now.saturating_sub(start) / MS;
             if elapsed > 6000
-                || matches!(self.active, Some(0 | 2 | 3))
+                || matches!(self.active, Some(0..=3))
                 || (self.turns >= 5 && self.active == Some(7))
             {
                 self.retreat = None;

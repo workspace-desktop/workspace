@@ -228,8 +228,10 @@ fn asked(said: &[&str], rest: &dyn Fn(usize) -> String) -> Option<Recall> {
                     (" today", When::Today),
                     (" this morning", When::Morning),
                 ] {
-                    if let Some(short) = about.strip_suffix(end) {
-                        (about, when) = (short.into(), time);
+                    let at = about.len().saturating_sub(end.len());
+                    if about.get(at..).is_some_and(|w| w.eq_ignore_ascii_case(end)) {
+                        about.truncate(at);
+                        when = time;
                     }
                 }
                 return Some(Recall::Asked(when, Some(about)));

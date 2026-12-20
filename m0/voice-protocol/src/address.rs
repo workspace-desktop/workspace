@@ -1,15 +1,16 @@
 //! Decide on this computer whether speech in the room is meant for Workspace.
 //! The voice process runs these checks before any words leave it. Core and the
 //! answering model never see a sentence that fails them.
-use crate::{commands, Tool};
+use crate::{commands, refusal, Tool};
 
 /// What a spoken sentence may do, from its first word onwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
     /// Only speech that starts with "Workspace".
     Named,
-    /// Voice just answered. A few short replies also work without the name, and
-    /// with `talk` so does every clear sentence, see [`clear`].
+    /// Voice just answered. A few short replies also work without the name. With
+    /// `talk` so does every clear sentence, but only the caller asks [`clear`]:
+    /// [`hear`] does not look at `talk`.
     Follow {
         choices: u8,
         context: bool,
@@ -546,6 +547,7 @@ pub fn early(text: &str, busy: bool) -> Early {
             | "nevermind" | "forget" | "don't" | "do" | "leave" | "enough" | "pause" | "wait"
             | "hold" | "warte" | "nein" | "nee" | "ne" | "stopp" | "lass" | "vergiss" | "brich",
         ) if busy => Early::Unclear,
+        Some(word) if busy && refusal::stop_word(word) => Early::Unclear,
         None | Some("work" | "works" | "stop" | "hör" | "microphone") => Early::Unclear,
         // A single word may still change into the name.
         Some(word) if words.next().is_none() && word.starts_with("wo") => Early::Unclear,

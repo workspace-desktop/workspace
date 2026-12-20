@@ -160,7 +160,7 @@ fn wishes(w: &str) -> bool {
     )
 }
 
-fn stop_word(w: &str) -> bool {
+pub(crate) fn stop_word(w: &str) -> bool {
     matches!(
         w,
         "stop"
@@ -319,7 +319,7 @@ pub(crate) fn goes_on(words: &[&str]) -> bool {
         .position(|w| !filler(w))
         .map_or(&rest[rest.len()..], |i| &rest[i..]);
     rest.first()
-        .is_some_and(|w| stop_word(w) || *w == "give")
+        .is_some_and(|w| stop_word(w) || *w == "give" && rest.get(1) == Some(&"up"))
         // "Not stopping" and the German word order "nicht damit aufhören".
         || words[0] == "nicht" && rest.last().is_some_and(|w| stop_word(w))
 }
@@ -481,6 +481,7 @@ mod tests {
             check(words, Some(Latest));
         }
         let named = |thing| Some(Named { thing });
+        check("Give me a summary of this page", None);
         for (words, want) in [
             ("Stop it, I'll do it myself.", named(false)),
             ("Cancel the hotel search", named(false)),

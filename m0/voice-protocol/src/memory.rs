@@ -230,7 +230,8 @@ impl Memory {
     /// Whether the user deleted everything after this time. What they said
     /// before must not come back, however late its answer is.
     pub fn cleared_since(&self, then: u64, clock: u64) -> bool {
-        // A time in the future is from a wrong clock.
+        // Whole seconds: nobody asks, says "forget everything" and confirms it
+        // within one. A time in the future is from a wrong clock.
         then < self.cleared && self.cleared <= clock
     }
 
@@ -825,6 +826,10 @@ impl Store {
         let mut new = old.clone();
         let result = change(&mut new);
         if new != old {
+            // `read` would take a file like this for damaged.
+            if !new.is_sound() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             self.write(&mut new)?;
         }
         Ok((new, result, state))
@@ -870,9 +875,13 @@ impl Store {
     /// Remove requests and a damaged copy that are too old. `now` is in seconds.
     pub fn prune(&self, now: u64, days: u16) -> io::Result<()> {
         let damaged = self.damaged();
-        if let Ok(copy) = fs::symlink_metadata(&damaged) {
-            if now.saturating_sub(copy.ctime().max(0) as u64) > u64::from(days) * DAY {
-                fs::remove_file(damaged)?;
+        if self.has_damaged_copy() {
+            // `change` can put a new copy there.
+            let _lock = self.lock()?;
+            if let Ok(copy) = fs::symlink_metadata(&damaged) {
+                if now.saturating_sub(copy.ctime().max(0) as u64) > u64::from(days) * DAY {
+                    fs::remove_file(damaged)?;
+                }
             }
         }
         if self.load()?.prune(now, days) {

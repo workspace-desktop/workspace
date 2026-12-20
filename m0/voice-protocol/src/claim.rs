@@ -169,7 +169,9 @@ fn claims(sentence: &str) -> bool {
         && words
             .first()
             .is_some_and(|w| has(THIS, w.split('\'').next().unwrap_or_default()));
-    (known || kept) && words.iter().any(speaker) || known && kept || kept && short
+    // "Memory updated."
+    let done = known && words.len() <= 3;
+    (known || kept) && words.iter().any(speaker) || known && kept || kept && short || done
 }
 
 #[cfg(test)]

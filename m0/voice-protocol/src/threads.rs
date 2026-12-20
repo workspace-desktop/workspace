@@ -14,29 +14,9 @@ pub enum Thread {
 /// Longer messages are cut by T3 Code.
 const LONGEST: usize = 4000;
 
-const LEAD: [&str; 22] = [
-    "uh",
-    "um",
-    "uhm",
-    "hey",
-    "ok",
-    "okay",
-    "so",
-    "well",
-    "please",
-    "just",
-    "now",
-    "yes",
-    "yeah",
-    "then",
-    "and",
-    "alright",
-    "can",
-    "could",
-    "you",
-    "also",
-    "let's",
-    "workspace,",
+const LEAD: [&str; 21] = [
+    "uh", "um", "uhm", "hey", "ok", "okay", "so", "well", "please", "just", "now", "yes", "yeah",
+    "then", "and", "alright", "can", "could", "you", "also", "let's",
 ];
 const WANTS: [&[&str]; 8] = [
     &["i", "want", "you", "to"],
@@ -180,7 +160,12 @@ pub fn thread(text: &str) -> Option<Thread> {
         let inside = Some(words.app(at)).filter(|end| *end > at);
         at = if let Some(next) = app.or(inside).or_else(|| words.after(at, &WANTS)) {
             next
-        } else if words.one(at, &LEAD) {
+        } else if words.one(at, &LEAD)
+            || words
+                .said
+                .get(at)
+                .is_some_and(|w| w.eq_ignore_ascii_case("workspace,"))
+        {
             at + 1
         } else {
             break;
@@ -217,7 +202,7 @@ fn new(words: &Words, at: usize) -> Option<Thread> {
                     &["and", "to", "that", "saying", "about", "asking", "with"],
                 )
         };
-        let to = (from + 1..end.min(from + 5)).find(|i| stop(*i));
+        let to = (from + 1..end.min(from + 6)).find(|i| stop(*i));
         let to = to.unwrap_or(end);
         if to - from > 5 {
             return None;

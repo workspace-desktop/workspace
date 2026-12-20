@@ -221,17 +221,28 @@ impl Request<'_> {
         let mut reader = BufReader::new(stream.body.into_reader());
         // The content decides, not its header. The service can leave the type
         // out of a good stream, and can send one whole object instead.
-        let first = reader
-            .fill_buf()
-            .map_err(|e| Stop::Failed(super::http::read_error(e)))?
-            .iter()
-            .find(|b| !b.is_ascii_whitespace());
+        let mut total = 0;
+        let first = loop {
+            let bytes = reader
+                .fill_buf()
+                .map_err(|e| Stop::Failed(super::http::read_error(e)))?;
+            let first = bytes.iter().position(|b| !b.is_ascii_whitespace());
+            let (end, blank) = (bytes.is_empty(), first.unwrap_or(bytes.len()));
+            let first = first.map(|at| bytes[at]);
+            reader.consume(blank);
+            total += blank;
+            if total > MAX_STREAM_BYTES {
+                return Err(Stop::Reply("too_large"));
+            }
+            if end || first.is_some() {
+                break first;
+            }
+        };
         match first {
             Some(b'{') => return self.whole(reader, &stream.request_id),
             Some(b'<') => return Err(Stop::Reply("web_page")),
             _ => {}
         }
-        let mut total = 0;
         let mut items = Vec::new();
         let mut event = zeroize::Zeroizing::new(String::new());
         loop {
