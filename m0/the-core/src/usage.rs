@@ -8,8 +8,9 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -106,8 +107,9 @@ pub(crate) fn count(feature: &'static str) {
     with(|t| t.add("use", feature, 1, Duration::ZERO));
 }
 
-/// Give `batch` to the program that stores it.
-fn store(batch: &str) -> std::io::Result<Child> {
+/// Give `batch` to the program that stores it, and wait for it. It prints its own
+/// errors to our log.
+fn store(batch: &str) -> std::io::Result<()> {
     let program = match std::env::var_os("THESHELL_USAGE_BIN") {
         Some(p) => p.into(),
         None => std::env::current_exe()?.with_file_name("workspace-usage"),
@@ -121,20 +123,24 @@ fn store(batch: &str) -> std::io::Result<Child> {
     if let Some(mut pipe) = child.stdin.take() {
         pipe.write_all(batch.as_bytes())?;
     }
-    Ok(child)
+    child.wait().map(drop)
 }
 
-/// Wait until `child` ends, but not longer than `limit`: a slow disk must not hold
-/// up the logout.
-fn wait_shortly(mut child: Child, limit: Duration) -> std::io::Result<()> {
-    let end = Instant::now() + limit;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= end {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(Duration::from_millis(2));
+/// Run `work` on its own thread and wait for at most `limit`: a slow disk must not
+/// hold up the logout.
+fn save(work: impl FnOnce() -> std::io::Result<()> + Send + 'static, limit: Duration) {
+    let (done, saved) = std::sync::mpsc::channel();
+    let work = move || {
+        let _ = work().map_err(warn);
+        let _ = done.send(());
+    };
+    let _ = std::thread::Builder::new()
+        .name("usage".into())
+        .spawn(work)
+        .map_err(warn);
+    if !limit.is_zero() && saved.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+        warn(std::io::ErrorKind::TimedOut.into());
     }
-    Ok(())
 }
 
 fn warn(error: std::io::Error) {
@@ -198,21 +204,10 @@ impl TheCore {
         let Some(batch) = batch else {
             return;
         };
-        if !stay {
-            let _ = store(&batch)
-                .and_then(|child| wait_shortly(child, LAST_SAVE))
-                .map_err(warn);
-            return;
-        }
-        let work = move || {
-            let _ = store(&batch)
-                .and_then(|mut child| child.wait())
-                .map_err(warn);
-        };
-        let _ = std::thread::Builder::new()
-            .name("usage".into())
-            .spawn(work)
-            .map_err(warn);
+        save(
+            move || store(&batch),
+            if stay { Duration::ZERO } else { LAST_SAVE },
+        );
     }
 
     /// The keyboard went to `focused`. A menu or the launcher over an app does
@@ -288,12 +283,18 @@ mod tests {
 
     #[test]
     fn the_last_save_waits_but_not_for_ever() {
-        let run = |secs: &str| Command::new("sleep").arg(secs).spawn().unwrap();
-        assert!(wait_shortly(run("0.05"), Duration::from_secs(5)).is_ok());
-        let start = Instant::now();
-        let error = wait_shortly(run("1"), Duration::from_millis(50)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_millis(900));
+        let took = |work: u64, limit: u64| {
+            let start = Instant::now();
+            let work = move || {
+                std::thread::sleep(Duration::from_millis(work));
+                Ok(())
+            };
+            save(work, Duration::from_millis(limit));
+            start.elapsed().as_millis()
+        };
+        assert!((50..4000).contains(&took(50, 5000)));
+        assert!((50..900).contains(&took(1000, 50)));
+        assert!(took(1000, 0) < 900);
     }
 
     #[test]

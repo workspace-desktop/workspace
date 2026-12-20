@@ -9,6 +9,7 @@ use crate::state::TheCore;
 use calloop::channel::Sender;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::reexports::wayland_server::Resource;
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -38,7 +39,7 @@ pub struct Warning {
     active: AtomicBool,
     end: (async_channel::Sender<()>, async_channel::Receiver<()>),
     background: AtomicU32,
-    stopped: Mutex<std::collections::HashMap<String, apps::Stopped>>,
+    stopped: Mutex<HashMap<String, apps::Stopped>>,
 }
 
 impl Warning {
@@ -90,7 +91,8 @@ pub(crate) struct Monitor {
     pending: Option<Arc<Warning>>,
     pub session: Option<apps::Session>,
     pub token: Option<String>,
-    dim: Option<SolidColorBuffer>,
+    /// By screen: size and colour differ, and one that changes is drawn again.
+    dim: HashMap<String, SolidColorBuffer>,
     pub current: Option<Arc<Warning>>,
 }
 
@@ -437,7 +439,8 @@ impl TheCore {
         let dim = self
             .memory
             .dim
-            .get_or_insert_with(|| SolidColorBuffer::new(size, color));
+            .entry(output.name())
+            .or_insert_with(|| SolidColorBuffer::new(size, color));
         dim.update(size, color);
         Some(SolidColorRenderElement::from_buffer(
             dim,
@@ -516,7 +519,7 @@ async fn action(summary: &str, body: &str, warning: &Warning, quiet: bool) -> zb
     .await?;
     let mut actions = proxy.receive_signal("ActionInvoked").await?;
     let mut closed = proxy.receive_signal("NotificationClosed").await?;
-    let hints = std::collections::HashMap::from([
+    let hints = HashMap::from([
         (
             "urgency",
             zbus::zvariant::Value::from(if quiet { 0u8 } else { 2u8 }),

@@ -6,9 +6,11 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use x11rb::{
     connection::Connection,
+    errors::ReplyError,
     protocol::{
         res::{self, ConnectionExt as _},
         xproto::*,
+        ErrorKind,
     },
     rust_connection::{DefaultStream, RustConnection},
 };
@@ -144,6 +146,11 @@ fn named(conn: &RustConnection) -> Option<Vec<Named>> {
     )
 }
 
+/// Is the window this request was about gone?
+fn closed(e: &ReplyError) -> bool {
+    matches!(e, ReplyError::X11Error(e) if e.error_kind == ErrorKind::Window)
+}
+
 fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Option<HashSet<u32>> {
     let root = conn.setup().roots.first()?.root;
     let ids = conn.query_tree(root).ok()?.reply().ok()?.children;
@@ -155,7 +162,12 @@ fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Opt
     let protocols = atom(b"WM_PROTOCOLS")?;
     let delete = atom(b"WM_DELETE_WINDOW")?;
     for id in ids {
-        let attr = conn.get_window_attributes(id).ok()?.reply().ok()?;
+        // A window can close during the scan. Any other failure leaves the
+        // owners unknown, and the caller must not send a signal then.
+        let attr = match conn.get_window_attributes(id).ok()?.reply() {
+            Err(e) if closed(&e) => continue,
+            reply => reply.ok()?,
+        };
         if attr.override_redirect || attr.map_state == MapState::UNMAPPED {
             continue;
         }
@@ -165,30 +177,37 @@ fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Opt
             .ok()?
             .reply()
             .ok()?;
-        let owner = *reply
-            .ids
-            .iter()
-            .find(|r| r.spec.mask == mask)?
-            .value
-            .first()?;
+        let owner = reply.ids.iter().find(|r| r.spec.mask == mask);
+        let Some(&owner) = owner.and_then(|r| r.value.first()) else {
+            match conn.get_window_attributes(id).ok()?.reply() {
+                Err(e) if closed(&e) => continue,
+                _ => return None,
+            }
+        };
         if let Some(check) = allowed {
             if !check(owner) {
                 continue;
             }
-            let props = conn
-                .get_property(false, id, protocols, AtomEnum::ATOM, 0, 128)
-                .ok()?
-                .reply()
-                .ok()?;
-            if !props.value32()?.any(|a| a == delete) || !check(owner) {
+            let props = conn.get_property(false, id, protocols, AtomEnum::ATOM, 0, 128);
+            let props = match props.ok()?.reply() {
+                Err(e) if closed(&e) => continue,
+                reply => reply.ok()?,
+            };
+            // No value at all: the window cannot be asked to close.
+            let asks = props.value32().is_some_and(|mut a| a.any(|a| a == delete));
+            if !asks || !check(owner) {
                 continue;
             }
             let event =
                 ClientMessageEvent::new(32, id, protocols, [delete, x11rb::CURRENT_TIME, 0, 0, 0]);
-            conn.send_event(false, id, EventMask::NO_EVENT, event)
+            match conn
+                .send_event(false, id, EventMask::NO_EVENT, event)
                 .ok()?
                 .check()
-                .ok()?;
+            {
+                Err(e) if closed(&e) => continue,
+                sent => sent.ok()?,
+            }
         }
         found.insert(owner);
     }
@@ -202,24 +221,29 @@ fn xres_identifies_the_client_and_requests_a_normal_close() {
     let display = std::env::var("THESHELL_TEST_X11").unwrap();
     let (client, screen) = x11rb::connect(Some(&display)).unwrap();
     let root = client.setup().roots[screen].root;
-    let id = client.generate_id().unwrap();
-    client
-        .create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            id,
-            root,
-            0,
-            0,
-            40,
-            40,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &Default::default(),
-        )
-        .unwrap()
-        .check()
-        .unwrap();
+    // The first has no WM_PROTOCOLS and must not end the scan.
+    let [bare, id] = [(); 2].map(|_| {
+        let id = client.generate_id().unwrap();
+        client
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                root,
+                0,
+                0,
+                40,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        id
+    });
+    client.map_window(bare).unwrap().check().unwrap();
     let atom = |name: &[u8]| {
         client
             .intern_atom(false, name)

@@ -846,10 +846,12 @@ impl GlobalDispatch<Notifier, ()> for TheCore {
         init.init(resource, ());
     }
 }
+/// The most idle notifications one app can have.
+const MAX_WATCHES: usize = 64;
 impl Dispatch<Notifier, ()> for TheCore {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &Notifier,
         req: Request,
         _: &(),
@@ -861,8 +863,15 @@ impl Dispatch<Notifier, ()> for TheCore {
             Request::GetInputIdleNotification { id, timeout, .. } => (id, timeout, true),
             _ => return,
         };
+        let resource = init.init(id, ());
+        // Every input event walks the list. Past the limit the object is valid
+        // and stays silent.
+        let mine = |w: &&Watch| w.resource.client().as_ref() == Some(client);
+        if state.idle.watches.iter().filter(mine).count() >= MAX_WATCHES {
+            return;
+        }
         state.idle.watches.push(Watch {
-            resource: init.init(id, ()),
+            resource,
             timeout: Duration::from_millis(timeout.into()),
             since: Instant::now(),
             input_only,
