@@ -259,10 +259,11 @@ impl System {
                 && !l
                     .options
                     .iter()
-                    .any(|o| matches!(o.as_str(), "noauto" | "ro" | "bind"))
+                    .any(|o| matches!(o.as_str(), "noauto" | "nofail" | "ro" | "bind" | "rbind"))
         }) {
             return Err(
-                "the drive is not in /etc/fstab, so it may be missing at the next start".into(),
+                "/etc/fstab does not need that drive, so it may be missing at the next start"
+                    .into(),
             );
         }
         let meta =
@@ -501,6 +502,7 @@ impl System {
         let done = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp)
             .and_then(|mut f| {
                 // pkexec keeps the caller's umask.
@@ -814,6 +816,12 @@ mod tests {
         assert!(drives
             .iter()
             .any(|(p, ok)| p == Path::new("/mnt/share") && ok.is_err()));
+        for option in ["nofail", "noauto", "ro"] {
+            let table = TABLE.replace("xfs defaults", &format!("xfs defaults,{option}"));
+            std::fs::write(s.at("etc/fstab"), table).unwrap();
+            assert!(s.place(&["drive", "/mnt/scratch"]).is_err(), "{option}");
+        }
+        std::fs::write(s.at("etc/fstab"), TABLE).unwrap();
         // A link in place of the folder is never followed.
         std::os::unix::fs::symlink("/etc", s.at("mnt/scratch/workspace-tmp")).unwrap();
         assert!(s.place(&["drive", "/mnt/scratch"]).is_err());

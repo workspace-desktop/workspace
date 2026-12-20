@@ -706,6 +706,13 @@ fn overlay_mounts() {
         let child = ready(overlay(script, &link.join("delete-me--lower")));
         assert_eq!(f.sweep().unwrap().ready, 0);
         finish(child);
+        // The mount names the folder as it was before the mark.
+        let before = folder.parent().unwrap().join("lower");
+        fs::rename(folder, &before).unwrap();
+        let child = ready(overlay(script, &before));
+        fs::rename(&before, folder).unwrap();
+        assert_eq!(f.sweep().unwrap().ready, 0);
+        finish(child);
         // Nothing shows where a relative name starts, so everything stays.
         let relative = format!("cd \"$1\" && {}", script.replace("\"$1\"", "."));
         let child = ready(overlay(&relative, folder));

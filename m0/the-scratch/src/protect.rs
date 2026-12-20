@@ -224,6 +224,10 @@ impl Uses {
                 continue;
             };
             let mut source = Location::of(&real, &fd, &self.mounts)?;
+            // The mount keeps the name from its start. A folder in here that has
+            // another name now, such as after marking it, could be any item.
+            self.hidden |=
+                at != path && self.at.as_ref().is_some_and(|f| source.within(f).is_some());
             source.path.extend(path.strip_prefix(at));
             self.bound.insert(source, false);
         }
