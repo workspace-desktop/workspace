@@ -1,0 +1,262 @@
+// Puts the optional styles for other GTK and Qt apps in place and takes them
+// away again (app-styles.js makes their text). the-portal runs this, because it
+// already follows config.json and the color scheme. Settings only asks
+// findConflicts() what to say in its rows.
+//
+// The user's own files are never changed. Workspace writes files of its own and
+// adds three things outside its own folders: gtk-4.0/gtk.css when there is none,
+// the gtk-theme setting, and qt6ct.conf with a login variable when there is
+// none. A record in the state folder holds what was there before and which
+// folders were made, so switching off puts everything back.
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
+import {
+    appPalette, gtk3Css, gtk4ThemeCss, libadwaitaCss, qt6ctConf, qtColors,
+} from './app-styles.js';
+
+const NOFOLLOW = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
+const MARK = 'Workspace wrote this. Turn it off in Settings, Appearance, Other apps.';
+const join = (...parts) => GLib.build_filenamev(parts);
+// A dangling link counts as there: it is the user's.
+const exists = (path) => Gio.File.new_for_path(path).query_file_type(NOFOLLOW, null) !== Gio.FileType.UNKNOWN;
+
+function read(path) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        return ok ? new TextDecoder().decode(bytes) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/** Every path in use. Tests pass their own folders. */
+export function stylePaths({
+    config = GLib.get_user_config_dir(), data = GLib.get_user_data_dir(), state = GLib.get_user_state_dir(),
+    pluginDirs = null, themeDirs = null,
+} = {}) {
+    const theme = (name) => join(data, 'themes', name);
+    return {
+        config, data,
+        record: join(state, 'workspace', 'app-styles.json'),
+        themes: { light: theme('Workspace'), dark: theme('Workspace-dark') },
+        adwCss: join(data, 'themes', 'Workspace', 'libadwaita.css'),
+        gtk4: join(config, 'gtk-4.0', 'gtk.css'),
+        gtk3Ini: join(config, 'gtk-3.0', 'settings.ini'),
+        qtColors: join(data, 'qt6ct', 'colors', 'Workspace.conf'),
+        qtConf: join(config, 'qt6ct', 'qt6ct.conf'),
+        qtEnv: join(config, 'environment.d', '90-workspace-qt-style.conf'),
+        kvantum: join(config, 'Kvantum', 'kvantum.kvconfig'),
+        pluginDirs: pluginDirs ?? ['lib', 'lib64', 'lib/x86_64-linux-gnu', 'lib/aarch64-linux-gnu']
+            .map((d) => `/usr/${d}/qt6/plugins`),
+        themeDirs: themeDirs ?? [join(data, 'themes'), '/usr/local/share/themes', '/usr/share/themes'],
+    };
+}
+
+const gtk4Import = (paths) => `/* ${MARK} */\n@import url("${GLib.filename_to_uri(paths.adwCss, null)}");\n`;
+const qtEnvText = `# ${MARK}\nQT_QPA_PLATFORMTHEME=qt6ct\n`;
+
+function readRecord(paths) {
+    try {
+        const r = JSON.parse(read(paths.record) ?? '{}');
+        return r && typeof r === 'object' && !Array.isArray(r) ? r : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+// Writes `text`, making the folder first. Returns the folders that were missing.
+function write(path, text) {
+    const made = [];
+    for (let dir = GLib.path_get_dirname(path); !exists(dir); dir = GLib.path_get_dirname(dir)) made.push(dir);
+    if (made.length && GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755) !== 0)
+        throw new Error(`could not create ${GLib.path_get_dirname(path)}`);
+    if (read(path) !== text) GLib.file_set_contents(path, text);
+    return made;
+}
+
+// Removes a file of ours, unless somebody changed it since.
+function unwrite(path, text) {
+    if (read(path) !== text) return false;
+    GLib.unlink(path);
+    return true;
+}
+
+function saveRecord(paths, record) {
+    if (record.gtk || record.qt) {
+        record.made = [...new Set([...(record.made ?? []), ...write(paths.record, JSON.stringify(record))])];
+        write(paths.record, JSON.stringify(record));
+        return;
+    }
+    GLib.unlink(paths.record);
+    // Deepest first. rmdir refuses a folder that something else uses by now.
+    for (const dir of (record.made ?? []).sort((a, b) => b.length - a.length)) GLib.rmdir(dir);
+}
+
+const oursGtkTheme = (name) => name === 'Workspace' || name === 'Workspace-dark';
+
+/**
+ * What the user already has, so it is kept: `gtk4` true, `gtk3` 'settings',
+ * 'folder' or 'setting', `qt` 'missing', 'conf', 'env' or 'kvantum'. A falsy
+ * value means Workspace may write there. `gtkTheme` is the gtk-theme setting.
+ */
+export function findConflicts(paths = stylePaths(), { gtkTheme = null, env = GLib.getenv } = {}) {
+    const record = readRecord(paths);
+    const found = { gtk4: exists(paths.gtk4) && !(read(paths.gtk4) ?? '').includes(gtk4Import(paths)), gtk3: '', qt: '' };
+
+    if (/^\s*gtk-theme-name\s*=/m.test(read(paths.gtk3Ini) ?? '')) found.gtk3 = 'settings';
+    else if (!record.gtk && Object.values(paths.themes).some(exists)) found.gtk3 = 'folder';
+    else if (record.gtk?.gtk3 && gtkTheme !== null && !oursGtkTheme(gtkTheme)) found.gtk3 = 'setting';
+
+    const plugin = (kind, name) => paths.pluginDirs.some((d) => exists(join(d, kind, name)));
+    const ownPlatform = env('QT_QPA_PLATFORMTHEME');
+    const inEnvFiles = () => {
+        const dir = join(paths.config, 'environment.d');
+        const names = [];
+        try {
+            const list = Gio.File.new_for_path(dir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            for (let info = list.next_file(null); info; info = list.next_file(null)) names.push(info.get_name());
+            list.close(null);
+        } catch (e) { /* no such folder */ }
+        return names.some((n) => n.endsWith('.conf') && join(dir, n) !== paths.qtEnv
+            && /^\s*(QT_QPA_PLATFORMTHEME|QT_STYLE_OVERRIDE)\s*=/m.test(read(join(dir, n)) ?? ''));
+    };
+    // The session sets xdgdesktopportal itself when the user has no theme.
+    // qt6ct may be ours from this login, even after the switch went off.
+    if ((ownPlatform && !['xdgdesktopportal', 'qt6ct'].includes(ownPlatform)) || env('QT_STYLE_OVERRIDE') || inEnvFiles()) found.qt = 'env';
+    else if (plugin('styles', 'libkvantum.so') && exists(paths.kvantum)) found.qt = 'kvantum';
+    else if (!plugin('platformthemes', 'libqt6ct.so')) found.qt = 'missing';
+    else if (exists(paths.qtConf) && read(paths.qtConf) !== record.qt?.conf) found.qt = 'conf';
+    return found;
+}
+
+function gtkFiles(paths, palettes) {
+    const files = {
+        [paths.adwCss]: libadwaitaCss(palettes.light, palettes.dark),
+    };
+    for (const scheme of ['light', 'dark']) {
+        const name = scheme === 'dark' ? 'adw-gtk3-dark' : 'adw-gtk3';
+        const adw = paths.themeDirs.map((d) => join(d, name, 'gtk-3.0', 'gtk.css')).find(exists);
+        const base = adw ? GLib.filename_to_uri(adw, null)
+            : `resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained${scheme === 'dark' ? '-dark' : ''}.css`;
+        files[join(paths.themes[scheme], 'gtk-3.0', 'gtk.css')] = gtk3Css(palettes[scheme], base);
+        files[join(paths.themes[scheme], 'gtk-4.0', 'gtk.css')] = gtk4ThemeCss(scheme === 'dark');
+    }
+    return files;
+}
+
+function applyGtk(paths, record, palettes, dark, settings) {
+    const gtkTheme = settings?.get_string('gtk-theme') ?? null;
+    const found = findConflicts(paths, { gtkTheme });
+    if (!record.gtk) {
+        if (found.gtk3 === 'folder') return; // the folder name is taken, and both halves live in it
+        const before = settings?.get_user_value('gtk-theme')?.unpack() ?? null;
+        record.gtk = { before, gtk3: false, files: [] };
+    }
+    const gtk3 = settings !== null && !found.gtk3 && settings.is_writable('gtk-theme');
+    if (gtk3) record.gtk.gtk3 = true;
+    const files = gtkFiles(paths, palettes);
+    record.gtk.files = Object.keys(files);
+    // The record goes first: a stop halfway can then still be undone.
+    saveRecord(paths, record);
+    const made = [];
+    for (const [path, text] of Object.entries(files)) made.push(...write(path, text));
+    if (!found.gtk4 && !exists(paths.gtk4)) made.push(...write(paths.gtk4, gtk4Import(paths)));
+    record.made.push(...made);
+    saveRecord(paths, record);
+    const want = dark ? 'Workspace-dark' : 'Workspace';
+    if (gtk3 && gtkTheme !== want) settings.set_string('gtk-theme', want);
+}
+
+function removeGtk(paths, record, settings) {
+    if (!record.gtk) return;
+    // A theme picked after ours is the user's and stays.
+    if (record.gtk.gtk3 && settings && oursGtkTheme(settings.get_string('gtk-theme'))) {
+        if (record.gtk.before === null) settings.reset('gtk-theme');
+        else settings.set_string('gtk-theme', record.gtk.before);
+        Gio.Settings.sync();
+    }
+    const ours = gtk4Import(paths);
+    if (!unwrite(paths.gtk4, ours)) {
+        // The user added lines of their own: take out only ours.
+        const text = read(paths.gtk4);
+        if (text?.includes(ours)) {
+            // Written in place, so a link of the user's stays a link.
+            Gio.File.new_for_path(paths.gtk4).replace_contents(new TextEncoder().encode(text.replace(ours, '')),
+                null, false, Gio.FileCreateFlags.NONE, null);
+        }
+    }
+    const own = Object.values(paths.themes).map((d) => `${d}/`);
+    for (const path of record.gtk.files ?? []) {
+        if (typeof path === 'string' && own.some((d) => path.startsWith(d)) && !path.includes('/../')) GLib.unlink(path);
+    }
+    delete record.gtk;
+    saveRecord(paths, record);
+}
+
+// "Inter Semi-Bold 11" as { family, size }.
+function fontOf(settings, key) {
+    const font = Pango.FontDescription.from_string(settings?.get_string(key) ?? '');
+    return { family: font.get_family(), size: font.get_size_is_absolute() ? 0 : font.get_size() / Pango.SCALE };
+}
+
+function applyQt(paths, record, palette, settings) {
+    const { qt } = findConflicts(paths);
+    if (qt === 'missing') removeQt(paths, record); // uninstalled since: the login variable would point nowhere
+    if (qt) return;
+    const conf = qt6ctConf(paths.qtColors, {
+        font: fontOf(settings, 'font-name'), fixed: fontOf(settings, 'monospace-font-name'),
+        icons: settings?.get_string('icon-theme') ?? '',
+    });
+    const made = write(paths.qtColors, qtColors(palette));
+    // The record names the text of the file, so a stop between the two leaves
+    // a file that counts as the user's. That only ever keeps too much.
+    record.qt = { conf };
+    made.push(...write(paths.qtConf, conf), ...write(paths.qtEnv, qtEnvText));
+    record.made.push(...made);
+    saveRecord(paths, record);
+}
+
+function removeQt(paths, record) {
+    if (!record.qt) return;
+    unwrite(paths.qtEnv, qtEnvText);
+    if (typeof record.qt.conf === 'string') unwrite(paths.qtConf, record.qt.conf);
+    GLib.unlink(paths.qtColors);
+    delete record.qt;
+    saveRecord(paths, record);
+}
+
+/** True when an earlier run left a style in place, so switching off has work to do. */
+export const stylesInPlace = (paths = stylePaths()) => exists(paths.record);
+
+/**
+ * Bring the files in line with the switches. `settings` is the
+ * org.gnome.desktop.interface Gio.Settings, or null without that schema. Each
+ * half stands alone: a failure in one is logged and does not stop the other.
+ */
+export function syncAppStyles({ gtk, qt, themeCss, dark, accent, settings = null, paths = stylePaths() }) {
+    const palettes = {
+        light: appPalette({ themeCss, dark: false, accent }),
+        dark: appPalette({ themeCss, dark: true, accent }),
+    };
+    const record = readRecord(paths);
+    if (!Array.isArray(record.made)) record.made = [];
+    for (const [name, run] of [
+        ['GTK', () => (gtk ? applyGtk(paths, record, palettes, dark, settings) : removeGtk(paths, record, settings))],
+        ['Qt', () => (qt ? applyQt(paths, record, palettes[dark ? 'dark' : 'light'], settings) : removeQt(paths, record))],
+    ]) {
+        try {
+            run();
+        } catch (e) {
+            logError(e, `the styles for ${name} apps could not be ${(name === 'GTK' ? gtk : qt) ? 'written' : 'removed'}`);
+        }
+    }
+}
+
+/** The gtk-theme an app in a sandbox should hear about: the user's, never ours, whose files it cannot see. */
+export function sandboxGtkTheme(current, paths = stylePaths()) {
+    if (!oursGtkTheme(current)) return current;
+    const before = readRecord(paths).gtk?.before;
+    return typeof before === 'string' ? before : null;
+}
