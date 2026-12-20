@@ -355,6 +355,7 @@ impl TheCore {
         }
         self.memory.token = None;
         self.memory.reply = None;
+        self.memory.dim.clear();
         if let Some(w) = self.memory.current.take() {
             if !shown {
                 self.memory_fallback(w);

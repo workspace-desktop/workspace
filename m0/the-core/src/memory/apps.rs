@@ -940,11 +940,12 @@ impl Session {
         }
         if !windows && !self.nested() {
             let signal = if force { Signal::KILL } else { Signal::TERM };
+            // Check all of them first: the end of one gives its children another
+            // parent, and they would no longer pass.
+            let valid: Vec<_> = pinned.iter().filter(|(p, fd)| p.valid(fd)).collect();
             let mut sent = false;
-            for (p, fd) in &pinned {
-                if p.valid(fd) && pidfd_send_signal(fd, signal).is_ok() {
-                    sent = true;
-                }
+            for (_, fd) in valid {
+                sent |= pidfd_send_signal(fd, signal).is_ok();
             }
             if !sent {
                 return None;
