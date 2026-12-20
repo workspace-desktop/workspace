@@ -153,7 +153,7 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
         ['scale:not(:disabled) > .scale-fill', 'scale:not(:disabled) > trough > highlight'],
         ['switch .scale-thumb', 'switch .scale-thumb'],
         ['.toast:not(.theshell-menu:not(:hover))', '.toast:not(.theshell-menu:not(:hover))'],
-    ]) assert.equal(translateTheme(`${from} { color: red; }`).css.replace(' > contents', ''), `${to} { color: red; }`);
+    ]) assert.equal(translateTheme(`${from} { color: red; }`).css, `${to} { color: red; }`);
     const quoted = '.x { font-family: "var(--theshell-accent)"; }';
     assert.equal(translateTheme(quoted).css, quoted);
 }

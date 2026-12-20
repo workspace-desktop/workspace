@@ -221,6 +221,22 @@ const cases = {
         const files = (text) => text.split('\n').filter((l) => !l.endsWith(' dir')).join('\n');
         same(files(snapshot(root)), files(before), 'a file is left');
     },
+    'updates that fail twice do not lose our Qt file': () => {
+        const { paths } = home();
+        sync(paths, { gtk: false });
+        // A file where the folder of the colors has to go.
+        const colors = GLib.path_get_dirname(paths.qtColors);
+        GLib.unlink(paths.qtColors);
+        GLib.rmdir(colors);
+        put(colors, '');
+        for (const size of [14, 15]) {
+            settings.set_string('font-name', `Inter ${size}`);
+            sync(paths, { gtk: false });
+        }
+        GLib.unlink(colors);
+        sync(paths, off);
+        check(!there(paths.qtConf) && !there(paths.qtEnv), 'our file stayed');
+    },
     'a broken record harms nothing': () => {
         const { root, paths } = home();
         put(join(root, 'data', 'precious'), 'keep');

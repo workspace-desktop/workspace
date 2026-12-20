@@ -221,9 +221,9 @@ function applyQt(paths, record, palette, settings) {
         font: fontOf(settings, 'font-name'), fixed: fontOf(settings, 'monospace-font-name'),
         icons: settings?.get_string('icon-theme') ?? '',
     });
-    // The record goes first, with the old text and the new one: a stop halfway
-    // can then still be undone.
-    record.qt = { conf, before: record.qt?.conf };
+    // The record goes first, with the text that is there and the new one: a stop
+    // halfway can then still be undone.
+    record.qt = { conf, before: read(paths.qtConf) ?? undefined };
     saveRecord(paths, record);
     const made = [];
     made.push(...write(paths.qtColors, qtColors(palette)), ...write(paths.qtConf, conf), ...write(paths.qtEnv, qtEnvText));
