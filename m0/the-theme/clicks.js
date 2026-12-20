@@ -17,6 +17,7 @@ export function holdClicks(Gtk, list) {
     // Before the list's own gesture. A scroll by touch takes the press away from both.
     const click = new Gtk.GestureClick({ propagation_phase: Gtk.PropagationPhase.CAPTURE });
     let pressed = null;
+    let last = null;
     let again = false; // the second press of a double click
     // The list comes from the gesture: a handler that holds it keeps it in memory.
     const itemAt = (gesture, x, y) => {
@@ -29,7 +30,8 @@ export function holdClicks(Gtk, list) {
     };
     click.connect('pressed', (gesture, n, x, y) => {
         pressed = itemAt(gesture, x, y);
-        again = n > 1;
+        again = n > 1 && pressed === last;
+        last = pressed;
     });
     click.connect('released', (gesture, _n, x, y) => {
         const item = pressed;

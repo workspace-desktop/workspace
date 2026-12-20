@@ -50,10 +50,11 @@ export function appPalette({ themeCss = '', dark = false, accent = '#3584e4' } =
         return v ? v.toLowerCase() : null;
     };
     const tint = token('panel_tint') ?? token('surface_tint');
-    const fits = tint !== null && (luminance(tint) < 0.18) === dark;
+    const plain = dark ? '#ffffff' : '#202024';
+    const fits = tint !== null && (luminance(tint) < 0.18) === dark && contrast(plain, tint) >= 7;
     const bg = fits ? tint : dark ? '#222226' : '#fafafb';
     const wanted = token('panel_fg');
-    const fg = wanted && contrast(wanted, bg) >= 7 ? wanted : dark ? '#ffffff' : '#202024';
+    const fg = wanted && contrast(wanted, bg) >= 7 ? wanted : plain;
     const main = token('accent') ?? (HEX.test(accent) ? accent.toLowerCase() : '#3584e4');
     // Workspace was called Bouncepad until 2026-12-18. An unedited old copy
     // loads the new file, an edited one still starts with the old name.

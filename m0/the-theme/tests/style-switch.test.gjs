@@ -45,6 +45,12 @@ async function run() {
     check('there and back leaves the setting', style === 'default' && !log.some(l => l.startsWith('write')));
     check('and the Core with it', coreDark === false);
 
+    // The same change twice: neither is written before the Core's answer.
+    log.length = 0;
+    await Promise.all([1, 2].map(() => switchStyle({ Gio, GLib }, settings, 'prefer-dark')));
+    check('twice the same waits for the answer', log.join() === 'core true,answer,write prefer-dark');
+    style = 'default'; coreDark = false;
+
     // A locked key, and a write that fails.
     log.length = 0; writable = false;
     check('a locked key', !await switchStyle({ Gio, GLib }, settings, 'prefer-dark') && log.length === 0);
@@ -52,6 +58,10 @@ async function run() {
     check('a failed write', !await switchStyle({ Gio, GLib }, settings, 'prefer-dark'));
     await wait(80);
     check('puts the Core back', coreDark === false);
+    log.length = 0;
+    check('a failed write in the same style', !await switchStyle({ Gio, GLib }, settings, 'prefer-light'));
+    await wait(80);
+    check('leaves the Core as it is', coreDark === false);
 
     // A new accent color.
     log.length = 0;

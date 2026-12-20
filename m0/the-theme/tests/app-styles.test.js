@@ -17,8 +17,9 @@ assert.ok(Math.abs(contrast('#000000', '#ffffff') - 21) < 0.01);
 // Every theme in both schemes with a light, a dark and a loud accent: the text
 // an app draws must read on what it draws it on.
 const themes = readdirSync(fileURLToPath(new URL('../../config/themes', import.meta.url))).map((f) => f.replace('.css', ''));
-for (const name of [null, ...themes]) {
-    const themeCss = name ? theme(name) : '';
+const middle = ['#777777', '#6a6a6a']; // too dark for dark text, too light for white
+for (const name of [null, ...middle, ...themes]) {
+    const themeCss = middle.includes(name) ? `:root { --theshell-panel-tint: ${name}; }` : name ? theme(name) : '';
     for (const dark of [false, true]) {
         for (const accent of ['#3584e4', '#ed5b00', '#f6d32d', '#1a1a1a']) {
             const p = appPalette({ themeCss, dark, accent });

@@ -47,6 +47,8 @@ function snapshot(dir, base = dir) {
     return out.sort().join('\n');
 }
 
+// The desktop that runs the test can have its own.
+for (const name of ['QT_QPA_PLATFORMTHEME', 'QT_STYLE_OVERRIDE']) GLib.unsetenv(name);
 const roots = [];
 function home({ qt6ct = true } = {}) {
     const root = GLib.dir_make_tmp('app-styles-XXXXXX');
@@ -184,6 +186,40 @@ const cases = {
         GLib.unlink(plugin);
         sync(paths, { gtk: false });
         check(!there(paths.qtEnv) && !there(paths.qtConf) && !stylesInPlace(paths), 'the variable is still there');
+    },
+    'GTK goes off and on again while Qt stays': () => {
+        const { paths } = home();
+        sync(paths);
+        sync(paths, { gtk: false });
+        check(!there(paths.themes.light) && there(paths.qtConf), 'the GTK folders are still there');
+        sync(paths);
+        check(there(paths.adwCss), 'GTK did not come back');
+    },
+    'Qt files of the user are kept': () => {
+        for (const [file, why] of [['qtColors', 'conf'], ['qtEnv', 'env']]) {
+            const { root, paths } = home();
+            put(paths[file], 'mine');
+            const before = snapshot(root);
+            same(findConflicts(paths, { env: noEnv }).qt, why, 'the row says so');
+            sync(paths, { gtk: false });
+            sync(paths, off);
+            same(snapshot(root), before, `${file} was touched`);
+        }
+    },
+    'a Qt install that stopped halfway can be undone': () => {
+        const { root, paths } = home();
+        const before = snapshot(root);
+        // A file where the folder has to go.
+        put(join(paths.config, 'environment.d'), '');
+        sync(paths, { gtk: false });
+        check(there(paths.qtConf) && !there(paths.qtEnv), 'it did not stop halfway');
+        GLib.unlink(join(paths.config, 'environment.d'));
+        sync(paths, { gtk: false });
+        check(there(paths.qtEnv), 'the next try does not finish it');
+        sync(paths, off);
+        // Only empty folders of the first try can stay.
+        const files = (text) => text.split('\n').filter((l) => !l.endsWith(' dir')).join('\n');
+        same(files(snapshot(root)), files(before), 'a file is left');
     },
     'a broken record harms nothing': () => {
         const { root, paths } = home();

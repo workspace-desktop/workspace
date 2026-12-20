@@ -22,6 +22,7 @@ function ask({ Gio }, method, args) {
 let turn = 0;
 // What the Core was told and the setting does not say yet.
 let told = null;
+let answer = null;
 
 /**
  * Set `color-scheme` of `settings` (org.gnome.desktop.interface) to `value`.
@@ -30,18 +31,19 @@ let told = null;
  * Gio and GLib: the quick settings file that imports this must load in node.
  */
 export async function switchStyle(gi, settings, value) {
-    const mine = ++turn;
-    const dark = value === 'prefer-dark';
     const before = settings.get_string(KEY);
     if (!settings.is_writable(KEY)) return before === value;
+    const mine = ++turn;
+    const dark = value === 'prefer-dark';
     if (dark !== (told ?? before === 'prefer-dark')) {
         told = dark;
-        await ask(gi, 'SwitchStyle', new gi.GLib.Variant('(b)', [dark]));
+        answer = ask(gi, 'SwitchStyle', new gi.GLib.Variant('(b)', [dark]));
     }
+    if (told !== null) await answer;
     if (mine !== turn) return true;
     told = null;
     if (before === value || settings.set_string(KEY, value)) return true;
-    ask(gi, 'SwitchStyle', new gi.GLib.Variant('(b)', [!dark]));
+    ask(gi, 'SwitchStyle', new gi.GLib.Variant('(b)', [before === 'prefer-dark']));
     return false;
 }
 

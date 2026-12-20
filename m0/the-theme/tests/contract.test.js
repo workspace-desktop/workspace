@@ -146,6 +146,16 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
         '.quick-settings scale trough, .settings-card scale trough > highlight, scale trough > slider { color: red; }');
     assert.deepEqual(messages(scale), []);
     assert.equal(translateTheme('.scale-fill { color: red; }').css, '.scale-fill { color: red; }');
+    for (const [from, to] of [
+        ['switch:checked .switch-thumb', 'switch:checked slider'],
+        ['.x switch > .switch-thumb:hover', '.x switch > slider:hover'],
+        ['scale .scale-thumb:hover', 'scale trough > slider:hover'],
+        ['scale:not(:disabled) > .scale-fill', 'scale:not(:disabled) > trough > highlight'],
+        ['switch .scale-thumb', 'switch .scale-thumb'],
+        ['.toast:not(.theshell-menu:not(:hover))', '.toast:not(.theshell-menu:not(:hover))'],
+    ]) assert.equal(translateTheme(`${from} { color: red; }`).css.replace(' > contents', ''), `${to} { color: red; }`);
+    const quoted = '.x { font-family: "var(--theshell-accent)"; }';
+    assert.equal(translateTheme(quoted).css, quoted);
 }
 {
     // the shipped themes stay inside the contract

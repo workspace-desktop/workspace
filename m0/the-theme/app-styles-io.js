@@ -76,23 +76,33 @@ function write(path, text) {
     return made;
 }
 
+// A file that stays behind stops the removal, so the record stays and the next try finds it.
+function unlink(path) {
+    if (GLib.unlink(path) !== 0 && exists(path)) throw new Error(`could not remove ${path}`);
+}
+
 // Removes a file of ours, unless somebody changed it since.
 function unwrite(path, text) {
     if (read(path) !== text) return false;
-    GLib.unlink(path);
+    unlink(path);
     return true;
 }
 
 function saveRecord(paths, record) {
+    // Deepest first. rmdir refuses a folder that something else uses by now.
+    record.made = (record.made ?? []).sort((a, b) => b.length - a.length)
+        .filter((dir) => GLib.rmdir(dir) !== 0 && exists(dir));
     if (record.gtk || record.qt) {
-        record.made = [...new Set([...(record.made ?? []), ...write(paths.record, JSON.stringify(record))])];
+        record.made = [...new Set([...record.made, ...write(paths.record, JSON.stringify(record))])];
         write(paths.record, JSON.stringify(record));
         return;
     }
     GLib.unlink(paths.record);
-    // Deepest first. rmdir refuses a folder that something else uses by now.
-    for (const dir of (record.made ?? []).sort((a, b) => b.length - a.length)) GLib.rmdir(dir);
+    for (const dir of record.made) GLib.rmdir(dir);
 }
+
+// What Workspace wrote into qt6ct.conf, and what it was about to write.
+const qtConfs = (record) => [record.qt?.conf, record.qt?.before].filter((text) => typeof text === 'string');
 
 const oursGtkTheme = (name) => name === 'Workspace' || name === 'Workspace-dark';
 
@@ -127,7 +137,9 @@ export function findConflicts(paths = stylePaths(), { gtkTheme = null, env = GLi
     if ((ownPlatform && !['xdgdesktopportal', 'qt6ct'].includes(ownPlatform)) || env('QT_STYLE_OVERRIDE') || inEnvFiles()) found.qt = 'env';
     else if (plugin('styles', 'libkvantum.so') && exists(paths.kvantum)) found.qt = 'kvantum';
     else if (!plugin('platformthemes', 'libqt6ct.so')) found.qt = 'missing';
-    else if (exists(paths.qtConf) && read(paths.qtConf) !== record.qt?.conf) found.qt = 'conf';
+    else if (exists(paths.qtConf) && !qtConfs(record).includes(read(paths.qtConf))) found.qt = 'conf';
+    else if (exists(paths.qtColors) && !record.qt) found.qt = 'conf';
+    else if (exists(paths.qtEnv) && read(paths.qtEnv) !== qtEnvText) found.qt = 'env';
     return found;
 }
 
@@ -189,7 +201,7 @@ function removeGtk(paths, record, settings) {
     }
     const own = Object.values(paths.themes).map((d) => `${d}/`);
     for (const path of record.gtk.files ?? []) {
-        if (typeof path === 'string' && own.some((d) => path.startsWith(d)) && !path.includes('/../')) GLib.unlink(path);
+        if (typeof path === 'string' && own.some((d) => path.startsWith(d)) && !path.includes('/../')) unlink(path);
     }
     delete record.gtk;
     saveRecord(paths, record);
@@ -209,11 +221,13 @@ function applyQt(paths, record, palette, settings) {
         font: fontOf(settings, 'font-name'), fixed: fontOf(settings, 'monospace-font-name'),
         icons: settings?.get_string('icon-theme') ?? '',
     });
-    const made = write(paths.qtColors, qtColors(palette));
-    // The record names the text of the file, so a stop between the two leaves
-    // a file that counts as the user's. That only ever keeps too much.
+    // The record goes first, with the old text and the new one: a stop halfway
+    // can then still be undone.
+    record.qt = { conf, before: record.qt?.conf };
+    saveRecord(paths, record);
+    const made = [];
+    made.push(...write(paths.qtColors, qtColors(palette)), ...write(paths.qtConf, conf), ...write(paths.qtEnv, qtEnvText));
     record.qt = { conf };
-    made.push(...write(paths.qtConf, conf), ...write(paths.qtEnv, qtEnvText));
     record.made.push(...made);
     saveRecord(paths, record);
 }
@@ -221,8 +235,8 @@ function applyQt(paths, record, palette, settings) {
 function removeQt(paths, record) {
     if (!record.qt) return;
     unwrite(paths.qtEnv, qtEnvText);
-    if (typeof record.qt.conf === 'string') unwrite(paths.qtConf, record.qt.conf);
-    GLib.unlink(paths.qtColors);
+    for (const text of qtConfs(record)) unwrite(paths.qtConf, text);
+    unlink(paths.qtColors);
     delete record.qt;
     saveRecord(paths, record);
 }

@@ -184,7 +184,8 @@ const tokenColor = (token) => token.replace(/-/g, '_');
 // `var(--theshell-x)` becomes the named color `@theshell_x`. A `var()` with a
 // fallback is left alone: named colors have no fallback form.
 function translateVars(text) {
-    return text.replace(/var\(\s*--(theshell-[a-z0-9-]+)\s*\)/g, (_m, token) => `@${tokenColor(token)}`);
+    return text.replace(/"[^"\n]*"|'[^'\n]*'|var\(\s*--(theshell-[a-z0-9-]+)\s*\)/g,
+        (m, token) => (token ? `@${tokenColor(token)}` : m));
 }
 
 // The compounds of one selector, split at combinators.
@@ -199,14 +200,20 @@ function parseCompound(text) {
     const widget = /^(\*|[a-zA-Z][\w-]*)/.exec(text)?.[1] ?? null;
     // `:not(...)` holds a selector of its own. Its insides are not checked here,
     // and a class named only there is not a class of this compound.
-    const bare = text.replace(/\([^()]*\)/g, '()');
+    let bare = text;
+    for (let outer = ''; outer !== bare;) {
+        outer = bare;
+        bare = bare.replace(/\([^()]*\)/g, '');
+    }
     const classes = [...bare.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
     const states = [...bare.matchAll(/::?([a-zA-Z][\w-]*)/g)].map((m) => m[1]);
     return { widget, classes, states, hasId: /#[\w-]/.test(bare), hasAttr: bare.includes('[') };
 }
 
-// These parts sit below the scale and have no widget to carry a class.
-const SCALE_PARTS = { track: 'trough', fill: 'trough > highlight', thumb: 'trough > slider' };
+// These parts sit below the switch or the scale and have no widget to carry a class.
+const PARTS = { 'switch-thumb': 'slider', 'scale-track': 'trough', 'scale-fill': 'trough > highlight', 'scale-thumb': 'trough > slider' };
+const STATE = '(?:[.:][\\w-]+(?:\\([^()]*\\))?)*';
+const PART = new RegExp(`((?:^|[\\s>])(switch|scale)${STATE}(?:\\s*>\\s*|\\s+))\\.(\\2-(?:thumb|track|fill))(?=${STATE}\\s*$)`);
 
 function translateSelector(raw, warn) {
     const selector = stripComments(raw).trim();
@@ -229,10 +236,7 @@ function translateSelector(raw, warn) {
     if (subject && !subject.widget && subject.classes.some((c) => POPOVER_CLASSES.includes(c))) {
         return raw.replace(/\s*$/, (tail) => ` > contents${tail}`);
     }
-    if (/(?:^|\s|>)switch\s+\.switch-thumb\s*$/.test(raw))
-        return raw.replace(/\.switch-thumb(\s*)$/, 'slider$1');
-    return raw.replace(/((?:^|\s|>)scale\s+)\.scale-(track|fill|thumb)(?=\s*$)/,
-        (_, prefix, part) => prefix + SCALE_PARTS[part]);
+    return raw.replace(PART, (whole, prefix, _widget, part) => (PARTS[part] ? prefix + PARTS[part] : whole));
 }
 
 function checkDeclarations(body, warn) {
