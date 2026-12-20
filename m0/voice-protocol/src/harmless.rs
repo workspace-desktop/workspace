@@ -299,7 +299,7 @@ pub fn secret(s: &str) -> bool {
     s.split(' ').any(|w| {
         is(
             w,
-            "tan mtan tans puk pin bic swift iban blz bankleitzahl kontonummer kennwort passwort \
+            "tan mtan tans puk pin bic swift iban blz bankleitzahl kontonummer kennwort password passwort \
              passphrase prüfziffer prüfnummer kartenprüfnummer geheimzahl seed mnemonic cvv cvc otp",
         )
     }) || s.split(' ').any(code) && !plain.iter().any(|p| s.contains(p))
@@ -866,7 +866,6 @@ pub fn writes_mail(label: &str) -> bool {
 mod tests {
     use super::*;
 
-    // Finding 8 of the third check, and what it tried besides.
     const ASKS: &str =
         "Buy now|Pay £20|Pay by card|Place order|Send|Reply all|Delete|Jetzt kaufen|\
         Zahlungspflichtig bestellen|Absenden|Löschen|Überweisen|Book now|Submit|Comprar ahora|\
@@ -880,6 +879,14 @@ mod tests {
         Apply now|Clear all|Proceed|Checkout|Forward|Weiterleiten|Follow|Sign in with Google|\
         Log out|Vertrag abschließen|Verkaufen|Trade|Publish|Loeschen|B u y|Вuy now|Купить|\
         B\u{200b}uy|PAY NOW|Pay\u{a0}now|Delete…|🛒 Buy";
+
+    #[test]
+    fn a_password_field_is_secret() {
+        for name in ["password", "new password", "passwort", "passcode", "pin"] {
+            assert!(secret(name), "{name}");
+        }
+        assert!(!secret("postcode"));
+    }
 
     #[test]
     fn weighty_labels_ask_however_they_are_written() {
@@ -929,8 +936,6 @@ mod tests {
         }
     }
 
-    // The third check, finding 4, and the fourth check, findings 2 and 3:
-    // what a field holds.
     #[test]
     fn what_a_field_holds() {
         let n = |s: &str| {
@@ -954,7 +959,6 @@ mod tests {
             ("481516", "enter code"),
             ("4815", "pin"),
             ("481", "2fa code"),
-            // The fifth check, findings 4 and 5.
             ("481516", "verifizierungscode"),
             ("481516", "authentifizierungscode"),
             ("481516", "freigabecode"),

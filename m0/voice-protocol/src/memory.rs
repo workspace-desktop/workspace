@@ -23,14 +23,16 @@ pub const MAX_FACT_BYTES: usize = 300;
 const MAX_FILE: usize = 512 * 1024;
 /// How many facts can go along with a request.
 pub const MAX_KNOWN: usize = 5;
-/// A longer pause starts a new conversation.
+/// A longer pause starts a new conversation. Seconds, like every time in this
+/// file except `cleared` and what [`clock`] returns.
 pub const PAUSE: u64 = 10 * 60;
 const DAY: u64 = 24 * 60 * 60;
 
 /// JavaScript reads the file too, and has no larger whole numbers.
 const MAX_NUMBER: u64 = 1 << 53;
 
-/// Milliseconds since 1970.
+/// Milliseconds since 1970, only for [`Memory::clear`], [`Memory::cleared_since`],
+/// [`Memory::taken`] and [`Memory::give_back`]. A `now` is in seconds.
 pub fn clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -865,7 +867,7 @@ impl Store {
         Ok(memory)
     }
 
-    /// Remove requests and a damaged copy that are too old.
+    /// Remove requests and a damaged copy that are too old. `now` is in seconds.
     pub fn prune(&self, now: u64, days: u16) -> io::Result<()> {
         let damaged = self.damaged();
         if let Ok(copy) = fs::symlink_metadata(&damaged) {

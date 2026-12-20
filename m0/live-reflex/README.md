@@ -22,9 +22,10 @@ cannot equip a missing bucket.
   superseded replies. Stop on model errors. Start the next request on the
   newest picture and discard pending replies when replacing the plan.
 * On every new picture call `play.decide(&frame, now_ns, sight)`. It
-  releases input on unknown scenes, late evidence or a pixel hazard.
+  releases input on late evidence or a pixel hazard, and on an unknown scene
+  unless a confirmed tree is in reach.
   A picture expires at 120 ms and a model observation at 350 ms.
-  Each hold lasts at most 100 ms. Keep the task deadline and cancellation
+  Each hold lasts at most 180 ms. Keep the task deadline and cancellation
   checks in the caller. A refresh requests one new plan on an unknown
   scene. The caller can keep using recognized scenes until it swaps plans.
 * Use `model::point` on a slower worker for a named object, such as a trunk
