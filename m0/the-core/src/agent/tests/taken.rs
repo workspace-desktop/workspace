@@ -1,0 +1,583 @@
+//! An app, a real worker and a whole desktop: the user takes windows out,
+//! works in them, puts them back, and works inside the hidden screen.
+use super::*;
+use crate::agent::user::{Act, Keys};
+use smithay::{
+    backend::input::KeyState::{Pressed, Released},
+    desktop::Window,
+    input::pointer::{ButtonEvent, MotionEvent},
+    utils::{IsAlive, SERIAL_COUNTER},
+};
+
+struct Desktop {
+    events: calloop::EventLoop<'static, crate::CalloopData>,
+    data: crate::CalloopData,
+    manager: Arc<Manager>,
+}
+
+impl Desktop {
+    fn new() -> Self {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let display_handle = display.handle();
+        let mut state = TheCore::new(&mut events, display);
+        state.intro = crate::intro::IntroClock::new(Default::default(), true, Instant::now());
+        crate::screenfit::desk::plug_dp3(&mut state, "DP-3");
+        plug(
+            &mut state,
+            "DP-1",
+            DP1_ID,
+            (1920, 1080),
+            Transform::_90,
+            Scale::Integer(1),
+            (0, 800),
+        );
+        let manager = state.shared.agents.clone();
+        Self {
+            events,
+            data: crate::CalloopData {
+                state,
+                display_handle,
+            },
+            manager,
+        }
+    }
+
+    /// One frame of the desktop and of the app.
+    fn turn(&mut self, client: &mut Client) {
+        self.events
+            .dispatch(Duration::from_millis(2), &mut self.data)
+            .unwrap();
+        let state = &mut self.data.state;
+        state.space.refresh();
+        let output = state.space.outputs().next().unwrap().clone();
+        for window in state.space.elements() {
+            window.send_frame(&output, state.start_time.elapsed(), None, |_, _| {
+                Some(output.clone())
+            });
+        }
+        self.data.display_handle.flush_clients().unwrap();
+        client.turn();
+    }
+
+    fn until(&mut self, client: &mut Client, what: &str, done: impl Fn(&Self, &Client) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(self, client) {
+            assert!(
+                Instant::now() < end,
+                "waited for {what}: {:?} {:?} {:?}",
+                client.app.at,
+                client.app.keys,
+                client.app.buttons
+            );
+            self.turn(client);
+        }
+    }
+
+    fn settle(&mut self, client: &mut Client) {
+        let end = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < end {
+            self.turn(client);
+        }
+    }
+
+    fn windows(&self) -> Vec<Window> {
+        let mut all: Vec<_> = self.data.state.space.elements().cloned().collect();
+        for workspace in &self.data.state.workspaces {
+            all.extend(workspace.stashed.iter().map(|(w, _)| w.clone()));
+        }
+        all.retain(|w| w.alive() && w.geometry().size.w > 0);
+        all
+    }
+
+    fn size(&self) -> Option<(i32, i32)> {
+        let size = self.windows().first()?.geometry().size;
+        Some((size.w, size.h))
+    }
+
+    fn take(&mut self, client: &mut Client, id: &str, output: &str, workspace: usize) -> Window {
+        let before = self.windows().len();
+        let state = &mut self.data.state;
+        assert!(state.take_agent_window(id, None, output.into(), workspace));
+        self.until(client, "the window on the desktop", |d, _| {
+            d.windows().len() > before && !d.data.state.has_pending_taken()
+        });
+        self.windows().pop().unwrap()
+    }
+
+    fn seen(&mut self, client: &mut Client, id: &str) -> usize {
+        self.manager.look(id);
+        self.until(client, "the list of windows", |d, _| {
+            d.manager.seen(id).is_some()
+        });
+        self.manager.seen(id).unwrap().len()
+    }
+
+    fn pointer(&mut self, at: (f64, f64)) {
+        let state = &mut self.data.state;
+        let pointer = state.seat.get_pointer().unwrap();
+        let under = state.pointer_surface_under(at.into());
+        let event = MotionEvent {
+            location: at.into(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 1,
+        };
+        pointer.motion(state, under, &event);
+        pointer.frame(state);
+    }
+
+    fn button(&mut self, down: bool) {
+        use smithay::backend::input::ButtonState;
+        let state = &mut self.data.state;
+        let pointer = state.seat.get_pointer().unwrap();
+        let event = ButtonEvent {
+            button: 0x110,
+            state: if down {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            },
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 1,
+        };
+        pointer.button(state, &event);
+        pointer.frame(state);
+        // A menu may only open in answer to input the desktop delivered.
+        state.note_input_delivered(event.serial, pointer.current_focus());
+    }
+
+    fn key(&mut self, code: u32) {
+        for state in [Pressed, Released] {
+            let key = ("kbd".to_string(), code);
+            self.data.state.route_keyboard_key(key, state, 0);
+        }
+    }
+}
+
+struct Client {
+    conn: Connection,
+    queue: wayland_client::EventQueue<App>,
+    app: App,
+    surface: WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    top: XdgToplevel,
+}
+
+impl Client {
+    fn map(path: &str, size: (i32, i32), color: u32) -> Self {
+        let (conn, mut queue, mut app) = shm_client(path);
+        let q = queue.handle();
+        let seat = app.seat.clone().unwrap();
+        seat.get_keyboard(&q, ());
+        seat.get_pointer(&q, ());
+        app.devices.as_ref().unwrap().get_data_device(&seat, &q, ());
+        let (surface, xdg, top) = app.create(&q, false);
+        top.set_app_id("org.example.Editor".into());
+        top.set_title("Notes".into());
+        queue.roundtrip(&mut app).unwrap();
+        app.paint(&q, &surface, size.0, size.1, color);
+        queue.roundtrip(&mut app).unwrap();
+        queue.roundtrip(&mut app).unwrap();
+        Self {
+            conn,
+            queue,
+            app,
+            surface,
+            xdg,
+            top,
+        }
+    }
+
+    /// Never waits for the worker, which may wait for the desktop in turn.
+    fn turn(&mut self) {
+        self.queue.dispatch_pending(&mut self.app).unwrap();
+        self.queue.flush().unwrap();
+        if let Some(guard) = self.queue.prepare_read() {
+            let mut fds = [PollFd::new(&self.conn, PollFlags::IN)];
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            };
+            if poll(&mut fds, Some(&wait)).unwrap() > 0 {
+                guard.read().unwrap();
+            }
+        }
+        self.queue.dispatch_pending(&mut self.app).unwrap();
+    }
+
+    fn paint(&self, size: (i32, i32), color: u32) {
+        let q = self.queue.handle();
+        self.app.paint(&q, &self.surface, size.0, size.1, color);
+    }
+
+    fn positioner(&self) -> xdg_positioner::XdgPositioner {
+        let q = self.queue.handle();
+        let pos = self.app.shell.as_ref().unwrap().create_positioner(&q, ());
+        pos.set_size(64, 48);
+        pos.set_anchor_rect(10, 20, 1, 1);
+        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        pos
+    }
+
+    /// A menu that asks for the keyboard, as toolkits open them.
+    fn menu(&self) -> (WlSurface, xdg_surface::XdgSurface, xdg_popup::XdgPopup) {
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.shell.as_ref().unwrap();
+        let xdg = shell.get_xdg_surface(&surface, &q, ());
+        let popup = xdg.get_popup(Some(&self.xdg), &self.positioner(), &q, ());
+        popup.grab(self.app.seat.as_ref().unwrap(), 1);
+        surface.commit();
+        (surface, xdg, popup)
+    }
+}
+
+/// A desktop with one app in one hidden screen.
+fn scene() -> (Desktop, String, Client) {
+    let desktop = Desktop::new();
+    let (id, path) = start(&desktop.manager);
+    let client = Client::map(&path, (400, 300), 0xff3366ff);
+    (desktop, id, client)
+}
+
+fn list(manager: &Arc<Manager>, id: &str) -> serde_json::Value {
+    serde_json::from_slice(&call(manager, "windows", id, "").unwrap()).unwrap()
+}
+
+fn typed(manager: &Arc<Manager>, id: &str, window: &serde_json::Value) -> Result<(), &'static str> {
+    let (_caller, job) = input_request(
+        manager,
+        id,
+        window["handle"].as_str().unwrap(),
+        window["revision"].as_u64().unwrap_or(1),
+        input::Gesture::Key("Enter".into()),
+        false,
+    )
+    .unwrap();
+    deliver(manager, id, job).map(|_| ())
+}
+
+#[test]
+fn round_trip() {
+    if !isolated("taken::round_trip") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    let manager = desk.manager.clone();
+    assert_eq!(desk.seen(&mut client, &id), 1);
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    assert_eq!(desk.size(), Some((400, 300)));
+    let state = &desk.data.state;
+    assert_eq!(
+        crate::overview::window_metadata(&window),
+        ("Notes".into(), "org.example.Editor".into())
+    );
+    assert_eq!(state.output_name_for_window(&window), "DP-3");
+    // Force close and the memory page must find the app, never the worker.
+    assert_eq!(state.client_pid_of(&window), std::process::id());
+    assert_eq!(desk.seen(&mut client, &id), 0);
+
+    // The agent can see that it is gone, and nothing more.
+    let windows = list(&manager, &id);
+    assert_eq!(windows[0]["taken"], true);
+    let handle = windows[0]["handle"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call(&manager, "screenshot", &id, &handle),
+        Err("InvalidWindow")
+    );
+
+    // The new window has the keyboard. Its keys arrive once each.
+    desk.settle(&mut client);
+    client.app.keys.clear();
+    desk.key(38);
+    desk.until(&mut client, "the key", |_, c| c.app.keys.len() >= 2);
+    assert_eq!(client.app.keys, [(30, true), (30, false)]);
+    assert_eq!(typed(&manager, &id, &windows[0]), Err("UserInControl"));
+
+    let at = desk.data.state.space.element_location(&window).unwrap();
+    desk.pointer((f64::from(at.x) + 50.0, f64::from(at.y) + 40.0));
+    desk.pointer((f64::from(at.x) + 60.0, f64::from(at.y) + 45.0));
+    desk.button(true);
+    desk.button(false);
+    desk.until(&mut client, "the click", |_, c| c.app.buttons.len() >= 2);
+    assert_eq!(client.app.buttons, [(0x110, true), (0x110, false)]);
+    assert_eq!(client.app.at, Some((60.0, 45.0)));
+
+    // The desktop takes over a drag, so the app never hears the release. The
+    // next click must work all the same.
+    client.app.buttons.clear();
+    desk.button(true);
+    desk.until(&mut client, "the press", |_, c| !c.app.buttons.is_empty());
+    let pointer = desk.data.state.seat.get_pointer().unwrap();
+    pointer.unset_grab(&mut desk.data.state, SERIAL_COUNTER.next_serial(), 1);
+    desk.pointer((f64::from(at.x) - 60.0, f64::from(at.y) - 45.0));
+    desk.button(false);
+    desk.settle(&mut client);
+    assert_eq!(client.app.buttons, [(0x110, true)]);
+    desk.pointer((f64::from(at.x) + 50.0, f64::from(at.y) + 40.0));
+    desk.button(true);
+    desk.button(false);
+    desk.until(&mut client, "the next click", |_, c| {
+        c.app.buttons.len() >= 3
+    });
+    assert_eq!(
+        client.app.buttons,
+        [(0x110, true), (0x110, true), (0x110, false)]
+    );
+
+    // A size the desktop picks reaches the app, and its new picture comes back.
+    let top = window.toplevel().unwrap().clone();
+    top.with_pending_state(|s| s.size = Some((520, 410).into()));
+    top.send_configure();
+    desk.until(&mut client, "the size", |_, c| {
+        c.app.size == Some((520, 410).into())
+    });
+    client.paint((520, 410), 0xff00ff00);
+    desk.until(&mut client, "the new picture", |d, _| {
+        d.size() == Some((520, 410))
+    });
+
+    // The lock stops agents, not the user's window.
+    manager.set_lock(true);
+    desk.settle(&mut client);
+    client.paint((300, 200), 0xffff0000);
+    desk.until(&mut client, "a picture while locked", |d, _| {
+        d.size() == Some((300, 200))
+    });
+    assert_eq!(call(&manager, "windows", &id, ""), Err("Locked"));
+    manager.set_lock(false);
+
+    // Close asks the app.
+    top.send_close();
+    desk.until(&mut client, "the request to close", |_, c| {
+        c.app.closes == 1
+    });
+
+    manager.put_back(&id, 1);
+    desk.until(&mut client, "the window to leave", |d, _| {
+        d.windows().is_empty()
+    });
+    assert_eq!(desk.seen(&mut client, &id), 1);
+    let windows = list(&manager, &id);
+    assert!(windows[0]["taken"].is_null());
+    let end = Instant::now() + Duration::from_secs(5);
+    while typed(&manager, &id, &list(&manager, &id)[0]).is_err() {
+        assert!(Instant::now() < end, "the agent never got the window back");
+        desk.turn(&mut client);
+    }
+    call(&manager, "stop", &id, "").unwrap();
+}
+
+#[test]
+fn placement() {
+    if !isolated("taken::placement") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    let q = client.queue.handle();
+    let (second, _xdg, _top) = client.app.create(&q, false);
+    desk.settle(&mut client);
+    client.app.paint(&q, &second, 200, 100, 0xff00ff00);
+    desk.settle(&mut client);
+    let window = desk.take(&mut client, &id, "DP-1", 0);
+    assert_eq!(desk.size(), Some((200, 100)));
+    assert_eq!(desk.data.state.output_name_for_window(&window), "DP-1");
+    let target = desk.data.state.workspaces.len() - 1;
+    let stable = desk.data.state.workspaces[target].stable_id;
+    assert_ne!(target, desk.data.state.active_workspace);
+    let window = desk.take(&mut client, &id, "DP-3", target);
+    let state = &desk.data.state;
+    let at = state.workspace_of(&window).unwrap();
+    assert_eq!(state.workspaces[at].stable_id, stable);
+    call(&desk.manager, "stop", &id, "").unwrap();
+}
+
+#[test]
+fn outlives() {
+    if !isolated("taken::outlives") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    let manager = desk.manager.clone();
+    let (sub, _xdg, sub_top) = client.app.create(&client.queue.handle(), false);
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    call(&manager, "stop", &id, "").unwrap();
+    // The agent has no run any more. The user still has the window.
+    assert_eq!(call(&manager, "windows", &id, ""), Err("UnknownRun"));
+    assert!(manager.screens().is_empty());
+    assert_eq!(call(&manager, "list", "", "").unwrap(), b"");
+    client.paint((350, 250), 0xff00ff00);
+    desk.until(&mut client, "a picture after the stop", |d, _| {
+        d.size() == Some((350, 250))
+    });
+    assert!(window.alive());
+    // Its place is free for the next agent at once.
+    let (next, _) = start(&manager);
+    call(&manager, "stop", &next, "").unwrap();
+
+    sub_top.destroy();
+    sub.destroy();
+    client.top.destroy();
+    client.xdg.destroy();
+    client.surface.destroy();
+    desk.until(&mut client, "the window to close", |d, _| {
+        d.windows().is_empty()
+    });
+    drop(client);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !manager.slot.lock().unwrap().runs.is_empty() {
+        assert!(Instant::now() < end, "the run stayed behind");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn menus() {
+    if !isolated("taken::menus") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    // On the hidden screen a menu stays open, so that an agent can use it.
+    let (surface, xdg, popup) = client.menu();
+    desk.until(&mut client, "the menu's place", |_, c| c.app.menu.is_some());
+    assert_eq!(client.app.menu.take(), Some((10, 20, 64, 48)));
+    let q = client.queue.handle();
+    client.app.paint(&q, &surface, 64, 48, 0xffffffff);
+    desk.settle(&mut client);
+    assert_eq!(client.app.dismissed, 0);
+    popup.destroy();
+    xdg.destroy();
+    surface.destroy();
+
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    desk.settle(&mut client);
+    let at = desk.data.state.space.element_location(&window).unwrap();
+    desk.pointer((f64::from(at.x) + 50.0, f64::from(at.y) + 100.0));
+    desk.button(true);
+    desk.button(false);
+    desk.until(&mut client, "the click", |_, c| c.app.buttons.len() >= 2);
+    let (surface, _xdg, _popup) = client.menu();
+    desk.until(&mut client, "the menu's place", |_, c| c.app.menu.is_some());
+    assert_eq!(client.app.menu.take(), Some((10, 20, 64, 48)));
+    client.app.paint(&q, &surface, 64, 48, 0xffffffff);
+    desk.until(&mut client, "the menu on the desktop", |_, _| {
+        smithay::desktop::PopupManager::popups_for_surface(window.toplevel().unwrap().wl_surface())
+            .any(|(p, _)| p.geometry().size == (64, 48).into())
+    });
+    // Clicks inside it count from its own corner.
+    desk.pointer((f64::from(at.x) + 12.0, f64::from(at.y) + 23.0));
+    desk.pointer((f64::from(at.x) + 15.0, f64::from(at.y) + 27.0));
+    desk.until(&mut client, "motion in the menu", |_, c| {
+        c.app.at == Some((5.0, 7.0))
+    });
+    assert_eq!(client.app.dismissed, 0);
+    desk.data.state.dismiss_popup_grab();
+    desk.until(&mut client, "the menu to close", |_, c| {
+        c.app.dismissed == 1
+    });
+    call(&desk.manager, "stop", &id, "").unwrap();
+}
+
+#[test]
+fn inside() {
+    if !isolated("taken::inside") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    let manager = desk.manager.clone();
+    let windows = list(&manager, &id);
+    let keys = || Keys {
+        repeat: (30, 400),
+        ..Default::default()
+    };
+    manager.take(&id, keys()).unwrap();
+    assert_eq!(manager.take(&id, keys()), Err("Busy"));
+    assert_eq!(typed(&manager, &id, &windows[0]), Err("UserInControl"));
+    assert_eq!(call(&manager, "screenshot", &id, ""), Err("UserInControl"));
+    let corner = ((1920 - 400) / 2, (1080 - 300) / 2);
+    for (x, y) in [(30.0, 40.0), (70.0, 80.0)] {
+        assert!(manager.user_act(&Act::Move {
+            x: f64::from(corner.0) + x,
+            y: f64::from(corner.1) + y,
+            dx: 1.0,
+            dy: 1.0,
+        }));
+    }
+    for down in [true, false] {
+        manager.user_act(&Act::Press {
+            button: 0x111,
+            down,
+        });
+        manager.user_act(&Act::Key { code: 38, down });
+    }
+    // Held when control ends, so the app must still see the release.
+    manager.user_act(&Act::Key {
+        code: 39,
+        down: true,
+    });
+    desk.until(&mut client, "the keys", |_, c| c.app.keys.len() >= 3);
+    assert_eq!(client.app.at, Some((70.0, 80.0)));
+    assert_eq!(client.app.buttons, [(0x111, true), (0x111, false)]);
+    manager.give();
+    desk.until(&mut client, "the release", |_, c| c.app.keys.len() >= 4);
+    assert_eq!(
+        client.app.keys,
+        [(30, true), (30, false), (31, true), (31, false)]
+    );
+    assert!(!manager.user_act(&Act::Look));
+    let revision = list(&manager, &id);
+    typed(&manager, &id, &revision[0]).unwrap();
+
+    // The lock takes it away from the user as well, and so does a locked session.
+    manager.take(&id, keys()).unwrap();
+    manager.set_lock(true);
+    assert_eq!(manager.taken(), None);
+    assert_eq!(manager.take(&id, keys()), Err("Locked"));
+    manager.set_lock(false);
+    manager.take(&id, keys()).unwrap();
+    manager.suspend(Suspension::LOCK, true);
+    assert_eq!(manager.taken(), None);
+    manager.suspend(Suspension::LOCK, false);
+    call(&manager, "stop", &id, "").unwrap();
+}
+
+#[test]
+fn from_watch() {
+    if !isolated("taken::from_watch") {
+        return;
+    }
+    let (mut desk, id, mut client) = scene();
+    let manager = desk.manager.clone();
+    desk.data.state.agent_open(&id, "DP-3").unwrap();
+    // Watching alone sends nothing.
+    desk.key(39);
+    desk.settle(&mut client);
+    assert!(client.app.keys.is_empty());
+    desk.data.state.agent_take();
+    assert!(desk.data.state.agent_controlled());
+    assert_eq!(manager.taken(), Some(id.clone()));
+    // Escape belongs to the app now. Super is the way back.
+    desk.key(9);
+    desk.key(38);
+    desk.until(&mut client, "the keys", |_, c| c.app.keys.len() >= 4);
+    assert_eq!(
+        client.app.keys,
+        [(1, true), (1, false), (30, true), (30, false)]
+    );
+    assert!(desk.data.state.agent_watch.is_some());
+    desk.key(133);
+    assert!(!desk.data.state.agent_controlled());
+    assert_eq!(manager.taken(), None);
+    assert!(desk.data.state.agent_watch.is_some());
+    desk.key(38);
+    desk.settle(&mut client);
+    assert_eq!(client.app.keys.len(), 4);
+
+    // The button that brings the window out closes Watch.
+    desk.data.state.agent_bring();
+    desk.until(&mut client, "the window", |d, _| {
+        !d.windows().is_empty() && d.data.state.agent_watch.is_none()
+    });
+    call(&manager, "stop", &id, "").unwrap();
+}
