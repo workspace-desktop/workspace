@@ -230,8 +230,7 @@ impl Memory {
     /// Whether the user deleted everything after this time. What they said
     /// before must not come back, however late its answer is.
     pub fn cleared_since(&self, then: u64, clock: u64) -> bool {
-        // Whole seconds: nobody asks, says "forget everything" and confirms it
-        // within one. A time in the future is from a wrong clock.
+        // A time in the future is from a wrong clock.
         then < self.cleared && self.cleared <= clock
     }
 
