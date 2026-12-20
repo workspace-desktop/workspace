@@ -91,5 +91,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": "/* Eleven: rounded corners on a dark, see-through taskbar. */\n@define-color theshell_surface_tint #1c1c1c;\n@define-color theshell_panel_tint #242424;\n.bar-surface { color: #ffffff; }\n.taskbar-item { border-radius: 6px; }\n.theshell-menu > contents { border-radius: 10px; }\n"
+  "theme_css": "/* Eleven: rounded corners on a dark, see-through taskbar. */\n:root { --theshell-surface-tint: #1c1c1c; }\n:root { --theshell-panel-tint: #242424; }\n.bar-surface { color: #ffffff; }\n.taskbar-item { border-radius: 6px; }\n.theshell-menu { border-radius: 10px; }\n"
 }
