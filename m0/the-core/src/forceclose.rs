@@ -172,11 +172,8 @@ impl TheCore {
 
     /// A press while the mode is on. True keeps it on.
     pub(crate) fn force_close_press(&mut self, left: bool, pos: Point<f64, Logical>) -> bool {
-        if self
-            .force_close
-            .since
-            .is_some_and(|at| at.elapsed() < SETTLE)
-        {
+        let since = self.force_close.since;
+        if left && since.is_some_and(|at| at.elapsed() < SETTLE) {
             return true;
         }
         let target = self

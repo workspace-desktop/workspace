@@ -289,12 +289,13 @@ impl TheCore {
             }
         }
         let target = return_rect(away, screen, self.maximize_area_for(name));
+        let floats = crate::layout::window_state(window)
+            .is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating));
+        // A tile takes its size from the layout of its screen; everything else
+        // gets its old size back.
+        let tile = !floats && fill.is_none() && away.snap.is_none();
         if let Some(t) = window.toplevel() {
-            let floats = crate::layout::window_state(window)
-                .is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating));
-            // A tile takes its size from the layout of its screen; everything else
-            // gets its old size back.
-            if floats || fill.is_some() || away.snap.is_some() {
+            if !tile {
                 t.with_pending_state(|st| st.size = Some(target.size));
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
@@ -322,6 +323,20 @@ impl TheCore {
             self.polish.forget(id);
             // It sits on its screen now; reconcile files it there on the arrange.
             self.reconcile_exempt.remove(&id);
+            // Reconcile goes by the centre. A window that is still as large as the
+            // other screen can have it there, and would be taken back.
+            let on = self.output_under_window(window);
+            if on.is_some_and(|o| o != name)
+                && self.hand_window_to_output_as(window, name, None)
+                && !tile
+            {
+                // The layout chose a place and size for a newcomer.
+                if let Some(t) = window.toplevel() {
+                    t.with_pending_state(|st| st.size = Some(target.size));
+                    t.send_pending_configure();
+                }
+                self.space.map_element(window.clone(), target.loc, false);
+            }
         }
         tracing::info!(output = %name, ?target, "window returned to its screen");
         true

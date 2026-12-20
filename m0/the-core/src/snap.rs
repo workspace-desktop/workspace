@@ -1329,6 +1329,13 @@ impl TheCore {
             }
             order.get_or_insert_with(|| self.space.elements().cloned().collect());
             self.snap_place(&window, want, area, None, false);
+            // The same cell with another gap is still the one the user resized.
+            if rec.resized && want == rec.rect {
+                if let Some(now) = record(&window) {
+                    let resized = true;
+                    set_record(&window, Some(SnapRecord { resized, ..now }));
+                }
+            }
             moved = true;
         }
         // `map_element` puts the window it maps on top of the stack, whatever

@@ -65,10 +65,13 @@ struct Pending {
 
 /// The launches of the last minute, and whether they showed a window.
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
-/// The clients that opened a window last. The shell's own programs tell about a
-/// launch over D-Bus, so a quick app can show its window before that.
-static RECENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The clients that opened a window last, and when the X11 one did. The shell's
+/// own programs tell about a launch over D-Bus, so a quick app can show its window
+/// before that.
+static RECENT: Mutex<Vec<(u32, Option<Instant>)>> = Mutex::new(Vec::new());
 const MAX_RECENT: usize = 8;
+/// How long before that an X11 window may have come to count for the launch.
+const JUST_NOW: Duration = Duration::from_secs(1);
 
 fn pending() -> std::sync::MutexGuard<'static, Vec<Pending>> {
     let mut list = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -80,9 +83,10 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Pending>> {
 pub fn started(pid: u32) {
     if let Some(start) = crate::windows::proc_start_time(pid) {
         let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let window = recent
-            .iter()
-            .any(|w| crate::windows::pid_descends_from(*w, pid, start));
+        let window = recent.iter().any(|(w, x11)| {
+            x11.is_some_and(|at| at.elapsed() < JUST_NOW)
+                || crate::windows::pid_descends_from(*w, pid, start)
+        });
         let mut list = pending();
         if list.len() < 64 {
             list.push(Pending {
@@ -98,20 +102,20 @@ pub fn started(pid: u32) {
 /// The client `pid` drew its first window, so the launch it belongs to worked. One
 /// client speaks for every X11 app, so its window counts for every launch.
 pub fn window_opened(pid: u32) {
+    let x11 =
+        std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c.starts_with(b"xwayland-satell"));
     {
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        recent.retain(|p| *p != pid);
+        recent.retain(|(p, _)| *p != pid);
         if recent.len() == MAX_RECENT {
             recent.remove(0);
         }
-        recent.push(pid);
+        recent.push((pid, x11.then(Instant::now)));
     }
     let mut list = pending();
     if list.iter().all(|p| p.window) {
         return;
     }
-    let x11 =
-        std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c.starts_with(b"xwayland-satell"));
     for p in list.iter_mut().filter(|p| !p.window) {
         p.window = x11 || crate::windows::pid_descends_from(pid, p.pid, p.start);
     }
@@ -549,10 +553,28 @@ mod tests {
         // The window can come before the news about the launch.
         started(b);
         assert!(showed_window(b));
-        for app in [&mut first, &mut second] {
+        // An X11 app's window belongs to the bridge, also when it comes first.
+        let bridge = |dir: &Path| {
+            let exe = dir.join("xwayland-satellite");
+            std::fs::copy("/bin/sleep", &exe).unwrap();
+            let child = std::process::Command::new(&exe).arg("30").spawn();
+            child.unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("launch-x11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut x11, mut third) = (bridge(&dir), app());
+        window_opened(x11.id());
+        started(third.id());
+        assert!(showed_window(third.id()));
+        std::thread::sleep(JUST_NOW);
+        let mut later = app();
+        started(later.id());
+        assert!(!showed_window(later.id()), "an old window says nothing");
+        for app in [&mut first, &mut second, &mut third, &mut later, &mut x11] {
             app.kill().unwrap();
             app.wait().unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

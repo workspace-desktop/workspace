@@ -125,7 +125,8 @@ impl HomeMove {
 
         let mut out = Vec::new();
         for (popup, offset) in crate::popuporder::popups_front_first_iter(surface) {
-            let at = loc + offset - popup.geometry().loc;
+            // The offset counts from the window's geometry, which is at the origin.
+            let at = offset - popup.geometry().loc;
             for e in tree(renderer, popup.wl_surface(), at, scale) {
                 let e = Clipped::new(e, None, scale, natural_px, 0.0, 1.0, false);
                 out.push(in_flight(e, natural_px, dest, 1.0));

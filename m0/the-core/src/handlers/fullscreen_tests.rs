@@ -237,6 +237,85 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         assert!(state.workspace_occupied_as(0, false));
         return;
     }
+    if start == "overhang" {
+        // A float partly off its screen snaps by key on the screen that owns it.
+        let state = &mut data.state;
+        let at = screen.loc - Point::from((20, 0));
+        state.space.map_element(window.clone(), at, false);
+        assert!(!screen.contains_rect(state.space.element_geometry(&window).unwrap()));
+        assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Right));
+        let now = state.space.element_location(&window).unwrap();
+        assert!(now.x >= screen.loc.x + screen.size.w / 2, "{now:?}");
+        // Widened by hand, then another gap: it keeps its width and stays resized.
+        let mut rec = crate::snap::record(&window).unwrap();
+        rec.rect.loc.x -= 50;
+        rec.rect.size.w += 50;
+        rec.placed.loc.x = rec.rect.loc.x + 3;
+        rec.resized = true;
+        let (cell, at) = (rec.rect, rec.placed.loc);
+        crate::snap::set_snap_record(&window, Some(rec));
+        state.space.map_element(window.clone(), at, false);
+        assert!(state.snap_refit_all());
+        let now = crate::snap::record(&window).unwrap();
+        assert_eq!((now.rect, now.resized), (cell, true));
+        return;
+    }
+    if let "float returns" | "tile returns" = start {
+        // The screen of `window` comes back while it is as wide as the bigger one.
+        let float = start == "float returns";
+        let state = &mut data.state;
+        if float && !state.window_floats(&window) {
+            state.toggle_focused_window_float();
+        }
+        assert_eq!(state.window_floats(&window), float);
+        let side = plug(
+            state,
+            "DP-2",
+            crate::screenfit::desk::DP2_ID,
+            (1920, 1080),
+            Transform::Normal,
+            Scale::Integer(1),
+            (screen.loc.x + screen.size.w, screen.loc.y),
+        );
+        let there = state.space.output_geometry(&side).unwrap().loc + Point::from((50, 50));
+        draw(1700, 300);
+        pump(&mut data, &mut app);
+        let state = &mut data.state;
+        state.space.map_element(window.clone(), there, false);
+        state.hand_window_to_output(&window, "DP-2");
+        state.space.map_element(window.clone(), there, false);
+        assert_eq!(state.output_name_for_window(&window), "DP-2");
+        let id = crate::layout::window_state(&window).unwrap().id;
+        let old = Rectangle::new(screen.loc + Point::from((40, 60)), (700, 600).into());
+        let away = crate::screenreturn::entry(
+            window.clone(),
+            &crate::screenreturn::output_identity(&output),
+            state.workspaces[0].stable_id,
+            screen,
+            old.loc,
+            old.size,
+            None,
+            false,
+            None,
+        );
+        state.away.insert(id, away);
+        assert!(state.return_away());
+        for _ in 0..2 {
+            state.arrange_all();
+            let now = state.space.element_location(&window).unwrap();
+            assert!(screen.contains(now), "{now:?}");
+            assert!(!float || now == old.loc, "{now:?}");
+            assert!(!state.held_elsewhere(&window, "DP-1"));
+        }
+        pump(&mut data, &mut app);
+        let size = app.size.unwrap();
+        assert!(!float || size == old.size, "{size:?}");
+        draw(size.w, size.h);
+        pump(&mut data, &mut app);
+        data.state.arrange_all();
+        assert_eq!(data.state.output_name_for_window(&window), "DP-1");
+        return;
+    }
     let before = data.state.space.element_geometry(&window).unwrap();
     let snap = crate::snap::record(&window);
     assert_eq!(snap.is_some(), start == "half");
@@ -576,6 +655,28 @@ fn maximise_motion_and_interruptions() {
         WorkspacePolicy::Fixed { count: 1 },
         &pixels,
     );
+}
+
+#[test]
+fn a_float_over_the_edge_snaps_by_key() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    for mode in ["floating", "chill"] {
+        round_trip(mode, "overhang", WorkspacePolicy::Dynamic, &pixels);
+    }
+}
+
+#[test]
+fn a_window_goes_back_to_a_smaller_screen() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    for (mode, start) in [
+        ("floating", "float returns"),
+        ("mixed", "float returns"),
+        ("mixed", "tile returns"),
+    ] {
+        round_trip(mode, start, WorkspacePolicy::Dynamic, &pixels);
+    }
 }
 
 #[test]

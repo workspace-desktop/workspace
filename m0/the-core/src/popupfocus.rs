@@ -216,7 +216,8 @@ impl TheCore {
             return;
         }
         self.popup_grab = None;
-        if self.popup_focus_return.is_some() {
+        // During a freeze the keyboard can't move: `end_input_freeze` asks again.
+        if self.popup_focus_return.is_some() && !self.freeze_grab {
             self.hand_back_popup_focus(SERIAL_COUNTER.next_serial());
         }
     }
@@ -1027,6 +1028,29 @@ mod tests {
             assert!(bar.app.enters.is_empty());
             assert_eq!(app1.app.enters, vec![app1_id]);
             assert!(app1.app.leaves.is_empty());
+
+            // 6. The screens freeze while a menu is open. The client closes it during
+            // the freeze, and the thaw gives the keyboard back.
+            let (p6_surf, p6_xdg, p6_popup) = open_grabbed_popup(
+                &mut event_loop,
+                &mut data,
+                &mut bar,
+                &bar_xdg,
+                &mut [&mut app1, &mut app2],
+            );
+            data.state.start_input_freeze();
+            p6_popup.destroy();
+            p6_xdg.destroy();
+            p6_surf.destroy();
+            pump(
+                &mut event_loop,
+                &mut data,
+                &mut [&mut bar, &mut app1, &mut app2],
+            );
+            assert_ne!(keyboard.current_focus().as_ref(), Some(&app1_server));
+            data.state.end_input_freeze();
+            assert_eq!(keyboard.current_focus().as_ref(), Some(&app1_server));
+            assert!(data.state.popup_focus_return.is_none());
         }
     }
 }
