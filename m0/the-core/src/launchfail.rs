@@ -447,6 +447,19 @@ fn watch(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Take a write lease. It is only given for a file that nobody else has open.
+/// Somebody who opens the file meanwhile makes the kernel send us a signal. The
+/// default one, SIGIO, would end the compositor. SIGURG is ignored unless handled.
+fn lease(file: &std::fs::File) -> bool {
+    const F_SETSIG: libc::c_int = 10; // not in libc for glibc
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl on a descriptor that `file` keeps open.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0
+    }
+}
+
 /// Empty large files, and delete those no process has open and that are older
 /// than `keep`. `true` when one waits to be deleted.
 fn tidy(dir: &Path, keep: Duration) -> bool {
@@ -463,11 +476,8 @@ fn tidy(dir: &Path, keep: Duration) -> bool {
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
             continue;
         }
-        // A write lease is only given for a file that nobody else has open.
-        // SAFETY: fcntl on a descriptor this function owns.
-        let unused = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } == 0;
-        if unused {
-            // SAFETY: as above.
+        if lease(&file) {
+            // SAFETY: fcntl on a descriptor this function owns.
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
             let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
             if age.is_some_and(|a| a >= keep) {
@@ -543,6 +553,19 @@ mod tests {
             app.kill().unwrap();
             app.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn opening_a_leased_log_does_not_end_the_compositor() {
+        let path = std::env::temp_dir().join(format!("launch-lease-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(lease(&file));
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path);
+        assert_eq!(open.unwrap_err().raw_os_error(), Some(libc::EWOULDBLOCK));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

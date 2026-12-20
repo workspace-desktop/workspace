@@ -1687,9 +1687,11 @@ impl TheCore {
             return false;
         };
         let restore = Rectangle::new(loc, window.geometry().size);
-        let Some(output) = self.snap_screen_of(restore) else {
+        // A float may hang over an edge, so the screen that owns it counts.
+        let output = self.layout_output_for_window(window);
+        if !self.snap_screen_ok(&output) {
             return false;
-        };
+        }
         let rect = zone_rect(zone, self.work_area_for(&output));
         self.cancel_pointer_grab();
         if self.snap_drop(window, Target { zone, output, rect }, restore) {

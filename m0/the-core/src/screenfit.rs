@@ -124,10 +124,12 @@ pub fn dropped_float_rect(
         if o.loc.y + o.size.h <= screen.loc.y {
             pushes.push((x, y.max(top)));
         }
-        let Some(&(nx, ny)) = pushes
-            .iter()
-            .min_by_key(|(nx, ny)| (nx - x).abs() + (ny - y).abs())
-        else {
+        // One that clears the neighbour comes first: a window larger than the
+        // area may not clear it on one side, and that push is the shortest.
+        let Some(&(nx, ny)) = pushes.iter().min_by_key(|&&(nx, ny)| {
+            let there = Rectangle::new(Point::from((nx, ny)), size);
+            (o.overlaps(there), (nx - x).abs() + (ny - y).abs())
+        }) else {
             break; // overlaps the screen itself (a mirror): nothing to push from
         };
         if (nx, ny) == (x, y) {
@@ -530,6 +532,22 @@ mod tests {
         assert!(!geo(&state, "DP-3").overlaps(moved));
         let kept = drop_on(&state, "DP-2", dropped, false);
         assert_eq!(kept, rect(1200, 0, 1000, 1150));
+    }
+
+    /// Wider than its screen, with a neighbour at the corner: only up clears it.
+    #[test]
+    fn a_float_too_wide_for_its_screen_still_clears_one_at_the_corner() {
+        let screen = rect(0, 0, 1920, 1080);
+        let corner = rect(1920, 1080, 1920, 1080);
+        let fit = dropped_float_rect(
+            (0, 800).into(),
+            (2100, 400).into(),
+            screen,
+            screen,
+            &[corner],
+            false,
+        );
+        assert_eq!(fit, rect(0, 680, 2100, 400));
     }
 
     /// The left screen is turned 90 degrees and starts at y 800. A window
