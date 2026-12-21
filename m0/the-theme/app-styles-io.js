@@ -92,14 +92,18 @@ function readRecord(paths) {
     }
 }
 
-// Writes `text`, making the folder first. Returns the folders that were missing.
+// The folders that `path` still needs.
+function missingDirs(path) {
+    const dirs = [];
+    for (let dir = GLib.path_get_dirname(path); !exists(dir); dir = GLib.path_get_dirname(dir)) dirs.push(dir);
+    return dirs;
+}
+
+// Writes `text`, making the folder first.
 function write(path, text) {
-    const made = [];
-    for (let dir = GLib.path_get_dirname(path); !exists(dir); dir = GLib.path_get_dirname(dir)) made.push(dir);
-    if (made.length && GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755) !== 0)
+    if (GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755) !== 0)
         throw new Error(`could not create ${GLib.path_get_dirname(path)}`);
     if (read(path) !== text) GLib.file_set_contents(path, text);
-    return made;
 }
 
 // A file that stays behind stops the removal, so the record stays and the next try finds it.
@@ -119,13 +123,20 @@ function unwrite(path, text) {
     return true;
 }
 
-function saveRecord(paths, record) {
+// `about` are the files that come next. The folders they need go into the
+// record too, so a stop halfway leaves none behind.
+function saveRecord(paths, record, about = []) {
+    record.made = [...new Set([...record.made, ...[paths.record, ...about].flatMap(missingDirs)])];
+    write(paths.record, JSON.stringify(record));
+}
+
+// After one half went: its empty folders go as well, and the record with the last.
+function tidyRecord(paths, record) {
     // Deepest first. rmdir refuses a folder that something else uses by now.
-    record.made = (record.made ?? []).sort((a, b) => b.length - a.length)
+    record.made = record.made.sort((a, b) => b.length - a.length)
         .filter((dir) => GLib.rmdir(dir) !== 0 && exists(dir));
     if (record.gtk || record.qt) {
-        record.made = [...new Set([...record.made, ...write(paths.record, JSON.stringify(record))])];
-        write(paths.record, JSON.stringify(record));
+        saveRecord(paths, record);
         return;
     }
     GLib.unlink(paths.record);
@@ -216,11 +227,10 @@ function applyGtk(paths, record, palettes, dark, settings) {
     // halfway can then still be undone.
     record.gtk.files = { ...had };
     for (const [path, text] of files) record.gtk.files[path] = [read(path) ?? text, text].map(sum);
-    saveRecord(paths, record);
-    const made = [];
-    for (const [path, text] of files) made.push(...write(path, text));
-    if (!found.gtk4 && !exists(paths.gtk4)) made.push(...write(paths.gtk4, gtk4Import(paths)));
-    record.made.push(...made);
+    const gtk4 = !found.gtk4 && !exists(paths.gtk4);
+    saveRecord(paths, record, [...files.map(([path]) => path), ...(gtk4 ? [paths.gtk4] : [])]);
+    for (const [path, text] of files) write(path, text);
+    if (gtk4) write(paths.gtk4, gtk4Import(paths));
     for (const [path, text] of files) record.gtk.files[path] = [sum(text)];
     saveRecord(paths, record);
     const want = dark ? 'Workspace-dark' : 'Workspace';
@@ -250,7 +260,7 @@ function removeGtk(paths, record, settings) {
         if (own.some((d) => path.startsWith(d)) && !path.includes('/../') && isOurs(load(path), sums)) unlink(path);
     }
     delete record.gtk;
-    saveRecord(paths, record);
+    tidyRecord(paths, record);
 }
 
 // "Inter Semi-Bold 11" as { family, size }.
@@ -273,11 +283,11 @@ function applyQt(paths, record, palette, settings) {
         conf, before: read(paths.qtConf) ?? undefined,
         colors: [read(paths.qtColors) ?? colors, colors].map(sum),
     };
-    saveRecord(paths, record);
-    const made = [];
-    made.push(...write(paths.qtColors, colors), ...write(paths.qtConf, conf), ...write(paths.qtEnv, qtEnvText));
+    saveRecord(paths, record, [paths.qtColors, paths.qtConf, paths.qtEnv]);
+    write(paths.qtColors, colors);
+    write(paths.qtConf, conf);
+    write(paths.qtEnv, qtEnvText);
     record.qt = { conf, colors: [sum(colors)] };
-    record.made.push(...made);
     saveRecord(paths, record);
 }
 
@@ -287,7 +297,7 @@ function removeQt(paths, record) {
     for (const text of qtConfs(record)) unwrite(paths.qtConf, text);
     if (isOurs(load(paths.qtColors), qtSums(record))) unlink(paths.qtColors);
     delete record.qt;
-    saveRecord(paths, record);
+    tidyRecord(paths, record);
 }
 
 /** True when an earlier run left a style in place, so switching off has work to do. */

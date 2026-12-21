@@ -45,7 +45,7 @@ Root surfaces (target a whole component):
 | class | surface |
 |---|---|
 | `.theshell-bar-window` | each bar's window (transparent by default; the surface below paints) |
-| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`, which sits above your theme and sets the background color without removing a gradient) |
+| `.bar-surface` | a bar's visible body: background, radius (`radius` config adds `.bar-radius-<n>`; a bar with its own `transparency` or `blur` adds `.bar-alpha-<percent>`, which sits above your theme and sets the whole `background`, so a gradient gives way to a flat color on that bar) |
 | `.theshell-grid` | the app grid's icon area below the workspace row (the window itself stays see-through over the overview's backdrop and row) |
 | `.theshell-launcher` | the launcher window (background: `--theshell-surface-bg`) |
 | `.theshell-settings` / `.theshell-trial` / `.titlebar` | Settings, its keep-or-revert dialog and their title bars |

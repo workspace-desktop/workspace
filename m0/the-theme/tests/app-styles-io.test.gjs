@@ -212,6 +212,7 @@ const cases = {
     },
     'a Qt install that stopped halfway can be undone': () => {
         const { root, paths } = home();
+        GLib.mkdir_with_parents(paths.config, 0o755);
         const before = snapshot(root);
         // A file where the folder has to go.
         put(join(paths.config, 'environment.d'), '');
@@ -221,9 +222,18 @@ const cases = {
         sync(paths, { gtk: false });
         check(there(paths.qtEnv), 'the next try does not finish it');
         sync(paths, off);
-        // Only empty folders of the first try can stay.
-        const files = (text) => text.split('\n').filter((l) => !l.endsWith(' dir')).join('\n');
-        same(files(snapshot(root)), files(before), 'a file is left');
+        same(snapshot(root), before, 'something is left');
+    },
+    'a GTK install that stopped halfway leaves nothing': () => {
+        const { root, paths } = home();
+        // A file where the folder of the last one has to go.
+        put(join(paths.config, 'gtk-4.0'), '');
+        const before = snapshot(root);
+        sync(paths, { qt: false });
+        check(there(paths.adwCss) && !there(paths.gtk4), 'it did not stop halfway');
+        check(JSON.parse(text(paths.record)).made.includes(paths.themes.dark), 'the folders are not in the record');
+        sync(paths, off);
+        same(snapshot(root), before, 'something is left');
     },
     'updates that fail twice do not lose our Qt file': () => {
         const { paths } = home();

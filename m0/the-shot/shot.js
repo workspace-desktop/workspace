@@ -1553,7 +1553,7 @@ app.connect('activate', () => {
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
-    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true, unblurred: true });
 
     if (!ARGV.includes('--start-hidden')) show();
 });

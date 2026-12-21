@@ -33,7 +33,10 @@ export const TOKENS = Object.freeze([
  * Classes that name a popover. A rule whose subject is one of these styles the
  * popover's visible body, which in GTK is the `contents` node under it.
  */
-export const POPOVER_CLASSES = Object.freeze(['theshell-menu', 'bar-editor', 'tiling-menu', 'quick-settings', 'shot-audio-menu']);
+export const POPOVER_CLASSES = Object.freeze([
+    'theshell-menu', 'bar-editor', 'tiling-menu', 'quick-settings', 'shot-audio-menu',
+    'start-tiles', 'start-centered', 'start-kickoff', 'window-title-menu',
+]);
 
 /** Widget names a selector may use. Every toolkit has these widgets. */
 export const WIDGETS = Object.freeze([
