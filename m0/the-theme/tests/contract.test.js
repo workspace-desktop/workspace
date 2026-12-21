@@ -45,6 +45,14 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
     assert.deepEqual(warnings, []);
     assert.match(messages(':root { --theshell-accent: var(--nowhere); }')[0], /cannot be built from "--nowhere"/);
     assert.match(messages(':root { --a: var(--a); --theshell-accent: var(--a); }')[0], /cannot be built from "--a"/);
+    // one that names itself often would double, triple and so on with every level
+    const many = `:root { --a: ${'var(--a) '.repeat(60)}; --theshell-accent: var(--a); }`;
+    assert.match(messages(many)[0], /cannot be built from "--a"/);
+    assert.ok(translateTheme(many).css.length < 10000);
+    // a long name is read once, not once from each of its letters
+    const start = performance.now();
+    translateTheme(`.a { color: ${'x'.repeat(100000)}; }`);
+    assert.ok(performance.now() - start < 1000);
 }
 {
     // rules inside @media are translated too; a token cannot be set there

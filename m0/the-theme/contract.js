@@ -254,7 +254,7 @@ function checkDeclarations(body, warn) {
 
 function checkValue(value, warn) {
     const plain = value.replace(/"[^"\n]*"|'[^'\n]*'/g, '""');
-    for (const m of plain.matchAll(/(-?[a-zA-Z][\w-]*)\(/g)) {
+    for (const m of plain.matchAll(/(?<![\w-])(-?[a-zA-Z][\w-]*)\(/g)) {
         if (!FUNCTIONS.includes(m[1].toLowerCase())) warn(`"${m[1]}()" is outside the theme contract.`);
     }
     for (const m of plain.matchAll(/var\(\s*(--[\w-]+)\s*,/g)) {
@@ -310,12 +310,17 @@ function forEachRule(source, visit) {
 }
 
 // `var(--mine)` replaced by the value the theme gave `--mine`, a few levels deep.
+// A property that names itself several times would grow without the limit.
+const MAX_INLINED = 4096;
 function inlineOwn(value, own, warn) {
     let out = value;
+    let added = 0;
     for (let depth = 0; depth < 8; depth++) {
         let changed = false;
         out = out.replace(/var\(\s*(--[\w-]+)\s*\)/g, (whole, name) => {
             if (name.startsWith('--theshell-') || !own.has(name)) return whole;
+            if (added + own.get(name).length > MAX_INLINED) return whole;
+            added += own.get(name).length;
             changed = true;
             return own.get(name);
         });

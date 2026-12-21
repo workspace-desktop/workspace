@@ -13,6 +13,7 @@ import {
     page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, writeConfigPatch, mutateConfig, ROOT,
     debounce, shellConfig, patchShell, watchBlurActive, activeConfig,
 } from '../lib/widgets.js';
+import { bundledThemeFile } from '../../the-theme/bundled.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, shellTranslucency } from '../../the-theme/translucency.js';
 import { trialApply } from '../lib/trial.js';
 import { resolveLink } from '../lib/snapshots.js';
@@ -196,7 +197,9 @@ export function currentThemeId() {
     for (const t of THEMES) {
         if (t.file && themeSource(t) === cur) return t.id;
     }
-    return 'custom';
+    // A copy of an earlier version, which the theme loader shows as the current one.
+    const file = bundledThemeFile(cur, (text) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1));
+    return THEMES.find((t) => file && t.file === `config/${file}`)?.id ?? 'custom';
 }
 
 export function applyTheme(t) {

@@ -161,10 +161,14 @@ const cases = {
     'a theme folder called Workspace is not ours': () => {
         const { root, paths } = home();
         put(join(paths.themes.light, 'gtk-3.0', 'gtk.css'), 'mine');
-        const before = snapshot(root);
-        same(findConflicts(paths, { env: noEnv }).gtk3, 'folder', 'the row says so');
-        sync(paths, { qt: false });
-        same(snapshot(root), before, 'the folder was touched');
+        for (const ini of ['', '[Settings]\ngtk-theme-name=Workspace\n']) {
+            put(paths.gtk3Ini, ini);
+            const before = snapshot(root);
+            same(findConflicts(paths, { env: noEnv }).gtk3, 'folder', 'the row says so');
+            sync(paths, { qt: false });
+            sync(paths, off);
+            same(snapshot(root), before, 'the folder was touched');
+        }
     },
     'Qt needs qt6ct and no choice of the user': () => {
         const { root, paths } = home({ qt6ct: false });
@@ -247,6 +251,55 @@ const cases = {
         GLib.chmod(colors, 0o755);
         sync(paths, off);
         check(!there(paths.qtColors) && !there(paths.record), 'our file stayed');
+    },
+    'a file of ours that somebody changed is theirs': () => {
+        const { paths } = home();
+        const mine = [paths.qtColors, join(paths.themes.dark, 'gtk-3.0', 'gtk.css')];
+        sync(paths);
+        for (const path of mine) GLib.file_set_contents(path, 'mine');
+        same(findConflicts(paths, { env: noEnv }).qt, 'conf', 'the row says so');
+        for (let i = 0; i < 2; i++) sync(paths, { accent: '#3584e4' });
+        for (const path of mine) same(text(path), 'mine', `${path} was overwritten`);
+        check(text(paths.adwCss).includes('#3584e4'), 'the other files stopped following');
+        sync(paths, off);
+        for (const path of mine) same(text(path), 'mine', `${path} was removed`);
+        check(!there(paths.adwCss) && !there(paths.qtConf) && !there(paths.record), 'our other files stayed');
+    },
+    'a closed theme folder is not taken for an empty one': () => {
+        const { root, paths } = home();
+        put(join(paths.themes.light, 'gtk-3.0', 'gtk.css'), 'mine');
+        const before = snapshot(root);
+        const themes = GLib.path_get_dirname(paths.themes.light);
+        GLib.chmod(themes, 0);
+        sync(paths, { qt: false });
+        GLib.chmod(themes, 0o755);
+        sync(paths, { qt: false });
+        same(snapshot(root), before, 'the folder was touched');
+    },
+    'a closed qt6ct folder keeps the record for the next try': () => {
+        const { root, paths } = home();
+        const before = snapshot(root);
+        sync(paths, { gtk: false });
+        const conf = GLib.path_get_dirname(paths.qtConf);
+        GLib.chmod(conf, 0);
+        sync(paths, off);
+        check(there(paths.record), 'the record is gone');
+        GLib.chmod(conf, 0o755);
+        sync(paths, off);
+        same(snapshot(root), before, 'the home is not what it was');
+    },
+    'the list of files in an older record still works': () => {
+        const { root, paths } = home();
+        const before = snapshot(root);
+        sync(paths);
+        const record = JSON.parse(text(paths.record));
+        record.gtk.files = Object.keys(record.gtk.files);
+        delete record.qt.colors;
+        GLib.file_set_contents(paths.record, JSON.stringify(record));
+        sync(paths, { accent: '#3584e4' });
+        check(text(paths.adwCss).includes('#3584e4'), 'the files stopped following');
+        sync(paths, off);
+        same(snapshot(root), before, 'the home is not what it was');
     },
     'a broken record harms nothing': () => {
         const { root, paths } = home();

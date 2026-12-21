@@ -1513,8 +1513,8 @@ app.connect('activate', () => {
                             box-shadow: none; border-radius: 99px; padding: 6px 14px;
                             min-height: 0; text-shadow: none; }
         .shot-pill button:hover { background: alpha(currentColor, 0.18); }
-        .shot-pill button:checked, .shot-pill button.suggested-action { background: #3584e4; color: #ffffff; }
-        .shot-pill button.suggested-action:hover { background: #4a90e8; }
+        .shot-pill button:checked, .shot-pill button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }
+        .shot-pill button.suggested-action:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }
         .shot-pill button:disabled { background: alpha(#eceaf0, 0.04); color: alpha(#eceaf0, 0.35); }
         /* GNOME-style shutter: a plain white circle in a soft ring. */
         .shot-pill button.shot-shutter { min-width: 40px; min-height: 40px; padding: 0;
