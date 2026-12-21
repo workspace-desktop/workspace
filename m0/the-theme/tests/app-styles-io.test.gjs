@@ -298,6 +298,44 @@ const cases = {
         sync(paths, off);
         same(snapshot(root), before, 'the home is not what it was');
     },
+    'an edit that comes in while the styles are written stays': () => {
+        const { root, paths } = home();
+        sync(paths);
+        // The record is saved after the look at each file and before the writes.
+        const save = GLib.file_set_contents;
+        const during = (path, over) => {
+            let done = false;
+            GLib.file_set_contents = (file, content) => {
+                save.call(GLib, file, content);
+                if (file !== paths.record || done) return;
+                done = true;
+                save.call(GLib, path, 'mine');
+            };
+            sync(paths, over);
+            GLib.file_set_contents = save;
+            check(done, 'nothing was written');
+        };
+        const css = join(paths.themes.light, 'gtk-3.0', 'gtk.css');
+        during(css, { qt: false, accent: '#3584e4' });
+        same(text(css), 'mine', 'the GTK edit is gone');
+        sync(paths, { accent: '#3584e4' });
+        during(paths.qtConf, { gtk: true, accent: '#e01b24' });
+        same(text(paths.qtConf), 'mine', 'the qt6ct edit is gone');
+        sync(paths, off);
+        same(text(css) + text(paths.qtConf), 'minemine', 'switching off removed an edit');
+        check(!there(paths.adwCss) && !there(paths.qtColors) && !there(paths.record), `files of ours are left\n${snapshot(root)}`);
+    },
+    'a closed theme folder does not hide the next one': () => {
+        const { paths } = home();
+        const [closed, open] = ['closed', 'open'].map((name) => join(paths.data, name));
+        for (const dir of [closed, open]) put(join(dir, 'adw-gtk3', 'gtk-3.0', 'gtk.css'), '');
+        paths.themeDirs = [closed, open];
+        GLib.chmod(closed, 0);
+        sync(paths, { qt: false });
+        GLib.chmod(closed, 0o755);
+        const css = text(join(paths.themes.light, 'gtk-3.0', 'gtk.css'));
+        check(css.includes('/open/') && !css.includes('/closed/'), `the wrong theme is the base\n${css}`);
+    },
     'the list of files in an older record still works': () => {
         const { root, paths } = home();
         const before = snapshot(root);

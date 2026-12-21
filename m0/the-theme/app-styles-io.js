@@ -57,6 +57,14 @@ const sum = (text) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256,
 // and say `null`.
 const isOurs = (text, sums) => sums === null || text !== null && Array.isArray(sums) && sums.includes(sum(text));
 
+// The text of a file that Workspace may replace: '' when there is none, null
+// when it is somebody else's or cannot be read.
+function own(path, sums) {
+    const text = read(path);
+    if (text === null) return exists(path) ? null : '';
+    return isOurs(text, sums) ? text : null;
+}
+
 /** Every path in use. Tests pass their own folders. */
 export function stylePaths({
     config = GLib.get_user_config_dir(), data = GLib.get_user_data_dir(), state = GLib.get_user_state_dir(),
@@ -104,6 +112,13 @@ function write(path, text) {
     if (GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755) !== 0)
         throw new Error(`could not create ${GLib.path_get_dirname(path)}`);
     if (read(path) !== text) GLib.file_set_contents(path, text);
+}
+
+// Looks once more right before it writes, so an edit that came in since stays.
+// The record then still has only texts of ours.
+function update(path, text, sums) {
+    if (own(path, sums) === null) throw new Error(`${path} changed while the styles were written`);
+    write(path, text);
 }
 
 // A file that stays behind stops the removal, so the record stays and the next try finds it.
@@ -201,7 +216,7 @@ function gtkFiles(paths, palettes) {
     };
     for (const scheme of ['light', 'dark']) {
         const name = scheme === 'dark' ? 'adw-gtk3-dark' : 'adw-gtk3';
-        const adw = paths.themeDirs.map((d) => join(d, name, 'gtk-3.0', 'gtk.css')).find(exists);
+        const adw = paths.themeDirs.map((d) => join(d, name, 'gtk-3.0', 'gtk.css')).find((f) => read(f) !== null);
         const base = adw ? GLib.filename_to_uri(adw, null)
             : `resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained${scheme === 'dark' ? '-dark' : ''}.css`;
         files[join(paths.themes[scheme], 'gtk-3.0', 'gtk.css')] = gtk3Css(palettes[scheme], base);
@@ -221,16 +236,17 @@ function applyGtk(paths, record, palettes, dark, settings) {
     const gtk3 = settings !== null && !found.gtk3 && settings.is_writable('gtk-theme');
     if (gtk3) record.gtk.gtk3 = true;
     const had = gtkSums(record);
+    const now = {};
     const files = Object.entries(gtkFiles(paths, palettes))
-        .filter(([path]) => !exists(path) || isOurs(read(path), had[path]));
+        .filter(([path]) => (now[path] = own(path, had[path])) !== null);
     // The record goes first, with the text that is there and the new one: a stop
     // halfway can then still be undone.
     record.gtk.files = { ...had };
-    for (const [path, text] of files) record.gtk.files[path] = [read(path) ?? text, text].map(sum);
+    for (const [path, text] of files) record.gtk.files[path] = [now[path] || text, text].map(sum);
     const gtk4 = !found.gtk4 && !exists(paths.gtk4);
     saveRecord(paths, record, [...files.map(([path]) => path), ...(gtk4 ? [paths.gtk4] : [])]);
-    for (const [path, text] of files) write(path, text);
-    if (gtk4) write(paths.gtk4, gtk4Import(paths));
+    for (const [path, text] of files) update(path, text, record.gtk.files[path]);
+    if (gtk4 && !exists(paths.gtk4)) write(paths.gtk4, gtk4Import(paths));
     for (const [path, text] of files) record.gtk.files[path] = [sum(text)];
     saveRecord(paths, record);
     const want = dark ? 'Workspace-dark' : 'Workspace';
@@ -278,15 +294,18 @@ function applyQt(paths, record, palette, settings) {
         icons: settings?.get_string('icon-theme') ?? '',
     });
     const colors = qtColors(palette);
+    const confSums = () => qtConfs(record).map(sum);
+    const before = { conf: own(paths.qtConf, confSums()), colors: own(paths.qtColors, qtSums(record)) };
+    if (before.conf === null || before.colors === null) return; // changed since findConflicts looked
     // Both texts go in here too, as for GTK.
     record.qt = {
-        conf, before: read(paths.qtConf) ?? undefined,
-        colors: [read(paths.qtColors) ?? colors, colors].map(sum),
+        conf, before: before.conf || undefined,
+        colors: [before.colors || colors, colors].map(sum),
     };
     saveRecord(paths, record, [paths.qtColors, paths.qtConf, paths.qtEnv]);
-    write(paths.qtColors, colors);
-    write(paths.qtConf, conf);
-    write(paths.qtEnv, qtEnvText);
+    update(paths.qtColors, colors, record.qt.colors);
+    update(paths.qtConf, conf, confSums());
+    update(paths.qtEnv, qtEnvText, [sum(qtEnvText)]);
     record.qt = { conf, colors: [sum(colors)] };
     saveRecord(paths, record);
 }
