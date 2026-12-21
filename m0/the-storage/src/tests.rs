@@ -75,6 +75,29 @@ fn a_folder_mounted_where_it_already_is_gets_its_own_walk() {
     );
 }
 
+#[test]
+fn a_folder_below_another_disk_is_walked_where_it_still_shows() {
+    let list = mounts::parse(
+        r#"1 0 8:1 / / rw - ext4 /dev/sda rw
+2 1 8:2 / /mnt/data rw - xfs /dev/sdb rw
+3 1 8:2 /in /srv rw - xfs /dev/sdb rw
+4 2 8:3 / /mnt/data/in/deep rw - xfs /dev/sdc rw
+"#,
+    );
+    let disks = mounts::disks(&list);
+    let paths =
+        |i: usize| -> Vec<_> { disks[i].roots(&list).into_iter().map(|r| r.path).collect() };
+    assert_eq!(paths(0), [Path::new("/")]);
+    assert_eq!(paths(1), [Path::new("/mnt/data"), Path::new("/srv/deep")]);
+    assert_eq!(paths(2), [Path::new("/mnt/data/in/deep")]);
+    for (path, counted) in [("/srv/deep/x", "/srv/deep/x"), ("/srv/x", "/mnt/data/in/x")] {
+        assert_eq!(
+            disks[1].canonical(&list, Path::new(path)).unwrap(),
+            Path::new(counted)
+        );
+    }
+}
+
 fn fixture(home: &Path) -> Vec<mounts::Mount> {
     let id = statx(CWD, home, AtFlags::empty(), StatxFlags::MNT_ID)
         .unwrap()

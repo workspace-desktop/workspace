@@ -1,7 +1,7 @@
 use rustix::fs::{openat2, statx, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, CWD};
 use rustix::io::{Errno, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
@@ -91,20 +91,47 @@ pub fn disks(mounts: &[Mount]) -> Vec<&Mount> {
         .collect()
 }
 
+/// A folder where a walk starts: `inner` on the device, `path` in `mount`.
+pub struct Root<'a> {
+    pub mount: &'a Mount,
+    pub path: PathBuf,
+    inner: PathBuf,
+}
+
+impl Root<'_> {
+    fn reach(&self, mounts: &[Mount], inner: &Path) -> Option<PathBuf> {
+        inner
+            .starts_with(&self.inner)
+            .then(|| self.mount.reach(mounts, inner))?
+    }
+}
+
 impl Mount {
     // Each directory belongs to just one walk, even with nested bind mounts. A
-    // walk stops at every mount point, so it only stands in for a mount whose
-    // folder it can reach.
-    pub fn roots<'a>(&self, mounts: &'a [Mount]) -> Vec<&'a Mount> {
-        let mut all: Vec<&Mount> = mounts
-            .iter()
-            .filter(|m| m.visible && m.device == self.device)
+    // walk stops at every mount point, so it does not see the folder below one.
+    // Another mount of the device can still show that folder, and then a walk
+    // starts there.
+    pub fn roots<'a>(&self, mounts: &'a [Mount]) -> Vec<Root<'a>> {
+        let own = || {
+            mounts
+                .iter()
+                .filter(|m| m.visible && m.device == self.device)
+        };
+        let folders: BTreeSet<(usize, PathBuf)> = own()
+            .flat_map(|m| {
+                mounts
+                    .iter()
+                    .filter_map(|on| Some(m.root.join(on.path.strip_prefix(&m.path).ok()?)))
+            })
+            .map(|inner| (inner.components().count(), inner))
             .collect();
-        all.sort_by_key(|m| m.root.components().count());
-        let mut roots: Vec<&Mount> = Vec::new();
-        for m in all {
-            if !roots.iter().any(|r| r.reach(mounts, &m.root).is_some()) {
-                roots.push(m);
+        let mut roots: Vec<Root> = Vec::new();
+        for (_, inner) in folders {
+            if roots.iter().any(|r| r.reach(mounts, &inner).is_some()) {
+                continue;
+            }
+            if let Some((mount, path)) = own().find_map(|m| Some((m, m.reach(mounts, &inner)?))) {
+                roots.push(Root { mount, path, inner });
             }
         }
         roots

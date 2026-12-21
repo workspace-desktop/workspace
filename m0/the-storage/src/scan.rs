@@ -501,9 +501,9 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
     let mut measured = HashSet::new();
     for (path, key, level, _) in folders {
         if let Some(root) = roots.iter().find(|r| {
-            path.starts_with(&r.path) && covering(mounts, &path).is_some_and(|m| m.id == r.id)
+            path.starts_with(&r.path) && covering(mounts, &path).is_some_and(|m| m.id == r.mount.id)
         }) {
-            scan.measure(root, &path, key, level)?;
+            scan.measure(root.mount, &path, key, level)?;
             measured.insert(path);
         }
     }
@@ -516,7 +516,7 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
         } else {
             "other"
         };
-        scan.measure(root, &root.path, key, 1)?;
+        scan.measure(root.mount, &root.path, key, 1)?;
     }
     scan.report.done = true;
     Ok(scan.report)
