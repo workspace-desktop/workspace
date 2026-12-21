@@ -530,7 +530,7 @@ impl Run<'_> {
         let unchanged = self.watch.unchanged(item.state()) as i64;
         check(!self.delete || !self.watch.unsaved, UNSEEN)?;
         check(
-            item.worktree || item.read + delay < self.cutoff,
+            item.worktree || item.read.saturating_add(delay) < self.cutoff,
             "Something read this item recently.",
         )?;
         check(
