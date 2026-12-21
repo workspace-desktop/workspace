@@ -50,7 +50,8 @@ const FILLERS: [&str; 29] = [
     "quick", "like", "then", "thanks",
 ];
 
-fn request<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+/// The words without the polite ones around them.
+pub(crate) fn request<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
     loop {
         words = match words {
             [first, rest @ ..] if FILLERS[..22].contains(first) => rest,

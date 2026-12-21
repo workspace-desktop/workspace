@@ -312,9 +312,15 @@ pub fn cancels(text: &str) -> bool {
 
 /// Words that pause a running task, without a model in between.
 pub fn pauses(text: &str) -> bool {
+    let line = plain(text);
+    // The "now" of "right now" is gone already.
+    let line = line.strip_suffix(" right").unwrap_or(&line);
+    let words: Vec<_> = line.split(' ').collect();
+    // "Can you pause that for me?" is not for the music player either.
     matches!(
-        plain(text).as_str(),
+        commands::request(&words).join(" ").as_str(),
         "pause"
+            | "pause this"
             | "pause that"
             | "pause it"
             | "pause for a sec"
@@ -834,6 +840,18 @@ mod tests {
             Some("stop doing that, go back to stream.")
         );
         assert!(pauses("Pause for a sec.") && !pauses("Pause the music."));
+        for text in [
+            "Pause this.",
+            "Can you pause?",
+            "Can you please pause that?",
+            "Could you pause it for me?",
+            "Pause right now.",
+            "Could you wait a second, please?",
+        ] {
+            assert!(pauses(text), "{text}");
+            assert!(!crate::meaning::meaning(text).positive(), "{text}");
+        }
+        assert!(!pauses("Can you pause the music?") && !pauses("Can you pause the video for me?"));
         assert!(goes_on("Ignore me, keep going.") && !goes_on("Keep going until you win."));
         // Only right after the name.
         assert_eq!(request("Workspace, gone.", Expect::Named).unwrap(), "gone.");

@@ -843,6 +843,21 @@ fn kind(p: Part, answered: bool) -> Kind {
     }
 }
 
+/// "But don't click anything", "and that's all" and "aber buche es nicht" say
+/// how far the order in front of them goes. "But leave it" takes it back.
+fn limits(words: &[&str]) -> bool {
+    match refusal::start(words) {
+        Some((Start::Refuse, [verb, rest @ ..])) => {
+            is(verb, "click press touch type open") && rest.contains(&"anything")
+        }
+        Some((Start::Settle, rest)) => {
+            rest.is_empty() && matches!(words, ["that", "s" | "is", "all" | "it"])
+        }
+        Some(_) => false,
+        None => words.last() == Some(&"nicht"),
+    }
+}
+
 /// The fillers and answers in front of a part. "Wait for it" needs its first
 /// word.
 fn lead(words: &[&str]) -> usize {
@@ -1105,9 +1120,7 @@ fn words(text: &str) -> (Meaning, bool, Last) {
                     last = Last::TookBack;
                 }
             }
-            // "But don't book it" limits the order in front of it.
-            Kind::Refuse
-                if p.joined && now.positive() && !matches!(body.words[0], "not" | "nicht") => {}
+            Kind::Refuse if p.joined && now.positive() && limits(body.words) => {}
             Kind::Refuse => {
                 now = Meaning::Unclear;
                 if named_before {
@@ -1327,6 +1340,33 @@ mod tests {
             "Such keine Hotels mehr, sondern such eine Pension",
         ] {
             assert!(meaning(still).positive(), "{still} {:?}", meaning(still));
+        }
+    }
+
+    /// "But" can limit the order in front of it, or take it back.
+    #[test]
+    fn a_second_thought_takes_the_order_back() {
+        for text in [
+            "Book the hotel but I changed my mind",
+            "Open that but don't do that",
+            "Open that but don't do anything",
+            "Click it but leave it",
+            "Open that and hold on",
+            "Click it but pause",
+            "Book it but that's enough",
+            "Click that aber lass das",
+            "Klick das an aber mach das nicht",
+        ] {
+            assert!(!meaning(text).positive(), "{text} {:?}", meaning(text));
+        }
+        for text in [
+            "Find a hotel but don't book it",
+            "Find a hotel but don't click anything",
+            "Fill in the form but don't submit",
+            "Search for trains and that's all",
+            "Suche ein Hotel aber buche es nicht",
+        ] {
+            assert_eq!(meaning(text), Meaning::Asks, "{text}");
         }
     }
 

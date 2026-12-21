@@ -187,7 +187,7 @@ fn starts(s: &str) -> bool {
     matches!(
         s,
         "go" | "los" | "let s go" | "start search" | "suche starten"
-    ) || words.len() <= 3 && !joined && asks_for_it(s)
+    ) || words.len() <= 3 && !joined && asks_for_it(s) && weighs(s, false).is_none()
 }
 
 /// "Find", "Show boats", "Look up" or "Züge suchen".
@@ -271,6 +271,9 @@ pub fn address_bar(s: &str) -> bool {
 /// Text may go into a search, a place, a date or a filter. `search` says that
 /// the button next to the field starts a search.
 pub fn field(s: &str, search: bool) -> bool {
+    if secret(s) || card(s) {
+        return false;
+    }
     if address_bar(s) {
         return true;
     }
@@ -289,21 +292,24 @@ pub fn secret(s: &str) -> bool {
     let code = |w: &str| {
         w == "code" || w.ends_with("code") && !is(w, "postcode zipcode barcode qrcode areacode")
     };
-    let plain = [
-        "zip code",
-        "area code",
-        "country code",
-        "promo code",
-        "discount code",
-    ];
+    // Only this code is plain, not another one in the same name.
+    let codes = || std::iter::once("").chain(s.split(' ')).zip(s.split(' '));
+    let plain = |before: &str| is(before, "zip area country promo discount");
+    let ends = ["password", "passwort", "kennwort", "passphrase"];
     s.split(' ').any(|w| {
         is(
             w,
             "tan mtan tans puk pin bic swift iban blz bankleitzahl kontonummer kennwort password passwort \
-             passphrase prüfziffer prüfnummer kartenprüfnummer geheimzahl seed mnemonic cvv cvc otp",
-        )
-    }) || s.split(' ').any(code) && !plain.iter().any(|p| s.contains(p))
+             passphrase prüfziffer prüfnummer kartenprüfnummer geheimzahl seed mnemonic cvv cvc otp \
+             apikey",
+        ) || ends.iter().any(|e| w.ends_with(e))
+    }) || codes().any(|(before, w)| code(w) && !plain(before))
         || [
+            "api key",
+            "secret key",
+            "private key",
+            "access key",
+            "encryption key",
             "sort code",
             "account number",
             "routing number",
@@ -882,10 +888,17 @@ mod tests {
 
     #[test]
     fn a_password_field_is_secret() {
-        for name in ["password", "new password", "passwort", "passcode", "pin"] {
-            assert!(secret(name), "{name}");
+        for name in "password|new password|passwort|passcode|pin|API key|Secret key|Private key|\
+            Masterpasswort|adminpassword|Security code or zip code|Promo code or door code"
+            .split('|')
+        {
+            assert!(secret(&plain(name)), "{name}");
+            assert!(!field(&plain(name), true), "{name}");
         }
-        assert!(!secret("postcode"));
+        assert!(!field("card expiry date", false) && !field("card expiry date", true));
+        for name in ["postcode", "zip code", "promo code", "search", "keyword"] {
+            assert!(!secret(name) && field(name, true), "{name}");
+        }
     }
 
     #[test]
@@ -894,6 +907,19 @@ mod tests {
             assert!(weighs(label, false).is_some(), "{label:?}");
             assert!(weighs(label, true).is_some(), "{label:?} as a link");
             assert!(!harmless(label), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn a_button_beside_a_search_only_searches() {
+        for label in "Show boats|Find hotels|Züge suchen|Look up|Go".split('|') {
+            assert_eq!(button(&plain(label), true), Kind::Looks, "{label}");
+        }
+        for label in "Search & buy|Find, delete|Show: Pay now|Kaufen anzeigen|Search / send|\
+            Search (confirm)|Search купить"
+            .split('|')
+        {
+            assert_eq!(button(&plain(label), true), Kind::Unknown, "{label}");
         }
     }
 

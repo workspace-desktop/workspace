@@ -248,6 +248,35 @@ fn forgetting_names_what_is_gone() {
 }
 
 #[test]
+fn short_names_count_too() {
+    let mut m = Memory::default();
+    for text in [
+        "Write a mail to my ex in Berlin",
+        "Find a museum in Berlin",
+        "Tell us about AI, please",
+        "What is the weather in the US?",
+    ] {
+        m.add(NOW, text, "Here it is.", Some(By::Local));
+    }
+    let asked = |m: &Memory, about: &str| m.asked(0, u64::MAX, Some(about)).len();
+    assert_eq!((asked(&m, "my ex"), asked(&m, "AI")), (1, 1));
+    // "US" is not the "us" in "tell us".
+    assert_eq!(
+        (asked(&m, "the US"), asked(&m, "us"), asked(&m, "it")),
+        (1, 0, 0)
+    );
+    assert_eq!(m.asked(0, u64::MAX, None).len(), 4);
+    assert!(m.forget("us", true).is_empty() && m.forget("it", true).is_empty());
+    assert_eq!(
+        m.forget("my ex in Berlin", true),
+        ["Write a mail to my ex in Berlin"]
+    );
+    assert_eq!(m.forget("the US", true), ["What is the weather in the US?"]);
+    assert_eq!(m.forget("AI", true).len(), 1);
+    assert_eq!(m.requests.len(), 1);
+}
+
+#[test]
 fn the_file_is_private_and_survives_a_restart() {
     let s = Scratch::new("private");
     assert_eq!(s.0.load().unwrap(), Memory::default());

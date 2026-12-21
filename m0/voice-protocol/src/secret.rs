@@ -71,6 +71,10 @@ const ABOUT: &str = " not wrong too gone missing expired weak strong safe secure
     blocked difficult hard easy complicated simple geheim then so but because dann aber weil what \
     when where who why how which was wie wo wann warum can could should do does did is are ist i \
     you it ich du es ";
+/// Names that people write with a number and no space: "Windows11", "Office365".
+const PRODUCTS: &str =
+    " windows office microsoft iphone ipad ios macos android galaxy pixel ubuntu \
+    fedora debian chrome firefox auth oauth web fritzbox speedport ";
 /// "The password manager"
 const THINGS: &str =
     " manager managers settings rules reset generator hashing hash field policy page security \
@@ -115,7 +119,15 @@ fn split(text: &str) -> Vec<Said> {
         };
         let pause = own.ends_with([',', ':', '=', '-']);
         let colon = pause && !own.ends_with(',');
-        let product = own.starts_with(char::is_uppercase)
+        let letters = low.trim_end_matches(|c: char| c.is_ascii_digit());
+        // A password can start with a capital too, so "Hunter2" is one unless
+        // the words say that it is what the password is for.
+        let named = has(PRODUCTS, letters)
+            || all
+                .last()
+                .is_some_and(|w| !w.pause && has(" for on since using für auf seit ", &w.low));
+        let product = named
+            && own.starts_with(char::is_uppercase)
             && own
                 .trim_matches(|c: char| !c.is_alphanumeric())
                 .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -701,6 +713,11 @@ mod tests {
             "Type my password bluehorse",
             "The login is sam and bluehorse99",
             "Log in with sam and hunter2",
+            "The login is sam and Bluehorse99",
+            "Log in with sam and Hunter2",
+            "The login: Bluehorse99",
+            "Is my password 4711?",
+            "Does my password Hunter2 still work?",
             "Vier sieben eins eins",
             "It's four seven one one",
             "41 11 11 11 11 11 11 11",
@@ -748,6 +765,7 @@ mod tests {
             "Is my password valid for this site?",
             "Is the password case sensitive?",
             "Is my password for Windows11 saved?",
+            "Is my password for Fritzbox7590 saved?",
             "Ist mein Passwort gut?",
             "What is my password hint?",
             "What is an IBAN?",
@@ -812,6 +830,7 @@ mod tests {
             "The museum safe room opens at 10 30",
             // Products and standards.
             "My wifi is slow since Windows11",
+            "Log in with Office365",
             "Windows11 keeps asking me for my login",
             "The wifi has 5ghz and 24ghz",
             "The wifi is FritzBox7590",

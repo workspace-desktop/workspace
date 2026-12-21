@@ -385,7 +385,12 @@ impl Memory {
 
     /// Requests in this time about these words, oldest first.
     pub fn asked(&self, from: u64, until: u64, about: Option<&str>) -> Vec<&Request> {
-        let wanted = about.map(topics).unwrap_or_default();
+        let wanted = about.map(topics);
+        // Words that name nothing fit no request.
+        if wanted.as_ref().is_some_and(Vec::is_empty) {
+            return vec![];
+        }
+        let wanted = wanted.unwrap_or_default();
         self.requests
             .iter()
             .filter(|r| (from..until).contains(&r.when))
@@ -553,9 +558,12 @@ fn replaces(old: &str, new: &str) -> bool {
 
 /// The words that say what a sentence is about, without their endings.
 fn topics(text: &str) -> Vec<String> {
-    let mut topics: Vec<_> = recall::words(text)
-        .iter()
-        .filter_map(|w| topic(w))
+    let mut topics: Vec<_> = text
+        .split_whitespace()
+        .flat_map(|own| {
+            let words = recall::words(own);
+            words.into_iter().filter_map(|w| topic(&w, acronym(own)))
+        })
         .collect();
     topics.sort();
     topics.dedup();
@@ -573,20 +581,27 @@ fn hits(wanted: &[String], texts: &[&str]) -> usize {
         if !left.any(|(w, found)| !found && w.chars().next() == first) {
             continue;
         }
+        let acronym = acronym(word);
         for word in recall::words(word) {
             let word = start(&word);
             let stem = stem(word);
             if let Ok(at) = wanted.binary_search_by(|w| w.as_str().cmp(&stem)) {
-                found[at] = found[at] || !common(word);
+                found[at] = found[at] || acronym || !common(word);
             }
         }
     }
     found.iter().filter(|f| **f).count()
 }
 
-fn topic(word: &str) -> Option<String> {
+fn topic(word: &str, acronym: bool) -> Option<String> {
     let word = start(word);
-    (!common(word)).then(|| stem(word).into())
+    (acronym || !common(word)).then(|| stem(word).into())
+}
+
+/// "US" and "IT", which are common words in small letters.
+fn acronym(own: &str) -> bool {
+    let own = own.trim_matches(|c: char| !c.is_alphanumeric());
+    own.len() > 1 && own.chars().all(|c| c.is_ascii_uppercase())
 }
 
 /// "Ada" of "ada's".
@@ -612,8 +627,11 @@ pub(crate) fn common(word: &str) -> bool {
         continue tell give show find make get let want need know think please say said ask asked \
         today yesterday tomorrow now thing things something way like good best better kind people \
         und oder aber für mit von über der die das ein eine einen dem den des ist sind war was wer \
-        wie wann warum welche welcher nicht auch noch nur mehr sehr bitte ";
-    word.len() < 3 || COMMON.contains(&format!(" {word} "))
+        wie wann warum welche welcher nicht auch noch nur mehr sehr bitte \
+        ah am as at be by do eh go he hi hm if in is it me mm mr ms my no of oh ok on or so to uh um \
+        up us vs we ab an da du er es im ja na ob wo zu ";
+    let number = word.len() < 3 && word.bytes().all(|b| b.is_ascii_digit());
+    word.len() < 2 || number || COMMON.contains(&format!(" {word} "))
 }
 
 /// "Make it shorter" is about the answer before it.
