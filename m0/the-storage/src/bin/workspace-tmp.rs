@@ -233,6 +233,8 @@ impl System {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
             || path.components().any(|c| c.as_os_str() == "..")
+            // "/mnt/./drive" is the same path to Rust, and not to systemd.
+            || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
         {
             return Err("the drive has a name that cannot be used here".into());
         }
@@ -254,13 +256,28 @@ impl System {
         if !LOCAL.contains(&mount.kind.as_str()) {
             return Err(format!("{} drives do not work for this", mount.kind));
         }
-        if !table.iter().any(|l| {
-            l.path == path
-                && !l
-                    .options
-                    .iter()
-                    .any(|o| matches!(o.as_str(), "noauto" | "nofail" | "ro" | "bind" | "rbind"))
-        }) {
+        // A drive that waits for the network, that mounts when somebody looks, or
+        // that a user can unmount is not there while the computer starts.
+        let late = |o: &String| {
+            matches!(
+                o.as_str(),
+                "noauto"
+                    | "nofail"
+                    | "ro"
+                    | "bind"
+                    | "rbind"
+                    | "_netdev"
+                    | "x-systemd.automount"
+                    | "user"
+                    | "users"
+                    | "owner"
+                    | "group"
+            )
+        };
+        if !table
+            .iter()
+            .any(|l| l.path == path && !l.options.iter().any(late))
+        {
             return Err(
                 "/etc/fstab does not need that drive, so it may be missing at the next start"
                     .into(),
@@ -367,6 +384,9 @@ impl System {
     }
 
     fn place(&self, want: &[&str]) -> Result<()> {
+        if want != ["default"] {
+            self.ours_or_free(UNIT)?;
+        }
         let mark = format!("{MARK} {}\n", want.join(" "));
         let body = match want {
             ["memory", percent] => {
@@ -400,7 +420,6 @@ impl System {
             _ => return Err("use place memory PERCENT, system, drive MOUNT or default".into()),
         };
         let masked = self.masked() || self.read(UNIT).contains(WAS_MASKED);
-        self.ours_or_free(UNIT)?;
         self.changed()?;
         let note = if masked {
             format!("{WAS_MASKED}\n")
@@ -792,6 +811,8 @@ mod tests {
         std::fs::remove_file(s.at(UNIT)).unwrap();
         std::fs::write(s.at(UNIT), "[Mount]\n").unwrap();
         assert!(s.place(&["system"]).is_err());
+        assert!(s.place(&["drive", "/mnt/scratch"]).is_err());
+        assert!(!s.at("mnt/scratch/workspace-tmp").exists());
         s.place(&["default"]).unwrap();
         assert_eq!(s.read(UNIT), "[Mount]\n");
     }
@@ -806,6 +827,8 @@ mod tests {
             "/mnt/share",
             "/mnt/none",
             "/mnt/../mnt/scratch",
+            "/mnt/./scratch",
+            "/mnt/scratch/",
             "/mnt/a b",
             "/mnt/%h",
             "/tmp",
@@ -823,7 +846,14 @@ mod tests {
         assert!(drives
             .iter()
             .any(|(p, ok)| p == Path::new("/mnt/share") && ok.is_err()));
-        for option in ["nofail", "noauto", "ro"] {
+        for option in [
+            "nofail",
+            "noauto",
+            "ro",
+            "_netdev",
+            "x-systemd.automount",
+            "users",
+        ] {
             let table = TABLE.replace("xfs defaults", &format!("xfs defaults,{option}"));
             std::fs::write(s.at("etc/fstab"), table).unwrap();
             assert!(s.place(&["drive", "/mnt/scratch"]).is_err(), "{option}");
