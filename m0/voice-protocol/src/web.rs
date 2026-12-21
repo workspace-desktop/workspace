@@ -123,6 +123,15 @@ pub fn address(text: &str) -> Option<String> {
     })
 }
 
+/// `address` with the capitals that its path has in `text`. A request is
+/// compared in lower case, and a server may tell `/Docs` from `/docs`.
+pub fn as_written(text: &str, lower: String) -> String {
+    text.to_ascii_lowercase()
+        .find(&lower)
+        .and_then(|at| address(&text[at..at + lower.len()]))
+        .unwrap_or(lower)
+}
+
 /// Search words as the value of a query field.
 pub fn search_url(query: &str) -> String {
     let mut url = String::from("https://duckduckgo.com/?q=");

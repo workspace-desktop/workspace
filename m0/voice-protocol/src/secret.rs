@@ -443,12 +443,38 @@ fn given(text: &str, all: &[Said]) -> bool {
         Some(Name::Word) if question => {
             let after = &all[at + 1..];
             !after.first().is_some_and(|w| has(THINGS, &w.low))
-                && after.iter().take(3).any(|w| mixed(&w.low) && !w.product)
+                && (after.iter().take(3).any(|w| mixed(&w.low) && !w.product) || asked(all, after))
         }
         Some(Name::Word) => word_after(all, at),
         Some(Name::Digits) => digits_after(all, at) >= if question { 4 } else { 3 },
         None => false,
     })
+}
+
+/// "Is my password sunflower?" says it, "Is my password safe?" does not.
+fn asked(all: &[Said], after: &[Said]) -> bool {
+    const STATE: &str = " gut schlecht bad fine ok okay unique einzigartig valid gültig public \
+        öffentlich enough due active aktiv ready free true ";
+    let skip = after.iter().take_while(|w| has(FILLER, &w.low)).count();
+    let [value, rest @ ..] = &after[skip..] else {
+        return false;
+    };
+    let word = value.low.as_str();
+    let state = has(ABOUT, word)
+        || has(STATE, word)
+        || crate::memory::common(word)
+        || happened(word)
+        || ["ly", "able", "ible", "bar"]
+            .iter()
+            .any(|end| word.ends_with(end));
+    let ends = value.pause
+        || rest.first().is_none_or(|w| {
+            has(
+                " or oder and und right correct richtig again nochmal ",
+                &w.low,
+            ) || digits(&w.low).is_some()
+        });
+    all.first().is_some_and(|w| is(&w.low)) && !state && ends
 }
 
 /// Groups of digits that together are as long as a card number.
@@ -703,6 +729,11 @@ mod tests {
             "PIN:4711",
             "password=hunter2",
             "Is my password hunter2?",
+            "Is my password Hunter2?",
+            "Is my password sunflower?",
+            "Is my password sunflower or bluehorse?",
+            "Is my Wi-Fi password still sunflower 22?",
+            "Ist mein Passwort Sonnenblume?",
         ] {
             assert_eq!(secret(text), Some(Secret::Given), "{text}");
         }
@@ -711,6 +742,14 @@ mod tests {
             "My password is wrong",
             "Is my password safe?",
             "Is my password manager using argon2?",
+            "Is my password compromised?",
+            "Is my password guessable?",
+            "Is my password strong enough?",
+            "Is my password valid for this site?",
+            "Is the password case sensitive?",
+            "Is my password for Windows11 saved?",
+            "Ist mein Passwort gut?",
+            "What is my password hint?",
             "What is an IBAN?",
             "Which credit card is the best for travel?",
             "Wie ändere ich mein WLAN-Passwort?",

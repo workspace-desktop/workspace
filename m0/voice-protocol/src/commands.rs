@@ -1610,9 +1610,15 @@ pub fn command(text: &str) -> Option<Tool> {
         return None;
     }
     let lower = normalize(text);
-    english(text, &lower).or_else(|| {
+    let tool = english(text, &lower).or_else(|| {
         let words: Vec<_> = lower.split_ascii_whitespace().collect();
         english(text, &normalize(&crate::german::english(request(&words))?))
+    })?;
+    Some(match tool {
+        Tool::OpenWebsite { address } => Tool::OpenWebsite {
+            address: web::as_written(text, address),
+        },
+        tool => tool,
     })
 }
 

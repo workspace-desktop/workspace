@@ -1613,6 +1613,8 @@ fn spoken_actions_in_english_and_german() {
         ),
         ("Go to GitHub dot com", site("github.com")),
         ("Opengithub dot com.", site("github.com")),
+        ("Open https://Example.com/Docs/", site("example.com/Docs/")),
+        ("Öffne example.com/API", site("example.com/API")),
         ("Open the Wikipedia website", site("wikipedia.org")),
         ("Visit my bank", search("bank")),
         ("Search the web for cats and dogs", search("cats and dogs")),
