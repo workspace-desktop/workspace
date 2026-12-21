@@ -18,8 +18,8 @@
 //! wrote, so `default` brings back exactly what was there.
 //!
 //! The one path a caller can name is a drive, and it has to be one that `/etc/fstab`
-//! mounts at every start and whose top folder only root can change. Otherwise its owner
-//! could swap the folder that every service on the computer uses as `/tmp`.
+//! mounts at every start. Only root may change its top folder and the folders above it.
+//! Otherwise their owner could swap the folder that every service uses as `/tmp`.
 
 use rustix::fs::statvfs;
 use serde::Serialize;
@@ -266,10 +266,17 @@ impl System {
                     .into(),
             );
         }
-        let meta =
-            std::fs::symlink_metadata(self.inside(path)).map_err(|e| format!("{text}: {e}"))?;
-        if !meta.is_dir() || meta.uid() != self.owner || meta.mode() & 0o022 != 0 {
-            return Err("other users can change the top folder of that drive".into());
+        // A folder above the drive can be renamed while the drive is mounted.
+        for folder in path.ancestors() {
+            let meta = std::fs::symlink_metadata(self.inside(folder))
+                .map_err(|e| format!("{}: {e}", folder.display()))?;
+            if !meta.is_dir() || meta.uid() != self.owner || meta.mode() & 0o022 != 0 {
+                return Err(if folder == path {
+                    "other users can change the top folder of that drive".into()
+                } else {
+                    format!("other users can change {}", folder.display())
+                });
+            }
         }
         Ok(())
     }
@@ -822,6 +829,12 @@ mod tests {
             assert!(s.place(&["drive", "/mnt/scratch"]).is_err(), "{option}");
         }
         std::fs::write(s.at("etc/fstab"), TABLE).unwrap();
+        // Its owner could rename /mnt and put another folder in its place.
+        let mode = |mode| std::fs::set_permissions(s.at("mnt"), PermissionsExt::from_mode(mode));
+        mode(0o775).unwrap();
+        let refused = s.place(&["drive", "/mnt/scratch"]).unwrap_err();
+        assert_eq!(refused, "other users can change /mnt");
+        mode(0o755).unwrap();
         // A link in place of the folder is never followed.
         std::os::unix::fs::symlink("/etc", s.at("mnt/scratch/workspace-tmp")).unwrap();
         assert!(s.place(&["drive", "/mnt/scratch"]).is_err());

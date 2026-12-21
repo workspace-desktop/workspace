@@ -340,7 +340,7 @@ fn submodules() {
             &["submodule", "add", "-q", sub.to_str().unwrap(), "sub"],
         );
         git(&repo, &["commit", "-qm", "sub"]);
-        for name in ["plain", "module", "revert"] {
+        for name in ["plain", "module", "revert", "own"] {
             let path = folder.join(name);
             git(
                 &repo,
@@ -355,14 +355,20 @@ fn submodules() {
         let admin = repo.join(".git/worktrees");
         fs::create_dir(admin.join("plain/modules")).unwrap();
         fs::write(admin.join("revert/REVERT_HEAD"), "").unwrap();
-        for name in ["plain", "module", "revert"] {
+        // No branch has this commit, and pruning takes the ref to it along.
+        let own = folder.join("own");
+        git(&own, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        git(&own, &["update-ref", "refs/worktree/saved", "HEAD"]);
+        git(&own, &["reset", "-q", "--hard", "main"]);
+        for name in ["plain", "module", "revert", "own"] {
             fs::rename(folder.join(name), folder.join(format!("delete-me--{name}"))).unwrap();
         }
         let report = scan_at(&cfg, true, now() + 7200).unwrap();
-        assert_eq!((report.ready, report.kept), (1, 2), "{:?}", report.items);
+        assert_eq!((report.ready, report.kept), (1, 3), "{:?}", report.items);
         let reason = |name| &report.items.iter().find(|i| i.0 == name).unwrap().1;
         assert!(reason("delete-me--module").contains("submodules"));
         assert!(reason("delete-me--revert").contains("Git is using"));
+        assert!(reason("delete-me--own").contains("refs of its own"));
         assert!(admin.join("module/modules/sub").exists() && !admin.join("plain").exists());
     });
 }

@@ -75,6 +75,20 @@ fn no_submodules(admin: &Path) -> Result<()> {
     check(empty, "This worktree has submodules of its own.")
 }
 
+/// `refs/worktree/saved` and its like belong to one worktree and go with its
+/// registration. No branch or remote has to contain what they point to.
+fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
+    let refs = output(git(admin, end).args([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "refs/worktree",
+        "refs/bisect",
+        "refs/rewritten",
+    ]))?;
+    check(refs.is_empty(), "This worktree has Git refs of its own.")
+}
+
 impl Worktree {
     pub fn inspect(fd: &File, path: &Path, marker: &str, end: Instant) -> Result<Self> {
         let gitfile = child(fd, Path::new(".git"), OFlags::RDONLY | OFlags::NONBLOCK)?;
@@ -156,6 +170,7 @@ impl Worktree {
             )?;
         }
         no_submodules(&admin)?;
+        no_own_refs(&admin, end)?;
         let head = line(&admin.join("HEAD"))?;
         let branch = head.strip_prefix("ref: ").unwrap_or("");
         let oid = output(git(&admin, end).args(["rev-parse", "--verify", "HEAD^{commit}"]))?;
@@ -228,6 +243,7 @@ impl Worktree {
             msg,
         )?;
         no_submodules(&self.admin)?;
+        no_own_refs(&self.admin, self.end)?;
         let name = self
             .admin
             .file_name()
