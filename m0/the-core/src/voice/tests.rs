@@ -387,6 +387,15 @@ fn isolated_turns() {
     assert!(c.voice_button("one".into(), 274, false));
     assert!(!c.voice_button("other".into(), 272, false));
     press(c);
+    // A mouse that goes to sleep has nothing to do with the key.
+    let phase = c.voice.phase;
+    c.voice_device_removed("one");
+    assert!(c.voice.phase == phase && phase != Phase::Idle);
+    c.voice_button("one".into(), 272, true);
+    c.voice_device_removed("one");
+    assert_eq!(c.voice.phase, Phase::Idle);
+    release(c);
+    press(c);
     c.voice_device_removed("kbd");
     assert_eq!(c.voice.phase, Phase::Idle);
     press(c);

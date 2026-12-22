@@ -464,12 +464,10 @@ pub(super) fn owns_window(
     app: &appsearch::AppEntry,
     w: &crate::bus::WinRecord,
 ) -> bool {
-    apps::owns(
-        app,
-        &w.app_id,
-        core.icons.app_name_for(&w.app_id),
-        apps::image_of(w.pid).as_deref(),
-    )
+    let image = apps::image_of(w.pid);
+    let shown = core.icons.app_name_for(&w.app_id);
+    (image.is_some() || !apps::another(app, &w.app_id, &appsearch::all_entries()))
+        && apps::owns(app, &w.app_id, shown, image.as_deref())
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -728,7 +726,7 @@ fn focus(core: &mut TheCore, name: &str) -> Result<String, &'static str> {
 }
 
 /// What [`setting`] does.
-enum Change {
+pub(super) enum Change {
     Run(Command),
     Dark(bool),
 }
@@ -739,7 +737,14 @@ impl From<Command> for Change {
     }
 }
 
-fn setting(
+/// The card says this until it is known how [`setting`] went.
+pub(super) const WAITING: &str = "Waiting for the setting to change.";
+/// Asking a monitor over its cable takes seconds.
+const SETTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the card waits for that.
+pub(super) const WAITING_TIME: std::time::Duration = std::time::Duration::from_secs(17);
+
+pub(super) fn setting(
     core: &mut TheCore,
     change: impl Into<Change>,
     success: &str,
@@ -747,46 +752,36 @@ fn setting(
     const FAILED: &str = "Could not change the setting. Check Settings.";
     const NOTHING: &str =
         "There is nothing to control. Open a player, or use the screen's own buttons.";
-    let turn = core.voice.number;
+    let card = core.voice.card.as_ref().map(|c| c.id);
     let success = success.to_owned();
     let (tx, rx) = calloop::channel::channel::<(bool, bool)>();
     core.loop_handle
         .insert_source(rx, move |event, _, data| {
-            let core = &mut data.state;
             if let calloop::channel::Event::Msg((ok, none)) = event {
-                if core.voice.number == turn && core.voice.phase == super::Phase::Done {
-                    if let Some(card) = core.voice.card.as_mut() {
-                        card.text_now(match (ok, none) {
-                            (true, _) => success.clone(),
-                            (_, true) => NOTHING.into(),
-                            _ => FAILED.into(),
-                        });
-                        if !ok {
-                            card.answer = Some(super::card::Answer::Failure);
-                        }
-                    }
-                    core.set_voice_phase(super::Phase::Done, Some(super::RESULT_TIME));
-                }
+                let result = match (ok, none) {
+                    (true, _) => Ok(success.clone()),
+                    (_, true) => Err(NOTHING),
+                    _ => Err(FAILED),
+                };
+                data.state.setting_changed(card, result);
             }
         })
         .map_err(|_| FAILED)?;
     const NAME: &str = "voice-setting";
-    // Asking a monitor over its cable takes seconds.
-    let limit = std::time::Duration::from_secs(15);
     let done = move |ok, out: String| {
         let _ = tx.send((ok, out.trim() == "none"));
     };
     let started = match change.into() {
-        Change::Dark(on) => core.set_dark_style(NAME, on, limit, done),
+        Change::Dark(on) => core.set_dark_style(NAME, on, SETTING_LIMIT, done),
         Change::Run(mut cmd) => {
             cmd.stdin(Stdio::null()).stderr(Stdio::null());
-            crate::search_panel::run_off_thread(NAME, cmd, limit, true, done)
+            crate::search_panel::run_off_thread(NAME, cmd, SETTING_LIMIT, true, done)
         }
     };
     if !started {
         return Err(FAILED);
     }
-    Ok("Waiting for the setting to change.".into())
+    Ok(WAITING.into())
 }
 
 #[cfg(test)]

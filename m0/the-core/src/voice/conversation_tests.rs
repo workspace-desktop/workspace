@@ -302,6 +302,88 @@ fn nothing_gets_to_the_disk_while_it_is_off() {
 }
 
 #[test]
+fn forgetting_tells_what_went_from_here_and_from_the_file() {
+    let s = Scratch::new("both");
+    let mut c = s.start(ON);
+    // So the numbers in the file and here differ.
+    told(&mut c, "Where is Uppsala?", "In Sweden.", None);
+    told(
+        &mut c,
+        "Which hotels are in Lund?",
+        "Two.",
+        Some(By::Chatgpt),
+    );
+    settle(&c);
+    c.configure(Some(OFF));
+    c.open();
+    settle(&c);
+    let now = "Which hotels are in Uppsala?";
+    for file in [true, false] {
+        told(&mut c, now, "Three.", Some(By::Chatgpt));
+        assert_eq!(sent(&c, "And hostels?", By::Chatgpt).1, [now]);
+        let all = ask(&mut c, "Forget what I said about hotels", By::Chatgpt);
+        assert!(all.text.contains("Uppsala"), "{}", all.text);
+        assert_eq!(all.text.contains("Lund"), file, "{}", all.text);
+        assert!(!all.text.contains("nothing"), "{}", all.text);
+        assert!(!s.disk().contains("Lund"));
+        assert!(sent(&c, "And hostels?", By::Chatgpt).1.is_empty());
+        if file {
+            // Both come back, each to its own place.
+            assert_eq!(undo(&mut c, all), "It is back.");
+            assert!(s.disk().contains("Lund") && !s.disk().contains("in Uppsala"));
+            assert_eq!(sent(&c, "And hostels?", By::Chatgpt).1, [now]);
+            ask(&mut c, "Forget what I said about hotels", By::Chatgpt);
+        }
+    }
+}
+
+#[test]
+fn a_model_that_knows_nothing_of_it_does_not_go_on() {
+    let s = Scratch::new("reader");
+    let mut c = s.start(ON);
+    let secret = "How long should a password be?";
+    told(&mut c, secret, "Long.", Some(By::Local));
+    settle(&c);
+    assert!(c.goes_on(By::Local) && !c.goes_on(By::Chatgpt));
+}
+
+#[test]
+fn an_older_failure_says_nothing_about_the_last_request() {
+    let s = Scratch::new("order");
+    let mut c = s.start(ON);
+    let new = s.0.join("voice-memory/new.json");
+    std::fs::create_dir_all(new.join("x")).unwrap();
+    // The disk is full for the first one and not for the second.
+    c.shared().busy = true;
+    told(&mut c, "Where is Uppsala?", "In Sweden.", None);
+    let repair = move |_| std::fs::remove_dir_all(new).unwrap();
+    c.start(Job::Count(0, Box::new(repair)));
+    told(&mut c, "Close this window", "Closed.", None);
+    work(c.store.as_ref().unwrap(), &c.shared);
+    assert!(!s.disk().contains("Uppsala") && s.disk().contains("Close"));
+    let last = Last::Recent("Close this window".into());
+    assert_eq!(c.last_request(), last);
+}
+
+#[test]
+fn a_question_that_the_disk_did_not_take_hides_the_older_request() {
+    let s = Scratch::new("hides");
+    let mut c = s.start(ON);
+    told(&mut c, "Close this window", "Closed.", None);
+    settle(&c);
+    let new = s.0.join("voice-memory/new.json");
+    std::fs::create_dir_all(new.join("x")).unwrap();
+    told(&mut c, "Where is Uppsala?", "In Sweden.", None);
+    settle(&c);
+    say(&mut c, "What do you know about me?", By::Chatgpt);
+    std::fs::remove_dir_all(new).unwrap();
+    c.close();
+    c.open();
+    settle(&c);
+    assert_eq!(c.last_request(), Last::NotSaved);
+}
+
+#[test]
 fn a_broken_disk_is_an_honest_answer() {
     let s = Scratch::new("broken");
     std::fs::create_dir_all(&s.0).unwrap();

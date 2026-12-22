@@ -70,9 +70,9 @@ enum Change {
 
 /// What the user can take back as long as the card shows it.
 pub(super) struct Undo {
-    taken: Taken,
-    /// False if it was only here, because the memory is off.
-    disk: bool,
+    /// What was only here, because the memory is off.
+    here: Option<Taken>,
+    disk: Option<Taken>,
 }
 
 pub(super) enum Next {
@@ -230,9 +230,8 @@ impl Conversation {
             apply(&change, &mut shared.memory, now);
         }
         shared.behind = !self.settings.on;
-        drop(shared);
         if self.settings.on {
-            self.start(Job::Change(change, now, self.days(), None));
+            self.queue(shared, Job::Change(change, now, self.days(), None));
         }
     }
 
@@ -262,33 +261,36 @@ impl Conversation {
     /// The user said yes, so everything goes.
     pub fn wipe(&mut self, answer: Answer) {
         self.unsaved = None;
-        self.shared().memory.clear(clock());
-        self.finish(Change::Wipe, answer);
+        let mut shared = self.shared();
+        shared.memory.clear(clock());
+        self.finish(shared, Change::Wipe, answer);
     }
 
     /// Bring back what the user just deleted.
     pub fn undo(&mut self, undo: Undo, answer: Answer) {
-        let change = Change::Undo(undo.taken);
         let mut shared = self.shared();
-        let text = if shared.open || !undo.disk {
-            apply(&change, &mut shared.memory, now())
-        } else {
-            String::new()
+        let here = undo.here.map(Change::Undo);
+        let text = here.map(|change| apply(&change, &mut shared.memory, now()));
+        let Some(taken) = undo.disk else {
+            drop(shared);
+            return answer(text.unwrap_or_default().into());
         };
-        drop(shared);
-        if undo.disk {
-            self.finish(change, answer);
-        } else {
-            answer(text.into());
+        let change = Change::Undo(taken);
+        // With the memory off, nothing from the file comes in here.
+        if shared.open && self.settings.on {
+            apply(&change, &mut shared.memory, now());
         }
+        self.finish(shared, change, answer);
     }
 
     /// Change the file, and answer after that.
-    fn finish(&mut self, change: Change, answer: Answer) {
+    fn finish(&self, shared: MutexGuard<'_, Shared>, change: Change, answer: Answer) {
         if self.store.is_none() {
+            drop(shared);
             return answer(NO_PLACE.into());
         }
-        self.start(Job::Change(change, now(), self.days(), Some(answer)));
+        let job = Job::Change(change, now(), self.days(), Some(answer));
+        self.queue(shared, job);
     }
 
     /// Answer a request about the memory itself, as soon as the disk agrees.
@@ -322,7 +324,7 @@ impl Conversation {
         };
         if let Some(known) = known {
             if deletes {
-                return answer(forgot(known, None, true));
+                return answer(forgot(known, None, None));
             }
             self.change(Change::Skip);
             return answer(known.into());
@@ -341,23 +343,30 @@ impl Conversation {
             offset: crate::nightlight::local_offset(now as i64),
             mark: self.settings.on,
         };
+        let mut answer = answer;
         let mut shared = self.shared();
         if !last {
             shared.memory.skip(now);
+            shared.behind = !self.settings.on;
         }
         if deletes {
             // Gone at once from what the next request could use.
             let before = shared.memory.clone();
             let text = apply(&change, &mut shared.memory, now);
-            if !self.settings.on && last {
+            if !self.settings.on {
                 let taken = before.taken(&shared.memory, last, clock());
-                return answer(forgot(text, taken, false));
+                if last {
+                    drop(shared);
+                    return answer(forgot(text, taken, None));
+                }
+                if let Some(taken) = taken {
+                    let own = answer;
+                    answer = Box::new(move |file| own(with_here(text, taken, file)));
+                }
             }
-        } else {
-            shared.behind = false;
         }
-        drop(shared);
-        self.start(Job::Change(change, now, self.days(), Some(answer)));
+        let job = Job::Change(change, now, self.days(), Some(answer));
+        self.queue(shared, job);
     }
 
     /// What may go to this model with this request.
@@ -388,7 +397,8 @@ impl Conversation {
 
     /// Whether "the other one" can mean an answer from a moment ago.
     pub fn goes_on(&self, reader: By) -> bool {
-        self.unsaved().is_some() || self.shared().memory.goes_on(now(), reader)
+        let unsaved = self.unsaved().is_some_and(|(_, _, by, _)| *by == reader);
+        unsaved || self.shared().memory.goes_on(now(), reader)
     }
 
     /// Whether the last answer was a question, so that a single word answers it.
@@ -414,10 +424,15 @@ impl Conversation {
     }
 
     fn start(&self, job: Job) {
+        self.queue(self.shared(), job);
+    }
+
+    /// The same while the caller still holds what it changed. In between, an
+    /// older job could bring back what the user just deleted.
+    fn queue(&self, mut shared: MutexGuard<'_, Shared>, job: Job) {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let mut shared = self.shared();
         shared.jobs.push_back(job);
         if shared.busy {
             return;
@@ -456,14 +471,15 @@ fn work(store: &Store, shared: &Mutex<Shared>) {
             };
             job
         };
-        let saves = matches!(&job, Job::Change(Change::Add { .. } | Change::Skip, ..));
+        let last = is_last_request(&job);
         let (memory, answer) = run(store, job);
         if let Err(error) = &memory {
             // The words must not get into the log.
             tracing::warn!(kind = ?error.kind(), "could not use the Voice memory");
         }
         let mut shared = lock();
-        if saves && memory.is_err() {
+        // A later request says by itself whether it got to the disk.
+        if last && memory.is_err() && !shared.jobs.iter().any(is_last_request) {
             shared.behind = true;
         }
         if let Ok(Some(memory)) = memory {
@@ -480,13 +496,39 @@ fn work(store: &Store, shared: &Mutex<Shared>) {
     }
 }
 
+/// Whether the file knows the last request once this is done.
+fn is_last_request(job: &Job) -> bool {
+    match job {
+        Job::Change(Change::Add { .. } | Change::Skip, ..) => true,
+        Job::Change(Change::Spoken { recall, mark, .. }, ..) => {
+            *mark && !matches!(recall, Recall::ForgetLast { .. })
+        }
+        _ => false,
+    }
+}
+
 type Done = (io::Result<Option<Memory>>, Option<(Answer, Reply)>);
 
-fn forgot(text: impl Into<String>, taken: Option<Taken>, disk: bool) -> Reply {
+fn forgot(text: impl Into<String>, here: Option<Taken>, disk: Option<Taken>) -> Reply {
+    let undo = (here.is_some() || disk.is_some()).then_some(Undo { here, disk });
     Reply {
         text: text.into(),
-        next: Next::Forgot(taken.map(|taken| Undo { taken, disk })),
+        next: Next::Forgot(undo),
     }
+}
+
+/// Add what was only here to the answer about the file.
+fn with_here(text: String, taken: Taken, file: Reply) -> Reply {
+    let disk = match file.next {
+        Next::Forgot(Some(undo)) => undo.disk,
+        _ => None,
+    };
+    let text = if file.text == NOTHING_ABOUT {
+        text
+    } else {
+        format!("{text}\u{2029}{}", file.text)
+    };
+    forgot(text, Some(taken), disk)
 }
 
 fn run(store: &Store, job: Job) -> Done {
@@ -545,7 +587,7 @@ fn run(store: &Store, job: Job) -> Done {
                 Err(_) => BROKEN.into(),
             };
             let reply = match forgets {
-                Some(_) => forgot(text, taken.filter(|_| result.is_ok()), true),
+                Some(_) => forgot(text, None, taken.filter(|_| result.is_ok())),
                 None => text.into(),
             };
             (
@@ -629,7 +671,7 @@ fn apply(change: &Change, memory: &mut Memory, now: u64) -> String {
         Recall::Forget { about, answers } => {
             let gone = memory.forget(about, *answers);
             match gone.as_slice() {
-                [] => "I found nothing about that, so I deleted nothing.".into(),
+                [] => NOTHING_ABOUT.into(),
                 [one] => format!("I forgot this: {one}"),
                 many => {
                     let mut text = format!("I forgot {} things about {about}:", many.len());
@@ -647,6 +689,7 @@ fn apply(change: &Change, memory: &mut Memory, now: u64) -> String {
 }
 
 const NO_PLACE: &str = "I have no place to keep a memory here.";
+const NOTHING_ABOUT: &str = "I found nothing about that, so I deleted nothing.";
 const BROKEN: &str = "I could not use the memory file, so nothing changed.";
 pub(super) const EMPTY: &str = "The memory is empty.";
 /// The end of an answer by a model that could be about the memory.

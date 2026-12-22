@@ -93,7 +93,17 @@ impl TheCore {
                 .is_ok()
     }
 
+    /// Whether the card still waits for this answer. The user can have stopped
+    /// it or asked for something else.
+    pub(super) fn awaits(&mut self, id: u64) -> bool {
+        let card = self.voice.card.as_mut().filter(|c| c.id == id);
+        card.is_some_and(|c| std::mem::take(&mut c.recalling))
+    }
+
     fn thread_opened(&mut self, id: u64, reply: Option<Reply>) {
+        if !self.awaits(id) {
+            return;
+        }
         if let Some(app) = reply
             .as_ref()
             .filter(|r| r.opened)
@@ -104,10 +114,7 @@ impl TheCore {
                 self.focus_window_by_id(window);
             }
         }
-        let card = self.voice.card.as_mut().filter(|c| c.id == id);
-        if card.is_some_and(|c| std::mem::take(&mut c.recalling)) {
-            self.voice_spoken(reply.map(|r| r.say).ok_or(FAILED));
-        }
+        self.voice_spoken(reply.map(|r| r.say).ok_or(FAILED));
     }
 }
 

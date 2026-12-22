@@ -42,6 +42,22 @@ fn run(m: &mut Motion, from: &mut Instant, ms: u64, sense: Senses) -> (usize, f3
 }
 
 #[test]
+fn it_moves_again_when_reduced_motion_ends() {
+    for mood in [Mood::Think, Mood::Work] {
+        let mut now = Instant::now();
+        let mut m = Motion::new(now, 7);
+        let still = Senses {
+            calm: true,
+            ..senses(mood)
+        };
+        run(&mut m, &mut now, 300, still);
+        assert_eq!(m.next, None);
+        let (frames, _) = run(&mut m, &mut now, 300, senses(mood));
+        assert!(frames > 5, "{mood:?} {frames}");
+    }
+}
+
+#[test]
 fn every_state_joins_every_other_without_a_jump() {
     use Mood::*;
     let moods = [

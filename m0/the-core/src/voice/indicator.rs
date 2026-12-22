@@ -25,6 +25,8 @@ pub(super) struct Page {
     pub height: i32,
     /// How far the longest line goes.
     pub width: i32,
+    /// How far one line is from the next.
+    pub line: i32,
     pub last: usize,
     pub offset: usize,
     pub room: bool,
@@ -168,6 +170,7 @@ pub(super) fn raster(
         pixels,
         height: height / scale,
         width: used,
+        line: text.line,
         room: text.room,
         last,
         offset,

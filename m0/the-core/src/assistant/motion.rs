@@ -362,6 +362,7 @@ pub(super) struct Motion {
     understood: Option<u64>,
     moved: [f32; 2],
     touched: bool,
+    calm: bool,
     pub pose: Pose,
     pub next: Option<Instant>,
 }
@@ -391,6 +392,7 @@ impl Motion {
             understood: None,
             moved: [0.; 2],
             touched: false,
+            calm: false,
             pose: Clip::Fold.sample(1.),
             next: None,
         }
@@ -462,7 +464,8 @@ impl Motion {
             .understood
             .replace(sense.understood)
             .is_some_and(|old| sense.understood > old);
-        let mut due = changed || nod || self.touched || self.next.is_some_and(|t| t <= now);
+        let calm = std::mem::replace(&mut self.calm, sense.calm) != sense.calm;
+        let mut due = changed || calm || nod || self.touched || self.next.is_some_and(|t| t <= now);
         let resting = self.next.is_none_or(|t| t > self.last + SLOW);
         if !due && resting {
             // Something outside has to change first.

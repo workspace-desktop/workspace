@@ -192,6 +192,17 @@ impl Desk {
         });
     }
 
+    /// The voice process is done with this request, and Core is not.
+    fn settled(&mut self) {
+        let turn = self.core().voice.number;
+        let body = match self.core().voice.staying() {
+            true => Body::Superseded {},
+            false => Body::LocalResult(Tool::Unavailable {}),
+        };
+        let protocol = self.core().voice.protocol.as_mut().unwrap();
+        protocol.on_helper(&Message { turn, body }).unwrap();
+    }
+
     /// Click the card this far from its right edge and below its top.
     #[track_caller]
     fn click(&mut self, right: i32, top: i32) {
@@ -723,6 +734,103 @@ fn requests_follow_each_other_and_know_the_last_one() {
     d.ended();
     let last = d.core().voice.conversation.last_request();
     assert_eq!(last, Last::Nothing);
+}
+
+/// The request that was just heard is for a setting that a program changes.
+#[track_caller]
+fn change(d: &mut Desk, program: &str) {
+    d.settled();
+    let command = std::process::Command::new(program);
+    let text = tools::setting(d.core(), command, "It is on.").unwrap();
+    let card = d.core().voice.card.as_mut().unwrap();
+    card.answer = Some(card::Answer::Local);
+    d.core().voice_done(Some(text), None);
+    assert_eq!(d.words(), tools::WAITING);
+    // A monitor can take 15 seconds.
+    let left = d.core().voice.deadline.unwrap() - Instant::now();
+    assert!(left > Duration::from_secs(15), "{left:?}");
+}
+
+#[test]
+fn a_setting_tells_how_it_went() {
+    if !isolated("a_setting_tells_how_it_went") {
+        return;
+    }
+    let shows = |words: &'static str| {
+        move |v: &Voice| v.card.as_ref().is_some_and(|c| c.words.starts_with(words))
+    };
+    let mut d = Desk::new();
+    d.core().say_yes();
+    // While a key is held, and then in a conversation.
+    d.key(true);
+    d.ready();
+    d.until("hold", |v| v.phase == Phase::Listening);
+    std::thread::sleep(stay::TAP);
+    d.key(false);
+    d.until("words", |v| v.phase == Phase::Submitted);
+    change(&mut d, "/usr/bin/true");
+    d.until("the result", shows("It is on."));
+    assert_eq!(d.core().voice.phase, Phase::Done);
+    let left = d.core().voice.deadline.unwrap() - Instant::now();
+    assert!(left <= RESULT_TIME, "{left:?}");
+    pause();
+    d.core().start_stay();
+    d.listening();
+    for (program, words) in [("true", "It is on."), ("false", "Could not change")] {
+        d.hear("What is a worktree?");
+        d.asked();
+        change(&mut d, &format!("/usr/bin/{program}"));
+        d.until("the result", shows(words));
+        d.next();
+        assert!(!d.core().voice.folded());
+        let left = d.core().voice.deadline.unwrap() - Instant::now();
+        assert!(left <= RESULT_TIME, "{left:?}");
+        let card = d.core().voice.card.as_ref().unwrap();
+        let failed = card.answer == Some(card::Answer::Failure);
+        assert_eq!(failed, program == "false");
+    }
+    // A later request has the card now.
+    d.hear("What is a worktree?");
+    d.asked();
+    change(&mut d, "/usr/bin/true");
+    let old = d.core().voice.card.as_ref().map(|c| c.id);
+    d.next();
+    d.hear("Go to workspace 2.");
+    d.core().setting_changed(old, Ok("It is on.".into()));
+    assert_ne!(d.words(), "It is on.");
+}
+
+#[test]
+fn a_stopped_request_waits_for_no_answer() {
+    if !isolated("a_stopped_request_waits_for_no_answer") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    let asks = |d: &mut Desk| {
+        d.hear("What is a worktree?");
+        d.asked();
+        let card = d.core().voice.card.as_mut().unwrap();
+        card.recalling = true;
+        card.id
+    };
+    let id = asks(&mut d);
+    assert!(!d.core().awaits(id + 1000));
+    assert!(d.core().awaits(id) && !d.core().awaits(id));
+    d.settled();
+    d.core().voice_done(Some("Here it is.".into()), None);
+    d.next();
+    // Another request comes before the answer.
+    let id = asks(&mut d);
+    d.say(Body::Superseded {});
+    assert!(!d.core().awaits(id));
+    d.next();
+    let id = asks(&mut d);
+    d.core().cancel_voice();
+    assert!(!d.core().awaits(id));
+    d.ended();
 }
 
 #[test]

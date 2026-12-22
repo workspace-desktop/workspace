@@ -721,10 +721,16 @@ impl TheCore {
     }
 
     pub(crate) fn voice_device_removed(&mut self, device: &str) {
-        let attending = self.voice.input.attending.is_some();
+        let input = &self.voice.input;
+        let attending = input.attending.is_some();
+        // Its key or button will never come up.
+        let mut held = input.key.iter().chain(&input.buttons);
+        let held = held.any(|p| p.0 == device);
         self.voice.input.remove(device);
         if !self.voice.staying() {
-            self.cancel_voice();
+            if held {
+                self.cancel_voice();
+            }
         } else if attending && self.voice.input.attending.is_none() {
             self.stay_attend(2);
         }
@@ -1286,6 +1292,7 @@ impl TheCore {
             self.voice.snapshot = None;
             let muted = self.voice.muted();
             if let Some(card) = self.voice.card.as_mut() {
+                card.recalling = false;
                 card.ink = ink::Ink::default();
                 // Muting leaves an answer on the screen.
                 if !muted || card.answer.is_none() {
@@ -1473,17 +1480,43 @@ impl TheCore {
             self.stay_answered();
             return;
         }
-        let reading = self.voice.card.as_ref().is_some_and(Card::reading);
+        let card = self.voice.card.as_ref();
+        let reading = card.is_some_and(Card::reading);
+        let waits = card.is_some_and(|c| c.words == tools::WAITING);
         self.set_voice_phase(
             Phase::Done,
             if choosing {
                 Some(CHOICE_TIME)
+            } else if waits {
+                Some(tools::WAITING_TIME)
             } else {
                 (!reading || fits).then_some(RESULT_TIME)
             },
         );
         if restore {
             self.refresh_pointer_focus();
+        }
+    }
+
+    /// A setting changed, or did not. By now the card can be gone or show
+    /// something newer.
+    fn setting_changed(&mut self, id: Option<u64>, result: Result<String, &'static str>) {
+        let card = self.voice.card.as_mut();
+        let Some(card) = card.filter(|c| Some(c.id) == id && c.words == tools::WAITING) else {
+            return;
+        };
+        if result.is_err() {
+            card.answer = Some(card::Answer::Failure);
+        }
+        card.text_now(result.unwrap_or_else(Into::into));
+        match self.voice.phase {
+            Phase::Done => self.set_voice_phase(Phase::Done, Some(RESULT_TIME)),
+            phase @ (Phase::Staying | Phase::Muted) => {
+                let time = self.stay_reading_time();
+                self.set_voice_phase(phase, Some(time));
+            }
+            // The microphone is opening again, with a time limit of its own.
+            _ => self.queue_redraw(),
         }
     }
 

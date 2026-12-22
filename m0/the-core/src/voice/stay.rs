@@ -592,6 +592,7 @@ impl TheCore {
                 card.ink = super::ink::Ink::default();
             }
             card.folded = true;
+            card.recalling = false;
             card.release_panel();
             card.forget_room();
             card.clear_preview();
@@ -876,12 +877,14 @@ impl TheCore {
     }
 
     /// Long answers stay until they can be read.
-    fn stay_reading_time(&self) -> Duration {
+    pub(super) fn stay_reading_time(&self) -> Duration {
         let Some(card) = self.voice.card.as_ref() else {
             return RESULT_TIME;
         };
         if !card.rows.is_empty() {
             super::CHOICE_TIME
+        } else if card.words == tools::WAITING {
+            tools::WAITING_TIME
         } else if card.reading() {
             let seconds = 5 + card.words.chars().count() as u64 / 14;
             Duration::from_secs(seconds.clamp(8, 60))

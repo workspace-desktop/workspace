@@ -449,6 +449,16 @@ pub(super) fn image_of(pid: u32) -> Option<String> {
         .and_then(|m| mounted_image(exe, &m))
 }
 
+/// Whether the window names another installed app, and this exact name is not
+/// the one of `app`. The Flatpak of a browser is not the browser of the system.
+pub(super) fn another(app: &AppEntry, app_id: &str, all: &[(String, AppEntry)]) -> bool {
+    let is = |a: &AppEntry| {
+        let id = a.path.file_stem().and_then(|s| s.to_str());
+        id.is_some_and(|id| id.eq_ignore_ascii_case(app_id.trim()))
+    };
+    !is(app) && all.iter().any(|(_, a)| is(a))
+}
+
 /// Whether a window belongs to `app`. `shown` is the name in its desktop
 /// entry, `image` the AppImage it runs from.
 pub(super) fn owns(app: &AppEntry, app_id: &str, shown: Option<&str>, image: Option<&str>) -> bool {
@@ -720,5 +730,16 @@ pub(crate) mod tests {
         assert!(!owns(&firefox, "com.other.firefox", None, None));
         assert!(!owns(&firefox, "t3code", None, stable.as_deref()));
         assert!(owns(&firefox, "navigator", Some("Firefox"), None));
+        // Both kinds are installed. Each has its own windows.
+        let all = [
+            desktop("firefox", "Firefox", &[]),
+            desktop("org.mozilla.firefox", "Firefox", &[]),
+        ];
+        let [(_, system), (_, flatpak)] = &all;
+        assert!(owns(system, "org.mozilla.firefox", None, None));
+        assert!(another(system, "org.mozilla.firefox", &all));
+        assert!(!another(flatpak, "org.mozilla.firefox", &all));
+        assert!(another(flatpak, "firefox", &all) && !another(system, "Firefox", &all));
+        assert!(!another(system, "org.mozilla.firefox", &all[..1]));
     }
 }

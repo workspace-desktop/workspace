@@ -110,7 +110,7 @@ pub(super) struct Card {
     copy: Option<&'static str>,
     body: Option<Page>,
     /// Where the words start, counted from the top of the card.
-    body_top: i32,
+    pub body_top: i32,
     pub label: String,
     pub answer: Option<Answer>,
     pub model_replied: bool,
@@ -124,8 +124,11 @@ pub(super) struct Card {
     pub words: String,
     pub copied: bool,
     full: bool,
-    drawing: bool,
+    pub drawing: bool,
     worker: Option<mpsc::SyncSender<Text>>,
+    /// Goes up when the words of the room are gone. A thread from before can
+    /// still send them.
+    rooms: u32,
     pending: Option<Text>,
     next: Instant,
     outlines: Vec<Outline>,
@@ -141,7 +144,7 @@ pub(super) struct Card {
     pub portrait: Option<Portrait>,
     released: Option<Instant>,
     pub reduced: bool,
-    text_scale: f32,
+    pub text_scale: f32,
     pub id: u64,
     /// Part of a conversation, so the microphone is on all the time.
     pub stay: bool,
@@ -259,6 +262,7 @@ impl Card {
             full: false,
             drawing: false,
             worker: None,
+            rooms: 0,
             pending: None,
             next: Instant::now(),
             shown: vec![],
@@ -396,9 +400,11 @@ impl Card {
         service(config, self.live, self.screened == Some(true)).map_or(HERE, |s| s.sent)
     }
 
-    /// The choice under `pos`. The first line is the question.
+    /// The choice under `pos`. The first line is the question. The text size
+    /// can have changed since the rows were drawn.
     pub fn row_at(&self, pos: Point<i32, Logical>) -> Option<usize> {
-        let line = (ROW as f32 * self.text_scale).round() as i32;
+        let own = || (ROW as f32 * self.text_scale).round() as i32;
+        let line = self.body.as_ref().map_or_else(own, |b| b.line);
         let y = pos.y - self.bounds.loc.y - self.body_top - line;
         let row = usize::try_from(y.div_euclid(line)).ok()?;
         (row < self.rows.len()).then_some(row)
@@ -751,12 +757,17 @@ impl Card {
         }
     }
 
+    #[cfg(test)]
+    pub fn outlines(&self) -> usize {
+        self.outlines.len()
+    }
+
     /// Drop panel-only GPU and raster buffers while folded to the small label.
     pub fn release_panel(&mut self) {
         self.glass = wave::Glass::default();
         self.fallback = None;
         self.body = None;
-        self.outlines.clear();
+        self.outlines.fill_with(Outline::default);
     }
 
     /// The last word of a conversation or of two taps, on the label.
@@ -810,6 +821,7 @@ impl Card {
         if self.folded {
             self.worker = None;
             self.drawing = false;
+            self.rooms += 1;
         }
     }
 
@@ -1137,7 +1149,7 @@ impl TheCore {
             return;
         }
         // An answer outlives its turn in a conversation.
-        let id = card.id;
+        let (id, rooms) = (card.id, card.rooms);
         let scale = card.screens[card.primary].scale.ceil().clamp(1., 2.) as i32;
         let dark = card.dark;
         let (worker, requests) = mpsc::sync_channel::<Text>(1);
@@ -1146,9 +1158,12 @@ impl TheCore {
             .loop_handle
             .insert_source(rx, move |event, _, data| {
                 let state = &mut data.state;
-                let Some(card) = state.voice.card.as_mut().filter(|c| c.id == id) else {
+                let Some(card) = state.voice.card.as_mut() else {
                     return;
                 };
+                if (card.id, card.rooms) != (id, rooms) {
+                    return;
+                }
                 if let Event::Msg(page) = event {
                     card.drawing = false;
                     if page.room {
@@ -1209,7 +1224,9 @@ impl TheCore {
         let Some(card) = self.voice.card.as_mut() else {
             return false;
         };
+        // A folded card still knows where it was.
         if card.compact
+            || card.folded
             || !self
                 .seat
                 .get_pointer()

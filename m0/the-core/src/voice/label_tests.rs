@@ -424,6 +424,71 @@ fn words_that_count_open_the_card_where_they_are() {
 }
 
 #[test]
+fn a_card_that_folded_takes_nothing_from_the_apps() {
+    if !isolated("label::a_card_that_folded_takes_nothing_from_the_apps") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    s.desk.hear("What is a worktree?");
+    s.desk.asked();
+    s.desk.settled();
+    s.core()
+        .voice_done(Some("A second folder of one project.".into()), None);
+    s.settle();
+    let panel = s.card().bounds;
+    s.point(panel.loc.x + 60, panel.loc.y + 60);
+    assert!(!s.card().folded && s.core().scroll_voice(15.));
+    s.core().fold_stay();
+    s.settle();
+    s.point(panel.loc.x + 60, panel.loc.y + 60);
+    assert!(!s.core().scroll_voice(15.));
+    // A mark that comes now still has a place on every display.
+    let screens = s.card().screens.len();
+    assert_eq!(s.card().outlines(), screens);
+}
+
+#[test]
+fn a_click_finds_its_row_after_the_text_size_changed() {
+    if !isolated("label::a_click_finds_its_row_after_the_text_size_changed") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    s.card().folded = false;
+    s.card().answer = Some(card::Answer::Local);
+    s.card().rows = vec!["Yes".into(), "No".into()];
+    s.card().text_now("Sure?\u{2029}Yes\u{2029}No".into());
+    s.settle();
+    let row = |s: &mut Shown| {
+        let (loc, top) = (s.card().bounds.loc, s.card().body_top);
+        [54, 90, 126].map(|y| s.card().row_at(loc + Point::from((60, top + y))))
+    };
+    assert_eq!(row(&mut s), [Some(0), Some(1), None]);
+    s.card().text_scale = 2.;
+    assert_eq!(row(&mut s), [Some(0), Some(1), None]);
+}
+
+#[test]
+fn words_from_before_a_mute_never_come_back() {
+    if !isolated("label::words_from_before_a_mute_never_come_back") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    s.overhear("Something private");
+    let now = Instant::now();
+    s.core().shape_voice_text(now);
+    assert!(s.card().drawing);
+    // The page is ready, and nobody has read it yet.
+    std::thread::sleep(Duration::from_millis(400));
+    s.card().forget_room();
+    s.card().hear_room("Hello".into(), 400, 1);
+    s.desk
+        .events
+        .dispatch(Some(Duration::ZERO), &mut s.desk.data)
+        .unwrap();
+    assert!(s.card().room.page.is_none());
+}
+
+#[test]
 fn a_held_key_has_a_way_out_on_every_display() {
     if !isolated("label::a_held_key_has_a_way_out_on_every_display") {
         return;
