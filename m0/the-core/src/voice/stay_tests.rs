@@ -67,16 +67,19 @@ impl Desk {
         }
     }
 
-    /// The microphone opens only after the label is on both displays.
+    /// The microphone opens only after the label is on its display.
     #[track_caller]
     fn listening(&mut self) {
         self.until("ready", |v| v.phase == Phase::Ready);
+        let label = self.core().voice.card.as_ref().unwrap().output();
         for output in self.outputs.clone() {
-            assert!(!self.core().voice.microphone());
-            self.turn();
-            assert_eq!(self.core().voice.phase, Phase::Ready);
-            self.core().voice.presented(&output);
+            let voice = &mut self.core().voice;
+            voice.submitted(&output, output != label, Instant::now());
         }
+        assert!(!self.core().voice.microphone());
+        self.turn();
+        assert_eq!(self.core().voice.phase, Phase::Ready);
+        self.core().voice.presented(&label);
         self.until("listening", |v| v.phase == Phase::Staying && v.microphone);
     }
 
@@ -887,6 +890,219 @@ fn muting_keeps_the_conversation_and_the_answer() {
     d.until("muted", |v| v.phase == Phase::Muted && !v.microphone());
     d.core().end_stay("Stopped listening.");
     d.ended();
+}
+
+#[test]
+fn a_voice_process_that_hangs_does_not_keep_the_microphone() {
+    if !isolated("a_voice_process_that_hangs_does_not_keep_the_microphone") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().voice.config.model = "deaf".into();
+    d.core().start_stay();
+    d.listening();
+    d.hear("What is a worktree?");
+    d.core().mute_stay(true, 0);
+    assert!(d.core().voice.microphone());
+    let since = Instant::now();
+    d.until("closed", |v| !v.microphone());
+    assert!(since.elapsed() < stay::CLOSE + Duration::from_millis(500));
+    // The conversation goes on without the answer, with a new process.
+    let v = &d.core().voice;
+    assert!(v.peer.is_none() && v.staying());
+    assert_eq!(v.phase, Phase::Muted);
+    assert_eq!(d.words(), FAILED);
+    d.core().mute_stay(false, 8);
+    d.listening();
+    // Unmuted before the limit, so there is nothing left to go on with.
+    d.hear("What is a worktree?");
+    d.core().mute_stay(true, 0);
+    d.core().mute_stay(false, 8);
+    d.until("ended", |v| !v.staying() && v.phase == Phase::Done);
+    assert!(!d.core().voice.microphone());
+    assert_eq!(d.words(), FAILED);
+    d.ended();
+}
+
+#[test]
+fn an_old_mute_does_not_end_the_next_turn() {
+    if !isolated("an_old_mute_does_not_end_the_next_turn") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    d.hear("What is a worktree?");
+    d.core().mute_stay(true, 0);
+    // Something covers the desktop before the process answers.
+    d.core().interrupt_voice();
+    d.until("muted", |v| v.phase == Phase::Muted && !v.microphone());
+    d.core().mute_stay(false, 8);
+    d.listening();
+    let end = Instant::now() + stay::CLOSE;
+    while Instant::now() < end {
+        d.turn();
+    }
+    d.turn();
+    assert!(d.core().voice.staying() && d.core().voice.microphone());
+}
+
+#[test]
+fn an_answer_that_comes_before_the_mute_ends_nothing() {
+    if !isolated("an_answer_that_comes_before_the_mute_ends_nothing") {
+        return;
+    }
+    for model in ["late-mute", "deaf"] {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().voice.config.model = model.into();
+        d.core().start_stay();
+        d.listening();
+        d.hear("What is a worktree?");
+        d.asked();
+        // A second click while the microphone closes changes nothing.
+        for on in [true, false, true] {
+            d.core().mute_stay(on, 0);
+        }
+        d.say(Body::Result(Tool::Reply {
+            text: "A second folder.".into(),
+            mark: None,
+        }));
+        let v = &d.core().voice;
+        assert!(v.phase == Phase::Muted && v.microphone());
+        d.core().mute_stay(false, 8);
+        assert_eq!(d.core().voice.phase, Phase::Muted);
+        d.until("closed", |v| !v.microphone());
+        d.listening();
+    }
+}
+
+#[test]
+fn a_mute_or_a_dialog_can_come_while_core_still_works() {
+    if !isolated("a_mute_or_a_dialog_can_come_while_core_still_works") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    let works = |d: &mut Desk| {
+        d.hear("What is a worktree?");
+        d.asked();
+        let card = d.core().voice.card.as_mut().unwrap();
+        card.recalling = true;
+        let id = card.id;
+        d.settled();
+        id
+    };
+    let id = works(&mut d);
+    d.core().mute_stay(true, 0);
+    d.until("closed", |v| !v.microphone());
+    assert!(d.core().voice.staying() && d.core().awaits(id));
+    d.core().voice_done(Some("Here it is.".into()), None);
+    assert_eq!(d.core().voice.phase, Phase::Muted);
+    assert_eq!(d.words(), "Here it is.");
+    d.core().mute_stay(false, 8);
+    d.listening();
+    let id = works(&mut d);
+    d.core().interrupt_voice();
+    d.until("closed", |v| !v.microphone());
+    assert!(d.core().voice.staying() && !d.core().awaits(id));
+    d.listening();
+}
+
+#[test]
+fn a_slow_start_or_a_mute_leaves_no_old_limit() {
+    if !isolated("a_slow_start_or_a_mute_leaves_no_old_limit") {
+        return;
+    }
+    // A limit in the past would wake Core again and again.
+    let calm = |d: &mut Desk| {
+        d.turn();
+        let next = d.core().voice.next_deadline();
+        assert!(next.is_none_or(|at| at > Instant::now()));
+    };
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().voice.config.model = "blocked".into();
+    d.core().start_stay();
+    std::thread::sleep(stay::RESUME);
+    assert_eq!(d.core().voice.phase, Phase::Starting);
+    calm(&mut d);
+    d.core().mute_stay(true, 0);
+    d.until("muted", |v| v.phase == Phase::Muted);
+    calm(&mut d);
+}
+
+#[test]
+fn the_wheel_reaches_the_app_when_no_card_is_drawn() {
+    if !isolated("the_wheel_reaches_the_app_when_no_card_is_drawn") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().live.now_idle();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    d.hear("What is a worktree?");
+    d.asked();
+    let at = d.core().seat.get_pointer().unwrap().current_location();
+    let from = (at.x as i32 - 50, at.y as i32 - 50).into();
+    let card = d.core().voice.card.as_mut().unwrap();
+    card.bounds = smithay::utils::Rectangle::new(from, (488, 154).into());
+    assert!(!card.folded && d.core().voice_card_hidden());
+    assert!(!d.core().scroll_voice(15.));
+}
+
+#[test]
+fn a_text_field_says_that_a_conversation_is_open() {
+    use std::io::Read;
+    if !isolated("a_text_field_says_that_a_conversation_is_open") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    let (socket, mut field) = std::os::unix::net::UnixStream::pair().unwrap();
+    d.core().set_test_sheet(Some(socket), (50., 50.).into());
+    d.until("closed", |v| v.phase == Phase::Idle);
+    d.core().voice.dictation_valid = true;
+    d.core().sheet_voice(0, 5, b'P', 0);
+    let mut said = [0; 200];
+    let size = field.read(&mut said).unwrap();
+    let said = String::from_utf8_lossy(&said[..size]);
+    assert!(said.contains("End the Voice conversation first."), "{said}");
+    assert!(!d.core().sheet_talking() && d.core().voice.phase == Phase::Idle);
+    d.core().set_test_sheet(None, (50., 50.).into());
+    d.listening();
+}
+
+#[test]
+fn a_key_that_came_up_unseen_works_at_once() {
+    if !isolated("a_key_that_came_up_unseen_works_at_once") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    pause();
+    assert_eq!(d.key(true), KeyAction::Attend);
+    // Its keyboard is gone in the middle of a line.
+    let drag = ("mouse".to_owned(), 0x110);
+    d.core().voice.input.drawing_buttons.insert(drag);
+    d.core().voice_device_removed("kbd");
+    assert!(!d.core().voice.input.drawing());
+    pause();
+    assert_eq!(d.key(true), KeyAction::Attend);
+    d.core().voice_session(false);
+    d.core().voice_session(true);
+    d.until("off", |v| v.phase == Phase::Idle);
+    assert_eq!(d.key(true), KeyAction::Start);
+    d.key(false);
 }
 
 #[test]

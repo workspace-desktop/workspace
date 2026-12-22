@@ -104,6 +104,19 @@ impl Shown {
         pictures
     }
 
+    /// One frame of a real session, which tells Voice on which displays it
+    /// drew something.
+    fn frame(&mut self) -> [bool; 2] {
+        let at = Instant::now();
+        self.draw();
+        let shows = [0, 1].map(|i| !self.screens[i].drawn.is_empty());
+        for (i, shows) in shows.into_iter().enumerate() {
+            let output = self.screens[i].output.clone();
+            self.core().voice.submitted(&output, shows, at);
+        }
+        shows
+    }
+
     /// Give the text worker time, then draw.
     fn settle(&mut self) -> Vec<Vec<u8>> {
         for _ in 0..12 {
@@ -486,6 +499,85 @@ fn words_from_before_a_mute_never_come_back() {
         .dispatch(Some(Duration::ZERO), &mut s.desk.data)
         .unwrap();
     assert!(s.card().room.page.is_none());
+}
+
+// The other display has no label, so nothing may wait for it.
+#[test]
+fn a_conversation_opens_the_microphone_with_its_one_label() {
+    if !isolated("label::a_conversation_opens_the_microphone_with_its_one_label") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    let opens = |s: &mut Shown, what: &str| {
+        let end = Instant::now() + Duration::from_secs(4);
+        while !(s.core().voice.phase == Phase::Staying && s.core().voice.microphone) {
+            assert!(Instant::now() < end, "{what}: {:?}", s.core().voice.phase);
+            s.desk.turn();
+            s.frame();
+        }
+        assert_eq!(s.frame(), [true, false], "{what}");
+    };
+    let off = |s: &mut Shown| {
+        s.core().end_stay(stay::QUIETLY);
+        s.desk.ended();
+        pause();
+    };
+    s.core().mute_stay(true, 0);
+    s.desk
+        .until("muted", |v| v.phase == Phase::Muted && !v.microphone());
+    s.core().mute_stay(false, stay::OPEN);
+    opens(&mut s, "after a mute");
+    off(&mut s);
+    s.core().start_stay();
+    opens(&mut s, "from quick settings");
+    off(&mut s);
+    // A tap that is over before the voice process is ready.
+    s.core().voice.close();
+    assert_ne!(s.desk.key(true), KeyAction::None);
+    assert_eq!(s.frame(), [true, true]);
+    assert_eq!(s.desk.key(false), KeyAction::Tap);
+    opens(&mut s, "a tap");
+}
+
+#[test]
+fn words_of_the_room_stay_out_of_pictures_while_the_card_opens() {
+    if !isolated("label::words_of_the_room_stay_out_of_pictures_while_the_card_opens") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    s.overhear("the code of the door is four seven one one");
+    s.settle();
+    let range = s.card().overheard.as_ref().unwrap().1.clone();
+    let secret = s.screens[0].drawn[range].to_vec();
+    assert!(!secret.is_empty());
+    s.core().reduced_animations = false;
+    s.desk.say(Body::Attending {
+        state: Attending::Request,
+    });
+    s.draw();
+    // The words fade while the card opens.
+    assert!(s.screens[0].drawn.iter().any(|id| secret.contains(id)));
+    use smithay::backend::renderer::element::Element;
+    let name = s.screens[0].output.name();
+    let marks = &s.core().shown_marks[&name];
+    assert!(!marks.is_empty());
+    assert!(!marks.iter().any(|e| secret.contains(e.id())));
+}
+
+#[test]
+fn a_button_forgets_a_mouse_that_is_gone() {
+    if !isolated("label::a_button_forgets_a_mouse_that_is_gone") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    let [mute, ..] = places(s.label(0), false);
+    s.point(mute.x, mute.y);
+    assert!(s.core().voice_button("one".into(), 0x110, true));
+    assert!(s.core().voice.input.pressed.is_some());
+    s.core().voice_device_removed("two");
+    assert!(s.core().voice.input.pressed.is_some());
+    s.core().voice_device_removed("one");
+    assert!(s.core().voice.input.pressed.is_none());
 }
 
 #[test]

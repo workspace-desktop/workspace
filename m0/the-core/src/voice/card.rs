@@ -303,7 +303,7 @@ impl Card {
     }
 
     /// The next card of a conversation. The W comes from the last one, but
-    /// not the proof that its label is on every display.
+    /// not the proof that its label is on the display.
     pub fn after(mut self, old: Option<Self>) -> Self {
         self.stay = true;
         if let Some(old) = old {
@@ -341,6 +341,12 @@ impl Card {
     /// Room for the W beside the words.
     fn inset(&self) -> i32 {
         self.portrait.as_ref().map_or(0, |p| p.inset(self.width))
+    }
+
+    /// The microphone opens once this display has shown the status. A held key
+    /// has a label on every display, a conversation on one.
+    pub fn must_show(&self, output: &Output) -> bool {
+        !self.stay || *output == self.screens[self.primary].output
     }
 
     pub fn output(&self) -> Output {
@@ -797,7 +803,7 @@ impl Card {
                 offset: usize::MAX,
                 line: (label::LINE as f32 * self.text_scale).round() as i32,
                 lines,
-                width: widest - self.text_at() - Has::Both.room(),
+                width: (widest - self.text_at() - Has::Both.room()).max(1),
                 room: true,
             });
         }
@@ -1218,7 +1224,7 @@ impl TheCore {
     }
 
     pub(crate) fn scroll_voice(&mut self, delta: f64) -> bool {
-        if self.locked() || self.modal.is_some() {
+        if self.locked() || self.modal.is_some() || self.voice_card_hidden() {
             return false;
         }
         let Some(card) = self.voice.card.as_mut() else {
@@ -1458,6 +1464,7 @@ impl TheCore {
             // While the label opens, its words go and the card's come.
             let mut shape = bounds(loc);
             let mut come = 1.;
+            let first = paint.out.len();
             if let Some(grow) = &card.grow {
                 let p = grow.at(now);
                 let from = Rect::new(grow.from.loc - origin, grow.from.size);
@@ -1467,8 +1474,8 @@ impl TheCore {
                     (mix(from.size.w, w), mix(from.size.h, h)).into(),
                 );
                 come = ((p - 0.6) / 0.4).clamp(0., 1.);
-                if let Some(page) = &grow.page {
-                    paint.alpha = alpha * (1. - 2. * p).max(0.);
+                if let Some(page) = grow.page.as_ref().filter(|_| p < 0.5) {
+                    paint.alpha = alpha * (1. - 2. * p);
                     let at = Point::from((card.text_at(), (from.size.h - page.height) / 2));
                     paint.page(page, from.loc + at, page.width);
                 }
@@ -1497,7 +1504,7 @@ impl TheCore {
             if heard {
                 paint.alpha *= card.room.alpha(now, card.reduced);
             }
-            let first = paint.out.len();
+            let faded = paint.out.len();
             let drawn = paint.line(line, top + Point::from((start, 0)), room, heard);
             paint.alpha = alpha * come;
             if heard {
@@ -1512,6 +1519,9 @@ impl TheCore {
                 paint.line(line, top + Point::from((start, 0)), room, false);
                 let state = paint.out.split_off(end);
                 card.overheard = Some((index, first..end, state));
+            } else if faded > first {
+                // The words of the label are still from the room.
+                card.overheard = Some((index, first..faded, vec![]));
             }
             if let Some(text) = card.copy {
                 let line = card.art.line(

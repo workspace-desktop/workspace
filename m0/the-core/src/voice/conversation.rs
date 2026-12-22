@@ -533,12 +533,13 @@ fn forgot(text: impl Into<String>, here: Option<Taken>, disk: Option<Taken>) -> 
 /// Whether what was only here and what was in the file came back.
 fn both(here: String, file: String) -> String {
     let part = "Only a part of it is back.";
-    match (here == BACK, file == BACK) {
-        (true, true) => file,
-        (true, false) => format!("{part}\u{2029}{file}"),
-        (false, true) => format!("{part}\u{2029}{here}"),
-        (false, false) if here == file => file,
-        (false, false) => format!("{here}\u{2029}{file}"),
+    // After a damaged file, a sentence about it follows.
+    match (here == BACK, file.strip_prefix(BACK)) {
+        (true, Some(_)) => file,
+        (true, None) => format!("{part}\u{2029}{file}"),
+        (false, Some(more)) => format!("{part}\u{2029}{here}{more}"),
+        (false, None) if here == file => file,
+        (false, None) => format!("{here}\u{2029}{file}"),
     }
 }
 

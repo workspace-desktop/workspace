@@ -91,6 +91,9 @@ impl TheCore {
         if action == b'P' {
             let error = if !self.voice.config.enabled || !self.voice.dictation_valid {
                 Some("Turn on Voice in Settings.")
+            } else if self.voice.staying() {
+                // It waits until the sheet is gone, and has the microphone.
+                Some("End the Voice conversation first.")
             } else if self.voice.inactive
                 || self.voice.phase != Phase::Idle
                 || !self.owns_sheet(pid)

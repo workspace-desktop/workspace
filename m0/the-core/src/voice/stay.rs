@@ -28,7 +28,7 @@ const START: Duration = Duration::from_secs(6);
 /// a second. After this its process is stopped.
 pub(super) const CLOSE: Duration = Duration::from_millis(1500);
 /// The voice process answers at once while the microphone is open.
-const RESUME: Duration = Duration::from_secs(2);
+pub(super) const RESUME: Duration = Duration::from_secs(2);
 
 /// Every press of the key, also one that a dialog or an app gets.
 #[derive(Default)]
@@ -96,6 +96,8 @@ pub(super) struct Stay {
     pub(super) resume: Option<Instant>,
     /// The user turned the microphone off and wants to go on later.
     muted: bool,
+    /// The voice process has to close the microphone by then.
+    closing: Option<Instant>,
 }
 
 /// Words about the conversation itself. "Do that again" never means them.
@@ -119,6 +121,7 @@ impl Stay {
             go_on: None,
             resume: None,
             muted: false,
+            closing: None,
         }
     }
 }
@@ -163,7 +166,10 @@ impl Voice {
         let stay = self.stay.as_ref()?;
         // With the microphone off, nothing needs an end.
         let quiet = (!stay.muted).then(|| stay.last + self.quiet());
-        [quiet, stay.hint, stay.go_on, stay.resume]
+        // This one counts only between two requests, see `check_stay`.
+        let waits = !stay.muted && self.phase == Phase::Staying;
+        let resume = stay.resume.filter(|_| waits);
+        [quiet, stay.hint, stay.go_on, resume, stay.closing]
             .into_iter()
             .flatten()
             .min()
@@ -200,8 +206,8 @@ impl TheCore {
     }
 
     /// Start a conversation, or ask first. The shell's own quick settings can
-    /// call this too. Nothing opens the microphone before the label is on
-    /// every display.
+    /// call this too. Nothing opens the microphone before the user can
+    /// see the label.
     pub(crate) fn start_stay(&mut self) {
         if self.voice.staying() || !self.stay_allowed() {
             return;
@@ -429,6 +435,16 @@ impl TheCore {
         let Some(stay) = self.voice.stay.as_mut() else {
             return;
         };
+        if stay.closing.take_if(|t| now >= *t).is_some() && self.voice.microphone {
+            // It hangs. Without its process nothing can listen.
+            self.voice.close();
+            match self.voice.phase {
+                Phase::Submitted | Phase::Loading => self.voice_error(FAILED),
+                Phase::Muted => self.stay_muted(),
+                _ => {}
+            }
+            return;
+        }
         let hint = stay.hint.take_if(|t| now >= *t);
         if stay.go_on.take_if(|t| now >= *t).or(hint).is_some() {
             self.stay_label();
@@ -474,7 +490,7 @@ impl TheCore {
             .is_some_and(|c| c.same_screens(self));
         if !busy && (!allowed || !screens) {
             // The conversation goes on after the dialog, and only once the
-            // label is on every display again.
+            // label is back.
             self.stop_turn();
         }
     }
@@ -484,6 +500,9 @@ impl TheCore {
         self.voice.microphone = true;
         if let Some(stay) = self.voice.stay.as_mut() {
             stay.resume = None;
+            if first {
+                stay.closing = None;
+            }
             let window = std::mem::take(&mut stay.window);
             stay.go_on = (window > 0).then(|| Instant::now() + Duration::from_secs(window.into()));
         }
@@ -814,12 +833,18 @@ impl TheCore {
         }
         if !on {
             stay.attention = Attention::Open { seconds };
-            if self.voice.phase == Phase::Muted {
+            // The old microphone closes first, see `stay_muted`.
+            if self.voice.phase == Phase::Muted && !self.voice.microphone {
                 self.open_stay();
             }
         } else if matches!(self.voice.phase, Phase::Submitted | Phase::Loading) {
-            if self.voice.microphone && self.voice.send(Body::Mute {}).is_err() {
-                self.voice_failed(FAILED);
+            let closing = self.voice.protocol.as_ref().is_some_and(Turn::is_muting);
+            if self.voice.microphone && !closing {
+                if self.voice.send(Body::Mute {}).is_err() {
+                    self.voice_failed(FAILED);
+                } else if let Some(stay) = self.voice.stay.as_mut() {
+                    stay.closing = Some(Instant::now() + CLOSE);
+                }
             }
         } else if self.voice.phase != Phase::Idle {
             self.stop_turn();
@@ -843,6 +868,14 @@ impl TheCore {
     /// The voice process closed the microphone during an answer.
     pub(super) fn stay_muted(&mut self) {
         self.voice.microphone = false;
+        if let Some(stay) = self.voice.stay.as_mut() {
+            stay.closing = None;
+        }
+        if self.voice.phase == Phase::Muted && !self.voice.muted() {
+            // The user turned it on again in the meantime.
+            self.open_stay();
+            return;
+        }
         self.stay_label();
         self.stay_next();
     }
@@ -970,6 +1003,14 @@ impl TheCore {
     }
 
     /// The user turned to Workspace with a key or a click.
+    /// The key is up again, or its keyboard is gone.
+    pub(super) fn settle_stay(&mut self) {
+        self.end_stroke();
+        self.voice.input.drawing_buttons.clear();
+        self.stay_attend(2);
+        self.refresh_pointer_focus();
+    }
+
     pub(super) fn stay_attend(&mut self, seconds: u8) {
         if self.voice.staying() && self.voice.microphone {
             let _ = self.voice.send(Body::Attend { seconds });

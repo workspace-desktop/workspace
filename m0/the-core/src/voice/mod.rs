@@ -241,6 +241,7 @@ impl Input {
         if self.attending.as_ref().is_some_and(|(p, _)| p.0 == device) {
             self.attending = None;
         }
+        self.pressed.take_if(|p| p.0 .0 == device);
         for set in [
             &mut self.down,
             &mut self.buttons,
@@ -732,7 +733,7 @@ impl TheCore {
                 self.cancel_voice();
             }
         } else if attending && self.voice.input.attending.is_none() {
-            self.stay_attend(2);
+            self.settle_stay();
         }
     }
 
@@ -864,9 +865,9 @@ impl TheCore {
             false
         };
         if pressed && !repeat {
-            if input.key.as_ref() == Some(physical) {
-                input.key = None;
-            }
+            // It came up while another session had the keyboard.
+            input.key.take_if(|k| k == physical);
+            input.attending.take_if(|(k, _)| k == physical);
             input.escape.remove(physical);
         }
         let input = &mut self.voice.input;
@@ -998,12 +999,7 @@ impl TheCore {
             }
             KeyAction::Attend => self.stay_attend(voice_protocol::MAX_ATTENTION),
             // The last words can start just after the key is up.
-            KeyAction::Settle => {
-                self.end_stroke();
-                self.voice.input.drawing_buttons.clear();
-                self.stay_attend(2);
-                self.refresh_pointer_focus();
-            }
+            KeyAction::Settle => self.settle_stay(),
             KeyAction::EndStay => self.end_stay(stay::QUIETLY),
             KeyAction::Consent => {
                 self.clear_voice();
@@ -1269,7 +1265,7 @@ impl TheCore {
 
     /// Something covers the desktop or the label did not reach a display. This
     /// ends a held key. A conversation closes the microphone and goes on once
-    /// the label is on every display again.
+    /// the label is back.
     pub(crate) fn interrupt_voice(&mut self) {
         if self.voice.staying() {
             self.stop_turn();
@@ -1902,7 +1898,7 @@ impl TheCore {
         }
         let local = matches!(message.body, Body::LocalResult(_));
         match message.body {
-            // The microphone is open and its label is on every display.
+            // The microphone is open and its label is shown.
             Body::Ready {} if self.voice.phase == Phase::Staying && self.voice.microphone => {
                 if monotonic_ns()
                     .and_then(|start_ns| self.voice.send(Body::Listen { start_ns }))
@@ -2254,7 +2250,7 @@ impl TheCore {
                 }
                 Phase::Ready => {
                     if let Some(card) = &self.voice.card {
-                        for screen in &card.screens {
+                        for screen in card.screens.iter().filter(|s| card.must_show(&s.output)) {
                             if !card.shown.iter().any(|(out, _)| *out == screen.output) {
                                 tracing::warn!(output = %screen.output.name(), "Voice indicator was not submitted");
                             }
@@ -2262,7 +2258,10 @@ impl TheCore {
                     }
                     if let Some(udev) = &self.udev {
                         for s in udev.backends.values().flat_map(|b| b.surfaces.values()) {
-                            if s.shown_since.is_none_or(|t| t < self.voice.pressed) {
+                            let card = self.voice.card.as_ref();
+                            if card.is_some_and(|c| c.must_show(&s.output))
+                                && s.shown_since.is_none_or(|t| t < self.voice.pressed)
+                            {
                                 tracing::warn!(output = %s.output.name(), "Voice indicator did not reach the display");
                             }
                         }
@@ -2365,9 +2364,10 @@ impl TheCore {
             // On DRM a successful queue alone does not mean a flip completed.
             && self.voice.card.as_ref().is_some_and(|card| {
                 let submitted = |o:&Output| card.shown.iter().find(|(out,_)|out==o).map(|(_,at)|*at);
-                card.screens.iter().all(|s|submitted(&s.output).is_some())
+                card.screens.iter().filter(|s| card.must_show(&s.output)).all(|s|submitted(&s.output).is_some())
                     && self.udev.as_ref().is_none_or(|udev| udev.backends.values()
                         .flat_map(|b| b.surfaces.values())
+                        .filter(|s| card.must_show(&s.output))
                         .all(|s| submitted(&s.output).zip(s.shown_since).is_some_and(|(frame,shown)|shown>=frame)))
             })
         {

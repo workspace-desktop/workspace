@@ -361,7 +361,17 @@ fn undo_tells_which_part_came_back() {
     assert!(c.shared().memory.requests.is_empty());
     assert!(s.disk().contains("Lund"));
 
+    // A damaged file takes it too, as a new one.
+    c.open();
+    let all = forget(&mut c);
+    std::fs::write(s.0.join("voice-memory/memory.json"), "no").unwrap();
+    let text = undo(&mut c, all);
+    assert!(text.starts_with("It is back."), "{text}");
+    assert!(text.contains("was damaged"), "{text}");
+    assert!(s.disk().contains("Lund"));
+
     // The disk does not take it, but the other part is back.
+    c.close();
     c.open();
     let all = forget(&mut c);
     // A folder with the name of the file that a change writes first.
