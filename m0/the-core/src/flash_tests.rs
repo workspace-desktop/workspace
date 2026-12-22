@@ -179,8 +179,14 @@ impl Desk {
         }
         state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
         let (server, client) = UnixStream::pair().unwrap();
+        // Force close only marks a window whose program it can name.
+        let peer = crate::live::controls::PeerSocket::new(&server);
+        let client_state = ClientState {
+            wayland_peer: Some(peer),
+            ..ClientState::default()
+        };
         display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(client_state))
             .unwrap();
         let conn = Connection::from_socket(client).unwrap();
         let queue = conn.new_event_queue();
