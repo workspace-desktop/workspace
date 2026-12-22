@@ -21,6 +21,7 @@ use smithay::desktop::Window;
 use smithay::input::pointer::{Focus, GrabStartData};
 use smithay::reexports::calloop;
 use smithay::reexports::rustix::process::{pidfd_open, Pid, PidfdFlags};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, SERIAL_COUNTER};
@@ -51,8 +52,27 @@ pub struct Found {
     allowed: bool,
 }
 
-/// See `TheCore::force_close_record`.
-type Clicked = (WinRecord, Vec<WinRecord>, Option<OwnedFd>);
+/// The window under the pointer, as `TheCore::force_close_record` found it.
+struct Picked {
+    /// With its title in full: an X11 window is found by it.
+    win: WinRecord,
+    open: Vec<WinRecord>,
+    /// How many windows of the same connection look the same, this one included.
+    same: usize,
+    /// The process the window belongs to, if that still runs.
+    owner: Option<OwnedFd>,
+    toplevel: XdgToplevel,
+}
+
+impl Picked {
+    /// The app behind it. Reads every process, so not for the main thread.
+    fn target(&self) -> Option<Target> {
+        let target = Target::of(&self.win, &self.open, self.same, self.owner.as_ref()?)?;
+        // The lookup goes by the title. If the window has closed since, what it
+        // found can be another app that looks the same.
+        self.toplevel.is_alive().then_some(target)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ForceClose {
@@ -142,7 +162,7 @@ impl TheCore {
         if self.force_close.found.contains_key(&id) {
             return;
         }
-        let Some((win, open, owner)) = self.force_close_record(id) else {
+        let Some(picked) = self.force_close_record(id) else {
             return;
         };
         let Some(tx) = self.dbus_cmd_tx.clone() else {
@@ -152,22 +172,40 @@ impl TheCore {
         let _ = std::thread::Builder::new()
             .name("force-close".into())
             .spawn(move || {
-                let found = describe(owner.and_then(|o| Target::of(&win, &open, &o)));
+                let found = describe(picked.target());
                 let _ = tx.send(DbusCmd::ForceCloseFound(id, found));
             });
     }
 
-    /// The window's record with its current title, those of all windows, and a
-    /// hold on the process the window belongs to, if that still runs.
-    fn force_close_record(&self, id: u32) -> Option<Clicked> {
+    fn force_close_record(&self, id: u32) -> Option<Picked> {
         let (window, _) = self.window_by_id(id)?;
         let open = self.shared.windows_snapshot();
         let mut win = open.iter().find(|w| w.id == id)?.clone();
         win.pid = self.client_pid_of(&window);
-        // In full: an X11 window is found by its title.
-        (win.title, win.app_id) = crate::overview::window_metadata(&window);
-        let owner = owner(&window, win.pid);
-        (win.pid != 0).then_some((win, open, owner))
+        let look = crate::overview::window_metadata(&window);
+        let same = self
+            .force_close_windows()
+            .filter(|w| {
+                self.client_pid_of(w) == win.pid && crate::overview::window_metadata(w) == look
+            })
+            .count();
+        (win.title, win.app_id) = look;
+        (win.pid != 0).then_some(Picked {
+            owner: owner(&window, win.pid),
+            toplevel: window.toplevel()?.xdg_toplevel().clone(),
+            win,
+            open,
+            same,
+        })
+    }
+
+    /// The windows of every workspace.
+    fn force_close_windows(&self) -> impl Iterator<Item = &Window> {
+        self.space.elements().chain(
+            self.workspaces
+                .iter()
+                .flat_map(|ws| ws.stashed.iter().map(|(w, _)| w)),
+        )
     }
 
     pub(crate) fn force_close_found(&mut self, id: u32, found: Found) {
@@ -187,16 +225,17 @@ impl TheCore {
             .force_close_window_at(pos)
             .filter(|_| left)
             .and_then(|id| self.force_close_record(id));
-        let Some(((win, open, owner), tx)) = target.zip(self.dbus_cmd_tx.clone()) else {
+        let Some((picked, tx)) = target.zip(self.dbus_cmd_tx.clone()) else {
             return false;
         };
         let reply = self.force_close.reply.take();
+        let win = &picked.win;
         tracing::info!(window = win.id, pid = win.pid, app_id = %win.app_id, "force close");
         let _ = std::thread::Builder::new()
             .name("force-close".into())
             .spawn(move || {
                 // Looked up again: the app may have changed since the pointer came.
-                let target = owner.and_then(|o| Target::of(&win, &open, &o));
+                let target = picked.target();
                 let sent = target.as_ref().and_then(Target::kill);
                 if let Some(reply) = reply {
                     let name = target.as_ref().filter(|_| sent.is_some());
@@ -216,13 +255,7 @@ impl TheCore {
     /// cannot end yet, because the kernel waits for a drive or a driver.
     pub(crate) fn force_close_drop(&mut self, pids: Vec<(u32, Arc<OwnedFd>)>) {
         let clients: Vec<_> = self
-            .space
-            .elements()
-            .chain(
-                self.workspaces
-                    .iter()
-                    .flat_map(|ws| ws.stashed.iter().map(|(w, _)| w)),
-            )
+            .force_close_windows()
             .filter(|w| {
                 let pid = self.client_pid_of(w);
                 pids.iter()
