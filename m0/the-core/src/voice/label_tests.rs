@@ -481,6 +481,24 @@ fn a_click_finds_its_row_after_the_text_size_changed() {
 }
 
 #[test]
+fn every_answer_to_a_question_has_one_line() {
+    if !isolated("label::every_answer_to_a_question_has_one_line") {
+        return;
+    }
+    let Some(mut s) = Shown::new() else { return };
+    s.card().folded = false;
+    for scale in [1., 1.5, 2., 3.] {
+        s.card().text_scale = scale;
+        s.card().answer = Some(card::Answer::Local);
+        s.card().rows = conversation::answers(true).map(Into::into).into();
+        let text = s.card().question_text("Forget everything?");
+        s.card().text_now(text);
+        s.settle();
+        assert_eq!(s.card().lines(), Some(3), "{scale}");
+    }
+}
+
+#[test]
 fn words_from_before_a_mute_never_come_back() {
     if !isolated("label::words_from_before_a_mute_never_come_back") {
         return;

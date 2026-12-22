@@ -49,6 +49,10 @@ impl Desk {
             .dispatch(Some(Duration::from_millis(10)), &mut self.data)
             .unwrap();
         self.data.state.check_voice();
+        // Without a connection nothing answers a Cancel. Its limit would be
+        // over at every check.
+        let voice = &self.data.state.voice;
+        assert!(voice.phase != Phase::Cancelling || voice.peer.is_some());
     }
 
     #[track_caller]
@@ -1143,10 +1147,11 @@ fn the_label_moves_when_its_screen_goes() {
         assert!(d.core().voice.card.as_ref().unwrap().output() == left);
     }
     // The microphone is closing already. The label moves all the same.
-    for (model, how) in ["mute", "key", "mute, key", "error", "hangs, key"]
+    for (model, how, dark) in ["mute", "key", "mute, key", "error", "hangs, key"]
         .iter()
         .flat_map(|how| [("talk", *how), ("deaf", *how)])
         .filter(|(model, how)| *model == "deaf" || !how.contains("hangs"))
+        .flat_map(|(model, how)| [(model, how, false), (model, how, true)])
     {
         let mut d = Desk::new();
         d.core().say_yes();
@@ -1172,28 +1177,45 @@ fn the_label_moves_when_its_screen_goes() {
         let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
         let phase = d.core().voice.phase;
         d.core().space.unmap_output(&gone);
-        d.core().space.map_output(&left, (0, 0));
+        if dark {
+            d.core().space.unmap_output(&left);
+        } else {
+            d.core().space.map_output(&left, (0, 0));
+        }
         d.core().check_voice();
         let c = d.core();
         assert!(
             c.voice.microphone() && c.voice.phase == phase,
             "{model} {how}"
         );
-        assert!(c.voice_label_shown(), "{model} {how}");
-        assert!(c.voice.card.as_ref().unwrap().output() == left);
+        assert!(c.voice_label_shown() != dark, "{model} {how}");
+        assert!(dark || c.voice.card.as_ref().unwrap().output() == left);
         d.until("closed", |v| !v.microphone());
+        d.turn();
+        if dark {
+            assert_eq!(d.core().voice.phase, Phase::Idle, "{model} {how}");
+            d.core().space.map_output(&left, (0, 0));
+            d.core().check_voice();
+        }
         if how == "mute" {
             // Still muted, with the label there.
             assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
+            d.core().mute_stay(false, 8);
+            d.listening();
+        } else if dark {
+            assert!(!d.core().voice.staying() && !d.core().voice_label_shown());
         }
     }
     // Muted while Core or the model still works on a request, or while the
     // question to forget everything shows. Both were on the card that went, also
-    // when no screen is left for the label.
+    // when no screen is left for the label. One comes back before the microphone
+    // is closed, after it, or after the user turned it on again.
     for (model, question, dark) in ["talk", "deaf"]
         .iter()
         .flat_map(|model| [(*model, false), (*model, true)])
-        .flat_map(|(model, question)| [(model, question, false), (model, question, true)])
+        .flat_map(|(model, question)| {
+            ["", "short", "same", "long", "unmuted"].map(|dark| (model, question, dark))
+        })
     {
         let mut d = Desk::new();
         d.core().say_yes();
@@ -1212,31 +1234,101 @@ fn the_label_moves_when_its_screen_goes() {
                 mark: None,
             }));
             d.core().voice.choices = Some(plan::Choices::wipe());
-            assert_eq!(d.core().voice.phase, Phase::Muted);
+            let card = d.core().voice.card.as_mut().unwrap();
+            card.answer = Some(card::Answer::Local);
+            card.rows = conversation::answers(true).map(Into::into).into();
+            card.text_now(card.question_text("Forget everything?"));
+            assert!(d.core().voice.phase == Phase::Muted && !d.core().voice.folded());
         }
         assert!(d.core().voice.microphone(), "{model} {question}");
         let gone = d.core().voice.card.as_ref().unwrap().output();
         let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
+        let places = d.outputs.clone().into_iter().zip([0, 1024]);
         d.core().space.unmap_output(&gone);
-        if dark {
-            d.core().space.unmap_output(&left);
-        } else {
+        if dark.is_empty() {
             d.core().space.map_output(&left, (0, 0));
+        } else {
+            d.core().space.unmap_output(&left);
         }
         d.core().check_voice();
         let c = d.core();
-        assert!(c.voice.phase == Phase::Cancelling && c.voice_label_shown() != dark);
+        assert!(c.voice.phase == Phase::Cancelling && c.voice_label_shown() == dark.is_empty());
         assert!(c.voice.choices.is_none() && !c.awaits(id) && !c.awaits_model());
-        if dark {
-            c.space.map_output(&left, (0, 0));
+        if matches!(dark, "short" | "same") {
+            if dark == "same" {
+                // Every screen as before, so the old card still fits.
+                for (output, x) in places {
+                    c.space.map_output(&output, (x, 0));
+                }
+            } else {
+                c.space.map_output(&left, (0, 0));
+            }
             c.check_voice();
             assert!(c.voice.microphone() && c.voice_label_shown(), "{model}");
         }
         d.until("closed", |v| !v.microphone());
-        assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
-        d.core().mute_stay(false, 8);
+        if matches!(dark, "long" | "unmuted") {
+            // Nothing is open and nothing waits for a time that is over.
+            d.turn();
+            let c = d.core();
+            assert!(c.voice.staying() && c.voice.phase == Phase::Idle, "{model}");
+            assert!(c.voice.deadline.is_none() && c.voice.card.is_none());
+            if dark == "unmuted" {
+                c.mute_stay(false, 8);
+                assert!(c.voice.staying() && !c.voice.muted() && c.voice.phase == Phase::Idle);
+            }
+            c.space.map_output(&left, (0, 0));
+            c.check_voice();
+        }
+        if dark != "unmuted" {
+            let c = d.core();
+            assert!(c.voice.phase == Phase::Muted && c.voice_label_shown() && c.voice.folded());
+            d.core().mute_stay(false, 8);
+        }
         d.listening();
         assert!(d.core().voice.choices.is_none());
+    }
+}
+
+#[test]
+fn stopping_a_request_to_t3_code_stops_its_program() {
+    if !isolated("stopping_a_request_to_t3_code_stops_its_program") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let program = home.join("thread.sh");
+    let script = "#!/bin/sh\nmkdir \"$HOME/began\"\nsleep 0.5\nmkdir \"$HOME/sent\"\n";
+    std::fs::write(&program, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
+    std::env::set_var("THESHELL_THREADS", &program);
+    for (how, goes_on) in [("mute", true), ("stop", false), ("newer", false)] {
+        let mut d = Desk::new();
+        d.core().socket_name = "wayland-none".into();
+        d.core().say_yes();
+        d.core().start_stay();
+        d.listening();
+        d.hear("Go to the Workspace thread.");
+        let card = d.core().voice.card.as_mut().unwrap();
+        card.recalling = true;
+        let id = card.id;
+        let thread = voice_protocol::threads::Thread::Open {
+            name: "workspace".into(),
+        };
+        assert!(d.core().open_thread(id, thread));
+        let began = home.join("began");
+        d.until("began", |_| began.exists());
+        match how {
+            "mute" => d.core().mute_stay(true, 0),
+            "stop" => d.core().end_stay(stay::QUIETLY),
+            _ => d.core().stay_superseded(),
+        }
+        d.turn();
+        assert_eq!(d.core().voice.thread.is_some(), goes_on, "{how}");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(home.join("sent").exists(), goes_on, "{how}");
+        let _ = std::fs::remove_dir(home.join("sent"));
+        std::fs::remove_dir(began).unwrap();
     }
 }
 

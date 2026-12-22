@@ -443,6 +443,9 @@ impl TheCore {
             card.folded = true;
             self.voice.card = Some(card);
             self.stay_label();
+        } else if let Some(card) = self.voice.card.as_mut() {
+            // Its own screen can come back. The request must not.
+            card.folded = true;
         }
         self.stop_turn();
     }
@@ -465,6 +468,9 @@ impl TheCore {
             // the microphone counts as open. `voice_closed` goes on from there.
             self.voice.warm = None;
             self.voice.peer = None;
+            if self.voice.phase == Phase::Cancelling {
+                self.set_voice_phase(Phase::Reaping, None);
+            }
             return;
         }
         let hint = stay.hint.take_if(|t| now >= *t);
@@ -915,6 +921,12 @@ impl TheCore {
             .is_some_and(|c| c.same_screens(self));
         if !same {
             let Some(card) = Card::new(self) else {
+                // No screen is left. The turn is over, and `check_stay` brings
+                // the label with the next screen.
+                if self.voice.phase != Phase::Idle {
+                    self.voice.choices = None;
+                    self.clear_voice();
+                }
                 return;
             };
             let old = self.voice.card.take();

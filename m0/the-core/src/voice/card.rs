@@ -369,29 +369,30 @@ impl Card {
         let fits = question.chars().count() <= self.fit();
         let mut text = String::from(if fits { question } else { "Forget all?" });
         for row in &self.rows {
-            text.push('\u{2029}');
-            text.push_str(row);
+            text.push_str(&self.row(row));
         }
         text
     }
 
-    pub fn choice_text(&self) -> String {
+    /// One row below the question, cut to its line.
+    fn row(&self, words: &str) -> String {
         let fit = self.fit();
+        let line = format!("\u{2029}{words}");
+        if line.chars().count() <= fit {
+            return line;
+        }
+        let start = line.chars().take(fit.saturating_sub(1));
+        start.chain(['…']).collect()
+    }
+
+    pub fn choice_text(&self) -> String {
         let mut text = String::from(if self.rows.len() == 1 {
             "Did you mean this?"
         } else {
             "Which one?"
         });
         for (i, name) in self.rows.iter().enumerate() {
-            let mut line = format!("\u{2029}{}.  {name}", i + 1);
-            if line.chars().count() > fit {
-                line = line
-                    .chars()
-                    .take(fit.saturating_sub(1))
-                    .chain(['…'])
-                    .collect();
-            }
-            text.push_str(&line);
+            text.push_str(&self.row(&format!("{}.  {name}", i + 1)));
         }
         text
     }
@@ -978,6 +979,11 @@ impl Card {
     pub fn deadline(&self) -> Option<Instant> {
         let moves = self.tick.into_iter().chain(self.moves);
         self.text_deadline().into_iter().chain(moves).min()
+    }
+    /// How many lines the drawn words take.
+    #[cfg(test)]
+    pub fn lines(&self) -> Option<i32> {
+        self.body.as_ref().map(|b| b.height / b.line)
     }
     #[cfg(test)]
     pub fn timers(&self) -> [bool; 4] {

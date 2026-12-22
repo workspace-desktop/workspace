@@ -296,6 +296,8 @@ pub(crate) struct Voice {
     warm: Option<Instant>,
     timer: Option<(Instant, RegistrationToken)>,
     error: Option<String>,
+    /// The card that asked T3 Code for a thread. Its program ends with this.
+    thread: Option<(u64, std::sync::Arc<()>)>,
 }
 
 impl Voice {
@@ -358,6 +360,7 @@ impl Voice {
             deadline: None,
             warm: None,
             timer: None,
+            thread: None,
             error: None,
         }
     }
@@ -2271,6 +2274,7 @@ impl TheCore {
     }
 
     pub(crate) fn check_voice(&mut self) {
+        self.check_thread();
         self.check_turn();
         self.publish_stay();
     }

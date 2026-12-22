@@ -5,6 +5,7 @@ use calloop::channel::Event;
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use voice_protocol::threads::Thread;
@@ -29,7 +30,13 @@ fn request(thread: &Thread) -> String {
     serde_json::json!({"want": want, "name": name, "message": message}).to_string()
 }
 
-fn run(mut command: Command, request: &str) -> Option<Reply> {
+/// `wanted` is gone as soon as the user stops the request. Then nothing starts,
+/// and a program that runs already ends.
+fn run(mut command: Command, request: &str, wanted: &Weak<()>) -> Option<Reply> {
+    let stopped = || wanted.strong_count() == 0;
+    if stopped() {
+        return None;
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -43,7 +50,7 @@ fn run(mut command: Command, request: &str) -> Option<Reply> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if sent && Instant::now() < end => {
+            Ok(None) if sent && Instant::now() < end && !stopped() => {
                 std::thread::sleep(Duration::from_millis(15));
             }
             _ => {
@@ -84,13 +91,24 @@ impl TheCore {
                 data.state.thread_opened(id, reply);
             }
         });
+        let wanted = Arc::new(());
+        let asked = Arc::downgrade(&wanted);
+        self.voice.thread = Some((id, wanted));
         source.is_ok()
             && std::thread::Builder::new()
                 .name("voice-thread".into())
                 .spawn(move || {
-                    let _ = tx.send(run(command, &request(&thread)));
+                    let _ = tx.send(run(command, &request(&thread), &asked));
                 })
                 .is_ok()
+    }
+
+    /// Stop the program once its card does not wait for it anymore. Called from
+    /// `check_voice`, so every way to end a request counts.
+    pub(super) fn check_thread(&mut self) {
+        let card = self.voice.card.as_ref().filter(|c| c.recalling);
+        let id = card.map(|c| c.id);
+        self.voice.thread.take_if(|(asked, _)| Some(*asked) != id);
     }
 
     /// Whether the card still waits for this answer. The user can have stopped
@@ -129,7 +147,38 @@ mod tests {
             name: "workspace".into(),
             message: "Say \"hi\"".into(),
         };
-        run(command, &request(&thread)).map(|r| (r.say, r.opened))
+        let wanted = Arc::new(());
+        run(command, &request(&thread), &Arc::downgrade(&wanted)).map(|r| (r.say, r.opened))
+    }
+
+    #[test]
+    fn a_stopped_request_ends_its_program() {
+        let file = std::env::temp_dir().join(format!("voice-thread-{}", std::process::id()));
+        let start = |wanted: &Arc<()>| {
+            let mut command = Command::new("/bin/sh");
+            let script = r#"cat > /dev/null; mkdir "$0"; sleep 0.5; mkdir "$0/sent""#;
+            command.args(["-c", script]).arg(&file);
+            let asked = Arc::downgrade(wanted);
+            std::thread::spawn(move || run(command, "{}", &asked).is_none())
+        };
+        let wanted = Arc::new(());
+        let running = start(&wanted);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !file.exists() {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(wanted);
+        assert!(running.join().unwrap());
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!file.join("sent").exists());
+        std::fs::remove_dir(&file).unwrap();
+        // Stopped before the program began.
+        assert_eq!(Weak::<()>::new().strong_count(), 0);
+        let mut command = Command::new("/bin/mkdir");
+        command.arg(&file);
+        assert!(run(command, "{}", &Weak::new()).is_none());
+        assert!(!file.exists());
     }
 
     #[test]
