@@ -1050,6 +1050,11 @@ impl Bus {
             let Some(path) = queue.pop_front() else {
                 return Ok(());
             };
+            // Never what a password field holds.
+            let role: u32 = self.call(peer, &path, ACCESS, "GetRole", &()).await?;
+            if role == 40 {
+                continue;
+            }
             // Firefox tells the words that show only here, and Chromium as
             // the names of the parts. Each part stands as one mark in it.
             let text: Result<String> = self

@@ -724,6 +724,14 @@ fn every_weighty_or_unknown_label_asks() {
     let page = [fake::button("Photos", AREA), fake::text("Pa", AREA), half];
     a.app.browse(SHOP, &page);
     a.must_ask(left(at), "This can pay");
+    // A password field in a button. The question never tells what it holds.
+    let secret = fake::Control {
+        role: 40,
+        value: "hunter2",
+        ..fake::text("Secret", (0, 0, 1, 1))
+    };
+    a.app.browse(SHOP, &[fake::button("Photos", AREA), secret]);
+    a.must_ask(left(at), "which shows \"Secret\"?");
     // A page can make a button editable. It is still no field.
     let mut editable = shows(" ", "Make public");
     editable.bits |= 1 << 7;
