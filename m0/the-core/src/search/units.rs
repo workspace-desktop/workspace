@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use super::calc::{format_quantity, read_number, round_half_away};
+use super::calc::{format_quantity, read_number, round_half_away, HUNDREDTHS_END};
 use super::rates::Rates;
 
 /// Longest query the converter looks at.
@@ -142,7 +142,7 @@ fn resolve(text: &str, units: &Units, rates: Option<&Rates>) -> Option<Unit> {
 }
 
 /// The number and unit text of a quantity query: (value, from, to).
-pub fn parse_quantity_query(query: &str, dec: char) -> Option<(f64, String, Option<String>)> {
+pub fn parse_quantity_query(query: &str, dec: char) -> Option<(f64, Vec<String>)> {
     let mut s = query.trim();
     if s.is_empty() || s.chars().count() > MAX_QUERY {
         return None;
@@ -178,14 +178,8 @@ pub fn parse_quantity_query(query: &str, dec: char) -> Option<(f64, String, Opti
     if rest.is_empty() {
         return None;
     }
-    let words: Vec<&str> = rest.split_whitespace().collect();
-    let value = sign * n;
-    for i in 1..words.len().saturating_sub(1) {
-        if CONNECTORS.contains(&words[i].to_lowercase().as_str()) {
-            return Some((value, words[..i].join(" "), Some(words[i + 1..].join(" "))));
-        }
-    }
-    Some((value, words.join(" "), None))
+    let words = rest.split_whitespace().map(str::to_string).collect();
+    Some((sign * n, words))
 }
 
 /// A finished conversion.
@@ -206,21 +200,24 @@ impl Conversion {
 /// The conversion `query` asks for. `rates` is `None` when currency
 /// conversion is off.
 pub fn convert(query: &str, units: &Units, dec: char, rates: Option<&Rates>) -> Option<Conversion> {
-    let (value, from_text, to_text) = parse_quantity_query(query, dec)?;
-    let mut from = resolve(&from_text, units, rates);
-    let mut to = None;
-    if let Some(to_text) = &to_text {
-        to = resolve(to_text, units, rates);
-        if from.is_none() || to.is_none() {
-            from = Some(resolve(&format!("{from_text} {to_text}"), units, rates)?);
-            to = None;
+    let (value, words) = parse_quantity_query(query, dec)?;
+    let named = |words: &[String]| resolve(&words.join(" "), units, rates);
+    // The first connector with a unit on both sides splits the query: in
+    // "5 sq in in cm2" the first "in" belongs to the unit.
+    let split = (1..words.len().saturating_sub(1))
+        .filter(|&i| CONNECTORS.contains(&words[i].to_lowercase().as_str()))
+        .find_map(|i| Some((named(&words[..i])?, named(&words[i + 1..])?)));
+    let (from, to) = match split {
+        Some(both) => both,
+        None => {
+            let from = named(&words)?;
+            let to = if from.category == "currency" {
+                resolve(&from.to, units, rates)?
+            } else {
+                units.by_id(&from.category, &from.to)?
+            };
+            (from, to)
         }
-    }
-    let from = from?;
-    let to = match to {
-        Some(t) => t,
-        None if from.category == "currency" => resolve(&from.to, units, rates)?,
-        None => units.by_id(&from.category, &from.to)?,
     };
     if to.category != from.category {
         return None;
@@ -235,9 +232,18 @@ pub fn convert(query: &str, units: &Units, dec: char, rates: Option<&Rates>) -> 
             }
         };
         (value / rate(&from.id)?) * rate(&to.id)?
+    } else if from.factor == to.factor && from.offset == to.offset {
+        value
     } else {
-        let base = value * from.factor + from.offset;
-        (base - to.offset) / to.factor
+        let base = value * from.factor;
+        let above = base + from.offset - to.offset;
+        // 32 °F is 0 °C, not the 6e-14 that rounding the numbers in between leaves over.
+        let rounding = 4.0 * f64::EPSILON * base.abs().max(from.offset.abs()).max(to.offset.abs());
+        if above.abs() < rounding {
+            0.0
+        } else {
+            above / to.factor
+        }
     };
     if !result.is_finite() || result.abs() > 1e300 {
         return None;
@@ -250,9 +256,10 @@ pub fn convert(query: &str, units: &Units, dec: char, rates: Option<&Rates>) -> 
     })
 }
 
-/// An amount of money: two decimals from 1 up, four significant digits below 1.
+/// An amount of money: two decimals from 1 up, none from 9e13 up, four
+/// significant digits below 1.
 pub fn format_money(v: f64, dec: char) -> String {
-    if v.abs() < 1.0 || v.abs() >= 1e15 {
+    if v.abs() < 1.0 || v.abs() >= HUNDREDTHS_END {
         return format_quantity(v, dec);
     }
     let cents = round_half_away(v * 100.0);
