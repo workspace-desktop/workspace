@@ -4,7 +4,7 @@ use smithay::reexports::rustix::{net::sockopt::socket_peercred, process::geteuid
 use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,
     errors::ReplyError,
@@ -14,6 +14,7 @@ use x11rb::{
         ErrorKind,
     },
     rust_connection::{DefaultStream, RustConnection},
+    wrapper::ConnectionExt as _,
 };
 
 pub(super) fn owners() -> Option<HashSet<u32>> {
@@ -94,6 +95,93 @@ pub(super) fn disconnect(pid: u32, app: &OwnedFd) {
         }
         conn.kill_client(id).ok()?.check().ok()
     });
+}
+
+/// A title of its own on every X11 window of one process. The bridge does not say
+/// which X11 window a Wayland window is, but it passes each title on. So the window
+/// that shows this title is one of that process. The old titles come back on drop.
+pub(crate) struct Marked {
+    text: String,
+    /// What the changed property of each window held.
+    old: Vec<(Window, Atom, GetPropertyReply)>,
+}
+
+impl Marked {
+    pub fn new(pid: u32) -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        let id = RandomState::new().hash_one(pid);
+        let mut marked = Self {
+            text: format!("Force close {id:016x}"),
+            old: Vec::new(),
+        };
+        let _ = with(|conn| marked.put(conn, pid));
+        marked
+    }
+
+    /// Does the window with this title belong to the process? Waits for the bridge.
+    pub fn reaches(&self, title: impl Fn() -> String) -> bool {
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.old.is_empty() && Instant::now() < until {
+            if title() == self.text {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn put(&mut self, conn: &impl Connection, pid: u32) -> Option<()> {
+        let atom = |name: &[u8]| Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom);
+        let long = (atom(b"_NET_WM_NAME")?, atom(b"UTF8_STRING")?);
+        let short = (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into());
+        for (id, _) in mapped(conn)?.into_iter().filter(|(_, p)| *p == pid) {
+            // The bridge ignores WM_NAME for a window that has the other one.
+            for (name, kind) in [long, short] {
+                let was = conn.get_property(false, id, name, AtomEnum::ANY, 0, 1 << 16);
+                let Ok(was) = was.ok()?.reply() else { break };
+                if name == long.0 && was.type_ == x11rb::NONE {
+                    continue;
+                }
+                self.old.push((id, name, was));
+                let text = self.text.as_bytes();
+                let set = conn.change_property8(PropMode::REPLACE, id, name, kind, text);
+                let _ = set.ok()?.check();
+                break;
+            }
+        }
+        Some(())
+    }
+
+    fn restore(&mut self, conn: &impl Connection) -> Option<()> {
+        for (id, name, was) in self.old.drain(..) {
+            let now = conn.get_property(false, id, name, AtomEnum::ANY, 0, 64);
+            // Gone, or the app has set another title since.
+            if !now
+                .ok()?
+                .reply()
+                .is_ok_and(|p| p.value == self.text.as_bytes())
+            {
+                continue;
+            }
+            // The bridge does not notice when a property goes, so leave an empty one.
+            let (kind, format) = match was.type_ {
+                x11rb::NONE => (AtomEnum::STRING.into(), 8),
+                kind => (kind, was.format),
+            };
+            let (len, value) = (was.value_len, &was.value);
+            let set = conn.change_property(PropMode::REPLACE, id, name, kind, format, len, value);
+            let _ = set.ok()?.check();
+        }
+        Some(())
+    }
+}
+
+impl Drop for Marked {
+    fn drop(&mut self) {
+        if !self.old.is_empty() {
+            let _ = with(|conn| self.restore(conn));
+        }
+    }
 }
 
 pub(super) struct Named {
@@ -226,7 +314,6 @@ fn a_class_has_an_owner_only_if_one_app_uses_it() {
 #[test]
 #[ignore = "requires a disposable Xwayland display with XRes"]
 fn xres_identifies_the_client_and_requests_a_normal_close() {
-    use x11rb::wrapper::ConnectionExt as _;
     let display = std::env::var("THESHELL_TEST_X11").unwrap();
     let (client, screen) = x11rb::connect(Some(&display)).unwrap();
     let root = client.setup().roots[screen].root;
@@ -279,14 +366,70 @@ fn xres_identifies_the_client_and_requests_a_normal_close() {
         .unwrap()
         .check()
         .unwrap();
+    let class = b"instance\0Class\0";
+    client
+        .change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            class,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
     client.map_window(id).unwrap().check().unwrap();
     let (reader, _) = x11rb::connect(Some(&display)).unwrap();
     let pid = std::process::id();
+    let found = named(&reader).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(owner_of(&found, "Class", 1), Some(Owner::One(pid)));
+    assert_eq!(owner_of(&found, "instance", 1), None);
     assert!(windows(&reader, None).unwrap().contains(&pid));
     assert!(windows(&reader, Some(&|_| false)).unwrap().is_empty());
     assert!(windows(&reader, Some(&|owner| owner == pid))
         .unwrap()
         .contains(&pid));
+    // The title of a process reaches its own windows, and goes again.
+    let title = |id, name: Atom| {
+        let p = reader.get_property(false, id, name, AtomEnum::ANY, 0, 64);
+        String::from_utf8(p.unwrap().reply().unwrap().value).unwrap()
+    };
+    let (short, long) = (AtomEnum::WM_NAME.into(), atom(b"_NET_WM_NAME"));
+    let utf8 = atom(b"UTF8_STRING");
+    client
+        .change_property8(PropMode::REPLACE, id, short, AtomEnum::STRING, b"Old")
+        .unwrap();
+    client
+        .change_property8(PropMode::REPLACE, id, long, utf8, "Größe".as_bytes())
+        .unwrap();
+    client.sync().unwrap();
+    let mut marked = Marked {
+        text: "mark".into(),
+        old: Vec::new(),
+    };
+    marked.put(&reader, pid + 1).unwrap();
+    assert!(
+        !marked.reaches(|| "mark".into()),
+        "no window of that process"
+    );
+    marked.put(&reader, pid).unwrap();
+    assert!(marked.reaches(|| title(id, long)));
+    assert!(marked.reaches(|| title(bare, short)), "it had no title");
+    assert_eq!(title(id, short), "Old");
+    marked.restore(&reader).unwrap();
+    assert_eq!(
+        (title(id, long), title(bare, short)),
+        ("Größe".into(), String::new())
+    );
+    // The app was faster.
+    marked.put(&reader, pid).unwrap();
+    client
+        .change_property8(PropMode::REPLACE, id, long, utf8, b"New")
+        .unwrap();
+    client.sync().unwrap();
+    marked.restore(&reader).unwrap();
+    assert_eq!(title(id, long), "New");
     let event = client.poll_for_event().unwrap().unwrap();
     assert!(
         matches!(event,x11rb::protocol::Event::ClientMessage(m) if m.window==id && m.type_==protocols && m.data.as_data32()[0]==delete)

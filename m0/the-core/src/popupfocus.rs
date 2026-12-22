@@ -279,7 +279,7 @@ impl TheCore {
                 let top = self
                     .space
                     .elements()
-                    .next_back()
+                    .rfind(|w| w.alive())
                     .and_then(|w| w.toplevel())
                     .map(|t| t.wl_surface().clone());
                 let top_alive = top.as_ref().is_some_and(|s| s.alive());

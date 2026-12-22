@@ -305,11 +305,7 @@ impl TheCore {
         // Until the client commits the fullscreen size, its old buffer sits at the
         // output origin. A window wider than twice a portrait screen then has its
         // centre on the neighbour, and reconcile would hand it there.
-        if window.geometry().size != out_geo.size {
-            if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
-                self.reconcile_exempt.insert(id, window.geometry().size);
-            }
-        }
+        self.hold_on_screen(window, out_geo.size);
         // The layouts drop the gutters and tab strips of a screen with a fullscreen
         // window, so they neither draw on it nor take its clicks.
         self.arrange_all();
@@ -386,17 +382,7 @@ impl TheCore {
                 // at the old corner, and its centre can be on the next screen.
                 // Reconcile waits for that commit, or the arrange below would hand
                 // the window to that screen instead of its tile.
-                let size = window.geometry().size;
-                if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
-                    if size != prev.size {
-                        self.reconcile_exempt.insert(id, size);
-                    } else {
-                        // Already at its old size (it left fullscreen before
-                        // committing the fullscreen one): no commit will change the
-                        // size, so the entry from going fullscreen would never end.
-                        self.reconcile_exempt.remove(&id);
-                    }
-                }
+                self.hold_on_screen(window, prev.size);
             }
         }
         if mapped {

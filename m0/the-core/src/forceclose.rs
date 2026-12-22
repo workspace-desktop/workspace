@@ -62,16 +62,31 @@ struct Picked {
     /// The process the window belongs to, if that still runs.
     owner: Option<OwnedFd>,
     toplevel: ToplevelSurface,
+    /// The user took it out of an AI workspace.
+    agent: bool,
 }
 
 impl Picked {
     /// The app behind it. Reads every process, so not for the main thread.
     fn target(&self) -> Option<Target> {
-        let target = Target::of(&self.win, &self.open, self.same, self.owner.as_ref()?)?;
-        // An X11 window is looked up by its app id. If it has closed since, or has
-        // another one now, what the lookup found can be another copy of the app.
-        let app_id = crate::overview::surface_metadata(self.toplevel.wl_surface()).1;
-        (self.toplevel.alive() && app_id == self.win.app_id).then_some(target)
+        // An AI workspace has an X server of its own, which the lookup does not ask.
+        let bridge = || std::fs::read_to_string(format!("/proc/{}/comm", self.win.pid));
+        if self.agent && bridge().is_ok_and(|name| name.starts_with("xwayland")) {
+            return None;
+        }
+        Target::of(&self.win, &self.open, self.same, self.owner.as_ref()?)
+    }
+
+    /// End the app, if the window is still sure to be its.
+    fn kill(&self, target: &Target) -> Option<Vec<(u32, Arc<OwnedFd>)>> {
+        // An X11 app was found by its app id, which another one can have by now.
+        let marked = target.x11.filter(|_| target.reason.is_empty());
+        let marked = marked.map(crate::memory::Marked::new);
+        let title = || crate::overview::surface_metadata(self.toplevel.wl_surface()).0;
+        if marked.is_some_and(|m| !m.reaches(title)) {
+            return None;
+        }
+        target.kill()
     }
 }
 
@@ -194,6 +209,7 @@ impl TheCore {
         (win.pid != 0).then_some(Picked {
             owner: owner(&window, win.pid),
             toplevel: window.toplevel()?.clone(),
+            agent: crate::agent_desk::origin(&window).is_some(),
             win,
             open,
             same,
@@ -236,13 +252,13 @@ impl TheCore {
             .spawn(move || {
                 // Looked up again: the app may have changed since the pointer came.
                 let target = picked.target();
-                let sent = target.as_ref().and_then(Target::kill);
+                let sent = target.as_ref().and_then(|t| picked.kill(t));
                 if let Some(reply) = reply {
                     let name = target.as_ref().filter(|_| sent.is_some());
                     let _ = reply.try_send(name.map(|t| t.name.clone()).unwrap_or_default());
                 }
                 let Some((target, sent)) = target.as_ref().zip(sent) else {
-                    let found = describe(target);
+                    let found = describe(target.filter(|t| !t.reason.is_empty()));
                     notice(&found.title, &found.detail);
                     return;
                 };
@@ -285,13 +301,13 @@ impl TheCore {
 /// A hold on process `pid`, which opened the connection of `window`. It never
 /// changes over to a later process that gets the same number.
 fn owner(window: &Window, pid: u32) -> Option<OwnedFd> {
+    // The window of an agent's app comes over the connection of its screen.
+    if let Some(origin) = crate::agent_desk::origin(window) {
+        return origin.process.as_ref()?.try_clone().ok();
+    }
     let client = window.toplevel()?.wl_surface().client()?;
-    let peer = client
-        .get_data::<crate::state::ClientState>()
-        .and_then(|c| c.wayland_peer.as_ref())
-        // The window of an agent's app comes over the connection of its screen.
-        .filter(|_| crate::agent_desk::origin(window).is_none());
-    if let Some(peer) = peer {
+    let peer = client.get_data::<crate::state::ClientState>();
+    if let Some(peer) = peer.and_then(|c| c.wayland_peer.as_ref()) {
         let held = peer.pin();
         // Only Linux before 6.5 does not know who connected.
         let old = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);

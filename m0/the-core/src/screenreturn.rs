@@ -362,10 +362,12 @@ impl TheCore {
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             // It only moves windows some layout holds. The one that floated this
             // window until now holds none, and the layout here starts out empty.
-            let unheld = !tracked
-                && self.space.elements().any(|w| w == window)
-                && !self.screen_kind(name).floats_everything();
-            if (elsewhere || unheld)
+            let mapped = self.space.elements().any(|w| w == window);
+            let unheld = !tracked && mapped && !self.screen_kind(name).floats_everything();
+            // One that another screen's layout holds would be moved over by reconcile,
+            // to a place of that layout's choice.
+            let held = !tile && mapped && self.held_elsewhere(window, name);
+            if (elsewhere || unheld || held)
                 && self.hand_window_to_output_as(window, name, away.floats)
                 && !tile
             {

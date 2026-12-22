@@ -262,12 +262,7 @@ impl TheCore {
             // Until the client commits the new size, its old buffer sits at the new
             // corner, and its centre can be on the neighbour. Reconcile waits for
             // that commit (as `pin_fullscreen_in_place` does).
-            let committed = window.geometry().size;
-            if committed != target.size {
-                if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
-                    self.reconcile_exempt.insert(id, committed);
-                }
-            }
+            self.hold_on_screen(window, target.size);
             moved = true;
         }
         if moved {

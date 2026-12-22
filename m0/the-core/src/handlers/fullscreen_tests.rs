@@ -316,31 +316,50 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         let there = state.space.output_geometry(&side).unwrap().loc + Point::from((50, 50));
         assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Right));
         let small = crate::snap::record(&window).unwrap();
-        let big = Rectangle::new(screen.loc, (2560, 1440).into());
-        let mut old = small.clone();
-        old.rect = Rectangle::new(big.loc + Point::from((1280, 0)), (1280, 1440).into());
-        old.placed = old.rect;
-        let id = crate::layout::window_state(&window).unwrap().id;
-        let away = crate::screenreturn::entry(
-            window.clone(),
-            &crate::screenreturn::output_identity(&output),
-            state.workspaces[0].stable_id,
-            big,
-            old.placed.loc,
-            old.placed.size,
-            None,
-            false,
-            Some(&old),
-        );
-        state.away.insert(id, away);
-        crate::snap::set_snap_record(&window, None);
-        state.space.map_element(window.clone(), there, false);
-        assert!(state.return_away());
-        for _ in 0..2 {
-            state.arrange_all();
-            assert_eq!(crate::snap::record(&window), Some(small.clone()));
-            let now = state.space.element_location(&window);
-            assert_eq!(now, Some(small.placed.loc));
+        // It is still as large as on the other screen when it returns.
+        draw(500, 700);
+        pump(&mut data, &mut app);
+        let state = &mut data.state;
+        // The right half of the second one starts on what is left of the screen.
+        for (w, h) in [(2560, 1440), (1000, 1280)] {
+            let big = Rectangle::new(screen.loc, (w, h).into());
+            let mut old = small.clone();
+            old.rect = Rectangle::new(big.loc + Point::from((w / 2, 0)), (w / 2, h).into());
+            old.placed = old.rect;
+            let id = crate::layout::window_state(&window).unwrap().id;
+            let away = crate::screenreturn::entry(
+                window.clone(),
+                &crate::screenreturn::output_identity(&output),
+                state.workspaces[0].stable_id,
+                big,
+                old.placed.loc,
+                old.placed.size,
+                None,
+                false,
+                Some(&old),
+            );
+            state.away.insert(id, away);
+            crate::snap::set_snap_record(&window, None);
+            state.space.map_element(window.clone(), there, false);
+            // The other screen has a layout that holds the window.
+            let kind = LayoutKind::from_mode("mixed").unwrap();
+            let empty = crate::layout::LayoutSnapshot { items: Vec::new() };
+            let side = crate::layout::build(kind, empty, crate::layout::LayoutArea::new(big));
+            state.workspaces[0].install_layout("DP-2", kind, side);
+            state.hand_window_to_output(&window, "DP-2");
+            state.space.map_element(window.clone(), there, false);
+            assert!(state.held_elsewhere(&window, "DP-1"));
+            assert!(state.return_away());
+            for _ in 0..2 {
+                state.arrange_all();
+                assert_eq!(
+                    crate::snap::record(&window),
+                    Some(small.clone()),
+                    "{mode} {w}"
+                );
+                let now = state.space.element_location(&window);
+                assert_eq!(now, Some(small.placed.loc), "{mode} {w}");
+            }
         }
         return;
     }
@@ -869,7 +888,7 @@ fn a_float_over_the_edge_snaps_by_key() {
 fn a_snap_fits_a_smaller_screen_that_comes_back() {
     let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
     pixels.set_len(800 * 1280 * 4).unwrap();
-    for mode in ["floating", "chill"] {
+    for mode in ["floating", "chill", "mixed"] {
         round_trip(mode, "snap returns", WorkspacePolicy::Dynamic, &pixels);
     }
 }

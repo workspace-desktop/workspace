@@ -1829,7 +1829,7 @@ impl TheCore {
 
     /// Until the client commits `size` its old one may put its centre on
     /// another screen; the snap decided where it lives.
-    fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
+    pub(crate) fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
         let before = window.geometry().size;
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             if before != size {
