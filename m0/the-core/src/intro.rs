@@ -65,6 +65,19 @@ impl Style {
     pub fn duration(self) -> Duration {
         Duration::from_millis(self.ms() as u64)
     }
+
+    /// When the startup sound starts, so that its loudest note falls on the
+    /// moment the whole word is lit.
+    fn sound_ms(self) -> f64 {
+        const LOUDEST: f64 = 740.0;
+        let lit: f64 = match self {
+            Self::Wordmark => 450.0,
+            Self::Letters => 1300.0,
+            Self::Switcher => SWITCHER_TRAVEL,
+            Self::Sweep => SWEEP_TRAVEL_END,
+        };
+        (lit - LOUDEST).max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +184,8 @@ pub struct IntroClock {
     born: Instant,
     /// The end of the intro the backstop last waited for.
     backstop_end: Option<Instant>,
+    /// The startup sound has started.
+    sounded: bool,
 }
 
 impl IntroClock {
@@ -188,6 +203,7 @@ impl IntroClock {
             slow: 1.0,
             born: now,
             backstop_end: None,
+            sounded: false,
         }
     }
 
@@ -232,6 +248,16 @@ impl IntroClock {
             }
             _ => None,
         }
+    }
+
+    /// True once, when the startup sound is due.
+    pub fn sound_due(&mut self, now: Instant) -> bool {
+        let due = !self.sounded
+            && self
+                .play_ms(now)
+                .is_some_and(|ms| ms >= self.cfg.style.sound_ms());
+        self.sounded |= due;
+        due
     }
 
     /// The primary screen queued a frame at `now`; `modeset` says that frame
@@ -1137,6 +1163,32 @@ mod tests {
             "no cover over the desktop after a crash"
         );
         assert!(IntroClock::new(IntroCfg::default(), is_relaunch(None), now).covers());
+    }
+
+    #[test]
+    fn the_sound_starts_once_and_ends_with_the_intro() {
+        for style in [
+            Style::Wordmark,
+            Style::Letters,
+            Style::Switcher,
+            Style::Sweep,
+        ] {
+            let t0 = Instant::now();
+            let cfg = IntroCfg {
+                style,
+                timing: Timing::Immediate,
+            };
+            let mut c = IntroClock::new(cfg, false, t0);
+            assert!(!c.sound_due(t0), "not before the first frame");
+            c.note_primary_frame(t0, false);
+            let due: Vec<u64> = (0..style.ms() as u64)
+                .step_by(10)
+                .filter(|ms| c.sound_due(t0 + Duration::from_millis(*ms)))
+                .collect();
+            assert_eq!(due, [style.sound_ms() as u64], "{style:?}");
+        }
+        let mut none = IntroClock::new(IntroCfg::default(), true, Instant::now());
+        assert!(!none.sound_due(Instant::now() + BACKSTOP));
     }
 
     #[test]
