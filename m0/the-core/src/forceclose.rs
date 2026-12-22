@@ -54,10 +54,9 @@ pub struct Found {
 
 /// The window under the pointer, as `TheCore::force_close_record` found it.
 struct Picked {
-    /// With its title in full: an X11 window is found by it.
     win: WinRecord,
     open: Vec<WinRecord>,
-    /// How many windows of the same connection look the same, this one included.
+    /// How many windows of the same connection have its app id, this one included.
     same: usize,
     /// The process the window belongs to, if that still runs.
     owner: Option<OwnedFd>,
@@ -68,8 +67,8 @@ impl Picked {
     /// The app behind it. Reads every process, so not for the main thread.
     fn target(&self) -> Option<Target> {
         let target = Target::of(&self.win, &self.open, self.same, self.owner.as_ref()?)?;
-        // The lookup goes by the title. If the window has closed since, what it
-        // found can be another app that looks the same.
+        // An X11 window is looked up by its app id. If it has closed since, what
+        // the lookup found can be another copy of the app.
         self.toplevel.is_alive().then_some(target)
     }
 }
@@ -182,14 +181,14 @@ impl TheCore {
         let open = self.shared.windows_snapshot();
         let mut win = open.iter().find(|w| w.id == id)?.clone();
         win.pid = self.client_pid_of(&window);
-        let look = crate::overview::window_metadata(&window);
+        win.app_id = crate::overview::window_metadata(&window).1;
         let same = self
             .force_close_windows()
             .filter(|w| {
-                self.client_pid_of(w) == win.pid && crate::overview::window_metadata(w) == look
+                self.client_pid_of(w) == win.pid
+                    && crate::overview::window_metadata(w).1 == win.app_id
             })
             .count();
-        (win.title, win.app_id) = look;
         (win.pid != 0).then_some(Picked {
             owner: owner(&window, win.pid),
             toplevel: window.toplevel()?.xdg_toplevel().clone(),
