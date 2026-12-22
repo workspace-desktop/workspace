@@ -209,12 +209,16 @@ const check = (v) => {
 // Round half away from zero, as Rust's f64::round does.
 export const roundHalfAway = (v) => Math.sign(v) * Math.round(Math.abs(v));
 
+// No double is exactly pi, so sin(pi) comes out as 1.2e-16. A result that small
+// next to its angle is 0.
+const wave = (v, x) => (Math.abs(v) <= Math.abs(x) * Number.EPSILON ? 0 : v);
+
 function applyFunction(name, x) {
     switch (name) {
     case 'sqrt': return Math.sqrt(x);
-    case 'sin': return Math.sin(x);
-    case 'cos': return Math.cos(x);
-    case 'tan': return Math.tan(x);
+    case 'sin': return wave(Math.sin(x), x);
+    case 'cos': return wave(Math.cos(x), x);
+    case 'tan': return wave(Math.tan(x), x);
     case 'log': return Math.log10(x);
     case 'ln': return Math.log(x);
     case 'abs': return Math.abs(x);

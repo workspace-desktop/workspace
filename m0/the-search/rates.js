@@ -70,7 +70,7 @@ export function parseEcbXml(xml) {
     const rates = new Map();
     const raw = new Map();
     const tagRe = /<\s*([A-Za-z_][\w:.-]*)([^<>]*)>/g;
-    for (const m of text.matchAll(tagRe)) {
+    for (const m of body.matchAll(tagRe)) {
         if (m[1] !== 'Cube') continue;
         const attrs = new Map();
         const attrRe = /\s+([A-Za-z_][\w-]*)\s*=\s*(?:'([^'<>]*)'|"([^"<>]*)")/gy;

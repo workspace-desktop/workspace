@@ -435,6 +435,48 @@
    "dec": ".",
    "currency": false,
    "result": "123456789012346 m = 123456789012346 m"
+  },
+  {
+   "input": "32 f",
+   "dec": ".",
+   "currency": false,
+   "result": "32 °F = 0 °C"
+  },
+  {
+   "input": "32 °F in c",
+   "dec": ".",
+   "currency": false,
+   "result": "32 °F = 0 °C"
+  },
+  {
+   "input": "0 f in f",
+   "dec": ".",
+   "currency": false,
+   "result": "0 °F = 0 °F"
+  },
+  {
+   "input": "-459.67 f in k",
+   "dec": ".",
+   "currency": false,
+   "result": "-459.67 °F = 0 K"
+  },
+  {
+   "input": "16 gib in tib",
+   "dec": ".",
+   "currency": false,
+   "result": "16 GiB = 0.01563 TiB"
+  },
+  {
+   "input": "100 floz in gal",
+   "dec": ".",
+   "currency": false,
+   "result": "100 fl oz = 0.7813 gal"
+  },
+  {
+   "input": "100 constructor",
+   "dec": ".",
+   "currency": true,
+   "result": null
   }
  ]
 }
