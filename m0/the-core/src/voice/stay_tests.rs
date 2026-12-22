@@ -915,14 +915,23 @@ fn a_voice_process_that_hangs_does_not_keep_the_microphone() {
     assert_eq!(d.words(), FAILED);
     d.core().mute_stay(false, 8);
     d.listening();
-    // Unmuted before the limit, so there is nothing left to go on with.
-    d.hear("What is a worktree?");
-    d.core().mute_stay(true, 0);
-    d.core().mute_stay(false, 8);
-    d.until("ended", |v| !v.staying() && v.phase == Phase::Done);
-    assert!(!d.core().voice.microphone());
-    assert_eq!(d.words(), FAILED);
-    d.ended();
+    // Unmuted before the limit. A new process listens, and the card still
+    // says what went wrong, or the answer that came in the meantime.
+    for answer in [None, Some("A second folder.")] {
+        d.hear("What is a worktree?");
+        d.asked();
+        d.core().mute_stay(true, 0);
+        d.core().mute_stay(false, 8);
+        if let Some(text) = answer {
+            let text = text.into();
+            d.say(Body::Result(Tool::Reply { text, mark: None }));
+            assert_eq!(d.core().voice.phase, Phase::Staying);
+        }
+        d.until("closed", |v| !v.microphone());
+        d.listening();
+        assert!(d.core().voice.staying());
+        assert_eq!(d.words(), answer.unwrap_or(FAILED));
+    }
 }
 
 #[test]

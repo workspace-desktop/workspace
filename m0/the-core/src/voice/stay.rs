@@ -440,7 +440,7 @@ impl TheCore {
             self.voice.close();
             match self.voice.phase {
                 Phase::Submitted | Phase::Loading => self.voice_error(FAILED),
-                Phase::Muted => self.stay_muted(),
+                Phase::Muted | Phase::Staying => self.stay_muted(),
                 _ => {}
             }
             return;
@@ -967,11 +967,11 @@ impl TheCore {
     /// Listen for the next request, once this turn is over and no Mute is
     /// still on its way.
     fn stay_next(&mut self) {
-        let finished = self
-            .voice
-            .protocol
-            .as_ref()
-            .is_some_and(|t| t.is_finished() && !t.is_muting());
+        let finished = match self.voice.protocol.as_ref() {
+            Some(turn) => turn.is_finished() && !turn.is_muting(),
+            // The voice process hung and is gone. A new one can start.
+            None => self.voice.phase == Phase::Staying,
+        };
         if !finished || self.voice.muted() {
             return;
         }
@@ -983,6 +983,13 @@ impl TheCore {
             }
             self.voice.pressed = Instant::now();
             self.set_voice_phase(Phase::Starting, Some(START));
+            if self.voice.peer.is_none() {
+                // Late events of the old process carry the old number.
+                self.voice.number = self.voice.number.wrapping_add(1);
+                if !self.connect_voice() {
+                    return;
+                }
+            }
         }
         self.begin_stay();
     }
