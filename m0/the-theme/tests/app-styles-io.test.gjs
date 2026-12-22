@@ -76,6 +76,24 @@ function remove(path) {
     file.delete(null);
 }
 
+// Writes `what` to `path` while the styles are written: the record is saved after
+// the look at each file and before the writes. Switching GTK on saves it twice
+// before Qt has its turn, `skip` leaves those out.
+function during(paths, path, over, { skip = 0, what = 'mine' } = {}) {
+    const save = GLib.file_set_contents;
+    let saves = 0;
+    GLib.file_set_contents = (file, content) => {
+        save.call(GLib, file, content);
+        if (file === paths.record && saves++ === skip) put(path, what);
+    };
+    try {
+        sync(paths, over);
+    } finally {
+        GLib.file_set_contents = save;
+    }
+    check(saves > skip, 'nothing was written');
+}
+
 const cases = {
     'an empty home comes back empty': () => {
         const { root, paths } = home();
@@ -301,25 +319,11 @@ const cases = {
     'an edit that comes in while the styles are written stays': () => {
         const { root, paths } = home();
         sync(paths);
-        // The record is saved after the look at each file and before the writes.
-        const save = GLib.file_set_contents;
-        const during = (path, over) => {
-            let done = false;
-            GLib.file_set_contents = (file, content) => {
-                save.call(GLib, file, content);
-                if (file !== paths.record || done) return;
-                done = true;
-                save.call(GLib, path, 'mine');
-            };
-            sync(paths, over);
-            GLib.file_set_contents = save;
-            check(done, 'nothing was written');
-        };
         const css = join(paths.themes.light, 'gtk-3.0', 'gtk.css');
-        during(css, { qt: false, accent: '#3584e4' });
+        during(paths, css, { qt: false, accent: '#3584e4' });
         same(text(css), 'mine', 'the GTK edit is gone');
         sync(paths, { accent: '#3584e4' });
-        during(paths.qtConf, { gtk: true, accent: '#e01b24' });
+        during(paths, paths.qtConf, { gtk: true, accent: '#e01b24' }, { skip: 2 });
         same(text(paths.qtConf), 'mine', 'the qt6ct edit is gone');
         sync(paths, off);
         same(text(css) + text(paths.qtConf), 'minemine', 'switching off removed an edit');
@@ -335,6 +339,20 @@ const cases = {
         GLib.chmod(closed, 0o755);
         const css = text(join(paths.themes.light, 'gtk-3.0', 'gtk.css'));
         check(css.includes('/open/') && !css.includes('/closed/'), `the wrong theme is the base\n${css}`);
+    },
+    'an empty file that comes in while the styles are written stays': () => {
+        for (const [pick, over] of [
+            [(p) => join(p.themes.light, 'gtk-3.0', 'gtk.css'), { qt: false }],
+            [(p) => p.qtColors, { gtk: false }],
+            [(p) => p.qtConf, { gtk: false }],
+        ]) {
+            const { paths } = home();
+            const path = pick(paths);
+            during(paths, path, over, { what: '' });
+            same(text(path), '', `${path} was replaced`);
+            sync(paths, off);
+            check(there(path), `${path} was removed`);
+        }
     },
     'the list of files in an older record still works': () => {
         const { root, paths } = home();

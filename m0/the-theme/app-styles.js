@@ -46,8 +46,9 @@ function readable(color, bg, fg) {
 export function appPalette({ themeCss = '', dark = false, accent = '#3584e4' } = {}) {
     const { css } = translateTheme(themeCss, dark);
     const token = (name) => {
-        const v = new RegExp(`@define-color theshell_${name} (#[0-9a-fA-F]{6});`).exec(css)?.[1];
-        return v ? v.toLowerCase() : null;
+        // GTK uses the last one when a theme sets a color twice.
+        const v = [...css.matchAll(new RegExp(`@define-color theshell_${name} ([^;]+);`, 'g'))].at(-1)?.[1];
+        return HEX.test(v ?? '') ? v.toLowerCase() : null;
     };
     const tint = token('panel_tint') ?? token('surface_tint');
     const plain = dark ? '#ffffff' : '#202024';
@@ -191,7 +192,7 @@ export function qtColors(p) {
 export function qt6ctConf(colorsPath, { font = null, fixed = null, icons = '' } = {}) {
     // Values from GNOME settings: nothing that could end the line or the quotes.
     const clean = (v) => String(v).replace(/[^\p{L}\p{N} ._+-]/gu, '');
-    const fonts = Object.entries({ fixed, general: font }).filter(([, f]) => f?.family && f.size > 0)
+    const fonts = Object.entries({ fixed, general: font }).filter(([, f]) => clean(f?.family ?? '') && f.size > 0)
         .map(([k, f]) => `${k}="${clean(f.family)},${f.size}"\n`).join('');
     return `[Appearance]\ncolor_scheme_path=${colorsPath}\ncustom_palette=true\n`
         + `${clean(icons) ? `icon_theme=${clean(icons)}\n` : ''}standard_dialogs=default\nstyle=Fusion\n`

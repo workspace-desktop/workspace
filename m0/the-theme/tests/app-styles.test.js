@@ -41,6 +41,8 @@ for (const name of [null, ...middle, ...themes]) {
     assert.equal(p.bg, '#222226');
 }
 
+assert.equal(appPalette({ themeCss: ':root { --theshell-accent: #112233; }\n:root { --theshell-accent: #AABBCC; }' }).accent, '#aabbcc');
+
 // libadwaita gets both schemes, and nothing that reaches a window without it.
 {
     const light = appPalette({ themeCss: theme('workspace'), dark: false });
@@ -78,6 +80,7 @@ assert.match(qt6ctConf('/a/b.conf'), /^color_scheme_path=\/a\/b\.conf$/m);
 assert.equal(qt6ctConf('/c', { font: { family: 'A"\n[x],B', size: 11 }, icons: 'Papirus\nstyle=x' }),
     '[Appearance]\ncolor_scheme_path=/c\ncustom_palette=true\nicon_theme=Papirusstylex\nstandard_dialogs=default\nstyle=Fusion\n'
     + '\n[Fonts]\ngeneral="AxB,11"\n');
+assert.ok(!qt6ctConf('/c', { font: { family: '""', size: 11 } }).includes('[Fonts]'));
 
 // The rows: free, partly kept, and blocked with a reason.
 const free = { gtk4: false, gtk3: '', qt: '' };

@@ -57,13 +57,17 @@ const sum = (text) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256,
 // and say `null`.
 const isOurs = (text, sums) => sums === null || text !== null && Array.isArray(sums) && sums.includes(sum(text));
 
-// The text of a file that Workspace may replace: '' when there is none, null
-// when it is somebody else's or cannot be read.
+// The text of a file that Workspace may replace: undefined when there is none,
+// null when it is somebody else's or cannot be read.
 function own(path, sums) {
     const text = read(path);
-    if (text === null) return exists(path) ? null : '';
+    if (text === null) return exists(path) ? null : undefined;
     return isOurs(text, sums) ? text : null;
 }
+
+// The checksums of the text that is there and of the new one. A file that is not
+// there has none, so an empty one that somebody adds later is not taken for ours.
+const sumsOf = (...texts) => texts.filter((text) => text !== undefined).map(sum);
 
 /** Every path in use. Tests pass their own folders. */
 export function stylePaths({
@@ -242,7 +246,7 @@ function applyGtk(paths, record, palettes, dark, settings) {
     // The record goes first, with the text that is there and the new one: a stop
     // halfway can then still be undone.
     record.gtk.files = { ...had };
-    for (const [path, text] of files) record.gtk.files[path] = [now[path], text].map(sum);
+    for (const [path, text] of files) record.gtk.files[path] = sumsOf(now[path], text);
     const gtk4 = !found.gtk4 && !exists(paths.gtk4);
     saveRecord(paths, record, [...files.map(([path]) => path), ...(gtk4 ? [paths.gtk4] : [])]);
     for (const [path, text] of files) update(path, text, record.gtk.files[path]);
@@ -298,10 +302,7 @@ function applyQt(paths, record, palette, settings) {
     const before = { conf: own(paths.qtConf, confSums()), colors: own(paths.qtColors, qtSums(record)) };
     if (before.conf === null || before.colors === null) return; // changed since findConflicts looked
     // Both texts go in here too, as for GTK.
-    record.qt = {
-        conf, before: before.conf,
-        colors: [before.colors, colors].map(sum),
-    };
+    record.qt = { conf, before: before.conf, colors: sumsOf(before.colors, colors) };
     saveRecord(paths, record, [paths.qtColors, paths.qtConf, paths.qtEnv]);
     update(paths.qtColors, colors, record.qt.colors);
     update(paths.qtConf, conf, confSums());
