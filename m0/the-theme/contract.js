@@ -78,8 +78,14 @@ const MAX_WARNINGS = 20;
 
 // --- scanning ------------------------------------------------------------------
 
-// Index just past the comment or string that starts at `i`, or `i` when
-// neither starts there. An unterminated one runs to the end of the text.
+// A backslash takes the next character with it, a line break included.
+const ESCAPE = '\\\\(?:\\r\\n|[^])';
+const STRING = `"(?:${ESCAPE}|[^"\\\\\\n])*"|'(?:${ESCAPE}|[^'\\\\\\n])*'`;
+const OPAQUE = new RegExp(`${STRING}|${ESCAPE}`, 'g');
+const escapeEnd = (text, i) => i + (text.startsWith('\r\n', i + 1) ? 3 : 2);
+
+// Index just past the comment, string or escape that starts at `i`, or `i` when
+// none starts there. An unterminated one runs to the end of the text.
 function skipOpaque(text, i) {
     const c = text[i];
     if (c === '/' && text[i + 1] === '*') {
@@ -88,13 +94,11 @@ function skipOpaque(text, i) {
     }
     if (c === '"' || c === "'") {
         let j = i + 1;
-        while (j < text.length && text[j] !== c) {
-            if (text[j] === '\\') j++;
-            if (text[j] === '\n') break; // a string never spans lines; stop the damage here
-            j++;
-        }
+        // Only an escaped line break continues a string. Any other one ends the damage here.
+        while (j < text.length && text[j] !== c && text[j] !== '\n') j = text[j] === '\\' ? escapeEnd(text, j) : j + 1;
         return Math.min(text.length, j + 1);
     }
+    if (c === '\\') return Math.min(text.length, escapeEnd(text, i));
     return i;
 }
 
@@ -145,13 +149,13 @@ function splitOutside(text, sep) {
     }
 }
 
-function stripComments(text) {
+function stripComments(text, gap = ' ') {
     let out = '';
     let i = 0;
     while (i < text.length) {
         if (text[i] === '/' && text[i + 1] === '*') {
             i = skipOpaque(text, i);
-            out += ' ';
+            out += gap;
             continue;
         }
         const next = skipOpaque(text, i);
@@ -163,6 +167,18 @@ function stripComments(text) {
         out += text[i++];
     }
     return out;
+}
+
+// Where the first `length` characters of `stripComments(text, '')` end in `text`.
+function rawIndex(text, length) {
+    let i = 0;
+    for (let left = length; left > 0;) {
+        const next = skipOpaque(text, i);
+        const comment = next !== i && text[i] === '/';
+        if (!comment) left -= Math.max(1, next - i);
+        i = Math.max(i + 1, next);
+    }
+    return i;
 }
 
 const lineOf = (text, index) => {
@@ -186,9 +202,14 @@ const tokenColor = (token) => token.replace(/-/g, '_');
 
 // `var(--theshell-x)` becomes the named color `@theshell_x`. A `var()` with a
 // fallback is left alone: named colors have no fallback form.
+// GAP is written so that a comment can only end in one place. With `[^]*?` a row
+// of comments could be split in countless ways.
+const GAP = '(?:\\s|\\/\\*[^*]*\\*+(?:[^/*][^*]*\\*+)*\\/)*';
+// The first parts are there to be passed over: comments, strings and escapes. A
+// comment that never closes is taken once, to the end.
+const VARS = new RegExp(`\\/\\*[^]*?(?:\\*\\/|$)|${STRING}|${ESCAPE}|\\b[vV][aA][rR]\\(${GAP}--(theshell-[a-z0-9-]+)${GAP}\\)`, 'g');
 function translateVars(text) {
-    return text.replace(/\/\*[^]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|var\(\s*--(theshell-[a-z0-9-]+)\s*\)/g,
-        (m, token) => (token ? `@${tokenColor(token)}` : m));
+    return text.replace(VARS, (m, token) => (token ? keepLines(m, `@${tokenColor(token)}`) : m));
 }
 
 // The compounds of one selector, split at combinators.
@@ -203,10 +224,12 @@ function parseCompound(text) {
     const widget = /^(\*|[a-zA-Z][\w-]*)/.exec(text)?.[1] ?? null;
     // `:not(...)` holds a selector of its own. Its insides are not checked here,
     // and a class named only there is not a class of this compound.
-    let bare = text;
-    for (let outer = ''; outer !== bare;) {
-        outer = bare;
-        bare = bare.replace(/\([^()]*\)/g, '');
+    let bare = '';
+    let depth = 0;
+    for (const c of text) {
+        if (c === '(') depth++;
+        else if (c === ')' && depth > 0) depth--;
+        else if (depth === 0) bare += c;
     }
     const classes = [...bare.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
     const states = [...bare.matchAll(/::?([a-zA-Z][\w-]*)/g)].map((m) => m[1]);
@@ -216,30 +239,38 @@ function parseCompound(text) {
 // These parts sit below the switch or the scale and have no widget to carry a class.
 const PARTS = { 'switch-thumb': 'slider', 'scale-track': 'trough', 'scale-fill': 'trough > highlight', 'scale-thumb': 'trough > slider' };
 const STATE = '(?:[.:][\\w-]+(?:\\([^()]*\\))?)*';
-const PART = new RegExp(`((?:^|[\\s>])(switch|scale)${STATE}(?:\\s*>\\s*|\\s+))\\.(\\2-(?:thumb|track|fill))(?=${STATE}\\s*$)`);
+const PART = new RegExp(`((?:^|[\\s>+~])(switch|scale)${STATE}(?:\\s*>\\s*|\\s+))\\.(\\2-(?:thumb|track|fill))(?=${STATE}\\s*$)`);
 
 function translateSelector(raw, warn) {
-    const selector = stripComments(raw).trim();
+    // A comment is nothing in a selector: `.a/* b */:hover` is `.a:hover`.
+    const plain = stripComments(raw, '');
+    const selector = plain.trim();
     if (!selector) return raw;
     const parts = compounds(selector).map(parseCompound);
+    const shown = selector.length > 100 ? `${selector.slice(0, 99)}…` : selector;
     for (const part of parts) {
         if (part.widget && part.widget !== '*' && !WIDGETS.includes(part.widget)) {
             warn(
                 part.widget === 'contents'
-                    ? `"${selector}" names the GTK node "contents". Style the popover class itself, for example ".theshell-menu".`
-                    : `"${selector}" uses the GTK node name "${part.widget}", which is outside the theme contract.`,
+                    ? `"${shown}" names the GTK node "contents". Style the popover class itself, for example ".theshell-menu".`
+                    : `"${shown}" uses the GTK node name "${part.widget}", which is outside the theme contract.`,
             );
         }
         for (const state of part.states) {
-            if (!STATES.includes(state)) warn(`"${selector}" uses ":${state}", which is outside the theme contract.`);
+            if (!STATES.includes(state)) warn(`"${shown}" uses ":${state}", which is outside the theme contract.`);
         }
-        if (part.hasId || part.hasAttr) warn(`"${selector}" uses an id or attribute selector, which is outside the theme contract.`);
+        if (part.hasId || part.hasAttr) warn(`"${shown}" uses an id or attribute selector, which is outside the theme contract.`);
     }
     const subject = parts[parts.length - 1];
     if (subject && !subject.widget && subject.classes.some((c) => POPOVER_CLASSES.includes(c))) {
-        return raw.replace(/\s*$/, (tail) => ` > contents${tail}`);
+        const end = raw.trimEnd().length;
+        return `${raw.slice(0, end)} > contents${raw.slice(end)}`;
     }
-    return raw.replace(PART, (whole, prefix, _widget, part) => (PARTS[part] ? prefix + PARTS[part] : whole));
+    const found = PART.exec(plain);
+    if (!found || !PARTS[found[3]]) return raw;
+    // Only the name of the part changes, the text around it stays as it is.
+    const end = found.index + found[0].length;
+    return raw.slice(0, rawIndex(raw, end - found[3].length) - 1) + PARTS[found[3]] + raw.slice(rawIndex(raw, end));
 }
 
 function checkDeclarations(body, warn) {
@@ -256,11 +287,11 @@ function checkDeclarations(body, warn) {
 }
 
 function checkValue(value, warn) {
-    const plain = value.replace(/"[^"\n]*"|'[^'\n]*'/g, '""');
+    const plain = value.replace(OPAQUE, '""');
     for (const m of plain.matchAll(/(?<![\w-])(-?[a-zA-Z][\w-]*)\(/g)) {
         if (!FUNCTIONS.includes(m[1].toLowerCase())) warn(`"${m[1]}()" is outside the theme contract.`);
     }
-    for (const m of plain.matchAll(/var\(\s*(--[\w-]+)\s*,/g)) {
+    for (const m of plain.matchAll(/var\(\s*(--[\w-]+)\s*,/gi)) {
         if (m[1].startsWith('--theshell-')) warn(`"var(${m[1]}, …)" has a fallback, which the tokens do not support. Write "var(${m[1]})".`);
     }
     for (const m of plain.matchAll(/@([a-zA-Z_][\w-]*)/g)) {
@@ -281,7 +312,7 @@ function ownProperties(source) {
     forEachRule(source, (prelude, body) => {
         if (stripComments(prelude).trim() !== ':root') return;
         for (const raw of splitOutside(stripComments(body), ';')) {
-            const m = /^\s*(--[\w-]+)\s*:\s*([\s\S]+?)\s*$/.exec(raw);
+            const m = /^(--[\w-]+)\s*:\s*([\s\S]+)$/.exec(raw.trim());
             if (m && !m[1].startsWith('--theshell-')) own.set(m[1], m[2]);
         }
     });
@@ -320,7 +351,7 @@ function inlineOwn(value, own, warn) {
     let added = 0;
     for (let depth = 0; depth < 8; depth++) {
         let changed = false;
-        out = out.replace(/var\(\s*(--[\w-]+)\s*\)/g, (whole, name) => {
+        out = out.replace(/var\(\s*(--[\w-]+)\s*\)/gi, (whole, name) => {
             if (name.startsWith('--theshell-') || !own.has(name)) return whole;
             if (added + own.get(name).length > MAX_INLINED) return whole;
             added += own.get(name).length;
@@ -329,7 +360,7 @@ function inlineOwn(value, own, warn) {
         });
         if (!changed) break;
     }
-    const left = /var\(\s*(--(?!theshell-)[\w-]+)/.exec(out);
+    const left = /var\(\s*(--(?!theshell-)[\w-]+)/i.exec(out);
     if (left) warn(`a token cannot be built from "${left[1]}": the theme does not define it in ":root", or it refers to itself.`);
     return out;
 }

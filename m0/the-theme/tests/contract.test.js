@@ -169,6 +169,38 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
         ['switch .scale-thumb', 'switch .scale-thumb'],
         ['.toast:not(.theshell-menu:not(:hover))', '.toast:not(.theshell-menu:not(:hover))'],
     ]) assert.equal(translateTheme(`${from} { color: red; }`).css, `${to} { color: red; }`);
+    // Comments may stand anywhere in a selector and in var(), and stay where they are.
+    for (const [from, to] of [
+        ['scale /* handle */ .scale-thumb', 'scale /* handle */ trough > slider'],
+        ['scale /* a */ > /* b */ .scale-fill /* c */', 'scale /* a */ > /* b */ trough > highlight /* c */'],
+        ['switch/* .switch-thumb */:checked\n.switch-thumb/* d */:hover', 'switch/* .switch-thumb */:checked\nslider/* d */:hover'],
+        ['/* " */ scale .scale-track/**/', '/* " */ scale trough/**/'],
+        ['label+scale .scale-thumb', 'label+scale trough > slider'],
+        ['.theshell-menu/* e */:hover', '.theshell-menu/* e */:hover > contents'],
+    ]) {
+        const { css, warnings } = translateTheme(`.a, ${from} { color: red; }`);
+        assert.equal(css, `.a, ${to} { color: red; }`);
+        assert.deepEqual(warnings, []);
+    }
+    const tint = (value) => translateTheme(`.x { color: ${value}; }\n.y { color: blue; }`).css;
+    assert.equal(tint('var( /* a */ --theshell-accent /* b */ )'), '.x { color: @theshell_accent; }\n.y { color: blue; }');
+    assert.equal(tint('VAR(--theshell-accent)'), '.x { color: @theshell_accent; }\n.y { color: blue; }');
+    assert.equal(tint('var(\n--theshell-accent\n)'), '.x { color: @theshell_accent\n\n; }\n.y { color: blue; }');
+    // An escaped line break continues a string, and an escaped quote starts none.
+    for (const brk of ['\n', '\r\n']) {
+        const font = `.x { font-family: "Some \\${brk}Font; } var(--theshell-text)"; }\n`;
+        const { css, warnings } = translateTheme(`${font}:root { --theshell-accent: #123456; }\n.y { color: var(--theshell-accent); }`);
+        assert.equal(css, `${font}@define-color theshell_accent #123456;\n.y { color: @theshell_accent; }`);
+        assert.deepEqual(warnings, []);
+    }
+    assert.equal(translateTheme('.a\\"b { color: red; } scale .scale-track { color: red; }').css, '.a\\"b { color: red; } scale trough { color: red; }');
+    // The time grows with the length of a damaged file, not with its square.
+    const start = Date.now();
+    for (const [head, row, tail] of [
+        ['.x { color: var(', '/**/', '; }'], ['.x { color: red; ', '/* ', ''], ['.x { color: ', '\\"', '; }'],
+        ['.x', ':not(', `${')'.repeat(200000)} { color: red; }`], ['.x', ':a', ' { color: red; }'],
+    ]) translateTheme(head + row.repeat(200000) + tail);
+    assert.ok(Date.now() - start < 8000, `took ${Date.now() - start} ms`);
     const quoted = '.x { font-family: "var(--theshell-accent)"; }';
     assert.equal(translateTheme(quoted).css, quoted);
 }
