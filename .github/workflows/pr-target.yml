@@ -1,0 +1,53 @@
+# Checks which branch a pull request goes into. It has a workflow of its own, because
+# it has to run again when somebody picks another branch. GitHub reports that as an
+# "edited" event, the same as a new title or description. In ci.yml, that event
+# stopped all tests and started them again each time a review bot updated its summary
+# in the description.
+#
+# The tests do not start again when only the branch changes. A pull request into the
+# wrong branch fails here first. Push to it after picking the right one, or start CI
+# again by hand, so the tests see the new base.
+#
+# The runner and the container limits are the ones that the header of ci.yml explains.
+name: PR target
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: pr-target-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Reads only the event payload and checks out no code.
+  pr-target:
+    name: PR target
+    if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
+    runs-on: self-hosted
+    container:
+      image: ubuntu:24.04
+      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+    timeout-minutes: 5
+    steps:
+      - name: Check integration and promotion branches
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$BASE" = develop ]; then
+            exit 0
+          fi
+          if [ "$HEAD_REPO" = "$REPO" ]; then
+            case "$BASE:$HEAD" in
+              preview:release/*|main:preview) exit 0 ;;
+            esac
+          fi
+          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use release/* into preview, then preview into main.'
+          exit 1
