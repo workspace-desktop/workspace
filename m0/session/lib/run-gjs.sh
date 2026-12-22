@@ -11,7 +11,21 @@ else
     # Fall back to the soname; ld.so resolves it from the default search path.
     export LD_PRELOAD="${soname}${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
-export GSK_RENDERER="${GSK_RENDERER:-gl}"
+# GL by default. A renderer the user set wins. THESHELL_DEFAULT_GSK_RENDERER marks
+# the value as ours, so apps these components open do not inherit it (apps.js
+# sanitizeChildEnv) and pick their own renderer.
+if [ -z "${GSK_RENDERER:-}" ]; then
+    export GSK_RENDERER=gl
+    export THESHELL_DEFAULT_GSK_RENDERER=gl
+fi
+# Return large temporary image and Cairo buffers to the kernel rather than
+# pinning them in glibc arenas across long-running GJS daemons. A value the user
+# set wins, and the marker keeps ours away from the apps. run-grid.sh sets the
+# same; tests/run-gjs.test.sh keeps the two equal.
+if [ -z "${GLIBC_TUNABLES:-}" ]; then
+    export GLIBC_TUNABLES="glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2"
+    export THESHELL_DEFAULT_GLIBC_TUNABLES=1
+fi
 # Accessibility stays on, so screen readers can read the shell. Before its first
 # window GTK asks the session bus for the accessibility bus address, synchronously,
 # and waits up to 25 seconds for the answer. Ask first, with a short timeout; when

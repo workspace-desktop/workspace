@@ -8,7 +8,8 @@ import system from 'system';
 
 import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
 import {
-    appSliceArgv, procStartTime, recordLaunchedApp, spawnArgvOnCore, spawnOnCore,
+    appSliceArgv, openUriOnCore, pipedProcess, procStartTime, recordLaunchedApp,
+    sanitizeChildEnv, spawnArgvOnCore, spawnOnCore,
 } from '../apps.js';
 
 // Launches below must not land in a record file from the environment.
@@ -469,6 +470,99 @@ function checkRecord(pid, file) {
     }
     eq(procStartTime(pid) === start, false, 'stopped by the supervisor helper');
 }
+
+check('sanitizeChildEnv strips only the defaults the shell marked', () => {
+    const tunables = 'glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2';
+    eq(
+        sanitizeChildEnv([
+            'WAYLAND_DISPLAY=wayland-0',
+            'LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0:/usr/lib/libother.so',
+            'GSK_RENDERER=cairo',
+            'THESHELL_DEFAULT_GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+            'THESHELL_DEFAULT_GLIBC_TUNABLES=1',
+        ]),
+        [
+            'WAYLAND_DISPLAY=wayland-0',
+            'LD_PRELOAD=/usr/lib/libother.so',
+        ],
+        'strip layer-shell, the marked renderer and tunables, and the markers'
+    );
+    eq(
+        sanitizeChildEnv([
+            'LD_PRELOAD=libgtk4-layer-shell.so.0',
+            'GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+        ]),
+        [
+            'GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+        ],
+        'a user setting equal to the shell default stays without a marker'
+    );
+    eq(
+        sanitizeChildEnv([
+            'GSK_RENDERER=gl',
+            'THESHELL_DEFAULT_GSK_RENDERER=cairo',
+            'GLIBC_TUNABLES=glibc.malloc.tcache_count=0',
+        ]),
+        ['GSK_RENDERER=gl', 'GLIBC_TUNABLES=glibc.malloc.tcache_count=0'],
+        'a renderer that differs from the marked default stays'
+    );
+    eq(
+        sanitizeChildEnv(['GSK_RENDERER=gl', 'THESHELL_DEFAULT_GSK_RENDERER=gl']),
+        [],
+        'the marked GL default is stripped too'
+    );
+});
+
+const SHELL_ENV = {
+    LD_PRELOAD: 'libgtk4-layer-shell.so.0',
+    GSK_RENDERER: 'gl',
+    THESHELL_DEFAULT_GSK_RENDERER: 'gl',
+    GLIBC_TUNABLES: 'glibc.malloc.arena_max=2',
+    THESHELL_DEFAULT_GLIBC_TUNABLES: '1',
+};
+function asTheShell(run) {
+    const before = Object.keys(SHELL_ENV).map((name) => [name, GLib.getenv(name)]);
+    try {
+        for (const [name, value] of Object.entries(SHELL_ENV)) GLib.setenv(name, value, true);
+        run();
+    } finally {
+        for (const [name, value] of before) {
+            if (value === null) GLib.unsetenv(name);
+            else GLib.setenv(name, value, true);
+        }
+    }
+}
+const ofTheShell = (env) => env.filter((e) => Object.hasOwn(SHELL_ENV, e.slice(0, e.indexOf('='))));
+
+check('an app that GIO starts gets none of the settings of the shell', () => {
+    const open = Gio.AppInfo.launch_default_for_uri;
+    let env = null;
+    Gio.AppInfo.launch_default_for_uri = (_uri, ctx) => {
+        env = ctx?.get_environment() ?? null;
+        return true;
+    };
+    try {
+        asTheShell(() => openUriOnCore('theshell-no-handler://x'));
+    } finally {
+        Gio.AppInfo.launch_default_for_uri = open;
+    }
+    if (env === null) throw new Error('no launch context');
+    eq(ofTheShell(env), []);
+});
+
+check('a script of the user gets none of the settings of the shell', () => {
+    let out = null;
+    asTheShell(() => {
+        const proc = pipedProcess(['/usr/bin/env'], Gio.SubprocessFlags.STDOUT_PIPE);
+        [, out] = proc.communicate_utf8(null, null);
+    });
+    const env = out.trim().split('\n');
+    if (!env.some((e) => e.startsWith('PATH='))) throw new Error('no environment');
+    eq(ofTheShell(env), []);
+});
 
 if (failures) {
     printerr(`${failures} exec-line check(s) failed`);
