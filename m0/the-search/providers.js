@@ -15,7 +15,7 @@
 // Pure (no gi imports). Scores come from the app matcher (app-search.js):
 // lower is better, 0 is an exact name.
 
-import { parseQuery, scoreFields, searchFields } from '../the-launcher/app-search.js';
+import { normalizeText, parseQuery, scoreFields, searchFields } from '../the-launcher/app-search.js';
 import { evaluate, formatNumber } from './calc.js';
 import { convert, formatConversion, formatSource } from './units.js';
 
@@ -115,9 +115,18 @@ function matchItems(items, query, limit = GROUP_LIMIT) {
 /**
  * Put the groups in display order: the calculator first, then the group
  * with the best match, ties as TIE_ORDER says. Empty groups are left out.
- * `groups` maps kind to a list of results with scores.
+ * `groups` maps kind to a list of results with scores, `phrase` is the query
+ * (from parseQuery).
+ *
+ * Enter runs the first result. So an action or a Settings row comes before
+ * an app only if its title is the query or begins with the words of it:
+ * "dark" is enough for Dark style. "su" must not suspend the computer when
+ * an app matches it, and "internet" must not switch Wi-Fi off.
  */
-export function arrange(groups) {
+export function arrange(groups, phrase) {
+    const named = (items) => `${normalizeText(items[0].title)} `.startsWith(`${phrase} `);
+    const after = (kind, items) => (kind === 'actions' || kind === 'settings')
+        && Boolean(groups.apps?.length) && !named(items);
     return Object.entries(groups)
         .filter(([, items]) => items && items.length)
         .map(([kind, items]) => ({
@@ -126,7 +135,8 @@ export function arrange(groups) {
             items,
             best: kind === 'calculator' ? -1 : Math.min(...items.map((i) => i.score)),
         }))
-        .sort((a, b) => a.best - b.best || tieRank(a.kind, a.best) - tieRank(b.kind, b.best));
+        .sort((a, b) => after(a.kind, a.items) - after(b.kind, b.items)
+            || a.best - b.best || tieRank(a.kind, a.best) - tieRank(b.kind, b.best));
 }
 
 /**
@@ -158,5 +168,5 @@ export function searchAll(text, { apps = [], settings = null, actions = null, ca
         apps: typoOnly && othersMatch ? [] : shownApps,
         settings: sets,
         actions: acts,
-    });
+    }, q.phrase);
 }

@@ -21,7 +21,7 @@ pub mod units;
 #[cfg(test)]
 mod fixture_tests;
 
-use crate::appmatch::{score, Query, RawFields, SearchFields};
+use crate::appmatch::{normalize, score, Query, RawFields, SearchFields};
 
 /// Most results one group shows (apps have their own limit).
 pub const GROUP_LIMIT: usize = 3;
@@ -507,7 +507,22 @@ pub fn action_results(
 
 /// The groups in display order: the calculator first, then the group with
 /// the best match, ties as [`Kind::tie_rank`] says. Empty groups are left out.
-pub fn arrange(groups: Vec<Group>) -> Vec<Group> {
+///
+/// Enter runs the first result. So an action or a Settings row comes before
+/// an app only if its title is the query or begins with the words of it:
+/// "dark" is enough for Dark style. "su" must not suspend the computer when an
+/// app matches it, and "internet" must not switch Wi-Fi off.
+pub fn arrange(q: &Query, groups: Vec<Group>) -> Vec<Group> {
+    let words = format!("{} ", q.phrase());
+    let named = |i: &Item| format!("{} ", normalize(&i.title)).starts_with(&words);
+    let apps = groups
+        .iter()
+        .any(|g| g.kind == Kind::Apps && !g.items.is_empty());
+    let after = |g: &Group| {
+        matches!(g.kind, Kind::Actions | Kind::Settings)
+            && apps
+            && !g.items.first().is_some_and(named)
+    };
     let best = |g: &Group| -> i64 {
         if g.kind == Kind::Calculator {
             -1
@@ -522,7 +537,9 @@ pub fn arrange(groups: Vec<Group>) -> Vec<Group> {
     let mut out: Vec<Group> = groups.into_iter().filter(|g| !g.items.is_empty()).collect();
     out.sort_by(|a, b| {
         let (ba, bb) = (best(a), best(b));
-        ba.cmp(&bb)
+        after(a)
+            .cmp(&after(b))
+            .then(ba.cmp(&bb))
             .then_with(|| a.kind.tie_rank(ba).cmp(&b.kind.tie_rank(bb)))
     });
     out
@@ -594,7 +611,7 @@ pub fn search_all(
     if typo_only && (calc.is_some() || !settings.is_empty() || !actions.is_empty()) {
         app_items.clear();
     }
-    arrange(vec![
+    let groups = vec![
         Group {
             kind: Kind::Calculator,
             items: calc.into_iter().collect(),
@@ -611,5 +628,6 @@ pub fn search_all(
             kind: Kind::Actions,
             items: actions,
         },
-    ])
+    ];
+    arrange(&q, groups)
 }
