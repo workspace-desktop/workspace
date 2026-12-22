@@ -340,26 +340,21 @@ fn plain(words: &[Said]) -> bool {
     matches!(all[..], [(0..=23, _), (0..=59, 2)])
 }
 
-/// "1200 lines long" counts lines. A code is the end of what it is about.
+/// "1200 lines long" counts lines. Any word that is not in the list, such as
+/// "4711 unless", counts nothing.
 fn amount(after: &[Said]) -> bool {
-    const ENDS: &str =
-        " and but or so for on in at to from if when because please is now again as \
-        by thanks remember don't i you it that und aber oder für auf ist wenn weil bitte merk the \
-        expires security code number pin with mit der die das not nicht double triple \
-        yes this always sometimes perhaps guys was his übrigens ";
-    const UNITS: &str =
-        " percent people euro euros dollar pound bit byte kb mb gb kilobyte megabyte gigabyte km \
-        kg gram meter metre mile watt volt degree digit character letter line day prozent mal \
-        leute zeichen zeilen ziffern stellen seiten wörter tage wochen monate jahre stunden \
-        minuten sekunden grad punkte gramm schritte ";
+    const UNITS: &str = " percent people euro dollar pound cap bit byte kb mb gb kilobyte \
+        megabyte gigabyte km kg gram meter metre mile watt volt degree digit character letter \
+        word line page row column file item user point step time attempt second minute hour day \
+        week month year prozent mal leute zeichen zeilen ziffern stellen seiten wort wörter \
+        buchstaben tage wochen monate jahre stunden minuten sekunden grad punkte gramm schritte ";
     let count = after
         .iter()
         .take_while(|w| digits(&w.low).is_some())
         .count();
     let pause = count > 0 && after[count - 1].pause;
-    // "4711 though" and "4711 tomorrow" count nothing.
-    let counts = |w: &str| has(UNITS, w) || w.len() > 2 && w.ends_with('s') && !has(ENDS, w);
-    let unit = |w: &Said| counts(&w.low);
+    let unit =
+        |w: &Said| has(UNITS, &w.low) || w.low.strip_suffix('s').is_some_and(|w| has(UNITS, w));
     count > 0 && !pause && after.get(count).is_some_and(unit)
 }
 
@@ -848,9 +843,15 @@ mod tests {
             "My PIN is 4711 though",
             "My PIN is 4711 thanks",
             "Mein Pin ist 4711 übrigens",
+            "Meine PIN ist 4711 bis Freitag",
+            "My PIN is 4711 unless I change it",
+            "Mein Passwort ist 4711 falls du es brauchst",
+            "My PIN is 4711. It's for the bank card.",
+            "My PIN is 4711. It\u{2019}s for the bank card.",
             "Mein Pin ist 4711 heute",
             "The access code: K7X9",
             "Password reset to hunter2",
+            "My password field is hunter2",
             "My password is Windows11",
             "Is my password hunter2?",
             "Is my password Hunter2?",
@@ -955,6 +956,8 @@ mod tests {
             "The password is really long",
             "The password is case sensitive",
             "The password is eight characters long",
+            "My password is one word long",
+            "Mein Passwort ist acht Buchstaben lang",
             "My password is twelve years old",
             "My password is accepted but I can't log in",
             "The password protected PDF is broken",

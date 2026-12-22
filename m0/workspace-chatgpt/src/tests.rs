@@ -776,6 +776,11 @@ fn an_interrupted_sign_in_can_be_removed() {
     let result = registry.logout(&store, &http, &id).unwrap();
     assert_eq!(result["revoked"], false);
     assert!(store.load(&id).unwrap().is_none());
+    let mut registry = interrupted(b"{}");
+    registry.accounts[0].signed_in = true;
+    registry.logout(&store, &http, &id).unwrap();
+    assert!(store.load(&id).unwrap().is_none());
+    assert!(!registry.account(&id).unwrap().signed_in);
     let mut registry = interrupted(&grant);
     assert_eq!(login(&store, &mut registry, "scope"), Err(PermissionDenied));
     assert!(store.load(&id).unwrap().is_none());

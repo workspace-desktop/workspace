@@ -1356,6 +1356,10 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
             "move this window to workspace 2",
             "Send this app over to desktop 2",
         ),
+        (
+            "move this window to workspace 11",
+            "Send this app over to desktop eleven",
+        ),
     ] {
         assert_eq!(
             check(phrase, speech),
@@ -1422,6 +1426,10 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
         ("tile left", "Put this icon on the left side"),
         ("tile left", "Move the left icon"),
         ("maximize", "Make the font the biggest"),
+        (
+            "move this window to workspace 2",
+            "Move this file2 to workspace 2",
+        ),
     ] {
         assert_eq!(check(phrase, speech), Tool::Unavailable {}, "{speech}");
     }
@@ -1450,13 +1458,25 @@ fn a_second_thought_stops_every_action() {
         ("next song", "Next song"),
         ("open github.com", "Open github.com"),
         ("search the web for cats", "Search the web for cats"),
+        // Words that make a name of "stop" elsewhere.
+        ("workspace 1", "Switch to workspace one"),
+        ("dark mode on", "Turn dark mode on"),
+        ("dark mode off", "Dark mode on"),
+        ("night light on", "Turn night light on"),
+        ("do not disturb on", "Turn DND on"),
+        ("screenshot", "Take a screenshot of that"),
+        ("play", "Play the song"),
+        ("next song", "Skip that song"),
     ];
     let thoughts = "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
         nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
         I changed my mind|I've changed my mind because this is private|actually leave it|\
         scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
         stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
-        ich hab es mir anders überlegt";
+        ich hab es mir anders überlegt|\
+        wait I'll do it myself|nope I'll do it myself|wait because this is private|\
+        leave it I'll do it myself|leave it for later|don't do that today|wait for me|\
+        nope the other one|lass das ich mache das selbst|lass das für später";
     for (phrase, request) in requests {
         let tool = commands::command(phrase).unwrap();
         for thought in thoughts.split('|') {
@@ -1467,7 +1487,7 @@ fn a_second_thought_stops_every_action() {
                     Tool::Unavailable {},
                     "{text}"
                 );
-                assert_ne!(commands::command(&text), Some(tool.clone()), "{text}");
+                assert_eq!(commands::command(&text), None, "{text}");
             }
         }
     }
@@ -1484,6 +1504,8 @@ fn a_second_thought_stops_every_action() {
         ("exit full screen", "Can you stop full screen"),
         ("open firefox", "Fire up Firefox please, thank you"),
         ("volume up", "Make it louder, it's too quiet"),
+        ("workspace 2", "Workspace 3 no wait 2"),
+        ("do not disturb on", "Turn on DND for a moment"),
     ] {
         let tool = commands::command(phrase).unwrap();
         let allowed = tool.clone().for_desktop(Format::Tools, text);

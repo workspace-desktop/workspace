@@ -1338,7 +1338,8 @@ fn plain(words: &[&str], known: &[&str]) -> bool {
         known.contains(w)
             || FOCUSED.contains(w)
             || FILLERS.contains(w)
-            || w.contains(|c: char| c.is_ascii_digit())
+            // "2" and "50%", but not "file2"
+            || w.starts_with(|c: char| c.is_ascii_digit())
             || matches!(
                 *w,
                 "a" | "an"
@@ -2138,6 +2139,16 @@ fn fits_words(tool: &Tool, words: &[&str]) -> bool {
                 "eight",
                 "nine",
                 "ten",
+                "eleven",
+                "twelve",
+                "thirteen",
+                "fourteen",
+                "fifteen",
+                "sixteen",
+                "seventeen",
+                "eighteen",
+                "nineteen",
+                "twenty",
                 "left",
                 "right",
                 "side",

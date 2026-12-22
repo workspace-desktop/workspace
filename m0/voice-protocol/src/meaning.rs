@@ -996,6 +996,18 @@ fn clauses(text: &str) -> Vec<(Vec<String>, Vec<bool>)> {
     clauses
 }
 
+/// Whether the word in front makes "stop" or "a moment" part of the request: "the
+/// bus stop", "for a moment", "don't stop". Anything less clear is a second thought.
+fn part_of_it(before: &str, words: &[&str]) -> bool {
+    is(before, "t not never nicht called named titled")
+        || is(words[0], "stop stopp halt")
+            && is(
+                before,
+                "bus train tram pit non press click tap hit drück klick",
+            )
+        || is(before, "for für") && is(words[0], "a one just einen ein")
+}
+
 /// Whether somebody who asked for something had a second thought: "workspace 2,
 /// stop", "focus Firefox but I changed my mind". Any words in front of it count
 /// as a request, because a command does not always look like an order. With
@@ -1021,13 +1033,20 @@ pub(crate) fn second_thought(text: &str, corrects: bool) -> bool {
             if !asked && !said(&words[..i]) || limits(rest) {
                 continue;
             }
-            // "Next song stop" and "mach Firefox auf hör auf" name nothing.
-            let title = before.is_some_and(|w| titles(w, rest[0]))
-                && !is(rest[0], "hör höre brich lass vergiss")
-                && !(i > 1 && is(words[i - 2], "next previous last this skip"));
+            // "Workspace 3 no wait 2", but not "nope the other one".
+            let corrected = || {
+                rest.last().is_some_and(|w| number(w))
+                    && !rest.iter().any(|w| is(w, "the that this other"))
+            };
             match refusal::thought(rest, before) {
                 _ if refusal::regrets(rest) => return true,
-                Some(_) if title => {}
+                _ if before.is_some_and(|w| part_of_it(w, rest)) => {}
+                // "Workspace 2, wait for me".
+                _ if is(rest[0], "wait warte nope nah nein")
+                    && (!corrects || !more() && !corrected()) =>
+                {
+                    return true
+                }
                 Some(Thought::Ends) => return true,
                 Some(Thought::Waits) if !corrects || !more() => return true,
                 _ => {}
@@ -1373,6 +1392,11 @@ mod tests {
         for text in [
             "Book the hotel but I changed my mind",
             "Take a screenshot but I changed my mind because this is private",
+            "Book the hotel but don't do that I changed my mind",
+            "Buy it but leave it I'll do it myself",
+            "Book the hotel, leave it for later",
+            "Send the email but don't do that today",
+            "Buch das Hotel aber lass das ich mache das selbst",
             "Book the hotel but I changed my mind about the trip",
             "Take a screenshot but don't do that because this is private",
             "Book it but leave it since Anna has one",

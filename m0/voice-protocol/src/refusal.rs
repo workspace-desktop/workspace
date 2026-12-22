@@ -374,18 +374,14 @@ pub(crate) fn thought(words: &[&str], before: Option<&str>) -> Option<Thought> {
     let first = *words.first()?;
     let waits = matches!(first, "wait" | "warte");
     if waits || answers(first) && !matches!(first, "actually" | "instead" | "eigentlich") {
-        return words.iter().all(|w| opens(w)).then_some(Thought::Waits);
+        let said = before_reason(words).iter().all(|w| opens(w));
+        return said.then_some(Thought::Waits);
     }
     let (what, tail) = start(words)?;
     // "Open Moment" names an app. A comma or a "but" in front makes it a pause.
     let named = words.len() - tail.len() == 1
         && matches!(first, "moment" | "pause" | "enough" | "forget")
         && !matches!(before, None | Some("but" | "aber"));
-    // "Stop, I'll do it myself" is often written without the comma.
-    let tail = &tail[..tail
-        .iter()
-        .position(|w| matches!(*w, "i" | "ich"))
-        .unwrap_or(tail.len())];
     let whole = what == Start::Refuse && (withdraws(words) || only(tail))
         || before_reason(tail).iter().all(|w| thing(w));
     (whole && !named).then_some(if what == Start::Hold {
@@ -395,12 +391,13 @@ pub(crate) fn thought(words: &[&str], before: Option<&str>) -> Option<Thought> {
     })
 }
 
-/// What follows "because" is the reason.
+/// What follows "because" is the reason. So is "I'll do it myself", which is often
+/// written without a comma in front.
 fn before_reason<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     let reason = |w: &&str| {
         matches!(
             *w,
-            "because" | "cause" | "cuz" | "since" | "as" | "weil" | "denn" | "da"
+            "i" | "ich" | "because" | "cause" | "cuz" | "since" | "as" | "weil" | "denn" | "da"
         )
     };
     &words[..words.iter().position(reason).unwrap_or(words.len())]
@@ -426,6 +423,15 @@ pub(crate) fn only(rest: &[&str]) -> bool {
                     | "want"
                     | "anything"
                     | "be"
+                    | "later"
+                    | "für"
+                    | "today"
+                    | "tonight"
+                    | "tomorrow"
+                    | "später"
+                    | "heute"
+                    | "morgen"
+                    | "erstmal"
             )
     })
 }

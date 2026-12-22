@@ -287,14 +287,13 @@ impl Registry {
         if !a.signed_in {
             return Err(Authentication);
         }
-        self.stored(store, id)
+        self.read(id, &store.load(id)?.ok_or(Authentication)?)
     }
 
-    /// The grant in the keyring, also if the list does not call it signed in.
-    fn stored(&self, store: &impl Store, id: &str) -> Result<Grant> {
+    /// What the keyring has for an account, also if the list calls it signed out.
+    fn read(&self, id: &str, bytes: &[u8]) -> Result<Grant> {
         let a = self.account(id)?;
-        let bytes = store.load(id)?.ok_or(Authentication)?;
-        let g: Grant = serde_json::from_slice(&bytes).map_err(|_| Keyring)?;
+        let g: Grant = serde_json::from_slice(bytes).map_err(|_| Keyring)?;
         if g.issuer != ISSUER
             || g.resource != RESOURCE
             || g.host != self.host
@@ -403,10 +402,12 @@ impl Registry {
 
     fn logout(&mut self, store: &impl Store, http: &Http, id: &str) -> Result<Value> {
         let mut revoked = false;
-        let signed_in = self.account(id)?.signed_in;
-        let g = match self.stored(store, id) {
-            Ok(grant) => Some(grant),
-            Err(Authentication) if store.load(id)?.is_none() => {
+        self.account(id)?;
+        // If the keyring does not answer, everything stays as it is.
+        let g = match store.load(id)? {
+            // `clear` also removes a sign-in that nobody can use.
+            Some(bytes) => self.read(id, &bytes).ok(),
+            None => {
                 // The user may have deleted the grant in a keyring manager.
                 self.accounts
                     .iter_mut()
@@ -415,9 +416,6 @@ impl Registry {
                     .signed_in = false;
                 None
             }
-            Err(e) if signed_in => return Err(e),
-            // Half a sign-in that nobody can use. `clear` removes it.
-            Err(_) => None,
         };
         if let Some(g) = g {
             for retry in 0..2 {
