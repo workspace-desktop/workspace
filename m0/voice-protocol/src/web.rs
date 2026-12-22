@@ -72,7 +72,9 @@ pub fn site(name: &str) -> Option<&'static str> {
 /// `github.com/rust-lang` from "https://github.com/rust-lang" or "GitHub dot com".
 /// No user name, port, number address or local name.
 pub fn address(text: &str) -> Option<String> {
-    let text = text.trim();
+    // "Slash." ends a sentence and is still a slash.
+    let marks = ['.', '?', '!', ','];
+    let text = text.trim().trim_end_matches(marks);
     let scheme = ["https://", "http://"].iter().find(|s| {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
@@ -92,7 +94,7 @@ pub fn address(text: &str) -> Option<String> {
     }
     let joined = joined.concat();
     // Also a "dot" that was spoken.
-    let joined = joined.trim_end_matches(['.', '?', '!', ',']);
+    let joined = joined.trim_end_matches(marks);
     let (host, path) = joined.split_once('/').unwrap_or((joined, ""));
     // Only the host is the same in upper case.
     let host = host.to_ascii_lowercase();
@@ -179,6 +181,7 @@ mod tests {
             ("bbc dot co dot uk", "bbc.co.uk"),
             ("github dot com slash rust", "github.com/rust"),
             ("github dot com slash Report dot", "github.com/Report"),
+            ("github dot com slash Docs slash.", "github.com/Docs/"),
             (
                 "https://GitHub.com/Smithay/smithay/",
                 "github.com/Smithay/smithay/",

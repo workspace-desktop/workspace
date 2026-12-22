@@ -126,13 +126,14 @@ fn split(text: &str) -> Vec<Said> {
             || all
                 .last()
                 .is_some_and(|w| !w.pause && has(" for on since using für auf seit ", &w.low));
-        let product = named
-            && own.starts_with(char::is_uppercase)
-            && own
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .trim_end_matches(|c: char| c.is_ascii_digit())
-                .chars()
-                .all(char::is_alphabetic);
+        let product = low == "1password"
+            || named
+                && own.starts_with(char::is_uppercase)
+                && own
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    .chars()
+                    .all(char::is_alphabetic);
         let low = low.replace("wi-fi", "wifi").replace("wlan-", "wlan");
         // The speech model writes some names in two parts.
         let before = all.last().map_or("", |w| w.low.as_str());
@@ -345,13 +346,20 @@ fn amount(after: &[Said]) -> bool {
         " and but or so for on in at to from if when because please is now again as \
         by thanks remember don't i you it that und aber oder für auf ist wenn weil bitte merk the \
         expires security code number pin with mit der die das not nicht double triple \
-        today tonight tomorrow yesterday here there too right okay ok heute morgen gestern hier ";
+        yes this always sometimes perhaps guys was his übrigens ";
+    const UNITS: &str =
+        " percent people euro euros dollar pound bit byte kb mb gb kilobyte megabyte gigabyte km \
+        kg gram meter metre mile watt volt degree digit character letter line day prozent mal \
+        leute zeichen zeilen ziffern stellen seiten wörter tage wochen monate jahre stunden \
+        minuten sekunden grad punkte gramm schritte ";
     let count = after
         .iter()
         .take_while(|w| digits(&w.low).is_some())
         .count();
     let pause = count > 0 && after[count - 1].pause;
-    let unit = |w: &Said| !has(ENDS, &w.low) && !has(FILLER, &w.low);
+    // "4711 though" and "4711 tomorrow" count nothing.
+    let counts = |w: &str| has(UNITS, w) || w.len() > 2 && w.ends_with('s') && !has(ENDS, w);
+    let unit = |w: &Said| counts(&w.low);
     count > 0 && !pause && after.get(count).is_some_and(unit)
 }
 
@@ -837,6 +845,9 @@ mod tests {
             "PIN:4711",
             "password=hunter2",
             "My PIN is 4711 today",
+            "My PIN is 4711 though",
+            "My PIN is 4711 thanks",
+            "Mein Pin ist 4711 übrigens",
             "Mein Pin ist 4711 heute",
             "The access code: K7X9",
             "Password reset to hunter2",
@@ -883,6 +894,8 @@ mod tests {
             "How do I change my password?",
             "My password is wrong",
             "My password manager uses argon2",
+            "My password manager is 1Password",
+            "I log in with 1Password",
             "My password for Windows11 is saved",
             "The access code is 1200 lines long",
             "Is my password safe?",

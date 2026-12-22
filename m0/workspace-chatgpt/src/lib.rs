@@ -63,6 +63,15 @@ fn save(store: &impl Store, id: &str, data: &impl Serialize) -> Result<()> {
     )
 }
 
+/// Remove what the keyring has for an account. A sign-in that was cut off can
+/// leave a grant that the list calls signed out.
+fn forget(store: &impl Store, account: &Account) -> Result<()> {
+    if account.signed_in || store.load(&account.id)?.is_some() {
+        store.clear(&account.id)?;
+    }
+    Ok(())
+}
+
 fn now() -> u64 {
     jsonwebtoken::get_current_timestamp()
 }
@@ -245,9 +254,7 @@ impl Registry {
         let account = &mut self.accounts[index];
         let profile = account.id.clone();
         if !tokens.enabled() {
-            if account.signed_in {
-                store.clear(&profile)?;
-            }
+            forget(store, account)?;
             account.disabled = true;
             account.signed_in = false;
             save(store, INDEX, self)?;
@@ -280,6 +287,12 @@ impl Registry {
         if !a.signed_in {
             return Err(Authentication);
         }
+        self.stored(store, id)
+    }
+
+    /// The grant in the keyring, also if the list does not call it signed in.
+    fn stored(&self, store: &impl Store, id: &str) -> Result<Grant> {
+        let a = self.account(id)?;
         let bytes = store.load(id)?.ok_or(Authentication)?;
         let g: Grant = serde_json::from_slice(&bytes).map_err(|_| Keyring)?;
         if g.issuer != ISSUER
@@ -300,9 +313,7 @@ impl Registry {
             .iter_mut()
             .find(|a| a.id == id)
             .ok_or(Authentication)?;
-        if a.signed_in {
-            store.clear(id)?;
-        }
+        forget(store, a)?;
         a.signed_in = false;
         a.disabled = false;
         save(store, INDEX, self)
@@ -392,29 +403,30 @@ impl Registry {
 
     fn logout(&mut self, store: &impl Store, http: &Http, id: &str) -> Result<Value> {
         let mut revoked = false;
-        if self.account(id)?.signed_in {
-            let g = match self.load_grant(store, id) {
-                Ok(grant) => Some(grant),
-                Err(Authentication) if store.load(id)?.is_none() => {
-                    // The user may have deleted the grant in a keyring manager.
-                    self.accounts
-                        .iter_mut()
-                        .find(|a| a.id == id)
-                        .ok_or(Authentication)?
-                        .signed_in = false;
-                    None
-                }
-                Err(e) => return Err(e),
-            };
-            if let Some(g) = g {
-                for retry in 0..2 {
-                    let result = revoke(http, &g);
-                    if matches!(result, Err(Offline | Timeout | ChatgptUnavailable)) && retry == 0 {
-                        std::thread::sleep(Duration::from_millis(300));
-                    } else {
-                        revoked = result.is_ok();
-                        break;
-                    }
+        let signed_in = self.account(id)?.signed_in;
+        let g = match self.stored(store, id) {
+            Ok(grant) => Some(grant),
+            Err(Authentication) if store.load(id)?.is_none() => {
+                // The user may have deleted the grant in a keyring manager.
+                self.accounts
+                    .iter_mut()
+                    .find(|a| a.id == id)
+                    .ok_or(Authentication)?
+                    .signed_in = false;
+                None
+            }
+            Err(e) if signed_in => return Err(e),
+            // Half a sign-in that nobody can use. `clear` removes it.
+            Err(_) => None,
+        };
+        if let Some(g) = g {
+            for retry in 0..2 {
+                let result = revoke(http, &g);
+                if matches!(result, Err(Offline | Timeout | ChatgptUnavailable)) && retry == 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                } else {
+                    revoked = result.is_ok();
+                    break;
                 }
             }
         }

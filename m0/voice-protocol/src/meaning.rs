@@ -6,7 +6,7 @@
 //! on". A stop, an answer, talk to somebody else and half a sentence all miss
 //! that. So the lists here hold what is known to ask. What they do not know
 //! pauses the work, and that costs the user one more sentence.
-use crate::refusal::{self, Refusal, Start};
+use crate::refusal::{self, Refusal, Start, Thought};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meaning {
@@ -754,7 +754,7 @@ fn kind(p: Part, answered: bool) -> Kind {
             Start::Hold | Start::Settle => Kind::Refuse,
             // "Drop it in the basket."
             Start::Refuse if order(words, answered) => Kind::Order,
-            Start::Refuse if refusal::only(rest) => Kind::Refuse,
+            Start::Refuse if refusal::withdraws(words) || refusal::only(rest) => Kind::Refuse,
             Start::Refuse => Kind::Limit,
         };
     }
@@ -917,7 +917,7 @@ fn joins(p: Part) -> Option<usize> {
 
 /// What the sentence asks for.
 pub fn meaning(text: &str) -> Meaning {
-    let (found, order, _) = words(text);
+    let (found, order) = words(text);
     // "Next workspace" and "stop the music" are commands for the desktop.
     let open = matches!(
         found,
@@ -956,22 +956,9 @@ pub fn open(text: &str) -> bool {
     })
 }
 
-/// "Open Firefox, no, wait." The order in it does not count.
-pub(crate) fn takes_back(text: &str) -> bool {
-    words(text).2 == Last::TookBack
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Last {
-    Other,
-    /// An order, and then a stop or a refusal.
-    TookBack,
-}
-
-/// What the words ask for, whether an order or an answer is in them, and how
-/// they end.
-fn words(text: &str) -> (Meaning, bool, Last) {
-    let asks = text.trim_end().ends_with('?');
+/// The parts between dots and commas, in small letters, and which words began
+/// with a capital.
+fn clauses(text: &str) -> Vec<(Vec<String>, Vec<bool>)> {
     // "Find me, uh, a train to York."
     let mut kept: Vec<&str> = Vec::new();
     for word in text.split_whitespace() {
@@ -1006,6 +993,57 @@ fn words(text: &str) -> (Meaning, bool, Last) {
             .unzip();
         clauses.push((low, caps));
     }
+    clauses
+}
+
+/// Whether somebody who asked for something had a second thought: "workspace 2,
+/// stop", "focus Firefox but I changed my mind". Any words in front of it count
+/// as a request, because a command does not always look like an order. With
+/// `corrects`, "workspace 3, no, wait, 2" is a correction and not a second thought.
+pub(crate) fn second_thought(text: &str, corrects: bool) -> bool {
+    let clauses = clauses(text);
+    let clauses: Vec<Vec<&str>> = clauses
+        .iter()
+        .map(|(w, _)| w.iter().map(String::as_str).collect())
+        .collect();
+    // Nobody asks for a desktop action in that many words, and this compares them
+    // with each other on the main thread.
+    if clauses.iter().map(Vec::len).sum::<usize>() > 100 {
+        return true;
+    }
+    let said = |words: &[&str]| !words.iter().all(|w| refusal::polite(w));
+    let mut asked = false;
+    for (at, words) in clauses.iter().enumerate() {
+        let more = || clauses[at + 1..].iter().any(|w| said(w));
+        for i in 0..words.len() {
+            let rest = &words[i..];
+            let before = i.checked_sub(1).map(|i| words[i]);
+            if !asked && !said(&words[..i]) || limits(rest) {
+                continue;
+            }
+            // "Next song stop" and "mach Firefox auf hör auf" name nothing.
+            let title = before.is_some_and(|w| titles(w, rest[0]))
+                && !is(rest[0], "hör höre brich lass vergiss")
+                && !(i > 1 && is(words[i - 2], "next previous last this skip"));
+            match refusal::thought(rest, before) {
+                _ if refusal::regrets(rest) => return true,
+                Some(_) if title => {}
+                Some(Thought::Ends) => return true,
+                Some(Thought::Waits) if !corrects || !more() => return true,
+                _ => {}
+            }
+        }
+        // "I changed my mind, take a screenshot" asks for something.
+        let first = refusal::skip(words, refusal::opens);
+        asked |= said(first) && refusal::thought(first, None).is_none();
+    }
+    false
+}
+
+/// What the words ask for, and whether an order or an answer is in them.
+fn words(text: &str) -> (Meaning, bool) {
+    let asks = text.trim_end().ends_with('?');
+    let clauses = clauses(text);
     let clauses: Vec<(Vec<&str>, &[bool])> = clauses
         .iter()
         .filter(|(w, _)| !w.is_empty())
@@ -1039,15 +1077,15 @@ fn words(text: &str) -> (Meaning, bool, Last) {
                 )
             });
         if refused || matches!(rest, ["is" | "was" | "s" | "ist", _]) {
-            return (Meaning::Unclear, true, Last::Other);
+            return (Meaning::Unclear, true);
         }
         if matches!(*next, "here" | "hier") || !ends {
-            return (Meaning::Asks, true, Last::Other);
+            return (Meaning::Asks, true);
         }
     }
     let on = |words: &[&str]| refusal::goes_on(refusal::skip(words, refusal::opens));
     if let Some(refusal) = refusal::pure(&all).filter(|_| !clauses.iter().any(|(w, _)| on(w))) {
-        return (Meaning::Stop(refusal), true, Last::Other);
+        return (Meaning::Stop(refusal), true);
     }
 
     let mut parts = Vec::new();
@@ -1079,7 +1117,6 @@ fn words(text: &str) -> (Meaning, bool, Last) {
     let mut named_before = false;
     let mut not = false;
     let mut away = false;
-    let mut last = Last::Other;
     for p in parts {
         let lead = lead(p.words);
         let (head, body) = (p.to(lead), p.from(lead));
@@ -1103,11 +1140,6 @@ fn words(text: &str) -> (Meaning, bool, Last) {
         if body.words.is_empty() && head.words.iter().any(|w| matches!(*w, "wait" | "warte")) {
             now = Meaning::Unclear;
         }
-        if body.words.is_empty() && head.words.iter().any(turns) && named_before {
-            last = Last::TookBack;
-        } else if !body.words.is_empty() {
-            last = Last::Other;
-        }
         let swapped = not && body.thing();
         not = false;
         match kind(body, answered) {
@@ -1116,17 +1148,9 @@ fn words(text: &str) -> (Meaning, bool, Last) {
             Kind::Stop(start) => {
                 stop = Some((start, refusal::owns(body.words, body.caps)));
                 now = Meaning::Unclear;
-                if named_before {
-                    last = Last::TookBack;
-                }
             }
             Kind::Refuse if p.joined && now.positive() && limits(body.words) => {}
-            Kind::Refuse => {
-                now = Meaning::Unclear;
-                if named_before {
-                    last = Last::TookBack;
-                }
-            }
+            Kind::Refuse => now = Meaning::Unclear,
             Kind::Limit => {
                 not = matches!(body.words, ["not" | "nicht", ..]) && body.from(1).thing();
             }
@@ -1174,13 +1198,13 @@ fn words(text: &str) -> (Meaning, bool, Last) {
         }
     }
     let Some((_, cancels)) = stop else {
-        return (now, named_before || answered, last);
+        return (now, named_before || answered);
     };
     let stop = Meaning::Stop(Refusal::Named {
         // "Cancel my booking" can be new work if nothing runs.
         thing: cancels && !answered && !named_before,
     });
-    (stop, named_before || answered, last)
+    (stop, named_before || answered)
 }
 
 /// Single capitalised words are names in English, and any noun in German.
@@ -1348,6 +1372,12 @@ mod tests {
     fn a_second_thought_takes_the_order_back() {
         for text in [
             "Book the hotel but I changed my mind",
+            "Take a screenshot but I changed my mind because this is private",
+            "Book the hotel but I changed my mind about the trip",
+            "Take a screenshot but don't do that because this is private",
+            "Book it but leave it since Anna has one",
+            "Mach einen Screenshot aber lass das weil es privat ist",
+            "Take a screenshot but that's enough for today I think",
             "Open that but don't do that",
             "Open that but don't do anything",
             "Click it but leave it",
@@ -1361,6 +1391,7 @@ mod tests {
         }
         for text in [
             "Find a hotel but don't book it",
+            "Find a hotel but don't book it because I want to compare",
             "Find a hotel but don't click anything",
             "Fill in the form but don't submit",
             "Search for trains and that's all",

@@ -733,6 +733,54 @@ fn missing_secret_is_already_signed_out() {
     );
 }
 
+/// The helper can end after it saved the grant and before the list has it.
+#[test]
+fn an_interrupted_sign_in_can_be_removed() {
+    let store = Memory::default();
+    let mut registry = Registry::default();
+    let id = login(&store, &mut registry, "ok").unwrap();
+    let grant = store.load(&id).unwrap().unwrap();
+    let interrupted = |bytes: &[u8]| {
+        let mut registry = Registry::load(&store).unwrap();
+        registry.accounts[0].signed_in = false;
+        save(&store, INDEX, &registry).unwrap();
+        store.save(&id, bytes).unwrap();
+        assert!(matches!(
+            registry.load_grant(&store, &id),
+            Err(Authentication)
+        ));
+        registry
+    };
+
+    // Signing out tells the server and removes the grant.
+    let mut registry = interrupted(&grant);
+    let (http, server) = serve_many(2, |headers, body| {
+        if headers.starts_with("GET /.well-known/openid-configuration ") {
+            let endpoint = format!("{ISSUER}/api/accounts/oauth/revoke");
+            let found = json!({"issuer":ISSUER,"revocation_endpoint":endpoint});
+            return (200, found.to_string());
+        }
+        assert!(headers.starts_with("POST /api/accounts/oauth/revoke "));
+        assert_eq!(fields(&body)["token"], token()["refresh_token"]);
+        (200, String::new())
+    });
+    let result = registry.logout(&store, &http, &id).unwrap();
+    server.join().unwrap();
+    assert_eq!(result["revoked"], true);
+    assert!(store.load(&id).unwrap().is_none());
+
+    // So does one that nobody can read, or that a new sign-in turns down.
+    let mut http = Http::new();
+    http.server = Some("http://127.0.0.1:1".into());
+    let mut registry = interrupted(b"{}");
+    let result = registry.logout(&store, &http, &id).unwrap();
+    assert_eq!(result["revoked"], false);
+    assert!(store.load(&id).unwrap().is_none());
+    let mut registry = interrupted(&grant);
+    assert_eq!(login(&store, &mut registry, "scope"), Err(PermissionDenied));
+    assert!(store.load(&id).unwrap().is_none());
+}
+
 // Exercise Linux parent-death handling across three real processes. The
 // loopback server delays the replacement until the request worker is dead.
 #[test]

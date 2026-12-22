@@ -324,9 +324,91 @@ pub(crate) fn goes_on(words: &[&str]) -> bool {
         || words[0] == "nicht" && rest.last().is_some_and(|w| stop_word(w))
 }
 
+/// "I changed my mind" takes a request back, whatever comes behind it. "Leave
+/// it" and "don't do that" need words that name nothing else.
+pub(crate) fn withdraws(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["i", "changed", "my", "mind", ..]
+            | ["schluss" | "kidding" | "spaß" | "enough", ..]
+            | ["that", "s" | "is", "enough", ..]
+            | ["das", "reicht", ..]
+    )
+}
+
+/// Words that carry nothing of a request.
+pub(crate) fn polite(w: &str) -> bool {
+    opens(w) || wishes(w)
+}
+
+/// What a second thought does to the request in front of it.
+pub(crate) enum Thought {
+    /// "Stop", "leave it", "scratch that".
+    Ends,
+    /// "No", "wait", "hold on". New words can follow.
+    Waits,
+}
+
+/// "I changed my mind", whatever is around it.
+pub(crate) fn regrets(words: &[&str]) -> bool {
+    let phrases: [&[&str]; 12] = [
+        &["changed", "my", "mind"],
+        &["on", "second", "thought"],
+        &["on", "second", "thoughts"],
+        &["i", "take", "it", "back"],
+        &["i", "take", "that", "back"],
+        &["scratch", "that"],
+        &["strike", "that"],
+        &["ignore", "that"],
+        &["disregard", "that"],
+        &["my", "mistake"],
+        &["anders", "überlegt"],
+        &["quatsch"],
+    ];
+    phrases.iter().any(|p| words.starts_with(p))
+}
+
+/// The second thought that these words are up to the end of their part.
+/// `before` is the word in front of them.
+pub(crate) fn thought(words: &[&str], before: Option<&str>) -> Option<Thought> {
+    let first = *words.first()?;
+    let waits = matches!(first, "wait" | "warte");
+    if waits || answers(first) && !matches!(first, "actually" | "instead" | "eigentlich") {
+        return words.iter().all(|w| opens(w)).then_some(Thought::Waits);
+    }
+    let (what, tail) = start(words)?;
+    // "Open Moment" names an app. A comma or a "but" in front makes it a pause.
+    let named = words.len() - tail.len() == 1
+        && matches!(first, "moment" | "pause" | "enough" | "forget")
+        && !matches!(before, None | Some("but" | "aber"));
+    // "Stop, I'll do it myself" is often written without the comma.
+    let tail = &tail[..tail
+        .iter()
+        .position(|w| matches!(*w, "i" | "ich"))
+        .unwrap_or(tail.len())];
+    let whole = what == Start::Refuse && (withdraws(words) || only(tail))
+        || before_reason(tail).iter().all(|w| thing(w));
+    (whole && !named).then_some(if what == Start::Hold {
+        Thought::Waits
+    } else {
+        Thought::Ends
+    })
+}
+
+/// What follows "because" is the reason.
+fn before_reason<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let reason = |w: &&str| {
+        matches!(
+            *w,
+            "because" | "cause" | "cuz" | "since" | "as" | "weil" | "denn" | "da"
+        )
+    };
+    &words[..words.iter().position(reason).unwrap_or(words.len())]
+}
+
 /// Nothing is left that could say what to do instead.
 pub(crate) fn only(rest: &[&str]) -> bool {
-    rest.iter().all(|w| {
+    before_reason(rest).iter().all(|w| {
         thing(w)
             || matches!(
                 *w,

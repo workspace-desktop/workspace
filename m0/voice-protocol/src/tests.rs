@@ -1397,6 +1397,10 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
         ("screenshot", "Hide the screenshot picker"),
         ("screenshot", "Take a screenshot but I changed my mind"),
         (
+            "screenshot",
+            "Take a screenshot but I changed my mind because this is private",
+        ),
+        (
             "move this window to workspace 2",
             "Move this window to workspace 2 but I changed my mind",
         ),
@@ -1404,10 +1408,86 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
             "move this window to workspace 2",
             "Move the icon to workspace 2",
         ),
+        (
+            "move this window to workspace 2",
+            "Move this icon to workspace 2",
+        ),
+        (
+            "move this window to workspace 2",
+            "Send this file to desktop 2",
+        ),
+        ("restore", "Restore my files"),
+        ("restore", "Restore this file"),
+        ("maximize", "Maximise the profit of this app"),
+        ("tile left", "Put this icon on the left side"),
         ("tile left", "Move the left icon"),
         ("maximize", "Make the font the biggest"),
     ] {
         assert_eq!(check(phrase, speech), Tool::Unavailable {}, "{speech}");
+    }
+}
+
+/// "Workspace 2, stop" must not switch, however the two parts are joined.
+#[test]
+fn a_second_thought_stops_every_action() {
+    let requests = [
+        ("tile this workspace", "Tile this workspace"),
+        ("workspace 2", "Workspace 2"),
+        ("next workspace", "Next workspace"),
+        ("focus firefox", "Focus Firefox"),
+        ("open firefox", "Fire up Firefox"),
+        ("open firefox", "Mach mal Firefox auf"),
+        ("screenshot", "Screenshot"),
+        ("full screen", "Full screen"),
+        ("dark mode off", "Dark mode"),
+        (
+            "move this window to workspace 2",
+            "Send this app over to desktop 2",
+        ),
+        ("volume up", "Make the speakers louder"),
+        ("tile left", "Put it on the left side"),
+        ("maximize", "Make this window the biggest"),
+        ("next song", "Next song"),
+        ("open github.com", "Open github.com"),
+        ("search the web for cats", "Search the web for cats"),
+    ];
+    let thoughts = "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
+        nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
+        I changed my mind|I've changed my mind because this is private|actually leave it|\
+        scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
+        stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
+        ich hab es mir anders überlegt";
+    for (phrase, request) in requests {
+        let tool = commands::command(phrase).unwrap();
+        for thought in thoughts.split('|') {
+            for between in [", ", " ", ". ", " but "] {
+                let text = format!("{request}{between}{thought}.");
+                assert_eq!(
+                    tool.clone().for_desktop(Format::Tools, &text),
+                    Tool::Unavailable {},
+                    "{text}"
+                );
+                assert_ne!(commands::command(&text), Some(tool.clone()), "{text}");
+            }
+        }
+    }
+    let long = format!("Open Firefox {}", "please ".repeat(200));
+    assert_eq!(commands::command(&long), None);
+    // These still ask for something.
+    for (phrase, text) in [
+        ("workspace 2", "Switch to workspace 3, no, wait, 2"),
+        ("workspace 2", "Wait, workspace 2"),
+        ("open firefox", "Okay, that's fine, open Firefox"),
+        ("screenshot", "I changed my mind, take a screenshot"),
+        ("stop the music", "Stop the music"),
+        ("dark mode off", "Please stop dark mode"),
+        ("exit full screen", "Can you stop full screen"),
+        ("open firefox", "Fire up Firefox please, thank you"),
+        ("volume up", "Make it louder, it's too quiet"),
+    ] {
+        let tool = commands::command(phrase).unwrap();
+        let allowed = tool.clone().for_desktop(Format::Tools, text);
+        assert_eq!(allowed, tool, "{text}");
     }
 }
 
@@ -1598,6 +1678,17 @@ fn a_model_may_keep_the_capitals_of_an_address() {
     assert_eq!(call.clone().for_desktop(Format::Tools, asked), call);
     let other = "Browse up to example.com/API for me";
     assert_ne!(call.clone().for_desktop(Format::Tools, other), call);
+    // A server may have another page at "/docs".
+    for address in ["example.com/docs", "example.com/DOCS"] {
+        let changed = Tool::OpenWebsite {
+            address: address.into(),
+        };
+        assert_eq!(
+            changed.for_desktop(Format::Tools, asked),
+            Tool::Unavailable {},
+            "{address}"
+        );
+    }
 }
 
 #[test]
