@@ -2,6 +2,7 @@
 //! window out onto the desktop. Core's own loop sends these messages straight to
 //! the worker. Agents have no way to send them.
 use super::*;
+use smithay::reexports::rustix::io::ioctl_fionread;
 
 /// A keymap is the largest message.
 const MAX_MESSAGE: usize = 160 * 1024;
@@ -134,8 +135,8 @@ pub(super) struct Desk {
     pub pid: u32,
     pub windows: Option<Vec<Shown>>,
     pub caught: bool,
-    /// The user left, and the worker's queue had no room to say so.
-    pub left: bool,
+    /// The worker must hear these, and its queue had no room.
+    pub owed: Vec<Act>,
 }
 
 impl Desk {
@@ -180,7 +181,7 @@ impl Manager {
         if slot.user.is_some() {
             return Err("Busy");
         }
-        if Self::owes_give(&mut slot, id) {
+        if Self::owes(&mut slot, id) {
             return Err("Busy");
         }
         Self::act(&mut slot, id, &Act::Take(keys))?;
@@ -200,24 +201,26 @@ impl Manager {
     pub(super) fn end_user(slot: &mut Slot) {
         let Some(id) = slot.user.take() else { return };
         if let Some(run) = slot.runs.get_mut(&id) {
-            run.desk.left = true;
+            run.desk.owed.push(Act::Give);
         }
-        if Self::owes_give(slot, &id) {
+        if Self::owes(slot, &id) {
             // The run's own thread asks again until it fits.
             Self::wake_all(slot);
         }
     }
 
-    /// True while a `Give` still waits for room in the worker's queue.
-    pub(super) fn owes_give(slot: &mut Slot, id: &str) -> bool {
-        if !slot.runs.get(id).is_some_and(|r| r.desk.left) {
-            return false;
+    /// True while something still waits for room in the worker's queue.
+    pub(super) fn owes(slot: &mut Slot, id: &str) -> bool {
+        let first = |slot: &Slot| slot.runs.get(id)?.desk.owed.first().cloned();
+        while let Some(act) = first(slot) {
+            if Self::act(slot, id, &act) == Err("Busy") {
+                return true;
+            }
+            if let Some(run) = slot.runs.get_mut(id) {
+                run.desk.owed.remove(0);
+            }
         }
-        let owes = Self::act(slot, id, &Act::Give) == Err("Busy");
-        if let Some(run) = slot.runs.get_mut(id) {
-            run.desk.left = owes;
-        }
-        owes
+        false
     }
 
     /// The run the user works in from Watch.
@@ -246,6 +249,10 @@ impl Manager {
             return;
         };
         let Some(socket) = &desk.socket else { return };
+        // This runs for each motion, and the buffer is large.
+        if !ioctl_fionread(socket).is_ok_and(|len| len > 0) {
+            return;
+        }
         let mut buffer = vec![];
         while let Ok(Some(note)) = receive(socket, &mut buffer) {
             match note {
@@ -333,8 +340,12 @@ impl Run {
             };
             match send(socket, &Act::Keep) {
                 Ok(()) => (),
-                // Ending the run now would close the user's windows, so it goes on.
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                // Ending the run now would close the user's windows. Its own
+                // thread asks again until it fits.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.desk.owed.push(Act::Keep);
+                    let _ = self.wake.write(&[1]);
+                }
                 Err(_) => return false,
             }
             self.desk.kept = true;

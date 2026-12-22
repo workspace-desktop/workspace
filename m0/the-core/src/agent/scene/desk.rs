@@ -90,9 +90,11 @@ const MAX_SLOTS: usize = 4;
 pub(crate) const TAG: &str = "org.theshell.agent-window";
 /// How long the run stays after the user closed the last window.
 const LINGER: Duration = Duration::from_secs(3);
-/// X11 apps share one connection. A window that opens this soon after the user
-/// did something in a pulled-out window is taken as the answer to it.
+/// A window that opens this soon after the user did something in a pulled-out
+/// window is taken as the answer to it.
 const ANSWER: Duration = Duration::from_secs(10);
+/// The same for a program that the app started, which may be a big one.
+const START: Duration = Duration::from_secs(60);
 
 /// One picture that the desktop can show.
 struct Slot {
@@ -203,7 +205,7 @@ pub(super) struct Desk {
     /// Graphics buffers work. Otherwise the pictures go through memory.
     direct: bool,
     focus: Option<Key>,
-    over: Option<Key>,
+    pub over: Option<Key>,
     cursor: Option<Cursor>,
     lock: Option<(WlSurface, ZwpLockedPointerV1)>,
     /// The run's clipboard, offered to the desktop.
@@ -476,8 +478,17 @@ impl Scene {
         }
     }
 
+    /// The user did something here lately, and the agent did nothing since. A
+    /// window on the desktop takes the keyboard, so an agent must not open one.
+    fn asked(&self, within: Duration) -> bool {
+        let recent = |t: Option<Instant>, within| t.is_some_and(|t| t.elapsed() < within);
+        recent(self.user.last, within)
+            && !recent(self.user.launched, ANSWER)
+            && self.user.acted < self.user.last
+    }
+
     /// Whether a window that just opened belongs on the desktop as well: the
-    /// dialogs of a pulled-out window, and what its app opens next.
+    /// dialogs of a pulled-out window, and what the user opens from it.
     pub(super) fn follows(&self, window: &Window) -> bool {
         let (Some(desk), Some(top)) = (&self.desk, window.toplevel()) else {
             return false;
@@ -502,23 +513,23 @@ impl Scene {
                 return false;
             };
             if other.id() == client.id() {
-                // X11 apps all come through one bridge. What the user opens
-                // follows, but not what the agent starts meanwhile.
-                if std::fs::read_to_string(format!("/proc/{own}/comm"))
-                    .is_ok_and(|name| name.starts_with("xwayland"))
-                {
-                    let recent = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < ANSWER);
-                    return recent(self.user.last) && !recent(self.user.launched);
+                if !self.asked(ANSWER) {
+                    return false;
                 }
-                return !self
-                    .space
-                    .elements()
-                    .filter_map(|w| w.toplevel()?.wl_surface().client())
-                    .any(|c| c.id() == client.id());
+                // X11 apps all come through one bridge, so others may be hidden.
+                let bridge = std::fs::read_to_string(format!("/proc/{own}/comm"))
+                    .is_ok_and(|name| name.starts_with("xwayland"));
+                return bridge
+                    || !self
+                        .space
+                        .elements()
+                        .filter_map(|w| w.toplevel()?.wl_surface().client())
+                        .any(|c| c.id() == client.id());
             }
             let other = pid(&other);
-            crate::windows::proc_start_time(other)
-                .is_some_and(|start| crate::windows::pid_descends_from(own, other, start))
+            self.asked(START)
+                && crate::windows::proc_start_time(other)
+                    .is_some_and(|start| crate::windows::pid_descends_from(own, other, start))
         })
     }
 
@@ -538,13 +549,11 @@ impl Scene {
             _ => None,
         });
         let Some((key, window)) = found else { return };
-        if desk.focus.is_some() && self.user.hand == Some(Hand::Window) {
-            self.release();
-        }
         self.dismiss_menus(&window);
         if let Some(desk) = &mut self.desk {
             desk.remove(key);
         }
+        self.check_focus();
         self.take_home(&window);
         self.refresh();
     }
@@ -588,10 +597,8 @@ impl Scene {
 
     /// The desktop went away or refused something. The apps keep running.
     fn close_desk(&mut self) {
-        if self.user.hand == Some(Hand::Window) {
-            self.release();
-        }
         self.desk = None;
+        self.check_focus();
         let homeless: Vec<Window> = self
             .entries
             .iter()
@@ -647,9 +654,13 @@ impl Scene {
         for key in gone {
             desk.remove(key);
         }
-        if self.user.hand == Some(Hand::Window)
-            && self.desk.as_ref().is_some_and(|d| d.focus.is_none())
-        {
+        self.check_focus();
+    }
+
+    /// The user leaves with the window that had the keyboard.
+    fn check_focus(&mut self) {
+        let focus = self.desk.as_ref().and_then(|d| d.focus);
+        if focus.is_none() && self.user.hand == Some(Hand::Window) {
             self.release();
         }
     }
@@ -846,7 +857,7 @@ impl Scene {
             if let Some(desk) = &mut self.desk {
                 desk.focus = None;
             }
-            self.leave_desk();
+            self.check_focus();
         }
         self.hold_on_desk();
         self.sweep();
@@ -882,22 +893,27 @@ impl Scene {
         }
         desk.focus = Some(key);
         let keys = desk.link.host.keys.clone();
-        if self.user.hand != Some(Hand::Window) {
+        let came = self.user.hand != Some(Hand::Window);
+        if came {
             self.take(Hand::Window, &keys);
+        }
+        let reader = |scene: &Self| {
+            let focus = scene.seat.get_keyboard()?.current_focus()?;
+            Some(focus.client()?.id())
+        };
+        let before = reader(self);
+        // An offer goes to the app with the keyboard, so that moves first.
+        self.refresh();
+        if came || reader(self) != before {
             self.offer_clipboard();
         }
-        self.refresh();
     }
 
-    fn leave_desk(&mut self) {
-        if self.user.hand != Some(Hand::Window) {
-            return;
-        }
-        // The agent's windows must not read what the user copied elsewhere.
+    /// The agent's windows must not read what the user copied elsewhere.
+    pub(super) fn forget_clipboard(&mut self) {
         if current_data_device_selection_userdata(&self.seat).is_some() {
             clear_data_device_selection(&self.display, &self.seat);
         }
-        self.release();
     }
 
     fn offer_clipboard(&mut self) {
@@ -908,9 +924,11 @@ impl Scene {
         }
         let offer = &desk.link.host.offer;
         if offer.offer.is_some() {
-            set_data_device_selection(&self.display, &self.seat, offer.mimes.clone(), ());
-        } else if current_data_device_selection_userdata(&self.seat).is_some() {
-            clear_data_device_selection(&self.display, &self.seat);
+            self.user.offers += 1;
+            let (mimes, number) = (offer.mimes.clone(), self.user.offers);
+            set_data_device_selection(&self.display, &self.seat, mimes, number);
+        } else {
+            self.forget_clipboard();
         }
     }
 
@@ -919,6 +937,10 @@ impl Scene {
         if self.user.hand != Some(Hand::Window) {
             return;
         }
+        // As much as the other way takes.
+        let mut mimes = mimes;
+        mimes.retain(|m| m.len() <= 255);
+        mimes.truncate(64);
         if let Some(desk) = &mut self.desk {
             let source = desk.link.copy(&mimes, desk.link.host.press);
             // The desktop cancels the one before.
@@ -926,7 +948,12 @@ impl Scene {
         }
     }
 
-    pub(super) fn paste(&mut self, mime: String, fd: OwnedFd) {
+    pub(super) fn paste(&mut self, mime: String, fd: OwnedFd, offer: u64) {
+        // An app may still hold an offer from before the user left it.
+        let now = current_data_device_selection_userdata(&self.seat).map(|n| *n);
+        if now != Some(offer) {
+            return;
+        }
         if let Some(desk) = &self.desk {
             if let Some(offer) = &desk.link.host.offer.offer {
                 offer.receive(mime, fd.as_fd());
@@ -1001,7 +1028,11 @@ impl Scene {
             }
             Event::Hover { key, at } => {
                 desk.over = Some(key);
-                let Some(origin) = desk.pane(key).map(|p| p.origin) else {
+                // The agent may hold something this moment.
+                self.release_live();
+                let Some(desk) = &self.desk else { return };
+                let Some(origin) = desk.panes.iter().find(|p| p.key == key).map(|p| p.origin)
+                else {
                     return;
                 };
                 let offset = desk.offset(key);
@@ -1014,10 +1045,7 @@ impl Scene {
                         under_from_surface_tree(&p.inner, at, offset, WindowSurfaceType::ALL)
                     })
                     .map(|(s, at)| (s, at.to_f64()));
-                // The agent presses something this moment.
-                if self.held.is_none() {
-                    self.point(under, at);
-                }
+                self.point(under, at);
             }
             Event::Away => {
                 desk.over = None;

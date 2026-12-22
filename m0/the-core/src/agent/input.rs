@@ -133,7 +133,10 @@ impl Request {
         matches!(super::poll(&mut fds, Some(&Default::default())), Ok(0))
             && self.manager.upgrade().is_some_and(|m| {
                 let slot = m.slot.lock().unwrap();
-                slot.epoch == self.epoch && self.epoch.is_multiple_of(2) && !slot.holds(&self.run)
+                slot.epoch == self.epoch
+                    && self.epoch.is_multiple_of(2)
+                    && !slot.holds(&self.run)
+                    && slot.user.as_deref() != Some(&*self.run)
             })
     }
 }

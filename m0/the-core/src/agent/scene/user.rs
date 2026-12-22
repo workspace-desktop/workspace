@@ -36,6 +36,10 @@ pub(super) struct User {
     pub last: Option<std::time::Instant>,
     /// The last time the agent started an app.
     pub launched: Option<std::time::Instant>,
+    /// The last time the agent pressed or typed something.
+    pub acted: Option<std::time::Instant>,
+    /// The desktop's clipboard was offered this many times.
+    pub offers: u64,
     notes: Vec<Note>,
     caught: bool,
     /// A motion waits for the end of its frame.
@@ -58,9 +62,12 @@ pub(super) fn agent_keys() -> XkbConfig<'static> {
 pub(super) type Under = (WlSurface, Point<f64, Logical>);
 
 impl Scene {
-    /// An agent must not press anything now.
+    /// An agent must not press anything now. The pointer is one for both, so
+    /// it stays where the user points.
     pub(super) fn user_busy(&self) -> bool {
-        self.user.hand.is_some() || !self.user.buttons.is_empty()
+        self.user.hand.is_some()
+            || !self.user.buttons.is_empty()
+            || self.desk.as_ref().is_some_and(|d| d.over.is_some())
     }
 
     pub(in crate::agent) fn user_note(&mut self) -> Option<Note> {
@@ -140,6 +147,9 @@ impl Scene {
 
     pub(super) fn take(&mut self, hand: Hand, keys: &Keys) {
         self.release_live();
+        if hand == Hand::Screen {
+            self.forget_clipboard();
+        }
         self.user.hand = Some(hand);
         self.user.last = Some(std::time::Instant::now());
         self.user_keymap(&keys.keymap);
@@ -159,6 +169,7 @@ impl Scene {
         for button in std::mem::take(&mut self.user.buttons) {
             self.send_button(button, false);
         }
+        self.forget_clipboard();
         self.user.hand = None;
         self.refresh();
     }

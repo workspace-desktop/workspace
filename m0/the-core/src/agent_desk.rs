@@ -94,8 +94,9 @@ impl AgentPick {
         let (full_w, full_h) = (f64::from(self.size.0), f64::from(self.size.1));
         let left = (f64::from(w.x) / full_w).clamp(0.0, 1.0);
         let top = (f64::from(w.y) / full_h).clamp(0.0, 1.0);
-        let right = (f64::from(w.x + w.w) / full_w).clamp(left, 1.0);
-        let bottom = (f64::from(w.y + w.h) / full_h).clamp(top, 1.0);
+        // The app picks these numbers, so their sum may not fit an i32.
+        let right = ((f64::from(w.x) + f64::from(w.w)) / full_w).clamp(left, 1.0);
+        let bottom = ((f64::from(w.y) + f64::from(w.h)) / full_h).clamp(top, 1.0);
         (right > left && bottom > top)
             .then(|| Rectangle::new((left, top).into(), (right - left, bottom - top).into()))
     }
@@ -110,8 +111,8 @@ fn choose(windows: &[Shown], (x, y): (f64, f64)) -> Option<Shown> {
     let inside = |w: &&Shown| {
         x >= f64::from(w.x)
             && y >= f64::from(w.y)
-            && x < f64::from(w.x + w.w)
-            && y < f64::from(w.y + w.h)
+            && x < f64::from(w.x) + f64::from(w.w)
+            && y < f64::from(w.y) + f64::from(w.h)
     };
     windows
         .iter()

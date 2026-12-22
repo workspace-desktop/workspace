@@ -470,7 +470,8 @@ impl Stream {
             overview,
             ..
         } = &mut *slot;
-        let feed = &mut runs.get_mut(id).unwrap().feed;
+        let run = runs.get_mut(id).unwrap();
+        let (feed, kept) = (&mut run.feed, run.desk.kept);
         let visible = |r: &Reader| {
             let (output, namespace) = r.bar.split_once('\n').unwrap_or((&r.bar, ""));
             !covered.iter().any(|o| o == output)
@@ -480,7 +481,7 @@ impl Stream {
         feed.notify(visible);
         let active = feed.readers.iter().any(visible);
         // Core itself shows pictures in Watch and in the overview's row.
-        let drawn = watch.is_some() || *overview;
+        let drawn = watch.is_some() || *overview && !kept;
         let credit =
             feed.live.is_some() || drawn || feed.readers.iter().any(|r| r.ready && visible(r));
         let locks = lock.changes;

@@ -151,6 +151,7 @@ impl Scene {
         if keyboard.is_grabbed() || pointer.is_grabbed() {
             return Err("GrabActive");
         }
+        self.user.acted = Some(std::time::Instant::now());
         let (x, y) = match input.action {
             Gesture::Live(ref step) => return self.live_step(handle, target, step),
             Gesture::Type(_) | Gesture::Replace(_) | Gesture::Key(_) => {

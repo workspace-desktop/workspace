@@ -1121,7 +1121,8 @@ delegate_xdg_shell!(Scene);
 
 // GTK requires a data device. This seat and its selections die with the worker.
 impl SelectionHandler for Scene {
-    type SelectionUserData = ();
+    /// Which offer of the desktop's clipboard.
+    type SelectionUserData = u64;
 
     fn new_selection(
         &mut self,
@@ -1140,10 +1141,10 @@ impl SelectionHandler for Scene {
         mime: String,
         fd: std::os::fd::OwnedFd,
         _: Seat<Self>,
-        _: &(),
+        offer: &u64,
     ) {
         if target == SelectionTarget::Clipboard {
-            self.paste(mime, fd);
+            self.paste(mime, fd, *offer);
         }
     }
 }

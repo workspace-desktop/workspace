@@ -393,6 +393,235 @@ fn placement() {
     call(&desk.manager, "stop", &id, "").unwrap();
 }
 
+/// A window on the desktop takes the keyboard, so only the user may open one.
+#[test]
+fn follows() {
+    if !isolated("taken::follows") {
+        return;
+    }
+    let mut desk = Desktop::new();
+    let manager = desk.manager.clone();
+    let (id, path) = start(&manager);
+    // Core sees the test's process behind both, as if one had started the other.
+    let mut hidden = Client::map(&path, (300, 200), 0xff00ff00);
+    let mut client = Client::map(&path, (400, 300), 0xff3366ff);
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    let focus = |desk: &mut Desktop, client: &mut Client, on: bool| {
+        let state = &mut desk.data.state;
+        let target = on.then(|| window.toplevel().unwrap().wl_surface().clone());
+        let keyboard = state.seat.get_keyboard().unwrap();
+        keyboard.set_focus(state, target, SERIAL_COUNTER.next_serial());
+        desk.settle(client);
+    };
+    // One of them opens another window. How many are on the desktop then?
+    let open = |desk: &mut Desktop, client: &mut Client| {
+        let q = client.queue.handle();
+        let (surface, xdg, top) = client.app.create(&q, false);
+        desk.settle(client);
+        client.app.paint(&q, &surface, 200, 100, 0xffff0000);
+        desk.settle(client);
+        let count = desk.windows().len();
+        top.destroy();
+        xdg.destroy();
+        surface.destroy();
+        desk.until(client, "the window to close", |d, _| d.windows().len() == 1);
+        count
+    };
+    focus(&mut desk, &mut client, true);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 2, "the user just came here");
+    }
+
+    // The user works elsewhere, and the agent does something in a hidden app.
+    focus(&mut desk, &mut client, false);
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let all = list(&manager, &id);
+        let mut all = all.as_array().unwrap().iter();
+        let other = all.find(|w| w["taken"].is_null()).unwrap();
+        if typed(&manager, &id, other).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < end, "the agent could not type");
+        desk.turn(&mut client);
+    }
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the agent typed");
+    }
+
+    focus(&mut desk, &mut client, true);
+    desk.key(38);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 2, "the user pressed a key");
+    }
+
+    // An app that runs already opens a window for what the agent starts.
+    Manager::act(&mut manager.slot.lock().unwrap(), &id, &Act::Launch).unwrap();
+    desk.key(38);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the agent started an app");
+    }
+    call(&manager, "stop", &id, "").unwrap();
+}
+
+/// What the user copied elsewhere is for the app with the keyboard, and only
+/// as long as it has it.
+#[test]
+fn clipboard() {
+    if !isolated("taken::clipboard") {
+        return;
+    }
+    let mut desk = Desktop::new();
+    let manager = desk.manager.clone();
+    let (id, path) = start(&manager);
+    let mut hidden = Client::map(&path, (200, 100), 0xffff0000);
+    let mut first = Client::map(&path, (400, 300), 0xff3366ff);
+    let one = desk.take(&mut first, &id, "DP-3", 0);
+    // It opens here because the user just did something in the other one.
+    let mut second = Client::map(&path, (300, 200), 0xff00ff00);
+    desk.until(&mut second, "the second window", |d, _| {
+        d.windows().len() == 2
+    });
+    let two = desk.windows().into_iter().find(|w| *w != one).unwrap();
+    let focus = |desk: &mut Desktop, client: &mut Client, window: Option<&Window>| {
+        let state = &mut desk.data.state;
+        let target = window.map(|w| w.toplevel().unwrap().wl_surface().clone());
+        let keyboard = state.seat.get_keyboard().unwrap();
+        keyboard.set_focus(state, target, SERIAL_COUNTER.next_serial());
+        desk.settle(client);
+        client.app.offers.last().cloned()
+    };
+    let read = |desk: &mut Desktop, client: &mut Client, offer: &WlDataOffer| {
+        let (mut from, to) = UnixStream::pair().unwrap();
+        from.set_nonblocking(true).unwrap();
+        offer.receive("text/plain".into(), to.as_fd());
+        client.queue.flush().unwrap();
+        drop(to);
+        let mut text = String::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut bytes = [0; 64];
+            match from.read(&mut bytes) {
+                Ok(0) => return text,
+                Ok(n) => text.push_str(std::str::from_utf8(&bytes[..n]).unwrap()),
+                Err(_) => {
+                    assert!(Instant::now() < end, "the offer never ended");
+                    desk.turn(client);
+                }
+            }
+        }
+    };
+    focus(&mut desk, &mut first, None);
+    desk.data
+        .state
+        .set_clipboard(crate::search_panel::Clipboard {
+            text: "secret".into(),
+            png: vec![],
+        });
+    let offer = focus(&mut desk, &mut first, Some(&one)).unwrap();
+    assert_eq!(read(&mut desk, &mut first, &offer), "secret");
+    // The other app may read it now, and the one before no longer.
+    let other = focus(&mut desk, &mut second, Some(&two)).unwrap();
+    assert_eq!(read(&mut desk, &mut second, &other), "secret");
+    assert_eq!(read(&mut desk, &mut first, &offer), "");
+    let offers = (first.app.offers.len(), second.app.offers.len());
+
+    // Another window leaves, and the keyboard stays.
+    manager.put_back(&id, 2);
+    desk.settle(&mut first);
+    second.app.keys.clear();
+    desk.key(38);
+    desk.settle(&mut second);
+    assert_eq!(second.app.keys, [(30, true), (30, false)]);
+    assert_eq!(read(&mut desk, &mut second, &other), "secret");
+
+    // Then the window with the keyboard. None of them can read any more.
+    manager.put_back(&id, 3);
+    desk.settle(&mut second);
+    assert_eq!(read(&mut desk, &mut second, &other), "");
+    desk.settle(&mut first);
+    desk.settle(&mut hidden);
+    assert_eq!(second.app.selections.last(), Some(&false));
+    assert_eq!((first.app.offers.len(), second.app.offers.len()), offers);
+    assert!(hidden.app.offers.is_empty());
+    call(&manager, "stop", &id, "").unwrap();
+}
+
+/// The user and the agent share one pointer.
+#[test]
+fn points() {
+    if !isolated("taken::points") {
+        return;
+    }
+    let mut desk = Desktop::new();
+    let manager = desk.manager.clone();
+    let (id, path) = start(&manager);
+    let mut hidden = Client::map(&path, (300, 200), 0xff00ff00);
+    let mut client = Client::map(&path, (400, 300), 0xff3366ff);
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    let state = &mut desk.data.state;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+    desk.settle(&mut client);
+    // The hidden window, as the agent sees it now.
+    let input = |action| {
+        let all = list(&manager, &id);
+        let mut all = all.as_array().unwrap().iter();
+        let other = all.find(|w| w["taken"].is_null()).unwrap();
+        input::Input {
+            control_frame: None,
+            window: other["handle"].as_str().unwrap().into(),
+            revision: other["revision"].as_u64().unwrap(),
+            action,
+            picture: false,
+        }
+    };
+    let click = || {
+        let click = input(input::Gesture::Click {
+            x: 20,
+            y: 20,
+            button: input::Button::Left,
+        });
+        let (window, revision) = (click.window, click.revision);
+        let (_caller, job) =
+            input_request(&manager, &id, &window, revision, click.action, false).unwrap();
+        deliver(&manager, &id, job).map(|_| ())
+    };
+    assert_eq!(click(), Ok(()));
+    desk.settle(&mut hidden);
+    hidden.app.buttons.clear();
+    // Only Voice holds something down.
+    manager.live_watch(&id, Some((640, 1)));
+    let hold = input(input::Gesture::Live(voice_protocol::live::Step::Hold {
+        keys: vec!["w".into()],
+        buttons: vec![voice_protocol::live::Button::Left],
+        look: None,
+        ms: 2000,
+    }));
+    let (reply, _cancel) = manager.live_input(&id, hold).unwrap();
+    assert!(reply.recv_blocking().unwrap().is_ok());
+    desk.until(&mut hidden, "the held button", |_, c| {
+        !c.app.buttons.is_empty()
+    });
+    assert_eq!(hidden.app.keys, [(17, true)]);
+
+    // The user's click comes in the same moment as the pointer.
+    let at = desk.data.state.space.element_location(&window).unwrap();
+    desk.pointer((f64::from(at.x) + 50.0, f64::from(at.y) + 40.0));
+    desk.button(true);
+    desk.button(false);
+    desk.until(&mut client, "the click", |_, c| c.app.buttons.len() >= 2);
+    desk.settle(&mut hidden);
+    assert_eq!(client.app.buttons, [(0x110, true), (0x110, false)]);
+    assert_eq!(hidden.app.buttons, [(0x110, true), (0x110, false)]);
+    assert_eq!(hidden.app.keys, [(17, true), (17, false)]);
+    assert_eq!(click(), Err("UserInControl"));
+    desk.pointer((f64::from(at.x) - 60.0, f64::from(at.y) - 45.0));
+    desk.settle(&mut client);
+    assert_eq!(click(), Ok(()));
+    call(&manager, "stop", &id, "").unwrap();
+}
+
 #[test]
 fn outlives() {
     if !isolated("taken::outlives") {
@@ -534,11 +763,11 @@ fn inside() {
     {
         let mut slot = manager.slot.lock().unwrap();
         slot.user = None;
-        slot.runs.get_mut(&id).unwrap().desk.left = true;
+        slot.runs.get_mut(&id).unwrap().desk.owed = vec![Act::Give];
         Manager::wake_all(&mut slot);
     }
     desk.until(&mut client, "the agent to go on", |_, _| {
-        !manager.slot.lock().unwrap().runs[&id].desk.left
+        manager.slot.lock().unwrap().runs[&id].desk.owed.is_empty()
     });
     let revision = list(&manager, &id);
     typed(&manager, &id, &revision[0]).unwrap();
@@ -629,23 +858,24 @@ fn a_slow_worker_still_hears_that_the_user_left() {
     assert_eq!(hear(), [Act::Give, Act::Take(Keys::default())]);
     manager.give();
     assert_eq!(hear(), [Act::Give]);
-    assert!(!Manager::owes_give(
-        &mut manager.slot.lock().unwrap(),
-        "one"
-    ));
+    assert!(!Manager::owes(&mut manager.slot.lock().unwrap(), "one"));
     assert!(hear().is_empty());
 
-    // Stop never ends a run with a window on the desktop because its queue is full.
+    // Stop never ends a run with a window on the desktop because its queue is
+    // full. The agent's part of it ends as soon as there is room.
     let mut slot = manager.slot.lock().unwrap();
     let run = slot.runs.get_mut("one").unwrap();
     run.desk.out = 1;
     while user::send(run.desk.socket.as_ref().unwrap(), &motion).is_ok() {}
     assert!(run.keep());
-    assert!(!run.desk.kept);
-    hear();
-    assert!(run.keep());
     assert!(run.desk.kept);
+    assert!(Manager::owes(&mut slot, "one"));
+    assert!(!hear().contains(&Act::Keep));
+    assert!(!Manager::owes(&mut slot, "one"));
     assert_eq!(hear(), [Act::Keep]);
+    let run = slot.runs.get_mut("one").unwrap();
+    assert!(run.keep());
+    assert!(hear().is_empty());
     // A worker that is gone keeps nothing.
     run.desk.kept = false;
     drop(worker);

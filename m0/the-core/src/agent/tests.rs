@@ -160,6 +160,8 @@ fn uid_and_idle_deadlines() {
 
 /// How often waking a run still fails.
 static STUCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Freezing works, and the answer is an error.
+static UNSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct MockManager {
     stopped: std::sync::mpsc::Sender<String>,
@@ -221,9 +223,16 @@ impl MockManager {
 
     fn subscribe(&self) {}
 
-    fn freeze_unit(&self, unit: &str) {
-        self.frozen.lock().unwrap().push(unit.into());
+    fn freeze_unit(&self, unit: &str) -> fdo::Result<()> {
+        let mut frozen = self.frozen.lock().unwrap();
+        if !frozen.iter().any(|u| u == unit) {
+            frozen.push(unit.into());
+        }
         self.stopped.send(format!("freeze {unit}")).unwrap();
+        match UNSURE.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(fdo::Error::Failed("FreezeUnit failed".into())),
+            false => Ok(()),
+        }
     }
 
     fn thaw_unit(&self, unit: &str) -> fdo::Result<()> {
@@ -497,6 +506,21 @@ fn lock_freezes_runs() {
         calls.recv_timeout(DEADLINE).unwrap(),
         format!("thaw {slice}")
     );
+    // A freeze can work and report an error, and then waking them fails too.
+    UNSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+    manager.set_lock(true);
+    let slept = format!("freeze {slice}");
+    assert_eq!(calls.recv_timeout(DEADLINE).unwrap(), slept);
+    STUCK.store(3, std::sync::atomic::Ordering::Relaxed);
+    manager.set_lock(false);
+    let woke = loop {
+        let call = calls.recv_timeout(DEADLINE).expect("nobody woke them");
+        if call != slept {
+            break call;
+        }
+    };
+    assert_eq!(woke, format!("thaw {slice}"));
+    UNSURE.store(false, std::sync::atomic::Ordering::Relaxed);
     // Closing a frozen run wakes its apps, or they could not end.
     manager.set_lock(true);
     assert_eq!(
@@ -636,8 +660,16 @@ fn leftover_sweep() {
     // The first StopUnit fails, so the startup sweep keeps the old slice.
     let (bus, stopped) = mock_manager(true, true);
     let manager = Arc::new(single_run());
-    let old = app_slice("0123456789abcdef0123456789abcdef");
+    let id = "0123456789abcdef0123456789abcdef";
+    let old = app_slice(id);
+    // A run of Voice can be older than the first sweep.
+    manager.test_live_run(id, 1);
     cleanup_leftovers(&manager);
+    assert!(manager.slot.lock().unwrap().leftovers.is_empty());
+    manager.clear_test_runs();
+    cleanup_leftovers(&manager);
+    let left = manager.slot.lock().unwrap().leftovers.clone();
+    assert_eq!(left, std::slice::from_ref(&old));
     assert!(stopped.try_recv().is_err());
     assert_eq!(call(&manager, "start", "", ""), Err("CleanupPending"));
     // The retry the refused start kicked off stops the slice.
@@ -844,7 +876,7 @@ struct App {
     seat: Option<WlSeat>,
     devices: Option<WlDataDeviceManager>,
     selections: Vec<bool>,
-    offers: usize,
+    offers: Vec<WlDataOffer>,
     dismissed: usize,
     at: Option<(f64, f64)>,
     closes: usize,
@@ -909,7 +941,7 @@ impl Dispatch<WlDataDevice, ()> for App {
     ) {
         match event {
             wl_data_device::Event::Selection { id } => app.selections.push(id.is_some()),
-            wl_data_device::Event::DataOffer { .. } => app.offers += 1,
+            wl_data_device::Event::DataOffer { id } => app.offers.push(id),
             _ => (),
         }
     }
@@ -1199,7 +1231,7 @@ fn check_agent_pixels() {
         queue.roundtrip(&mut app).unwrap();
     }
     assert_eq!(app.frames, 1);
-    assert_eq!(app.offers, 0);
+    assert!(app.offers.is_empty());
     assert_eq!(app.selections, [false]);
     let windows: serde_json::Value =
         serde_json::from_slice(&request("windows", id, "").unwrap()).unwrap();
@@ -1924,9 +1956,9 @@ fn concurrent_screens() {
     blue.queue.roundtrip(&mut blue.app).unwrap();
     red.queue.roundtrip(&mut red.app).unwrap();
     assert_eq!(blue.app.selections.last(), Some(&true));
-    assert!(blue.app.offers > 0);
+    assert!(!blue.app.offers.is_empty());
     assert_eq!(red.app.selections, [false]);
-    assert_eq!(red.app.offers, 0);
+    assert!(red.app.offers.is_empty());
     let handle = |id: &str, name: &str| {
         let windows: serde_json::Value =
             serde_json::from_slice(&call(&manager, "windows", id, "").unwrap()).unwrap();

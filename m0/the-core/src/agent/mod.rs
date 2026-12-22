@@ -107,6 +107,11 @@ pub(crate) fn cleanup_leftovers(manager: &Manager) {
     let failed: Vec<String> = match systemd::leftovers() {
         Ok(slices) => slices
             .into_iter()
+            .filter(|slice| {
+                // Voice works before the first sweep. Its runs are not left over.
+                let runs = &manager.slot.lock().unwrap().runs;
+                !runs.keys().any(|id| app_slice(id) == *slice)
+            })
             .filter(|slice| match systemd::stop(slice) {
                 Ok(()) => false,
                 Err(error) => {
@@ -1139,12 +1144,12 @@ impl Manager {
             let mut tries = 0;
             // A freeze worked during this lock.
             let mut frozen = false;
-            // A freeze worked, and no thaw since.
+            // They may be frozen, and no thaw worked since.
             let mut asleep = false;
             loop {
                 let (epoch, held, busy, desired, left) = {
                     let mut slot = self.slot.lock().unwrap();
-                    let left = Self::owes_give(&mut slot, &id);
+                    let left = Self::owes(&mut slot, &id);
                     let run = slot.runs.get_mut(&id).unwrap();
                     if !run.phase.active() {
                         break;
@@ -1176,7 +1181,8 @@ impl Manager {
                     }
                     // Frozen apps need it, so ask again in a second. They may
                     // be awake all the same, so the next lock freezes again.
-                    asleep &= woken.is_err();
+                    // Without a user manager nothing ever froze them.
+                    asleep = woken.is_err_and(|e| asleep || !manager_absent(&e));
                     tries = 0;
                     frozen = false;
                 }
