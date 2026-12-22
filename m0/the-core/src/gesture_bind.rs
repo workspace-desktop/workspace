@@ -484,9 +484,10 @@ pub struct Accumulator {
     fingers: u32,
     dx: f64,
     dy: f64,
-    /// libinput's pinch scale is relative to the begin, so the last one is the
-    /// whole pinch.
+    /// The whole pinch so far, without what [`Self::pinch_unseen`] left out.
     scale: f64,
+    /// libinput's own scale at the last update, which is relative to the begin.
+    raw_scale: f64,
     /// Summed rotation, degrees clockwise.
     rotation: f64,
     begin_us: u64,
@@ -500,6 +501,7 @@ impl Accumulator {
             dx: 0.0,
             dy: 0.0,
             scale: 1.0,
+            raw_scale: 1.0,
             rotation: 0.0,
             begin_us,
         }
@@ -517,10 +519,18 @@ impl Accumulator {
     /// since the last update.
     pub fn pinch(&mut self, scale: f64, rotation: f64) {
         if scale.is_finite() && scale > 0.0 {
-            self.scale = scale;
+            self.scale *= scale / self.raw_scale;
+            self.raw_scale = scale;
         }
         if rotation.is_finite() {
             self.rotation += rotation;
+        }
+    }
+
+    /// A pinch update while the screen was frozen, which must not count.
+    pub fn pinch_unseen(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 {
+            self.raw_scale = scale;
         }
     }
 
@@ -904,6 +914,20 @@ mod tests {
         p.pinch(0.6, 1.0);
         p.pinch(f64::NAN, f64::INFINITY);
         p.pinch(-1.0, 0.0);
+        assert_eq!(
+            p.finish(1, false),
+            Some(shape(Kind::Pinch, 5, Some(Direction::In)))
+        );
+
+        // The fingers closed while the screen was frozen, and hardly after it.
+        let mut p = Accumulator::new(Kind::Pinch, 5, 0);
+        p.pinch(0.95, 0.0);
+        p.pinch_unseen(0.7);
+        p.pinch_unseen(f64::NAN);
+        p.pinch_unseen(0.4);
+        p.pinch(0.38, 0.0);
+        assert_eq!(p.finish(1, false), None);
+        p.pinch(0.3, 0.0);
         assert_eq!(
             p.finish(1, false),
             Some(shape(Kind::Pinch, 5, Some(Direction::In)))

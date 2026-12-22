@@ -972,6 +972,11 @@ impl Mapper {
         stick(at(x), at(y))
     }
 
+    /// Whether a control holds something down, or a scroll is open.
+    pub fn holds(&self) -> bool {
+        self.scrolling || self.doing.iter().any(|d| *d != Do::Nothing)
+    }
+
     /// Something moves without new events: a tilted stick or a flick that still
     /// coasts, or a scroll waits for its end. Call [`Mapper::tick`] about every
     /// 8 ms while this is true.

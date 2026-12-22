@@ -284,6 +284,7 @@ impl World {
             self.events
                 .dispatch(Duration::ZERO, &mut self.data)
                 .unwrap();
+            self.data.state.check_gamepads();
             self.data.display_handle.flush_clients().unwrap();
             if let Some(r) = self.conn.prepare_read() {
                 let _ = r.read();
@@ -673,6 +674,36 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
     assert_eq!(data.state.gamepads.pads[0].source, source, "never closed");
     assert!(w.types());
 
+    // An app that closes it just before the look, and nobody read that yet.
+    let look = File::open(&node).unwrap();
+    w.pump();
+    assert_eq!(status(w.core()), Status::Checking);
+    drop(look);
+    let pad = &w.core().gamepads.pads[0];
+    let nobody = Msg::Holders(vec![(pad.id.clone(), pad.change, Vec::new())]);
+    w.core().gamepad_message(nobody);
+    assert_eq!(status(w.core()), Status::Checking, "it looks again");
+    let (events, data) = (&mut w.events, &mut w.data);
+    wait(events, data, Status::Ready);
+    assert_eq!(data.state.gamepads.pads[0].source, source, "never closed");
+
+    // A tilted stick stops for it as well, and goes on once it is gone.
+    w.pad.axis(3, 32767);
+    turn(&mut w, 50);
+    let look = File::open(&node).unwrap();
+    w.pump();
+    let at = w.pointer();
+    turn(&mut w, 100);
+    assert_eq!(status(w.core()), Status::Checking);
+    assert_eq!(w.pointer(), at);
+    drop(look);
+    let (events, data) = (&mut w.events, &mut w.data);
+    wait(events, data, Status::Ready);
+    turn(&mut w, 100);
+    assert!(w.pointer().0 > at.0);
+    w.pad.axis(3, 0);
+    w.pump();
+
     // Its close came together with ours, which hid it.
     let mut game = std::process::Command::new("sleep")
         .arg("60")
@@ -719,9 +750,18 @@ fn games_in_front_keep_the_controller_to_themselves() {
     let (mut w, top) = World::new("games", "org.example.App");
     assert!(w.types());
 
-    // A button held while the game comes to the front is let go.
+    // A button held while the game comes to the front is let go, without
+    // another word from the controller.
+    w.app.keys.clear();
+    w.pad.key(ENTER, true);
+    w.pump();
+    assert_eq!(w.app.keys, [(28, true)]);
     top.set_fullscreen(None);
     w.pump();
+    assert_eq!(w.app.keys, [(28, true), (28, false)]);
+    w.pad.key(ENTER, false);
+    w.pump();
+    assert_eq!(w.app.keys.len(), 2);
     assert!(crate::layout::is_fullscreen(
         &w.core().focused_window().unwrap()
     ));
@@ -744,6 +784,24 @@ fn games_in_front_keep_the_controller_to_themselves() {
     top.unset_fullscreen();
     w.pump();
     assert!(w.types());
+
+    // Steam's window is another one that takes the focus.
+    w.pad.key(ENTER, true);
+    w.pump();
+    let held = |w: &mut World| {
+        !w.core()
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .pressed_keys()
+            .is_empty()
+    };
+    assert!(held(&mut w));
+    let steam = w.window("steam");
+    assert!(!held(&mut w));
+    w.pad.key(ENTER, false);
+    steam.destroy();
+    w.pump();
 
     // The Core's own full screen, for a browser or a film, is no game.
     w.core().toggle_focused_compositor_fullscreen();
@@ -897,5 +955,6 @@ fn turn(w: &mut World, ms: u64) {
         w.events
             .dispatch(Some(Duration::from_millis(5)), &mut w.data)
             .unwrap();
+        w.core().check_gamepads();
     }
 }

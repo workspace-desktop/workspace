@@ -447,10 +447,14 @@ impl TheCore {
 
     pub(crate) fn on_pinch_update<I: InputBackend>(&mut self, event: I::GesturePinchUpdateEvent) {
         if self.gesture.route == Some(Route::Custom(ClientKind::Pinch)) {
-            if self.owns_update::<I, _>(&event) && !crate::udev::display_frozen(self, event.time())
-            {
+            if self.owns_update::<I, _>(&event) {
+                let frozen = crate::udev::display_frozen(self, event.time());
                 if let Some(acc) = self.gesture.custom.as_mut() {
-                    acc.pinch(event.scale(), event.rotation());
+                    if frozen {
+                        acc.pinch_unseen(event.scale());
+                    } else {
+                        acc.pinch(event.scale(), event.rotation());
+                    }
                 }
             }
             return;

@@ -411,14 +411,7 @@ impl TheCore {
         let source = Generic::new(fd, Interest::READ, PollMode::Level);
         self.loop_handle
             .insert_source(source, |_, _, data| {
-                let seen = data
-                    .state
-                    .gamepads
-                    .opens
-                    .as_ref()
-                    .map(Opens::drain)
-                    .unwrap_or_default();
-                data.state.gamepad_opens(&seen);
+                data.state.gamepad_drain_opens();
                 Ok(PostAction::Continue)
             })
             .inspect_err(|e| tracing::warn!(error = %e, "gamepad: cannot follow opens"))
@@ -431,6 +424,12 @@ impl TheCore {
         if let Some(opens) = &self.gamepads.opens {
             wds.into_iter().for_each(|wd| opens.unwatch(wd));
         }
+    }
+
+    fn gamepad_drain_opens(&mut self) {
+        let opens = self.gamepads.opens.as_ref();
+        let seen = opens.map(Opens::drain).unwrap_or_default();
+        self.gamepad_opens(&seen);
     }
 
     fn gamepad_opens(&mut self, seen: &[Seen]) {
@@ -533,6 +532,9 @@ impl TheCore {
     fn gamepad_message(&mut self, msg: Msg) {
         match msg {
             Msg::Holders(all) => {
+                // An app may have closed it just before the look. If ours closed
+                // now, the kernel would report the two as one.
+                self.gamepad_drain_opens();
                 for (id, change, names) in all {
                     self.gamepad_holders(&id, change, names);
                 }
@@ -573,6 +575,10 @@ impl TheCore {
             self.gamepad_open(i);
         } else {
             pad.status = Status::Ready;
+            if pad.mapper.as_ref().is_some_and(Mapper::moving) {
+                // The app only took a look, and the stick is still tilted.
+                self.gamepad_tick_soon();
+            }
         }
     }
 
@@ -708,6 +714,15 @@ impl TheCore {
         }
     }
 
+    /// After every step of the main loop. A game can come to the front while a
+    /// button is held, and the controller may have nothing new to report.
+    pub(crate) fn check_gamepads(&mut self) {
+        let holds = |p: &Pad| p.mapper.as_ref().is_some_and(Mapper::holds);
+        if self.gamepads.pads.iter().any(holds) && self.gamepad_quiet() {
+            self.gamepads_let_go();
+        }
+    }
+
     /// The controller is read but must do nothing.
     fn gamepad_quiet(&self) -> bool {
         self.locked()
@@ -824,6 +839,10 @@ impl TheCore {
         for i in 0..self.gamepads.pads.len() {
             let mut out = Vec::new();
             let pad = &mut self.gamepads.pads[i];
+            // An app may have opened it, and who that was is not known yet.
+            if pad.status != Status::Ready {
+                continue;
+            }
             let Some(mapper) = pad.mapper.as_mut().filter(|m| m.moving()) else {
                 continue;
             };
