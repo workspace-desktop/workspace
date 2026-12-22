@@ -1,5 +1,6 @@
 //! Exercise the real workspace switch and the client's configure over a socket pair.
 use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
+use smithay::reexports::rustix::process::{pidfd_open, Pid, PidfdFlags};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::{Point, Rectangle, SealedFile, Transform};
+use smithay::utils::{IsAlive, Point, Rectangle, SealedFile, Transform};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry, wl_shm, wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
@@ -243,7 +244,22 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         let at = screen.loc - Point::from((20, 0));
         state.space.map_element(window.clone(), at, false);
         assert!(!screen.contains_rect(state.space.element_geometry(&window).unwrap()));
+        // It came from a screen that is gone. After the snap it stays here.
+        let id = crate::layout::window_state(&window).unwrap().id;
+        let away = crate::screenreturn::entry(
+            window.clone(),
+            "gone",
+            state.workspaces[0].stable_id,
+            screen,
+            at,
+            screen.size,
+            None,
+            false,
+            None,
+        );
+        state.away.insert(id, away);
         assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Right));
+        assert!(!state.away.contains_key(&id));
         let now = state.space.element_location(&window).unwrap();
         assert!(now.x >= screen.loc.x + screen.size.w / 2, "{now:?}");
         // Widened by hand, then another gap: it keeps its width and stays resized.
@@ -258,6 +274,103 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         assert!(state.snap_refit_all());
         let now = crate::snap::record(&window).unwrap();
         assert_eq!((now.rect, now.resized), (cell, true));
+        return;
+    }
+    if start == "force close" {
+        // A window whose process cannot end goes away, a minimised one too.
+        let pin = |pid| pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
+        let me = std::process::id();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let ended = Arc::new(pin(child.id() as i32));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(data.state.minimize_window(&window));
+        data.state.force_close_drop(vec![(me, ended)]);
+        pump(&mut data, &mut app);
+        assert!(window.alive());
+        data.state
+            .force_close_drop(vec![(me, Arc::new(pin(me as i32)))]);
+        // The next message of any client clears away the one that was cut off.
+        surface.commit();
+        conn.flush().unwrap();
+        events.dispatch(Duration::ZERO, &mut data).unwrap();
+        assert!(!window.alive());
+        return;
+    }
+    if start == "snap returns" {
+        // It had the right half of a bigger screen. That one comes back smaller,
+        // and the window gets the right half again.
+        let state = &mut data.state;
+        let side = plug(
+            state,
+            "DP-2",
+            crate::screenfit::desk::DP2_ID,
+            (1920, 1080),
+            Transform::Normal,
+            Scale::Integer(1),
+            (screen.loc.x + screen.size.w, screen.loc.y),
+        );
+        let there = state.space.output_geometry(&side).unwrap().loc + Point::from((50, 50));
+        assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Right));
+        let small = crate::snap::record(&window).unwrap();
+        let big = Rectangle::new(screen.loc, (2560, 1440).into());
+        let mut old = small.clone();
+        old.rect = Rectangle::new(big.loc + Point::from((1280, 0)), (1280, 1440).into());
+        old.placed = old.rect;
+        let id = crate::layout::window_state(&window).unwrap().id;
+        let away = crate::screenreturn::entry(
+            window.clone(),
+            &crate::screenreturn::output_identity(&output),
+            state.workspaces[0].stable_id,
+            big,
+            old.placed.loc,
+            old.placed.size,
+            None,
+            false,
+            Some(&old),
+        );
+        state.away.insert(id, away);
+        crate::snap::set_snap_record(&window, None);
+        state.space.map_element(window.clone(), there, false);
+        assert!(state.return_away());
+        for _ in 0..2 {
+            state.arrange_all();
+            assert_eq!(crate::snap::record(&window), Some(small.clone()));
+            let now = state.space.element_location(&window);
+            assert_eq!(now, Some(small.placed.loc));
+        }
+        return;
+    }
+    if start == "snap shrinks" {
+        // Its screen gets smaller while the window is fullscreen. Back from
+        // there it has the right half of what is left.
+        let state = &mut data.state;
+        assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Right));
+        top.set_fullscreen(None);
+        pump(&mut data, &mut app);
+        let state = &mut data.state;
+        let mode = smithay::output::Mode {
+            size: (1600, 480).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        state.arrange_all();
+        let half = state.space.output_geometry(&output).unwrap().size.w / 2;
+        assert!(half < screen.size.w / 2);
+        top.unset_fullscreen();
+        pump(&mut data, &mut app);
+        let state = &mut data.state;
+        state.arrange_all();
+        let rec = crate::snap::record(&window).unwrap();
+        assert_eq!(
+            (rec.rect.loc.x, rec.rect.size.w),
+            (screen.loc.x + half, half)
+        );
+        let now = state.space.element_location(&window);
+        assert_eq!(now, Some(rec.placed.loc));
         return;
     }
     if let "float returns" | "tile returns" = start {
@@ -750,6 +863,31 @@ fn a_float_over_the_edge_snaps_by_key() {
     for mode in ["floating", "chill"] {
         round_trip(mode, "overhang", WorkspacePolicy::Dynamic, &pixels);
     }
+}
+
+#[test]
+fn a_snap_fits_a_smaller_screen_that_comes_back() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    for mode in ["floating", "chill"] {
+        round_trip(mode, "snap returns", WorkspacePolicy::Dynamic, &pixels);
+    }
+}
+
+#[test]
+fn a_snap_fits_a_screen_that_shrank_behind_fullscreen() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    for mode in ["floating", "chill"] {
+        round_trip(mode, "snap shrinks", WorkspacePolicy::Dynamic, &pixels);
+    }
+}
+
+#[test]
+fn a_force_close_drops_minimised_windows() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    round_trip("chill", "force close", WorkspacePolicy::Dynamic, &pixels);
 }
 
 #[test]

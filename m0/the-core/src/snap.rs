@@ -1733,6 +1733,8 @@ impl TheCore {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return false;
         };
+        // The user put it here, so a screen that comes back does not take it.
+        self.forget_away(window);
         // The target screen's layout must own the window as a float, or a later
         // arrange files it back by its old centre (a float another screen's Mixed
         // layout still holds) or tiles it (a float from a Floating screen, which
@@ -1829,9 +1831,12 @@ impl TheCore {
     /// another screen; the snap decided where it lives.
     fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
         let before = window.geometry().size;
-        if before != size {
-            if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+        if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+            if before != size {
                 self.reconcile_exempt.insert(id, before);
+            } else {
+                // No commit will change the size, so an older entry would never end.
+                self.reconcile_exempt.remove(&id);
             }
         }
     }

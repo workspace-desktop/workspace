@@ -334,6 +334,11 @@ impl TheCore {
         if let Some(rec) = &away.snap {
             let mut rec = snap_moved(rec, screen.loc);
             rec.output = Some(name.to_string());
+            if away.fill.is_none() {
+                // On a smaller screen it moved in. The next refit gives a window its
+                // cell only while it is where its record says.
+                rec.placed.loc = target.loc;
+            }
             crate::snap::set_snap_record(window, Some(rec));
         }
         let id = crate::layout::window_state(window).map(|s| s.id);

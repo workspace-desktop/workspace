@@ -348,9 +348,12 @@ impl TheCore {
         still_maximized: bool,
     ) {
         // Its old screen may be gone.
-        let prev = prev.map(|p| crate::layout::PreFullscreen {
-            rect: self.place_in_view(window, p.rect),
-            ..p
+        let prev = prev.map(|mut p| {
+            let rect = self.place_in_view(window, p.rect);
+            if let Some(snap) = &mut p.snap {
+                snap.placed.loc += rect.loc - p.rect.loc;
+            }
+            crate::layout::PreFullscreen { rect, ..p }
         });
         // Return leg (no-op if it never moved). A window still maximised on a home
         // its maximise made keeps it.

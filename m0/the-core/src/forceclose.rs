@@ -21,11 +21,12 @@ use smithay::desktop::Window;
 use smithay::input::pointer::{Focus, GrabStartData};
 use smithay::reexports::calloop;
 use smithay::reexports::rustix::process::{pidfd_open, Pid, PidfdFlags};
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, SERIAL_COUNTER};
+use smithay::wayland::shell::xdg::ToplevelSurface;
 
+use crate::authz::pidfd_alive;
 use crate::bus::{DbusCmd, WinRecord};
 use crate::memory::Target;
 use crate::rio::{RioAction, RioPhase};
@@ -60,16 +61,17 @@ struct Picked {
     same: usize,
     /// The process the window belongs to, if that still runs.
     owner: Option<OwnedFd>,
-    toplevel: XdgToplevel,
+    toplevel: ToplevelSurface,
 }
 
 impl Picked {
     /// The app behind it. Reads every process, so not for the main thread.
     fn target(&self) -> Option<Target> {
         let target = Target::of(&self.win, &self.open, self.same, self.owner.as_ref()?)?;
-        // An X11 window is looked up by its app id. If it has closed since, what
-        // the lookup found can be another copy of the app.
-        self.toplevel.is_alive().then_some(target)
+        // An X11 window is looked up by its app id. If it has closed since, or has
+        // another one now, what the lookup found can be another copy of the app.
+        let app_id = crate::overview::surface_metadata(self.toplevel.wl_surface()).1;
+        (self.toplevel.alive() && app_id == self.win.app_id).then_some(target)
     }
 }
 
@@ -191,20 +193,19 @@ impl TheCore {
             .count();
         (win.pid != 0).then_some(Picked {
             owner: owner(&window, win.pid),
-            toplevel: window.toplevel()?.xdg_toplevel().clone(),
+            toplevel: window.toplevel()?.clone(),
             win,
             open,
             same,
         })
     }
 
-    /// The windows of every workspace.
+    /// The windows of every workspace, minimised ones included.
     fn force_close_windows(&self) -> impl Iterator<Item = &Window> {
-        self.space.elements().chain(
-            self.workspaces
-                .iter()
-                .flat_map(|ws| ws.stashed.iter().map(|(w, _)| w)),
-        )
+        let stashed = self.workspaces.iter().flat_map(|ws| &ws.stashed);
+        let minimized = self.minimized.iter().map(|m| &m.window);
+        let hidden = stashed.map(|(w, _)| w).chain(minimized);
+        self.space.elements().chain(hidden)
     }
 
     pub(crate) fn force_close_found(&mut self, id: u32, found: Found) {
@@ -257,8 +258,11 @@ impl TheCore {
             .force_close_windows()
             .filter(|w| {
                 let pid = self.client_pid_of(w);
-                pids.iter()
-                    .any(|(p, fd)| *p == pid && crate::authz::pidfd_alive(fd))
+                pids.iter().any(|(p, fd)| *p == pid && pidfd_alive(fd))
+                    // The windows of an AI workspace share the connection of its screen.
+                    && crate::agent_desk::origin(w).is_none()
+                    // A later process can have the number of the one that connected.
+                    && owner(w, pid).is_some_and(|fd| pidfd_alive(&fd))
             })
             .filter_map(|w| w.toplevel()?.wl_surface().client().map(|c| c.id()))
             .collect();
@@ -333,7 +337,7 @@ fn notice(summary: &str, body: &str) {
 
 /// See to it that the windows go even if the processes cannot yet.
 fn follow(target: &Target, sent: Vec<(u32, Arc<OwnedFd>)>, tx: &calloop::channel::Sender<DbusCmd>) {
-    let alive = || sent.iter().any(|(_, fd)| crate::authz::pidfd_alive(fd));
+    let alive = || sent.iter().any(|(_, fd)| pidfd_alive(fd));
     std::thread::sleep(Duration::from_millis(400));
     if !alive() {
         return;
