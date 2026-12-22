@@ -2294,7 +2294,12 @@ mod tests {
         clean_abandoned(&root);
         assert!(!old.exists() && live.exists() && recent.exists() && other.exists());
         drop(lock);
-        clean_abandoned(&root);
+        // A program that another test starts right now shares the lock until it runs.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while live.exists() && std::time::Instant::now() < end {
+            clean_abandoned(&root);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!live.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
