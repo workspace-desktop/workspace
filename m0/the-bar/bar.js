@@ -1116,6 +1116,10 @@ function installHandleCss() {
             '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 4px 11px; border-radius: 99px; min-height: 0; }' +
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
+            // The generic rules above sit above the-theme's stock accent rule, so it
+            // is restated here for the overview button and the bar editor.
+            '.bar-surface button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }' +
+            '.bar-surface button.suggested-action:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
             '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
             // Shell popovers (.theshell-menu): a consistent dark look for EVERY
             // menu the shell opens (calendar, tray menus, editor, quick
@@ -1134,6 +1138,8 @@ function installHandleCss() {
             '.theshell-menu row, .theshell-menu list { color: inherit; background: transparent; }' +
             '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
             '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
+            '.theshell-menu button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }' +
+            '.theshell-menu button.suggested-action:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
             // Right-click menu rows (menuitem.js): one left edge, roomy targets,
             // the current value dimmed on the right, a quiet section title.
             '.theshell-menu button.menu-item { padding: 6px 12px; min-height: 22px; min-width: 180px; border-radius: 8px; }' +
@@ -1147,8 +1153,8 @@ function installHandleCss() {
             // light panels alike; on it takes the accent.
             '.theshell-menu switch.menu-switch { color: inherit; min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.24); }' +
             '.theshell-menu switch.menu-switch slider { color: inherit; min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; border: none; box-shadow: none; background: currentColor; }' +
-            '.theshell-menu switch.menu-switch:checked { background: #3584e4; }' +
-            '.theshell-menu switch.menu-switch:checked slider { background: #ffffff; }' +
+            '.theshell-menu switch.menu-switch:checked { background: @theshell_accent; }' +
+            '.theshell-menu switch.menu-switch:checked slider { background: @theshell_accent_fg; }' +
             // An expanded choice list sits indented under its row.
             '.theshell-menu .menu-choices { margin: 0 0 4px 8px; }' +
             '.theshell-menu button.menu-choice { padding: 4px 12px; }' +

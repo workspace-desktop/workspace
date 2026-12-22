@@ -113,5 +113,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": "/* Infinite Loop: rounded, translucent surfaces with light text. */\n@define-color theshell_surface_tint #2a2a2e;\n@define-color theshell_panel_tint #2a2a2e;\n.bar-surface { color: #f5f5f7; }\n.taskbar-item { border-radius: 12px; }\n.dock-magnify .taskbar-item:hover { background: transparent; }\n.theshell-menu > contents { border-radius: 12px; }\n"
+  "theme_css": "/* Infinite Loop: rounded, translucent surfaces with light text. */\n:root { --theshell-surface-tint: #2a2a2e; }\n:root { --theshell-panel-tint: #2a2a2e; }\n.bar-surface { color: #f5f5f7; }\n.taskbar-item { border-radius: 12px; }\n.dock-magnify .taskbar-item:hover { background: transparent; }\n.theshell-menu { border-radius: 12px; }\n"
 }

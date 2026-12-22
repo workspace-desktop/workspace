@@ -17,6 +17,10 @@ export const MAX_TRANSPARENCY = 0.8;
 export const MIN_STRENGTH = 1;
 export const MAX_STRENGTH = 10;
 export const UNBLURRED_MIN_ALPHA = 0.92;
+// A sheet people read and type in (the Magic Cursor) stays at least this solid
+// over blur. With it, body text keeps a contrast of 4.5 to 1 over plain black
+// and plain white in both schemes.
+export const READING_MIN_ALPHA = 0.78;
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -63,10 +67,21 @@ export function surfaceAlpha(transparency, blurred) {
 /**
  * Alpha for the shared surfaces (popovers, notifications, launcher, app grid,
  * bars without overrides). `blurActive` is Core1.BlurActive, which already
- * includes the global switch.
+ * includes the global switch. `minAlpha` is the least this process may have.
  */
-export function sharedAlpha(shell, blurActive) {
-    return surfaceAlpha(shellTranslucency(shell).transparency, blurActive === true);
+export function sharedAlpha(shell, blurActive, minAlpha = 0) {
+    return Math.max(minAlpha, surfaceAlpha(shellTranslucency(shell).transparency, blurActive === true));
+}
+
+/**
+ * Alpha for the `_glass` tokens: a surface at `alpha`, made clearer while the
+ * compositor blurs behind it so the color underneath shows. Opaque stays
+ * opaque, and a surface the user already made half clear or clearer is left as
+ * it is. Without blur it is `alpha`, so the readability floor holds.
+ */
+export function glassAlpha(alpha, blurred, minAlpha = 0) {
+    if (!blurred) return alpha;
+    return Math.max(minAlpha, Math.round(Math.max(alpha ** 1.75, Math.min(alpha, 0.5)) * 100) / 100);
 }
 
 /**
@@ -88,7 +103,7 @@ export function barAlpha(shell, bar, blurActive) {
  * bottom or background layer, and its popovers, get nothing blurred behind
  * them, so they are capped like a bar with blur off.
  */
-export function onUnblurredLayer(bar) {
+function onUnblurredLayer(bar) {
     return isObject(bar) && (bar.layer === 'bottom' || bar.layer === 'background');
 }
 
@@ -109,10 +124,13 @@ export function barHasOverride(bar) {
  *                           dimmed backdrop, so nothing of the shell's paints with it
  * A theme.css (USER priority, above this provider) may redefine any tint to
  * recolor the surface and keep the transparency, or redefine a `_bg` to pin
- * its own alpha.
+ * its own alpha. Each tint also has a `_glass` at `glass` (see glassAlpha), for
+ * themes that let more of the blurred background through.
  */
-export function tintCss(alpha) {
-    const a = Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1;
+export function tintCss(alpha, glass = alpha) {
+    const unit = (v) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1);
+    const a = unit(alpha);
+    const g = unit(glass);
     return (
         '@define-color theshell_surface_tint @theme_bg_color;\n' +
         '@define-color theshell_panel_tint #1c1c22;\n' +
@@ -120,7 +138,10 @@ export function tintCss(alpha) {
         '@define-color theshell_backdrop_tint #101216;\n' +
         `@define-color theshell_surface_bg alpha(@theshell_surface_tint, ${a});\n` +
         `@define-color theshell_panel_bg alpha(@theshell_panel_tint, ${a});\n` +
-        `@define-color theshell_backdrop_bg alpha(@theshell_backdrop_tint, ${a});\n`
+        `@define-color theshell_backdrop_bg alpha(@theshell_backdrop_tint, ${a});\n` +
+        `@define-color theshell_surface_glass alpha(@theshell_surface_tint, ${g});\n` +
+        `@define-color theshell_panel_glass alpha(@theshell_panel_tint, ${g});\n` +
+        '@define-color theshell_arrow_bg @theshell_panel_bg;\n'
     );
 }
 

@@ -93,5 +93,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": "@define-color theshell_surface_tint #17171c;\n.bar-surface { color: #eceaf0; }\n"
+  "theme_css": ":root { --theshell-surface-tint: #17171c; }\n.bar-surface { color: #eceaf0; }\n"
 }

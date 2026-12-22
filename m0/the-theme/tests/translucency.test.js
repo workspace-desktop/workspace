@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 
 import {
-    DEFAULTS, UNBLURRED_MIN_ALPHA, barAlpha, barAlphaClass, barHasOverride, barTranslucency,
-    clampTransparency, mergeBarTranslucency, mergeShell, sharedAlpha, shellForProfile, shellTranslucency,
+    DEFAULTS, READING_MIN_ALPHA, UNBLURRED_MIN_ALPHA, barAlpha, barAlphaClass, barHasOverride, barTranslucency,
+    clampTransparency, glassAlpha, mergeBarTranslucency, mergeShell, sharedAlpha, shellForProfile, shellTranslucency,
     surfaceAlpha, tintCss, TRANSPARENCY_MARK, userTransparency,
 } from '../translucency.js';
 
@@ -50,6 +50,38 @@ import {
     assert.equal(sharedAlpha(null, true), 0.75);
 }
 {
+    // A sheet to read in keeps its floor over blur, and the higher one without.
+    const shell = { transparency: 0.5 };
+    assert.equal(sharedAlpha(shell, true, READING_MIN_ALPHA), READING_MIN_ALPHA);
+    assert.equal(sharedAlpha(shell, false, READING_MIN_ALPHA), UNBLURRED_MIN_ALPHA);
+    assert.equal(sharedAlpha({ transparency: 0.1 }, true, READING_MIN_ALPHA), 0.9);
+    assert.equal(glassAlpha(READING_MIN_ALPHA, true, READING_MIN_ALPHA), READING_MIN_ALPHA);
+    // Body text and quiet text (80 %) over plain black and plain white, in the
+    // colors of the Workspace theme and of the shell without a theme.
+    const channel = v => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    const light = ([r, g, b]) => 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    const over = (top, alpha, below) => top.map((v, i) => v * alpha + below[i] * (1 - alpha));
+    const contrast = (a, b) => {
+        const [hi, lo] = [light(a), light(b)].sort((x, y) => y - x);
+        return (hi + 0.05) / (lo + 0.05);
+    };
+    for (const [name, sheet, text] of [
+        ['light', [250, 250, 250], [23, 23, 23]],
+        ['dark', [19, 21, 27], [237, 237, 237]],
+        ['plain light', [250, 250, 251], [46, 52, 54]],
+        ['plain dark', [34, 34, 38], [255, 255, 255]],
+    ]) {
+        for (const below of [[0, 0, 0], [255, 255, 255]]) {
+            for (const alpha of [READING_MIN_ALPHA, UNBLURRED_MIN_ALPHA]) {
+                const base = over(sheet, alpha, below);
+                assert.ok(contrast(text, base) >= 4.5, `${name} ${alpha} over ${below}: ${contrast(text, base)}`);
+                const quiet = contrast(over(text, 0.8, base), base);
+                assert.ok(quiet >= 4.5, `${name} quiet ${alpha} over ${below}: ${quiet}`);
+            }
+        }
+    }
+}
+{
     // per-bar inherit rules
     const shell = { blur: true, transparency: 0.25 };
     assert.deepEqual(barTranslucency({}), { transparency: null, blur: null });
@@ -85,6 +117,12 @@ import {
     }
     assert.match(css, /theshell_surface_tint @theme_bg_color;/);
     assert.match(css, /@define-color theshell_panel_fg #eceaf0;/);
+    assert.match(tintCss(0.75, 0.6), /theshell_panel_bg alpha\(@theshell_panel_tint, 0\.75\)/);
+    assert.match(tintCss(0.75, 0.6), /theshell_panel_glass alpha\(@theshell_panel_tint, 0\.6\)/);
+    assert.equal(glassAlpha(0.75, true), 0.6);
+    assert.equal(glassAlpha(1, true), 1);
+    assert.equal(glassAlpha(0.92, false), 0.92);
+    for (const a of [0.5, 0.35, 0.2]) assert.equal(glassAlpha(a, true), a);
     assert.match(tintCss(NaN), /, 1\);/);
     assert.match(tintCss(7), /, 1\);/);
 }

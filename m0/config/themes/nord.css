@@ -1,28 +1,31 @@
 /* Nord — arctic blues, cool greys. Copy to ~/.config/theshell/theme.css (or merge). */
 
 /* Tints keep the transparency from Settings (see THEMING.md). */
-@define-color theshell_surface_tint #2e3440;
-@define-color theshell_panel_tint #2e3440;
+:root { --theshell-surface-tint: #2e3440; }
+:root { --theshell-panel-tint: #2e3440; }
 
 .bar-surface {
-  background: linear-gradient(to bottom, @theshell_surface_bg, shade(@theshell_surface_bg, 0.85));
+  background: linear-gradient(to bottom, var(--theshell-surface-bg), shade(var(--theshell-surface-bg), 0.85));
   color: #d8dee9;
 }
-.taskbar-item:hover { background-color: rgba(136, 192, 208, 0.18); border-radius: 12px; }
+.taskbar-item { border-radius: 12px; }
+.taskbar-item:hover { background-color: rgba(136, 192, 208, 0.18); }
 .taskbar-active { border-bottom: 2px solid #88c0d0; }
 .taskbar-active-v { border-left: 2px solid #88c0d0; }
 .bar-insert-point { color: #88c0d0; background-color: rgba(136, 192, 208, 0.12); }
 .bar-insert-point:hover { background-color: #5e81ac; color: #eceff4; }
 
-.theshell-menu > contents {
-  background: @theshell_panel_bg;
+.theshell-menu {
+  background: var(--theshell-panel-bg);
   color: #d8dee9;
   border: 1px solid rgba(216, 222, 233, 0.12);
   border-radius: 14px;
 }
 .theshell-menu button { background: rgba(216, 222, 233, 0.06); border: none; box-shadow: none; color: #d8dee9; }
 .theshell-menu button:hover { background: rgba(136, 192, 208, 0.2); }
-.theshell-menu button.suggested-action { background: #5e81ac; color: #eceff4; }
+.theshell-menu button.suggested-action,
+.theshell-menu button.qs-pill:checked, .theshell-menu button.qs-chev.on { background: #5e81ac; color: #eceff4; }
+.theshell-menu button.qs-pill:checked:hover, .theshell-menu button.qs-chev.on:hover { background-image: linear-gradient(alpha(#ffffff, 0.14), alpha(#ffffff, 0.14)); }
 .theshell-menu button.destructive-action { background: rgba(191, 97, 106, 0.85); color: #eceff4; }
 
 .sort-bar button.suggested-action { background: #5e81ac; }

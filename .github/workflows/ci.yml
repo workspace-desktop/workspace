@@ -371,6 +371,15 @@ jobs:
           $AS_RUNNER node m0/the-bar/tests/items.test.js
           $AS_RUNNER node m0/the-bar/tests/menuentry.test.js
           $AS_RUNNER node m0/the-bar/tests/surface.test.js
+          $AS_RUNNER node m0/the-theme/tests/accent.test.js
+          $AS_RUNNER node m0/the-theme/tests/app-styles.test.js
+          $AS_RUNNER node m0/the-theme/tests/bundled.test.js
+          $AS_RUNNER node m0/the-theme/tests/contract.test.js
+          $AS_RUNNER node m0/the-theme/tests/easing.test.js
+          $AS_RUNNER node m0/the-theme/tests/idle-exit.test.js
+          $AS_RUNNER node m0/the-theme/tests/search-field.test.js
+          $AS_RUNNER node m0/the-theme/tests/tooltip.test.js
+          $AS_RUNNER node m0/the-theme/tests/translucency.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -392,6 +401,10 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
+          $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m m0/the-theme/tests/app-styles-io.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/search-field.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/style-switch.test.gjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

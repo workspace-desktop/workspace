@@ -201,13 +201,13 @@ window.theshell-settings button.flat:hover {
 }
 
 window.theshell-settings button.suggested-action {
-  background: #3584e4;
-  color: #ffffff;
+  background: @theshell_accent;
+  color: @theshell_accent_fg;
   border: none;
 }
 
 window.theshell-settings button.suggested-action:hover {
-  background: #4a90e9;
+  background: mix(@theshell_accent, @theshell_accent_fg, 0.12);
 }
 
 window.theshell-settings button.destructive-action {

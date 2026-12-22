@@ -3,31 +3,62 @@
 // Each GTK component calls installUserTheme() once after Gtk.init. It loads
 //   $THESHELL_THEME  ||  ~/.config/theshell/theme.css
 // at USER priority — above the components' built-in APPLICATION-priority styles,
-// below nothing — so a theme can restyle any documented class (see THEMING.md)
-// with everything GTK CSS offers, gradients included. A FileMonitor applies edits
-// live (150ms debounce); a missing file simply means "no theme". Parse errors are
-// logged and never break the component (GTK keeps whatever parsed).
+// below nothing — so a theme can restyle any documented class (see THEMING.md).
+// The file is written against the theme contract (contract.js), not against GTK:
+// translateTheme() turns it into GTK CSS and reports what it uses outside the
+// contract. A FileMonitor applies edits live (150ms debounce); a missing file
+// simply means "no theme". Parse errors and contract warnings are logged and
+// never break the component (GTK keeps whatever parsed).
 //
 // This file is shared source (imported cross-component like the-launcher's
 // apps.js), NOT a separate process.
 
-import { sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
+import './temp-dir.js';
+import { bundledThemeFile } from './bundled.js';
+import { translateTheme } from './contract.js';
+import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, accentDefinitionsCss } from './accent.js';
+import { glassAlpha, sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
 import { resolveConfigPath, watchConfig, watchPaths } from './config-path.js';
+import { DEFAULT_CURVE, cssTiming, curveFromConfig } from './easing.js';
 
 // The accent color every shell surface shares (`shell.accent` in config.json,
-// set from Settings → Appearance). GNOME's blue when unset — the accent should
-// ALWAYS drive switches/checks/sliders, not fall back to the GTK theme's.
+// set from Settings → Appearance). GNOME's blue when unset. The accent should
+// ALWAYS drive switches, checks and sliders, not fall back to the GTK theme's.
 const DEFAULT_ACCENT = '#3584e4';
 
-function accentCss(hex) {
-    return (
-        `switch:checked { background-color: ${hex}; }` +
-        `check:checked, radio:checked { background-color: ${hex}; border-color: ${hex}; }` +
-        `.suggested-action { background-color: ${hex}; }` +
-        `scale highlight { background-color: ${hex}; }` +
-        `progressbar progress { background-color: ${hex}; }` +
-        `selection { background-color: alpha(${hex}, 0.35); }`
-    );
+// The motion curve (`animations.curve`, easing.js), as the last config read in
+// this process gave it. Code-driven animations (the bar's slide-in) read it
+// when they start; GTK CSS transitions get it from the motion provider.
+let _motionCurve = DEFAULT_CURVE;
+
+/**
+ * Read Core1.ReducedAnimations once at startup (true on virtual or software
+ * GPUs where every animation frame is a full software composite). A missing
+ * or older Core leaves animations on.
+ */
+export function readReducedAnimations({ Gio, GLib }) {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Core',
+            'org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Core1', 'ReducedAnimations']),
+            null, Gio.DBusCallFlags.NONE, 1000, null);
+        return r.deep_unpack()[0].deep_unpack() === true;
+    } catch (e) {
+        return false;
+    }
+}
+
+/** The `animations.curve` name in effect for this process. */
+export function motionCurve() {
+    return _motionCurve;
+}
+
+// Every CSS transition in the process takes the curve. Only the timing
+// function: durations stay as each style sheet has them, and keyframe
+// animations (a spinner turns at constant speed) keep their own.
+function motionCss(curve) {
+    return `* { transition-timing-function: ${cssTiming(curve)}; }`;
 }
 
 // Translucent surfaces (`shell.transparency`, `shell.blur`, Core1.BlurActive).
@@ -35,6 +66,11 @@ function accentCss(hex) {
 // named colors from translucency.js tintCss() and a watch on BlurActive. The
 // state lives on the display, like the accent provider, so a second call (a
 // hot reload) reuses the provider and the D-Bus proxy instead of stacking them.
+// BlurActive speaks for the whole shell. A process whose surfaces are not on
+// the Core's list (blur.rs) passes `unblurred: true`, so that they never go
+// clear with nothing blurred behind them. `asBlurred: true` draws a picture of a
+// surface as it looks with blur behind it. `minAlpha` is for sheets with text to
+// read.
 function translucency(display) {
     return display._theshellTranslucency || null;
 }
@@ -50,7 +86,7 @@ export function translucencyState(Gdk) {
     return t ? { shell: t.shell, blurActive: t.blurActive } : null;
 }
 
-function installTranslucency({ Gtk, Gio }, display, onTranslucency) {
+function installTranslucency({ Gtk, Gio }, display, { onTranslucency, unblurred, minAlpha, asBlurred }) {
     let t = translucency(display);
     if (!t) {
         t = {
@@ -58,7 +94,7 @@ function installTranslucency({ Gtk, Gio }, display, onTranslucency) {
             css: null,
             shell: shellTranslucency(null),
             rawShell: null,
-            blurActive: false,
+            blurActive: asBlurred,
             listeners: new Set(),
             stopBlurWatch: null,
         };
@@ -67,7 +103,9 @@ function installTranslucency({ Gtk, Gio }, display, onTranslucency) {
         Gtk.StyleContext.add_provider_for_display(
             display, t.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
         t.update = () => {
-            const css = tintCss(sharedAlpha(t.rawShell, t.blurActive));
+            const blurred = t.blurActive && !unblurred;
+            const alpha = sharedAlpha(t.rawShell, blurred, minAlpha);
+            const css = tintCss(alpha, glassAlpha(alpha, blurred, minAlpha));
             if (css !== t.css) {
                 t.css = css;
                 try {
@@ -83,8 +121,8 @@ function installTranslucency({ Gtk, Gio }, display, onTranslucency) {
             }
         };
         t.update();
-        // Only a real flip touches the CSS.
-        t.stopBlurWatch = watchBlurActive(Gio, (v) => {
+        // Only a real flip touches the CSS. A picture of a surface asks no Core.
+        if (!asBlurred) t.stopBlurWatch = watchBlurActive(Gio, (v) => {
             if (v === t.blurActive) return;
             t.blurActive = v;
             t.update();
@@ -142,9 +180,58 @@ export function watchBlurActive(Gio, onChange) {
     };
 }
 
-export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false, onTranslucency = null } = {}) {
+// The theme as GTK CSS. A theme outside the contract still loads; each
+// construct outside it is logged once per load. Should the translation itself
+// fail, the file goes to GTK as written, which is what happened before the
+// contract existed.
+function themeCss(text, path, dark) {
+    if (!text) return '';
+    try {
+        const { css, warnings } = translateTheme(text, dark);
+        for (const w of warnings) log(`[theme] ${path}:${w.line}: ${w.message}`);
+        return css;
+    } catch (e) {
+        logError(e, '[theme] could not translate the theme; loading it as written');
+        return text;
+    }
+}
+
+// Every shell program draws its controls on GTK's built-in theme, never on the
+// GTK theme the user picked for apps. Our styles only restyle parts of a
+// control, so the base has to be known. A theme made for another GTK version
+// may lack parts, and one that keeps its styles in a gtk.gresource file loads
+// once per process: GTK drops the resource while it loads the theme again, after
+// any change to the theme, the color scheme or the contrast. Every control then
+// loses its padding, arrows, rings and tooltip background.
+// High contrast keeps its own theme on GTK before 4.20, which has no setting for it.
+function useBuiltinWidgets(Gtk) {
+    const settings = Gtk.Settings.get_default();
+    if (!settings) return;
+    const name = settings.gtk_theme_name || '';
+    if (/^HighContrast/i.test(name)) return;
+    // Before 4.20 the dark half was a theme name or this switch.
+    if (/-dark$/i.test(name) && !('gtk_interface_color_scheme' in settings))
+        settings.gtk_application_prefer_dark_theme = true;
+    settings.gtk_theme_name = 'Default';
+}
+
+// An unedited copy of a bundled theme follows the bundled file (bundled.js).
+function currentTheme(GLib, text) {
+    const file = bundledThemeFile(text, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
+    if (!file) return text;
+    try {
+        const here = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
+        const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([here, '..', 'config', file]));
+        return ok ? new TextDecoder().decode(bytes) : text;
+    } catch (e) {
+        return text;
+    }
+}
+
+export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false, unblurred = false, asBlurred = false, minAlpha = 0, onTranslucency = null, onShell = null, onConfig = null } = {}) {
     const display = Gdk.Display.get_default();
     if (!display) return null;
+    useBuiltinWidgets(Gtk);
 
     const path =
         GLib.getenv('THESHELL_THEME') ||
@@ -156,13 +243,42 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     });
     Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER);
 
+    // Only adaptive themes need a subscription. Keep the source in memory
+    // for scheme changes, and drop it when the user switches back to stock.
+    let scheme = null;
+    let schemeSignal = 0;
+    let adaptive = '';
+    const stopScheme = () => {
+        if (schemeSignal) scheme.disconnect(schemeSignal);
+        schemeSignal = 0;
+        scheme = null;
+        adaptive = '';
+    };
+    const recolor = () => provider.load_from_string(
+        themeCss(adaptive, path, scheme.get_string('color-scheme') === 'prefer-dark'));
     const load = () => {
+        let text = '';
         try {
             const [ok, bytes] = GLib.file_get_contents(path);
-            provider.load_from_string(ok ? new TextDecoder().decode(bytes) : '');
+            if (ok) text = new TextDecoder().decode(bytes);
         } catch (e) {
-            provider.load_from_string(''); // missing/unreadable -> no theme, never a crash
+            text = ''; // missing/unreadable -> no theme, never a crash
         }
+        text = currentTheme(GLib, text);
+        if (/\blight-dark\(/i.test(text)) {
+            const schema = 'org.gnome.desktop.interface';
+            if (!scheme && Gio.SettingsSchemaSource.get_default()?.lookup(schema, true)?.has_key('color-scheme')) {
+                scheme = Gio.Settings.new(schema);
+                schemeSignal = scheme.connect('changed::color-scheme', recolor);
+            }
+            if (scheme) {
+                adaptive = text;
+                recolor();
+                return;
+            }
+        }
+        stopScheme();
+        provider.load_from_string(themeCss(text, path, false));
     };
     load();
 
@@ -176,11 +292,34 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
         Gtk.StyleContext.add_provider_for_display(
             display, accentProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 1);
     }
-    const tl = translucent ? installTranslucency({ Gtk, Gio }, display, onTranslucency) : null;
+    // The stock widgets (accent.js BASE_WIDGET_CSS, ACCENT_WIDGET_CSS): above the
+    // GTK theme, below every component's own style sheet, so a component that
+    // styles a switch or a selected row on purpose keeps its look. The rules
+    // only name @theshell_accent, so this provider never reloads.
+    if (!display._theshellAccentWidgets) {
+        const widgets = new Gtk.CssProvider();
+        display._theshellAccentWidgets = widgets;
+        try {
+            widgets.load_from_string(`${BASE_WIDGET_CSS}\n${ACCENT_WIDGET_CSS}`);
+        } catch (e) { /* never break the component on CSS trouble */ }
+        Gtk.StyleContext.add_provider_for_display(
+            display, widgets, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1);
+    }
+    // Motion: above the components' own styles and the accent, below the user
+    // theme, so a theme.css can still pick its own timing.
+    let motionProvider = display._theshellMotionProvider;
+    if (!motionProvider) {
+        motionProvider = new Gtk.CssProvider();
+        display._theshellMotionProvider = motionProvider;
+        Gtk.StyleContext.add_provider_for_display(
+            display, motionProvider, Gtk.STYLE_PROVIDER_PRIORITY_USER - 2);
+    }
+    const tl = translucent ? installTranslucency({ Gtk, Gio }, display, { onTranslucency, unblurred, minAlpha, asBlurred }) : null;
     // One parse of config.json feeds both the accent and the translucency.
     // Each provider reloads only when its CSS text changed, so the bar's
     // frequent config writes do not restyle every surface.
     let accentLoaded = null;
+    let motionLoaded = null;
     // Defaults only when no config exists. An unreadable or half-written file
     // (an editor mid-save) keeps the last state that parsed, as the Core does
     // with its blur settings, so the surfaces do not flash to the defaults.
@@ -188,9 +327,10 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
     const loadConfigCss = () => {
         let hex = DEFAULT_ACCENT;
         let shell = null;
+        let curve = DEFAULT_CURVE;
         const active = resolveConfigPath();
+        let cfg = {};
         if (active) {
-            let cfg;
             try {
                 const [ok, bytes] = GLib.file_get_contents(active);
                 cfg = ok ? JSON.parse(new TextDecoder().decode(bytes)) : undefined;
@@ -204,19 +344,35 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
                 parsedOnce = true;
             }
             shell = cfg.shell && typeof cfg.shell === 'object' ? cfg.shell : null;
+            curve = curveFromConfig(cfg);
             const a = shell?.accent;
             if (typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim())) hex = a.trim();
         }
         if (hex !== accentLoaded) {
             accentLoaded = hex;
             try {
-                accentProvider.load_from_string(accentCss(hex));
+                accentProvider.load_from_string(accentDefinitionsCss(hex));
+            } catch (e) { /* never break the component on CSS trouble */ }
+        }
+        _motionCurve = curve;
+        if (curve !== motionLoaded) {
+            motionLoaded = curve;
+            try {
+                motionProvider.load_from_string(motionCss(curve));
             } catch (e) { /* never break the component on CSS trouble */ }
         }
         if (tl) {
             tl.rawShell = shell;
             tl.shell = shellTranslucency(shell);
             tl.update();
+        }
+        // The component's own `shell` settings (idle-exit.js reads lowMemory),
+        // once per reload that parsed, or null without a config.
+        try {
+            onShell?.(shell);
+            onConfig?.(cfg);
+        } catch (e) {
+            logError(e, '[theme] config callback failed');
         }
     };
     loadConfigCss();
@@ -233,6 +389,7 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
             ensureDirs: [GLib.path_get_dirname(path)],
         }),
         watchConfig(loadConfigCss, { delayMs: 150 }),
+        { cancel: stopScheme },
     ];
     return watches; // caller keeps it alive (GC would silently stop the reloads)
 }
