@@ -703,6 +703,12 @@ fn points() {
     let worker = window.toplevel().unwrap().wl_surface().client().unwrap();
     let backend = desk.data.display_handle.backend_handle();
     backend.kill_client(worker.id(), DisconnectReason::ConnectionClosed);
+    // The library clears a killed client away with the next event of any client,
+    // and an idle desktop has none: another one comes and goes.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let other = std::sync::Arc::new(crate::state::ClientState::default());
+    desk.data.display_handle.insert_client(ours, other).unwrap();
+    drop(theirs);
     desk.until(&mut client, "the window to leave", |d, _| {
         d.windows().is_empty()
     });

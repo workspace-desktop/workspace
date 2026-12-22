@@ -1161,7 +1161,12 @@ mod tests {
         assert!(peer.2.locked);
         drop((peer, lock));
         let mut normal = world.connect(false);
-        world.pump(&mut normal);
+        // A program that another test starts holds a copy of the socket until it
+        // runs, so the end of the connection can come late.
+        let end = Instant::now() + Duration::from_secs(10);
+        while world.1.state.lock.owner.is_some() && Instant::now() < end {
+            world.pump(&mut normal);
+        }
         assert!(world.1.state.locked());
         assert!(world.1.state.lock.owner.is_none());
         let state = &mut world.1.state;
