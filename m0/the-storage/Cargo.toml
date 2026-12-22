@@ -1,0 +1,18 @@
+[package]
+name = "workspace-storage"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
