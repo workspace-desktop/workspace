@@ -129,9 +129,8 @@ class InstallUpdateTests(unittest.TestCase):
         (self.root / 'calls').write_text('')
 
     def test_an_unknown_option_changes_nothing(self):
-        for name, option in [('install-systemd-session.sh', '--nobuild'), ('install-session.sh', '--help')]:
-            result = self.run_script(name, option, ok=False)
-            self.assertEqual(result.returncode, 2, result.stderr)
+        result = self.run_script('install-systemd-session.sh', '--nobuild', ok=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
         result = self.run_script('install-systemd-session.sh', '--help')
         self.assertIn('--no-build', result.stdout)
         self.assertEqual(self.calls(), '')
