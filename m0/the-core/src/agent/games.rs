@@ -160,8 +160,8 @@ mod tests {
         };
         match app {
             "steam" => entry("Steam", true),
-            "horizon" => entry("Horizon", true),
-            "horizon-launcher" => entry("Horizon Launcher", true),
+            "blockgame" => entry("Block Game", true),
+            "blockgame-launcher" => entry("Block Game Launcher", true),
             "mpv" => entry("mpv", false),
             _ => None,
         }
@@ -172,12 +172,12 @@ mod tests {
         for (app, fullscreen, expected) in [
             ("steam_app_1551360", false, true),
             ("Minecraft* 1.21", false, true),
-            ("horizon", false, true),
+            ("blockgame", false, true),
             ("gamescope", false, true),
             ("cs2", true, true),
             ("cs2", false, false),
             ("steam", true, false),
-            ("horizon-launcher", true, false),
+            ("blockgame-launcher", true, false),
             ("org.prismlauncher.PrismLauncher", true, false),
             ("mpv", true, false),
             ("firefox", true, false),
@@ -202,9 +202,9 @@ mod tests {
         assert_eq!(see(&[cs("", true)]).as_deref(), Some("cs2"));
         assert_eq!(see(&[cs("CS\n2", false)]).as_deref(), Some("CS2"));
         assert_eq!(see(&[cs("CS2 60 fps", false)]).as_deref(), Some("CS2"));
-        let both = [cs("x", false), open(3, "horizon", "World", false)];
+        let both = [cs("x", false), open(3, "blockgame", "World", false)];
         assert_eq!(see(&both).as_deref(), Some("CS2"));
-        assert_eq!(see(&both[1..]).as_deref(), Some("Horizon"));
+        assert_eq!(see(&both[1..]).as_deref(), Some("Block Game"));
         assert_eq!(see(&[]), None);
     }
 }
