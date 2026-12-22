@@ -517,7 +517,7 @@ impl Ask {
 }
 
 pub(super) fn app_name(app: &str) -> String {
-    let name = crate::appsearch::lookup_window_app(app).map_or_else(|| app.into(), |i| i.name);
+    let name = crate::appsearch::known_window_app(app).map_or_else(|| app.into(), |i| i.name);
     let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
     if name.trim().is_empty() {
         "this app".into()

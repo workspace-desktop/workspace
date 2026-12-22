@@ -662,6 +662,8 @@ impl TheCore {
             return;
         };
         crate::appsearch::prewarm();
+        // The names of open apps, for the questions of `sites`.
+        let _ = crate::appsearch::known_window_app("");
         self.live.fields.track(true);
         self.live.session = Some(Box::new(Session {
             reads: Default::default(),

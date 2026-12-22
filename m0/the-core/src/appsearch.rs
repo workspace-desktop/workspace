@@ -1403,21 +1403,34 @@ fn collect_window_entries(
     visited.remove(&ident);
 }
 
-fn window_app_index() -> std::sync::Arc<WindowAppIndex> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::Instant;
-    type Cache = Mutex<Option<(Instant, Arc<WindowAppIndex>)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((at, idx)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if at.elapsed() < WINDOW_APP_REFRESH {
-            return idx.clone();
-        }
+/// The last window metadata index with its age, and whether [`known_window_app`] has
+/// one being built.
+struct WindowApps {
+    last: Option<(std::time::Instant, std::sync::Arc<WindowAppIndex>)>,
+    building: bool,
+}
+
+impl WindowApps {
+    fn fresh(&self) -> Option<&std::sync::Arc<WindowAppIndex>> {
+        let (at, idx) = self.last.as_ref()?;
+        (at.elapsed() < WINDOW_APP_REFRESH).then_some(idx)
     }
-    let locales = locale_keys();
-    let dirs = app_dirs();
-    let idx = Arc::new(WindowAppIndex::from_dirs(&dirs, &locales));
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), idx.clone()));
+}
+
+fn window_apps() -> std::sync::MutexGuard<'static, WindowApps> {
+    static CACHE: std::sync::Mutex<WindowApps> = std::sync::Mutex::new(WindowApps {
+        last: None,
+        building: false,
+    });
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn window_app_index() -> std::sync::Arc<WindowAppIndex> {
+    if let Some(idx) = window_apps().fresh() {
+        return idx.clone();
+    }
+    let idx = std::sync::Arc::new(WindowAppIndex::from_dirs(&app_dirs(), &locale_keys()));
+    window_apps().last = Some((std::time::Instant::now(), idx.clone()));
     idx
 }
 
@@ -1429,6 +1442,25 @@ pub fn lookup_window_app(app_id: &str) -> Option<WindowAppInfo> {
         return None;
     }
     window_app_index().lookup(app_id)
+}
+
+/// [`lookup_window_app`] for the compositor's thread: it never touches the filesystem.
+/// It answers from the last index. One that is old or missing gets built in the
+/// background for the next question.
+pub(crate) fn known_window_app(app_id: &str) -> Option<WindowAppInfo> {
+    let mut apps = window_apps();
+    if apps.fresh().is_none() && !apps.building {
+        apps.building = std::thread::Builder::new()
+            .name("window-apps".into())
+            .spawn(|| {
+                let _ = std::panic::catch_unwind(window_app_index);
+                window_apps().building = false;
+            })
+            .is_ok();
+    }
+    let idx = apps.last.as_ref().map(|(_, idx)| idx.clone());
+    drop(apps);
+    idx?.lookup(app_id)
 }
 
 /// Why an `Exec` line was refused. A refused entry does not launch; nothing
@@ -2066,6 +2098,44 @@ mod tests {
         // Fresh now: another prewarm starts nothing.
         prewarm();
         assert!(!index().lock().unwrap_or_else(|e| e.into_inner()).building);
+    }
+
+    #[test]
+    fn a_name_for_the_compositor_never_waits_for_files() {
+        // In a process of its own: it has one index, and one set of folders.
+        const CHILD: &str = "WORKSPACE_WINDOW_APPS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("window-apps-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("applications")).unwrap();
+            std::fs::write(
+                dir.join("applications/org.example.Notes.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Notes\nExec=true\n",
+            )
+            .unwrap();
+            let name = concat!(
+                module_path!(),
+                "::a_name_for_the_compositor_never_waits_for_files"
+            );
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1])
+                .env(CHILD, "1")
+                .env("XDG_DATA_HOME", &dir)
+                .env("XDG_DATA_DIRS", dir.join("none"))
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success());
+            return;
+        }
+        let name = || known_window_app("org.example.Notes").map(|i| i.name);
+        assert_eq!(name(), None, "the first question read the folders");
+        let start = std::time::Instant::now();
+        while name().is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(name().as_deref(), Some("Notes"));
+        assert!(!window_apps().building);
     }
 
     #[test]
