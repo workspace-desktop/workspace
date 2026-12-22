@@ -1051,7 +1051,11 @@ async fn converse(
     let started = Instant::now();
     let (result, mut listening) = match open.request(&mut line, config, source, attention, at).await
     {
-        Ok(sentence) => (line.answer(config, sentence, Some(&mut open)).await, true),
+        Ok(sentence) => {
+            // The turn has reset this. The sentence can be older than the turn.
+            open.shared.answering.store(true, Ordering::Release);
+            (line.answer(config, sentence, Some(&mut open)).await, true)
+        }
         Err(end) => (Err(end), false),
     };
     let body = match result {

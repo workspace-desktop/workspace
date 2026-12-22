@@ -1011,16 +1011,27 @@ fn thousands(before: &str, after: &str) -> bool {
     let mut groups = groups.split_whitespace();
     let digits = |s: &str, n| s.len() == n && s.bytes().all(|c| c.is_ascii_digit());
     let first = groups.next().unwrap_or_default();
-    let next = after.find(|c: char| !c.is_ascii_digit());
-    let rest = &after[next.unwrap_or(after.len())..];
-    (1..=3).any(|n| digits(first, n))
-        && groups.all(|g| digits(g, 3))
-        && next.unwrap_or(after.len()) == 3
-        && (before.contains(['£', '€', '$'])
-            || rest.trim_start().starts_with(['£', '€', '$'])
-            || rest
-                .strip_prefix(char::is_whitespace)
-                .is_some_and(|rest| thousands(first, rest)))
+    if !(1..=3).any(|n| digits(first, n)) || !groups.all(|g| digits(g, 3)) {
+        return false;
+    }
+    // A page can have any number of groups, so this must not call itself.
+    let mut after = after;
+    loop {
+        let next = after.find(|c: char| !c.is_ascii_digit());
+        let next = next.unwrap_or(after.len());
+        let rest = &after[next..];
+        if next != 3 {
+            return false;
+        }
+        if before.contains(['£', '€', '$']) || rest.trim_start().starts_with(['£', '€', '$'])
+        {
+            return true;
+        }
+        let Some(more) = rest.strip_prefix(char::is_whitespace) else {
+            return false;
+        };
+        after = more;
+    }
 }
 
 fn tokens(text: &str) -> Vec<&str> {
@@ -1078,6 +1089,16 @@ pub(super) fn supported(text: &str, evidence: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A page or a model can write any number of groups.
+    #[test]
+    fn an_endless_number_needs_no_deep_stack() {
+        let groups = "234 ".repeat(200_000);
+        assert!(thousands("1", &format!("{groups}€")));
+        assert!(!thousands("1", &groups));
+        assert!(!thousands("1", &format!("{groups}2345 €")));
+        assert!(!thousands("1234", "234 €"));
+    }
+
     #[test]
     fn a_changed_or_repeated_price_has_no_unique_position() {
         let area = Area {

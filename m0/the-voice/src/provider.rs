@@ -333,6 +333,9 @@ fn translate(line: &[u8], call: bool) -> Result<Value> {
             "name":function["name"],"arguments":function["arguments"].to_string()
         }});
     }
+    // Some models send the tool and the end in one line.
+    let calls = fields.get("tool_calls").and_then(Value::as_array);
+    let call = call || calls.is_some_and(|calls| !calls.is_empty());
     let reason = (line["done"] == true).then(|| match line["done_reason"].take() {
         reason if call && reason == "stop" => "tool_calls".into(),
         reason => reason,
@@ -887,6 +890,27 @@ mod tests {
         *ollama.loaded.lock().unwrap() = Some((MIMO.into(), 65536));
         assert_eq!(ollama.ask("Say hello").await, Ok(hello()));
         assert_eq!(ollama.loaded.lock().unwrap().as_ref().unwrap().1, 65536);
+    }
+
+    #[tokio::test]
+    async fn a_tool_and_the_end_can_share_a_line() {
+        let ollama = Ollama::start(|body| {
+            let asked = body["messages"].as_array().unwrap().last().unwrap();
+            let message = if asked["content"] == "Start Discord" {
+                r#""content":"","tool_calls":[{"function":{"name":"open_app","arguments":{"name":"Discord"}}}]"#
+            } else {
+                r#""content":"Hi.","tool_calls":[]"#
+            };
+            let end = r#""done":true,"done_reason":"stop""#;
+            let line = format!(r#"{{"message":{{"role":"assistant",{message}}},{end}}}"#);
+            (200, line + "\n")
+        });
+        let name = "Discord".into();
+        let started = ollama.ask("Start Discord").await;
+        assert_eq!(started, Ok(Tool::OpenApp { name }));
+        let text = "Hi.".into();
+        let said = ollama.ask("Say hello").await;
+        assert_eq!(said, Ok(Tool::Reply { text, mark: None }));
     }
 
     #[tokio::test]

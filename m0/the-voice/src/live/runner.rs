@@ -207,7 +207,7 @@ impl Runner {
                             });
                         if let (Some((spoken, said)), Ok(answer)) = (asked, &plan) {
                             if let Some(item) = marked_item(answer, &spoken, said.as_deref()) {
-                                if judge::unrelated(&spoken, &item).await {
+                                if judge::unrelated(11434, &spoken, &item).await {
                                     plan = Ok(NOT_HERE.into());
                                 }
                             }

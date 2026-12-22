@@ -839,6 +839,28 @@ async fn stop_needs_no_name_and_no_model_while_an_answer_is_on_its_way() {
     s.cancel().await;
 }
 
+/// The second question replaces the first one, and "stop" ends the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_needs_no_name_for_an_answer_that_replaced_another() {
+    let mut s = Core::new(Duration::from_secs(30)).await;
+    s.begin(Attention::Open { seconds: 8 }).await;
+    s.say(6);
+    s.transcript().await;
+    s.submit("What is a rebase?", Schema::ReplyOnly).await;
+    sleep(Duration::from_millis(300)).await;
+    s.say(1);
+    assert_eq!(s.receive().await, Body::Superseded {});
+    s.begin(Attention::Named {}).await;
+    assert_eq!(s.transcript().await, "what is a worktree?");
+    s.submit("what is a worktree?", Schema::ReplyOnly).await;
+    sleep(Duration::from_millis(300)).await;
+    s.say(9);
+    assert_eq!(s.receive().await, Body::Superseded {});
+    s.begin(Attention::Named {}).await;
+    assert_eq!(s.sentence().await, ("Stop doing that".into(), None));
+    s.cancel().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_model_gets_the_questions_before_this_one() {
     let mut s = Core::new(Duration::ZERO).await;
