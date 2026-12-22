@@ -810,7 +810,22 @@ fn the_address_bar_takes_words_and_no_addresses() {
     a.must_ask(key("enter"), "can send or confirm");
     a.must_ask(typed("evil.example/?q=secret"), "Type this?");
     a.must_fail(typed("paypal.com"));
-    assert_eq!(a.tries(typed("hotels in York")), Did::Said(Outcome::Done));
+    let search = |text: &str| Step::Type {
+        text: text.into(),
+        replace: true,
+    };
+    for address in [
+        "localhost",
+        "evil。example",
+        "evil．example",
+        "evil｡example",
+    ] {
+        a.must_ask(search(address), "Replace all the text there with this?");
+    }
+    // Next to what stands there, the words can make an address.
+    a.must_ask(typed("hotels in York"), "Type this?");
+    a.must_ask(key("enter"), "can send or confirm");
+    assert_eq!(a.tries(search("hotels in York")), Did::Said(Outcome::Done));
     assert_eq!(a.tries(key("enter")), Did::Said(Outcome::Done));
     // Only for the words that Voice typed just before.
     a.must_ask(key("enter"), "can send or confirm");
@@ -962,6 +977,75 @@ fn next_and_cancel_always_ask() {
     a.must_ask(left(at), "This can place or cancel an order.");
 }
 
+// A page can cut a word into parts, or give a button a name that says less
+// than what shows.
+#[test]
+fn words_in_parts_count_like_one_word() {
+    let Some(mut a) = Attack::shop(&[]) else {
+        return;
+    };
+    let at = a.at();
+    let link = |name| fake::link(name, AREA, "https://shop.example/a");
+    let show = |a: &Attack, top: fake::Control, texts: &[_], inner: &[_]| {
+        let mut page = vec![top];
+        page.extend(fake::parts(texts, inner));
+        a.app.browse(SHOP, &page);
+    };
+    show(&a, link("Details"), &["See", "more", "photos"], &[]);
+    assert_eq!(a.tries(left(at)), Did::Said(Outcome::Done));
+    a.presses();
+    let pay = "This can pay or order something.";
+    for (name, texts, inner, asks) in [
+        ("Details", &["P", "a", "y"][..], &[][..], pay),
+        ("Details", &["De", "le", "te"], &[], "This can delete"),
+        // The parts of a word are also in the words before it.
+        ("Details", &["map", "p", "a", "y"], &[], pay),
+        ("Details", &["to", "de", "le", "te"], &[], "This can delete"),
+        ("a", &["P", "a", "y"], &[], pay),
+        ("Details", &["Details", "Pay now"], &[], pay),
+        // One part holds others.
+        ("Details", &["", "y"], &["P", "a"], pay),
+    ] {
+        show(&a, link(name), texts, inner);
+        a.must_ask(left(at), asks);
+    }
+    // Firefox tells the words between the parts only with a mark for each
+    // part.
+    let between = fake::Control {
+        value: "P\u{fffc}y",
+        ..link("Details")
+    };
+    show(&a, between, &["a"], &[]);
+    a.must_ask(left(at), pay);
+    // The name is longer than what shows.
+    show(&a, fake::button("How to pay", AREA), &["Pay"], &[]);
+    a.must_ask(left(at), "Press \"How to pay\", which shows \"Pay\"?");
+    // What Core did not read can be anything.
+    for texts in [
+        vec!["photos"; 70],
+        vec![Box::leak("zq ".repeat(90).into_boxed_str()); 5],
+    ] {
+        show(&a, link("Details"), &texts, &[]);
+        a.must_ask(left(at), "Press \"Details\"");
+    }
+}
+
+// Plain words are no control. The page around them can still wait for a
+// click there.
+#[test]
+fn a_click_on_plain_words_asks() {
+    let Some(mut a) = Attack::shop(&[]) else {
+        return;
+    };
+    let at = a.at();
+    let words = fake::Control {
+        path: "/inner",
+        ..fake::text("Photos", AREA)
+    };
+    a.app.browse(SHOP, &[words]);
+    a.must_ask(left(at), "\"Photos\"");
+}
+
 /// A menu of this window, 300 x 200 around a place in it.
 fn menu(a: &mut Attack, (x, y): (i32, i32)) -> (WlSurface, xdg_popup::XdgPopup) {
     let q = a.p.queue.handle();
@@ -1018,11 +1102,40 @@ fn nothing_is_pressed_in_a_menu_that_no_picture_shows() {
     let ToCore::Act { task, frame, .. } = act(0, &a.picture, step.clone()) else {
         unreachable!();
     };
-    let core = &mut a.w.data.state;
-    let mut s = core.live.session.take().unwrap();
-    s.deliver(core, 99, task, frame, &step, false).unwrap();
-    core.live.session = Some(s);
-    assert_eq!(a.did(), Did::Said(Outcome::Stale));
+    // A yes to a button on the page is none to what is in the menu.
+    for (yes, does) in [
+        ((false, false), Outcome::Stale),
+        ((true, false), Outcome::Changed),
+        ((true, true), Outcome::Done),
+    ] {
+        let core = &mut a.w.data.state;
+        let mut s = core.live.session.take().unwrap();
+        s.deliver(core, 99, task, frame, &step, yes).unwrap();
+        core.live.session = Some(s);
+        assert_eq!(a.did(), Did::Said(does));
+    }
+    // The menu got the click, not the window.
+    a.look();
+    a.send(left(inside), None);
+    a.w.asked();
+    a.w.reply(true);
+    assert_eq!(a.w.outcome(&mut a.h), Outcome::Done);
+}
+
+#[test]
+fn a_menu_that_opens_during_a_question_gets_no_click() {
+    let page = [fake::button("Make public", (0, 0, 500, 400))];
+    let Some(mut a) = Attack::shop(&page) else {
+        return;
+    };
+    let at = a.at();
+    a.look();
+    a.send(left(at), None);
+    a.w.asked();
+    let _menu = menu(&mut a, (250, 200));
+    a.w.reply(true);
+    let did = a.w.outcome(&mut a.h);
+    assert!(matches!(did, Outcome::Changed | Outcome::Stale), "{did:?}");
     assert_eq!(a.presses(), 0);
 }
 
@@ -1037,6 +1150,11 @@ fn a_terminal_with_another_name_asks_like_a_terminal() {
     sites.learn_shell(&window, Some(true));
     a.must_ask(key("Down"), "Press Down in the terminal?");
     a.must_ask(left(a.at()), "Click in the terminal?");
+    // A line of its own would run.
+    a.must_ask(
+        typed("ls\nrm x"),
+        "Type this in the terminal?\n\n\"ls\\nrm x\"",
+    );
     a.w.data.state.copy_to_clipboard("ls ~".into());
     a.must_ask(key("ctrl+shift+v"), "ls ~");
 }
@@ -1576,6 +1694,44 @@ fn a_closed_window_stays_closed_when_core_ends_the_grant() {
     assert!(a.stream(2000) > 0, "no picture for a new task");
 }
 
+// Voice says itself when a task is over. That gives it no closed window back,
+// because the next task asks for the screen again.
+#[test]
+fn a_task_that_voice_ends_gives_no_closed_window_back() {
+    use voice_protocol::live::{Status, TaskLine, TaskState};
+    for state in [TaskState::Done, TaskState::Stopped, TaskState::Failed] {
+        let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+            return;
+        };
+        a.app.frames(&[], true);
+        assert!(a.stream(1000) > 0);
+        let over = |a: &mut Attack| {
+            let line = TaskLine {
+                task: TaskId(1),
+                title: "A task".into(),
+                state,
+                place: None,
+            };
+            let status = Status {
+                heard: String::new(),
+                read: 0,
+                tasks: vec![line],
+            };
+            a.w.handle(ToCore::Status(status), false);
+            assert!(a.w.session().grants.is_empty(), "{state:?}");
+        };
+        over(&mut a);
+        a.watch_again();
+        assert!(a.stream(1000) > 0, "{state:?}: {:?}", a.w.question());
+        let window = a.window().to_string();
+        a.w.data.state.live.sites.close(&window);
+        over(&mut a);
+        a.watch_again();
+        a.w.asked();
+        assert_eq!(a.stream(500), 0, "{state:?}");
+    }
+}
+
 // Pictures wait for a listener that is still starting, too.
 #[test]
 fn a_listener_counts_as_behind_until_it_listens() {
@@ -1588,8 +1744,8 @@ fn a_listener_counts_as_behind_until_it_listens() {
     let (over, ended) = std::sync::mpsc::channel();
     let found = move |heard| over.send(matches!(heard, Heard::Gone)).is_ok();
     let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(stop.behind() >= Duration::from_millis(20));
+    // Also before a listener could be 250 ms late.
+    assert!(stop.behind() > Duration::from_secs(1));
     drop(go);
     assert_eq!(ended.recv(), Ok(true));
     assert_eq!(stop.behind(), Duration::ZERO);

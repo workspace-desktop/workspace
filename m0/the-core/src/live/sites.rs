@@ -748,8 +748,10 @@ impl Sites {
         self.shells.get(window) == Some(&Some(true))
     }
 
-    /// No task is left.
-    pub(super) fn tasks_over(&mut self) {
+    /// No task is left. True if one of them was not to see everything.
+    pub(super) fn tasks_over(&mut self) -> bool {
+        let refused = self.refused.len();
+        let held = !self.closed.is_empty() || !self.unsure.is_empty();
         self.closed.clear();
         self.unsure.clear();
         // A window that showed a closed site is not read again until its
@@ -760,6 +762,7 @@ impl Sites {
         let per_task = |k: &String| !(k.starts_with("terminal ") || k.starts_with("secret "));
         self.agreed.retain(per_task);
         self.refused.retain(per_task);
+        held || self.refused.len() < refused
     }
 
     pub(super) fn learn_shell(&mut self, window: &str, shell: Option<bool>) {

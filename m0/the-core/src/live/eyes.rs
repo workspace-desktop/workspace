@@ -1004,6 +1004,7 @@ pub(super) struct Check {
     step: Step,
     target: fresh::Target,
     approved: bool,
+    menu: bool,
     until: Instant,
     /// Wait symbols around the target that have to keep turning.
     moving: fresh::Moving,
@@ -1251,6 +1252,7 @@ impl Session {
             step: step.clone(),
             target,
             approved,
+            menu: around.menu,
             labels,
             until: Instant::now() + Duration::from_millis(limit),
             now,
@@ -1319,7 +1321,7 @@ impl Session {
             check.task,
             check.picture.frame,
             &check.step,
-            check.approved,
+            (check.approved, check.menu),
         )
     }
 }

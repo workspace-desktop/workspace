@@ -1226,7 +1226,11 @@ impl Session {
         moving.retain(|t| Some(*t) == asks || self.waits(*t));
         self.moving = moving;
         if self.grants.is_empty() && self.moving.is_empty() {
-            core.live.sites.tasks_over();
+            // Voice itself says when a task is over. It must not get a closed
+            // window back by that, so the next task asks for the screen again.
+            if core.live.sites.tasks_over() {
+                core.live.approved.clear();
+            }
             self.watches.clear();
         }
     }
@@ -1757,6 +1761,7 @@ impl Session {
                 ..
             } => {
                 let yes = self.yes.take();
+                let menu = yes.as_ref().is_some_and(|y| y.menu);
                 let stale = changed(approved);
                 match self.picture(task, frame) {
                     Err(Outcome::Stale) => {
@@ -1804,6 +1809,7 @@ impl Session {
                 if located && !exact {
                     let around = fresh::Around {
                         approved,
+                        menu,
                         read,
                         field: false,
                     };
@@ -1816,7 +1822,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                self.deliver(core, id, task, frame, step, approved)
+                self.deliver(core, id, task, frame, step, (approved, menu))
             }
             ToCore::Status(status) => {
                 for task in &status.tasks {
@@ -1860,13 +1866,13 @@ impl Session {
         task: TaskId,
         frame: u64,
         step: &Step,
-        approved: bool,
+        (approved, menu): (bool, bool),
     ) -> Result<(), ()> {
         // The user can take the mouse while Core looks at the page. After a
         // yes the hand is still on it.
         // A menu can open in that time too.
         let hand = !approved && self.hand_rests(task).is_some();
-        let result = if hand || self.covered(core, task, frame, step, approved) {
+        let result = if hand || self.covered(core, task, frame, step, menu) {
             Err(Outcome::Stale)
         } else {
             self.act(core, id, task, frame, step)

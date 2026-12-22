@@ -70,6 +70,8 @@ pub(super) struct Around {
     /// The user said yes to Core's question. They had the dialog or the page
     /// in mind, not only the button.
     pub approved: bool,
+    /// The place was in a menu then.
+    pub menu: bool,
     /// The part of the picture the helper read to decide.
     pub read: Option<Area>,
     /// The target is a text field.

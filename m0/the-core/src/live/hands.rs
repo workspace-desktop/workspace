@@ -295,7 +295,7 @@ pub(super) fn confirmation(
             || terminal_target(core, picture, Some(*to)) => {
             Some("Drag in or out of the terminal? This can paste text.".into())
         }
-        Step::Type { text, .. } if terminal => Some(format!("Type this in the terminal?\n\n{text}")),
+        Step::Type { text, .. } if terminal => Some(format!("Type this in the terminal?\n\n{text:?}")),
         Step::Press { key } if terminal => Some(format!("Press {key} in the terminal?")),
         Step::Hold { keys, ms, .. } if terminal && !keys.is_empty() => Some(format!(
             "Hold {} in the terminal for {ms} ms?",

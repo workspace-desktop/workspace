@@ -1,6 +1,7 @@
 //! What Core reads from an app by itself: the address of its page, and the
 //! words under one place. Nothing here goes through the voice process.
 use super::*;
+use voice_protocol::harmless;
 
 /// One window, and what Core wants to know about it.
 #[derive(Default)]
@@ -27,9 +28,13 @@ pub(in crate::live) struct Wanted {
 pub(in crate::live) struct Spot {
     pub path: String,
     pub name: String,
-    /// The texts inside it. A page can give a button another name than the
-    /// one that shows.
-    pub texts: Vec<String>,
+    /// The words that show inside it. A page can give a button another name
+    /// than the one that shows.
+    pub shown: String,
+    /// What these words do.
+    pub inside: Option<harmless::Weight>,
+    /// They are a word such as "Next".
+    pub next: bool,
     pub role: u32,
     pub bits: u32,
     pub link: Option<String>,
@@ -59,38 +64,97 @@ impl Spot {
     pub fn opens(&self) -> bool {
         matches!(self.role, 7 | 32 | 37 | 44 | 56 | 88 | 90 | 91)
     }
-    fn shows(&mut self, text: &str) {
-        let (text, long) = cut(text.trim().into(), LABEL);
-        self.cut |= long;
-        if !text.is_empty() && text != self.name.trim() && !self.texts.contains(&text) {
-            self.texts.push(text);
-        }
-    }
-    /// The words that show inside it, as one text.
-    pub fn shown(&self) -> String {
-        let mut all = String::new();
-        for text in &self.texts {
-            // Chromium tells the text of a part and then of the parts in it.
-            if !all.contains(text.as_str()) {
-                all += if all.is_empty() { "" } else { " " };
-                all += text;
-            }
-        }
-        all
-    }
     /// What the question calls it.
     pub fn label(&self) -> String {
         match self.name.trim() {
-            "" => self.shown(),
+            "" => self.shown.clone(),
             name => name.into(),
         }
     }
-    /// Everything it is called or shows, also as one word: a page can cut
-    /// "Pay" into two parts.
-    pub fn names(&self) -> impl Iterator<Item = String> + '_ {
-        let one = [self.shown(), self.texts.concat()];
-        let each = std::iter::once(&self.name).chain(&self.texts).cloned();
-        each.chain(one)
+}
+
+/// A part of a control that still has to be read, or what stands around one.
+enum Part {
+    Node(String),
+    Words(String),
+    /// The end of a part with others in it: its name, its own words, and how
+    /// many words there were before it.
+    End(String, String, usize),
+}
+
+/// The words inside a control.
+#[derive(Default)]
+struct Words {
+    /// What shows, in the order of the page.
+    shown: Vec<String>,
+    /// Names that do not show.
+    hidden: Vec<String>,
+    size: usize,
+    cut: bool,
+}
+
+impl Words {
+    /// Core's main thread gets these words, so an app can't make them many.
+    fn fits(&mut self, text: &str) -> Option<String> {
+        let (text, long) = cut(text.trim().into(), LABEL);
+        self.size += text.len();
+        self.cut |= long || self.size > SHOWN;
+        (!text.is_empty() && self.size <= SHOWN).then_some(text)
+    }
+    fn show(&mut self, text: &str) {
+        let text = self.fits(text);
+        self.shown.extend(text);
+    }
+    fn hide(&mut self, text: &str) {
+        let text = self.fits(text);
+        self.hidden.extend(text);
+    }
+
+    fn end(&mut self, name: &str, text: &str, start: usize) {
+        let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+        let inside = squeeze(&self.shown[start..].concat());
+        // Chromium tells the words of a part and then the parts with the same
+        // words in them.
+        if !inside.contains(&squeeze(text)) {
+            self.show(text);
+        }
+        // Without a word in it, the name is that of a picture.
+        if self.shown.len() == start {
+            self.show(name);
+        } else {
+            self.hide(name);
+        }
+    }
+
+    /// Every word that is in more than one part. A page can cut "Pay" in two.
+    fn glued(&self) -> impl Iterator<Item = String> + '_ {
+        (0..self.shown.len()).flat_map(|i| {
+            let mut word = self.shown[i]
+                .split_whitespace()
+                .next_back()
+                .map(str::to_owned);
+            self.shown[i + 1..].iter().map_while(move |part| {
+                let mut all = word.take()?;
+                all += part.split_whitespace().next()?;
+                if all.len() <= WORD && !part.contains(char::is_whitespace) {
+                    word = Some(all.clone());
+                }
+                Some(all)
+            })
+        })
+    }
+
+    /// The reader's thread weighs the words, never the one that draws.
+    fn tell(self, spot: &mut Spot) {
+        let text = !spot.pressable() || spot.opens();
+        spot.shown = self.shown.join(" ");
+        let one = [spot.shown.clone(), self.shown.concat()];
+        let all = || self.shown.iter().chain(&self.hidden).chain(&one);
+        spot.next = all().any(|w| harmless::goes_on(w));
+        spot.inside = all()
+            .find_map(|w| harmless::weighs(w, text))
+            .or_else(|| self.glued().find_map(|w| harmless::weighs(&w, false)));
+        spot.cut |= self.cut;
     }
 }
 
@@ -140,8 +204,14 @@ const FIELDS: usize = 100;
 /// The windows of an app read for popups drawn into its window. Chromium
 /// has three or four.
 const BUBBLES: usize = 32;
-/// The most parts of one control that Core reads.
+/// The most parts of one control that Core reads, and the most bytes of the
+/// words in them.
 const INNER: usize = 64;
+const SHOWN: usize = 1000;
+/// No word that matters is longer.
+const WORD: usize = 40;
+/// Stands for each part in the text around it.
+const PART: char = '\u{fffc}';
 /// A label that says more than this is no label.
 pub(super) const LABEL: usize = 400;
 
@@ -241,6 +311,8 @@ pub(in crate::live) enum Heard {
 #[derive(Default)]
 struct Shared {
     stopped: bool,
+    /// Nobody has said yet that the events will come.
+    starts: bool,
     socket: Option<Socket>,
     /// Since when events wait to be read.
     behind: Option<Instant>,
@@ -252,9 +324,13 @@ pub(in crate::live) struct Stop(Arc<std::sync::Mutex<Shared>>);
 impl Stop {
     /// How long events from the browser have waited to be read.
     pub(in crate::live) fn behind(&self) -> Duration {
-        let held = self.0.lock();
-        let since = held.ok().and_then(|h| h.behind);
-        since.map_or(Duration::ZERO, |t| t.elapsed())
+        let Ok(held) = self.0.lock() else {
+            return Duration::ZERO;
+        };
+        if held.starts {
+            return Duration::MAX;
+        }
+        held.behind.map_or(Duration::ZERO, |t| t.elapsed())
     }
 
     #[cfg(test)]
@@ -289,6 +365,8 @@ const PARENTS: usize = 64;
 const INSIDE: usize = 32;
 /// The longest time events may wait before the pages count as unsure.
 const LATE: Duration = Duration::from_secs(1);
+/// The longest time until the registry and the bus say that events will come.
+const START: Duration = Duration::from_secs(3);
 /// The longest time for one read.
 const READ: Duration = Duration::from_millis(400);
 /// How long a frame may show without a page before the pages count as
@@ -308,7 +386,7 @@ pub(in crate::live) fn watch(
     let stop = Stop(Arc::default());
     let held = stop.0.clone();
     // Until it listens it hears nothing.
-    held.lock().ok()?.behind = Some(Instant::now());
+    held.lock().ok()?.starts = true;
     std::thread::Builder::new()
         .name("live-watch".into())
         .spawn(move || {
@@ -319,6 +397,7 @@ pub(in crate::live) fn watch(
             // would make the bus daemon keep every event the page sends.
             if let Ok(mut held) = held.lock() {
                 held.behind = None;
+                held.starts = false;
                 if let Some(socket) = held.socket.take() {
                     let _ = socket.get_ref().shutdown(std::net::Shutdown::Both);
                 }
@@ -347,19 +426,20 @@ async fn listen(
     let peer = bus.peer(pid).await?.ok_or("not there")?;
     // An app sends only the events that someone asked the registry for. The
     // registry forgets them when the connection that asked goes, so the one
-    // that lives as long as the watch asks. No reply is awaited: events can
-    // come before it.
+    // that lives as long as the watch asks. The replies come between the
+    // events.
     let event = (ADDED, Vec::<String>::new(), peer.as_str());
-    ears.send(REGISTRY, REGISTRY_PATH, REGISTRY, "RegisterEvent", &event)
-        .await?;
+    let register = ears.send(REGISTRY, REGISTRY_PATH, REGISTRY, "RegisterEvent", &event);
+    let register = register.await?;
     let rule = format!(
         "type='signal',sender='{peer}',interface='org.a11y.atspi.Event.Object',member='ChildrenChanged'"
     );
-    ears.send(DBUS, PATH, DBUS, "AddMatch", &rule).await?;
+    let events = ears.send(DBUS, PATH, DBUS, "AddMatch", &rule).await?;
     let gone = format!(
         "type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{peer}'"
     );
-    ears.send(DBUS, PATH, DBUS, "AddMatch", &gone).await?;
+    let gone = ears.send(DBUS, PATH, DBUS, "AddMatch", &gone).await?;
+    let (mut replies, begun) = (vec![register, events, gone], Instant::now());
     let mut inbox = Inbox::default();
     let mut read_at = Instant::now();
     // Frames without a page yet, and since when.
@@ -377,10 +457,11 @@ async fn listen(
             {
                 return Ok(());
             }
-            if empty.is_empty() {
+            if empty.is_empty() && replies.is_empty() {
                 inbox.fill(&ears.0, true).await?;
             } else {
-                // Look at the frames without a page again soon.
+                // Look at the frames without a page again soon, and do not
+                // wait for a reply without an end.
                 let tick = async {
                     Timer::after(Duration::from_millis(50)).await;
                     Ok(0)
@@ -394,9 +475,18 @@ async fn listen(
         let mut added: Vec<(String, Vec<String>)> = vec![];
         let mut count = 0;
         let mut over = inbox.len() > BACKLOG || since.elapsed() > LATE;
+        over |= !replies.is_empty() && begun.elapsed() > START;
         while let Some(m) = inbox.next(&ears.0).await? {
             let h = m.header();
             if h.message_type() != Type::Signal {
+                let waits = !replies.is_empty();
+                replies.retain(|r| h.reply_serial() != Some(*r));
+                if waits && replies.is_empty() {
+                    held.lock().map_err(|_| "lock")?.starts = false;
+                    if !found(Heard::Ready) {
+                        return Ok(());
+                    }
+                }
                 continue;
             }
             let member = h.member().map(|m| m.to_string()).unwrap_or_default();
@@ -504,7 +594,13 @@ async fn listen(
                 // so the next one gets a line of its own.
                 None => {
                     unsure = true;
-                    bus = Bus::connect(path).await?;
+                    match Bus::connect(path).await {
+                        Ok(new) => bus = new,
+                        Err(e) => {
+                            found(Heard::Unsure);
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -868,7 +964,7 @@ impl Bus {
     }
 
     async fn holds_card(&self, peer: &str, fields: Vec<String>, found: &mut Page) -> Result<bool> {
-        use voice_protocol::harmless::{card, fields_hold_card, plain};
+        use harmless::{card, fields_hold_card, plain};
         found.unsure |= fields.len() > FIELDS;
         let mut held = vec![];
         for path in fields.into_iter().take(FIELDS) {
@@ -961,6 +1057,7 @@ impl Bus {
         if urls.is_empty() {
             return Err("too many controls".into());
         }
+        found.card |= self.holds_card(peer, fields, found).await?;
         found.unsure = true;
         Ok(())
     }
@@ -981,7 +1078,7 @@ impl Bus {
                 }
                 if spot.pressable() {
                     if !spot.entry() {
-                        self.texts(peer, &path, &mut spot).await?;
+                        self.words(peer, &path).await?.tell(&mut spot);
                     }
                     return Ok(spot);
                 }
@@ -1036,7 +1133,9 @@ impl Bus {
         Ok(Spot {
             path: path.into(),
             name,
-            texts: vec![],
+            shown: String::new(),
+            inside: None,
+            next: false,
             role,
             bits: node.bits.unwrap_or_default(),
             link,
@@ -1044,30 +1143,59 @@ impl Bus {
         })
     }
 
-    async fn texts(&self, peer: &str, path: &str, spot: &mut Spot) -> Result<()> {
-        let mut queue = VecDeque::from([path.to_owned()]);
-        for _ in 0..INNER {
-            let Some(path) = queue.pop_front() else {
-                return Ok(());
+    /// The words in a control, in the order in which they show.
+    async fn words(&self, peer: &str, top: &str) -> Result<Words> {
+        let mut words = Words::default();
+        let mut open = vec![Part::Node(top.into())];
+        let mut left = INNER;
+        while let Some(part) = open.pop() {
+            let path = match part {
+                Part::Node(path) => path,
+                Part::Words(text) => {
+                    words.show(&text);
+                    continue;
+                }
+                Part::End(name, text, start) => {
+                    words.end(&name, &text, start);
+                    continue;
+                }
+            };
+            if left == 0 || words.size > SHOWN {
+                words.cut = true;
+                break;
+            }
+            left -= 1;
+            let name = match path == top {
+                true => String::new(),
+                false => self.name(peer, &path).await?,
             };
             // Never what a password field holds.
             let role: u32 = self.call(peer, &path, ACCESS, "GetRole", &()).await?;
             if role == 40 {
+                words.show(&name);
                 continue;
             }
-            // Firefox tells the words that show only here, and Chromium as
-            // the names of the parts. Each part stands as one mark in it.
             let text: Result<String> = self
                 .call(peer, &path, TEXT, "GetText", &(0i32, -1i32))
                 .await;
-            spot.shows(&text.unwrap_or_default().replace('\u{fffc}', " "));
-            for child in self.children(peer, &path).await? {
-                spot.shows(&self.name(peer, &child).await?);
-                queue.push_back(child);
+            let text = text.unwrap_or_default();
+            let inside = self.children(peer, &path).await?;
+            let own: Vec<_> = text.split(PART).map(String::from).collect();
+            let start = words.shown.len();
+            if own.len() == inside.len() + 1 {
+                // Firefox tells the words between the parts only here.
+                open.push(Part::End(name, String::new(), start));
+                let mut own = own.into_iter().rev();
+                open.extend(own.next().map(Part::Words));
+                for (path, text) in inside.into_iter().rev().zip(own) {
+                    open.extend([Part::Node(path), Part::Words(text)]);
+                }
+            } else {
+                open.push(Part::End(name, text.replace(PART, " "), start));
+                open.extend(inside.into_iter().rev().map(Part::Node));
             }
         }
-        spot.cut |= !queue.is_empty();
-        Ok(())
+        Ok(words)
     }
 
     /// The field that gets the keys.

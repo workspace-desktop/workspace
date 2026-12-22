@@ -309,14 +309,32 @@ pub(in crate::live) mod fake {
         pub value: &'static str,
     }
 
-    /// More places for fields: "/f0" to "/f119".
-    pub fn more(i: usize) -> &'static str {
+    /// Places "/f0" to "/f119" for fields, "/b0" to "/b69" in the button, and
+    /// "/c0" to "/c3" in "/b0".
+    fn places() -> &'static [&'static str] {
         static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         ALL.get_or_init(|| {
-            (0..120)
-                .map(|i| &*Box::leak(format!("/f{i}").into_boxed_str()))
-                .collect()
-        })[i]
+            let all = [("f", 120), ("b", 70), ("c", 4)];
+            let all = all.into_iter().flat_map(|(kind, n)| {
+                (0..n).map(move |i| &*Box::leak(format!("/{kind}{i}").into_boxed_str()))
+            });
+            all.collect()
+        })
+    }
+    pub fn more(i: usize) -> &'static str {
+        places()[i]
+    }
+    /// The parts of a button, and the parts of its first part.
+    pub fn parts(texts: &[&'static str], inner: &[&'static str]) -> Vec<Control> {
+        let part = |path, name| Control {
+            path,
+            ..text(name, (0, 0, 1, 1))
+        };
+        let own = texts.iter().zip(&places()[120..190]);
+        let inner = inner.iter().zip(&places()[190..]);
+        own.chain(inner)
+            .map(|(name, path)| part(path, name))
+            .collect()
     }
 
     /// How long the app takes for each answer about a role, in milliseconds.
@@ -336,6 +354,8 @@ pub(in crate::live) mod fake {
             "/bubbledoc" => "/bubble",
             // Only the listener reads it, never a look.
             "/late" => "/nowhere",
+            _ if places()[120..190].contains(&path) => "/button",
+            _ if places()[190..].contains(&path) => "/b0",
             _ => "/window",
         }
     }
@@ -660,7 +680,7 @@ pub(in crate::live) mod fake {
                 "/bubbledoc",
                 "/late",
             ];
-            for path in paths.into_iter().chain((0..120).map(more)) {
+            for path in paths.iter().chain(places()).copied() {
                 app = app
                     .serve_at(path, Access(page.clone(), path))
                     .unwrap()
@@ -673,7 +693,7 @@ pub(in crate::live) mod fake {
                 app = app.serve_at(path, Document(url.clone(), path)).unwrap();
             }
             let texts = ["/field", "/entry", "/button", "/text", "/text2"];
-            for path in texts.into_iter().chain((0..120).map(more)) {
+            for path in texts.iter().chain(places()).copied() {
                 app = app
                     .serve_at(path, Text(Access(page.clone(), path)))
                     .unwrap();

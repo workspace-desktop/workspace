@@ -62,6 +62,8 @@ pub(super) struct Yes {
     controls: Vec<String>,
     /// Core could read no name for any of them.
     nameless: bool,
+    /// The place was in a menu.
+    pub(super) menu: bool,
 }
 
 /// What Core thinks of a step that Voice wants to take.
@@ -603,12 +605,15 @@ impl Session {
     fn view(&self, core: &TheCore, p: &Picture, step: &Step, words: bool) -> View {
         let sites = &core.live.sites;
         let ask = words || core.live.settings.strict;
+        let points = steps::reads(step).0;
+        let menu = points.iter().any(|at| in_menu(core, p, *at));
         let question = |question: String| {
             View::Ask(Yes {
                 question,
                 window: String::new(),
                 controls: vec![],
                 nameless: false,
+                menu,
             })
         };
         let link = match step {
@@ -649,7 +654,6 @@ impl Session {
         }
         // A menu can hang out over another window or none. No picture shows
         // it, so Voice can't mean it.
-        let points = steps::reads(step).0;
         let lands = |at: &Point| hands::lands(core, p, *at).map(|(window, _)| window);
         if p.output.is_some()
             && points
@@ -698,10 +702,7 @@ impl Session {
         let web = sites.web(&w.app);
         let (places, focus) = steps::reads(step);
         let page = self.found.as_ref();
-        if !game
-            && page.is_some_and(|p| p.spots.iter().any(Option::is_some))
-            && places.iter().any(|at| in_menu(core, p, *at))
-        {
+        if !game && page.is_some_and(|p| p.spots.iter().any(Option::is_some)) && menu {
             // It opened over the place that Core has just read.
             return View::Stale;
         }
@@ -755,20 +756,22 @@ impl Session {
                     },
                     window,
                     controls: spots().chain(focus).map(|s| s.path.clone()).collect(),
+                    menu,
                 })
             }
         }
     }
 
     /// A menu is now over the place that this step presses, or another window
-    /// has it. After a yes, a menu of the same window is fine.
+    /// has it. After a yes to a place in a menu of the same window, that is
+    /// fine.
     pub(super) fn covered(
         &self,
         core: &TheCore,
         task: TaskId,
         frame: u64,
         step: &Step,
-        approved: bool,
+        menu: bool,
     ) -> bool {
         let Ok(p) = self.picture(task, frame) else {
             return false;
@@ -777,9 +780,9 @@ impl Session {
         let points = steps::reads(step).0;
         p.output.is_some()
             && points.iter().zip(windows).any(|(at, w)| {
-                hands::lands(core, p, *at).is_some_and(|(id, menu)| {
+                hands::lands(core, p, *at).is_some_and(|(id, popup)| {
                     // The menu of a game belongs to it.
-                    w.is_none_or(|w| w.window != id || menu && !approved && !sites::game(&w.app))
+                    w.is_none_or(|w| w.window != id || popup && !menu && !sites::game(&w.app))
                 })
             })
     }
@@ -913,11 +916,11 @@ impl Session {
                 self.field = field.map(|s| (window, s.path.clone()));
                 self.searched = None;
             }
-            Step::Type { text, .. } => {
+            Step::Type { .. } => {
                 self.searched = page
                     .focus
                     .as_ref()
-                    .filter(|_| steps::searches(text))
+                    .filter(|_| steps::types_search(step))
                     .map(|f| (window, f.path.clone()));
             }
             Step::Press { .. } | Step::Hold { .. } | Step::Drag { .. } => self.searched = None,

@@ -34,22 +34,25 @@ pub(super) struct Where<'a> {
     pub away: bool,
 }
 
-fn quoted(label: &str) -> String {
-    let words: Vec<_> = label.split_whitespace().collect();
-    let cut: String = words.join(" ").chars().take(120).collect();
+/// On one line, and with a mark where something is missing.
+fn short(text: &str, most: usize) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let words = words.join(" ");
+    let mut cut: String = words.chars().take(most).collect();
+    if cut.len() < words.len() {
+        cut.push('…');
+    }
     format!("{cut:?}")
+}
+
+fn quoted(label: &str) -> String {
+    short(label, 120)
 }
 
 /// What Voice wrote, on one line. It stands beside the question of Core and
 /// is no part of it.
 pub(super) fn said(words: &str) -> String {
-    let words: Vec<_> = words.split_whitespace().collect();
-    let words = words.join(" ");
-    let mut cut: String = words.chars().take(240).collect();
-    if cut.len() < words.len() {
-        cut.push('…');
-    }
-    format!("Voice says: {cut:?}")
+    format!("Voice says: {}", short(words, 240))
 }
 
 fn does(weight: Option<Weight>) -> &'static str {
@@ -68,12 +71,12 @@ impl Spot {
     /// A button such as "Next". What the page is about is only known from the
     /// parts that Voice asked for, so it always needs a question.
     pub(super) fn goes_on(&self) -> bool {
-        !self.opens() && self.names().any(|n| harmless::goes_on(&n))
+        !self.opens() && (self.next || harmless::goes_on(&self.name))
     }
 
     fn weight(&self) -> Option<Weight> {
         let text = !self.pressable() || self.opens();
-        self.names().find_map(|n| harmless::weighs(&n, text))
+        harmless::weighs(&self.name, text).or(self.inside)
     }
 
     /// A left click on it only looks around.
@@ -84,19 +87,24 @@ impl Spot {
         if self.entry() {
             return true;
         }
-        let (label, shown) = (self.label(), self.shown());
+        // Around plain words, anything can wait for the click.
+        if !self.pressable() {
+            return false;
+        }
+        let label = self.label();
         let readable = label.chars().any(char::is_alphanumeric);
         let looks = |s: &str| s.is_empty() || harmless::harmless(s);
-        readable && (self.opens() || looks(&label) && looks(&shown))
+        readable && (self.opens() || looks(&label) && looks(&self.shown))
     }
 
     /// Its name, and the words that show if they are others.
     fn called(&self) -> String {
-        let (name, shown) = (self.label(), self.shown());
-        if shown.is_empty() || harmless::plain(&name).contains(&harmless::plain(&shown)) {
+        let name = self.label();
+        let shown = harmless::plain(&self.shown);
+        if shown.is_empty() || harmless::plain(&name) == shown {
             return quoted(&name);
         }
-        format!("{}, which shows {}", quoted(&name), quoted(&shown))
+        format!("{}, which shows {}", quoted(&name), quoted(&self.shown))
     }
 }
 
@@ -132,9 +140,19 @@ fn enter(key: &str) -> bool {
 }
 
 /// Words that a browser searches for. Anything else can be an address.
-pub(super) fn searches(text: &str) -> bool {
+fn searches(text: &str) -> bool {
     let text = text.trim();
-    !text.contains([':', '/', '\\']) && (text.contains(' ') || !text.contains('.'))
+    // Browsers read each of these as a dot in an address.
+    let dots = ['.', '。', '．', '｡'];
+    !text.contains([':', '/', '\\'])
+        && !text.eq_ignore_ascii_case("localhost")
+        && (text.contains(' ') || !text.contains(dots))
+}
+
+/// It leaves nothing in an address bar but words to search for. Next to what
+/// stood there, the same words can make another address.
+pub(super) fn types_search(step: &Step) -> bool {
+    matches!(step, Step::Type { text, replace: true } if searches(text))
 }
 
 fn walks(key: &str) -> bool {
@@ -259,7 +277,7 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
             }
             (around || search, question)
         }
-        Step::Type { text, .. } => {
+        Step::Type { text, replace } => {
             let name = focus.map(|f| harmless::plain(&f.name)).unwrap_or_default();
             if w.mail || focus.is_some_and(secret) {
                 return Refuse;
@@ -267,8 +285,12 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
             let safe = focus.is_some_and(Spot::one_line)
                 && !text.chars().any(char::is_control)
                 && harmless::field(&name, false)
-                && (!harmless::address_bar(&name) || w.private || searches(text));
-            (safe, format!("Type this?{}\n\n{text:?}", gets(focus)))
+                && (!harmless::address_bar(&name) || w.private || types_search(step));
+            let how = match replace {
+                true => "Replace all the text there with this?",
+                false => "Type this?",
+            };
+            (safe, format!("{how}{}\n\n{text:?}", gets(focus)))
         }
         Step::Hold {
             keys, buttons, ms, ..
