@@ -134,6 +134,8 @@ pub(super) struct Desk {
     pub pid: u32,
     pub windows: Option<Vec<Shown>>,
     pub caught: bool,
+    /// The user left, and the worker's queue had no room to say so.
+    pub left: bool,
 }
 
 impl Desk {
@@ -178,6 +180,9 @@ impl Manager {
         if slot.user.is_some() {
             return Err("Busy");
         }
+        if Self::owes_give(&mut slot, id) {
+            return Err("Busy");
+        }
         Self::act(&mut slot, id, &Act::Take(keys))?;
         slot.user = Some(id.to_owned());
         if let Some(run) = slot.runs.get_mut(id) {
@@ -193,9 +198,26 @@ impl Manager {
     }
 
     pub(super) fn end_user(slot: &mut Slot) {
-        if let Some(id) = slot.user.take() {
-            let _ = Self::act(slot, &id, &Act::Give);
+        let Some(id) = slot.user.take() else { return };
+        if let Some(run) = slot.runs.get_mut(&id) {
+            run.desk.left = true;
         }
+        if Self::owes_give(slot, &id) {
+            // The run's own thread asks again until it fits.
+            Self::wake_all(slot);
+        }
+    }
+
+    /// True while a `Give` still waits for room in the worker's queue.
+    pub(super) fn owes_give(slot: &mut Slot, id: &str) -> bool {
+        if !slot.runs.get(id).is_some_and(|r| r.desk.left) {
+            return false;
+        }
+        let owes = Self::act(slot, id, &Act::Give) == Err("Busy");
+        if let Some(run) = slot.runs.get_mut(id) {
+            run.desk.left = owes;
+        }
+        owes
     }
 
     /// The run the user works in from Watch.

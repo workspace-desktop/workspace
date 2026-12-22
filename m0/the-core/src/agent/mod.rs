@@ -1066,7 +1066,6 @@ impl Manager {
         let mut child = None;
         let mut dir = None;
         let mut launched = false;
-        let mut frozen = false;
         // An interrupted exchange can leave the target mapped until the child exits.
         let mut capture = None;
         let _result = (|| -> io::Result<()> {
@@ -1138,9 +1137,14 @@ impl Manager {
             let mut paused = false;
             // A scope can appear just after the freeze. Try a few more times.
             let mut tries = 0;
+            // A freeze worked during this lock.
+            let mut frozen = false;
+            // A freeze worked, and no thaw since.
+            let mut asleep = false;
             loop {
-                let (epoch, held, busy, desired) = {
+                let (epoch, held, busy, desired, left) = {
                     let mut slot = self.slot.lock().unwrap();
+                    let left = Self::owes_give(&mut slot, &id);
                     let run = slot.runs.get_mut(&id).unwrap();
                     if !run.phase.active() {
                         break;
@@ -1157,11 +1161,12 @@ impl Manager {
                         } else {
                             fps(slot.config)
                         },
+                        left,
                     )
                 };
                 // What the user has on the desktop goes on.
                 let hold = held && !busy;
-                if !hold && tries > 0 {
+                if !hold && (tries > 0 || asleep) {
                     // Wake the apps before the screen asks them for frames. A
                     // freeze that failed may still have taken effect.
                     let woken =
@@ -1169,11 +1174,11 @@ impl Manager {
                     if let Err(error) = &woken {
                         tracing::warn!(%error, "Could not wake the apps of an agent run");
                     }
-                    // Frozen apps need it, so ask again in a second.
-                    if woken.is_ok() || !frozen {
-                        tries = 0;
-                        frozen = false;
-                    }
+                    // Frozen apps need it, so ask again in a second. They may
+                    // be awake all the same, so the next lock freezes again.
+                    asleep &= woken.is_err();
+                    tries = 0;
+                    frozen = false;
                 }
                 if paused != (hold || epoch % 2 == 1 && !busy) {
                     paused = !paused;
@@ -1190,7 +1195,7 @@ impl Manager {
                 if hold && launched && !frozen && tries < 5 {
                     tries += 1;
                     match systemd::freeze(&app_slice(&id)) {
-                        Ok(()) => frozen = true,
+                        Ok(()) => (frozen, asleep) = (true, true),
                         Err(error) => {
                             tracing::debug!(%error, "Could not freeze the apps of an agent run")
                         }
@@ -1292,9 +1297,9 @@ impl Manager {
                 let retry = if hold {
                     launched && !frozen && tries < 5
                 } else {
-                    frozen
+                    asleep
                 };
-                let wait = retry.then_some(Timespec {
+                let wait = (retry || left).then_some(Timespec {
                     tv_sec: 1,
                     tv_nsec: 0,
                 });

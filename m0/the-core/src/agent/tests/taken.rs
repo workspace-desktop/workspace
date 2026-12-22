@@ -529,6 +529,20 @@ fn inside() {
     let revision = list(&manager, &id);
     typed(&manager, &id, &revision[0]).unwrap();
 
+    // The run's thread sends a `Give` that had no room before.
+    manager.take(&id, keys()).unwrap();
+    {
+        let mut slot = manager.slot.lock().unwrap();
+        slot.user = None;
+        slot.runs.get_mut(&id).unwrap().desk.left = true;
+        Manager::wake_all(&mut slot);
+    }
+    desk.until(&mut client, "the agent to go on", |_, _| {
+        !manager.slot.lock().unwrap().runs[&id].desk.left
+    });
+    let revision = list(&manager, &id);
+    typed(&manager, &id, &revision[0]).unwrap();
+
     // The user takes control while a picture is on its way to the agent.
     let taken = |_| {
         manager.take(&id, keys()).unwrap();
@@ -603,6 +617,23 @@ fn a_slow_worker_still_hears_that_the_user_left() {
     };
     let heard = hear();
     assert_eq!(heard[heard.len() - 3..], [key(true), key(false), Act::Give]);
+
+    // Keys can fill the queue as well. Then `Give` waits until it has room.
+    manager.take("one", Keys::default()).unwrap();
+    while manager.user_act(&key(true)) {}
+    manager.give();
+    assert_eq!(manager.taken(), None);
+    assert_eq!(manager.take("one", Keys::default()), Err("Busy"));
+    assert!(!hear().contains(&Act::Give));
+    manager.take("one", Keys::default()).unwrap();
+    assert_eq!(hear(), [Act::Give, Act::Take(Keys::default())]);
+    manager.give();
+    assert_eq!(hear(), [Act::Give]);
+    assert!(!Manager::owes_give(
+        &mut manager.slot.lock().unwrap(),
+        "one"
+    ));
+    assert!(hear().is_empty());
 
     // Stop never ends a run with a window on the desktop because its queue is full.
     let mut slot = manager.slot.lock().unwrap();

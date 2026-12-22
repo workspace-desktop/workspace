@@ -472,6 +472,31 @@ fn lock_freezes_runs() {
         format!("thaw {slice}")
     );
     assert!(!call(&manager, "screenshot", &id, "").unwrap().is_empty());
+    // They can be awake although systemd reported an error. The next lock
+    // freezes them again.
+    manager.set_lock(true);
+    assert_eq!(
+        calls.recv_timeout(DEADLINE).unwrap(),
+        format!("freeze {slice}")
+    );
+    STUCK.store(1000, std::sync::atomic::Ordering::Relaxed);
+    manager.set_lock(false);
+    let end = Instant::now() + DEADLINE;
+    while STUCK.load(std::sync::atomic::Ordering::Relaxed) > 998 {
+        assert!(Instant::now() < end, "nobody woke them");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    manager.set_lock(true);
+    assert_eq!(
+        calls.recv_timeout(DEADLINE).unwrap(),
+        format!("freeze {slice}")
+    );
+    STUCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    manager.set_lock(false);
+    assert_eq!(
+        calls.recv_timeout(DEADLINE).unwrap(),
+        format!("thaw {slice}")
+    );
     // Closing a frozen run wakes its apps, or they could not end.
     manager.set_lock(true);
     assert_eq!(
