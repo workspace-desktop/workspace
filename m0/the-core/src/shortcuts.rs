@@ -619,12 +619,25 @@ impl TheCore {
         }
     }
 
+    /// Whether the shell reads the keys itself. These views leave the keyboard
+    /// focus with the window that had it.
+    fn shell_reads_keys(&self) -> bool {
+        self.overview_showing()
+            || self.switcher.is_open()
+            || self.rio_interaction_active()
+            || self.snap.assist.is_some()
+    }
+
     pub(crate) fn inhibitor_allowed(&self, inhibitor: &KeyboardShortcutsInhibitor) -> bool {
-        self.revoked_shortcuts.is_none()
-            || inhibitor
+        !self.shell_reads_keys() && !self.inhibitor_revoked(inhibitor)
+    }
+
+    fn inhibitor_revoked(&self, inhibitor: &KeyboardShortcutsInhibitor) -> bool {
+        self.revoked_shortcuts.is_some()
+            && inhibitor
                 .wl_surface()
                 .client()
-                .is_some_and(|c| self.client_can_inhibit(&c.id()))
+                .is_none_or(|c| !self.client_can_inhibit(&c.id()))
     }
 
     fn client_can_inhibit(&self, id: &ClientId) -> bool {
@@ -644,10 +657,14 @@ impl KeyboardShortcutsInhibitHandler for TheCore {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        if !self.inhibitor_allowed(&inhibitor) {
+        if self.inhibitor_revoked(&inhibitor) {
             return;
         }
         inhibitor.activate();
+        // An open view of the shell keeps its keys, so an app cannot close it.
+        if self.shell_reads_keys() {
+            return;
+        }
         if self
             .seat
             .get_keyboard()
@@ -657,7 +674,6 @@ impl KeyboardShortcutsInhibitHandler for TheCore {
         {
             self.pending_super_overview = false;
             self.last_super_tap = None;
-            self.cancel_switcher();
         }
     }
 }

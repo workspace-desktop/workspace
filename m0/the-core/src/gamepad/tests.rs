@@ -8,6 +8,14 @@ use std::time::Instant;
 use serde_json::Value;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as InhibitManager,
+    zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 as Inhibitor,
+};
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
+};
 use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_surface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
 };
@@ -141,6 +149,13 @@ struct App {
     comp: Option<WlCompositor>,
     shell: Option<XdgWmBase>,
     shm: Option<wl_shm::WlShm>,
+    seat: Option<WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    inhibit: Option<InhibitManager>,
+    constraints: Option<ZwpPointerConstraintsV1>,
+    surface: Option<WlSurface>,
+    /// How often its keyboard focus was taken away.
+    left: usize,
     keys: Vec<(u32, bool)>,
     buttons: Vec<(u32, bool)>,
 }
@@ -167,8 +182,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             "wl_seat" => {
                 let seat: WlSeat = r.bind(name, 5, q, ());
                 seat.get_keyboard(q, ());
-                seat.get_pointer(q, ());
+                a.pointer = Some(seat.get_pointer(q, ()));
+                a.seat = Some(seat);
             }
+            "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                a.inhibit = Some(r.bind(name, 1, q, ()));
+            }
+            "zwp_pointer_constraints_v1" => a.constraints = Some(r.bind(name, 1, q, ())),
             _ => {}
         }
     }
@@ -196,9 +216,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key { key, state, .. } = e {
-            let down = state == WEnum::Value(wl_keyboard::KeyState::Pressed);
-            a.keys.push((key, down));
+        match e {
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let down = state == WEnum::Value(wl_keyboard::KeyState::Pressed);
+                a.keys.push((key, down));
+            }
+            wl_keyboard::Event::Leave { .. } => a.left += 1,
+            _ => {}
         }
     }
 }
@@ -225,6 +249,10 @@ wayland_client::delegate_noop!(App: ignore WlBuffer);
 wayland_client::delegate_noop!(App: ignore XdgWmBase);
 wayland_client::delegate_noop!(App: ignore XdgToplevel);
 wayland_client::delegate_noop!(App: ignore WlSeat);
+wayland_client::delegate_noop!(App: ignore InhibitManager);
+wayland_client::delegate_noop!(App: ignore Inhibitor);
+wayland_client::delegate_noop!(App: ignore ZwpPointerConstraintsV1);
+wayland_client::delegate_noop!(App: ignore ZwpLockedPointerV1);
 
 struct World {
     events: EventLoop<'static, CalloopData>,
@@ -313,7 +341,28 @@ impl World {
         surface.commit();
         self.pump();
         assert!(self.core().focused_window().is_some());
+        self.app.surface = Some(surface);
         top
+    }
+
+    /// The app asks for all shortcuts, as a remote desktop or a game does.
+    fn inhibit(&mut self) -> Inhibitor {
+        let (app, q) = (&self.app, self.queue.handle());
+        let (surface, seat) = (app.surface.as_ref().unwrap(), app.seat.as_ref().unwrap());
+        let manager = app.inhibit.as_ref().unwrap();
+        let inhibitor = manager.inhibit_shortcuts(surface, seat, &q, ());
+        self.pump();
+        inhibitor
+    }
+
+    /// Whether the keys go to the app before any shortcut.
+    fn app_has_shortcuts(&mut self) -> bool {
+        use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+        let core = self.core();
+        let focus = core.seat.get_keyboard().unwrap().current_focus().unwrap();
+        core.seat
+            .keyboard_shortcuts_inhibitor_for_surface(&focus)
+            .is_some_and(|i| i.is_active() && core.inhibitor_allowed(&i))
     }
 
     fn core(&mut self) -> &mut TheCore {
@@ -437,6 +486,72 @@ fn the_d_pad_picks_a_window_in_the_overview() {
     w.core().overview.search.push('f');
     w.core().overview_search_changed();
     assert_eq!(w.core().overview_match_windows(), [first]);
+}
+
+#[test]
+fn an_app_with_all_shortcuts_does_not_get_the_keys_of_the_shell() {
+    const RIGHT: u16 = 0x223;
+    let (mut w, _top) = World::new("inhibit", "org.example.App");
+    let cfg = json!({ "buttons": { "b": "key:Super+Escape", "rb": "key:Alt+Tab" } });
+    configure(w.core(), true, cfg);
+
+    // It asks while the window switcher is open, which stays.
+    w.pad.key(BUMPER, true);
+    w.pump();
+    assert!(w.core().switcher.is_open());
+    let first = w.inhibit();
+    assert!(w.core().switcher.is_open());
+    w.pad.key(BUMPER, false);
+    w.pump();
+    assert!(!w.core().switcher.is_open());
+    w.app.keys.clear();
+    w.tap(BUMPER);
+    assert!(w.app.keys.contains(&(15, true)), "from then on it has them");
+    assert!(w.app_has_shortcuts() && !w.core().switcher.is_open());
+
+    // Not in the overview, which leaves the focus with the window.
+    w.tap(STEAM);
+    assert!(w.core().overview_showing() && !w.app_has_shortcuts());
+    w.app.keys.clear();
+    w.tap(RIGHT);
+    assert_eq!(w.core().overview_match_windows().len(), 1);
+    w.tap(ENTER);
+    assert!(!w.core().overview_showing());
+    assert_eq!(w.app.keys, []);
+    assert!(w.app_has_shortcuts());
+
+    // The user takes them back. That the overview ends the app's pointer lock,
+    // and tells it so with a short loss of focus, does not give them away again.
+    let window = w.core().focused_window().unwrap();
+    let at = w.core().space.element_location(&window).unwrap().to_f64();
+    let here = w.pointer();
+    let id = w.core().gamepads.pads[0].id.clone();
+    let go = Out::Motion(at.x + 200.0 - here.0, at.y + 200.0 - here.1);
+    w.core().gamepad_do(&id, &[go], now_usec());
+    let q = w.queue.handle();
+    let (surface, pointer) = (w.app.surface.clone().unwrap(), w.app.pointer.clone());
+    let constraints = w.app.constraints.clone().unwrap();
+    constraints.lock_pointer(
+        &surface,
+        &pointer.unwrap(),
+        None,
+        Lifetime::Persistent,
+        &q,
+        (),
+    );
+    w.pump();
+    let surface = window.toplevel().unwrap().wl_surface().clone();
+    assert!(w.core().constraint_lock_holds(Some(&surface)));
+    w.tap(EAST);
+    assert!(!w.app_has_shortcuts());
+    let left = w.app.left;
+    w.tap(STEAM);
+    assert!(!w.core().constraint_lock_holds(Some(&surface)));
+    assert!(w.app.left > left);
+    first.destroy();
+    let _second = w.inhibit();
+    w.tap(STEAM);
+    assert!(!w.core().overview_showing() && !w.app_has_shortcuts());
 }
 
 #[test]
@@ -873,6 +988,12 @@ fn unplugging_lets_go_and_steam_taking_over_is_not_unplugging() {
     let (events, data) = (&mut w.events, &mut w.data);
     wait(events, data, Status::Ready);
 
+    // An adapter with two controllers.
+    let pad = &w.core().gamepads.pads[0];
+    let (mut two, stream) = (pad.found.clone(), pad.stream.clone());
+    (two.syspath, two.node) = ("/sys/pad/event13".into(), "/dev/input/event13".into());
+    w.core().gamepad_found(two, stream);
+    assert_eq!(w.core().gamepads.pads.len(), 2);
     w.core().gamepad_removed(&hid);
     assert!(w.core().gamepads.pads.is_empty());
     assert_eq!(w.core().shared.gamepads_json(), r#"{"pads":[]}"#);

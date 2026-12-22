@@ -321,14 +321,17 @@ impl TheCore {
 
     /// `path` left sysfs: a gamepad's node, or the whole HID device behind it.
     fn gamepad_removed(&mut self, path: &Path) {
-        let Some(i) = self
-            .gamepads
-            .pads
-            .iter()
-            .position(|p| p.found.syspath == path || p.found.hid.as_deref() == Some(path))
-        else {
-            return;
-        };
+        // An adapter can have several controllers on one HID device.
+        let gone = |p: &Pad| p.found.syspath == path || p.found.hid.as_deref() == Some(path);
+        for i in (0..self.gamepads.pads.len()).rev() {
+            if gone(&self.gamepads.pads[i]) {
+                self.gamepad_gone(i, path);
+            }
+        }
+        self.publish_gamepads();
+    }
+
+    fn gamepad_gone(&mut self, i: usize, path: &Path) {
         self.gamepad_close(i);
         self.gamepad_unwatch(i);
         let pad = &mut self.gamepads.pads[i];
@@ -343,7 +346,6 @@ impl TheCore {
             pad.status = Status::Taken;
             pad.by.clear();
         }
-        self.publish_gamepads();
     }
 
     /// Watch or leave every controller as the switch and the seat say.
