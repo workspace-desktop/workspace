@@ -586,6 +586,11 @@ pub fn costs(page: &str) -> bool {
     })
 }
 
+/// Whether a button with this label can end an order: place it, or call it off.
+pub fn goes_on(label: &str) -> bool {
+    matches!(plain(label).as_str(), "next" | "cancel" | "abbrechen")
+}
+
 /// The page tells the reader to press this, or says what else it does.
 pub fn mentioned(label: &str, page: &str) -> bool {
     let label: Vec<_> = label.split(' ').collect();
