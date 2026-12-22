@@ -20,7 +20,6 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::Window;
 use smithay::input::pointer::{Focus, GrabStartData};
 use smithay::reexports::calloop;
-use smithay::reexports::rustix::process::{pidfd_open, Pid, PidfdFlags};
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, SERIAL_COUNTER};
@@ -207,7 +206,7 @@ impl TheCore {
             })
             .count();
         (win.pid != 0).then_some(Picked {
-            owner: owner(&window, win.pid),
+            owner: owner(&window),
             toplevel: window.toplevel()?.clone(),
             agent: crate::agent_desk::origin(&window).is_some(),
             win,
@@ -278,7 +277,7 @@ impl TheCore {
                     // The windows of an AI workspace share the connection of its screen.
                     && crate::agent_desk::origin(w).is_none()
                     // A later process can have the number of the one that connected.
-                    && owner(w, pid).is_some_and(|fd| pidfd_alive(&fd))
+                    && owner(w).is_some_and(|fd| pidfd_alive(&fd))
             })
             .filter_map(|w| w.toplevel()?.wl_surface().client().map(|c| c.id()))
             .collect();
@@ -298,24 +297,17 @@ impl TheCore {
     }
 }
 
-/// A hold on process `pid`, which opened the connection of `window`. It never
-/// changes over to a later process that gets the same number.
-fn owner(window: &Window, pid: u32) -> Option<OwnedFd> {
+/// A hold on the process that opened the connection of `window`. It never changes
+/// over to a later process that gets the same number. Linux before 6.5 cannot say
+/// who connected, so force close refuses there.
+fn owner(window: &Window) -> Option<OwnedFd> {
     // The window of an agent's app comes over the connection of its screen.
     if let Some(origin) = crate::agent_desk::origin(window) {
         return origin.process.as_ref()?.try_clone().ok();
     }
     let client = window.toplevel()?.wl_surface().client()?;
-    let peer = client.get_data::<crate::state::ClientState>();
-    if let Some(peer) = peer.and_then(|c| c.wayland_peer.as_ref()) {
-        let held = peer.pin();
-        // Only Linux before 6.5 does not know who connected.
-        let old = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);
-        if held.is_some() || !old {
-            return held;
-        }
-    }
-    pidfd_open(Pid::from_raw(pid.try_into().ok()?)?, PidfdFlags::empty()).ok()
+    let peer = client.get_data::<crate::state::ClientState>()?;
+    peer.wayland_peer.as_ref()?.pin()
 }
 
 fn describe(target: Option<Target>) -> Found {

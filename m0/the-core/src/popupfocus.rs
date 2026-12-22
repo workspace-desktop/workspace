@@ -274,8 +274,7 @@ impl TheCore {
                 },
             };
             if matches!(before, Before::Gone) {
-                // Space::elements() is double-ended, so next_back() reads the
-                // topmost window in O(1) without scanning the full window list.
+                // From the top. It is nearly always the first one.
                 let top = self
                     .space
                     .elements()

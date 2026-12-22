@@ -113,8 +113,14 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
     state.workspace_policy = policy;
     state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
     let (server, client) = UnixStream::pair().unwrap();
+    // An old kernel does not say who connected.
+    let known = start != "force close, unknown";
+    let peer = ClientState {
+        wayland_peer: known.then(|| crate::live::controls::PeerSocket::new(&server)),
+        ..ClientState::default()
+    };
     display_handle
-        .insert_client(server, Arc::new(ClientState::default()))
+        .insert_client(server, Arc::new(peer))
         .unwrap();
     let mut data = crate::CalloopData {
         state,
@@ -276,7 +282,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         assert_eq!((now.rect, now.resized), (cell, true));
         return;
     }
-    if start == "force close" {
+    if start.starts_with("force close") {
         // A window whose process cannot end goes away, a minimised one too.
         let pin = |pid| pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
         let me = std::process::id();
@@ -297,7 +303,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         surface.commit();
         conn.flush().unwrap();
         events.dispatch(Duration::ZERO, &mut data).unwrap();
-        assert!(!window.alive());
+        assert_eq!(window.alive(), !known);
         return;
     }
     if start == "snap returns" {
@@ -906,7 +912,9 @@ fn a_snap_fits_a_screen_that_shrank_behind_fullscreen() {
 fn a_force_close_drops_minimised_windows() {
     let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
     pixels.set_len(800 * 1280 * 4).unwrap();
-    round_trip("chill", "force close", WorkspacePolicy::Dynamic, &pixels);
+    for start in ["force close", "force close, unknown"] {
+        round_trip("chill", start, WorkspacePolicy::Dynamic, &pixels);
+    }
 }
 
 #[test]
