@@ -58,19 +58,26 @@ pub(super) fn shown() -> Option<Vec<Named>> {
     with(named)
 }
 
-/// The process behind the X11 window that shows `title` and has the class
-/// `class`. None if there is no such window, or if it could be more than one app.
-/// The class alone is not enough: the window can be gone by now, and another
-/// one with its class still there. `open` is how many windows looked the same
-/// when the user picked one. With fewer than that here, the picked one may be the
-/// one that went.
-pub(super) fn owner_of(found: &[Named], title: &str, class: &str, open: usize) -> Option<u32> {
-    let found: Vec<_> = found
-        .iter()
-        .filter(|w| w.title == title && w.is(class))
-        .collect();
+/// Who has the X11 windows of one class.
+#[derive(Debug, PartialEq)]
+pub(super) enum Owner {
+    One(u32),
+    Several,
+}
+
+/// The process behind the X11 windows of the class `class`. The bridge does not say
+/// which of them a Wayland window is. Their titles do not tell either, those can
+/// change during the lookup. So all of them have to belong to one process.
+/// `open` is how many windows of the class there were when the user picked one. With
+/// fewer than that here, the picked one may be the one that went.
+pub(super) fn owner_of(found: &[Named], class: &str, open: usize) -> Option<Owner> {
+    let found: Vec<_> = found.iter().filter(|w| w.is(class)).collect();
     let pid = found.first()?.pid;
-    (found.len() >= open && found.iter().all(|w| w.pid == pid)).then_some(pid)
+    if found.len() < open {
+        return None;
+    }
+    let one = found.iter().all(|w| w.pid == pid);
+    Some(if one { Owner::One(pid) } else { Owner::Several })
 }
 
 /// Cut the connection of the X11 app `pid`, for one that a signal cannot end
@@ -89,7 +96,6 @@ pub(super) fn disconnect(pid: u32, app: &OwnedFd) {
 pub(super) struct Named {
     id: Window,
     pub pid: u32,
-    title: String,
     class: Vec<String>,
 }
 
@@ -105,21 +111,14 @@ fn named(conn: &RustConnection) -> Option<Vec<Named>> {
     if ids.len() > 1024 {
         return None;
     }
-    let net_name = conn
-        .intern_atom(false, b"_NET_WM_NAME")
-        .ok()?
-        .reply()
-        .ok()?
-        .atom;
-    let text = |id, name: Atom| {
+    let class = |id| {
         let reply = conn
-            .get_property(false, id, name, AtomEnum::ANY, 0, 1024)
+            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, 1024)
             .ok()?
             .reply()
             .ok()?;
-        // Some apps count the zero at the end as text. The bridge does not.
         let text = String::from_utf8_lossy(&reply.value);
-        Some(text.trim_end_matches('\0').to_owned()).filter(|s| !s.is_empty())
+        Some(text.split('\0').map(str::to_owned).collect())
     };
     let mask = res::ClientIdMask::LOCAL_CLIENT_PID;
     Some(
@@ -143,14 +142,7 @@ fn named(conn: &RustConnection) -> Option<Vec<Named>> {
                 Some(Named {
                     id,
                     pid,
-                    title: text(id, net_name)
-                        .or_else(|| text(id, AtomEnum::WM_NAME.into()))
-                        .unwrap_or_default(),
-                    class: text(id, AtomEnum::WM_CLASS.into())
-                        .unwrap_or_default()
-                        .split('\0')
-                        .map(str::to_owned)
-                        .collect(),
+                    class: class(id).unwrap_or_default(),
                 })
             })
             .collect(),
@@ -226,28 +218,24 @@ fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Opt
 }
 
 #[test]
-fn only_the_window_with_that_title_has_the_owner() {
-    let window = |pid, title: &str, class: &str| Named {
-        id: pid,
+fn a_class_has_an_owner_only_if_one_app_uses_it() {
+    let window = |id, pid, class: &str| Named {
+        id,
         pid,
-        title: title.into(),
-        class: vec!["instance".into(), class.into()],
+        class: vec!["instance".into(), class.into(), String::new()],
     };
     let all = [
-        window(1, "One", "game"),
-        window(2, "Two", "game"),
-        window(3, "Same", "game"),
-        window(4, "Same", "game"),
-        window(5, "Mine", "editor"),
-        window(5, "Mine", "editor"),
+        window(1, 1, "game"),
+        window(2, 2, "game"),
+        window(3, 5, "editor"),
+        window(4, 5, "editor"),
     ];
-    assert_eq!(owner_of(&all, "One", "game", 1), Some(1));
-    assert_eq!(owner_of(&all, "Mine", "editor", 2), Some(5));
-    assert_eq!(owner_of(&all, "Same", "game", 2), None, "two apps");
-    // Its window went, and the other one stays.
-    assert_eq!(owner_of(&all[1..2], "One", "game", 1), None);
-    assert_eq!(owner_of(&all[3..4], "Same", "game", 2), None);
-    assert_eq!(owner_of(&all, "One", "", 1), None);
+    assert_eq!(owner_of(&all, "editor", 2), Some(Owner::One(5)));
+    assert_eq!(owner_of(&all, "game", 2), Some(Owner::Several));
+    // The picked window went, and the one of the other app stays.
+    assert_eq!(owner_of(&all[1..2], "game", 2), None);
+    assert_eq!(owner_of(&all, "gone", 1), None);
+    assert_eq!(owner_of(&all, "", 1), None);
 }
 
 #[test]

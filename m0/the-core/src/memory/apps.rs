@@ -524,6 +524,16 @@ fn fixture(kind: Kind, windows: &HashMap<u32, String>) -> Vec<App> {
     apps
 }
 
+/// What to call the app of a window. `program` is for one without an app id.
+fn app_name(app_id: &str, program: &str) -> String {
+    let short = app_id.rsplit('.').next().unwrap_or("");
+    label(
+        &crate::appsearch::lookup_window_app(app_id)
+            .map(|a| a.name)
+            .unwrap_or_else(|| if short.is_empty() { program } else { short }.into()),
+    )
+}
+
 /// The app one window belongs to, for the force close mode.
 ///
 /// [`grouped`] counts what uses memory together, such as a terminal and all that
@@ -547,8 +557,8 @@ pub(crate) struct Target {
 impl Target {
     /// Find the app of `win`. Reads every process once, so not for the main
     /// thread. `owner` holds the process that opened the window's connection, and
-    /// `same` counts the windows of that connection with the title and the app id
-    /// of `win`, itself included.
+    /// `same` counts the windows of that connection with the app id of `win`, itself
+    /// included.
     pub fn of(
         win: &crate::bus::WinRecord,
         open: &[crate::bus::WinRecord],
@@ -571,12 +581,18 @@ impl Target {
             owners.extend(shown.iter().flatten().map(|w| w.pid));
             owners.retain(|pid| !bridged(*pid));
             if bridged(win.pid) {
-                Some(super::x11::owner_of(
-                    &shown?,
-                    &win.title,
-                    &win.app_id,
-                    same,
-                )?)
+                match super::x11::owner_of(&shown?, &win.app_id, same)? {
+                    super::x11::Owner::One(pid) => Some(pid),
+                    super::x11::Owner::Several => {
+                        return Some(Self {
+                            name: app_name(&win.app_id, ""),
+                            reason: "It is open more than once. Close the others first",
+                            note: "",
+                            members: Vec::new(),
+                            x11: None,
+                        })
+                    }
+                }
             } else {
                 None
             }
@@ -595,14 +611,8 @@ impl Target {
         owners: &HashSet<u32>,
     ) -> Option<Self> {
         let (p, _) = all.get(&owner)?;
-        let short = app_id.rsplit('.').next().unwrap_or("");
-        let name = label(
-            &crate::appsearch::lookup_window_app(app_id)
-                .map(|a| a.name)
-                .unwrap_or_else(|| if short.is_empty() { p.program() } else { short }.into()),
-        );
         let mut target = Self {
-            name,
+            name: app_name(app_id, p.program()),
             reason: "",
             note: "",
             members: vec![p.clone()],
