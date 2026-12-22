@@ -771,7 +771,7 @@ impl Hold<'_> {
                 _ => return Err(End::Gone),
             },
             result = wait(&mut self.decoding) => {
-                result?;
+                result?.text?;
                 return Err(End::Gone);
             },
             _ = sleep(STARTUP) => return Err(ErrorCode::Timeout.into()),
@@ -819,8 +819,9 @@ impl Hold<'_> {
                     result?;
                     return Err(ErrorCode::DeviceLost.into());
                 },
+                // The words can fail while the key is still down.
                 result = wait(&mut self.decoding) => {
-                    result?;
+                    result?.text?;
                     return Err(End::Gone);
                 },
                 _ = sleep_until(deadline) => {

@@ -48,6 +48,8 @@ impl AudioSource for Fake {
 
 /// The model can't make words of this.
 const NOISE: &str = "\u{0}";
+/// The model breaks at the first sound.
+const BROKEN: &str = "\u{1}";
 
 struct Recognizer {
     text: &'static str,
@@ -55,6 +57,9 @@ struct Recognizer {
 }
 impl Speech for Recognizer {
     fn feed(&mut self, pcm: &[i16]) -> Result<(), ErrorCode> {
+        if self.text == BROKEN {
+            return Err(ErrorCode::TranscriptionFailed);
+        }
         self.voiced |= pcm.iter().any(|v| *v != 0);
         Ok(())
     }
@@ -394,6 +399,34 @@ async fn noise_does_not_cost_the_loaded_model() {
     }
     s.exit().await;
     assert_eq!(s.loads.load(Ordering::SeqCst), 1);
+}
+
+/// The user hears about it at once, and the next turn starts as usual.
+#[tokio::test]
+async fn a_model_that_breaks_while_the_key_is_down_is_reported() {
+    let mut s = Session::new(200, SUCCESS, false, BROKEN).await;
+    s.config.warm_seconds = 1;
+    let code = ErrorCode::TranscriptionFailed;
+    for _ in 0..2 {
+        s.send(Body::Begin {
+            config: s.config.clone(),
+            stay: None,
+        })
+        .await;
+        assert_eq!(s.receive().await, Body::Ready {});
+        s.send(Body::Listen {
+            start_ns: now_ns() - 250_000_000,
+        })
+        .await;
+        let mut body = s.receive().await;
+        if body == (Body::Live {}) {
+            body = s.receive().await;
+        }
+        assert_eq!(body, Body::Error { code });
+        assert!(!s.open.load(Ordering::SeqCst));
+        s.id += 1;
+    }
+    s.exit().await;
 }
 
 /// Core sends Cancel while the result is on its way. That must not end the
