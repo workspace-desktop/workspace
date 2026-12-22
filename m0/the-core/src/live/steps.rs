@@ -1,0 +1,286 @@
+//! The few steps that Voice may take without a question. Every step with hands
+//! comes through here, also in a hidden browser. What is not on the list asks,
+//! and Core words the question with what it read itself.
+use super::{
+    controls::bus::page::{Page, Spot},
+    *,
+};
+use voice_protocol::harmless::{self, Weight};
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Verdict {
+    Pass,
+    Refuse,
+    Ask(String),
+}
+
+/// Where a step happens, as Core knows it.
+#[derive(Default)]
+pub(super) struct Where<'a> {
+    pub page: Option<&'a Page>,
+    /// A browser that gave its address.
+    pub browser: bool,
+    /// Voice only reads in a mailbox.
+    pub mail: bool,
+    /// The browser that Core started for Voice.
+    pub private: bool,
+    /// The owner let Voice play this game.
+    pub game: bool,
+    /// Plain words that Voice typed into the field with this path.
+    pub searched: Option<&'a str>,
+    /// Voice wants a question, or the owner wants one for each step.
+    pub ask: bool,
+    /// A link under the click goes from a list of results to another site.
+    pub away: bool,
+    /// The page is about money or an order, or Core can't tell. Then "Next"
+    /// can be the last step.
+    pub costs: bool,
+}
+
+fn quoted(label: &str) -> String {
+    let words: Vec<_> = label.split_whitespace().collect();
+    let cut: String = words.join(" ").chars().take(120).collect();
+    format!("{cut:?}")
+}
+
+/// What Voice wrote, on one line. It stands beside the question of Core and
+/// is no part of it.
+pub(super) fn said(words: &str) -> String {
+    let words: Vec<_> = words.split_whitespace().collect();
+    let words = words.join(" ");
+    let mut cut: String = words.chars().take(240).collect();
+    if cut.len() < words.len() {
+        cut.push('…');
+    }
+    format!("Voice says: {cut:?}")
+}
+
+fn does(weight: Option<Weight>) -> &'static str {
+    match weight {
+        Some(Weight::Pays) => " This can pay or order something.",
+        Some(Weight::Sends) => " This can send or post something.",
+        Some(Weight::Deletes) => " This can delete or cancel something.",
+        Some(Weight::Agrees) => " This can agree to something or confirm it.",
+        Some(Weight::Unclear) | None => " Workspace doesn't know what it does.",
+    }
+}
+
+const MONEY: &str = " This page can be about money or an order.";
+
+impl Spot {
+    /// A button such as "Next", whatever the page is about.
+    pub(super) fn goes_on(&self) -> bool {
+        let names = std::iter::once(&self.name).chain(&self.texts);
+        !self.opens() && names.into_iter().any(|n| harmless::goes_on(n))
+    }
+
+    fn weight(&self) -> Option<Weight> {
+        let text = !self.pressable() || self.opens();
+        let names = std::iter::once(&self.name).chain(&self.texts);
+        names.into_iter().find_map(|n| harmless::weighs(n, text))
+    }
+
+    /// A left click on it only looks around.
+    fn safe(&self) -> bool {
+        if self.cut || self.weight().is_some() {
+            return false;
+        }
+        let readable = self.label().chars().any(char::is_alphanumeric);
+        if self.pressable() && self.field() {
+            return true;
+        }
+        readable && (self.opens() || harmless::harmless(self.label()))
+    }
+}
+
+/// Keys that only move around in a page.
+pub(super) fn moves(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['_', ' '], "");
+    matches!(
+        key.as_str(),
+        "up" | "down"
+            | "left"
+            | "right"
+            | "pageup"
+            | "pagedown"
+            | "home"
+            | "end"
+            | "escape"
+            | "esc"
+            | "tab"
+            | "shift+tab"
+    )
+}
+
+/// The browser goes back or forward one page.
+fn back(key: &str) -> bool {
+    matches!(key.to_ascii_lowercase().as_str(), "alt+left" | "alt+right")
+}
+
+fn enter(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "enter" | "return" | "kp_enter"
+    )
+}
+
+/// Words that a browser searches for. Anything else can be an address.
+pub(super) fn searches(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains([':', '/', '\\']) && (text.contains(' ') || !text.contains('.'))
+}
+
+fn plays(step: &Step) -> bool {
+    let plain = |key: &String| {
+        let key = key.to_ascii_lowercase();
+        let function = key
+            .strip_prefix('f')
+            .is_some_and(|n| n.parse::<u8>().is_ok());
+        !function
+            && !["alt", "super", "meta", "win"]
+                .iter()
+                .any(|m| key.contains(m))
+    };
+    match step {
+        Step::Click { .. } | Step::Drag { .. } => true,
+        Step::Press { key } => plain(key) && !key.contains('+'),
+        Step::Hold { keys, .. } => keys.iter().all(plain),
+        _ => false,
+    }
+}
+
+/// Whether Core has to read the app before it can judge this step: the places
+/// in the picture, and whether it needs the field with the focus.
+pub(super) fn reads(step: &Step) -> (Vec<Point>, bool) {
+    match step {
+        Step::Click { at, .. } => (vec![*at], false),
+        Step::Drag { from, to } => (vec![*from, *to], false),
+        Step::Press { key } if moves(key) || back(key) => (vec![], false),
+        Step::Type { .. } | Step::Press { .. } | Step::Hold { .. } => (vec![], true),
+        _ => (vec![], false),
+    }
+}
+
+pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
+    use Verdict::*;
+    let spot = |i: usize| w.page.and_then(|p| p.spots.get(i)?.as_ref());
+    let focus = w.page.and_then(|p| p.focus.as_ref());
+    let secret = |s: &Spot| s.secret() || s.field() && harmless::secret(&harmless::plain(&s.name));
+    if w.game && !w.ask && plays(step) {
+        return Pass;
+    }
+    let (pass, question) = match step {
+        Step::Click { at: _, button } => {
+            let spot = spot(0);
+            if spot.is_some_and(Spot::secret) {
+                return Refuse;
+            }
+            let how = match button {
+                Button::Left => "Press",
+                Button::Double => "Double-click",
+                Button::Right => "Right-click",
+                Button::Middle => "Middle-click",
+            };
+            let name = spot.map(Spot::label).unwrap_or_default();
+            let last = w.costs && spot.is_some_and(Spot::goes_on);
+            let question = if name.is_empty() {
+                format!("{how} a place without a name? Workspace can't read what is there.")
+            } else {
+                let weight = spot.and_then(Spot::weight);
+                let last = weight.is_none() && last;
+                let what = if last { MONEY } else { does(weight) };
+                format!("{how} {}?{what}", quoted(name))
+            };
+            let safe = spot.is_some_and(|s| s.safe() || w.away && s.link.is_some()) && !last;
+            let reads = matches!(button, Button::Left | Button::Double)
+                && !name.is_empty()
+                && spot.is_some_and(|s| s.weight().is_none());
+            if w.mail && !reads {
+                return Refuse;
+            }
+            (safe && *button == Button::Left, question)
+        }
+        Step::Drag { .. } => {
+            let name = |s: Option<&Spot>| match s.map(Spot::label) {
+                Some(name) if !name.is_empty() => quoted(name),
+                _ => "a place without a name".into(),
+            };
+            let ends = [spot(0), spot(1)];
+            let weight = ends.into_iter().flatten().find_map(Spot::weight);
+            let question = format!(
+                "Hold the mouse button on {} and let go on {}?{}",
+                name(ends[0]),
+                name(ends[1]),
+                weight.map_or("", |w| does(Some(w)))
+            );
+            (false, question)
+        }
+        Step::Press { key } => {
+            let around = moves(key) || w.browser && back(key);
+            let search = enter(key)
+                && focus.is_some_and(|f| {
+                    let name = harmless::plain(&f.name);
+                    let bar = harmless::address_bar(&name);
+                    f.one_line()
+                        && harmless::field(&name, false)
+                        && (!bar || w.private || w.searched == Some(&f.path))
+                });
+            if focus.is_some_and(secret) {
+                return Refuse;
+            }
+            let name = if key == " " { "space" } else { key };
+            let mut question = format!("Press the key {}?", quoted(name));
+            question += &gets(focus);
+            if enter(key) {
+                question += " This can send or confirm something.";
+            }
+            if w.mail && !around {
+                return Refuse;
+            }
+            (around || search, question)
+        }
+        Step::Type { text, .. } => {
+            let name = focus.map(|f| harmless::plain(&f.name)).unwrap_or_default();
+            if w.mail || focus.is_some_and(secret) {
+                return Refuse;
+            }
+            let safe = focus.is_some_and(Spot::one_line)
+                && !text.chars().any(char::is_control)
+                && harmless::field(&name, false)
+                && (!harmless::address_bar(&name) || w.private || searches(text));
+            (safe, format!("Type this?{}\n\n{text:?}", gets(focus)))
+        }
+        Step::Hold {
+            keys, buttons, ms, ..
+        } => {
+            let mut held: Vec<_> = keys.iter().map(|k| quoted(k)).collect();
+            held.extend(buttons.iter().map(|b| match b {
+                Button::Left | Button::Double => "the left mouse button".into(),
+                Button::Right => "the right mouse button".to_owned(),
+                Button::Middle => "the middle mouse button".into(),
+            }));
+            let held = held.join(" and ");
+            (
+                false,
+                format!("Hold {held} for {ms} ms? Workspace can't tell what this does."),
+            )
+        }
+        _ => return Pass,
+    };
+    if w.mail && !pass && !matches!(step, Step::Click { .. }) {
+        return Refuse;
+    }
+    if pass && !w.ask {
+        Pass
+    } else {
+        Ask(question)
+    }
+}
+
+/// Where the keys go.
+fn gets(focus: Option<&Spot>) -> String {
+    match focus.map(Spot::label) {
+        Some(name) if !name.is_empty() => format!(" It goes to {}.", quoted(name)),
+        _ => " Workspace can't read where it goes.".into(),
+    }
+}
