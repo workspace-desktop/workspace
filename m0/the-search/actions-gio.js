@@ -46,6 +46,11 @@ export function gioBackend({ GLib, Gio }) {
                 });
             });
         },
+        /** Did the other side go away before it answered? */
+        gone(e) {
+            return e instanceof GLib.Error && (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CLOSED)
+                || e.matches(Gio.DBusError, Gio.DBusError.NO_REPLY));
+        },
         run(argv) {
             return new Promise((resolve) => {
                 if (!GLib.find_program_in_path(argv[0])) {
@@ -104,12 +109,10 @@ export function gioBackend({ GLib, Gio }) {
             return out;
         },
         async nightLight() {
-            try {
-                const [, bytes] = GLib.file_get_contents(resolveConfigPath());
-                return JSON.parse(new TextDecoder().decode(bytes))?.nightLight ?? {};
-            } catch (e) {
-                return {};
-            }
+            const path = resolveConfigPath();
+            if (!path) return {};
+            const [, bytes] = GLib.file_get_contents(path);
+            return JSON.parse(new TextDecoder().decode(bytes))?.nightLight ?? {};
         },
         async setNightLight(patch) {
             return patchNightLight(patch);

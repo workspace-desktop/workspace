@@ -83,12 +83,16 @@ async function download() {
     return new TextDecoder('utf-8', { fatal: true }).decode(all);
 }
 
+const due = () => ARGV.includes('--force') || ratesFetchDue(gi);
+
 async function main() {
     GLib.mkdir_with_parents(GLib.path_get_dirname(ratesCachePath(GLib)), 0o700);
-    if (!ARGV.includes('--force') && !ratesFetchDue(gi)) return 0;
+    if (!due()) return 0;
     const lock = takeLock();
     if (!lock) return 0; // another download is running
     try {
+        // Another program may have finished its download just before this one got the lock.
+        if (!due()) return 0;
         touch(ratesAttemptPath(GLib));
         const parsed = parseEcbXml(await download());
         if (!parsed) throw new Error('the answer is not the ECB rates document');

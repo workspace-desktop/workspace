@@ -113,6 +113,12 @@ check('a relative image path is dropped', one({ images: ['rel', '/abs/x.AppImage
 // Writing refuses lists it could not read back whole.
 check('a list with an uncacheable app is not written',
     serializeCache([...APPS, { id: 'desktop:a/b.desktop', name: 'x', kind: 'app', icon: null }], FP) === null);
+// Fewer characters than the limit, but more bytes: the grid would never read it back.
+const wide = Array.from({ length: 3500 }, (_, i) => ({ ...APPS[0], id: `desktop:w${i}.desktop`, name: 'あ'.repeat(500) }));
+const wideText = JSON.stringify(wide);
+check('the size limit counts bytes', wideText.length < MAX_CACHE_BYTES
+    && new TextEncoder().encode(wideText).length > MAX_CACHE_BYTES && serializeCache(wide, FP) === null);
+check('the same apps with short names are written', serializeCache(wide.map((a) => ({ ...a, name: 'あ' })), FP) !== null);
 check('too many apps are not written', serializeCache(new Array(MAX_APPS + 1).fill(APPS[0]), FP) === null);
 
 // Icons.

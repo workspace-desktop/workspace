@@ -246,8 +246,8 @@ app.connect('activate', () => {
         const openSettings = (item) => {
             const script = GLib.build_filenamev([SHELL_ROOT, 'the-settings', 'run-settings.sh']);
             const argv = item.row ? [script, item.page, item.row] : [script, item.page];
-            spawnArgvOnCore(argv, 'settings', null,
-                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]);
+            launchingFrom(win, () => spawnArgvOnCore(argv, 'settings', null,
+                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]));
         };
 
         // Run a result. Toggles flip in place and keep the launcher open;
@@ -269,9 +269,8 @@ app.connect('activate', () => {
                     openSettings(item);
                     hideLauncher();
                 } else if (item.actionKind === 'toggle') {
-                    session.runAction(item).then((r) => {
-                        if (r.ok) setSubtitle(row, toggleSubtitle(r.state));
-                    }).catch((e) => logError(e, `the-launcher: ${item.action} failed`));
+                    // The new state comes through onToggleState.
+                    session.runAction(item).catch((e) => logError(e, `the-launcher: ${item.action} failed`));
                 } else {
                     hideLauncher();
                     running++;

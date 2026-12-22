@@ -31,7 +31,7 @@ export class SearchSession {
         this._rates = null;
         this._states = new Map();
         this._reading = new Map();
-        this.onToggleState = null; // (id, state) => void
+        this.onToggleState = null; // (id, state) => void, after a read and after a flip
         this.onRates = null; // () => void, a download brought rates: ask again
         this.dec = decimalSeparatorFor(numericLocale((k) => gi.GLib.getenv(k)));
     }
@@ -145,6 +145,7 @@ export class SearchSession {
         if (def.actionKind === 'toggle' && r.ok) {
             this._reading.delete(def.id);
             this._states.set(def.id, r.state);
+            this.onToggleState?.(def.id, r.state);
         }
         return r;
     }

@@ -351,8 +351,10 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
             const widget = { get_native: () => ({ get_surface: () => surface }) };
             eq(settle(launchingFrom(widget, () => launchAppImage(realElf, 'Real'))), 4242, 'the second pid');
             const ctx = GLib.MainContext.default();
-            const until = GLib.get_monotonic_time() + 5_000_000;
-            while (!notes.length && GLib.get_monotonic_time() < until) ctx.iteration(true);
+            let late = 0;
+            const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => { late = 1; return GLib.SOURCE_REMOVE; });
+            while (!notes.length && !late) ctx.iteration(true);
+            if (!late) GLib.source_remove(timer);
             eq(notes, [[4242, 'DP-7']], 'NoteLaunch calls');
         } finally {
             reportLaunchScreens(false);

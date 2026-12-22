@@ -74,7 +74,7 @@ export function serializeCache(apps, fingerprint) {
         out.push(e);
     }
     const text = `${JSON.stringify({ version: CACHE_VERSION, fingerprint, apps: out })}\n`;
-    return text.length <= MAX_CACHE_BYTES ? text : null;
+    return new TextEncoder().encode(text).length <= MAX_CACHE_BYTES ? text : null;
 }
 
 // One entry checked and copied field by field, or null. `appImageDirs`, when

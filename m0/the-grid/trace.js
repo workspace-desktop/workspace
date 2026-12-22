@@ -57,8 +57,8 @@ export function shotWidget(Gtk, widget, name) {
         const node = snap.to_node();
         if (!node) return;
         const texture = widget.get_native().get_renderer().render_texture(node, null);
-        texture.save_to_png(GLib.build_filenamev([dir, `${name}.png`]));
-        mark(`shot-${name}`);
+        const saved = texture.save_to_png(GLib.build_filenamev([dir, `${name}.png`]));
+        mark(saved ? `shot-${name}` : `no-shot-${name}`);
     } catch (e) {
         logError(e, 'grid-trace: could not save a shot');
     }

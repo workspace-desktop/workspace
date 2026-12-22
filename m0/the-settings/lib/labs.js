@@ -31,7 +31,7 @@ export function labOn(doc, id, placed = false) {
 /** Change `doc`. Off also turns the feature itself off, and keeps its settings. */
 export function setLab(doc, id, value) {
     // The first change to Labs must not turn off a memory that was on.
-    if (!doc.labs && on(doc.voice) && remembers(doc)) doc.voiceMemory = { ...plain(doc.voiceMemory), enabled: true };
+    if (on(doc.voice) && remembers(doc)) doc.voiceMemory = { ...plain(doc.voiceMemory), enabled: true };
     doc.labs = { ...plain(doc.labs), [id]: value };
     const feature = (key, enabled) => { doc[key] = { ...plain(doc[key]), enabled }; };
     if (id === 'voiceMemory' || id === 'agentWorkspaces') feature(id, value);

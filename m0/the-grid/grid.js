@@ -1021,6 +1021,15 @@ function ensureWindow() {
     };
     applyLayout();
 
+    // Cells from the icon cache show a picture, not a theme icon, and stay for
+    // the next open: build them again for another theme.
+    Gtk.Settings.get_default()?.connect('notify::gtk-icon-theme-name', () => {
+        iconsChecked.clear();
+        if (!gridBuilt) return;
+        rebuild();
+        if (visible) afterFirstPaint(checkIcons);
+    });
+
     let pageNames = [];
     // A page's cells (24 buttons, boxes, images, labels, two drag controllers each)
     // are built the first time the page is turned to, not all at rebuild: with a

@@ -16,7 +16,10 @@
 //   run(argv)                        { ok, stdout }
 //   backlights()                     [{ name, now, max }] of the built-in screens
 //   tilingMode()                     the mode the Tiling toggle turns on
-//   nightLight()                     `nightLight` from the config in use
+//   gone(error)                      whether `call` failed because the other side
+//                                    ended before it answered (not a promise)
+//   nightLight()                     `nightLight` from the config in use; fails
+//                                    when the config cannot be read
 //   setNightLight(patch)             merge `patch` into it; resolves to
 //                                    whether the write went through
 //
@@ -187,8 +190,8 @@ export async function runAction(backend, action) {
         }
         return { ok: true };
     } catch (e) {
-        // Quit closes the connection before it answers: that is success.
-        return { ok: id === 'logout' };
+        // The Core can end before it answers Quit: that is success.
+        return { ok: id === 'logout' && backend.gone?.(e) === true };
     }
 }
 
@@ -248,15 +251,15 @@ export async function setBrightness(backend, to) {
     };
     if (to !== 'up' && to !== 'down' && !/^(\d{1,2}|100)$/.test(`${to}`)) return false;
     const done = [];
-    try {
-        for (const { name, now, max } of await backend.backlights()) {
-            const raw = Math.max(1, Math.round((target(now * 100 / max) * max) / 100));
+    for (const { name, now, max } of await backend.backlights()) {
+        const raw = Math.max(1, Math.round((target(now * 100 / max) * max) / 100));
+        try {
             await backend.call('system', LOGIND[0], '/org/freedesktop/login1/session/auto',
                 'org.freedesktop.login1.Session', 'SetBrightness', { sig: '(ssu)', values: ['backlight', name, raw] });
             done.push(true);
+        } catch (e) {
+            done.push(false);
         }
-    } catch (e) {
-        done.push(false);
     }
     // Screens with their own controls, as in the quick settings.
     const found = await backend.run(['ddcutil', 'detect', '--brief']);

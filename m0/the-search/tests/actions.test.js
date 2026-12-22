@@ -130,6 +130,23 @@ for (const [id, method] of [['logout', 'Quit'], ['restart', 'Reboot'], ['power-o
     const r = await runAction(no, byId(id));
     check(`${id} does nothing when cancelled`, r.cancelled && !no.log.some((e) => e[3] === method));
 }
+for (const [gone, ok] of [[true, true], [false, false]]) {
+    const b = mock({ confirm: 'confirm' });
+    const call = b.call;
+    b.call = async (...a) => {
+        if (a[4] === 'Quit') throw new Error('no answer');
+        return call(...a);
+    };
+    b.gone = () => gone;
+    check(`log out without an answer is ${ok ? 'done when the Core is gone' : 'a failure when the Core refused'}`,
+        (await runAction(b, byId('logout'))).ok === ok);
+}
+{
+    const b = mock();
+    b.nightLight = async () => { throw new Error('unreadable config'); };
+    check('night light is unknown when the config cannot be read', (await readToggle(b, 'night-light')) === undefined
+        && !(await runAction(b, byId('night-light'))).ok && !b.log.some((e) => e[0] === 'setNightLight'));
+}
 {
     const b = mock();
     check('run-action restart is the logind call', (await runConfirmed(b, 'restart'))
@@ -191,6 +208,14 @@ check('every action is runnable somewhere', actions.every((a) => coreOwns(a.id) 
     await setBrightness(laptop, '0');
     check('brightness sets, steps and never turns a panel off',
         laptop.sent.join() === 'backlight intel 100,backlight intel 240,backlight intel 4', laptop.sent);
+    const two = screens([{ name: 'broken', now: 1, max: 100 }, { name: 'intel', now: 1, max: 100 }]);
+    const set = two.call;
+    two.call = async (...a) => {
+        if (a[5].values[1] === 'broken') throw new Error('refused');
+        return set(...a);
+    };
+    check('a screen that refuses does not stop the next one',
+        await setBrightness(two, '50') === true && two.sent.join() === 'backlight intel 50', two.sent);
     const desk = screens([], 'Display 1\n   Monitor: A\nDisplay 2\n   Monitor: B\n');
     await setBrightness(desk, 'down');
     check('brightness reaches every external screen',

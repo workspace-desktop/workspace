@@ -33,6 +33,12 @@ test('somebody who used Voice before keeps its memory', () => {
     assert.ok(remembers(before));
     setLab(before, 'widgets', true);
     assert.ok(remembers(before) && labOn(before, 'voiceMemory'));
+    const odd = { voice: { enabled: true }, labs: [] };
+    setLab(odd, 'widgets', true);
+    assert.ok(remembers(odd) && labOn(odd, 'voiceMemory'));
+    const off = { voice: { enabled: true }, voiceMemory: { enabled: false } };
+    setLab(off, 'widgets', true);
+    assert.equal(off.voiceMemory.enabled, false);
     const fresh = {};
     setLab(fresh, 'voice', true);
     fresh.voice = { enabled: true };

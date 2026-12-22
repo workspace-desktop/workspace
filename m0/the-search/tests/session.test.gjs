@@ -80,7 +80,10 @@ const [mode, dir] = System.programArgs;
         check(`${id} runs after "yes"`, done.ok && yes.called.join() === `Confirm,${method}`, yes.called);
     }
     const { s } = launcher('cancel');
+    const told = [];
+    s.onToggleState = (id, on) => told.push(`${id} ${on}`);
     const r = await s.runAction({ action: 'dark-style' });
+    check('the list hears about the new state', told.join() === 'dark-style true', told);
     check('a switch flips and the row knows its new state', r.ok && r.state === true && s.toggleState('dark-style') === true, r);
     // A slow read that started before the switch must not bring the old state back.
     let answer;

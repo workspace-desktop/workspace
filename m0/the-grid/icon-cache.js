@@ -33,16 +33,7 @@ export function iconDir() {
     return GLib.build_filenamev([cacheDir(), ICON_DIR_NAME]);
 }
 
-let themeName = null;
-function currentTheme() {
-    if (themeName === null) {
-        themeName = Gtk.Settings.get_default()?.gtk_icon_theme_name ?? '';
-        Gtk.Settings.get_default()?.connect('notify::gtk-icon-theme-name', () => {
-            themeName = Gtk.Settings.get_default()?.gtk_icon_theme_name ?? '';
-        });
-    }
-    return themeName;
-}
+const currentTheme = () => Gtk.Settings.get_default()?.gtk_icon_theme_name ?? '';
 
 /**
  * The scale icons are cached at: the largest screen scale, rounded up. Known
@@ -116,8 +107,10 @@ function indexPath() {
 }
 function readIndex() {
     try {
+        const info = Gio.File.new_for_path(indexPath()).query_info(
+            'standard::type,standard::size', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        if (info.get_file_type() !== Gio.FileType.REGULAR || info.get_size() > MAX_ICON_BYTES * 4) return {};
         const [, bytes] = GLib.file_get_contents(indexPath());
-        if (bytes.length > MAX_ICON_BYTES * 4) return {};
         const raw = JSON.parse(new TextDecoder().decode(bytes));
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
         const out = {};
