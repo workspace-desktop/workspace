@@ -1141,6 +1141,51 @@ fn the_label_moves_when_its_screen_goes() {
         d.until("ready", |v| v.phase == Phase::Ready);
         assert!(d.core().voice.card.as_ref().unwrap().output() == left);
     }
+    // The microphone is closing already. The label moves all the same.
+    for (model, how) in ["mute", "key", "mute, key", "error", "hangs, key"]
+        .iter()
+        .flat_map(|how| [("talk", *how), ("deaf", *how)])
+        .filter(|(model, how)| *model == "deaf" || !how.contains("hangs"))
+    {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().voice.config.model = model.into();
+        d.core().start_stay();
+        d.listening();
+        for step in how.split(", ") {
+            match step {
+                "mute" => d.core().mute_stay(true, 0),
+                "key" => d.core().end_stay(stay::QUIETLY),
+                "error" => d.core().voice_failed("Broken."),
+                _ => {
+                    d.hear("What is a worktree?");
+                    d.asked();
+                    d.core().mute_stay(true, 0);
+                    d.core().mute_stay(false, 8);
+                    d.until("dropped", |v| v.peer.is_none());
+                }
+            }
+        }
+        assert!(d.core().voice.microphone(), "{model} {how}");
+        let gone = d.core().voice.card.as_ref().unwrap().output();
+        let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
+        let phase = d.core().voice.phase;
+        d.core().space.unmap_output(&gone);
+        d.core().space.map_output(&left, (0, 0));
+        d.core().check_voice();
+        let c = d.core();
+        assert!(
+            c.voice.microphone() && c.voice.phase == phase,
+            "{model} {how}"
+        );
+        assert!(c.voice_label_shown(), "{model} {how}");
+        assert!(c.voice.card.as_ref().unwrap().output() == left);
+        d.until("closed", |v| !v.microphone());
+        if how == "mute" {
+            // Still muted, with the label there.
+            assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
+        }
+    }
 }
 
 #[test]

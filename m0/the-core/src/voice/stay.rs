@@ -428,8 +428,27 @@ impl TheCore {
         }
     }
 
+    /// The microphone needs a moment to close, also after a mute or the end of
+    /// the conversation. When the screen with the label goes in that time, the
+    /// label shows on one that is there.
+    fn label_moves(&mut self) -> bool {
+        let lost = |c: &&Card| c.stay && !c.same_screens(self);
+        if !self.voice.microphone() || self.voice.card.as_ref().filter(lost).is_none() {
+            return false;
+        }
+        let Some(card) = Card::new(self) else {
+            return false;
+        };
+        let mut card = card.after(self.voice.card.take());
+        card.folded = true;
+        self.voice.card = Some(card);
+        self.stay_label();
+        true
+    }
+
     /// Called from `check_voice`.
     pub(super) fn check_stay(&mut self, now: Instant) {
+        let moved = self.label_moves();
         if self.voice.stay_asked && self.voice.phase == Phase::Idle {
             self.voice.stay_asked = false;
             if self.stay_allowed() {
@@ -490,16 +509,7 @@ impl TheCore {
             .card
             .as_ref()
             .is_some_and(|c| c.same_screens(self));
-        if !busy && (!allowed || !screens) {
-            // The microphone needs a moment to close, and the screen with the
-            // label may be gone. So the label shows on one that is there.
-            if !screens && self.voice.microphone() {
-                if let Some(card) = Card::new(self) {
-                    let mut card = card.after(self.voice.card.take());
-                    card.folded = true;
-                    self.voice.card = Some(card);
-                }
-            }
+        if !busy && (!allowed || !screens || moved) {
             // The conversation goes on after the dialog, and only once the
             // label is back.
             self.stop_turn();
