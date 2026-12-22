@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ghostty
+Comment=A terminal emulator
+Exec=ghostty --gtk-single-instance=true
+Categories=System;TerminalEmulator;
+Keywords=terminal;tty;pty;
+Terminal=false

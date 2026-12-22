@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Chatter
+Comment=Chat with friends
+Exec=chatter
+Keywords=chat;call;video;
+Categories=Network;InstantMessaging;

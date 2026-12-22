@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Web
+GenericName=Web Browser
+Comment=Browse the web
+Exec=epiphany %U
+Keywords=web;browser;internet;
+Categories=Network;GNOME;GTK;WebBrowser;

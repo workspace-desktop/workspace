@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal Kde Only
+Keywords=terminal;
+Exec=terminal-kde
+OnlyShowIn=NoSuchDesktop;

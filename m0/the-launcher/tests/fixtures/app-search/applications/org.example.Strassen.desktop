@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Straßenkarte
+Comment=Offline maps
+Exec=strassenkarte
+Categories=Maps;

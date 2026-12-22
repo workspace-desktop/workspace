@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+Comment=Access, organize and share photos
+Exec=gnome-photos
+Categories=GNOME;GTK;Graphics;Photography;

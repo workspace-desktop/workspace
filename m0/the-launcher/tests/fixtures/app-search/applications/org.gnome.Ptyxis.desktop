@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ptyxis
+Comment=Container-oriented terminal
+Exec=ptyxis --new-window
+Icon=org.gnome.Ptyxis
+Keywords=terminal;shell;prompt;command;commandline;cmd;container;
+Categories=GNOME;GTK;System;TerminalEmulator;

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal Ghost
+Keywords=terminal;
+Exec=terminal-ghost
+Hidden=true

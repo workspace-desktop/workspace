@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Alacritty
+GenericName=Terminal
+Comment=A fast, cross-platform, OpenGL terminal emulator
+Exec=alacritty
+Categories=System;TerminalEmulator;

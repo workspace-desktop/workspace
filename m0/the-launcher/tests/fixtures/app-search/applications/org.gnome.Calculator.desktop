@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Perform arithmetic, scientific or financial calculations
+Exec=gnome-calculator
+Keywords=calculation;arithmetic;scientific;financial;
+Categories=GNOME;GTK;Utility;Calculator;

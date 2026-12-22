@@ -1,0 +1,386 @@
+{
+ "_comment": "Conversion cases run by m0/the-search/tests/units.test.js and by the-core (src/search/units.rs). With currency true the rates below are loaded. result is \"source = converted\", or null.",
+ "rates": {
+  "date": "2026-12-11",
+  "rates": {
+   "USD": 1.0523,
+   "GBP": 0.8312,
+   "JPY": 160.12,
+   "CHF": 0.9345
+  }
+ },
+ "cases": [
+  {
+   "input": "100 km",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 62.14 mi"
+  },
+  {
+   "input": "100 km in m",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 100000 m"
+  },
+  {
+   "input": "100km to m",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 100000 m"
+  },
+  {
+   "input": "100 km as mi",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 62.14 mi"
+  },
+  {
+   "input": "100 km = mi",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 62.14 mi"
+  },
+  {
+   "input": "100 km -> mi",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 62.14 mi"
+  },
+  {
+   "input": "100 km → mi",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km = 62.14 mi"
+  },
+  {
+   "input": "30 c in f",
+   "dec": ".",
+   "currency": false,
+   "result": "30 °C = 86 °F"
+  },
+  {
+   "input": "30 °C",
+   "dec": ".",
+   "currency": false,
+   "result": "30 °C = 86 °F"
+  },
+  {
+   "input": "-40 f",
+   "dec": ".",
+   "currency": false,
+   "result": "-40 °F = -40 °C"
+  },
+  {
+   "input": "−40 f in c",
+   "dec": ".",
+   "currency": false,
+   "result": "-40 °F = -40 °C"
+  },
+  {
+   "input": "0 k",
+   "dec": ".",
+   "currency": false,
+   "result": "0 K = -273.15 °C"
+  },
+  {
+   "input": "273.15 k in c",
+   "dec": ".",
+   "currency": false,
+   "result": "273.15 K = 0 °C"
+  },
+  {
+   "input": "5 in in cm",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in = 12.7 cm"
+  },
+  {
+   "input": "5 in",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in = 12.7 cm"
+  },
+  {
+   "input": "6 ft",
+   "dec": ".",
+   "currency": false,
+   "result": "6 ft = 1.83 m"
+  },
+  {
+   "input": "5 nautical miles",
+   "dec": ".",
+   "currency": false,
+   "result": "5 nmi = 9.26 km"
+  },
+  {
+   "input": "1 GiB in MB",
+   "dec": ".",
+   "currency": false,
+   "result": "1 GiB = 1073.74 MB"
+  },
+  {
+   "input": "1 gb",
+   "dec": ".",
+   "currency": false,
+   "result": "1 GB = 0.9313 GiB"
+  },
+  {
+   "input": "1 TB in TiB",
+   "dec": ".",
+   "currency": false,
+   "result": "1 TB = 0.9095 TiB"
+  },
+  {
+   "input": "100 Mbit in MB",
+   "dec": ".",
+   "currency": false,
+   "result": "100 Mbit = 12.5 MB"
+  },
+  {
+   "input": "8 bits in byte",
+   "dec": ".",
+   "currency": false,
+   "result": "8 bit = 1 B"
+  },
+  {
+   "input": "100 mph",
+   "dec": ".",
+   "currency": false,
+   "result": "100 mph = 160.93 km/h"
+  },
+  {
+   "input": "100 km/h",
+   "dec": ".",
+   "currency": false,
+   "result": "100 km/h = 62.14 mph"
+  },
+  {
+   "input": "3 sq ft",
+   "dec": ".",
+   "currency": false,
+   "result": "3 ft² = 0.2787 m²"
+  },
+  {
+   "input": "1 ha in ac",
+   "dec": ".",
+   "currency": false,
+   "result": "1 ha = 2.47 ac"
+  },
+  {
+   "input": "1 m² in ft²",
+   "dec": ".",
+   "currency": false,
+   "result": "1 m² = 10.76 ft²"
+  },
+  {
+   "input": "2 hours in min",
+   "dec": ".",
+   "currency": false,
+   "result": "2 h = 120 min"
+  },
+  {
+   "input": "1 year in days",
+   "dec": ".",
+   "currency": false,
+   "result": "1 yr = 365.24 d"
+  },
+  {
+   "input": "90 min",
+   "dec": ".",
+   "currency": false,
+   "result": "90 min = 5400 s"
+  },
+  {
+   "input": "1 l",
+   "dec": ".",
+   "currency": false,
+   "result": "1 l = 0.2642 gal"
+  },
+  {
+   "input": "1 cup in ml",
+   "dec": ".",
+   "currency": false,
+   "result": "1 cup = 236.59 ml"
+  },
+  {
+   "input": "2 tbsp in tsp",
+   "dec": ".",
+   "currency": false,
+   "result": "2 tbsp = 6 tsp"
+  },
+  {
+   "input": "1 kg",
+   "dec": ".",
+   "currency": false,
+   "result": "1 kg = 2.2 lb"
+  },
+  {
+   "input": "1 lb",
+   "dec": ".",
+   "currency": false,
+   "result": "1 lb = 0.4536 kg"
+  },
+  {
+   "input": "16 oz in lb",
+   "dec": ".",
+   "currency": false,
+   "result": "16 oz = 1 lb"
+  },
+  {
+   "input": "1 st in kg",
+   "dec": ".",
+   "currency": false,
+   "result": "1 st = 6.35 kg"
+  },
+  {
+   "input": "1 t",
+   "dec": ".",
+   "currency": false,
+   "result": "1 t = 2204.62 lb"
+  },
+  {
+   "input": "1,5 l",
+   "dec": ".",
+   "currency": false,
+   "result": "1.5 l = 0.3963 gal"
+  },
+  {
+   "input": "1,5 l",
+   "dec": ",",
+   "currency": false,
+   "result": "1,5 l = 0,3963 gal"
+  },
+  {
+   "input": "2.5 km",
+   "dec": ",",
+   "currency": false,
+   "result": "2,5 km = 1,55 mi"
+  },
+  {
+   "input": "1.000 m in km",
+   "dec": ",",
+   "currency": false,
+   "result": "1000 m = 1 km"
+  },
+  {
+   "input": "0.001 mm in m",
+   "dec": ".",
+   "currency": false,
+   "result": "0.001 mm = 0.000001 m"
+  },
+  {
+   "input": "1e6 km in mi",
+   "dec": ".",
+   "currency": false,
+   "result": "1000000 km = 621371.19 mi"
+  },
+  {
+   "input": "100 kg in km",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "100",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "km",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "100 foo",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "100 km in",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "12*7",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "100 usd",
+   "dec": ".",
+   "currency": true,
+   "result": "100.00 USD = 95.03 EUR"
+  },
+  {
+   "input": "100 usd",
+   "dec": ".",
+   "currency": false,
+   "result": null
+  },
+  {
+   "input": "20 eur in gbp",
+   "dec": ".",
+   "currency": true,
+   "result": "20.00 EUR = 16.62 GBP"
+  },
+  {
+   "input": "20 EUR",
+   "dec": ".",
+   "currency": true,
+   "result": "20.00 EUR = 21.05 USD"
+  },
+  {
+   "input": "$20",
+   "dec": ".",
+   "currency": true,
+   "result": "20.00 USD = 19.01 EUR"
+  },
+  {
+   "input": "€ 5 in chf",
+   "dec": ".",
+   "currency": true,
+   "result": "5.00 EUR = 4.67 CHF"
+  },
+  {
+   "input": "100 jpy in usd",
+   "dec": ".",
+   "currency": true,
+   "result": "100.00 JPY = 0.6572 USD"
+  },
+  {
+   "input": "1 jpy",
+   "dec": ".",
+   "currency": true,
+   "result": "1.00 JPY = 0.006245 EUR"
+  },
+  {
+   "input": "100 xyz",
+   "dec": ".",
+   "currency": true,
+   "result": null
+  },
+  {
+   "input": "100 usd in km",
+   "dec": ".",
+   "currency": true,
+   "result": null
+  },
+  {
+   "input": "100 eur in eur",
+   "dec": ".",
+   "currency": true,
+   "result": "100.00 EUR = 100.00 EUR"
+  },
+  {
+   "input": "1.234,56 usd",
+   "dec": ",",
+   "currency": true,
+   "result": "1234,56 USD = 1173,20 EUR"
+  }
+ ]
+}
