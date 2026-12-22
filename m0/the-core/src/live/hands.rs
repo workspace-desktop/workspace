@@ -82,9 +82,13 @@ impl Typing {
     }
 }
 
-/// The app id decides. A title can say anything.
-pub(super) fn terminal(w: &WindowInfo) -> bool {
+/// The app id or the program decides. A title can say anything.
+pub(super) fn terminal(core: &TheCore, p: &Picture, w: &WindowInfo) -> bool {
     terminal_app(&w.app)
+        || core
+            .live
+            .sites
+            .runs_terminal(&look::key(&p.place, w.window))
 }
 
 /// A terminal by whole parts of its app id, so that an app that only has
@@ -160,7 +164,7 @@ fn terminal_target(core: &TheCore, p: &Picture, at: Option<Point>) -> bool {
                     pt.x >= a.x && pt.x < a.x + a.w && pt.y >= a.y && pt.y < a.y + a.h
                 })
             })
-            .is_some_and(terminal);
+            .is_some_and(|w| terminal(core, p, w));
     }
     let global = match at {
         Some(pt) => p.global(pt).ok(),
@@ -174,7 +178,7 @@ fn terminal_target(core: &TheCore, p: &Picture, at: Option<Point>) -> bool {
         .is_some_and(|hit| {
             p.windows
                 .iter()
-                .any(|w| w.window == u64::from(hit.id) && terminal(w))
+                .any(|w| w.window == u64::from(hit.id) && terminal(core, p, w))
         })
 }
 
@@ -267,7 +271,10 @@ pub(super) fn confirmation(
     let terminal = matches!(
         step,
         Step::Type { .. } | Step::Press { .. } | Step::Hold { .. }
-    ) && picture.windows.iter().any(|w| w.focused && terminal(w));
+    ) && picture
+        .windows
+        .iter()
+        .any(|w| w.focused && terminal(core, picture, w));
     match step {
         Step::Click { at, button } if terminal_target(core, picture, Some(*at)) => {
             Some(match button {
@@ -445,6 +452,19 @@ struct Hit {
 
 fn hit(core: &TheCore, p: &Picture, point: Point) -> Checked<Hit> {
     hit_at(core, p, p.global(point)?)
+}
+
+/// The window that a click at this place would go to, and whether it would
+/// land in a menu or another popup of it. No picture shows those.
+pub(super) fn lands(core: &TheCore, p: &Picture, at: Point) -> Option<(u64, bool)> {
+    let hit = hit(core, p, at).ok()?;
+    let origin = core.space.element_location(&hit.win)? - hit.win.geometry().loc;
+    let below = hit.win.surface_under(
+        hit.at - origin.to_f64(),
+        WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+    );
+    let popup = below.is_none_or(|(surface, _)| surface != hit.target.0);
+    Some((hit.id.into(), popup))
 }
 
 fn hit_at(core: &TheCore, p: &Picture, at: Position) -> Checked<Hit> {
@@ -754,7 +774,7 @@ impl Session {
                 let action = match step {
                     // In a terminal Ctrl+A is a command of its own.
                     Step::Type { replace: true, .. }
-                        if !p.windows.iter().any(|w| w.focused && terminal(w)) =>
+                        if !p.windows.iter().any(|w| w.focused && terminal(core, &p, w)) =>
                     {
                         Gesture::Replace(text.clone())
                     }

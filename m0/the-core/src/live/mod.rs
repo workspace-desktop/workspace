@@ -211,8 +211,8 @@ struct Session {
     waiting: VecDeque<eyes::Waiting>,
     /// The first of these can't go on yet, and nothing may tell when it can.
     blocked: bool,
-    /// The grants of these tasks ended for one at another place. What Core
-    /// learned about the windows stays for them.
+    /// Core ended the grants of these tasks, but they can ask for one again.
+    /// What it learned about the windows stays for them.
     moving: std::collections::HashSet<TaskId>,
     checking: Option<eyes::Check>,
     hidden_input: Option<eyes::PendingInput>,
@@ -786,6 +786,7 @@ impl TheCore {
             for (_, g) in s.grants.drain() {
                 self.end_feed(&g);
             }
+            self.live.sites.tasks_over();
             let _ = s.send(ToHelper::Stop {});
             self.loop_handle.remove(s.source);
             if let Some((_, token)) = s.memory.take() {
@@ -832,6 +833,16 @@ impl TheCore {
                 g.early = false;
             }
         }
+        if action == Control::Stop {
+            let queue = std::mem::take(&mut s.queue);
+            match s.without(task, queue) {
+                Ok(rest) => s.queue = rest,
+                Err(()) => {
+                    self.live.session = Some(s);
+                    return self.stop_live();
+                }
+            }
+        }
         let ok = match s.control(self, task, action) {
             Ok(true) => {
                 if action == Control::Resume && s.grants[&task].output.is_some() {
@@ -840,7 +851,9 @@ impl TheCore {
                 s.send(ToHelper::Control { task, action }).is_ok()
             }
             // Voice would go on with it by itself.
-            Ok(false) if held => s.send(ToHelper::Control { task, action }).is_ok(),
+            Ok(false) if held || action == Control::Stop => {
+                s.send(ToHelper::Control { task, action }).is_ok()
+            }
             Ok(false) => true,
             Err(()) => false,
         };
@@ -1136,33 +1149,10 @@ impl Session {
     fn halt(&mut self, core: &mut TheCore, task: TaskId) -> Result<(), ()> {
         let later = std::mem::take(&mut self.later);
         let queue = std::mem::take(&mut self.queue);
-        for msg in later.into_iter().chain(queue) {
-            match &msg {
-                ToCore::Act { task: t, .. }
-                | ToCore::Draw { task: t, .. }
-                | ToCore::Ask { task: t, .. }
-                    if *t == task =>
-                {
-                    self.answer(msg, Outcome::Paused)?;
-                }
-                ToCore::Watch { task: t, .. }
-                | ToCore::ReadControls { task: t, .. }
-                | ToCore::Show { task: t }
-                | ToCore::Hide { task: t }
-                    if *t == task => {}
-                _ => self.queue.push_back(msg),
-            }
-        }
-        self.starting.take_if(|s| s.task == task);
-        self.look.take_if(
-            |l| matches!(&l.why, look::Why::Watch(m) if matches!(**m, ToCore::Watch { task: t, .. } if t == task)),
-        );
-        if let Some(p) = self
-            .prompt
-            .take_if(|p| matches!(&p.request, ToCore::Watch { task: t, .. } if *t == task))
-        {
-            core.cancel_prompt(&p.owner);
-        }
+        self.queue = self.without(task, later)?;
+        let queue = self.without(task, queue)?;
+        self.queue.extend(queue);
+        self.drop_open(core, task);
         // Voice ends its own note when the next sentence begins. Like after a
         // takeover, only a new final transcript lets this task go on. A task
         // the user has paused stays paused.
@@ -1176,9 +1166,50 @@ impl Session {
         Ok(())
     }
 
+    /// These requests without the ones of this task.
+    fn without(&mut self, task: TaskId, all: VecDeque<ToCore>) -> Result<VecDeque<ToCore>, ()> {
+        let mut rest = VecDeque::new();
+        for msg in all {
+            match &msg {
+                ToCore::Act { task: t, .. }
+                | ToCore::Draw { task: t, .. }
+                | ToCore::Ask { task: t, .. }
+                    if *t == task =>
+                {
+                    self.answer(msg, Outcome::Paused)?;
+                }
+                ToCore::Watch { task: t, .. }
+                | ToCore::ReadControls { task: t, .. }
+                | ToCore::Show { task: t }
+                | ToCore::Hide { task: t }
+                    if *t == task => {}
+                _ => rest.push_back(msg),
+            }
+        }
+        Ok(rest)
+    }
+
+    /// End what is on its way to a grant for this task.
+    fn drop_open(&mut self, core: &mut TheCore, task: TaskId) {
+        self.starting.take_if(|s| s.task == task);
+        self.look.take_if(
+            |l| matches!(&l.why, look::Why::Watch(m) if matches!(**m, ToCore::Watch { task: t, .. } if t == task)),
+        );
+        if let Some(p) = self
+            .prompt
+            .take_if(|p| matches!(&p.request, ToCore::Watch { task: t, .. } if *t == task))
+        {
+            core.cancel_prompt(&p.owner);
+        }
+    }
+
     fn control(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
         let done = self.change(core, task, action)?;
         if action == Control::Stop {
+            // It may have no grant yet, or be on its way to another place.
+            let later = std::mem::take(&mut self.later);
+            self.later = self.without(task, later)?;
+            self.drop_open(core, task);
             let moved = self.moving.remove(&task);
             if done || moved {
                 self.forget_windows(core, None);
@@ -1219,7 +1250,8 @@ impl Session {
                 .is_some_and(|s| s.tasks.iter().any(|l| l.task == task))
     }
 
-    /// This task goes on at another place, if the user agrees.
+    /// End the grant of this task, but not the task. It may ask for this or
+    /// another place.
     fn leave(&mut self, core: &mut TheCore, task: TaskId) -> Result<(), ()> {
         if self.change(core, task, Control::Stop)? {
             self.moving.insert(task);
@@ -1439,7 +1471,7 @@ impl Session {
                 ..
             } = &msg
             {
-                self.control(core, *task, Control::Stop)?;
+                self.leave(core, *task)?;
             }
             return self.answer(msg, Outcome::NotAllowed);
         }
@@ -1549,7 +1581,7 @@ impl Session {
                                     .agents
                                     .live_watch(run, Some((longest_edge, per_second)))
                                 {
-                                    self.control(core, task, Control::Stop)?;
+                                    self.leave(core, task)?;
                                     return self.answer(msg, Outcome::NotAllowed);
                                 }
                             }
@@ -1830,7 +1862,15 @@ impl Session {
         step: &Step,
         approved: bool,
     ) -> Result<(), ()> {
-        let result = self.act(core, id, task, frame, step);
+        // The user can take the mouse while Core looks at the page. After a
+        // yes the hand is still on it.
+        // A menu can open in that time too.
+        let hand = !approved && self.hand_rests(task).is_some();
+        let result = if hand || self.covered(core, task, frame, step, approved) {
+            Err(Outcome::Stale)
+        } else {
+            self.act(core, id, task, frame, step)
+        };
         if result.is_ok() {
             self.touch(task);
         } else if result == Err(Outcome::Stale) {
@@ -1898,7 +1938,7 @@ impl Session {
             .iter()
             .find_map(|(&task, g)| (now >= g.until).then_some(task))
         {
-            self.control(core, task, Control::Stop)?;
+            self.leave(core, task)?;
         }
         if let Some(start) = self.starting.take() {
             match start.result.try_recv() {
@@ -2037,13 +2077,16 @@ impl Session {
 
     /// Voice's next step would click or type while the user's hand is busy.
     fn hand_busy(&self) -> Option<Instant> {
+        match self.queue.front() {
+            Some(ToCore::Act { task, .. }) => self.hand_rests(*task),
+            _ => None,
+        }
+    }
+
+    /// When this task may click and type again. A hidden screen never waits.
+    fn hand_rests(&self, task: TaskId) -> Option<Instant> {
         let rest = self.hand? + HAND_REST;
-        let real = match self.queue.front() {
-            Some(ToCore::Act { task, .. }) => {
-                self.grants.get(task).is_none_or(|g| g.output.is_some())
-            }
-            _ => false,
-        };
+        let real = self.grants.get(&task).is_none_or(|g| g.output.is_some());
         (real && Instant::now() < rest).then_some(rest)
     }
 

@@ -118,7 +118,7 @@ impl Fields {
             return None;
         }
         let (x, y, w, h) = state.rect?;
-        if active.next().is_some() || w < 0 || h <= 0 || super::hands::terminal(info) {
+        if active.next().is_some() || w < 0 || h <= 0 || super::hands::terminal_app(&info.app) {
             return None;
         }
         // The rectangle is relative to the focused surface, including its

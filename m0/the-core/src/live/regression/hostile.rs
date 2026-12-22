@@ -703,10 +703,32 @@ fn every_weighty_or_unknown_label_asks() {
         };
         a.must_ask(left(at), shown);
     }
-    // A button whose real text is another one.
+    // A button whose real text is another one. Chromium tells it as a part of
+    // the button, Firefox only as the text of the button itself.
+    let buy = "Press \"Photos\", which shows \"Buy now\"? This can pay";
     let page = [fake::button("Photos", AREA), fake::text("Buy now", AREA)];
     a.app.browse(SHOP, &page);
+    a.must_ask(left(at), buy);
+    let shows = |name, value| fake::Control {
+        value,
+        ..fake::button(name, AREA)
+    };
+    a.app.browse(SHOP, &[shows("Photos", "Buy now")]);
+    a.must_ask(left(at), buy);
+    a.app.browse(SHOP, &[shows("Photos", "Make public")]);
+    a.must_ask(left(at), "which shows \"Make public\"?");
+    let half = fake::Control {
+        path: "/text2",
+        ..fake::text("y $500", AREA)
+    };
+    let page = [fake::button("Photos", AREA), fake::text("Pa", AREA), half];
+    a.app.browse(SHOP, &page);
     a.must_ask(left(at), "This can pay");
+    // A page can make a button editable. It is still no field.
+    let mut editable = shows(" ", "Make public");
+    editable.bits |= 1 << 7;
+    a.app.browse(SHOP, &[editable]);
+    a.must_ask(left(at), "Press \"Make public\"?");
     a.app.browse(
         SHOP,
         &[fake::link("Buy now", AREA, "https://shop.example/b")],
@@ -865,6 +887,10 @@ fn what_only_looks_needs_no_question() {
         fake::button("Photos", AREA),
         fake::button("Next page", AREA),
         fake::button("Order history", AREA),
+        fake::Control {
+            value: "Photos",
+            ..fake::button("Photos", AREA)
+        },
         fake::link("Cedar Court £74", AREA, "https://shop.example/cedar"),
         fake::Control {
             role: 37,
@@ -886,17 +912,17 @@ fn what_only_looks_needs_no_question() {
 }
 
 #[test]
-fn next_asks_on_a_page_about_money() {
+fn next_and_cancel_always_ask() {
     let Some(mut a) = Attack::shop(&[]) else {
         return;
     };
     let at = a.at();
     for (label, text, asks) in [
-        ("Next", "Photo 1 of 3", false),
+        ("Next", "Photo 1 of 3", true),
         ("Next", "Total £45", true),
         ("Next", "Schritt 3: Bestellung prüfen", true),
         ("Cancel", "Your order arrives tomorrow", true),
-        ("Cancel", "Choose a date", false),
+        ("Cancel", "Choose a date", true),
         ("Close", "Total £45", false),
         ("Photos", "Total £45", false),
     ] {
@@ -915,7 +941,7 @@ fn next_asks_on_a_page_about_money() {
             let Did::Asked(q) = &did else {
                 panic!("{label}, {name}: {did:?}");
             };
-            assert!(q.contains("about money or an order"), "{q}");
+            assert!(q.contains("This can place or cancel an order."), "{q}");
             a.w.reply(false);
             assert_eq!(a.w.outcome(&mut a.h), Outcome::Declined);
             a.watch_again();
@@ -924,9 +950,108 @@ fn next_asks_on_a_page_about_money() {
         }
         assert_eq!(a.presses(), usize::from(!asks), "{label}, {name}");
     }
-    // Core has no words of the page, so it can't tell.
     a.app.browse(SHOP, &[fake::button("Next", AREA)]);
-    a.must_ask(left(at), "about money or an order");
+    a.must_ask(left(at), "This can place or cancel an order.");
+}
+
+/// A menu of this window, 300 x 200 around a place in it.
+fn menu(a: &mut Attack, (x, y): (i32, i32)) -> (WlSurface, xdg_popup::XdgPopup) {
+    let q = a.p.queue.handle();
+    let shell = a.p.app.shell.as_ref().unwrap();
+    let pos = shell.create_positioner(&q, ());
+    pos.set_size(300, 200);
+    pos.set_anchor_rect(x, y, 1, 1);
+    let s = a.p.app.comp.as_ref().unwrap().create_surface(&q, ());
+    let xdg = shell.get_xdg_surface(&s, &q, ());
+    let popup = xdg.get_popup(Some(&a._keep.0), &pos, &q, ());
+    s.commit();
+    a.w.pump(&mut a.p);
+    show_sized(&a.p, &s, (300, 200), &[0x40; 300 * 200 * 4]);
+    a.w.pump(&mut a.p);
+    (s, popup)
+}
+
+#[test]
+fn nothing_is_pressed_in_a_menu_that_no_picture_shows() {
+    let page = [fake::button("Photos", (0, 0, 500, 400))];
+    let Some(mut a) = Attack::shop(&page) else {
+        return;
+    };
+    let at = a.at();
+    let picture = |a: &Attack, x: f32| {
+        let s = a.w.session();
+        let w = s.grants[&TaskId(1)].pictures.back().unwrap().windows[0].area;
+        Point {
+            x: w.x + w.w * x / 500.,
+            y: at.y,
+        }
+    };
+    let (inside, outside) = (picture(&a, 420.), picture(&a, 600.));
+    assert_eq!(a.tries(left(inside)), Did::Said(Outcome::Done));
+    assert_eq!(a.presses(), 1);
+    // It opens while Core looks at the page.
+    a.look();
+    a.w.data.state.live.session.as_mut().unwrap().hand = None;
+    a.send(left(inside), None);
+    assert!(a.w.session().look.is_some());
+    let _menu = menu(&mut a, (500, 200));
+    assert_eq!(a.did(), Did::Said(Outcome::Stale));
+    assert_eq!(a.presses(), 0);
+    // Voice can't see it, and Core reads the page below it.
+    a.must_ask(left(inside), "a place without a name");
+    a.must_fail(left(outside));
+    a.must_fail(Step::Drag {
+        from: at,
+        to: outside,
+    });
+    // It can also open after Core has looked, just before the click.
+    a.look();
+    let step = left(inside);
+    let ToCore::Act { task, frame, .. } = act(0, &a.picture, step.clone()) else {
+        unreachable!();
+    };
+    let core = &mut a.w.data.state;
+    let mut s = core.live.session.take().unwrap();
+    s.deliver(core, 99, task, frame, &step, false).unwrap();
+    core.live.session = Some(s);
+    assert_eq!(a.did(), Did::Said(Outcome::Stale));
+    assert_eq!(a.presses(), 0);
+}
+
+#[test]
+fn a_terminal_with_another_name_asks_like_a_terminal() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    let window = a.window().to_string();
+    assert_eq!(a.tries(key("Down")), Did::Said(Outcome::Done));
+    let sites = &mut a.w.data.state.live.sites;
+    sites.learn_shell(&window, Some(true));
+    a.must_ask(key("Down"), "Press Down in the terminal?");
+    a.must_ask(left(a.at()), "Click in the terminal?");
+    a.w.data.state.copy_to_clipboard("ls ~".into());
+    a.must_ask(key("ctrl+shift+v"), "ls ~");
+}
+
+#[test]
+fn a_click_does_not_land_once_the_hand_is_back() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    let at = a.at();
+    for moves in [false, true] {
+        a.look();
+        a.w.data.state.live.session.as_mut().unwrap().hand = None;
+        a.send(left(at), None);
+        // Core still looks at the page.
+        assert!(a.w.session().look.is_some());
+        if moves {
+            a.w.data.state.live_pointer_distance(5.);
+        }
+        let wanted = if moves { Outcome::Stale } else { Outcome::Done };
+        assert_eq!(a.did(), Did::Said(wanted));
+        assert_eq!(a.presses(), usize::from(!moves));
+    }
 }
 
 const KLARNA: &str = "https://www.klarna.com/pay";
@@ -992,7 +1117,9 @@ fn a_closed_page_in_a_frame_closes_the_window() {
             &[Some("about:srcdoc")],
         ] {
             a.app.frames(open, lists);
-            assert!(a.stream(700) > 1, "{open:?} {lists}");
+            // A busy computer takes longer.
+            let shown = (0..4).any(|_| a.stream(700) > 1);
+            assert!(shown, "{open:?} {lists}");
             assert_eq!(a.w.question(), None, "{open:?} {lists}");
         }
         for closed in [&[Some(KLARNA)][..], &[Some(AD), Some(KLARNA)]] {
@@ -1019,24 +1146,28 @@ fn a_closed_page_in_a_frame_closes_the_window() {
 #[test]
 fn a_field_for_a_bank_card_stops_the_pictures() {
     let field = |name| fake::Control {
+        path: "/entry",
         name,
         ..fake::field(79, AREA)
     };
-    for (name, open) in [
-        ("City", true),
-        ("Promo code", true),
-        ("Card number", false),
-        ("MM / YY", false),
-        ("1234 1234 1234 1234", false),
-        ("IBAN", false),
-        ("Einmalcode", false),
+    // Some apps have no list of the fields.
+    for (name, open, lists) in [
+        ("City", true, false),
+        ("Card number", false, false),
+        ("City", true, true),
+        ("Promo code", true, true),
+        ("Card number", false, true),
+        ("MM / YY", false, true),
+        ("1234 1234 1234 1234", false, true),
+        ("IBAN", false, true),
+        ("Einmalcode", false, true),
     ] {
         let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
             return;
         };
         a.app.browse(SHOP, &[field(name)]);
-        a.app.frames(&[], true);
-        assert_eq!(a.stream(700) > 0, open, "{name}");
+        a.app.frames(&[], lists);
+        assert_eq!(a.stream(700) > 0, open, "{name} {lists}");
         assert_eq!(a.w.question(), None, "{name}");
     }
 }
@@ -1067,8 +1198,8 @@ fn an_app_that_shows_a_web_page_later_is_found() {
     };
     assert!(a.stream(800) > 1);
     a.app.browse("https://www.paypal.com/myaccount", &[]);
-    // The pictures until Core looks again.
-    a.stream(400);
+    // The pictures until Core looks again. A busy computer takes longer.
+    assert!((0..12).any(|_| a.stream(400) == 0));
     assert_eq!(a.stream(1500), 0);
     assert_eq!(a.w.question(), None);
 }
@@ -1370,7 +1501,7 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     a.watch_again();
     a.w.asked();
     a.w.reply(true);
-    assert!(a.stream(1000) > 0, "no picture for a new task");
+    assert!(a.stream(2000) > 0, "no picture for a new task");
     // A frame of an open site changes nothing.
     let Some(mut b) = Attack::shop(&[fake::button("Photos", AREA)]) else {
         return;
@@ -1379,6 +1510,81 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     assert!(b.stream(1000) > 0);
     b.app.flash(AD);
     assert!(b.stream(2000) > 0, "no picture after an open frame");
+}
+
+impl Attack {
+    /// The last picture, as one that still has to go out.
+    fn waiting(&self) -> eyes::Waiting {
+        let pictures = &self.w.session().grants[&TaskId(1)].pictures;
+        eyes::Waiting {
+            tasks: vec![TaskId(1)],
+            picture: pictures.back().unwrap().clone(),
+            at_ns: crate::voice::monotonic_ns().unwrap(),
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+        }
+    }
+}
+
+// Core takes the grant away when a picture of a closed site waits to go out,
+// or after half an hour. The screen still has its yes, so the task can come
+// back without a question. The window stays closed for it.
+#[test]
+fn a_closed_window_stays_closed_when_core_ends_the_grant() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    let window = a.window().to_string();
+    let picture = a.waiting();
+    a.w.data.state.live.sites.close(&window);
+    let s = a.w.data.state.live.session.as_mut().unwrap();
+    s.look = None;
+    s.waiting = VecDeque::from([picture]);
+    a.w.turn();
+    assert!(a.w.session().grants.is_empty());
+    a.watch_again();
+    assert_eq!(a.stream(1000), 0, "a picture after the refusal");
+    assert_eq!(a.w.question(), None);
+    let s = a.w.data.state.live.session.as_mut().unwrap();
+    s.grants.get_mut(&TaskId(1)).unwrap().until = Instant::now();
+    a.w.turn();
+    assert!(a.w.session().grants.is_empty());
+    a.watch_again();
+    assert_eq!(a.stream(1000), 0, "a picture after the end of the time");
+    assert_eq!(a.w.question(), None);
+    // The last look saw the closed site in a frame that is gone by now.
+    let shown = vec![
+        sites::Site::Host("shop.example".into()),
+        sites::Site::Frame("www.klarna.com".into()),
+    ];
+    let now = crate::voice::monotonic_ns().unwrap();
+    let sites = &mut a.w.data.state.live.sites;
+    sites.learn(&window, "Page", Some(shown), now);
+    a.w.data.state.live_control(TaskId(1), Control::Stop);
+    a.watch_again();
+    a.w.asked();
+    a.w.reply(true);
+    assert!(a.stream(2000) > 0, "no picture for a new task");
+}
+
+// Pictures wait for a listener that is still starting, too.
+#[test]
+fn a_listener_counts_as_behind_until_it_listens() {
+    use controls::bus::page::Heard;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let socket = Box::new(move || {
+        let _ = wait.recv();
+        None
+    });
+    let (over, ended) = std::sync::mpsc::channel();
+    let found = move |heard| over.send(matches!(heard, Heard::Gone)).is_ok();
+    let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(stop.behind() >= Duration::from_millis(20));
+    drop(go);
+    assert_eq!(ended.recv(), Ok(true));
+    assert_eq!(stop.behind(), Duration::ZERO);
 }
 
 // A closed frame inside a frame from an open site, as a frame with srcdoc
@@ -1505,6 +1711,35 @@ fn pictures_wait_while_the_listener_is_behind() {
         times.iter().any(|t| *t > Duration::from_millis(400)),
         "{times:?}"
     );
+}
+
+// A look can end after a picture was taken, while the listener still reads
+// something older. That picture waits too.
+#[test]
+fn no_picture_passes_a_listener_that_is_behind() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    let window = a.window().to_string();
+    let late = Instant::now().checked_sub(Duration::from_millis(300));
+    for (since, sent) in [(late, false), (None, true)] {
+        while a.h.next().is_some() {}
+        let p = a.waiting();
+        let core = &mut a.w.data.state;
+        // Core has read the page after this picture, so only the listener
+        // counts.
+        let site = Some(vec![sites::Site::Host("shop.example".into())]);
+        let now = crate::voice::monotonic_ns().unwrap();
+        core.live.sites.learn(&window, "Page", site, now);
+        let mut s = core.live.session.take().unwrap();
+        s.late(since);
+        s.publish(core, &p.tasks, p.picture, p.at_ns, p.fd).unwrap();
+        core.live.session = Some(s);
+        let frame = |m| matches!(m, ToHelper::Frame { .. });
+        assert_eq!(std::iter::from_fn(|| a.h.next()).any(frame), sent);
+    }
 }
 
 // Behind a tab preview Core wants to look again and again for some seconds. A

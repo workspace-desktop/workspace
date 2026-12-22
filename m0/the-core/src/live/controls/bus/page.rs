@@ -41,8 +41,13 @@ impl Spot {
     pub fn pressable(&self) -> bool {
         seen::active(self.role)
     }
+    /// A place to write, by its role.
+    pub fn entry(&self) -> bool {
+        matches!(self.role, 40 | 61 | 79)
+    }
+    /// A page can make a button editable. It stays a button.
     pub fn field(&self) -> bool {
-        matches!(self.role, 40 | 61 | 79) || self.bits & Node::EDITABLE != 0
+        self.entry() || self.bits & Node::EDITABLE != 0 && (self.role == 56 || !self.pressable())
     }
     pub fn secret(&self) -> bool {
         self.role == 40
@@ -54,11 +59,38 @@ impl Spot {
     pub fn opens(&self) -> bool {
         matches!(self.role, 7 | 32 | 37 | 44 | 56 | 88 | 90 | 91)
     }
+    fn shows(&mut self, text: &str) {
+        let (text, long) = cut(text.trim().into(), LABEL);
+        self.cut |= long;
+        if !text.is_empty() && text != self.name.trim() && !self.texts.contains(&text) {
+            self.texts.push(text);
+        }
+    }
+    /// The words that show inside it, as one text.
+    pub fn shown(&self) -> String {
+        let mut all = String::new();
+        for text in &self.texts {
+            // Chromium tells the text of a part and then of the parts in it.
+            if !all.contains(text.as_str()) {
+                all += if all.is_empty() { "" } else { " " };
+                all += text;
+            }
+        }
+        all
+    }
     /// What the question calls it.
-    pub fn label(&self) -> &str {
-        let names = std::iter::once(&self.name).chain(&self.texts);
-        let mut named = names.map(|n| n.trim()).filter(|n| !n.is_empty());
-        named.next().unwrap_or_default()
+    pub fn label(&self) -> String {
+        match self.name.trim() {
+            "" => self.shown(),
+            name => name.into(),
+        }
+    }
+    /// Everything it is called or shows, also as one word: a page can cut
+    /// "Pay" into two parts.
+    pub fn names(&self) -> impl Iterator<Item = String> + '_ {
+        let one = [self.shown(), self.texts.concat()];
+        let each = std::iter::once(&self.name).chain(&self.texts).cloned();
+        each.chain(one)
     }
 }
 
@@ -108,12 +140,16 @@ const FIELDS: usize = 100;
 /// The windows of an app read for popups drawn into its window. Chromium
 /// has three or four.
 const BUBBLES: usize = 32;
+/// The most parts of one control that Core reads.
+const INNER: usize = 64;
 /// A label that says more than this is no label.
 pub(super) const LABEL: usize = 400;
 
 /// Firefox gives the second role to a page that calls itself an application.
 const PAGES: &[u32] = &[82, 95, 78];
 const FRAME: u32 = 28;
+/// What a card number can be in.
+const HOLDS: &[u32] = &[11, 40, 52, 61, 79];
 const EMBEDS: u32 = 13;
 const TEXT: &str = "org.a11y.atspi.Text";
 
@@ -220,6 +256,11 @@ impl Stop {
         let since = held.ok().and_then(|h| h.behind);
         since.map_or(Duration::ZERO, |t| t.elapsed())
     }
+
+    #[cfg(test)]
+    pub(in crate::live) fn late(&self, since: Option<Instant>) {
+        self.0.lock().unwrap().behind = since;
+    }
 }
 
 impl Drop for Stop {
@@ -266,6 +307,8 @@ pub(in crate::live) fn watch(
 ) -> Option<Stop> {
     let stop = Stop(Arc::default());
     let held = stop.0.clone();
+    // Until it listens it hears nothing.
+    held.lock().ok()?.behind = Some(Instant::now());
     std::thread::Builder::new()
         .name("live-watch".into())
         .spawn(move || {
@@ -820,10 +863,12 @@ impl Bus {
     /// Whether the page or a frame in it asks for a bank card or a code.
     /// More fields than Core reads make the page unsure.
     async fn card(&self, peer: &str, page: &str, found: &mut Page) -> Result<bool> {
+        let fields = self.matches(peer, page, HOLDS, false).await?;
+        self.holds_card(peer, fields, found).await
+    }
+
+    async fn holds_card(&self, peer: &str, fields: Vec<String>, found: &mut Page) -> Result<bool> {
         use voice_protocol::harmless::{card, fields_hold_card, plain};
-        let fields = self
-            .matches(peer, page, &[11, 40, 52, 61, 79], false)
-            .await?;
         found.unsure |= fields.len() > FIELDS;
         let mut held = vec![];
         for path in fields.into_iter().take(FIELDS) {
@@ -867,8 +912,10 @@ impl Bus {
         found: &mut Page,
     ) -> Result<()> {
         let mut queue = VecDeque::from([(window.to_owned(), false)]);
+        let mut fields = vec![];
         for _ in 0..NODES {
             let Some((path, inside)) = queue.pop_front() else {
+                found.card |= self.holds_card(peer, fields, found).await?;
                 return Ok(());
             };
             let node = self.node(peer, &path).await?;
@@ -893,6 +940,9 @@ impl Bus {
                         continue;
                     }
                 }
+            }
+            if inside && node.role.is_some_and(|r| HOLDS.contains(&r)) {
+                fields.push(path.clone());
             }
             // No page is inside a menu, a button or a text.
             if matches!(node.role, Some(29 | 33..=35 | 41..=43 | 48 | 61..=64 | 79))
@@ -930,7 +980,7 @@ impl Bus {
                     spot.name.clear();
                 }
                 if spot.pressable() {
-                    if !spot.field() {
+                    if !spot.entry() {
                         self.texts(peer, &path, &mut spot).await?;
                     }
                     return Ok(spot);
@@ -996,19 +1046,22 @@ impl Bus {
 
     async fn texts(&self, peer: &str, path: &str, spot: &mut Spot) -> Result<()> {
         let mut queue = VecDeque::from([path.to_owned()]);
-        for _ in 0..8 {
+        for _ in 0..INNER {
             let Some(path) = queue.pop_front() else {
                 return Ok(());
             };
-            for child in self.children(peer, &path).await?.into_iter().take(8) {
-                let (name, long) = cut(self.name(peer, &child).await?, LABEL);
-                spot.cut |= long;
-                if !name.trim().is_empty() && spot.texts.len() < 16 {
-                    spot.texts.push(name);
-                }
+            // Firefox tells the words that show only here, and Chromium as
+            // the names of the parts. Each part stands as one mark in it.
+            let text: Result<String> = self
+                .call(peer, &path, TEXT, "GetText", &(0i32, -1i32))
+                .await;
+            spot.shows(&text.unwrap_or_default().replace('\u{fffc}', " "));
+            for child in self.children(peer, &path).await? {
+                spot.shows(&self.name(peer, &child).await?);
                 queue.push_back(child);
             }
         }
+        spot.cut |= !queue.is_empty();
         Ok(())
     }
 

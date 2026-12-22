@@ -586,8 +586,7 @@ pub fn costs(page: &str) -> bool {
     })
 }
 
-/// Whether a button with this label can end an order on a page that `costs`:
-/// place it, or call it off.
+/// Whether a button with this label can end an order: place it, or call it off.
 pub fn goes_on(label: &str) -> bool {
     matches!(plain(label).as_str(), "next" | "cancel" | "abbrechen")
 }

@@ -792,7 +792,7 @@ impl Session {
         }
         for task in gone {
             let place = self.grants[&task].place.clone();
-            self.control(core, task, Control::Stop)?;
+            self.leave(core, task)?;
             self.send(ToHelper::Watching {
                 task,
                 place,
@@ -853,7 +853,8 @@ impl Session {
         if p.windows.iter().any(|w| {
             core.live_gate_since(&p.place, w, at_ns) != Gate::Open
                 || core.live_moved(&p.place, w, at_ns)
-        }) {
+        }) || self.behind(&p.place, &p.windows)
+        {
             // Core reads the app for the first one now. A newer picture may
             // not take its place, or a slow app would never get one out.
             let mut read = matches!(&self.look, Some(l) if matches!(l.why, look::Why::Pictures));

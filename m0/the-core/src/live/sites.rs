@@ -470,6 +470,9 @@ const HIDDEN: u64 = 5_000_000_000;
 /// The longest time until Core looks again at an app that is no browser.
 const LOOK_AGAIN: u64 = 3_000_000_000;
 
+/// So many windows can be closed or unsure. With more, all of them are.
+const MOST: usize = 256;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Gate {
     Open,
@@ -717,8 +720,6 @@ impl Sites {
     pub(super) fn forget_answers(&mut self) {
         self.agreed.clear();
         self.refused.clear();
-        self.closed.clear();
-        self.unsure.clear();
     }
 
     /// A frame at this address closes the window it shows in.
@@ -730,24 +731,30 @@ impl Sites {
     /// This window showed a closed site. It stays closed until no task is
     /// left.
     pub(super) fn close(&mut self, window: &str) {
-        if self.closed.len() >= 256 {
-            self.closed.clear();
+        if self.closed.len() < MOST {
+            self.closed.insert(window.into());
         }
-        self.closed.insert(window.into());
     }
 
     /// The browser of this window added more than Core could read.
     pub(super) fn unsure(&mut self, window: &str) {
-        if self.unsure.len() >= 256 {
-            self.unsure.clear();
+        if self.unsure.len() < MOST {
+            self.unsure.insert(window.into());
         }
-        self.unsure.insert(window.into());
+    }
+
+    /// The process of this window is a terminal.
+    pub(super) fn runs_terminal(&self, window: &str) -> bool {
+        self.shells.get(window) == Some(&Some(true))
     }
 
     /// No task is left.
     pub(super) fn tasks_over(&mut self) {
         self.closed.clear();
         self.unsure.clear();
+        // A window that showed a closed site is not read again until its
+        // title changes. The next task looks for itself.
+        self.known.clear();
         // An answer for a terminal or a secret file covers one task: such a
         // window can show something else at the next.
         let per_task = |k: &String| !(k.starts_with("terminal ") || k.starts_with("secret "));
@@ -803,7 +810,7 @@ impl Sites {
     /// `taken` is when the picture was taken that would show this window. The
     /// address has to be newer. Zero takes what Core knows already.
     pub(super) fn gate(&self, window: &str, title: &str, app: &str, taken: u64) -> Gate {
-        if self.own.bans_app(app) || self.closed.contains(window) {
+        if self.own.bans_app(app) || self.closed.contains(window) || self.closed.len() >= MOST {
             return Gate::Never;
         }
         if !self.web(app) {
@@ -883,7 +890,8 @@ impl Sites {
         };
         let private = self.private(window);
         let mut gate = Gate::Open;
-        let unsure = self.unsure.contains(window).then_some(&Site::Unknown);
+        let unsure = self.unsure.contains(window) || self.unsure.len() >= MOST;
+        let unsure = unsure.then_some(&Site::Unknown);
         for site in known.sites.iter().chain(unsure) {
             match self.page(site, title, app, private) {
                 Gate::Open => {}
@@ -1103,7 +1111,16 @@ mod tests {
         assert_eq!(s.gate("1", "Rooms", "firefox", 0), Gate::Never);
         assert_eq!(show(&mut s, "New Tab", "about:newtab", 60), Gate::Open);
         // Escape twice takes every answer back.
+        s.close("2");
         s.forget_answers();
+        assert_eq!(s.gate("2", "Rooms", "firefox", 0), Gate::Never);
+        for n in 3..2 + MOST {
+            assert_ne!(s.gate("1", "New Tab", "firefox", 0), Gate::Never);
+            s.close(&n.to_string());
+        }
+        assert_eq!(s.gate("1", "New Tab", "firefox", 0), Gate::Never);
+        s.tasks_over();
+        assert_ne!(s.gate("2", "Rooms", "firefox", 0), Gate::Never);
         assert!(matches!(
             show(&mut s, "Rooms", "https://booking.example/", 70),
             Gate::Ask(_)

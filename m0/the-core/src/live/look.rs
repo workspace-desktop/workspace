@@ -87,6 +87,11 @@ pub(super) fn key(place: &Place, window: u64) -> String {
     }
 }
 
+/// Whether a click there would land in a menu or another popup.
+fn in_menu(core: &TheCore, p: &Picture, at: Point) -> bool {
+    p.output.is_some() && hands::lands(core, p, at).is_some_and(|(_, popup)| popup)
+}
+
 fn under(p: &Picture, at: Point) -> Option<&WindowInfo> {
     p.windows.iter().find(|w| {
         let a = w.area;
@@ -169,7 +174,8 @@ impl Session {
                 }
             };
             // The app would answer for the page below the menu.
-            let menu = p.output.is_some() && hands::menu_root(core).is_some();
+            let menu = p.output.is_some()
+                && (hands::menu_root(core).is_some() || at.iter().any(|at| in_menu(core, p, *at)));
             let middle = |a: Area| Point {
                 x: a.x + a.w / 2.,
                 y: a.y + a.h / 2.,
@@ -314,8 +320,13 @@ impl Session {
         self.watches.retain(|_, w| !w.gone || w.unsure);
     }
 
+    #[cfg(test)]
+    pub(super) fn late(&self, since: Option<Instant>) {
+        self.watches.values().for_each(|w| w.stop.late(since));
+    }
+
     /// Events of a browser in this picture wait to be read.
-    fn behind(&self, place: &Place, windows: &[WindowInfo]) -> bool {
+    pub(super) fn behind(&self, place: &Place, windows: &[WindowInfo]) -> bool {
         self.watches.values().any(|w| {
             w.stop.behind() > BEHIND
                 && windows
@@ -571,7 +582,7 @@ impl Session {
         let Some(place) = self.grants.get(&task).map(|g| g.place.clone()) else {
             return Ok(());
         };
-        self.control(core, task, Control::Stop)?;
+        self.leave(core, task)?;
         self.send(ToHelper::Watching {
             task,
             place,
@@ -636,6 +647,18 @@ impl Session {
                 .or(other.map(String::from))
                 .map_or(View::Go, question);
         }
+        // A menu can hang out over another window or none. No picture shows
+        // it, so Voice can't mean it.
+        let points = steps::reads(step).0;
+        let lands = |at: &Point| hands::lands(core, p, *at).map(|(window, _)| window);
+        if p.output.is_some()
+            && points
+                .iter()
+                .zip(&windows)
+                .any(|(at, w)| lands(at).is_some_and(|id| w.is_none_or(|w| w.window != id)))
+        {
+            return View::Refuse;
+        }
         // The step finds out by itself that it has no target.
         let Some(w) = windows[0] else {
             return View::Go;
@@ -675,6 +698,13 @@ impl Session {
         let web = sites.web(&w.app);
         let (places, focus) = steps::reads(step);
         let page = self.found.as_ref();
+        if !game
+            && page.is_some_and(|p| p.spots.iter().any(Option::is_some))
+            && places.iter().any(|at| in_menu(core, p, *at))
+        {
+            // It opened over the place that Core has just read.
+            return View::Stale;
+        }
         if page.is_none() && !game && (web || focus || !places.is_empty()) {
             return View::Look(w.clone(), places, focus);
         }
@@ -709,8 +739,6 @@ impl Session {
                     let link = s.link.as_ref();
                     link.is_some_and(|l| sites.leads_away(&window, l))
                 }),
-                costs: spots().any(|s| s.goes_on())
-                    && (page.is_some_and(|p| p.card) || p.seen.as_ref().is_none_or(|s| s.costs())),
             },
         );
         match verdict {
@@ -732,6 +760,30 @@ impl Session {
         }
     }
 
+    /// A menu is now over the place that this step presses, or another window
+    /// has it. After a yes, a menu of the same window is fine.
+    pub(super) fn covered(
+        &self,
+        core: &TheCore,
+        task: TaskId,
+        frame: u64,
+        step: &Step,
+        approved: bool,
+    ) -> bool {
+        let Ok(p) = self.picture(task, frame) else {
+            return false;
+        };
+        let windows = touched(p, step);
+        let points = steps::reads(step).0;
+        p.output.is_some()
+            && points.iter().zip(windows).any(|(at, w)| {
+                hands::lands(core, p, *at).is_some_and(|(id, menu)| {
+                    // The menu of a game belongs to it.
+                    w.is_none_or(|w| w.window != id || menu && !approved && !sites::game(&w.app))
+                })
+            })
+    }
+
     /// A page with a button to write or send a message is a mailbox, also if
     /// its address is on no list.
     fn writes_mail<'a>(
@@ -741,7 +793,7 @@ impl Session {
     ) -> bool {
         use voice_protocol::harmless::writes_mail;
         let told = p.seen.iter().flat_map(|s| s.buttons());
-        spots.into_iter().any(|s| writes_mail(s.label()))
+        spots.into_iter().any(|s| writes_mail(&s.label()))
             || told.into_iter().any(|b| writes_mail(&b))
     }
 
@@ -781,7 +833,7 @@ impl Session {
                     // The question about a paste has shown the text itself.
                     let same = match &yes {
                         Some(yes) => *yes == now,
-                        None => cfg!(test) || paste::requested(&p, step),
+                        None => cfg!(test) || paste::requested(core, &p, step),
                     };
                     // The question said that Core can't read this place. Now
                     // it can, because the page was still loading.
@@ -797,7 +849,7 @@ impl Session {
                         return Some(self.reply(id, Outcome::Changed));
                     }
                 }
-                if paste::requested(&p, step) {
+                if paste::requested(core, &p, step) {
                     if !matches!(step, Step::Press { .. })
                         || p.snapshot.is_none()
                         || hands::menu_root(core).is_some()

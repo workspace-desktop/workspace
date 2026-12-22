@@ -55,8 +55,11 @@ pub(super) fn active(role: u32) -> bool {
 
 impl Told {
     fn contains(&self, (x, y): Place) -> bool {
+        let inside = |at: i32, start: i32, size: i32| {
+            at >= start && i64::from(at) < i64::from(start) + i64::from(size)
+        };
         self.area
-            .is_some_and(|(l, t, w, h)| x >= l && y >= t && x < l + w && y < t + h)
+            .is_some_and(|(l, t, w, h)| inside(x, l, w) && inside(y, t, h))
     }
 
     // A field never gives its name. Its role and state can still change.
@@ -115,14 +118,6 @@ impl Seen {
         let app = self.0.lock().unwrap();
         let buttons = app.nodes.values().filter(|n| n.role == Some(43));
         buttons.filter_map(|n| n.name.clone()).collect()
-    }
-
-    /// Whether any text the app told the helper about is about money or an order.
-    pub(in crate::live) fn costs(&self) -> bool {
-        use voice_protocol::harmless::{costs, plain};
-        let app = self.0.lock().unwrap();
-        let mut names = app.nodes.values().filter_map(|n| n.name.as_ref());
-        names.any(|n| costs(&plain(n)))
     }
 
     /// The fields that had the focus when the app told the helper about them.
@@ -332,8 +327,8 @@ pub(in crate::live) mod fake {
     /// Where a control is, if it is not in the window itself.
     fn parent(path: &str) -> &'static str {
         match path {
-            "/text" => "/button",
-            "/frame" => "/page",
+            "/text" | "/text2" => "/button",
+            "/frame" | "/entry" => "/page",
             "/doc" => "/frame",
             "/frame2" => "/doc",
             "/doc2" => "/frame2",
@@ -650,11 +645,13 @@ pub(in crate::live) mod fake {
                 "/window",
                 "/button",
                 "/field",
+                "/entry",
                 "/cover",
                 "/inner",
                 ROOT,
                 "/page",
                 "/text",
+                "/text2",
                 "/frame",
                 "/doc",
                 "/frame2",
@@ -675,7 +672,8 @@ pub(in crate::live) mod fake {
             for path in ["/page", "/doc", "/doc2", "/bubbledoc"] {
                 app = app.serve_at(path, Document(url.clone(), path)).unwrap();
             }
-            for path in std::iter::once("/field").chain((0..120).map(more)) {
+            let texts = ["/field", "/entry", "/button", "/text", "/text2"];
+            for path in texts.into_iter().chain((0..120).map(more)) {
                 app = app
                     .serve_at(path, Text(Access(page.clone(), path)))
                     .unwrap();
@@ -796,6 +794,7 @@ pub(in crate::live) mod fake {
             wait: &'static str,
             ms: u64,
         ) -> bool {
+            self.listened();
             self.frames(urls, lists);
             if let Some(frame) = self
                 .page
@@ -818,7 +817,7 @@ pub(in crate::live) mod fake {
             let Some(app) = &self._app else {
                 return false;
             };
-            if !self.heard() {
+            if !self.listened() {
                 return false;
             }
             let child = zbus::zvariant::ObjectPath::try_from(child).unwrap();
@@ -833,7 +832,7 @@ pub(in crate::live) mod fake {
         /// The app adds `n` children at once, as a busy page makes Firefox
         /// tell.
         pub fn flood(&self, n: usize) -> bool {
-            let Some(app) = self._app.as_ref().filter(|_| self.heard()) else {
+            let Some(app) = self._app.as_ref().filter(|_| self.listened()) else {
                 return false;
             };
             let child = zbus::zvariant::ObjectPath::try_from("/button").unwrap();
@@ -844,6 +843,14 @@ pub(in crate::live) mod fake {
             (0..n).all(|_| {
                 app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event)
                     .is_ok()
+            })
+        }
+
+        /// Wait until somebody listens. A busy computer takes a while.
+        fn listened(&self) -> bool {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                self.heard()
             })
         }
 
@@ -1017,6 +1024,16 @@ pub(in crate::live) mod fake {
 mod tests {
     use super::fake::{button, field, App, Control};
     use super::*;
+
+    #[test]
+    fn an_app_can_name_any_size() {
+        let told = |area| Told {
+            area: Some(area),
+            ..Told::default()
+        };
+        assert!(told((5, 5, i32::MAX, i32::MAX)).contains((9, 9)));
+        assert!(!told((i32::MIN, 5, i32::MIN, 9)).contains((9, 9)));
+    }
 
     fn window() -> WindowInfo {
         WindowInfo {

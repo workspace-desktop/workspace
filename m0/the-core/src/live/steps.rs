@@ -32,9 +32,6 @@ pub(super) struct Where<'a> {
     pub ask: bool,
     /// A link under the click goes from a list of results to another site.
     pub away: bool,
-    /// The page is about money or an order, or Core can't tell. Then "Next"
-    /// can be the last step.
-    pub costs: bool,
 }
 
 fn quoted(label: &str) -> String {
@@ -65,19 +62,18 @@ fn does(weight: Option<Weight>) -> &'static str {
     }
 }
 
-const MONEY: &str = " This page can be about money or an order.";
+const ORDERS: &str = " This can place or cancel an order.";
 
 impl Spot {
-    /// A button such as "Next", whatever the page is about.
+    /// A button such as "Next". What the page is about is only known from the
+    /// parts that Voice asked for, so it always needs a question.
     pub(super) fn goes_on(&self) -> bool {
-        let names = std::iter::once(&self.name).chain(&self.texts);
-        !self.opens() && names.into_iter().any(|n| harmless::goes_on(n))
+        !self.opens() && self.names().any(|n| harmless::goes_on(&n))
     }
 
     fn weight(&self) -> Option<Weight> {
         let text = !self.pressable() || self.opens();
-        let names = std::iter::once(&self.name).chain(&self.texts);
-        names.into_iter().find_map(|n| harmless::weighs(n, text))
+        self.names().find_map(|n| harmless::weighs(&n, text))
     }
 
     /// A left click on it only looks around.
@@ -85,11 +81,22 @@ impl Spot {
         if self.cut || self.weight().is_some() {
             return false;
         }
-        let readable = self.label().chars().any(char::is_alphanumeric);
-        if self.pressable() && self.field() {
+        if self.entry() {
             return true;
         }
-        readable && (self.opens() || harmless::harmless(self.label()))
+        let (label, shown) = (self.label(), self.shown());
+        let readable = label.chars().any(char::is_alphanumeric);
+        let looks = |s: &str| s.is_empty() || harmless::harmless(s);
+        readable && (self.opens() || looks(&label) && looks(&shown))
+    }
+
+    /// Its name, and the words that show if they are others.
+    fn called(&self) -> String {
+        let (name, shown) = (self.label(), self.shown());
+        if shown.is_empty() || harmless::plain(&name).contains(&harmless::plain(&shown)) {
+            return quoted(&name);
+        }
+        format!("{}, which shows {}", quoted(&name), quoted(&shown))
     }
 }
 
@@ -194,14 +201,15 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
                 Button::Middle => "Middle-click",
             };
             let name = spot.map(Spot::label).unwrap_or_default();
-            let last = w.costs && spot.is_some_and(Spot::goes_on);
+            let last = spot.is_some_and(Spot::goes_on);
             let question = if name.is_empty() {
                 format!("{how} a place without a name? Workspace can't read what is there.")
             } else {
                 let weight = spot.and_then(Spot::weight);
                 let last = weight.is_none() && last;
-                let what = if last { MONEY } else { does(weight) };
-                format!("{how} {}?{what}", quoted(name))
+                let what = if last { ORDERS } else { does(weight) };
+                let called = spot.map(Spot::called).unwrap_or_default();
+                format!("{how} {}?{what}", called)
             };
             let safe = spot.is_some_and(|s| s.safe() || w.away && s.link.is_some()) && !last;
             let reads = matches!(button, Button::Left | Button::Double)
@@ -213,8 +221,8 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
             (safe && *button == Button::Left, question)
         }
         Step::Drag { .. } => {
-            let name = |s: Option<&Spot>| match s.map(Spot::label) {
-                Some(name) if !name.is_empty() => quoted(name),
+            let name = |s: Option<&Spot>| match s {
+                Some(s) if !s.label().is_empty() => s.called(),
                 _ => "a place without a name".into(),
             };
             let ends = [spot(0), spot(1)];
@@ -292,7 +300,7 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
 /// Where the keys go.
 fn gets(focus: Option<&Spot>) -> String {
     match focus.map(Spot::label) {
-        Some(name) if !name.is_empty() => format!(" It goes to {}.", quoted(name)),
+        Some(name) if !name.is_empty() => format!(" It goes to {}.", quoted(&name)),
         _ => " Workspace can't read where it goes.".into(),
     }
 }

@@ -1284,6 +1284,70 @@ fn a_window_on_another_screen_needs_a_yes_for_that_screen() {
 }
 
 #[test]
+fn a_stop_reaches_a_task_that_has_no_grant_yet() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Waits {
+        Asked,
+        Later,
+        Queued,
+        Nothing,
+    }
+    for waits in [Waits::Asked, Waits::Later, Waits::Queued, Waits::Nothing] {
+        for button in [true, false] {
+            // What Voice itself says comes behind what it asked before.
+            if waits == Waits::Queued && !button {
+                continue;
+            }
+            let mut w = World::new();
+            w.settle();
+            let mut h = w.live();
+            match waits {
+                Waits::Asked => w.handle(watch(1), false),
+                Waits::Later => {
+                    w.data.state.voice.record(true);
+                    w.handle(watch(1), false);
+                }
+                Waits::Queued => {
+                    let s = w.data.state.live.session.as_mut().unwrap();
+                    s.queue.push_back(watch(1));
+                }
+                Waits::Nothing => {}
+            }
+            if button {
+                w.data.state.live_control(TaskId(1), Control::Stop);
+                let told = std::iter::from_fn(|| h.next()).any(|m| {
+                    matches!(
+                        m,
+                        ToHelper::Control {
+                            task: TaskId(1),
+                            action: Control::Stop
+                        }
+                    )
+                });
+                assert!(told, "{waits:?}");
+            } else {
+                let line = TaskLine {
+                    task: TaskId(1),
+                    title: "A task".into(),
+                    state: TaskState::Stopped,
+                    place: None,
+                };
+                let status = Status {
+                    heard: String::new(),
+                    read: 0,
+                    tasks: vec![line],
+                };
+                w.handle(ToCore::Status(status), false);
+            }
+            w.data.state.voice.record(false);
+            let s = w.session();
+            assert!(s.later.is_empty() && s.queue.is_empty(), "{waits:?}");
+            assert!(s.prompt.is_none(), "{waits:?}");
+        }
+    }
+}
+
+#[test]
 fn closed_windows_stay_closed_until_the_last_moving_task_ends() {
     let closed = |w: &World| {
         let gate = w.data.state.live.sites.gate("7", "Page", "firefox", 0);
@@ -1368,6 +1432,17 @@ fn closed_windows_stay_closed_until_the_last_moving_task_ends() {
     says(&mut w, TaskState::Working, TaskState::Stopped);
     assert!(closed(&w));
     says(&mut w, TaskState::Stopped, TaskState::Stopped);
+    assert!(!closed(&w));
+
+    // The user stops one task with its button. The other one goes on.
+    for task in [1, 2] {
+        w.handle(watch(task), true);
+        assert_eq!(result(&mut h), Outcome::Done);
+    }
+    w.data.state.live.sites.close("7");
+    w.data.state.live_control(TaskId(2), Control::Stop);
+    assert!(closed(&w));
+    w.data.state.end_live();
     assert!(!closed(&w));
 }
 

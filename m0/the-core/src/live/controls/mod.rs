@@ -167,7 +167,11 @@ impl Picture {
         let [w] = self.windows.as_slice() else {
             return None;
         };
-        if w.window != window || !w.focused || hands::terminal(w) || !core.live_unobstructed() {
+        if w.window != window
+            || !w.focused
+            || hands::terminal(core, self, w)
+            || !core.live_unobstructed()
+        {
             return None;
         }
         match &self.place {

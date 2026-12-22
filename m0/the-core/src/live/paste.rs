@@ -4,7 +4,7 @@ use super::*;
 use smithay::wayland::selection::data_device::request_data_device_client_selection;
 use std::io::{self, Read};
 
-pub(super) fn requested(picture: &eyes::Picture, step: &Step) -> bool {
+pub(super) fn requested(core: &TheCore, picture: &eyes::Picture, step: &Step) -> bool {
     let shortcut = match step {
         Step::Press { key } => {
             key.eq_ignore_ascii_case("ctrl+shift+v") || key.eq_ignore_ascii_case("shift+ctrl+v")
@@ -18,7 +18,7 @@ pub(super) fn requested(picture: &eyes::Picture, step: &Step) -> bool {
         && picture
             .windows
             .iter()
-            .any(|w| w.focused && hands::terminal(w))
+            .any(|w| w.focused && hands::terminal(core, picture, w))
 }
 
 pub(super) struct Reading {
