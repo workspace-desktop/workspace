@@ -1,0 +1,20 @@
+[
+  {"voice": {"speech": "parakeet"}},
+  {"voice": {"source": "chatgpt", "enabled": true, "profileId": "0123456789abcdef0123456789abcdef", "chatgptModel": "gpt-6.1-sol"}},
+  {"voice": {"source": "claude"}, "agent": {"claude": {"answersModel": "claude-haiku-5-5"}}},
+  {"voice": {"source": "claude", "enabled": true, "profileId": "0123456789abcdef0123456789abcdef", "chatgptModel": "gpt-6.1-sol"}, "agent": {"claude": {"answersModel": "claude-haiku-5-5", "screenModel": "claude-opus-5-5", "screenTasks": true}}},
+  {"voice": {"source": "chatgpt", "profileId": "0123456789abcdef0123456789abcdef", "chatgptModel": "gpt-6.1-sol"}, "agent": {"claude": {"screenModel": "claude-opus-5-5", "screenTasks": true}}},
+  {"voice": {"source": "local"}, "agent": {"localOnly": true, "claude": {"answersModel": "claude-haiku-5-5", "screenTasks": true}}},
+  {"voice": {"source": "local"}, "agent": {"claude": {"answersModel": "bad model", "screenModel": "bad model", "screenTasks": false}}},
+  {"voice": {"microphone": null}},
+  {"voice": {"quietMinutes": 60}},
+  {"voice": {"microphone": {"name": "alsa_input.usb-new", "description": "R\u00d8DECaster Duo"}}},
+  {},
+  {"voice": {}},
+  {"voice": {"warmSeconds": 1.0}},
+  {"voice": {"enabled": false, "key": "F8", "speech": "moonshine-small", "language": "en", "source": "local", "baseUrl": "http://127.0.0.1:11434/v1", "model": "", "format": "text", "warmSeconds": 0}},
+  {"voice": {"enabled": true, "key": "F6", "speech": "moonshine-tiny", "baseUrl": "http://[::1]:65535/v1", "model": "Granite_4.1/3b:Q-4", "format": "bufferedTools", "warmSeconds": 60}},
+  {"voice": {"key": "F7", "model": "a", "baseUrl": "http://127.0.0.2:1/v1"}},
+  {"voice": {"key": "F9", "model": "granite4.1:3b", "format": "tools", "warmSeconds": 13}},
+  {"voice": {"key": "F10", "model": "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"}}
+]

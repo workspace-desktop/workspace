@@ -92,5 +92,5 @@
       "theme": "auto"
     }
   },
-  "theme_css": "/* Continuous: flat and square, a near-black taskbar. */\n@define-color theshell_surface_tint #1f1f1f;\n@define-color theshell_panel_tint #2b2b2b;\n.bar-surface { color: #ffffff; }\n.bar-surface button, .taskbar-item { border-radius: 0; }\n.theshell-menu > contents { border-radius: 0; border: none; }\n.start-tile { background: rgba(53, 132, 228, 0.55); }\n.start-tile:hover { background: rgba(53, 132, 228, 0.75); }\n"
+  "theme_css": "/* Continuous: flat and square, a near-black taskbar. */\n:root { --theshell-surface-tint: #1f1f1f; }\n:root { --theshell-panel-tint: #2b2b2b; }\n.bar-surface { color: #ffffff; }\n.bar-surface button, .taskbar-item { border-radius: 0; }\n.theshell-menu { border-radius: 0; border: none; }\n.start-tile { background: rgba(53, 132, 228, 0.55); }\n.start-tile:hover { background: rgba(53, 132, 228, 0.75); }\n"
 }
