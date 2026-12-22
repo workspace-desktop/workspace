@@ -4,6 +4,7 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     io::{BufRead, BufReader, Read},
+    net::SocketAddr,
     process::Stdio,
     sync::OnceLock,
     time::Duration,
@@ -13,7 +14,7 @@ use voice_protocol::ErrorCode;
 
 #[derive(Clone)]
 pub enum Provider {
-    Ollama { port: u16 },
+    Ollama { server: SocketAddr },
     ChatGpt { profile: String, vision: bool },
     Claude,
 }
@@ -125,15 +126,15 @@ impl Client {
                 chatgpt(input).await
             }
             Provider::Claude => self.claude(job).await,
-            Provider::Ollama { port } => {
-                let port = *port;
+            Provider::Ollama { server } => {
+                let server = *server;
                 // Dropping the future also stops a blocking stream on its
                 // next read. Keep its slot until the worker actually exits.
                 let alive = Arc::new(());
                 let guard = Arc::downgrade(&alive);
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    client.exchange(port, job, || guard.strong_count() == 0)
+                    client.exchange(server, job, || guard.strong_count() == 0)
                 })
                 .await
                 .map_err(|_| Unavailable)?
@@ -182,26 +183,23 @@ impl Client {
 
     pub(super) fn independent_reader(&self) -> bool {
         self.model != judge::READER
-            && !matches!(self.provider, Provider::Ollama{port} if port!=11434)
+            && !matches!(self.provider, Provider::Ollama { server } if server != selection::SERVER)
     }
 
     fn local_name(&self) -> Result<&str> {
         if self.model != AUTO {
             return Ok(&self.model);
         }
-        if !matches!(self.provider, Provider::Ollama { port: 11434 }) {
+        if !matches!(self.provider, Provider::Ollama { server } if server == selection::SERVER) {
             return Err(NoRoom);
         }
         best_local().ok_or(NoRoom)
     }
-    fn local_vision(&self, port: u16, name: &str) -> Result<bool> {
+    fn local_vision(&self, server: SocketAddr, name: &str) -> Result<bool> {
         if let Some(v) = self.vision.get().filter(|_| self.model != AUTO) {
             return Ok(*v);
         }
-        let mut data = self.send(
-            &format!("http://127.0.0.1:{port}/api/show"),
-            json!({"model":name}),
-        )?;
+        let mut data = self.send(&format!("http://{server}/api/show"), json!({"model":name}))?;
         let info: Value =
             serde_json::from_reader(data.as_reader().take(2 * 1024 * 1024)).map_err(|_| Invalid)?;
         if !info["remote_host"].is_null() || !info["remote_model"].is_null() {
@@ -214,7 +212,12 @@ impl Client {
         Ok(sees)
     }
 
-    fn exchange(&self, port: u16, job: Job, cancelled: impl Fn() -> bool) -> Result<String> {
+    fn exchange(
+        &self,
+        server: SocketAddr,
+        job: Job,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
         if cancelled() {
             return Err(Cancelled);
         }
@@ -223,7 +226,7 @@ impl Client {
         let image = job.png.map(|p| STANDARD.encode(p));
         let schema = schema(route, &job.text);
         let name = self.local_name()?;
-        if !self.local_vision(port, name)? && !route {
+        if !self.local_vision(server, name)? && !route {
             return Err(NoVision);
         }
         let mut user = json!({"role":"user","content":job.text});
@@ -238,7 +241,7 @@ impl Client {
         if cancelled() {
             return Err(Cancelled);
         }
-        let mut body = self.send(&format!("http://127.0.0.1:{port}/api/chat"), body)?;
+        let mut body = self.send(&format!("http://{server}/api/chat"), body)?;
         stream(body.as_reader(), cancelled)
     }
 }
@@ -406,7 +409,13 @@ mod tests {
 
     #[tokio::test]
     async fn reject_unknown_vision_before_accessing_keys_or_a_network() {
-        assert!(Client::new(Provider::Ollama { port: 11434 }, "test:cloud".into()).is_err());
+        assert!(Client::new(
+            Provider::Ollama {
+                server: selection::SERVER
+            },
+            "test:cloud".into()
+        )
+        .is_err());
         let client = Arc::new(
             Client::new(
                 Provider::ChatGpt {

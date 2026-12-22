@@ -1430,6 +1430,10 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
             "move this window to workspace 2",
             "Move this file2 to workspace 2",
         ),
+        (
+            "move this window to workspace 2",
+            "Move this 2file to workspace 2",
+        ),
     ] {
         assert_eq!(check(phrase, speech), Tool::Unavailable {}, "{speech}");
     }

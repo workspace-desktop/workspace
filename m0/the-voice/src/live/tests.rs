@@ -529,8 +529,8 @@ async fn runner_dispatches_a_real_stream_then_sleeps_when_done() {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         for stage in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -582,7 +582,7 @@ async fn runner_dispatches_a_real_stream_then_sleeps_when_done() {
                 .unwrap();
         }
     });
-    let client = Client::new(Provider::Ollama { port }, "local".into()).unwrap();
+    let client = Client::new(Provider::Ollama { server: address }, "local".into()).unwrap();
     let mut runner = Runner::new(Session::default(), client);
     let g = grant("one");
     runner

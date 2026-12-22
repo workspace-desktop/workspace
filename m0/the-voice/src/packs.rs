@@ -159,6 +159,7 @@ impl Asset {
         if !info.is_file() || info.len() != self.pin.bytes {
             return Err(invalid());
         }
+        fs::create_dir_all(dest.parent().ok_or_else(invalid)?)?;
         // A writer can still append after the metadata check.
         self.copy_pinned(file, File::create_new(dest)?)
     }
@@ -413,7 +414,7 @@ mod tests {
     fn stage_only_regular_files_of_the_pinned_size() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("model");
-        let dest = dir.path().join("staged");
+        let dest = dir.path().join("workspace/voice/staged");
         let link = dir.path().join("link");
         let asset = Asset {
             name: "model".into(),

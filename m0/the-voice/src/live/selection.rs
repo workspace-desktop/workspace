@@ -4,7 +4,10 @@ use super::{
     judge::{D1, READER},
     *,
 };
-use std::io::Read;
+use std::{
+    io::Read,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 use voice_protocol::ErrorCode;
 const MIMO: &str = "hf.co/ggml-org/MiMo-V2.6-Distill-Qwen-9B-GGUF:Q8_0";
 /// Peak VRAM in GiB with the planner at 8192 tokens, d1 and the label reader.
@@ -144,17 +147,18 @@ fn models(server: &str) -> Option<[Vec<Value>; 2]> {
     Some([list("tags")?, list("ps")?])
 }
 
-const SERVER: &str = "http://127.0.0.1:11434";
+/// Where Ollama listens unless someone changed it.
+pub(super) const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434);
 
 /// For screen tasks, which need two more models beside this one.
 pub fn best_local() -> Option<&'static str> {
-    let [installed, resident] = models(SERVER)?;
+    let [installed, resident] = models(&format!("http://{SERVER}"))?;
     choose(free()?, &installed, &resident)
 }
 
 /// For an answer in words.
 pub fn best_answer() -> std::result::Result<Answerer, ErrorCode> {
-    answer_from(SERVER, free())
+    answer_from(&format!("http://{SERVER}"), free())
 }
 
 pub(crate) fn answer_from(

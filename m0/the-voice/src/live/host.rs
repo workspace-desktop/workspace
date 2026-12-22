@@ -1,6 +1,7 @@
 //! fd 4 exists only when Core enabled live assistance. The speech loop stays
 //! responsive while planning, checking a control or waiting for a new frame.
 use super::*;
+use std::net::SocketAddr;
 use std::{
     io,
     sync::{
@@ -57,28 +58,24 @@ fn recipient(config: &VoiceConfig) -> String {
     }
 }
 
+/// The whole address counts. A server can listen on `[::1]` only.
+fn server(config: &VoiceConfig) -> Option<SocketAddr> {
+    let url = config.base_url.strip_prefix("http://")?;
+    let server: SocketAddr = url.strip_suffix("/v1")?.parse().ok()?;
+    server.ip().is_loopback().then_some(server)
+}
+
 fn client(config: &VoiceConfig) -> Option<Client> {
     if let Some(model) = &config.claude_model {
         return Client::new(Provider::Claude, model.clone()).ok();
     }
     let (provider, name) = match config.source {
-        Source::Local => {
-            let endpoint = config
-                .base_url
-                .strip_prefix("http://")?
-                .strip_suffix("/v1")?
-                .parse::<std::net::SocketAddr>()
-                .ok()?;
-            if !endpoint.ip().is_loopback() {
-                return None;
-            }
-            (
-                Provider::Ollama {
-                    port: endpoint.port(),
-                },
-                config.model.clone(),
-            )
-        }
+        Source::Local => (
+            Provider::Ollama {
+                server: server(config)?,
+            },
+            config.model.clone(),
+        ),
         Source::Chatgpt => (
             Provider::ChatGpt {
                 profile: config.profile_id.clone()?,
@@ -1267,6 +1264,22 @@ mod said;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screen_tasks_ask_the_server_at_its_own_address() {
+        let at = |url: &str| {
+            server(&VoiceConfig {
+                base_url: url.into(),
+                ..Default::default()
+            })
+        };
+        for own in ["127.0.0.1:11434", "127.0.0.2:8080", "[::1]:8080"] {
+            let found = at(&format!("http://{own}/v1")).unwrap();
+            assert_eq!(found.to_string(), own);
+        }
+        assert_eq!(at("http://192.0.2.1:8080/v1"), None);
+        assert_eq!(at("http://[2001:db8::1]:8080/v1"), None);
+    }
+
     #[test]
     fn early_picture_needs_an_earlier_grant_and_a_correction_cancels_the_click() {
         let seat = Seat {
