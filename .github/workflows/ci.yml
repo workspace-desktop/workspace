@@ -1,10 +1,11 @@
 # Runs on pull requests, integration branches, and release source commits.
 #
 # Runner: the maintainer's self-hosted machine, which is also a desktop in daily use.
-# Every job runs in an Ubuntu 24.04 container, so tests do not see the host's Wayland
-# display, session bus, home directory or Rust toolchains. Each container gets a low
-# CPU weight (--cpu-shares=128), 16 GB of memory with no swap on top, and at most 8192
-# processes, so a build or a fork bomb in a build script leaves the desktop usable.
+# Every job runs in a container (Debian 13 for the shell tests, Ubuntu 24.04 for the
+# rest), so tests do not see the host's Wayland display, session bus, home directory
+# or Rust toolchains. Each container gets a low CPU weight (--cpu-shares=128), 16 GB
+# of memory with no swap on top, and at most 8192 processes, so a build or a fork
+# bomb in a build script leaves the desktop usable.
 # Containers also run with no-new-privileges, so a setuid program in the image
 # cannot give uid 65532 (below) root back.
 #
@@ -328,7 +329,8 @@ jobs:
     if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
     runs-on: self-hosted
     container:
-      image: ubuntu:24.04
+      # The oldest versions of GTK, GLib and GJS that a supported system has.
+      image: debian:trixie
       options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
     timeout-minutes: 15
     steps:
@@ -341,7 +343,10 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            ca-certificates git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 dbus libarchive-tools
+            ca-certificates curl git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 gir1.2-soup-3.0 dbus libarchive-tools \
+            python3 python3-gi libgtk-4-bin gsettings-desktop-schemas procps util-linux \
+            libglib2.0-bin gir1.2-polkit-1.0 gir1.2-secret-1 gir1.2-rsvg-2.0 librsvg2-common \
+            bubblewrap systemd
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
