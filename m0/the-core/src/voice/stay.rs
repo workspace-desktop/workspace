@@ -430,21 +430,20 @@ impl TheCore {
 
     /// The microphone needs a moment to close, also after a mute or the end of
     /// the conversation. When the screen with the label goes in that time, the
-    /// label shows on one that is there. A request or a question was on the card
-    /// that went, so it ends.
+    /// label shows on one that is there, or on the next one that comes. A request
+    /// or a question was on the card that went, so it ends.
     fn label_moves(&mut self) {
         let lost = |c: &&Card| c.stay && !c.same_screens(self);
         if !self.voice.microphone() || self.voice.card.as_ref().filter(lost).is_none() {
             return;
         }
-        let Some(card) = Card::new(self) else {
-            return;
-        };
-        let mut card = card.after(self.voice.card.take());
-        card.folded = true;
-        self.voice.card = Some(card);
         self.voice.choices = None;
-        self.stay_label();
+        if let Some(card) = Card::new(self) {
+            let mut card = card.after(self.voice.card.take());
+            card.folded = true;
+            self.voice.card = Some(card);
+            self.stay_label();
+        }
         self.stop_turn();
     }
 

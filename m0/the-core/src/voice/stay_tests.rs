@@ -1188,10 +1188,12 @@ fn the_label_moves_when_its_screen_goes() {
         }
     }
     // Muted while Core or the model still works on a request, or while the
-    // question to forget everything shows. Both were on the card that went.
-    for (model, question) in ["talk", "deaf"]
+    // question to forget everything shows. Both were on the card that went, also
+    // when no screen is left for the label.
+    for (model, question, dark) in ["talk", "deaf"]
         .iter()
         .flat_map(|model| [(*model, false), (*model, true)])
+        .flat_map(|(model, question)| [(model, question, false), (model, question, true)])
     {
         let mut d = Desk::new();
         d.core().say_yes();
@@ -1216,11 +1218,20 @@ fn the_label_moves_when_its_screen_goes() {
         let gone = d.core().voice.card.as_ref().unwrap().output();
         let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
         d.core().space.unmap_output(&gone);
-        d.core().space.map_output(&left, (0, 0));
+        if dark {
+            d.core().space.unmap_output(&left);
+        } else {
+            d.core().space.map_output(&left, (0, 0));
+        }
         d.core().check_voice();
         let c = d.core();
-        assert!(c.voice.phase == Phase::Cancelling && c.voice_label_shown());
+        assert!(c.voice.phase == Phase::Cancelling && c.voice_label_shown() != dark);
         assert!(c.voice.choices.is_none() && !c.awaits(id) && !c.awaits_model());
+        if dark {
+            c.space.map_output(&left, (0, 0));
+            c.check_voice();
+            assert!(c.voice.microphone() && c.voice_label_shown(), "{model}");
+        }
         d.until("closed", |v| !v.microphone());
         assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
         d.core().mute_stay(false, 8);
