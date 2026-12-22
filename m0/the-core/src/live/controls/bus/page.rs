@@ -1147,15 +1147,18 @@ impl Bus {
     async fn read(&self, peer: &str, path: &str) -> Result<Spot> {
         let node = self.node(peer, path).await?;
         let role = node.role.unwrap_or_default();
-        let (name, cut) = cut(self.name(peer, path).await?, LABEL);
-        let link = match role {
-            88 => self
-                .call(peer, path, "org.a11y.atspi.Hyperlink", "GetURI", &0i32)
-                .await
-                .ok()
-                .map(|link| self::cut(link, 8193).0),
-            _ => None,
-        };
+        let (name, mut long) = cut(self.name(peer, path).await?, LABEL);
+        let mut link = None;
+        if role == 88 {
+            let uri: Option<String> = self
+                .maybe(peer, path, "org.a11y.atspi.Hyperlink", "GetURI", &0i32)
+                .await?;
+            // Nobody knows where the rest of a long one leads.
+            link = uri.map(|uri| {
+                long |= uri.len() > crate::live::sites::ADDRESS;
+                self::cut(uri, crate::live::sites::ADDRESS).0
+            });
+        }
         Ok(Spot {
             path: path.into(),
             name,
@@ -1165,7 +1168,7 @@ impl Bus {
             role,
             bits: node.bits.unwrap_or_default(),
             link,
-            cut,
+            cut: long,
         })
     }
 
@@ -1201,9 +1204,10 @@ impl Bus {
                 words.show(&name);
                 continue;
             }
-            let text: Result<String> = self
-                .call(peer, &path, TEXT, "GetText", &(0i32, -1i32))
-                .await;
+            // Words that Core could not read may say "Buy".
+            let text: Option<String> = self
+                .maybe(peer, &path, TEXT, "GetText", &(0i32, -1i32))
+                .await?;
             let text = text.unwrap_or_default();
             let inside = self.children(peer, &path).await?;
             let own: Vec<_> = text.split(PART).map(String::from).collect();

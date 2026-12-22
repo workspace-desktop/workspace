@@ -320,8 +320,11 @@ pub(crate) enum Site {
     Held,
 }
 
+/// The longest address that Core looks at.
+pub(super) const ADDRESS: usize = 8192;
+
 pub(crate) fn site(url: &str) -> Site {
-    if url.len() > 8192 {
+    if url.len() > ADDRESS {
         return Site::Unknown;
     }
     let lower = url.trim().to_lowercase();
@@ -1076,7 +1079,9 @@ mod tests {
                 "Let Voice use shop.bbc.co.uk:8443?\n\nIt belongs to bbc.co.uk",
             ),
         ] {
-            assert!(asks(url).starts_with(says), "{url}: {}", asks(url));
+            // Without Firefox on the computer its name is "firefox".
+            let asked = asks(url).replace("use firefox?", "use Firefox?");
+            assert!(asked.starts_with(says), "{url}: {asked}");
         }
         // The end of a long address is the part that somebody owns.
         let long = ["booking.com-hotels-and-more-hotels"; 4].join(".");

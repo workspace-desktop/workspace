@@ -931,7 +931,10 @@ pub(in crate::live) mod fake {
 
         /// The app quits, as a browser does when its last window closes.
         pub fn leave(&mut self) {
-            self._app = None;
+            // Dropped only, it could stay on the bus for a moment.
+            if let Some(app) = self._app.take() {
+                let _ = app.close();
+            }
         }
 
         pub fn show(&self, controls: &[Control]) {

@@ -201,6 +201,22 @@ impl Bus {
         Err("too many messages".into())
     }
 
+    /// The same for something that not everything in an app can answer. Only
+    /// an app that says so gives None. A reply that is too long is an error.
+    async fn maybe<T: serde::de::DeserializeOwned + Signature>(
+        &self,
+        dest: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &(impl serde::Serialize + Signature),
+    ) -> Result<Option<T>> {
+        match self.call(dest, path, interface, method, body).await {
+            Err(e) if e.to_string() == "reply" => Ok(None),
+            answer => answer.map(Some),
+        }
+    }
+
     /// No call gets an answer here any more.
     fn broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)

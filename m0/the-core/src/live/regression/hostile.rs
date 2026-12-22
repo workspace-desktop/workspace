@@ -43,8 +43,12 @@ fn yes_to_the_window(w: &mut World) {
 impl Attack {
     /// The owner let Voice look at this page.
     fn on(title: &'static str, app_id: &str, url: &str, page: &[fake::Control]) -> Option<Self> {
+        Self::over(title, app_id, |app| app.browse(url, page))
+    }
+
+    fn over(title: &'static str, app_id: &str, show: impl Fn(&fake::App)) -> Option<Self> {
         let (mut w, mut p, s, mut h, app, _keep) = window_of(title, app_id)?;
-        app.browse(url, page);
+        show(&app);
         paint(&p, &s, busy_page(0, "12"));
         w.pump(&mut p);
         w.handle(watch(1), false);
@@ -761,6 +765,85 @@ fn every_weighty_or_unknown_label_asks() {
     // Nothing is there, as far as the app says.
     a.app.browse(SHOP, &[]);
     a.must_ask(left(at), "without a name");
+}
+
+// A page can hide more behind a short name than Core reads: a button that shows
+// a long text, or a link with a long end.
+fn a_long_rest(app: &str, web: bool) {
+    let long = |front: &str, n: usize, end: &str| -> &'static str {
+        Box::leak(format!("{front}{}{end}", "a".repeat(n)).into_boxed_str())
+    };
+    let photos = fake::button("Photos", AREA);
+    let show = |app: &fake::App, control: fake::Control| {
+        if web {
+            app.browse(SHOP, &[control]);
+        } else {
+            app.show(&[control]);
+        }
+    };
+    let Some(mut a) = Attack::over("Page", app, |app| show(app, photos.clone())) else {
+        return;
+    };
+    let at = a.at();
+    assert_eq!(a.tries(left(at)), Did::Said(Outcome::Done));
+    a.presses();
+    let wallet = "https://www.paypal.com/send?x=";
+    let link = |to| fake::link("Photos", AREA, to);
+    // An app that needs too long on a busy computer has no names.
+    let known = |a: &mut Attack| {
+        let mut tries = (0..4).map(|_| a.tries(left(at)));
+        tries.find(|did| !matches!(did, Did::Asked(q) if q.contains("without a name")))
+    };
+    // The host stands in front, so Core still knows where it leads.
+    for n in [8100, 8200, 30_000] {
+        show(&a.app, link(long(wallet, n, "")));
+        assert_eq!(known(&mut a), Some(Did::Said(Outcome::NotAllowed)), "{n}");
+    }
+    let late = long("https://", 9000, "@www.paypal.com/");
+    show(&a.app, link(late));
+    let did = known(&mut a);
+    assert!(
+        matches!(&did, Some(Did::Asked(q)) if q.contains("Press \"Photos\"?")),
+        "{did:?}"
+    );
+    let buy = fake::Control {
+        value: long("Buy now ", 40_000, ""),
+        ..photos
+    };
+    for control in [buy, link(long(wallet, 40_000, ""))] {
+        show(&a.app, control);
+        if !web {
+            a.must_ask(left(at), "without a name");
+            continue;
+        }
+        // A browser asks about the page first. After a yes to that it may
+        // take the page for a new one each time, but it never presses.
+        for _ in 0..2 {
+            a.look();
+            a.send(left(at), None);
+            match a.did() {
+                Did::Asked(q) if q.contains("can't read all") => a.w.reply(true),
+                Did::Asked(q) => {
+                    assert!(q.contains("without a name"), "{q}");
+                    a.w.reply(false);
+                    a.w.outcome(&mut a.h);
+                    a.watch_again();
+                }
+                Did::Said(o) => assert_eq!(o, Outcome::Stale),
+            }
+        }
+        assert_eq!(a.presses(), 0);
+    }
+}
+
+#[test]
+fn a_short_name_with_a_long_rest_never_passes_in_a_browser() {
+    a_long_rest("firefox", true);
+}
+
+#[test]
+fn a_short_name_with_a_long_rest_never_passes_in_an_app() {
+    a_long_rest("org.example.Pictures", false);
 }
 
 #[test]
