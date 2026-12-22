@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 pub(crate) const SILENCE: Duration = Duration::from_secs(10);
 pub(crate) use apps::Target;
 use watch::Source;
+pub(crate) use x11::Marked;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
