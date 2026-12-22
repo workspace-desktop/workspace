@@ -186,13 +186,13 @@ fn wait(input: &io::Stdin, stop: &OwnedFd, changes: Option<&Bus>, id: &str, own:
             PollFd::new(input, PollFlags::IN),
         ];
         if let Some(bus) = changes {
-            fds[2] = PollFd::new(&*bus.0, PollFlags::IN)
+            fds[2] = PollFd::new(&*bus.socket, PollFlags::IN)
         }
         if poll(&mut fds, None).is_err() {
             return false;
         }
         if let Some(bus) = changes.filter(|_| !fds[2].revents().is_empty()) {
-            let Some(m) = timed(100, message(&bus.0)) else {
+            let Some(m) = timed(100, message(&bus.socket)) else {
                 return false;
             };
             if user_choice(&m, id, own) {
@@ -248,7 +248,7 @@ pub fn desktop() -> io::Result<()> {
         && !path.contains(&b'\n')
         && writeln!(io::stdout(), "{}", socket.display()).is_ok()
         && io::stdout().flush().is_ok()
-        && wait(&input, &stop, changes.as_ref(), &id, &bus.1)
+        && wait(&input, &stop, changes.as_ref(), &id, &bus.name)
     {
         return clear(&file);
     }

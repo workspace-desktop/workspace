@@ -75,8 +75,7 @@ impl Spot {
     }
 
     fn weight(&self) -> Option<Weight> {
-        let text = !self.pressable() || self.opens();
-        harmless::weighs(&self.name, text).or(self.inside)
+        harmless::weighs(&self.name, self.long()).or(self.inside)
     }
 
     /// A left click on it only looks around.

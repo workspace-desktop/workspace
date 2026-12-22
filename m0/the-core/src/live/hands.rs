@@ -651,8 +651,12 @@ impl Session {
                 Err(async_channel::TryRecvError::Empty) => return Ok(()),
                 Err(_) => Outcome::Failed,
             };
-            self.reply(p.id, result)?;
+            let id = p.id;
             self.hidden_input = None;
+            if result == Outcome::Done {
+                self.typed(id);
+            }
+            self.reply(id, result)?;
         }
         Ok(())
     }

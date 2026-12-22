@@ -64,6 +64,11 @@ impl Spot {
     pub fn opens(&self) -> bool {
         matches!(self.role, 7 | 32 | 37 | 44 | 56 | 88 | 90 | 91)
     }
+    /// What it says can be a headline or a whole text. A box to tick has a
+    /// long label too, but every word of it counts.
+    pub fn long(&self) -> bool {
+        !self.pressable() || self.opens() && !matches!(self.role, 7 | 44)
+    }
     /// What the question calls it.
     pub fn label(&self) -> String {
         match self.name.trim() {
@@ -146,7 +151,7 @@ impl Words {
 
     /// The reader's thread weighs the words, never the one that draws.
     fn tell(self, spot: &mut Spot) {
-        let text = !spot.pressable() || spot.opens();
+        let text = spot.long();
         spot.shown = self.shown.join(" ");
         let one = [spot.shown.clone(), self.shown.concat()];
         let all = || self.shown.iter().chain(&self.hidden).chain(&one);
@@ -265,6 +270,8 @@ pub(in crate::live) fn look(socket: &Path, w: &Wanted, gone: impl Fn() -> bool) 
             if w.address && found.web {
                 bus.bubbles(&peer, &frames, &mut found).await?;
             }
+            // A field, for example, had a name or a text that is too long.
+            found.unsure |= bus.missed();
             Ok(urls)
         });
         if read.is_none() && page.answered {
@@ -425,7 +432,7 @@ async fn listen(
         if held.stopped {
             return Ok(());
         }
-        held.socket = Some(ears.0.clone());
+        held.socket = Some(ears.socket.clone());
     }
     // An app can join the bus a moment after its window opened, and be there
     // twice for a moment.
@@ -465,7 +472,7 @@ async fn listen(
     loop {
         // An event that waits came after the last read began.
         let mut since = read_at;
-        if inbox.fill(&ears.0, false).await? == 0 && !inbox.whole() {
+        if inbox.fill(&ears.socket, false).await? == 0 && !inbox.whole() {
             // Everything that came in is read: Core may show pictures again.
             let late = held.lock().map_err(|_| "lock")?.behind.take();
             if late.is_some_and(|t| t.elapsed() >= Duration::from_millis(100))
@@ -474,7 +481,7 @@ async fn listen(
                 return Ok(());
             }
             if empty.is_empty() && replies.is_empty() {
-                inbox.fill(&ears.0, true).await?;
+                inbox.fill(&ears.socket, true).await?;
             } else {
                 // Look at the frames without a page again soon, and do not
                 // wait for a reply without an end.
@@ -482,7 +489,7 @@ async fn listen(
                     Timer::after(Duration::from_millis(50)).await;
                     Ok(0)
                 };
-                future::or(inbox.fill(&ears.0, true), tick).await?;
+                future::or(inbox.fill(&ears.socket, true), tick).await?;
             }
             since = Instant::now();
         }
@@ -492,7 +499,7 @@ async fn listen(
         let mut count = 0;
         let mut over = inbox.len() > BACKLOG || since.elapsed() > LATE;
         over |= !replies.is_empty() && begun.elapsed() > START;
-        while let Some(m) = inbox.next(&ears.0).await? {
+        while let Some(m) = inbox.next(&ears.socket).await? {
             let h = m.header();
             if h.message_type() != Type::Signal {
                 let waits = replies.len();
@@ -590,6 +597,7 @@ async fn listen(
                 None
             })
             .await;
+            let late = read.is_none();
             match read {
                 Some(Ok((found, whole, pageless))) => {
                     urls.extend(found);
@@ -607,17 +615,17 @@ async fn listen(
                 // that Core never read.
                 Some(Err(_)) if first.is_some() => unsure = true,
                 // Gone already.
-                Some(Err(_)) => {}
-                // A reply that comes late would confuse the next question,
-                // so the next one gets a line of its own.
-                None => {
-                    unsure = true;
-                    match Bus::connect(path).await {
-                        Ok(new) => bus = new,
-                        Err(e) => {
-                            found(Heard::Unsure);
-                            return Err(e);
-                        }
+                Some(Err(_)) | None => {}
+            }
+            unsure |= late || bus.missed();
+            // A reply that comes late would confuse the next question, so the
+            // next one gets a line of its own.
+            if late || bus.broken() {
+                match Bus::connect(path).await {
+                    Ok(new) => bus = new,
+                    Err(e) => {
+                        found(Heard::Unsure);
+                        return Err(e);
                     }
                 }
             }

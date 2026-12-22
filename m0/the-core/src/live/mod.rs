@@ -209,7 +209,7 @@ struct Session {
     /// The window and the field of the last click.
     field: Option<(String, String)>,
     /// The field that Voice typed plain words into just now.
-    searched: Option<(String, String)>,
+    searched: Option<look::Searched>,
     waiting: VecDeque<eyes::Waiting>,
     /// The first of these can't go on yet, and nothing may tell when it can.
     blocked: bool,
@@ -924,10 +924,14 @@ impl TheCore {
         // Two hands in one field would mix their letters. The mouse alone
         // changes no text. Voice looks again and decides anew.
         let ok = match &mut self.live.session {
-            Some(s) => match s.typing.take() {
-                Some(t) => s.reply(t.id, Outcome::Stale).is_ok(),
-                None => true,
-            },
+            Some(s) => {
+                // The words there may be the user's own now.
+                s.searched = None;
+                match s.typing.take() {
+                    Some(t) => s.reply(t.id, Outcome::Stale).is_ok(),
+                    None => true,
+                }
+            }
             None => return,
         };
         self.live_hand();
@@ -1905,6 +1909,7 @@ impl Session {
 
     /// The step is done. The app still has to draw what it did.
     fn acted(&mut self, id: u64) -> Result<(), ()> {
+        self.typed(id);
         self.draws(DRAWS);
         self.reply(id, Outcome::Done)
     }

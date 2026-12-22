@@ -150,11 +150,27 @@ impl TheCore {
     }
 }
 
+/// Plain words that Voice typed over all the text in a field.
+pub(super) struct Searched {
+    step: u64,
+    window: String,
+    path: String,
+    /// Every key went out. Half a text can be an address.
+    typed: bool,
+}
+
 impl Session {
+    /// This step sent all of its keys.
+    pub(super) fn typed(&mut self, id: u64) {
+        if let Some(s) = self.searched.as_mut().filter(|s| s.step == id) {
+            s.typed = true;
+        }
+    }
+
     /// Gives the reason back if Core cannot ask this app anything.
     fn start_look(
         &mut self,
-        core: &TheCore,
+        core: &mut TheCore,
         p: &Picture,
         w: &WindowInfo,
         at: &[Point],
@@ -213,8 +229,8 @@ impl Session {
         let Some(wanted) = wanted else {
             return Err(why);
         };
-        if web && address {
-            self.watch(core, &p.place, wanted.pid, &window);
+        if web && address && !self.watch(core, &p.place, wanted.pid, &window) {
+            return Err(why);
         }
         let Some((slot, socket, wake)) = self.reads.source(core, &p.place) else {
             return Err(why);
@@ -247,19 +263,23 @@ impl Session {
     }
 
     /// Listen for the frames that this browser adds, so that one that shows
-    /// only for a moment still counts.
-    fn watch(&mut self, core: &TheCore, place: &Place, pid: u32, window: &str) {
+    /// only for a moment still counts. A window that gets no listener is
+    /// unsure. False if Core can ask no app now.
+    fn watch(&mut self, core: &mut TheCore, place: &Place, pid: u32, window: &str) -> bool {
         if let Some(w) = self.watches.get_mut(&pid) {
-            if w.windows.len() < 64 {
+            if w.windows.len() < 64 || w.windows.contains(window) {
                 w.windows.insert(window.into());
+            } else {
+                core.live.sites.unsure(window);
             }
-            return;
+            return true;
         }
         if self.watches.len() >= 4 {
-            return;
+            core.live.sites.unsure(window);
+            return true;
         }
         let Some((slot, socket, wake)) = self.reads.source(core, place) else {
-            return;
+            return false;
         };
         // A watch lasts as long as the task. It would keep a place from the
         // looks.
@@ -280,7 +300,10 @@ impl Session {
                 gone: false,
             };
             self.watches.insert(pid, watch);
+        } else {
+            core.live.sites.unsure(window);
         }
+        true
     }
 
     /// A frame of a closed site that the browser showed closes its windows
@@ -335,6 +358,27 @@ impl Session {
         let (_, mut w) = self.watches.drain().next().unwrap();
         (w.unsure, w.gone) = (true, true);
         self.watches.insert(pid, w);
+    }
+
+    /// Core listens to all it can, but not to the window it knew.
+    #[cfg(test)]
+    pub(super) fn crowd(&mut self, browsers: bool) {
+        let (pid, mut w) = self.watches.drain().next().unwrap();
+        if !browsers {
+            w.windows = (0..64).map(|i| format!("other {i}")).collect();
+            self.watches.insert(pid, w);
+            return;
+        }
+        for pid in 1..=4 {
+            let other = Watch {
+                windows: HashSet::new(),
+                hits: async_channel::bounded(1).1,
+                stop: page::watch(Box::new(|| None), pid, |_| true).unwrap(),
+                unsure: false,
+                gone: false,
+            };
+            self.watches.insert(pid, other);
+        }
     }
 
     /// Events of a browser in this picture wait to be read.
@@ -737,7 +781,10 @@ impl Session {
                 return View::Refuse;
             }
         }
-        let searched = self.searched.as_ref().filter(|(id, _)| *id == window);
+        let searched = self
+            .searched
+            .as_ref()
+            .filter(|s| s.typed && s.window == window);
         let verdict = steps::judge(
             step,
             &steps::Where {
@@ -746,7 +793,7 @@ impl Session {
                 mail: sites.reads_only(&window, &w.app) || self.writes_mail(p, spots()),
                 private: sites.private(&window),
                 game,
-                searched: searched.map(|(_, path)| path.as_str()),
+                searched: searched.map(|s| s.path.as_str()),
                 ask,
                 away: spots().all(|s| {
                     let link = s.link.as_ref();
@@ -835,7 +882,7 @@ impl Session {
         let p = self.picture(task, *frame).ok()?.clone();
         match self.view(core, &p, step, words.is_some()) {
             View::Go => {
-                self.note_field(&p, step);
+                self.note_field(id, &p, step);
                 None
             }
             View::Refuse => Some(self.reply(id, Outcome::NotAllowed)),
@@ -856,7 +903,7 @@ impl Session {
                         yes.is_some_and(|y| y.window == now.window && y.nameless && !now.nameless);
                     let harmless = || matches!(self.view(core, &p, step, false), View::Go);
                     if same || named && harmless() {
-                        self.note_field(&p, step);
+                        self.note_field(id, &p, step);
                         return None;
                     }
                     if !named {
@@ -914,8 +961,12 @@ impl Session {
         }
     }
 
-    /// Remember the field of a click, and what Voice typed into one.
-    fn note_field(&mut self, p: &Picture, step: &Step) {
+    /// Remember the field of a click, and the one that Voice types into.
+    fn note_field(&mut self, id: u64, p: &Picture, step: &Step) {
+        // Whatever this step does, the words from before may be gone. If not all
+        // of them came, no later step makes them whole, whatever its number.
+        let looks = matches!(step, Step::Move { .. } | Step::Scroll { .. });
+        self.searched.take_if(|s| !looks || !s.typed);
         let Some(page) = &self.found else { return };
         let windows = touched(p, step);
         let Some(w) = windows.first().copied().flatten() else {
@@ -926,16 +977,18 @@ impl Session {
             Step::Click { .. } => {
                 let field = page.spots.iter().flatten().find(|s| s.field());
                 self.field = field.map(|s| (window, s.path.clone()));
-                self.searched = None;
             }
             Step::Type { .. } => {
-                self.searched = page
-                    .focus
-                    .as_ref()
+                let field = page.focus.as_ref();
+                self.searched = field
                     .filter(|_| steps::types_search(step))
-                    .map(|f| (window, f.path.clone()));
+                    .map(|f| Searched {
+                        step: id,
+                        window,
+                        path: f.path.clone(),
+                        typed: false,
+                    });
             }
-            Step::Press { .. } | Step::Hold { .. } | Step::Drag { .. } => self.searched = None,
             _ => {}
         }
     }

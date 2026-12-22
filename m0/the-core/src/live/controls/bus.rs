@@ -7,6 +7,7 @@ use std::{
     io,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use zbus::{
     connection::socket::ReadHalf,
@@ -58,9 +59,32 @@ fn length(prefix: &[u8; 16]) -> Option<usize> {
 }
 
 async fn message(s: &Socket) -> Result<Message> {
+    reply(s).await?.ok_or_else(|| "size".into())
+}
+
+/// The next message. None for one that is too long. It is read to its end,
+/// so that the one after it comes from the right place.
+async fn reply(s: &Socket) -> Result<Option<Message>> {
     let mut head = [0; 16];
     (&**s).read_exact(&mut head).await?;
-    let n = length(&head).ok_or("size")?;
+    let Some(n) = length(&head) else {
+        let part = |i: usize| head[i..i + 4].try_into().map(u32::from_le_bytes);
+        let (body, fields) = (u64::from(part(4)?), u64::from(part(12)?));
+        let mut left = fields.next_multiple_of(8) + body;
+        if head[0] != b'l' || head[3] != 1 || left > SKIPPED {
+            return Err("size".into());
+        }
+        let mut rest = [0; 4096];
+        while left > 0 {
+            let most = left.min(rest.len() as u64) as usize;
+            let n = (&**s).read(&mut rest[..most]).await?;
+            if n == 0 {
+                return Err("closed".into());
+            }
+            left -= n as u64;
+        }
+        return Ok(None);
+    };
     let mut bytes = vec![0; n];
     bytes[..16].copy_from_slice(&head);
     (&**s).read_exact(&mut bytes[16..]).await?;
@@ -73,10 +97,21 @@ async fn message(s: &Socket) -> Result<Message> {
     if m.header().unix_fds().unwrap_or(0) != 0 {
         return Err("fd".into());
     }
-    Ok(m)
+    Ok(Some(m))
 }
 
-struct Bus(Socket, String);
+/// The longest message that is still read to its end.
+const SKIPPED: u64 = 1024 * 1024;
+
+struct Bus {
+    socket: Socket,
+    name: String,
+    /// A reply was not read to its end. Every later one would be read from
+    /// the wrong place.
+    broken: AtomicBool,
+    /// A reply was too long for Core.
+    missed: AtomicBool,
+}
 
 /// Core's own connections. An app is never one of them, even when a test
 /// runs the app in Core's process.
@@ -85,7 +120,7 @@ static OWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 impl Drop for Bus {
     fn drop(&mut self) {
         if let Ok(mut own) = OWN.lock() {
-            own.retain(|n| *n != self.1);
+            own.retain(|n| *n != self.name);
         }
     }
 }
@@ -116,11 +151,16 @@ impl Bus {
             return Err("auth".into());
         }
         (&*s).write_all(b"BEGIN\r\n").await?;
-        let mut bus = Self(s, String::new());
-        bus.1 = bus.daemon("Hello", &()).await?;
+        let mut bus = Self {
+            socket: s,
+            name: String::new(),
+            broken: AtomicBool::new(false),
+            missed: AtomicBool::new(false),
+        };
+        bus.name = bus.daemon("Hello", &()).await?;
         if let Ok(mut own) = OWN.lock() {
             if own.len() < 64 {
-                own.push(bus.1.clone());
+                own.push(bus.name.clone());
             }
         }
         Ok(bus)
@@ -135,13 +175,22 @@ impl Bus {
         body: &(impl serde::Serialize + Signature),
     ) -> Result<T> {
         future::yield_now().await;
+        // True until the answer is here.
+        if self.broken.swap(true, Ordering::Relaxed) {
+            return Err("broken".into());
+        }
         let serial = self.send(dest, path, interface, method, body).await?;
         for _ in 0..8 {
-            let ans = message(&self.0).await?;
+            let Some(ans) = reply(&self.socket).await? else {
+                self.missed.store(true, Ordering::Relaxed);
+                self.broken.store(false, Ordering::Relaxed);
+                return Err("size".into());
+            };
             let h = ans.header();
             if h.reply_serial() != Some(serial) {
                 continue;
             }
+            self.broken.store(false, Ordering::Relaxed);
             if h.message_type() != Type::MethodReturn
                 || h.sender().is_none_or(|s| s.as_str() != dest)
             {
@@ -151,6 +200,18 @@ impl Bus {
         }
         Err("too many messages".into())
     }
+
+    /// No call gets an answer here any more.
+    fn broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    /// Whether Core got no answer since the last question about this,
+    /// because one was too long.
+    fn missed(&self) -> bool {
+        self.missed.swap(false, Ordering::Relaxed) || self.broken()
+    }
+
     /// Sends a call and does not wait for its reply.
     async fn send(
         &self,
@@ -164,7 +225,7 @@ impl Bus {
             .destination(dest)?
             .interface(interface)?
             .build(body)?;
-        (&*self.0).write_all(req.data()).await?;
+        (&*self.socket).write_all(req.data()).await?;
         Ok(req.primary_header().serial_num())
     }
 
@@ -186,7 +247,7 @@ impl Bus {
         let mut found = None;
         for name in names
             .into_iter()
-            .filter(|n| n.starts_with(':') && *n != self.1)
+            .filter(|n| n.starts_with(':') && *n != self.name)
             .filter(|n| OWN.lock().is_ok_and(|own| !own.contains(n)))
         {
             let owner = match self.daemon("GetConnectionUnixProcessID", &name).await {
@@ -440,7 +501,7 @@ async fn relay(
         let reply =
             Message::method_return(&h)?.sender(if initial { DBUS } else { peer.as_str() })?;
         let ans = match kind {
-            "Hello" => reply.build(&bus.1)?,
+            "Hello" => reply.build(&bus.name)?,
             "GetConnectionUnixProcessID" if req.body().deserialize::<&str>()? == peer => {
                 reply.build(&grant.pid)?
             }
@@ -455,7 +516,7 @@ async fn relay(
     let mut paths = HashMap::from([(root, root_node)]);
     let mut pending = HashMap::new();
     let mut budget = 2 * 1024 * 1024usize;
-    let mut incoming = std::pin::pin!(message(&bus.0));
+    let mut incoming = std::pin::pin!(message(&bus.socket));
     let mut outgoing = std::pin::pin!(message(&client));
     for n in 0..4096 {
         if n % 16 == 0 {
@@ -467,7 +528,7 @@ async fn relay(
         })
         .await;
         if upstream {
-            incoming.set(message(&bus.0))
+            incoming.set(message(&bus.socket))
         } else {
             outgoing.set(message(&client))
         }
@@ -519,7 +580,7 @@ async fn relay(
             }
             (&*client).write_all(m.data()).await?;
         } else {
-            allowed(&m, peer, &bus.1, &paths).ok_or("denied")?;
+            allowed(&m, peer, &bus.name, &paths).ok_or("denied")?;
             let path = h.path().ok_or("path")?.to_string();
             let member = h.member().ok_or("method")?.to_string();
             if pending.len() >= 32
@@ -529,7 +590,7 @@ async fn relay(
             {
                 return Err("pending".into());
             }
-            (&*bus.0).write_all(m.data()).await?;
+            (&*bus.socket).write_all(m.data()).await?;
         }
     }
     Ok(())

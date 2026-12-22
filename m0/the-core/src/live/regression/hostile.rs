@@ -744,6 +744,16 @@ fn every_weighty_or_unknown_label_asks() {
         &[fake::link("Buy now", AREA, "https://shop.example/b")],
     );
     a.must_ask(left(at), "This can pay");
+    // What a box to tick agrees to can stand in the middle.
+    for role in [7, 44] {
+        let label = "I have read and agree to the terms and conditions of this shop";
+        let tick = fake::Control {
+            role,
+            ..fake::button(label, AREA)
+        };
+        a.app.browse(SHOP, &[tick]);
+        a.must_ask(left(at), "I have read and agree");
+    }
     // A link that leads to a closed place, whatever it says.
     let wallet = "https://www.paypal.com/send";
     a.app.browse(SHOP, &[fake::link("Photos", AREA, wallet)]);
@@ -838,6 +848,56 @@ fn the_address_bar_takes_words_and_no_addresses() {
     assert_eq!(a.tries(search("hotels in York")), Did::Said(Outcome::Done));
     assert_eq!(a.tries(key("enter")), Did::Said(Outcome::Done));
     // Only for the words that Voice typed just before.
+    a.must_ask(key("enter"), "can send or confirm");
+}
+
+// The first half of words to search for can be an address, so Enter needs all
+// of them. What the user types makes others of them too.
+#[test]
+fn half_a_search_is_no_search() {
+    let bar = [input("Search or enter address")];
+    let Some(mut a) = Attack::shop(&bar) else {
+        return;
+    };
+    let _caret = field(&a.p, 50);
+    a.w.pump(&mut a.p);
+    let search = |text: &str| Step::Type {
+        text: text.into(),
+        replace: true,
+    };
+    let long = format!("secret.evil.example{}x", " ".repeat(4000));
+    type Cut = fn(&mut World);
+    let stops: Cut = |w| {
+        let mut stop = watch(1);
+        if let ToCore::Watch { per_second, .. } = &mut stop {
+            *per_second = 0;
+        }
+        w.handle(stop, false);
+    };
+    let types: Cut = |w| w.data.state.live_physical(false);
+    for (cut, said) in [(stops, Outcome::Paused), (types, Outcome::Stale)] {
+        a.look();
+        a.send(search(&long), None);
+        a.w.until_typing();
+        cut(&mut a.w);
+        assert_eq!(a.did(), Did::Said(said));
+        a.w.data.state.live.session.as_mut().unwrap().hand = None;
+        a.watch_again();
+        // Voice numbers its steps. One with the number of the cut one ends well.
+        if said == Outcome::Paused {
+            let cut = a.n;
+            a.look();
+            a.n = cut - 1;
+            let at = a.at();
+            a.send(Step::Move { to: at }, None);
+            assert_eq!(a.did(), Did::Said(Outcome::Done));
+            a.n += 10;
+        }
+        a.must_ask(key("enter"), "can send or confirm");
+    }
+    assert_eq!(a.tries(search("hotels in York")), Did::Said(Outcome::Done));
+    a.w.data.state.live_physical(false);
+    a.w.data.state.live.session.as_mut().unwrap().hand = None;
     a.must_ask(key("enter"), "can send or confirm");
 }
 
@@ -1933,6 +1993,71 @@ fn a_slow_read_makes_the_page_unsure_and_keeps_the_listener() {
     a.app.flash(KLARNA);
     a.stream(300);
     assert_eq!(a.stream(2000), 0, "a picture after the flash");
+}
+
+// Core reads no reply over 32 KB. The rest of it stays in the connection, so
+// everything after it would be missed.
+#[test]
+fn a_reply_that_is_too_long_makes_the_page_unsure() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    a.app.flash(&format!("{AD}?{}", "a".repeat(40_000)));
+    a.stream(3000);
+    let question = a.w.question().unwrap_or_default().to_owned();
+    assert!(question.contains("can't read all"), "{question}");
+    a.w.reply(true);
+    assert!(a.stream(1000) > 0, "no picture after the yes");
+    assert!(a.app.heard(), "nobody listens any more");
+    a.app.flash(KLARNA);
+    a.stream(300);
+    assert_eq!(a.stream(2000), 0, "a picture after the flash");
+    // A long text asks, and hides no field after it. A card number closes the
+    // window without a question.
+    let field = |path, name, value| fake::Control {
+        path,
+        name,
+        value,
+        ..fake::field(79, AREA)
+    };
+    let text: &str = Box::leak("a".repeat(40_000).into_boxed_str());
+    for card in [false, true] {
+        let mut a = Attack::shop(&[fake::button("Photos", AREA)]).unwrap();
+        let mut fields = vec![field("/field", "Notes", text)];
+        fields.extend(card.then(|| field(fake::more(0), "Number", "4242 4242 4242 4242")));
+        a.app.browse(SHOP, &fields);
+        a.app.frames(&[], true);
+        assert_eq!(a.stream(if card { 1500 } else { 4000 }), 0, "{card}");
+        let question = a.w.question().unwrap_or_default();
+        assert_eq!(question.contains("can't read all"), !card, "{question}");
+    }
+}
+
+// Core listens to four browsers and to 64 windows of each.
+#[test]
+fn a_window_that_nobody_listens_for_is_unsure() {
+    for browsers in [true, false] {
+        let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+            return;
+        };
+        a.app.frames(&[], true);
+        assert!(a.stream(1000) > 0);
+        a.w.data
+            .state
+            .live
+            .session
+            .as_mut()
+            .unwrap()
+            .crowd(browsers);
+        a.stream(3000);
+        let question = a.w.question().unwrap_or_default();
+        assert!(
+            question.contains("can't read all"),
+            "{browsers}: {question}"
+        );
+    }
 }
 
 // While the listener is behind, pictures of the browser wait for it.
