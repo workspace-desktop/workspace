@@ -344,8 +344,11 @@ const cases = {
         record.gtk.files = Object.keys(record.gtk.files);
         delete record.qt.colors;
         GLib.file_set_contents(paths.record, JSON.stringify(record));
+        // It has no checksums, so an empty file counts as ours too.
+        for (const path of [paths.adwCss, paths.qtColors]) GLib.file_set_contents(path, '');
         sync(paths, { accent: '#3584e4' });
         check(text(paths.adwCss).includes('#3584e4'), 'the files stopped following');
+        check(text(paths.qtColors).length > 0, 'the Qt colours stopped following');
         sync(paths, off);
         same(snapshot(root), before, 'the home is not what it was');
     },
