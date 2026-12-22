@@ -60,7 +60,10 @@ function validRate(s) {
 export function parseEcbXml(xml) {
     const text = `${xml ?? ''}`;
     if (!text || text.length > MAX_XML_BYTES) return null;
-    if (/<!|&/.test(text.replace(/^<\?xml[^>]*\?>/, ''))) return null;
+    const body = text.replace(/^<\?xml[^>]*\?>/, '');
+    if (/<!|&/.test(body)) return null;
+    // A tag without its end would be left out below, and its rate with it.
+    if (/[<>]/.test(body.replace(/<\/?\s*[A-Za-z_][^<>]*>/g, ''))) return null;
     // A cut off download parses as a shorter list: only a complete document counts.
     if (!text.trimEnd().endsWith('</gesmes:Envelope>')) return null;
     let date = null;
@@ -71,16 +74,16 @@ export function parseEcbXml(xml) {
         if (m[1] !== 'Cube') continue;
         const attrs = new Map();
         const attrRe = /\s+([A-Za-z_][\w-]*)\s*=\s*(?:'([^'<>]*)'|"([^"<>]*)")/gy;
-        const body = m[2].replace(/\s*\/$/, '');
+        const inside = m[2].replace(/\s*\/$/, '');
         let at = 0;
         let am;
         attrRe.lastIndex = 0;
-        while ((am = attrRe.exec(body)) !== null) {
+        while ((am = attrRe.exec(inside)) !== null) {
             if (attrs.has(am[1])) return null;
             attrs.set(am[1], am[2] ?? am[3]);
             at = attrRe.lastIndex;
         }
-        if (body.slice(at).trim() !== '') return null;
+        if (inside.slice(at).trim() !== '') return null;
         if (attrs.size === 0) continue;
         if (attrs.has('time')) {
             if (attrs.size !== 1 || date !== null || !validDate(attrs.get('time'))) return null;

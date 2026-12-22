@@ -25,6 +25,7 @@ check('oversized document refused', parseEcbXml(goodXml.replace('<Cube>', `<Cube
 const extra = Array.from({ length: 70 }, (_, i) =>
     `<Cube currency='A${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}' rate='1'/>`).join('');
 check('too many currencies refused', parseEcbXml(goodXml.replace("<Cube currency='USD'", `${extra}<Cube currency='USD'`)) === null);
+check('a tag without its end refused', parseEcbXml(goodXml.replace(/(<Cube currency='JPY'[^<>]*?)\/?>/, '$1')) === null);
 check('not a string', parseEcbXml(null) === null && parseEcbXml(undefined) === null);
 
 const cache = formatRatesCache(good);

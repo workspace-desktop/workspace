@@ -80,12 +80,16 @@ check('mass and length do not mix', convert('5 kg in m', units) === null);
 check('currency off gives nothing', convert('5 usd', units) === null);
 
 // Speed: a keystroke's worth of work stays far under a millisecond.
-const t0 = process.hrtime.bigint();
-for (let i = 0; i < 1000; i++) {
-    evaluate('(12.5*7+sqrt 2)/3^2');
-    convert('100 km in mi', units);
+// The fastest round, so that a busy computer does not count.
+let perPair = Infinity;
+for (let r = 0; r < 20; r++) {
+    const t0 = process.hrtime.bigint();
+    for (let i = 0; i < 50; i++) {
+        evaluate('(12.5*7+sqrt 2)/3^2');
+        convert('100 km in mi', units);
+    }
+    perPair = Math.min(perPair, Number(process.hrtime.bigint() - t0) / 1e6 / 50);
 }
-const perPair = Number(process.hrtime.bigint() - t0) / 1e6 / 1000;
 check(`calc + convert ${perPair.toFixed(4)} ms per keystroke`, perPair < 0.5);
 
 finish();

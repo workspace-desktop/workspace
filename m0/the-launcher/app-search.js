@@ -167,6 +167,9 @@ function execWords(exec) {
 }
 const baseName = (p) => p.slice(p.lastIndexOf('/') + 1);
 
+/** The options of env with a word of their own after them. */
+const ENV_TAKES = new Set(['-u', '--unset', '-C', '--chdir', '-a', '--argv0']);
+
 /**
  * The program an Exec line starts, as a search word: "/usr/bin/ghostty --x"
  * gives "ghostty", a Flatpak line its --command. '' when there is none worth
@@ -177,7 +180,10 @@ export function execName(exec) {
     let i = 0;
     if (words[i] !== undefined && baseName(words[i]) === 'env') {
         i++;
-        while (i < words.length && words[i].includes('=')) i++;
+        // Its options and variables. The program comes after them.
+        while (i < words.length && (words[i].startsWith('-') || words[i].includes('='))) {
+            i += ENV_TAKES.has(words[i]) ? 2 : 1;
+        }
     }
     if (i >= words.length) return '';
     const cmd = baseName(words[i]);
