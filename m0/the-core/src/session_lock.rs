@@ -22,8 +22,10 @@ use smithay::{
         DisplayHandle, Resource,
     },
     utils::{IsAlive, Physical, Point, Serial, Transform, SERIAL_COUNTER},
-    wayland::session_lock::{
-        LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
+    wayland::{
+        compositor::get_role,
+        session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
+        shell::xdg::XDG_TOPLEVEL_ROLE,
     },
 };
 use std::{
@@ -133,7 +135,7 @@ pub(crate) struct Lock {
     confirmed: bool,
     nested_presented: bool,
     surfaces: Vec<(Output, LockSurface, (u32, u32))>,
-    restore: Option<WlSurface>,
+    pub(crate) restore: Option<WlSurface>,
     pub(crate) sleeping: bool,
     pub(crate) inhibitor: Option<zbus::zvariant::OwnedFd>,
     pub(crate) held_buttons: std::collections::HashSet<(String, u32)>,
@@ -665,7 +667,7 @@ impl TheCore {
         self.end_lock();
     }
 
-    fn end_lock(&mut self) {
+    pub(crate) fn end_lock(&mut self) {
         self.lock.active = None;
         self.start_unlock_fade();
         self.forget_locker();
@@ -693,13 +695,21 @@ impl TheCore {
                 );
             }
             k.unset_grab(self);
-            let restore = self
-                .modal
-                .clone()
-                .or(self.lock.restore.take())
-                .filter(|s| s.alive());
+            let before = self.modal.clone().or(self.lock.restore.take());
+            let restore = before.and_then(|s| {
+                // Its app can have closed or minimised the window meanwhile, and a
+                // surface can outlive its window. Layers have no window.
+                let window = get_role(&s) == Some(XDG_TOPLEVEL_ROLE);
+                if s.alive() && (!window || self.window_for_surface(&s).is_some()) {
+                    Some(s)
+                } else {
+                    self.top_window_surface()
+                }
+            });
             k.set_focus(self, restore, SERIAL_COUNTER.next_serial());
         }
+        // A workspace that had to wait for the lock screen goes now.
+        self.ensure_workspace_invariant();
         if crate::udev::frozen_now(self) {
             self.start_input_freeze();
         }
@@ -1151,7 +1161,12 @@ mod tests {
         assert!(peer.2.locked);
         drop((peer, lock));
         let mut normal = world.connect(false);
-        world.pump(&mut normal);
+        // A program that another test starts holds a copy of the socket until it
+        // runs, so the end of the connection can come late.
+        let end = Instant::now() + Duration::from_secs(10);
+        while world.1.state.lock.owner.is_some() && Instant::now() < end {
+            world.pump(&mut normal);
+        }
         assert!(world.1.state.locked());
         assert!(world.1.state.lock.owner.is_none());
         let state = &mut world.1.state;

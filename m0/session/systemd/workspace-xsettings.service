@@ -1,0 +1,13 @@
+[Unit]
+Description=Workspace cursor settings for X11 apps
+# Satellite signals readiness once it has its X display and settings window.
+BindsTo=workspace-xwayland.service
+After=workspace-xwayland.service
+PartOf=workspace-xwayland.service
+ConditionFileIsExecutable=%h/.local/lib/workspace/workspace-xsettings
+
+[Service]
+Type=exec
+Slice=session.slice
+Environment=DISPLAY=:12
+ExecStart=%h/.local/lib/workspace/workspace-xsettings

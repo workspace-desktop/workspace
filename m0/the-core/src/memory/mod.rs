@@ -279,7 +279,7 @@ impl TheCore {
             if let Some(w) = self.memory.pending.take() {
                 if self.memory.limits.resume_notice(&w) {
                     if let Some(tx) = self.dbus_cmd_tx.clone() {
-                        notify(w, tx, self.shared.session_locked.clone(), None, false);
+                        self.memory_notice(w, tx, false);
                     }
                 } else {
                     self.memory_warning(w, false);
@@ -315,12 +315,12 @@ impl TheCore {
         }
         match route {
             Route::Wait => self.memory.pending = Some(w),
-            Route::Quiet => notify(w, tx, self.shared.session_locked.clone(), None, true),
+            Route::Quiet => self.memory_notice(w, tx, true),
             Route::Skip => {}
-            Route::Notify => notify(w, tx, self.shared.session_locked.clone(), None, false),
+            Route::Notify => self.memory_notice(w, tx, false),
             Route::Prompt if self.pending_confirm.is_some() || self.agent_watch.is_some() => {
                 if !requested {
-                    notify(w, tx, self.shared.session_locked.clone(), None, false)
+                    self.memory_notice(w, tx, false)
                 }
             }
             Route::Prompt => {
@@ -329,17 +329,36 @@ impl TheCore {
                 };
                 self.memory.limits.last_open = Some(now);
                 w.touch();
-                self.memory.session =
-                    Some(apps::Session::new(w.clone(), self.shared.clone(), source));
+                self.memory.session = Some(apps::Session::new(
+                    w.clone(),
+                    self.shared.clone(),
+                    source,
+                    self.alerts_are_silent(),
+                ));
                 let (reply, rx) = async_channel::bounded(1);
                 self.memory.reply = Some(rx);
                 self.spawn_prompt_ui("", "", reply, PromptMode::Memory);
                 if self.memory.session.take().is_some() {
                     self.memory.reply = None;
                     self.memory_fallback(w);
+                } else {
+                    self.warning_sound();
                 }
             }
         }
+    }
+
+    fn memory_notice(&self, w: Arc<Warning>, tx: Sender<DbusCmd>, quiet: bool) {
+        let locked = self.shared.session_locked.clone();
+        // "None" as the alert sound silences this one too.
+        notify(
+            w,
+            tx,
+            locked,
+            None,
+            quiet,
+            quiet || self.alerts_are_silent(),
+        );
     }
 
     fn memory_fallback(&self, w: Arc<Warning>) {
@@ -349,7 +368,7 @@ impl TheCore {
             && !w.fallback.swap(true, Ordering::AcqRel)
         {
             if let Some(tx) = self.dbus_cmd_tx.clone() {
-                notify(w, tx, self.shared.session_locked.clone(), None, false);
+                self.memory_notice(w, tx, false);
             }
         }
     }
@@ -472,6 +491,7 @@ fn notify(
     locked: Arc<AtomicBool>,
     closing: Option<Vec<Arc<std::os::fd::OwnedFd>>>,
     quiet: bool,
+    silent: bool,
 ) {
     let _ = std::thread::Builder::new()
         .name("memory-notice".into())
@@ -502,7 +522,7 @@ fn notify(
                 "Your desktop may slow down and apps may close."
             };
             let result = async_io::block_on(futures_lite::future::race(
-                action(summary, body, &w, quiet),
+                action(summary, body, &w, quiet, silent),
                 async {
                     async_io::Timer::after(Duration::from_secs(60)).await;
                     Ok(false)
@@ -514,7 +534,13 @@ fn notify(
         });
 }
 
-async fn action(summary: &str, body: &str, warning: &Warning, quiet: bool) -> zbus::Result<bool> {
+async fn action(
+    summary: &str,
+    body: &str,
+    warning: &Warning,
+    quiet: bool,
+    silent: bool,
+) -> zbus::Result<bool> {
     use futures_lite::StreamExt;
     let conn = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new(
@@ -531,7 +557,11 @@ async fn action(summary: &str, body: &str, warning: &Warning, quiet: bool) -> zb
             "urgency",
             zbus::zvariant::Value::from(if quiet { 0u8 } else { 2u8 }),
         ),
-        ("suppress-sound", zbus::zvariant::Value::from(quiet)),
+        ("suppress-sound", zbus::zvariant::Value::from(silent)),
+        (
+            "sound-file",
+            zbus::zvariant::Value::from(crate::sounds::warning_file()),
+        ),
     ]);
     let id: u32 = proxy
         .call(

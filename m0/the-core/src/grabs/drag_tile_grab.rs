@@ -27,6 +27,8 @@ pub struct DragTileGrab {
     pub start_data: PointerGrabStartData<TheCore>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
+    /// The screen the drag started on.
+    pub output: String,
     /// Cursor location at the latest motion, used as the drop point on release.
     pub last_location: Point<f64, Logical>,
     /// Set when the grab ends via a real button release (an intentional drop) vs a
@@ -55,6 +57,11 @@ impl PointerGrab<TheCore> for DragTileGrab {
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         }
+        // The window went fullscreen mid-drag: the drag ends (see `unset`).
+        if crate::layout::is_fullscreen(&self.window) {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
 
         // Follow the cursor so the drag is visible; the engine re-tiles / snaps back
         // on release (end_drag_tile) — this free position is transient.
@@ -62,6 +69,7 @@ impl PointerGrab<TheCore> for DragTileGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        data.reveal.windows_changed = true;
         // Crossing onto a screen with another scale: tell the client now, not at
         // the next commit (it may not draw while it is dragged).
         data.update_preferred_scale_of(&self.window);
@@ -92,14 +100,20 @@ impl PointerGrab<TheCore> for DragTileGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&BTN_LEFT) {
-            // A real release: mark it so `unset` applies the drop (vs a cancel, which
+            // Mark a real release so `unset` applies the drop (vs a cancel, which
             // only snaps back), then release the grab; the teardown runs in `unset`.
             //
             // Do NOT touch the pointer here (no refresh_pointer_focus): this runs
             // inside `pointer.button()` dispatch, so calling `pointer.motion()` would
             // re-enter the RefCell-backed PointerHandle and freeze the event loop.
             // Pointer focus self-corrects on the next real motion event.
-            self.released = true;
+            //
+            // As in `MoveSurfaceGrab`, the release that ends the grab for a prompt
+            // is a cancel.
+            self.released = event.state == smithay::backend::input::ButtonState::Released
+                && event.button == self.start_data.button
+                && !data.ending_grab
+                && !data.modal.as_ref().is_some_and(|s| s.alive());
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -194,8 +208,8 @@ impl PointerGrab<TheCore> for DragTileGrab {
     }
 
     fn unset(&mut self, data: &mut TheCore) {
-        // One-shot: this teardown mutates the layout, so never apply it twice (unlike
-        // MoveSurfaceGrab's empty unset, re-entrant teardown here would re-arrange).
+        // One-shot: this teardown mutates the layout, so never apply it twice (a
+        // re-entrant teardown here would re-arrange).
         if self.applied {
             return;
         }
@@ -208,14 +222,25 @@ impl PointerGrab<TheCore> for DragTileGrab {
             data.clear_drag_preview();
             return;
         }
+        // It went fullscreen mid-drag: no snap-back to the old tile and no drop.
+        // Either would move it off the output origin fullscreen put it on.
+        if crate::layout::is_fullscreen(&self.window) {
+            data.clear_drag_preview();
+            return;
+        }
 
         // Runs on a normal release AND a programmatic cancel (e.g. a workspace switch
         // mid-drag), so a tiled window is never left floated where the last motion
         // put it. First undo the transient drag position (restore the pre-drag tile
         // location) — this alone is the snap-back, correct even when arrange's diff
         // would skip an unchanged tile.
-        data.space
-            .map_element(self.window.clone(), self.initial_window_location, false);
+        //
+        // A screen that is gone has no tile to go back to. The window stays where the
+        // unplug put it, and the arrange that follows gives it a tile there.
+        if data.space.outputs().any(|o| o.name() == self.output) {
+            data.space
+                .map_element(self.window.clone(), self.initial_window_location, false);
+        }
         if self.released {
             // Intentional drop: apply the drop zone / re-tile (moves it again if the
             // geometry actually changed).

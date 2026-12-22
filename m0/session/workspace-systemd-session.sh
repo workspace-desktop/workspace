@@ -121,10 +121,68 @@ if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
     unset _st _l _v
 fi
 
+# Snap apps. snapd puts their .desktop files and icons under /var/lib/snapd/desktop
+# and adds that folder to XDG_DATA_DIRS from /etc/profile.d, which only login shells
+# read. The session's units start with the user manager's environment instead, so
+# without this the grid, the launcher and the overview search list no snap apps.
+# The folder goes at the end of the list the units would get anyway, and only when
+# snapd is installed. A value the manager shows quoted ($'...', '...' or "...",
+# for one with spaces or odd bytes) is left alone.
+_snap_desktop="${THESHELL_SNAP_DESKTOP_DIR:-/var/lib/snapd/desktop}"
+_publish_data_dirs=0
+if [ -d "$_snap_desktop" ]; then
+    _dirs="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^XDG_DATA_DIRS=//p')"
+    case "$_dirs" in
+        "\$'"* | "'"* | '"'*)
+            # Quoted: the value can't be read back here, and replacing it would
+            # drop what it holds (Flatpak's folders, for one). Nothing is changed.
+            ;;
+        *)
+            [ -n "$_dirs" ] || _dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+            case ":$_dirs:" in
+                *":$_snap_desktop:"* | *":$_snap_desktop/:"*) ;;
+                *) _dirs="$_dirs:$_snap_desktop" ;;
+            esac
+            export XDG_DATA_DIRS="$_dirs"
+            _publish_data_dirs=1
+            ;;
+    esac
+fi
+unset _snap_desktop _dirs
+
 # Publish the session env to the user manager AND the D-Bus activation env, so
 # every unit and D-Bus-activated service (portal, polkit agent) sees it.
 vars="XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
 XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XDG_RUNTIME_DIR WAYLAND_DISPLAY THESHELL_APP_SLICE"
+[ "$_publish_data_dirs" = 1 ] && vars="$vars XDG_DATA_DIRS"
+unset _publish_data_dirs
+# Where the shell's files are. Units in the home folder override a package's, so a
+# home install wins whenever its units are there.
+_lib="$HOME/.local/lib/workspace"
+if [ ! -e "$HOME/.config/systemd/user/workspace-compositor.service" ] \
+    && [ -x /usr/lib/workspace/the-core ]; then
+    _lib=/usr/lib/workspace
+fi
+# shellcheck source=lib/cursor-env.sh
+if [ -r "$_lib/cursor-env.sh" ]; then
+    . "$_lib/cursor-env.sh"
+fi
+[ -n "${XCURSOR_THEME:-}" ] && vars="$vars XCURSOR_THEME"
+[ -n "${XCURSOR_SIZE:-}" ] && vars="$vars XCURSOR_SIZE"
+[ -n "${XCURSOR_PATH:-}" ] && vars="$vars XCURSOR_PATH"
+# Qt platform theme. On a desktop Qt does not know, it picks its generic theme,
+# which ignores the settings portal and stays light. The xdgdesktopportal theme
+# reads dark or light, contrast and reduced motion from the portal (the-portal
+# serves them) and opens the portal's file dialog. A theme the user chose
+# (qt6ct, Kvantum) wins, from this environment or from the user manager's
+# (environment.d), and then nothing is published. Logout takes ours out again.
+_qt_theme_ours=0
+if [ -z "${QT_QPA_PLATFORMTHEME:-}" ] \
+    && ! systemctl --user show-environment 2>/dev/null | grep -q '^QT_QPA_PLATFORMTHEME='; then
+    export QT_QPA_PLATFORMTHEME=xdgdesktopportal
+    vars="$vars QT_QPA_PLATFORMTHEME"
+    _qt_theme_ours=1
+fi
 # The resolved bridge path, only when the bridge is installed (above). DISPLAY is
 # published separately, once the display is reserved (X11 bridge, part 2).
 [ -n "${THESHELL_XWS_BIN:-}" ] && vars="$vars THESHELL_XWS_BIN"
@@ -166,6 +224,19 @@ cleanup_units() {
     # closes, any local user can bind :12, and a DISPLAY=:12 left in D-Bus would
     # send the X11 apps D-Bus starts later to that user's server.
     unpublish_display
+    systemctl --user unset-environment THESHELL_CORE_RELAUNCH 2>/dev/null || true
+    # Only at the end of this session (not the clean-up of a previous one on the
+    # way in, which runs after the publish above), and only the value this script
+    # published: another desktop started later on the same user manager must not
+    # inherit it.
+    # The login published it to D-Bus activation too, which has no unset: an
+    # empty value is the same as none to Qt.
+    if [ -z "${1:-}" ] && [ "$_qt_theme_ours" = 1 ]; then
+        systemctl --user unset-environment QT_QPA_PLATFORMTHEME 2>/dev/null || true
+        if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+            timeout 5 dbus-update-activation-environment QT_QPA_PLATFORMTHEME= 2>/dev/null || true
+        fi
+    fi
     systemctl --user stop workspace-session.target 2>/dev/null || true
     # Explicitly, not only via PartOf: a FAILED target start never propagates
     # stop to units that already started.
@@ -183,6 +254,7 @@ cleanup_units() {
              "later may reach another user's display :12" >&2
     fi
     [ -n "${1:-}" ] && return 0
+    systemctl --user unset-environment THESHELL_LOGIN_SESSION 2>/dev/null || true
     # RemoveOnStop=no keeps the FILESYSTEM node after the unit stops (by design,
     # for compositor restarts). On the way OUT of the session, remove it — but only
     # once BOTH the socket unit that OWNS the path and the compositor that may hold
@@ -306,10 +378,72 @@ if [ "$_x11_reserved" = 0 ] && [ "$_display_cleared" = 0 ] && ! unpublish_displa
 fi
 unset _x11_reserved
 
+# The compositor runs in a user service outside the login scope. Give it
+# this session's id for logind Lock signals after any previous session ends.
+if [ -n "${XDG_SESSION_ID:-}" ]; then
+    systemctl --user set-environment "THESHELL_LOGIN_SESSION=$XDG_SESSION_ID" 2>/dev/null || true
+else
+    systemctl --user unset-environment THESHELL_LOGIN_SESSION 2>/dev/null || true
+fi
+
+# Only a new login clears this marker. A connecting app can activate the
+# socket before the wrapper sees a crash and sets THESHELL_CORE_RELAUNCH.
+rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/workspace-compositor-started"
+
+# A new user starts with the default look: config.default.json (the Workspace
+# layout) and the Workspace theme. Only before the first run is done, and only
+# while there is no config at all, an admin's /etc/xdg one included. The copy
+# comes before the compositor starts because the compositor reads only the
+# user config, not the in-tree default.
+_marker="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/first-run-done"
+case "${XDG_CONFIG_HOME:-}" in
+    /*) _cfg_dir="$XDG_CONFIG_HOME/theshell" ;;
+    *) _cfg_dir="$HOME/.config/theshell" ;;
+esac
+_defaults="$_lib/config"
+if [ ! -e "$_marker" ] && [ -z "${THESHELL_CONFIG:-}" ] && [ ! -e "$_cfg_dir/config.json" ] \
+    && [ ! -e /etc/xdg/theshell/config.json ] && [ -r "$_defaults/config.default.json" ]; then
+    if mkdir -p "$_cfg_dir" && cp "$_defaults/config.default.json" "$_cfg_dir/config.json"; then
+        if [ -z "${THESHELL_THEME:-}" ] && [ ! -e "$_cfg_dir/theme.css" ] \
+            && [ -r "$_defaults/themes/workspace.css" ]; then
+            cp "$_defaults/themes/workspace.css" "$_cfg_dir/theme.css" \
+                || echo "workspace: could not copy the default theme" >&2
+        fi
+    else
+        echo "workspace: could not copy the default config to $_cfg_dir" >&2
+    fi
+fi
+unset _marker _cfg_dir _defaults
+
+# THESHELL_CORE_RELAUNCH=1 tells the compositor it replaces one that crashed, so
+# it skips the login intro (m0/the-core/src/intro.rs). Set it in the user
+# manager, which the compositor's unit takes its environment from, with one
+# retry. A replacement compositor must start locked.
+mark_relaunch() { # $1 = 0 or 1, $2 = what a failure means
+    systemctl --user set-environment "THESHELL_CORE_RELAUNCH=$1" 2>/dev/null && return 0
+    sleep 0.2
+    systemctl --user set-environment "THESHELL_CORE_RELAUNCH=$1" 2>/dev/null && return 0
+    echo "workspace: could not set THESHELL_CORE_RELAUNCH=$1; $2" >&2
+    return 1
+}
+# The user manager keeps its environment across logins, so a 1 a crashed
+# session left behind must not reach this login's first start: it gets an
+# explicit 0. Should that fail, clearing the value is the last resort.
+mark_relaunch 0 "trying to clear it" \
+    || systemctl --user unset-environment THESHELL_CORE_RELAUNCH 2>/dev/null \
+    || echo "workspace: could not clear THESHELL_CORE_RELAUNCH; this session may start locked" >&2
 systemctl --user start workspace-session.target || {
     echo "workspace: failed to start the session target" >&2
     exit 1
 }
+
+# Tell GDM that this login has its screen. GDM 50 otherwise waits 10 s. After an
+# automatic login it then ends the boot splash by force, which switches to the first
+# terminal, and GDM puts a login screen there, over this session. Older versions take
+# arguments here and don't wait, and other login managers have no such name.
+timeout 5 busctl --system --quiet call org.gnome.DisplayManager \
+    /org/gnome/DisplayManager/Manager org.gnome.DisplayManager.Manager RegisterDisplay \
+    >/dev/null 2>&1 &
 
 # First run: show the setup wizard once, in the background.
 #
@@ -318,7 +452,7 @@ systemctl --user start workspace-session.target || {
 # socket rather than racing it. It writes its own marker when finished OR skipped, so
 # this reappears only if that marker is deleted.
 _marker="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/first-run-done"
-_setup="$HOME/.local/lib/workspace/the-setup/run-setup.sh"
+_setup="$_lib/the-setup/run-setup.sh"
 if [ ! -e "$_marker" ] && [ -x "$_setup" ]; then
     (
         _sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}"
@@ -345,8 +479,8 @@ unset _marker _setup
 # Configuration snapshots, and the way back to one. Sourced rather than run so the
 # crash loop below can take and restore them directly.
 # shellcheck source=lib/snapshot.sh
-if [ -r "$HOME/.local/lib/workspace/snapshot.sh" ]; then
-    . "$HOME/.local/lib/workspace/snapshot.sh"
+if [ -r "$_lib/snapshot.sh" ]; then
+    . "$_lib/snapshot.sh"
 fi
 
 crashes=0
@@ -358,6 +492,7 @@ while true; do
     systemctl --user reset-failed workspace-compositor.service \
         workspace-bar.service workspace-wallpaper.service \
         workspace-notifications.service workspace-xwayland.service \
+        workspace-widgets.service workspace-widgets.path \
         workspace-x11.socket 2>/dev/null || true
     _started=$(date +%s)
     systemctl --user start --wait workspace-compositor.service || true
@@ -418,5 +553,8 @@ when=%s
         echo "workspace: compositor crashed $crashes times; ending the session" >&2
         break
     fi
+    # The next start replaces a compositor that crashed: no intro over the
+    # desktop the user was already using.
+    mark_relaunch 1 "cannot restart safely, returning to login" || break
     sleep 0.3
 done

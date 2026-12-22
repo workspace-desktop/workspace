@@ -15,7 +15,7 @@
 //!
 //! Render scheduling (not a busy-loop, not a stall): a frame is drawn when there's
 //! damage ([`TheCore::queue_redraw`] schedules [`render`] on the next tick) and re-drawn
-//! on each vblank if more damage arrived. A per-surface `pending` flag suppresses drawing
+//! on each vblank if more damage arrived. A per-surface `pacing_pending` flag suppresses drawing
 //! while a page-flip is in flight; the flip completion ([`DrmEvent::VBlank`]) clears it
 //! and re-renders. When a frame is empty (nothing changed) the loop goes idle until the
 //! next `queue_redraw`. The software cursor (see [`crate::cursor`]) is damage too:
@@ -29,10 +29,9 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
-        input::InputEvent,
         allocator::{
-            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
             format::FormatSet,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
             Fourcc, Modifier as DrmModifier,
         },
         drm::{
@@ -41,10 +40,9 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
         },
         egl::EGLDisplay,
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{
-            gles::GlesRenderer, ImportDma,
-        },
+        renderer::{gles::GlesRenderer, ImportDma},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
@@ -94,7 +92,10 @@ render_elements! {
     UdevOutputElements<=GlesRenderer>;
     Scene=crate::scene::SceneElement,
     Cursor=crate::cursor::CursorElements<GlesRenderer>,
-    Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement<GlesRenderer>>,
+    Voice=crate::overlay::OverlayElement,
+    Chrome=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::overlay::OverlayElement>,
+    /// The edge-snap preview and the snap assist (`crate::snap`), relocated like the chrome.
+    Snap=smithay::backend::renderer::element::utils::RelocateRenderElement<crate::snap::SnapElement>,
     Overview=crate::overview::OverviewElement,
 }
 
@@ -105,6 +106,8 @@ render_elements! {
     /// wrapper union because the scaled arm nests the base union and a type can't
     /// contain itself.
     MirrorFrameElements<=GlesRenderer>;
+    Unlock=crate::session_lock::UnlockElement,
+    Cover=crate::stylefade::CoverElement,
     Direct=UdevOutputElements,
     Scaled=smithay::backend::renderer::element::utils::RelocateRenderElement<
         smithay::backend::renderer::element::utils::RescaleRenderElement<UdevOutputElements>,
@@ -112,9 +115,13 @@ render_elements! {
 }
 
 /// The concrete [`DrmCompositor`] we use: GBM allocator + framebuffer exporter on the
-/// device fd, no per-frame user data.
-type GbmDrmCompositor =
-    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+/// device fd. Each frame carries the lock generation it was rendered for.
+type GbmDrmCompositor = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<u64>,
+    DrmDeviceFd,
+>;
 
 /// TTY-backend state: the libseat session + one [`DeviceBackend`] per opened DRM GPU.
 /// Stored in [`TheCore::udev`] so the udev/DRM event callbacks can reach it.
@@ -174,6 +181,8 @@ pub struct DeviceBackend {
     /// makes fail, to exercise the backoff.
     pub fake_failing_rebuilds: u32,
     pub render_node: DrmNode,
+    /// Cached DMABUF capture constraints for `ext-image-copy-capture` on this GPU.
+    pub capture_dmabuf: Option<crate::imagecopy::DmabufConstraints>,
     pub drm_token: RegistrationToken,
     /// The pending scanout retry for this GPU, if one is armed (see
     /// [`arm_scanout_retry`]). Held so arming is idempotent — exactly one chain per
@@ -191,8 +200,16 @@ pub struct DeviceBackend {
     /// `DisplayState::phantom` is the union over every GPU, rebuilt by
     /// [`refresh_phantom_map`] whenever a backend's set changes. Connector
     /// names are per GPU — two cards can both have a DP-1 — so a name-keyed
-    /// global map can neither be cleared nor consulted per port (Greptile).
+    /// global map can neither be cleared nor consulted per port.
     pub phantom_connectors: std::collections::HashMap<String, String>,
+    /// One timer per GPU for the drain deadline, commit or retry.
+    gamma_retry: Option<RegistrationToken>,
+    /// A temperature change is waiting for the last flip on this GPU.
+    gamma_waiting: bool,
+    /// Hold new frames until the commit callback or its deadline.
+    gamma_draining: bool,
+    /// Stop at the first access error until the seat returns.
+    gamma_lost_master: bool,
 }
 
 /// A lost GPU context, from detection until a frame reaches the screen again.
@@ -205,7 +222,10 @@ pub struct GpuLoss {
     /// the GPU shows a frame queued after it (`SurfaceData::shown_since`).
     pub rebuilt_at: Option<std::time::Instant>,
     /// Client dmabuf imports waiting for a renderer to test them against.
-    pub held_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, smithay::wayland::dmabuf::ImportNotifier)>,
+    pub held_imports: Vec<(
+        smithay::backend::allocator::dmabuf::Dmabuf,
+        smithay::wayland::dmabuf::ImportNotifier,
+    )>,
     /// The GPU drove screens at some point during the loss, so the loss froze
     /// input and its end must record the thaw.
     pub froze: bool,
@@ -243,6 +263,164 @@ fn refresh_phantom_map(udev: Option<&UdevData>, displays: &mut crate::displays::
     }
 }
 
+// Legacy clear only switches off the connector. Detach the desktop before
+// Smithay can turn it back on, then force a modeset on the next frame.
+fn disable_scanout(compositor: &mut GbmDrmCompositor) -> std::io::Result<()> {
+    use std::io::Error;
+    if !compositor.surface().is_active() {
+        return Err(Error::other("inactive DRM device"));
+    }
+    compositor.clear().map_err(Error::other)?;
+    let surface = compositor.surface();
+    if surface.is_legacy() {
+        surface
+            .device_fd()
+            .set_crtc(surface.crtc(), None, (0, 0), &[], None)?;
+        compositor.reset_state().map_err(Error::other)?;
+    }
+    let surface = compositor.surface();
+    let crtc = surface.device_fd().get_crtc(surface.crtc())?;
+    check_scanout_disabled(crtc.mode().is_some(), crtc.framebuffer().is_some())
+}
+
+fn check_scanout_disabled(mode: bool, framebuffer: bool) -> std::io::Result<()> {
+    if mode || framebuffer {
+        return Err(std::io::Error::other(
+            "CRTC still has a mode or framebuffer",
+        ));
+    }
+    Ok(())
+}
+
+/// A successful disable also retires any pending desktop flip. Until unlock,
+/// the only frames that can replace the blank screen are lock frames.
+#[derive(Default)]
+struct LockCover(Option<u64>);
+
+impl LockCover {
+    fn presented(&mut self, frame: Option<u64>, timestamp_valid: bool) {
+        if timestamp_valid {
+            self.0 = frame;
+        }
+    }
+
+    fn blank<E>(
+        &mut self,
+        generation: u64,
+        clear: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        clear()?;
+        self.0 = Some(generation);
+        Ok(())
+    }
+
+    fn covered(&self, generation: u64, powered_off: bool) -> bool {
+        powered_off || self.0 == Some(generation)
+    }
+}
+
+impl SurfaceData {
+    pub(crate) fn lock_covered(&self, generation: u64) -> bool {
+        self.lock_cover.covered(generation, self.powered_off)
+    }
+}
+
+/// Run outside the paint loop. A lost context or stuck flip can prevent
+/// render_surface from reaching even its normal DPMS path.
+pub(crate) fn blank_uncovered(state: &mut TheCore, generation: u64) {
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
+    let mut redraw = false;
+    for surface in udev
+        .backends
+        .values_mut()
+        .flat_map(|b| b.surfaces.values_mut())
+    {
+        if surface.lock_covered(generation) {
+            continue;
+        }
+        if let Err(e) = surface
+            .lock_cover
+            .blank(generation, || disable_scanout(&mut surface.compositor))
+        {
+            tracing::error!(output=%surface.output.name(), error=%e, "could not blank output for lock, retrying");
+            continue;
+        }
+        surface.powered_off = true;
+        surface.compositor.reset_buffers();
+        surface.last_planes = None;
+        surface.kernel_flip = KernelFlip::default();
+        surface.blur_flip = None;
+        if let Some(token) = surface.watchdog.take() {
+            state.loop_handle.remove(token);
+        }
+        redraw = true;
+    }
+    if redraw && !state.idle.blanked() {
+        state.queue_redraw();
+    }
+}
+
+const GAMMA_DRAIN_LIMIT: Duration = Duration::from_millis(24);
+
+/// The watchdog may release Smithay's frame while KMS still owns the flip.
+/// Keep the latest queue time until the kernel reports that flip.
+#[derive(Default)]
+struct KernelFlip {
+    pacing_pending: bool,
+    queued: Option<(u64, std::time::SystemTime)>,
+    older: u32,
+    sequence: Option<u32>,
+}
+
+impl KernelFlip {
+    fn queue(&mut self, usec: u64, wall: std::time::SystemTime) {
+        self.pacing_pending = true;
+        if self.queued.replace((usec, wall)).is_some() {
+            self.older = self.older.saturating_add(1);
+        }
+    }
+
+    fn blocks_drain(&self, queued_at: Option<std::time::Instant>) -> bool {
+        self.queued.is_some()
+            && (!self.pacing_pending
+                || self.older != 0
+                || queued_at.is_some_and(|t| t.elapsed() >= GAMMA_DRAIN_LIMIT))
+    }
+
+    fn complete(&mut self, event: Option<smithay::backend::drm::DrmEventMetadata>) -> bool {
+        use smithay::backend::drm::DrmEventTime;
+        let Some((usec, wall)) = self.queued else {
+            return false;
+        };
+        let Some(event) = event else { return false };
+        let current = match event.time {
+            DrmEventTime::Monotonic(t) if !t.is_zero() => Some(t.as_micros() >= u128::from(usec)),
+            DrmEventTime::Realtime(t) if t > std::time::UNIX_EPOCH => Some(t >= wall),
+            _ => None,
+        };
+        // Some virtual drivers omit timestamps. Consume their events in order.
+        // A dated event can skip missing events after a watchdog recovery.
+        if current == Some(false) || (current.is_none() && self.older != 0) {
+            self.older = self.older.saturating_sub(1);
+            return false;
+        }
+        if event.sequence != 0 {
+            if self
+                .sequence
+                .is_some_and(|last| event.sequence.wrapping_sub(last) as i32 <= 0)
+            {
+                return false;
+            }
+            self.sequence = Some(event.sequence);
+        }
+        self.queued = None;
+        self.older = 0;
+        true
+    }
+}
+
 /// One scanout output: its DRM compositor, the smithay [`Output`] (mapped into the
 /// `Space`), the connector driving it (so a disconnect can be reconciled), and whether
 /// a page-flip is currently in flight.
@@ -250,14 +428,11 @@ pub struct SurfaceData {
     pub compositor: GbmDrmCompositor,
     pub output: Output,
     pub connector: connector::Handle,
-    pub pending: bool,
+    pub powered_off: bool,
+    lock_cover: LockCover,
     /// When the flip in flight, or the last one, was queued.
     pub flip_queued_at: Option<std::time::Instant>,
-    /// The same moment on CLOCK_MONOTONIC in µs, taken just before the
-    /// queue, to compare with the kernel's flip event timestamps.
-    pub flip_queued_usec: u64,
-    /// The same moment on the wall clock, for drivers that stamp flips with it.
-    pub flip_queued_wall: Option<std::time::SystemTime>,
+    kernel_flip: KernelFlip,
     /// When the frame now on screen was queued, or when a frame found nothing
     /// newer to draw. A GPU recovering from a loss is back once every screen
     /// shows something from after its rebuild.
@@ -287,12 +462,6 @@ pub struct SurfaceData {
     /// surface self-paces — a ~16 ms timer synthesizes the flip completion.
     /// The first REAL vblank flips the surface straight back to event pacing.
     pub vblankless: bool,
-    /// Flips whose completion the vblank-less watchdog SYNTHESIZED and whose
-    /// real event hasn't been seen. A late real vblank for such a flip must be
-    /// consumed (one per synthetic completion), not treated as completing the
-    /// NEWER flip already in flight — that would `frame_submitted()` a frame
-    /// early for the wrong generation.
-    pub synthetic_flips: u32,
     /// What the planes other than the cursor showed at the last non-empty frame,
     /// see [`PlaneCommits`].
     pub last_planes: Option<PlaneCommits>,
@@ -300,12 +469,35 @@ pub struct SurfaceData {
     /// if that frame did blur work. Its flip completion tells the blur's
     /// frame-time guard whether the GPU kept up (see `crate::blur::flip_cost`).
     pub blur_flip: Option<(std::time::Instant, Duration, crate::blur::Work)>,
+    /// Consecutive transient paint or flip failures since the last clean
+    /// presentation on this surface.
+    pub paint_retries: u8,
+    /// Armed one-shot timer scheduled after a transient paint or flip failure.
+    pub retry_timer: Option<RegistrationToken>,
+    /// Night light's gamma ramp on this CRTC (see `crate::gamma`).
+    pub gamma: crate::gamma::GammaSlot,
+    gamma_held: bool,
+    gamma_busy_retries: Option<u8>,
     global: GlobalId,
 }
 
 /// Consecutive lost-vblank recoveries before a surface stops waiting for flip
 /// events and self-paces (see `SurfaceData::vblankless`).
 const VBLANKLESS_AFTER: u32 = 3;
+
+/// Maximum automatic retries for a transient DRM paint or flip failure while
+/// the GPU context is healthy.
+const MAX_TRANSIENT_PAINT_RETRIES: u8 = 4;
+
+/// Compute the next backoff delay for a transient surface paint failure.
+/// Returns `None` once `attempts` reaches [`MAX_TRANSIENT_PAINT_RETRIES`].
+fn next_transient_paint_retry(attempts: u8) -> Option<Duration> {
+    if attempts < MAX_TRANSIENT_PAINT_RETRIES {
+        Some(Duration::from_millis(16u64 << attempts))
+    } else {
+        None
+    }
+}
 
 /// Place newly discovered outputs immediately to the right of all existing outputs.
 fn rightmost_output_edge(outputs: &[(i32, i32)]) -> i32 {
@@ -326,13 +518,17 @@ pub fn init_udev(
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     data.state.perf.backend = "drm";
-    data.state.shared.set_stats_json(data.state.perf.stats_json());
+    data.state
+        .shared
+        .set_stats_json(data.state.perf.stats_json());
     data.state.arm_hud_timer();
-    data.state.arm_layout_config_watch();
     // Virtual-GPU policy is decided in TheCore::new (before the bus name is
     // acquired — clients read ReducedAnimations exactly once at startup, so
     // it must be correct before they can exist). Nothing to do here.
     let (session, session_notifier) = LibSeatSession::new()?;
+    if !session.is_active() {
+        data.state.idle_session_active(false);
+    }
     let seat_name = session.seat();
     tracing::info!(seat = %seat_name, "udev: acquired libseat session");
 
@@ -343,6 +539,10 @@ pub fn init_udev(
             None
         }
     };
+    data.state
+        .memory
+        .primary(None, data.state.dbus_cmd_tx.as_ref());
+    data.state.arm_layout_config_watch();
     if let Some(p) = &primary_gpu_path {
         tracing::info!(path = %p.display(), "udev: primary GPU");
     }
@@ -380,6 +580,8 @@ pub fn init_udev(
         deferred_device_open: None,
     });
     arm_fake_gpu_reset(&mut data.state);
+    data.state.start_gamepads();
+    data.state.start_device_sounds();
     for (device_id, path) in initial.clone() {
         device_added(&mut data.state, device_id, path, &primary_gpu_path, false);
     }
@@ -421,11 +623,14 @@ pub fn init_udev(
             // settings (config.json) applied BEFORE anything routes through it,
             // so a replugged mouse never spends a frame at libinput's defaults.
             match &event {
-                InputEvent::DeviceAdded { device } => {
-                    data.state.input_device_added(device.clone())
-                }
-                InputEvent::DeviceRemoved { device } => {
-                    data.state.input_device_removed(device)
+                InputEvent::DeviceAdded { device } => data.state.input_device_added(device.clone()),
+                InputEvent::DeviceRemoved { device } => data.state.input_device_removed(device),
+                // The shell's swipes want libinput's unaccelerated delta, which the
+                // backend-generic event does not carry (see `crate::gesture`).
+                InputEvent::GestureSwipeUpdate { event } => {
+                    use smithay::reexports::input::event::gesture::GestureEventCoordinates;
+                    data.state.gesture.unaccel =
+                        Some((event.dx_unaccelerated(), event.dy_unaccelerated()));
                 }
                 _ => {}
             }
@@ -440,7 +645,7 @@ pub fn init_udev(
     data.state.capture_hook = Some(std::rc::Rc::new(
         |state: &mut TheCore,
          region,
-         cursor,
+         scene: crate::screenshot::CaptureScene,
          target: &mut Option<crate::screenshot::CaptureTarget>,
          sink: &mut dyn crate::screenshot::CaptureSink| {
             capture_with(state, region, None, |state, renderer, output, local| {
@@ -449,7 +654,7 @@ pub fn init_udev(
                     renderer,
                     output,
                     local,
-                    crate::screenshot::CaptureScene { cursor, upright: false },
+                    scene,
                     Some(target),
                     sink,
                 )
@@ -473,7 +678,7 @@ pub fn init_udev(
 /// output. Any failure logs and returns — a bad GPU/output must not kill the session.
 /// `hotplug`: true when udev reported the device while the session was already
 /// running (an eGPU, a USB dock); false for the boot enumeration and its deferred
-/// retries, which must not pulse however many GPUs they bring up (review).
+/// retries, which must not pulse however many GPUs they bring up.
 fn device_added(
     state: &mut TheCore,
     device_id: u64,
@@ -577,6 +782,13 @@ fn device_added(
         use smithay::backend::renderer::ImportDma;
         if state.init_dmabuf_global(Some(render_node.dev_id()), renderer.dmabuf_formats()) {
             state.dmabuf_main_node = Some(node);
+            // AI workspaces may draw with it, but never drive a screen.
+            if let Some(path) = render_node
+                .dev_path()
+                .filter(|_| render_node.ty() == NodeType::Render)
+            {
+                let _ = state.shared.agents.render_node.set(path);
+            }
         }
     }
 
@@ -587,10 +799,11 @@ fn device_added(
     // Insert the vblank source (drives the per-surface render loop).
     let vblank_node = node;
     let loop_handle = state.loop_handle.clone();
-    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, meta, data| match event
-    {
-        DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc, meta.map(|m| m.time)),
-        DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
+    let drm_token = match loop_handle.insert_source(drm_notifier, move |event, meta, data| {
+        match event {
+            DrmEvent::VBlank(crtc) => on_vblank(&mut data.state, vblank_node, crtc, *meta),
+            DrmEvent::Error(e) => tracing::warn!(error = %e, "udev: DRM error event"),
+        }
     }) {
         Ok(token) => token,
         Err(e) => {
@@ -604,8 +817,16 @@ fn device_added(
     };
     if primary_gpu.as_deref() == Some(path.as_path()) {
         udev.primary_gpu = Some(node);
+        state.memory.primary(
+            Some((path.clone(), drm.device_fd().downgrade())),
+            state.dbus_cmd_tx.as_ref(),
+        );
     }
     let count = surfaces.len();
+    let capture_dmabuf = crate::imagecopy::dmabuf_constraints_from(
+        render_node.dev_id(),
+        renderer.egl_context().dmabuf_render_formats(),
+    );
     udev.backends.insert(
         node,
         DeviceBackend {
@@ -617,13 +838,19 @@ fn device_added(
             loss: None,
             fake_failing_rebuilds: 0,
             render_node,
+            capture_dmabuf,
             drm_token,
             scanout_retry: None,
             surfaces,
             known_connectors,
             phantom_connectors,
+            gamma_retry: None,
+            gamma_waiting: false,
+            gamma_draining: false,
+            gamma_lost_master: false,
         },
     );
+    gamma_kick(state, node);
     refresh_phantom_map(state.udev.as_ref(), &mut state.displays);
     if hotplug && count > 0 {
         state.start_hotplug_pulse();
@@ -634,10 +861,15 @@ fn device_added(
     // came up (multi-GPU), and mirrors need pinning onto their sources.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
+    // An external GPU that came back brings its screens, and they take back the
+    // windows they had, as in `device_changed`.
+    if state.return_away() {
+        state.arrange_all();
+    }
     state.refresh_outputs_snapshot();
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
-    render(state);
+    render_all(state);
 
     // Startup is the one moment we race the outgoing compositor for the device, so a
     // monitor that is plugged in and enabled but dark here is usually just early.
@@ -722,7 +954,7 @@ fn build_surfaces(
     // Decided ONCE, before any held-back port is promoted (promoting the first
     // made `conns` non-empty and left the rest dark), and for the whole session:
     // a GPU with no accepted port is not a blind session when another GPU is
-    // already driving screens (review).
+    // already driving screens.
     let light_all = conns.is_empty() && state.space.outputs().next().is_none();
     for (conn_handle, name, identity, modes, reason) in held_back {
         if light_all {
@@ -872,7 +1104,7 @@ fn connector_name(info: &smithay::reexports::drm::control::connector::Info) -> S
 /// distinction matters for the empty-port verdict: a blob id of 0 is the
 /// kernel SAYING there is no EDID, while a failed property or blob read says
 /// nothing about the monitor at all — an i2c hiccup on a working panel must
-/// not be mistaken for an unplug (review).
+/// not be mistaken for an unplug.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EdidRead {
     /// A blob was read and parsed.
@@ -898,7 +1130,7 @@ fn read_identity(
             return (None, EdidRead::Unreadable);
         };
         // A property whose metadata cannot be read might have been the EDID; only
-        // a scan that saw every property's name can say the EDID is absent (review).
+        // a scan that saw every property's name can say the EDID is absent.
         let mut metadata_failed = false;
         for (prop, value) in props.iter() {
             let Ok(info) = drm.get_property(*prop) else {
@@ -1086,12 +1318,11 @@ fn arm_device_open_retry(
             for (device_id, path) in devices.clone() {
                 // Already-open devices are skipped inside device_added; this only
                 // re-attempts the ones that never made it into `backends`.
-                if data
-                    .state
-                    .udev
-                    .as_ref()
-                    .and_then(|u| DrmNode::from_dev_id(device_id).ok().map(|n| u.backends.contains_key(&n)))
-                    != Some(true)
+                if data.state.udev.as_ref().and_then(|u| {
+                    DrmNode::from_dev_id(device_id)
+                        .ok()
+                        .map(|n| u.backends.contains_key(&n))
+                }) != Some(true)
                 {
                     device_added(&mut data.state, device_id, path, &primary_gpu, false);
                 }
@@ -1217,8 +1448,7 @@ fn arm_scanout_retry(state: &mut TheCore, device_id: u64, node: DrmNode, attempt
         Err(_) => {
             tracing::error!("udev: could not schedule the scanout retry");
             if no_output_anywhere(state) {
-                state
-                    .fail_fatally("no usable output and the scanout retry could not be scheduled");
+                state.fail_fatally("no usable output and the scanout retry could not be scheduled");
             }
         }
     }
@@ -1403,7 +1633,11 @@ fn create_connector_surface(
         let (label, planes_arg, formats) = match attempt {
             0 => ("all planes, all formats", None, render_formats.clone()),
             1 => ("no overlay planes", Some(()), render_formats.clone()),
-            _ => ("no overlay planes + linear/implicit", Some(()), linear_only.clone()),
+            _ => (
+                "no overlay planes + linear/implicit",
+                Some(()),
+                linear_only.clone(),
+            ),
         };
         if attempt == 2 && linear_only.iter().next().is_none() {
             tracing::warn!("udev: no linear/implicit scanout format; output stays down");
@@ -1475,16 +1709,18 @@ fn create_connector_surface(
         (px as f64 / scale).round() as i32
     };
     *next_x = (*next_x).max(output_location.0.saturating_add(logical_w));
+    let gamma = crate::gamma::probe(drm.device_fd(), crtc, drm.is_atomic());
+    tracing::info!(output = %output.name(), ?gamma, "night light: gamma on this screen");
     Some((
         crtc,
         SurfaceData {
             compositor,
             output,
             connector: conn_handle,
-            pending: false,
+            powered_off: false,
+            lock_cover: LockCover::default(),
             flip_queued_at: None,
-            flip_queued_usec: 0,
-            flip_queued_wall: None,
+            kernel_flip: KernelFlip::default(),
             shown_since: None,
             frame_gen: 0,
             watchdog: None,
@@ -1492,12 +1728,28 @@ fn create_connector_surface(
             blur_lost_flips: 0,
             vblank_streak: 0,
             vblankless: false,
-            synthetic_flips: 0,
             last_planes: None,
             blur_flip: None,
+            paint_retries: 0,
+            retry_timer: None,
+            gamma,
+            gamma_held: false,
+            gamma_busy_retries: None,
             global,
         },
     ))
+}
+
+/// Cached DMABUF capture constraints for the GPU driving `output`, if on udev.
+pub(crate) fn output_capture_dmabuf(
+    state: &TheCore,
+    output: &Output,
+) -> Option<crate::imagecopy::DmabufConstraints> {
+    let udev = state.udev.as_ref()?;
+    udev.backends
+        .values()
+        .find(|b| b.surfaces.values().any(|s| &s.output == output))
+        .and_then(|b| b.capture_dmabuf.clone())
 }
 
 /// Run `f` with the renderer + [`Output`] of the GPU driving the output the capture
@@ -1657,10 +1909,46 @@ fn frame_changes_content(now: &PlaneCommits, last: Option<&PlaneCommits>) -> boo
     last != Some(now)
 }
 
+/// Decide whether `output` should answer `wl_surface.frame` callbacks for a
+/// mapped window. Mirrors leave frame pacing to their source output. In the
+/// overview a window is drawn only on its home screen, the one its centre is on
+/// (its miniature and its strip thumbnail both live there), so only that screen
+/// paces it: answering from every screen let each vblank of each monitor ask a
+/// playing video for another frame. Normal frames answer windows whose geometry
+/// overlaps `output_geo`, so painting one monitor does not wake idle clients on
+/// other monitors.
+fn window_gets_frame_on_output(
+    is_mirror: bool,
+    overview_active: bool,
+    overview_home: bool,
+    window_bbox: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    output_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) -> bool {
+    if is_mirror {
+        return false;
+    }
+    if overview_active {
+        return overview_home;
+    }
+    window_bbox.is_some_and(|bbox| {
+        bbox.overlaps(output_geo)
+            || ((bbox.size.w <= 0 || bbox.size.h <= 0) && output_geo.contains(bbox.loc))
+    })
+}
+
+/// Mark every output dirty and run a render pass immediately. Forced-repaint
+/// paths such as new GPU bring-up, GPU recovery, and VT reactivation use this
+/// so they present even when no client committed since the last frame.
+fn render_all(state: &mut TheCore) {
+    state.dirty_all = true;
+    render(state);
+}
+
 /// Render every surface that has pending damage and isn't mid-flip. Scheduled by
 /// [`TheCore::queue_redraw`] on the next tick (so it never runs synchronously inside a
 /// client commit).
 pub(crate) fn render(state: &mut TheCore) {
+    state.advance_voice_ink();
     // Per-frame Space housekeeping (matches the winit path): send wl_output.enter/leave
     // by overlap, drop dead elements, and reap dismissed popups. Without this, clients
     // never learn which output they're on (default to scale 1) and closed windows linger.
@@ -1674,22 +1962,44 @@ pub(crate) fn render(state: &mut TheCore) {
         }
     }
 
+    let session_active = state
+        .udev
+        .as_ref()
+        .is_some_and(|udev| udev.session.is_active());
+    if !session_active {
+        return;
+    }
+
+    let (mut dirty_all, dirty_outputs) = state.take_dirty_outputs();
+    if overview_moving_everywhere(state)
+        || state.layout_anim_active()
+        || state.hotplug_pulse_active()
+        || state.session_anim_active()
+    {
+        dirty_all = true;
+    }
+
     let targets: Vec<(DrmNode, crtc::Handle)> = {
         let Some(udev) = state.udev.as_ref() else {
             return;
         };
-        // VT switched away (session paused): every submit is rejected with "Device
-        // is currently paused" — don't spam a failed render per redraw request for
-        // as long as the greeter/other-VT holds the seat (observed: hours of 2 Hz
-        // warn lines). ActivateSession repaints when the VT comes back.
-        if !udev.session.is_active() {
-            return;
-        }
         udev.backends
             .iter()
-            .flat_map(|(node, b)| b.surfaces.keys().map(move |crtc| (*node, *crtc)))
+            .flat_map(|(node, b)| {
+                b.surfaces.iter().filter_map(|(crtc, surf)| {
+                    let render = dirty_all
+                        || dirty_outputs.contains(&surf.output.name())
+                        || state.ws_slide_active_for(&surf.output);
+                    render.then_some((*node, *crtc))
+                })
+            })
             .collect()
     };
+    if targets.is_empty() {
+        return;
+    }
+    // arrange_all can schedule the next frame. Pace it from this one.
+    state.last_redraw_at = Some(std::time::Instant::now());
     // A layout glide (Smeary) moves windows each frame: arrange once, before any
     // screen is painted, so every CRTC draws the same positions and the work is not
     // repeated per screen.
@@ -1701,12 +2011,24 @@ pub(crate) fn render(state: &mut TheCore) {
     }
 }
 
+/// True while the overview picture changes on every screen by itself: its stage
+/// motion runs, a miniature glides to a new cell, or a window is dragged across
+/// it. A settled overview repaints only the screens its commits were routed to
+/// (see `queue_redraw_for_commit`): a video in one miniature repaints the
+/// screen that shows it, not every monitor.
+fn overview_moving_everywhere(state: &TheCore) -> bool {
+    state.overview_render_active()
+        && (state.overview_moving()
+            || state.overview_spread_gliding()
+            || state.overview.drag.as_ref().is_some_and(|d| d.started))
+}
+
 /// Render a single surface: check out the renderer (so the rest of `state` stays
 /// reachable while compositing), gather the output's elements, draw a frame, and (if
 /// anything changed) queue the page-flip + send frame callbacks so clients keep
 /// animating. The renderer is ALWAYS put back before returning.
 fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
-    let (mut renderer, output) = {
+    let (renderer, output) = {
         let Some(udev) = state.udev.as_mut() else {
             return;
         };
@@ -1719,14 +2041,40 @@ fn render_surface(state: &mut TheCore, node: DrmNode, crtc: crtc::Handle) {
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
-        if surface.pending {
+        if surface.kernel_flip.pacing_pending {
             return; // a flip is in flight; the vblank will re-render
         }
-        let Some(renderer) = backend.renderer.take() else {
-            tracing::warn!("udev: renderer checked out (re-entrant render?); skipping frame");
+        if state.idle.blanked() {
+            if surface.powered_off {
+                return;
+            }
+            match disable_scanout(&mut surface.compositor) {
+                Ok(()) => {
+                    surface.powered_off = true;
+                    surface.kernel_flip = KernelFlip::default();
+                    surface.compositor.reset_buffers();
+                    surface.last_planes = None;
+                    return;
+                }
+                Err(e) => tracing::warn!(error=%e, "DPMS failed, drawing black"),
+            }
+        } else if surface.powered_off {
+            surface.powered_off = false;
+            surface.compositor.reset_buffers();
+        }
+        if backend.gamma_draining {
+            surface.gamma_held = true;
             return;
-        };
-        (renderer, surface.output.clone())
+        }
+        (backend.renderer.take(), surface.output.clone())
+    };
+    let Some(mut renderer) = renderer else {
+        tracing::warn!(
+            output = %output.name(),
+            "udev: renderer checked out during render; requeueing output"
+        );
+        state.queue_redraw_output(&output);
+        return;
     };
     paint_surface(state, &mut renderer, node, crtc, &output);
     // Restore unconditionally — even if the GPU was hot-removed mid-frame (then the
@@ -1756,13 +2104,19 @@ fn paint_surface(
     // output's scene instead of our own slice of the space (then scale it to fit
     // this CRTC below). A vanished source (unplugged mid-frame) degrades to the
     // normal extend path.
-    let mirror_src: Option<Output> = state
-        .displays
-        .mirror_source(&output.name())
-        .and_then(|src| state.space.outputs().find(|o| &o.name() == src).cloned());
+    let lock_generation = state.lock.active;
+    let protected = lock_generation.is_some() || state.idle.blanked();
+    let mirror_src = if protected {
+        None
+    } else {
+        state
+            .displays
+            .mirror_source(&output.name())
+            .and_then(|src| state.space.outputs().find(|o| &o.name() == src).cloned())
+    };
     let view_output = mirror_src.as_ref().unwrap_or(output);
 
-    // The cursor is front-most: client surface when one is set, the embedded arrow for
+    // The cursor is front-most: client surface when one is set, the session theme for
     // named cursors, nothing when hidden — and only on the output the pointer is on
     // (for a mirror: the output the SOURCE scene is on, so the cursor mirrors too).
     let pointer_location = state
@@ -1788,115 +2142,204 @@ fn paint_surface(
     // mirror: the source's), at ITS scale; the mirror wrapper below rescales
     // the finished scene into this CRTC's physical frame.
     let view_scale = view_output.current_scale().fractional_scale();
-    let mut elements: Vec<UdevOutputElements> = crate::cursor::cursor_elements(
-        renderer,
-        &state.cursor_status,
-        &mut state.cursor_fallback,
-        &mut state.cursor_shapes,
-        pointer_location,
-        output_geo,
-        view_scale,
-    )
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    // The system modal sits directly under the cursor, above everything else.
-    elements.extend(
-        crate::overview::modal_elements(state, renderer, view_output)
+    let mut voice_indicator = false;
+    // How many elements the pointer takes, in front of everything else.
+    let mut pointer = 0;
+    let (mut elements, blur_work) = if protected {
+        let surfaces = state
+            .lock_elements(renderer, output)
             .into_iter()
-            .map(|e| UdevOutputElements::Scene(crate::scene::SceneElement::Surface(e))),
-    );
-
-    state.ws_slide_tick();
-    crate::barhide::track_pointer(state);
-    crate::backdrop::snapshot_tick(state, renderer, view_output);
-    if state.overview_render_active() || state.ws_slide_active_for(view_output) {
-        // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
-        // the workspace strip, the bar on top) — same builder as the winit path. The
-        // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
-        // skipped with it.
-        let view_output = mirror_src.as_ref().unwrap_or(output);
-        // Exit fade over the overview (chrome_elements — which carries it on the
-        // normal path — is skipped in this branch).
-        if let Some(alpha) = state.shutdown_fade_alpha() {
-            let geo = state.space.output_geometry(view_output).unwrap_or_default();
-            // Alpha in the buffer color: full damage per fade frame (see
-            // overlay.rs for the dirty-rect story).
-            state
-                .shutdown_fade_buffer
-                .update(geo.size, [0.0, 0.0, 0.0, alpha]);
-            elements.push(
-                crate::overview::OverviewElement::Chrome(
-                    smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
-                        &state.shutdown_fade_buffer,
-                        (0, 0),
-                        view_scale,
-                        1.0,
-                        smithay::backend::renderer::element::Kind::Unspecified,
-                    ),
-                )
-                .into(),
-            );
-        }
-        if state.overview_render_active() {
-            elements.extend(
-                crate::overview::overview_elements(state, renderer, view_output, false)
-                    .into_iter()
-                    .map(Into::into),
-            );
-        } else {
-            // Workspace-switch slide: the workspaces on screen glide over a
-            // static wallpaper.
-            elements.extend(
-                crate::overview::slide_elements(state, renderer, view_output)
-                    .into_iter()
-                    .map(Into::into),
-            );
-        }
+            .map(UdevOutputElements::Overview)
+            .collect::<Vec<_>>();
+        (surfaces, None)
     } else {
-        // The 1:1 scene + the shell chrome on top (drop pill, tab strips + labels,
-        // constraint tints) — the shared builder from the winit path. Chrome comes in
-        // GLOBAL space coordinates; relocate it into this output's local frame (the
-        // DrmCompositor culls what lands outside, so multi-monitor each CRTC shows
-        // only its own slice).
-        // Relocate offsets are PHYSICAL: scale the logical output origin.
-        let shift = (
-            (-output_geo.loc.x as f64 * view_scale).round() as i32,
-            (-output_geo.loc.y as f64 * view_scale).round() as i32,
-        );
-        elements.extend(
-            crate::overlay::chrome_elements(state, renderer, view_scale)
-                .into_iter()
-                .map(|e| {
-                    smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
-                        e,
-                        shift,
-                        smithay::backend::renderer::element::utils::Relocate::Relative,
+        // No pointer over the intro's cover: it would sit alone on the dark screen.
+        let mut elements: Vec<UdevOutputElements> = if state.intro.covers() {
+            Vec::new()
+        } else {
+            crate::cursor::cursor_elements(
+                renderer,
+                state,
+                pointer_location,
+                output_geo,
+                view_scale,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect()
+        };
+        let cursor_count = elements.len();
+        pointer = cursor_count;
+        state.ws_slide_tick();
+        crate::barhide::track_pointer(state);
+        state.slide_bars(view_output);
+        crate::backdrop::snapshot_tick(state, renderer, view_output);
+        if let Some(watch) = crate::agent_watch::full_elements(state, renderer, view_output) {
+            elements.extend(watch.into_iter().map(UdevOutputElements::Voice));
+            (elements, None)
+        } else {
+            // The system modal sits directly under the cursor, above everything else.
+            elements.extend(
+                crate::overview::modal_elements(state, renderer, view_output)
+                    .into_iter()
+                    .map(|e| UdevOutputElements::Scene(crate::scene::SceneElement::Surface(e))),
+            );
+            if let Some(dim) = state.memory_dim(view_output) {
+                elements.push(crate::overview::OverviewElement::Chrome(dim).into());
+            }
+
+            let voice_at = elements.len();
+            if state.scene_recomposed(view_output) {
+                // Overview mode: the scene is recomposed (backdrop, the shrunken rounded tile,
+                // the workspace strip, the bar on top) — same builder as the winit path. The
+                // 1:1 overlays (drop pill, tab chrome) belong to the normal scene and are
+                // skipped with it.
+                let view_output = mirror_src.as_ref().unwrap_or(output);
+                // The 1:1 scene is not drawn here, so its close pictures would stop
+                // being renewed and keep one buffer of every window from the last
+                // desktop frame (see `Polish::release_pictures`).
+                state.polish.release_pictures(&view_output.name());
+                // Exit fade over the overview (chrome_elements — which carries it on the
+                // normal path — is skipped in this branch).
+                if let Some(alpha) = state.shutdown_fade_alpha() {
+                    let geo = state.space.output_geometry(view_output).unwrap_or_default();
+                    // Alpha in the buffer color: full damage per fade frame (see
+                    // overlay.rs for the dirty-rect story).
+                    state
+                        .shutdown_fade_buffer
+                        .update(geo.size, [0.0, 0.0, 0.0, alpha]);
+                    elements.push(
+                    crate::overview::OverviewElement::Chrome(
+                        smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                            &state.shutdown_fade_buffer,
+                            (0, 0),
+                            view_scale,
+                            1.0,
+                            smithay::backend::renderer::element::Kind::Unspecified,
+                        ),
                     )
-                })
-                .map(Into::into),
-        );
-        // The 1:1 scene: layers and windows as space_render_elements ordered them,
-        // with rounded corners and the window animations (crate::scene).
-        elements.extend(
-            crate::scene::scene_elements(state, renderer, mirror_src.as_ref().unwrap_or(output), mirror_src.is_none())
-                .into_iter()
-                .map(Into::into),
-        );
+                    .into(),
+                );
+                }
+                if state.overview_render_active() {
+                    elements.extend(
+                        crate::overview::overview_elements(state, renderer, view_output, false)
+                            .into_iter()
+                            .map(Into::into),
+                    );
+                } else {
+                    // Workspace-switch slide: the workspaces on screen glide over a
+                    // static wallpaper.
+                    elements.extend(
+                        crate::overview::slide_elements(state, renderer, view_output, false)
+                            .into_iter()
+                            .map(Into::into),
+                    );
+                }
+            } else {
+                // The 1:1 scene + the shell chrome on top (drop pill, tab strips + labels,
+                // constraint tints) — the shared builder from the winit path. Chrome comes in
+                // GLOBAL space coordinates; relocate it into this output's local frame (the
+                // DrmCompositor culls what lands outside, so multi-monitor each CRTC shows
+                // only its own slice).
+                // Relocate offsets are PHYSICAL: scale the logical output origin.
+                let shift = (
+                    (-output_geo.loc.x as f64 * view_scale).round() as i32,
+                    (-output_geo.loc.y as f64 * view_scale).round() as i32,
+                );
+                elements.extend(
+                crate::snap::snap_elements(state, renderer, view_output, view_scale)
+                    .into_iter()
+                    .map(|e| {
+                        smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
+                            e,
+                            shift,
+                            smithay::backend::renderer::element::utils::Relocate::Relative,
+                        )
+                    })
+                    .map(UdevOutputElements::Snap),
+            );
+                elements.extend(
+                crate::overlay::chrome_elements(
+                    state,
+                    renderer,
+                    view_output,
+                    view_scale,
+                    mirror_src.is_none(),
+                )
+                    .into_iter()
+                    .map(|e| {
+                        smithay::backend::renderer::element::utils::RelocateRenderElement::from_element(
+                            e,
+                            shift,
+                            smithay::backend::renderer::element::utils::Relocate::Relative,
+                        )
+                    })
+                    .map(Into::into),
+            );
+                // The 1:1 scene: layers and windows as space_render_elements ordered them,
+                // with rounded corners and the window animations (crate::scene).
+                elements.extend(
+                    crate::scene::scene_elements(
+                        state,
+                        renderer,
+                        view_output,
+                        if mirror_src.is_some() {
+                            crate::scene::ScenePass::Mirror
+                        } else {
+                            crate::scene::ScenePass::Primary
+                        },
+                    )
+                    .into_iter()
+                    .map(Into::into),
+                );
+            }
+
+            // Blur behind the shell's surfaces, before anything that is not part of the
+            // picture (the vmwgfx damage filler below) joins the list.
+            let blur_work = crate::blur::apply(
+                state,
+                renderer,
+                output,
+                mirror_src.as_ref().unwrap_or(output),
+                &mut elements,
+                crate::blur::Pass::Live,
+                |b| UdevOutputElements::Scene(crate::scene::SceneElement::Blur(b)),
+            );
+            let voice = state.voice_elements(renderer, view_output, &elements[voice_at..]);
+            voice_indicator = !voice.is_empty();
+            let (live, recording) = state.live_elements(renderer, view_output);
+            state.keep_marks(output, &live, &voice);
+            elements.splice(
+                voice_at..voice_at,
+                voice.into_iter().map(UdevOutputElements::Voice),
+            );
+            if state.agent_watch.is_some() {
+                let watch = crate::agent_watch::elements(
+                    state,
+                    renderer,
+                    view_output,
+                    &elements[cursor_count..],
+                );
+                elements.splice(
+                    cursor_count..cursor_count,
+                    watch.into_iter().map(UdevOutputElements::Voice),
+                );
+            }
+            voice_indicator |= recording;
+            let at = if state.agent_watch.is_some() {
+                cursor_count
+            } else {
+                voice_at
+            };
+            elements.splice(at..at, live.into_iter().map(UdevOutputElements::Voice));
+            (elements, blur_work)
+        }
+    };
+    if let Some(shade) = state.idle.shade(view_output, output_geo.size) {
+        elements.insert(0, crate::overview::OverviewElement::Chrome(shade).into());
+        pointer += 1;
     }
-
-    // Blur behind the shell's surfaces, before anything that is not part of the
-    // picture (the vmwgfx damage filler below) joins the list.
-    let blur_work = crate::blur::apply(
-        state,
-        renderer,
-        output,
-        mirror_src.as_ref().unwrap_or(output),
-        &mut elements,
-        crate::blur::Pass::Live,
-        |b| UdevOutputElements::Scene(crate::scene::SceneElement::Blur(b)),
-    );
-
     // vmwgfx ONLY: force FULL-FRAME damage. VirtualBox's emulated VMSVGA
     // wedges the whole display engine on partial-damage uploads (kernel spams
     // `vmwgfx ... Failed to open channel`, the screen dies with black squares
@@ -1931,10 +2374,12 @@ fn paint_surface(
     // The hotplug pulse rides the same wrapper: the whole composed frame, scaled
     // around its centre, the clear colour showing around it. Combined with the
     // mirror fit when this CRTC mirrors another.
-    let pulse = state.hotplug_pulse_scale();
-    let frame_elements: Vec<
-        MirrorFrameElements,
-    > = if mirror_src.is_some() || pulse.is_some() {
+    let pulse = if protected {
+        None
+    } else {
+        state.hotplug_pulse_scale()
+    };
+    let mut frame_elements: Vec<MirrorFrameElements> = if mirror_src.is_some() || pulse.is_some() {
         // PHYSICAL sizes on both sides: the composed source scene is in
         // source-physical pixels (logical × source scale) and this CRTC's frame
         // is dest-physical (logical × dest scale) — comparing logical sizes
@@ -1967,7 +2412,7 @@ fn paint_surface(
             // stays in unscaled logical space, so what is under the physical pointer
             // is the same surface the drawn cursor sits on when both are scaled
             // together; an unscaled cursor would drift off it for the length of the
-            // pulse and a click would land beside what it showed (review). The cost
+            // pulse and a click would land beside what it showed. The cost
             // is cosmetic: the cursor image shifts toward the centre by up to 14% of
             // the screen for 1.2 s, and comes back.
             elements
@@ -1996,6 +2441,17 @@ fn paint_surface(
             .collect()
     };
 
+    if !protected {
+        state.paint_unlock(output, &mut frame_elements);
+        state.paint_style_fade(
+            renderer,
+            output,
+            &mut frame_elements,
+            pointer,
+            voice_indicator,
+        );
+    }
+
     let state_virtual_gpu = state.virtual_gpu;
     let probe;
     let frame = {
@@ -2018,7 +2474,7 @@ fn paint_surface(
             // everything into the primary framebuffer instead.
             // ...and during the hotplug pulse: a scaled cursor element would ask
             // the hardware cursor plane to scale, which many drivers refuse, and
-            // the fallback to GL every frame jitters (review). Compose it all.
+            // the fallback to GL every frame jitters. Compose it all.
             if state_virtual_gpu || pulse.is_some() {
                 FrameFlags::empty()
             } else {
@@ -2037,8 +2493,9 @@ fn paint_surface(
     let frame = match frame {
         Ok(f) => f,
         Err(e) => {
+            state.interrupt_voice();
             tracing::warn!(error = %e, "udev: render_frame failed");
-            retry_recovery(state, node);
+            handle_surface_paint_failure(state, node, crtc, output, false);
             return;
         }
     };
@@ -2062,7 +2519,7 @@ fn paint_surface(
             if let Err(e) = waited {
                 tracing::warn!(error = ?e, "udev: waiting for the frame failed; not flipping it");
                 drop(frame);
-                retry_recovery(state, node);
+                handle_surface_paint_failure(state, node, crtc, output, false);
                 return;
             }
         }
@@ -2096,15 +2553,29 @@ fn paint_surface(
     // `throttle` is inert here (the scanout closure always matches) — just future-proofing; the
     // real anti-spin is the vblank-gated queue_frame loop below.
     let throttle = Some(Duration::from_millis(16));
+    let is_mirror = mirror_src.is_some();
+    let overview_active = state.overview_render_active();
+    // Covered tabs are hidden only in the normal scene. The overview and the
+    // workspace slide draw them as miniatures that must keep animating, as on
+    // the winit path.
+    let covered_hidden = !state.scene_recomposed(view_output);
     let space = &state.space;
 
+    // Whether a frame went out and changed the mode, for the intro below.
+    let mut queued_modeset = None;
     let mut guard_stepped = false;
     let mut skipped_blur = false;
     if frame_is_empty {
         // Nothing changed since the frame on screen, which a direct-scanout
         // client buffer may show, so this screen is not stale.
         if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
-            mark_presented(backend, crtc, Some(std::time::Instant::now()), &state.loop_handle);
+            clear_surface_paint_retry(backend, crtc, &state.loop_handle);
+            mark_presented(
+                backend,
+                crtc,
+                Some(std::time::Instant::now()),
+                &state.loop_handle,
+            );
         }
         state.perf.record_skip();
         // Nothing to flip, but blur work may still have run: it counts, by its
@@ -2120,13 +2591,30 @@ fn paint_surface(
         // live bar anchor edit (an anchor change that doesn't repaint) never re-commits and
         // GTK4's frame clock stays frozen until an input event. A `wl_surface.frame` callback
         // means "now is a good time to draw", NOT "your pixels changed".
+        if protected {
+            return;
+        }
         for window in space.elements() {
-            if crate::layout::is_covered(window) {
+            if covered_hidden && crate::layout::is_covered(window) {
                 continue; // under a stack's active tab: nothing to draw for
+            }
+            if !window_gets_frame_on_output(
+                is_mirror,
+                overview_active,
+                overview_active && state.output_name_for_window(window) == output.name(),
+                space.element_bbox(window),
+                output_geo,
+            ) {
+                continue;
             }
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
+        // Flip and Flow draw some windows the loop above skips.
+        state.send_switcher_card_frames(output, now);
         for layer in layer_map_for_output(output).layers() {
+            if state.reveal.suppress_frame(layer) {
+                continue;
+            }
             layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
         if let Some(cursor) = &cursor_surface {
@@ -2140,6 +2628,7 @@ fn paint_surface(
         }
     } else {
         // Some(self-paced) once the flip is queued.
+        let mut busy = false;
         let queued = {
             let Some(udev) = state.udev.as_mut() else {
                 return;
@@ -2152,35 +2641,59 @@ fn paint_surface(
             };
             let queue_usec = monotonic_usec();
             let queue_wall = std::time::SystemTime::now();
-            match surface.compositor.queue_frame(()) {
+            // A commit that still has pending state changes the mode or the
+            // connectors: the monitor goes dark while it syncs (crate::intro).
+            let modeset = surface.compositor.surface().commit_pending();
+            match surface.compositor.queue_frame(lock_generation) {
                 Ok(()) => {
-                    surface.pending = true;
+                    if modeset {
+                        surface.kernel_flip.sequence = None;
+                        surface.gamma.invalidate();
+                        backend.gamma_waiting |= surface.gamma.needs_update(state.night.shown_k());
+                    }
                     surface.flip_queued_at = Some(std::time::Instant::now());
-                    surface.flip_queued_usec = queue_usec;
-                    surface.flip_queued_wall = Some(queue_wall);
+                    surface.kernel_flip.queue(queue_usec, queue_wall);
+                    surface.gamma_busy_retries = None;
                     surface.frame_gen += 1;
                     surface.blur_flip = blur_work
                         .filter(|_| !surface.vblankless)
                         .map(|work| (frame_started, frame_started.elapsed(), work));
                     let vblankless = surface.vblankless;
-                    Some(vblankless)
+                    Some((vblankless, modeset))
                 }
                 Err(e) => {
+                    use smithay::backend::drm::{compositor::FrameError, DrmError};
+                    busy = matches!(&e, FrameError::DrmError(DrmError::Access(err))
+                        if err.source.raw_os_error() == Some(libc::EBUSY));
                     tracing::warn!(error = %e, "udev: queue_frame failed");
                     None
                 }
             }
         };
-        let Some(self_paced) = queued else {
-            retry_recovery(state, node);
+        let Some((self_paced, modeset)) = queued else {
+            state.interrupt_voice();
+            handle_surface_paint_failure(state, node, crtc, output, busy);
             return;
         };
+        queued_modeset = Some(modeset);
+        if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+            clear_surface_paint_retry(backend, crtc, &state.loop_handle);
+        }
+        if !protected {
+            state
+                .voice
+                .submitted(output, voice_indicator, frame_started);
+        }
         state.perf.record_frame(frame_started.elapsed());
         // A self-paced surface gets no real flip events to time; its compose time
         // is all the blur's frame-time guard can go by. The others are timed at
         // their flip (see `on_vblank`).
         if self_paced {
-            guard_stepped = state.blur.note_frame(&crate::blur::output_key(output), frame_started.elapsed(), blur_work);
+            guard_stepped = state.blur.note_frame(
+                &crate::blur::output_key(output),
+                frame_started.elapsed(),
+                blur_work,
+            );
         }
         if let Some(json) = state.perf.stats_json_if_stale() {
             state.shared.set_stats_json(json);
@@ -2221,7 +2734,7 @@ fn paint_surface(
                 // for the blur's frame-time guard, with the time so far.
                 let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
                 let mut blur_overloaded: Option<String> = None;
-                let force = {
+                let force_output = {
                     let Some(udev) = data.state.udev.as_mut() else {
                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                     };
@@ -2241,30 +2754,19 @@ fn paint_surface(
                         // re-arm doesn't remove() a dead token.
                         surface.watchdog = None;
                     }
-                    if surface.pending && surface.frame_gen == gen {
+                    if surface.kernel_flip.pacing_pending && surface.frame_gen == gen {
+                        let output_name = surface.output.name();
                         if surface.vblankless {
-                            // Synthetic flip completion: the flip itself succeeds
-                            // on this hardware, only its event never arrives. No
-                            // reset_state (the CRTC isn't wedged) and no warn spam
-                            // — this fires once per frame by design.
-                            match surface.compositor.frame_submitted() {
-                                Ok(_) => {
-                                    surface.synthetic_flips =
-                                        surface.synthetic_flips.saturating_add(1);
+                            // Release Smithay for pacing. Only a kernel event
+                            // can confirm the flip for gamma.
+                            if let Err(e) = surface.compositor.frame_submitted() {
+                                tracing::warn!(error = %e, "udev: synthetic frame_submitted failed, resetting flip state");
+                                if let Err(e) = surface.compositor.reset_state() {
+                                    tracing::warn!(error = %e, "udev: reset_state failed");
                                 }
-                                Err(e) => {
-                                    // The submit bookkeeping failed — recover like a
-                                    // lost vblank (reset + drain) instead of rendering
-                                    // into a compositor that will refuse queue_frame.
-                                    tracing::warn!(error = %e, "udev: synthetic frame_submitted failed — resetting flip state");
-                                    if let Err(e) = surface.compositor.reset_state() {
-                                        tracing::warn!(error = %e, "udev: reset_state failed");
-                                    }
-                                    let _ = surface.compositor.frame_submitted();
-                                    surface.synthetic_flips = 0;
-                                }
+                                let _ = surface.compositor.frame_submitted();
                             }
-                            surface.pending = false;
+                            surface.kernel_flip.pacing_pending = false;
                             surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
                             surface.vblank_streak = 0; // the real event didn't come
                             let shown = surface.flip_queued_at;
@@ -2297,16 +2799,15 @@ fn paint_surface(
                             // every retry just re-queues forever (same pattern as the
                             // VT-resume path).
                             let _ = surface.compositor.frame_submitted();
-                            surface.pending = false;
+                            surface.kernel_flip.pacing_pending = false;
                             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
                             blur_sample =
                                 crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
                                     .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
-                            surface.synthetic_flips = 0; // reset flips never get real events
                         }
-                        true
+                        Some(output_name)
                     } else {
-                        false
+                        None
                     }
                 };
                 let mut stepped = false;
@@ -2315,10 +2816,16 @@ fn paint_surface(
                 }
                 if let Some(name) = blur_overloaded {
                     // The same lost flip already stepped the guard down: hold it
-                    // there, without a second step.
+                    // there, without a second step. Repaint every output so idle
+                    // monitors reflect the updated global blur level.
                     data.state.blur.flips_lost(&name, !stepped);
+                    data.state.dirty_all = true;
                 }
-                if force {
+                if stepped {
+                    data.state.dirty_all = true;
+                }
+                if let Some(output_name) = force_output {
+                    data.state.mark_dirty_output_names([output_name]);
                     crate::udev::render(&mut data.state);
                 }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
@@ -2344,13 +2851,30 @@ fn paint_surface(
         }
         // Damaged frame: answer clients after the flip is queued, so a damaged frame
         // sends exactly one callback (no double-send).
+        if protected {
+            return;
+        }
         for window in space.elements() {
-            if crate::layout::is_covered(window) {
+            if covered_hidden && crate::layout::is_covered(window) {
                 continue; // under a stack's active tab: nothing to draw for
+            }
+            if !window_gets_frame_on_output(
+                is_mirror,
+                overview_active,
+                overview_active && state.output_name_for_window(window) == output.name(),
+                space.element_bbox(window),
+                output_geo,
+            ) {
+                continue;
             }
             window.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
+        // Flip and Flow draw some windows the loop above skips.
+        state.send_switcher_card_frames(output, now);
         for layer in layer_map_for_output(output).layers() {
+            if state.reveal.suppress_frame(layer) {
+                continue;
+            }
             layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
         if let Some(cursor) = &cursor_surface {
@@ -2362,6 +2886,9 @@ fn paint_surface(
                 |_, _| Some(output.clone()),
             );
         }
+    }
+    if let Some(modeset) = queued_modeset {
+        state.intro_note_frame(output, modeset);
     }
     if skipped_blur {
         guard_stepped |= crate::blur::skipped_frame(state, output, frame_started, blur_work);
@@ -2378,15 +2905,19 @@ fn paint_surface(
     });
     if (overlay_anim_active && state.drag_preview.is_some())
         || state.overview_anim_active()
-        || state.ws_slide_anim_active()
+        || state.overview_spread_gliding()
         || state.session_anim_active()
         || state.hotplug_pulse_active()
         || state.polish.anim_active(std::time::Instant::now())
+        || state.switcher_anim_active()
         || state.layout_anim_active()
+        || state.snap_anim_active()
     {
         // The glide's per-frame arrange happens once in `render`, before the
         // screens are painted; here only the next frame is requested.
         state.queue_redraw();
+    } else if state.ws_slide_anim_active() {
+        state.queue_ws_slide_redraw();
     }
 }
 
@@ -2401,7 +2932,12 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
         Some(loss) if loss.rebuild_due => return,
         Some(loss) => {
             if loss.attempts < 5 || loss.attempts % 30 == 0 {
-                tracing::warn!(?node, ?cause, attempts = loss.attempts, "gpu: the rebuilt context was lost too");
+                tracing::warn!(
+                    ?node,
+                    ?cause,
+                    attempts = loss.attempts,
+                    "gpu: the rebuilt context was lost too"
+                );
             }
         }
         None => {
@@ -2415,7 +2951,9 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
             // start_input_freeze releases held repeating keys now.
             let froze = !backend.surfaces.is_empty();
             if froze {
-                state.loop_handle.insert_idle(|data| data.state.start_input_freeze());
+                state
+                    .loop_handle
+                    .insert_idle(|data| data.state.start_input_freeze());
             }
             let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
                 return;
@@ -2439,6 +2977,19 @@ fn gpu_lost(state: &mut TheCore, node: DrmNode, cause: crate::gpureset::LossCaus
                     .then(|| crate::gpureset::spawn_notice(cause))
                     .flatten(),
             });
+        }
+    }
+    let loop_handle = state.loop_handle.clone();
+    if let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) {
+        backend.gamma_draining = false;
+        if let Some(token) = backend.gamma_retry.take() {
+            loop_handle.remove(token);
+        }
+        for surface in backend.surfaces.values_mut() {
+            surface.paint_retries = 0;
+            if let Some(token) = surface.retry_timer.take() {
+                loop_handle.remove(token);
+            }
         }
     }
     arm_gpu_rebuild(state, node);
@@ -2465,7 +3016,9 @@ fn arm_gpu_rebuild(state: &mut TheCore, node: DrmNode) {
         // Rebuild on the next idle pass instead. Rendering stays paused until a
         // rebuild succeeds, so a missing timer must not leave it paused for good.
         tracing::warn!(error = %e, ?node, "gpu: could not arm the rebuild timer; rebuilding now");
-        state.loop_handle.insert_idle(move |data| rebuild_gpu(&mut data.state, node));
+        state
+            .loop_handle
+            .insert_idle(move |data| rebuild_gpu(&mut data.state, node));
     }
 }
 
@@ -2517,17 +3070,27 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
                 gpu.fake_loss();
                 backend.fake_failing_rebuilds -= 1;
             }
+            backend.capture_dmabuf = crate::imagecopy::dmabuf_constraints_from(
+                backend.render_node.dev_id(),
+                renderer.egl_context().dmabuf_render_formats(),
+            );
             backend.gpu = gpu;
             backend.renderer = Some(renderer);
             for surface in backend.surfaces.values_mut() {
                 // Buffer age 0: the next frame repaints everything.
                 surface.compositor.reset_buffers();
                 surface.last_planes = None;
+                // A reset may have cleared the CRTC's colour state.
+                surface.gamma.invalidate();
+                backend.gamma_waiting |= surface.gamma.needs_update(state.night.shown_k());
             }
             if let Some(loss) = backend.loss.as_mut() {
                 loss.rebuilt_at = Some(std::time::Instant::now());
                 loss.rebuild_due = false;
-                replay = (std::mem::take(&mut loss.hotplug_due), std::mem::take(&mut loss.config_due));
+                replay = (
+                    std::mem::take(&mut loss.hotplug_due),
+                    std::mem::take(&mut loss.config_due),
+                );
             }
             tracing::info!(?node, attempt, "gpu: renderer rebuilt; drawing again");
             lost_again = answer_held_imports(backend);
@@ -2549,7 +3112,12 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     // A held import lost the new context: rebuild again, and keep what this
     // rebuild would have replayed for the next one.
     if let Some(cause) = lost_again {
-        if let Some(loss) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| b.loss.as_mut()) {
+        if let Some(loss) = state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| b.loss.as_mut())
+        {
             loss.hotplug_due |= replay.0;
             loss.config_due |= replay.1;
         }
@@ -2560,10 +3128,16 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     // the dmabuf global to, so new clients would have none. Publish it here.
     if state.dmabuf_global.is_none() {
         use smithay::backend::renderer::ImportDma;
-        let found = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)).and_then(|b| {
-            let render_node = b.render_node;
-            b.renderer.as_mut().map(|r| (r.dmabuf_formats(), render_node))
-        });
+        let found = state
+            .udev
+            .as_mut()
+            .and_then(|u| u.backends.get_mut(&node))
+            .and_then(|b| {
+                let render_node = b.render_node;
+                b.renderer
+                    .as_mut()
+                    .map(|r| (r.dmabuf_formats(), render_node))
+            });
         if let Some((formats, render_node)) = found {
             if state.init_dmabuf_global(Some(render_node.dev_id()), formats) {
                 state.dmabuf_main_node = Some(node);
@@ -2578,7 +3152,7 @@ fn rebuild_gpu(state: &mut TheCore, node: DrmNode) {
     if replay.1 {
         realize_output_config(state);
     }
-    render(state);
+    render_all(state);
 }
 
 /// Whether every GPU that shows `surface` can draw it. A window drawn before
@@ -2598,7 +3172,11 @@ pub(crate) fn surface_drawable(
     let mut lost = None;
     let mut drawable = true;
     for (node, backend) in udev.backends.iter_mut() {
-        if !backend.surfaces.values().any(|s| screens.contains(&s.output)) {
+        if !backend
+            .surfaces
+            .values()
+            .any(|s| screens.contains(&s.output))
+        {
             continue;
         }
         let probe = backend.gpu.probe();
@@ -2759,7 +3337,9 @@ fn hold_import(
         return;
     };
     let held: u64 = loss.held_imports.iter().map(|(d, _)| dmabuf_bytes(d)).sum();
-    if loss.held_imports.len() < MAX_HELD_IMPORTS && held.saturating_add(dmabuf_bytes(&dmabuf)) <= MAX_HELD_IMPORT_BYTES {
+    if loss.held_imports.len() < MAX_HELD_IMPORTS
+        && held.saturating_add(dmabuf_bytes(&dmabuf)) <= MAX_HELD_IMPORT_BYTES
+    {
         loss.held_imports.push((dmabuf, notifier));
     } else {
         notifier.failed();
@@ -2824,7 +3404,11 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     loss.redraw_due = true;
     loss.attempts = loss.attempts.saturating_add(1);
     if loss.attempts < 5 || loss.attempts % 30 == 0 {
-        tracing::warn!(?node, attempts = loss.attempts, "gpu: the rebuilt context failed to draw; trying again");
+        tracing::warn!(
+            ?node,
+            attempts = loss.attempts,
+            "gpu: the rebuilt context failed to draw; trying again"
+        );
     }
     let delay = crate::gpureset::backoff(loss.attempts);
     let redraw = move |data: &mut CalloopData| {
@@ -2837,7 +3421,7 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
         {
             loss.redraw_due = false;
         }
-        render(&mut data.state);
+        render_all(&mut data.state);
     };
     let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
     let armed = state.loop_handle.insert_source(timer, move |_, _, data| {
@@ -2849,12 +3433,145 @@ fn retry_recovery(state: &mut TheCore, node: DrmNode) {
     }
 }
 
+/// Clear transient paint retry state after a surface presents cleanly or queues
+/// a flip whose vblank and watchdog continue rendering.
+fn clear_surface_paint_retry(
+    backend: &mut DeviceBackend,
+    crtc: crtc::Handle,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+) {
+    if let Some(surface) = backend.surfaces.get_mut(&crtc) {
+        surface.paint_retries = 0;
+        if let Some(token) = surface.retry_timer.take() {
+            handle.remove(token);
+        }
+    }
+}
+
+// A successful gamma commit can still leave KMS busy. Give the next flip
+// its own short retry window even if paint retries have already run out.
+fn gamma_busy_delay(retries: &mut Option<u8>, busy: bool) -> Option<Duration> {
+    let count = retries.as_mut()?;
+    if !busy || *count >= 5 {
+        return None;
+    }
+    let delay = Duration::from_millis(4 << *count);
+    *count += 1;
+    Some(delay)
+}
+
+/// Schedule a bounded retry for one output after a transient DRM paint, wait,
+/// or page-flip failure. Delegates to [`retry_recovery`] while a GPU loss
+/// recovery is active. Invalidates swapchain buffer ages so the retry cannot
+/// treat an unpresented frame as empty.
+fn handle_surface_paint_failure(
+    state: &mut TheCore,
+    node: DrmNode,
+    crtc: crtc::Handle,
+    output: &Output,
+    busy: bool,
+) {
+    use smithay::backend::session::Session;
+    // A paused session rejects every frame. ActivateSession repaints on return.
+    if state.udev.as_ref().is_some_and(|u| !u.session.is_active()) {
+        return;
+    }
+    let (in_loss, delay_opt, hit_limit) = {
+        let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+            return;
+        };
+        let Some(surface) = backend.surfaces.get_mut(&crtc) else {
+            return;
+        };
+        surface.compositor.reset_buffer_ages();
+        if backend.loss.is_some() {
+            (true, None, false)
+        } else if surface.retry_timer.is_some() {
+            (false, None, false)
+        } else if let Some(delay) = gamma_busy_delay(&mut surface.gamma_busy_retries, busy) {
+            (false, Some(delay), false)
+        } else if let Some(delay) = next_transient_paint_retry(surface.paint_retries) {
+            surface.paint_retries = surface.paint_retries.saturating_add(1);
+            (false, Some(delay), false)
+        } else {
+            let first_limit = surface.paint_retries == MAX_TRANSIENT_PAINT_RETRIES;
+            if first_limit {
+                surface.paint_retries = surface.paint_retries.saturating_add(1);
+            }
+            (false, None, first_limit)
+        }
+    };
+    if in_loss {
+        retry_recovery(state, node);
+        return;
+    }
+    if hit_limit {
+        tracing::warn!(
+            output = %output.name(),
+            attempts = MAX_TRANSIENT_PAINT_RETRIES,
+            "udev: transient paint retry limit reached; waiting for next damage"
+        );
+        return;
+    }
+    let Some(delay) = delay_opt else {
+        return;
+    };
+    let retry = move |data: &mut CalloopData| {
+        let output_name = data.state.udev.as_mut().and_then(|u| {
+            let active = u.session.is_active();
+            let surface = u.backends.get_mut(&node)?.surfaces.get_mut(&crtc)?;
+            surface.retry_timer = None;
+            (active && (surface.paint_retries > 0 || surface.gamma_busy_retries.is_some()))
+                .then(|| surface.output.name())
+        });
+        if let Some(name) = output_name {
+            data.state.mark_dirty_output_names([name]);
+            render(&mut data.state);
+        }
+    };
+    let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+    let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
+        retry(data);
+        smithay::reexports::calloop::timer::TimeoutAction::Drop
+    });
+    match registered {
+        Ok(token) => {
+            let stored = if let Some(surface) = state
+                .udev
+                .as_mut()
+                .and_then(|u| u.backends.get_mut(&node))
+                .and_then(|b| b.surfaces.get_mut(&crtc))
+            {
+                surface.retry_timer = Some(token);
+                true
+            } else {
+                false
+            };
+            if !stored {
+                state.loop_handle.remove(token);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                output = %output.name(),
+                "udev: failed to arm transient paint retry timer; scheduling idle retry"
+            );
+            state.mark_dirty_output_names([output.name()]);
+            state.loop_handle.insert_idle(retry);
+        }
+    }
+}
+
 /// When the last frozen screen showed new pixels again, in CLOCK_MONOTONIC
 /// microseconds: the clock libinput stamps its events with.
 static UNFROZEN_AT_USEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn monotonic_usec() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: plain clock read into a local.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1_000_000) + ts.tv_nsec as u64 / 1000
@@ -2875,15 +3592,14 @@ pub(crate) fn display_frozen(state: &TheCore, event_usec: u64) -> bool {
 /// Some screen still shows a frame from before a GPU loss. Ends once every
 /// screen of the GPU has shown a new one.
 pub(crate) fn frozen_now(state: &TheCore) -> bool {
-    state
-        .udev
-        .as_ref()
-        .is_some_and(|udev| {
-            // A loss stays recorded until `gpu_recovered`, which also notes
-            // when input became safe again (see `settle_loss`). A GPU without
-            // screens shows nothing stale, so its loss freezes nothing.
-            udev.backends.values().any(|backend| backend.loss.is_some() && !backend.surfaces.is_empty())
-        })
+    state.udev.as_ref().is_some_and(|udev| {
+        // A loss stays recorded until `gpu_recovered`, which also notes
+        // when input became safe again (see `settle_loss`). A GPU without
+        // screens shows nothing stale, so its loss freezes nothing.
+        udev.backends
+            .values()
+            .any(|backend| backend.loss.is_some() && !backend.surfaces.is_empty())
+    })
 }
 
 /// Some GPU lost its context and has no new renderer yet. Output changes that
@@ -2916,7 +3632,10 @@ fn mark_presented(
 /// End a recovering GPU's loss once every screen it still drives shows a
 /// frame from after the rebuild. Screens unplugged meanwhile no longer
 /// count, and new or recreated ones must show one too.
-fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+fn settle_loss(
+    backend: &mut DeviceBackend,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+) {
     let Some(loss) = backend.loss.as_mut() else {
         return;
     };
@@ -2937,7 +3656,11 @@ fn settle_loss(backend: &mut DeviceBackend, handle: &smithay::reexports::calloop
     let Some(rebuilt_at) = loss.rebuilt_at else {
         return;
     };
-    if backend.surfaces.values().all(|s| s.shown_since.is_some_and(|t| t >= rebuilt_at)) {
+    if backend
+        .surfaces
+        .values()
+        .all(|s| s.shown_since.is_some_and(|t| t >= rebuilt_at))
+    {
         if let Some(loss) = backend.loss.take() {
             gpu_recovered(loss, handle);
         }
@@ -2957,7 +3680,10 @@ fn thaw(handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) 
 
 /// A frame reached the screen after a loss: report how long the display was
 /// paused.
-fn gpu_recovered(loss: GpuLoss, handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>) {
+fn gpu_recovered(
+    loss: GpuLoss,
+    handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+) {
     if loss.froze {
         thaw(handle);
     }
@@ -2986,12 +3712,23 @@ fn arm_fake_gpu_reset(state: &mut TheCore) {
         tracing::warn!(value, "gpu: ignoring malformed THESHELL_FAKE_GPU_RESET");
         return;
     };
-    tracing::warn!(after_s = after.as_secs(), fails, "gpu: THESHELL_FAKE_GPU_RESET armed");
+    tracing::warn!(
+        after_s = after.as_secs(),
+        fails,
+        "gpu: THESHELL_FAKE_GPU_RESET armed"
+    );
     let timer = smithay::reexports::calloop::timer::Timer::from_duration(after);
     let registered = state.loop_handle.insert_source(timer, move |_, _, data| {
-        let Some(udev) = data.state.udev.as_mut().filter(|udev| !udev.backends.is_empty()) else {
+        let Some(udev) = data
+            .state
+            .udev
+            .as_mut()
+            .filter(|udev| !udev.backends.is_empty())
+        else {
             // No GPU is open yet. Wait for one, or the test exercises nothing.
-            return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(1));
+            return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                Duration::from_secs(1),
+            );
         };
         for backend in udev.backends.values_mut() {
             backend.fake_failing_rebuilds = fails;
@@ -3011,11 +3748,12 @@ fn on_vblank(
     state: &mut TheCore,
     node: DrmNode,
     crtc: crtc::Handle,
-    flip_time: Option<smithay::backend::drm::DrmEventTime>,
+    event: Option<smithay::backend::drm::DrmEventMetadata>,
 ) {
     let mut blur_sample: Option<(String, Duration, crate::blur::Work)> = None;
     // A screen whose flip events came back, for the blur guard.
     let mut flips_back: Option<String> = None;
+    let update_gamma;
     {
         let Some(udev) = state.udev.as_mut() else {
             return;
@@ -3023,49 +3761,37 @@ fn on_vblank(
         let Some(backend) = udev.backends.get_mut(&node) else {
             return;
         };
-        let recovering = backend.loss.is_some();
         let Some(surface) = backend.surfaces.get_mut(&crtc) else {
             return;
         };
-        // The kernel only took the pending flip once the one before it was
-        // done, so an event stamped before the pending flip was queued is
-        // that older flip's, arriving late after the watchdog gave up on it.
-        // Counting it would end a GPU recovery before the rebuilt frame is
-        // on screen. Only during recovery: some virtual GPUs stamp flips
-        // oddly, and outside it pacing never relied on this.
-        let before_queue = match flip_time {
-            Some(smithay::backend::drm::DrmEventTime::Monotonic(t)) => {
-                let t = t.as_micros() as u64;
-                t > 0 && t < surface.flip_queued_usec
-            }
-            Some(smithay::backend::drm::DrmEventTime::Realtime(t)) => {
-                t > std::time::UNIX_EPOCH && surface.flip_queued_wall.is_some_and(|queued| t < queued)
-            }
-            None => false,
-        };
-        if recovering && surface.pending && surface.synthetic_flips == 0 && before_queue {
-            tracing::debug!(?node, ?crtc, "udev: ignoring a late flip event from before the pending flip");
+        if !surface.kernel_flip.complete(event) {
             return;
         }
-        // Only submit if this flip wasn't already completed — in vblank-less
-        // mode the watchdog synthesizes the completion, and a LATE real vblank
-        // must not double-submit (DrmCompositor expects exactly one
-        // frame_submitted per queued frame). Each synthetic completion consumes
-        // exactly one later real event: while any are outstanding, this event
-        // belongs to an already-synthesized flip, NOT the newer one in flight —
-        // submitting here would complete that flip a frame early.
         let mut presented = None;
-        if surface.synthetic_flips > 0 {
-            surface.synthetic_flips -= 1;
-        } else if surface.pending {
-            if let Err(e) = surface.compositor.frame_submitted() {
-                tracing::warn!(error = %e, "udev: frame_submitted failed");
+        if surface.kernel_flip.pacing_pending {
+            let timestamp_valid = match event.map(|e| e.time) {
+                Some(smithay::backend::drm::DrmEventTime::Monotonic(t)) => !t.is_zero(),
+                Some(smithay::backend::drm::DrmEventTime::Realtime(t)) => t > std::time::UNIX_EPOCH,
+                None => false,
+            };
+            // Only a real event can credit the generation carried by this
+            // exact DRM frame. Watchdog drains discard the returned tag.
+            match surface.compositor.frame_submitted() {
+                Ok(Some(frame)) => {
+                    surface.lock_cover.presented(frame, timestamp_valid);
+                    presented = Some(surface.flip_queued_at);
+                }
+                Ok(None) => (),
+                Err(e) => tracing::warn!(error = %e, "udev: frame_submitted failed"),
             }
-            surface.pending = false;
-            presented = Some(surface.flip_queued_at);
+            surface.kernel_flip.pacing_pending = false;
             let refresh = surface.output.current_mode().map_or(60_000, |m| m.refresh);
-            blur_sample = crate::blur::flip_sample(surface.blur_flip.take(), std::time::Instant::now(), refresh)
-                .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
+            blur_sample = crate::blur::flip_sample(
+                surface.blur_flip.take(),
+                std::time::Instant::now(),
+                refresh,
+            )
+            .map(|(cost, work)| (crate::blur::output_key(&surface.output), cost, work));
             // A real flip on a screen that is not self-paced (one rebuilt in
             // place starts that way) means its flip events work again.
             if !surface.vblankless {
@@ -3093,7 +3819,12 @@ fn on_vblank(
         if let Some(token) = surface.watchdog.take() {
             state.loop_handle.remove(token);
         }
+        update_gamma = backend.gamma_waiting;
         if let Some(shown) = presented {
+            surface.paint_retries = 0;
+            if let Some(token) = surface.retry_timer.take() {
+                state.loop_handle.remove(token);
+            }
             mark_presented(backend, crtc, shown, &state.loop_handle);
         }
     }
@@ -3105,10 +3836,191 @@ fn on_vblank(
             state.queue_redraw();
         }
     }
+    // The final flip on this GPU lets the pending ramp go out.
+    if update_gamma {
+        gamma_kick(state, node);
+    }
     // Per-frame Space housekeeping before the continuation render (see `render`).
     state.space.refresh();
     state.popups.cleanup();
     render_surface(state, node, crtc);
+}
+
+/// Send night light's current temperature to every screen of every GPU that
+/// does not show it yet (see `crate::gamma`).
+pub(crate) fn gamma_kick_all(state: &mut TheCore) {
+    let nodes: Vec<DrmNode> = state
+        .udev
+        .as_ref()
+        .map(|u| u.backends.keys().copied().collect())
+        .unwrap_or_default();
+    for node in nodes {
+        gamma_kick(state, node);
+    }
+}
+
+/// Coalesce all requests from one event callback into a single timer.
+/// Stop feeding just this GPU while its last flips finish. Never extend the
+/// deadline for a new fade step or a second screen's event.
+fn gamma_kick(state: &mut TheCore, node: DrmNode) {
+    let want = state.night.shown_k();
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        return;
+    };
+    // A queued modeset marks its ramp dirty again on submission.
+    let needed = backend.surfaces.values().any(|s| {
+        !s.powered_off && s.gamma.needs_update(want) && !s.compositor.surface().commit_pending()
+    });
+    backend.gamma_waiting = needed && !backend.gamma_lost_master;
+    let pending = backend
+        .surfaces
+        .values()
+        .any(|s| s.kernel_flip.queued.is_some());
+    if backend.gamma_draining && pending && backend.gamma_waiting {
+        return;
+    }
+    if let Some(token) = backend.gamma_retry.take() {
+        state.loop_handle.remove(token);
+    }
+    if !backend.gamma_waiting
+        || !udev.session.is_active()
+        || !backend.drm.is_active()
+        || backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due)
+    {
+        release_gamma_frames(state, node);
+        return;
+    }
+    // Once a flip is late, keep drawing until a real event arrives.
+    // Do not pause again for each fade step.
+    if pending
+        && backend
+            .surfaces
+            .values()
+            .any(|s| s.kernel_flip.blocks_drain(s.flip_queued_at))
+    {
+        release_gamma_frames(state, node);
+        return;
+    }
+    backend.gamma_draining = true;
+    let delay = if pending {
+        GAMMA_DRAIN_LIMIT
+    } else {
+        Duration::ZERO
+    };
+    arm_gamma_timer(state, node, delay);
+}
+
+fn release_gamma_frames(state: &mut TheCore, node: DrmNode) {
+    let Some(b) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    b.gamma_draining = false;
+    let held: Vec<_> = b
+        .surfaces
+        .values_mut()
+        .filter_map(|s| std::mem::take(&mut s.gamma_held).then(|| s.output.name()))
+        .collect();
+    if !held.is_empty() {
+        // Continue the interrupted vblank renders this turn. The regular
+        // damage timer would add a full frame after the last flip.
+        state.mark_dirty_output_names(held);
+        state
+            .loop_handle
+            .insert_idle(|data| render(&mut data.state));
+    }
+}
+
+fn arm_gamma_timer(state: &mut TheCore, node: DrmNode, delay: Duration) {
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let Some(backend) = state.udev.as_mut().and_then(|u| u.backends.get_mut(&node)) else {
+        return;
+    };
+    match state
+        .loop_handle
+        .insert_source(Timer::from_duration(delay), move |_, _, data| {
+            if let Some(b) = data
+                .state
+                .udev
+                .as_mut()
+                .and_then(|u| u.backends.get_mut(&node))
+            {
+                b.gamma_retry = None;
+                if b.gamma_draining {
+                    gamma_commit(&mut data.state, node);
+                } else {
+                    gamma_kick(&mut data.state, node);
+                }
+            }
+            TimeoutAction::Drop
+        }) {
+        Ok(token) => backend.gamma_retry = Some(token),
+        Err(e) => {
+            tracing::warn!(error = %e, "night light: could not schedule gamma");
+            release_gamma_frames(state, node);
+        }
+    }
+}
+
+fn gamma_commit(state: &mut TheCore, node: DrmNode) {
+    let want = state.night.shown_k();
+    let Some(udev) = state.udev.as_mut() else {
+        return;
+    };
+    let Some(backend) = udev.backends.get_mut(&node) else {
+        return;
+    };
+    let active = udev.session.is_active()
+        && backend.drm.is_active()
+        && !backend.gamma_lost_master
+        && !backend.loss.as_ref().is_some_and(|loss| loss.rebuild_due);
+    let result = crate::gamma::apply(
+        &crate::gamma::DrmGamma(backend.drm.device_fd()),
+        active,
+        backend.surfaces.iter_mut().filter_map(|(&crtc, s)| {
+            let pending = s.kernel_flip.queued.is_some();
+            if s.powered_off || (!pending && s.compositor.surface().commit_pending()) {
+                return None;
+            }
+            Some((u32::from(crtc), &mut s.gamma, pending))
+        }),
+        want,
+    );
+    backend.gamma_lost_master |= result.lost_master;
+    if result.committed {
+        for s in backend.surfaces.values_mut() {
+            s.gamma_busy_retries.get_or_insert(0);
+        }
+    }
+    backend.gamma_waiting = active
+        && !result.lost_master
+        && !result.retry
+        && !result.more
+        && backend
+            .surfaces
+            .values()
+            .any(|s| s.kernel_flip.queued.is_some());
+    release_gamma_frames(state, node);
+    if !result.lost_master && (result.retry || result.more) {
+        let delay = if result.retry { 50 } else { 1 };
+        arm_gamma_timer(state, node, Duration::from_millis(delay));
+    }
+    if result.support_changed {
+        state.publish_night_light();
+    }
+}
+
+/// Whether any screen takes a gamma ramp: `None` with no screen yet.
+pub(crate) fn gamma_supported(state: &TheCore) -> Option<bool> {
+    let udev = state.udev.as_ref()?;
+    crate::gamma::supported(
+        udev.backends
+            .values()
+            .flat_map(|b| b.surfaces.values())
+            .map(|s| &s.gamma),
+    )
 }
 
 /// VT switched away (`PauseSession`) or back (`ActivateSession`): release / re-acquire the
@@ -3117,26 +4029,59 @@ fn on_vblank(
 fn on_session_event(state: &mut TheCore, event: SessionEvent) {
     match event {
         SessionEvent::PauseSession => {
+            state
+                .shared
+                .agents
+                .suspend(crate::agent::Suspension::VT, true);
+            state.agent_cancel();
+            state.idle_session_active(false);
+            state.gamepad_session(false);
+            state.voice_session(false);
             tracing::info!("udev: session paused (VT switched away)");
+            state.cancel_switcher();
+            state.switcher.swallowed_keys.clear();
+            let loop_handle = state.loop_handle.clone();
+            // libinput is suspended below, so the end of a gesture in progress never
+            // comes: settle it now.
+            state.gesture_abort();
             let Some(udev) = state.udev.as_mut() else {
                 return;
             };
             udev.libinput.suspend();
             for backend in udev.backends.values_mut() {
                 backend.drm.pause();
+                backend.gamma_draining = false;
+                if let Some(token) = backend.gamma_retry.take() {
+                    loop_handle.remove(token);
+                }
                 // An in-flight flip won't complete while paused; clear so resume renders.
                 for surface in backend.surfaces.values_mut() {
-                    surface.pending = false;
+                    surface.kernel_flip.pacing_pending = false;
                     surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
-                    surface.synthetic_flips = 0; // cancelled flips get no real events
-                    forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
+                    surface.paint_retries = 0;
+                    if let Some(token) = surface.retry_timer.take() {
+                        loop_handle.remove(token);
+                    }
+                    forget_lost_flips(
+                        &mut surface.watchdog_streak,
+                        &mut surface.blur_lost_flips,
+                        &mut surface.vblank_streak,
+                    );
                 }
             }
         }
         SessionEvent::ActivateSession => {
+            state
+                .shared
+                .agents
+                .suspend(crate::agent::Suspension::VT, false);
+            state.idle_session_active(true);
+            state.voice_session(true);
+            state.gamepad_session(true);
             tracing::info!("udev: session activated (VT switched back)");
             let mut activate_failed: std::collections::HashSet<u64> =
                 std::collections::HashSet::new();
+            let loop_handle = state.loop_handle.clone();
             {
                 let Some(udev) = state.udev.as_mut() else {
                     return;
@@ -3152,7 +4097,10 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // (bot review). Record it so its changes stay deferred.
                         activate_failed.insert(node.dev_id());
                     }
+                    backend.gamma_lost_master = activate_failed.contains(&node.dev_id());
                     for surface in backend.surfaces.values_mut() {
+                        surface.powered_off = false;
+                        surface.lock_cover = LockCover::default();
                         if let Err(e) = surface.compositor.reset_state() {
                             tracing::warn!(error = %e, "udev: compositor reset_state failed");
                         }
@@ -3165,10 +4113,21 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // (A lost-vblank watchdog — tracked for later — would also recover
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
-                        surface.pending = false;
+                        // Its event never comes either. Kept, it would take the event
+                        // of the next flip on drivers that send no time with it.
+                        surface.kernel_flip = KernelFlip::default();
+                        surface.gamma.invalidate();
+                        backend.gamma_waiting |= surface.gamma.needs_update(state.night.shown_k());
                         surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
-                        surface.synthetic_flips = 0; // cancelled flips get no real events
-                        forget_lost_flips(&mut surface.watchdog_streak, &mut surface.blur_lost_flips, &mut surface.vblank_streak);
+                        surface.paint_retries = 0;
+                        if let Some(token) = surface.retry_timer.take() {
+                            loop_handle.remove(token);
+                        }
+                        forget_lost_flips(
+                            &mut surface.watchdog_streak,
+                            &mut surface.blur_lost_flips,
+                            &mut surface.vblank_streak,
+                        );
                     }
                 }
             }
@@ -3180,11 +4139,10 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                 .udev
                 .as_mut()
                 .map(|u| {
-                    let (replay, keep): (Vec<u64>, Vec<u64>) = std::mem::take(
-                        &mut u.pending_device_changed,
-                    )
-                    .into_iter()
-                    .partition(|id| !activate_failed.contains(id));
+                    let (replay, keep): (Vec<u64>, Vec<u64>) =
+                        std::mem::take(&mut u.pending_device_changed)
+                            .into_iter()
+                            .partition(|id| !activate_failed.contains(id));
                     u.pending_device_changed = keep;
                     replay
                 })
@@ -3211,13 +4169,15 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
             // loop above cannot reach it. Restart the chain that parked itself when the
             // session went away, from the attempt it had reached — not from zero, or a
             // GPU that is genuinely broken would retry forever across VT switches.
-            if let Some((devices, primary_gpu, attempt)) =
-                state.udev.as_mut().and_then(|u| u.deferred_device_open.take())
+            if let Some((devices, primary_gpu, attempt)) = state
+                .udev
+                .as_mut()
+                .and_then(|u| u.deferred_device_open.take())
             {
                 arm_device_open_retry(state, devices, primary_gpu, attempt);
             }
             // Borrow released — repaint (a full modeset, since reset_state set reset_pending).
-            render(state);
+            render_all(state);
         }
     }
 }
@@ -3235,7 +4195,10 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
             if !udev.pending_device_changed.contains(&device_id) {
                 udev.pending_device_changed.push(device_id);
             }
-            tracing::info!(device_id, "udev: deferring device-changed while the session is paused");
+            tracing::info!(
+                device_id,
+                "udev: deferring device-changed while the session is paused"
+            );
             return;
         }
     }
@@ -3252,7 +4215,10 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
         };
         if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
             loss.hotplug_due = true;
-            tracing::info!(?node, "udev: GPU context lost; replaying the hotplug after the rebuild");
+            tracing::info!(
+                ?node,
+                "udev: GPU context lost; replaying the hotplug after the rebuild"
+            );
             return;
         }
         let Some(renderer) = backend.renderer.take() else {
@@ -3277,9 +4243,15 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
     // their sources.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
+    // A monitor that came back takes back the windows it had (`crate::screenreturn`),
+    // now that it sits where the saved arrangement puts it.
+    if topology_changed {
+        state.return_away();
+    }
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
     state.arrange_all();
+    keep_pointer_on_a_screen(state);
     state.refresh_outputs_snapshot();
     state.queue_redraw();
 }
@@ -3290,7 +4262,7 @@ fn device_changed(state: &mut TheCore, device_id: u64) {
 /// identified is still a monitor (tearing down a working panel over an i2c
 /// error is the worse mistake), and a port that never showed one is still an
 /// unknown — an empty port has no i2c device to fail at, so treating its failed
-/// read as a monitor would light the phantom back up (review).
+/// read as a monitor would light the phantom back up.
 fn edid_evidence(read: EdidRead, had_edid: bool) -> bool {
     match read {
         EdidRead::Present => true,
@@ -3344,34 +4316,59 @@ fn largest_output_geometry(
     geos.max_by_key(|g| i64::from(g.size.w) * i64::from(g.size.h))
 }
 
-/// Move every window whose bbox center sits inside `dead_geo` to the same relative
-/// spot within `target_geo` — the disconnect/failed-rebuild path, where those windows
+/// Where every output is, the dying ones too.
+pub(crate) fn screens(
+    space: &smithay::desktop::Space<smithay::desktop::Window>,
+) -> Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    let geos = space.outputs().filter_map(|o| space.output_geometry(o));
+    geos.collect()
+}
+
+/// Whether a window with the box `window` goes when the screen `dead` goes: its centre
+/// is there, or it hangs over an edge of that screen with its centre on no screen.
+pub(crate) fn goes_with(
+    dead: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    window: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    screens: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
+) -> bool {
+    let centre = rect_center(window);
+    dead.contains(centre) || (dead.overlaps(window) && !screens.iter().any(|s| s.contains(centre)))
+}
+
+/// Move every window that goes with `dead_geo` ([`goes_with`]) to the same relative
+/// spot within `target_geo`: the disconnect/failed-rebuild path, where those windows
 /// would otherwise sit outside every remaining output, inaccessible.
-fn rehome_stranded(
+pub(crate) fn rehome_stranded(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-) {
+) -> Vec<crate::layout::WinId> {
     // `Space::element_bbox`, not `Window::bbox`: the window's own bbox is in ITS
     // coordinates (a bounding box "over this window and its children"), so testing
     // it against output geometry only ever matched on a screen at the origin. For a
     // main monitor at (1080, 1080) that meant nothing was ever stranded, and nothing
     // was ever moved — the report this fixes (found by review).
+    let screens = screens(space);
     let stranded: Vec<smithay::desktop::Window> = space
         .elements()
         .filter(|w| {
             space
                 .element_bbox(w)
-                .is_some_and(|b| dead_geo.contains(rect_center(b)))
+                .is_some_and(|b| goes_with(dead_geo, b, &screens))
         })
         .cloned()
         .collect();
+    let mut moved = Vec::with_capacity(stranded.len());
     for window in stranded {
         let loc = space.element_location(&window).unwrap_or_default();
         let size = window.bbox().size;
         let new_loc = shifted_into(loc, size, dead_geo, target_geo);
+        // The last commit of a finished resize would put it back on the dead screen.
+        crate::grabs::resize_grab::cancel(&window);
+        moved.extend(crate::layout::window_state(&window).map(|s| s.id));
         space.map_element(window, new_loc, false);
     }
+    moved
 }
 
 fn rect_center(
@@ -3384,8 +4381,8 @@ fn rect_center(
 /// Where a window at `loc` (of `size`) on `dead` goes on `target`: the same offset
 /// from the top-left corner, then pulled back so its top-left stays on the target
 /// screen. A window that sat in the far corner of a big monitor would otherwise
-/// land past the edge of a smaller one, off every screen again (review).
-fn shifted_into(
+/// land past the edge of a smaller one, off every screen again.
+pub(crate) fn shifted_into(
     loc: smithay::utils::Point<i32, smithay::utils::Logical>,
     size: smithay::utils::Size<i32, smithay::utils::Logical>,
     dead: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
@@ -3425,6 +4422,7 @@ fn rehome_target(
 /// nothing is displayed.
 fn rehome_stashed(
     workspaces: &mut [crate::layout::Workspace],
+    screens: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 ) {
@@ -3434,7 +4432,7 @@ fn rehome_stashed(
             // element goes back, the window's own bbox is relative to it.
             let b = window.bbox();
             let global = smithay::utils::Rectangle::new(*loc + b.loc, b.size);
-            if dead_geo.contains(rect_center(global)) {
+            if goes_with(dead_geo, global, screens) {
                 *loc = shifted_into(*loc, b.size, dead_geo, target_geo);
             }
         }
@@ -3489,7 +4487,11 @@ pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
                         .as_mut()
                         .and_then(|u| u.backends.get_mut(&node))
                         .and_then(|b| b.surfaces.get_mut(&crtc))
-                        .map(|s| (m, s.compositor.use_mode(m)))
+                        .map(|s| {
+                            // The modeset may reset the ramp on some drivers.
+                            s.gamma.invalidate();
+                            (m, s.compositor.use_mode(m))
+                        })
                 });
                 match applied {
                     Some((m, Ok(()))) => {
@@ -3541,6 +4543,7 @@ pub(crate) fn sync_surfaces_to_desired(state: &mut TheCore) {
     for output in state.space.outputs().cloned().collect::<Vec<_>>() {
         smithay::desktop::layer_map_for_output(&output).arrange();
     }
+    state.reveal.layers_changed = true;
 }
 
 /// Pin every mirror output's position onto its source, so the mirror shows the
@@ -3592,7 +4595,10 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
         };
         if let Some(loss) = backend.loss.as_mut().filter(|loss| loss.rebuild_due) {
             loss.config_due = true;
-            tracing::info!(?node, "udev: GPU context lost; applying the config after the rebuild");
+            tracing::info!(
+                ?node,
+                "udev: GPU context lost; applying the config after the rebuild"
+            );
             continue;
         }
         let Some(mut renderer) = backend.renderer.take() else {
@@ -3609,15 +4615,22 @@ pub(crate) fn realize_output_config(state: &mut TheCore) {
     for output in outputs {
         layer_map_for_output(&output).arrange();
     }
+    state.reveal.layers_changed = true;
+    // A screen the user turned back on takes back its windows.
+    state.return_away();
     state.arrange_all();
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
-    // A shrunken logical desktop (scale up = smaller logical bounds) can
-    // strand the pointer outside every output until the next motion event —
-    // reclamp it now and re-resolve what's under it. Not while a screen is
-    // frozen after a GPU loss: that waits for new pixels (see
-    // `resume_pointer_after_freeze`).
+    keep_pointer_on_a_screen(state);
+}
+
+/// A shrunken logical desktop (scale up = smaller logical bounds) or a screen that
+/// went away can strand the pointer outside every output until the next motion
+/// event: clamp it now and re-resolve what's under it. Not while a screen is
+/// frozen after a GPU loss: that waits for new pixels (see
+/// `resume_pointer_after_freeze`).
+pub(crate) fn keep_pointer_on_a_screen(state: &mut TheCore) {
     if frozen_now(state) {
         state.pointer_refresh_due = true;
     } else if let Some(pointer) = state.seat.get_pointer() {
@@ -3696,9 +4709,21 @@ fn reconcile_connectors(state: &mut TheCore, renderer: &mut GlesRenderer, node: 
     // whatever screen is left and move or resize something there. Cancelled HERE,
     // once the inner pass has let go of the backend borrow it holds throughout.
     if lost_output {
-        state.cancel_pointer_grab();
+        end_grabs_of_lost_screen(state);
     }
+    gamma_kick(state, node);
     topology_changed
+}
+
+/// A resize that ends here waits for one more commit, which would put its window back
+/// where it was, on the lost screen.
+pub(crate) fn end_grabs_of_lost_screen(state: &mut TheCore) {
+    state.cancel_pointer_grab();
+    for window in state.space.elements() {
+        crate::grabs::resize_grab::cancel(window);
+    }
+    // A swipe holding the slide or the overview settles back too.
+    state.gesture_abort();
 }
 
 fn reconcile_connectors_inner(
@@ -3745,7 +4770,7 @@ fn reconcile_connectors_inner(
     )> = Vec::new();
     // Connectors this pass actually READ. A port whose `get_connector` failed is
     // not in here, and keeps whatever verdict it had: a transient read failure on
-    // an empty KVM port must not forget that it is empty (Greptile).
+    // an empty KVM port must not forget that it is empty.
     let mut read_this_pass: HashSet<String> = HashSet::new();
     for h in res.connectors() {
         let Ok(info) = backend.drm.get_connector(*h, false) else {
@@ -3761,7 +4786,7 @@ fn reconcile_connectors_inner(
         let had_edid = known.is_some_and(|known| !known.is_fallback_for(&name));
         // A read that FAILED on a monitor this session already identified is a
         // hiccup, not a change: keep the identity it had, so the surface is neither
-        // torn down as a phantom nor rebuilt as stale under a new name (review).
+        // torn down as a phantom nor rebuilt as stale under a new name.
         if read == EdidRead::Unreadable && had_edid {
             tracing::debug!(connector = %name, "udev: EDID unreadable; keeping the known identity");
             identity = known.cloned().unwrap_or(identity);
@@ -3876,7 +4901,7 @@ fn reconcile_connectors_inner(
         .map(|(crtc, _)| *crtc)
         .collect();
     // A different monitor answering on a port it had before: rebuilt in place
-    // below, but for the person at the desk a monitor DID come and go (review).
+    // below, but for the person at the desk a monitor DID come and go.
     let mut identity_swapped = false;
     let stale: Vec<crtc::Handle> = backend
         .surfaces
@@ -3957,9 +4982,12 @@ fn reconcile_connectors_inner(
             if let Some(token) = surface.watchdog {
                 state.loop_handle.remove(token);
             }
+            if let Some(token) = surface.retry_timer {
+                state.loop_handle.remove(token);
+            }
             let is_mode_rebuild = stale_locations.contains_key(&surface.connector);
             // A mirror shows its source's picture at its source's position: its
-            // windows ARE the source's, and they are not going anywhere (review).
+            // windows ARE the source's, and they are not going anywhere.
             let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
             // Rehome windows stranded on a DISCONNECTED output BEFORE unmapping:
             // unmap_output doesn't relocate elements, so a window wholly on the dead
@@ -3974,17 +5002,30 @@ fn reconcile_connectors_inner(
                 let dead_geo = state.space.output_geometry(&surface.output);
                 let target_geo = rehome_target(&state.space, &state.displays.mirrors, &dead_names);
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
-                    rehome_stranded(&mut state.space, dead_geo, target_geo);
-                    rehome_stashed(&mut state.workspaces, dead_geo, target_geo);
+                    // Remembered first, so they go back when this monitor returns.
+                    crate::screenreturn::remember_away(
+                        &mut state.away,
+                        &state.space,
+                        &state.workspaces,
+                        state.active_workspace,
+                        &crate::screenreturn::output_identity(&surface.output),
+                        dead_geo,
+                    );
+                    // Placed, not glided: a screen that flaps would send them across
+                    // the desk and back (`crate::screenreturn`).
+                    for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                        state.polish.forget(id);
+                    }
+                    let screens = screens(&state.space);
+                    rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
                 }
             }
             state.space.unmap_output(&surface.output);
+            state.reveal.layers_changed = true;
             // A hidden overview dash stashed for this output would otherwise be
             // revived onto a dead Output on the next overview open (invisible,
             // and it leaks the Output) — drop it with the output (resilience F3).
-            state
-                .hidden_dashes
-                .retain(|(o, _)| o != &surface.output);
+            state.hidden_dashes.retain(|(o, _)| o != &surface.output);
             retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
             tracing::info!(connector = ?surface.connector, "udev: output gone; surface dropped");
         }
@@ -4058,6 +5099,9 @@ fn reconcile_connectors_inner(
         .map(|(_, geo)| *geo)
         .collect();
     if !failed.is_empty() {
+        // The screen is gone as surely as an unplugged one: no pointer grab or
+        // touchpad swipe outlives it (see `reconcile_connectors`).
+        *lost_output = true;
         let target_geo = rehome_target(&state.space, &state.displays.mirrors, &HashSet::new());
         if let Some(target_geo) = target_geo {
             for dead_geo in failed {
@@ -4065,7 +5109,11 @@ fn reconcile_connectors_inner(
                     ?dead_geo,
                     "udev: mode rebuild failed; rehoming stranded windows"
                 );
-                rehome_stranded(&mut state.space, dead_geo, target_geo);
+                for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                    state.polish.forget(id);
+                }
+                let screens = screens(&state.space);
+                rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
             }
         }
     }
@@ -4089,7 +5137,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         .and_then(|u| u.backends.get(&node))
         .is_some_and(|b| !b.surfaces.is_empty());
     if had_outputs {
-        state.cancel_pointer_grab();
+        end_grabs_of_lost_screen(state);
     }
     let loop_handle = state.loop_handle.clone();
     let Some(udev) = state.udev.as_mut() else {
@@ -4106,6 +5154,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     }
     if let Some(backend) = udev.backends.remove(&node) {
         loop_handle.remove(backend.drm_token);
+        if let Some(token) = backend.gamma_retry {
+            loop_handle.remove(token);
+        }
         // Its screens are gone, frozen or not: input from now on aims at
         // what the other screens show.
         if let Some(loss) = backend.loss {
@@ -4129,6 +5180,9 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             if let Some(token) = surface.watchdog {
                 loop_handle.remove(token);
             }
+            if let Some(token) = surface.retry_timer {
+                loop_handle.remove(token);
+            }
             // Rehome stranded windows BEFORE unmapping (mirrors the connector
             // disconnect path): a window wholly on this GPU's output would
             // otherwise sit outside every remaining output, inaccessible.
@@ -4136,13 +5190,23 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
             let target_geo = rehome_target(&state.space, &state.displays.mirrors, &dying);
             let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
             if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
-                rehome_stranded(&mut state.space, dead_geo, target_geo);
-                rehome_stashed(&mut state.workspaces, dead_geo, target_geo);
+                crate::screenreturn::remember_away(
+                    &mut state.away,
+                    &state.space,
+                    &state.workspaces,
+                    state.active_workspace,
+                    &crate::screenreturn::output_identity(&surface.output),
+                    dead_geo,
+                );
+                for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                    state.polish.forget(id);
+                }
+                let screens = screens(&state.space);
+                rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
             }
             state_unmap(&mut state.space, &surface.output);
-            state
-                .hidden_dashes
-                .retain(|(o, _)| o != &surface.output);
+            state.reveal.layers_changed = true;
+            state.hidden_dashes.retain(|(o, _)| o != &surface.output);
             retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
         }
         // Retire this GPU's connectors from the display-identity map (its
@@ -4155,6 +5219,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
         state.displays.resolve_from_profiles();
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
+            state.memory.primary(None, state.dbus_cmd_tx.as_ref());
         }
         tracing::info!(?node, "udev: GPU removed");
     }
@@ -4191,6 +5256,7 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
     state.arrange_all();
+    keep_pointer_on_a_screen(state);
     state.refresh_outputs_snapshot();
     state.queue_redraw();
     if lost_screens {
@@ -4201,7 +5267,11 @@ fn device_removed(state: &mut TheCore, device_id: u64) {
 /// A VT switch (away or back) cancels the flips in flight: lost or real
 /// flips from before it say nothing about the ones after, for switching to or
 /// from self-paced frames or for the blur guard. All three streaks start over.
-fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32, vblank_streak: &mut u32) {
+fn forget_lost_flips(
+    watchdog_streak: &mut u32,
+    blur_lost_flips: &mut u32,
+    vblank_streak: &mut u32,
+) {
     *watchdog_streak = 0;
     *blur_lost_flips = 0;
     *vblank_streak = 0;
@@ -4210,11 +5280,18 @@ fn forget_lost_flips(watchdog_streak: &mut u32, blur_lost_flips: &mut u32, vblan
 /// Whether the DRM card at `path` (`/dev/dri/cardN`) runs a virtual driver,
 /// read from sysfs. Unknown counts as a real GPU.
 fn card_is_virtual(path: &std::path::Path) -> bool {
-    let Some(card) = path.file_name() else { return false };
-    let link = std::path::Path::new("/sys/class/drm").join(card).join("device/driver");
+    let Some(card) = path.file_name() else {
+        return false;
+    };
+    let link = std::path::Path::new("/sys/class/drm")
+        .join(card)
+        .join("device/driver");
     std::fs::read_link(link)
         .ok()
-        .and_then(|l| l.file_name().map(|d| crate::state::is_virtual_driver(&d.to_string_lossy())))
+        .and_then(|l| {
+            l.file_name()
+                .map(|d| crate::state::is_virtual_driver(&d.to_string_lossy()))
+        })
         .unwrap_or(false)
 }
 
@@ -4227,6 +5304,105 @@ fn state_unmap(space: &mut smithay::desktop::Space<smithay::desktop::Window>, ou
 mod tests {
     use super::rightmost_output_edge;
 
+    fn flip_event(usec: u64, sequence: u32) -> Option<smithay::backend::drm::DrmEventMetadata> {
+        use smithay::backend::drm::{DrmEventMetadata, DrmEventTime};
+        Some(DrmEventMetadata {
+            time: DrmEventTime::Monotonic(std::time::Duration::from_micros(usec)),
+            sequence,
+        })
+    }
+
+    #[test]
+    fn synthetic_completion_releases_pacing_but_gamma_waits_for_kms() {
+        let mut flip = super::KernelFlip::default();
+        flip.queue(100, std::time::SystemTime::now());
+        flip.pacing_pending = false;
+        assert!(flip.queued.is_some());
+        assert!(flip.blocks_drain(None));
+        assert!(flip.complete(flip_event(110, 1)));
+        assert!(flip.queued.is_none());
+        assert!(!flip.pacing_pending);
+    }
+
+    #[test]
+    fn stale_events_cannot_complete_a_newer_flip() {
+        let mut flip = super::KernelFlip::default();
+        let now = std::time::SystemTime::now();
+        flip.queue(10, now);
+        assert!(flip.complete(flip_event(12, 8)));
+        flip.queue(20, now);
+        flip.pacing_pending = false;
+        flip.queue(40, now);
+        assert!(!flip.complete(flip_event(30, 9)));
+        assert!(!flip.complete(flip_event(45, 8)));
+        assert!(flip.queued.is_some() && flip.pacing_pending);
+        assert!(flip.complete(flip_event(50, 10)));
+        assert!(!flip.complete(flip_event(50, 10)));
+    }
+
+    #[test]
+    fn undated_events_consume_old_flips_before_the_current_one() {
+        let mut flip = super::KernelFlip::default();
+        let now = std::time::SystemTime::now();
+        flip.queue(10, now);
+        flip.pacing_pending = false;
+        flip.queue(20, now);
+        assert!(!flip.complete(flip_event(0, 1)));
+        assert!(flip.queued.is_some());
+        assert!(flip.complete(flip_event(0, 2)));
+    }
+
+    #[test]
+    fn busy_flip_after_gamma_has_its_own_bounded_redraws() {
+        use super::gamma_busy_delay;
+        let mut retries = None;
+        assert_eq!(gamma_busy_delay(&mut retries, true), None);
+        retries = Some(0);
+        assert_eq!(gamma_busy_delay(&mut retries, false), None);
+        for ms in [4, 8, 16, 32, 64] {
+            assert_eq!(
+                gamma_busy_delay(&mut retries, true),
+                Some(Duration::from_millis(ms))
+            );
+        }
+        assert_eq!(gamma_busy_delay(&mut retries, true), None);
+    }
+
+    #[test]
+    fn connector_power_alone_does_not_cover_a_lock() {
+        let mut cover = super::LockCover::default();
+        for (mode, fb) in [(true, true), (true, false), (false, true)] {
+            assert!(cover
+                .blank(1, || super::check_scanout_disabled(mode, fb))
+                .is_err());
+            assert!(!cover.covered(1, false));
+        }
+        cover
+            .blank(1, || super::check_scanout_disabled(false, false))
+            .unwrap();
+        assert!(cover.covered(1, false));
+    }
+
+    #[test]
+    fn lock_requires_a_current_flip_or_successful_blank_on_every_output() {
+        let mut a = super::LockCover::default();
+        let mut b = super::LockCover::default();
+        a.presented(None, true);
+        b.presented(Some(1), true);
+        assert!(!a.covered(2, false) && !b.covered(2, false));
+        a.presented(Some(2), false);
+        assert!(!a.covered(2, false));
+        a.presented(Some(2), true);
+        assert!(a.covered(2, false));
+        assert!(b.blank(2, || Err(())).is_err());
+        assert!(!b.covered(2, false));
+        assert!(b.covered(2, true));
+        b.blank(2, || Ok::<_, ()>(())).unwrap();
+        assert!([a, b]
+            .iter()
+            .all(|s| s.covered(2, false) && !s.covered(3, false)));
+    }
+
     #[test]
     fn a_vt_switch_forgets_lost_flips() {
         // Two lost flips with blur before a VT switch, then one after: the
@@ -4235,8 +5411,15 @@ mod tests {
         super::forget_lost_flips(&mut streak, &mut blur, &mut real);
         streak += 1;
         blur += 1;
-        assert_eq!((streak, blur, real), (1, 1, 0), "real flips before the switch count for nothing either");
-        assert!(streak < super::VBLANKLESS_AFTER, "not enough for self-paced frames");
+        assert_eq!(
+            (streak, blur, real),
+            (1, 1, 0),
+            "real flips before the switch count for nothing either"
+        );
+        assert!(
+            streak < super::VBLANKLESS_AFTER,
+            "not enough for self-paced frames"
+        );
     }
     #[test]
     fn a_held_dmabuf_counts_the_allocation_behind_it() {
@@ -4254,12 +5437,22 @@ mod tests {
         // A 16x16 view into 4 MiB, with both planes on one buffer through
         // two fds: 4 MiB, counted once.
         let big = memfd(4 << 20);
-        let mut builder = Dmabuf::builder((16, 16), Fourcc::Nv12, Modifier::Linear, DmabufFlags::empty());
+        let mut builder = Dmabuf::builder(
+            (16, 16),
+            Fourcc::Nv12,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         builder.add_plane(big.try_clone().unwrap(), 0, 0, 16);
         builder.add_plane(big, 1, 256, 16);
         assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 4 << 20);
         // An allocation smaller than the image still counts 4 bytes a pixel.
-        let mut builder = Dmabuf::builder((16, 16), Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let mut builder = Dmabuf::builder(
+            (16, 16),
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         builder.add_plane(memfd(0), 0, 0, 64);
         assert_eq!(super::dmabuf_bytes(&builder.build().unwrap()), 16 * 16 * 4);
     }
@@ -4279,7 +5472,10 @@ mod tests {
         use super::{frame_changes_content, PlaneCommits};
         use smithay::backend::renderer::{element::Id, utils::CommitCounter};
         use smithay::utils::{Physical, Rectangle, Transform};
-        let sig = |planes| PlaneCommits { transform: Transform::Normal, planes };
+        let sig = |planes| PlaneCommits {
+            transform: Transform::Normal,
+            planes,
+        };
         let a = CommitCounter::default();
         let mut b = a;
         b.increment();
@@ -4290,19 +5486,34 @@ mod tests {
         let rendered = sig(vec![(None, a, whole)]);
         assert!(!frame_changes_content(&rendered, Some(&rendered)));
         // The primary plane rendered damage, or this is the first frame.
-        assert!(frame_changes_content(&sig(vec![(None, b, whole)]), Some(&rendered)));
+        assert!(frame_changes_content(
+            &sig(vec![(None, b, whole)]),
+            Some(&rendered)
+        ));
         assert!(frame_changes_content(&rendered, None));
         // Direct scan-out and an overlay plane, both unchanged, then a new buffer,
         // then the same buffer moved.
-        let scanout = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), a, at(0))]);
+        let scanout = sig(vec![
+            (Some(window.clone()), a, at(0)),
+            (Some(bar.clone()), a, at(0)),
+        ]);
         assert!(!frame_changes_content(&scanout, Some(&scanout)));
-        let new_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar.clone()), b, at(0))]);
+        let new_bar = sig(vec![
+            (Some(window.clone()), a, at(0)),
+            (Some(bar.clone()), b, at(0)),
+        ]);
         assert!(frame_changes_content(&new_bar, Some(&scanout)));
-        let moved_bar = sig(vec![(Some(window.clone()), a, at(0)), (Some(bar), a, at(5))]);
+        let moved_bar = sig(vec![
+            (Some(window.clone()), a, at(0)),
+            (Some(bar), a, at(5)),
+        ]);
         assert!(frame_changes_content(&moved_bar, Some(&scanout)));
         // The window left direct scan-out: the primary plane is rendered again.
         let left = sig(vec![(Some(window.clone()), a, at(0))]);
-        assert!(frame_changes_content(&sig(vec![(None, a, whole)]), Some(&left)));
+        assert!(frame_changes_content(
+            &sig(vec![(None, a, whole)]),
+            Some(&left)
+        ));
         // A scanned-out element on an output turned by 180°: same commit, same place.
         let turned = PlaneCommits {
             transform: Transform::_180,
@@ -4382,6 +5593,21 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_hangs_over_the_edge_goes_with_its_screen() {
+        use super::goes_with;
+        let gone = Rectangle::new((1280, 0).into(), (1280, 800).into());
+        let left = Rectangle::new((0, 0).into(), (1280, 800).into());
+        let all = [left, gone];
+        let window = |x, y| Rectangle::new((x, y).into(), (300, 200).into());
+        assert!(goes_with(gone, window(1500, 300), &all));
+        // Most of it is below the screen, where no other one is.
+        assert!(goes_with(gone, window(1500, 750), &all));
+        // The other screen still shows its middle, or all of it.
+        assert!(!goes_with(gone, window(1100, 300), &all));
+        assert!(!goes_with(gone, window(300, 750), &all));
+    }
+
+    #[test]
     fn stranded_windows_go_to_the_biggest_remaining_screen() {
         let small = Rectangle::new((0, 800).into(), (1080, 1920).into());
         let big = Rectangle::new((1080, 1080).into(), (2560, 1440).into());
@@ -4412,5 +5638,130 @@ mod tests {
         );
         // Start fast so the common case (device free already) recovers imperceptibly.
         assert!(SCANOUT_RETRY_BACKOFF[0] <= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn transient_paint_retry_backs_off_and_is_bounded() {
+        use super::next_transient_paint_retry;
+        assert_eq!(
+            next_transient_paint_retry(0),
+            Some(Duration::from_millis(16))
+        );
+        assert_eq!(
+            next_transient_paint_retry(1),
+            Some(Duration::from_millis(32))
+        );
+        assert_eq!(
+            next_transient_paint_retry(2),
+            Some(Duration::from_millis(64))
+        );
+        assert_eq!(
+            next_transient_paint_retry(3),
+            Some(Duration::from_millis(128))
+        );
+        assert_eq!(next_transient_paint_retry(4), None);
+        assert_eq!(next_transient_paint_retry(u8::MAX), None);
+    }
+
+    #[test]
+    fn window_frame_callbacks_stay_scoped_to_the_screen_that_draws_them() {
+        use super::window_gets_frame_on_output;
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (2560, 1440).into());
+        let win_on_left = Some(Rectangle::new((100, 100).into(), (800, 600).into()));
+        let win_spanning = Some(Rectangle::new((1700, 100).into(), (500, 600).into()));
+        let win_zero_sized = Some(Rectangle::new((2000, 200).into(), (0, 0).into()));
+
+        assert!(window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_on_left,
+            left
+        ));
+        assert!(!window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_on_left,
+            right
+        ));
+        assert!(window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_spanning,
+            left
+        ));
+        assert!(window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_spanning,
+            right
+        ));
+        assert!(window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_zero_sized,
+            right
+        ));
+        assert!(!window_gets_frame_on_output(
+            false,
+            false,
+            false,
+            win_zero_sized,
+            left
+        ));
+        assert!(!window_gets_frame_on_output(
+            false, false, false, None, left
+        ));
+        // The overview paces a window from its home screen only, wherever its
+        // bounds reach: the miniature is drawn there and nowhere else.
+        assert!(window_gets_frame_on_output(
+            false,
+            true,
+            true,
+            win_on_left,
+            right
+        ));
+        assert!(!window_gets_frame_on_output(
+            false,
+            true,
+            false,
+            win_on_left,
+            left
+        ));
+        assert!(!window_gets_frame_on_output(
+            false,
+            true,
+            false,
+            win_spanning,
+            right
+        ));
+        // The `overview_home` flag means nothing outside the overview.
+        assert!(!window_gets_frame_on_output(
+            false,
+            false,
+            true,
+            win_on_left,
+            right
+        ));
+        // Mirrors leave pacing to their source.
+        assert!(!window_gets_frame_on_output(
+            true,
+            false,
+            false,
+            win_on_left,
+            left
+        ));
+        assert!(!window_gets_frame_on_output(
+            true,
+            true,
+            true,
+            win_on_left,
+            left
+        ));
     }
 }

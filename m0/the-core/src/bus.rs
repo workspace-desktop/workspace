@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
+use futures_lite::StreamExt;
 use smithay::reexports::calloop::channel::Sender;
 use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
@@ -46,6 +47,7 @@ pub const DIAGNOSTICS_PATH: &str = "/org/theshell/Diagnostics";
 /// Which trusted system-modal UI the Core should spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMode {
+    Memory,
     Confirm,
     Info,
     Secret,
@@ -55,6 +57,23 @@ pub enum PromptMode {
 /// Commands the bus thread marshals to the compositor thread.
 #[derive(Debug, Clone)]
 pub enum DbusCmd {
+    MemoryWarning(std::sync::Arc<crate::memory::Warning>, bool),
+    MemoryClose(
+        String,
+        Vec<(u32, Arc<std::os::fd::OwnedFd>)>,
+        bool,
+        std::sync::mpsc::Sender<bool>,
+    ),
+    AgentsChanged,
+    AgentFrame,
+    AgentWatch(
+        String,
+        String,
+        async_channel::Sender<Result<(), &'static str>>,
+    ),
+    Lock,
+    IdleOwners(u64, crate::idle::PortalHolds),
+    LockerGone(smithay::reexports::wayland_server::backend::ClientId),
     /// A client asked to activate workspace `id` (`Workspaces1.Activate`).
     Activate(u32),
     /// A client asked to switch workspace `workspace`'s layout mode
@@ -76,6 +95,24 @@ pub enum DbusCmd {
     },
     /// `Overview1.Toggle` — flip HIDDEN <-> WINDOW_PICKER.
     OverviewToggle,
+    /// `Core1.RunFile(path, env)`: run the file at `path` as a program on the
+    /// Core's display, through the exec step that never falls back to a shell
+    /// (see `crate::runfile`). `env` holds only the activation token. `reply`
+    /// gets the started process's pid, or 0 when nothing started.
+    RunFile {
+        path: std::path::PathBuf,
+        env: Vec<(String, String)>,
+        reply: async_channel::Sender<u32>,
+    },
+    /// `Core1.LaunchFailed(failure)`: an app the shell started ended before it
+    /// showed a window (see [`crate::launchfail`]).
+    LaunchFailed(Box<crate::launchfail::Failure>),
+    /// `Core1.NoteLaunch(pid, output)`: the shell started process `pid` from
+    /// screen `output` (empty: the screen under the pointer now).
+    NoteLaunch {
+        pid: u32,
+        output: String,
+    },
     /// `Core1.OpenScreenshotUI` — spawn the-shot (or activate the resident instance).
     /// The Core must be the one to spawn it, so the-shot inherits the private control fd
     /// (captures live only there). The caller gets no capability — only a UI appears.
@@ -84,7 +121,10 @@ pub enum DbusCmd {
     /// per-spawn layer-surface namespace `ns` (S2). Reachable ONLY over the private control
     /// channel (from a Core-spawned the-prompt). Clearing also requires the matching token,
     /// so no other channel holder can drop an unrelated prompt's input isolation.
-    SetModal { ns: String, grant: bool },
+    SetModal {
+        ns: String,
+        grant: bool,
+    },
     /// `Core1.Confirm(title, body)` — spawn the-prompt to show a system-modal confirm.
     /// The Core must spawn it so it inherits the control fd (and can claim the modal
     /// role). The caller gets no capability; only a UI appears. `reply` carries the user's
@@ -108,12 +148,18 @@ pub enum DbusCmd {
     /// (`RESULT <choice> <namespace>`). Routed to the pending [`Confirm`](Self::Confirm)
     /// reply only if `ns` matches the currently-granted modal (so a superseded prompt's
     /// stale decision can't resolve a different prompt's request).
-    ModalResult { choice: String, ns: String },
+    ModalResult {
+        choice: String,
+        ns: String,
+    },
     /// The-prompt submitted a masked secret (`SECRET <base64> <namespace>`, password mode).
     /// `secret_b64` stays base64 — the Core RELAYS it to the pending confirm reply as
     /// `SECRET:<base64>` and never decodes, logs, or persists the plaintext. Token-matched
     /// like [`ModalResult`](Self::ModalResult).
-    ModalSecret { secret_b64: String, ns: String },
+    ModalSecret {
+        secret_b64: String,
+        ns: String,
+    },
     /// A prompt's control channel closed (its process exited). Sent by the serve thread on
     /// EOF, AFTER any `RESULT` it read (same thread → in-order), carrying the prompt's token.
     /// The Core resolves the still-pending confirm to `cancel` only if the token still
@@ -123,22 +169,54 @@ pub enum DbusCmd {
     PromptGone(String),
     /// `Overview1.SetState(state, animate)` — `state` pre-validated to 0..=2 on the
     /// bus thread (2 = APP_GRID, drawn by the grid client over the Core's backdrop).
-    OverviewSet { state: u32, animate: bool },
+    OverviewSet {
+        state: u32,
+        animate: bool,
+    },
     /// `Overview1.GridLayout`: where the app grid client's parts go on its
     /// screen. `reply` gets the map once, from the compositor thread.
     GridLayout {
         reply: async_channel::Sender<HashMap<String, i32>>,
     },
-    /// The desktop color-scheme read on the bus thread (portal Settings): `true` =
-    /// prefer-dark. Seeds the overview backdrop theme.
+    /// The desktop color-scheme, read on the bus thread (portal Settings) at the
+    /// start and at every change: `true` = prefer-dark.
     ThemeDetected(bool),
+    /// `Core1.SwitchStyle(dark)`: `reply` hears when the screens are ready for
+    /// the new style (see [`crate::stylefade`]).
+    SwitchStyle {
+        dark: bool,
+        reply: async_channel::Sender<()>,
+    },
+    /// `Core1.FadeLook()`: the same for a new accent color.
+    FadeLook {
+        reply: async_channel::Sender<()>,
+    },
+    /// `Core1.ForceClose()`: let the user click the app to end. `reply` hears
+    /// its name (see [`crate::forceclose`]).
+    ForceClose {
+        reply: async_channel::Sender<String>,
+    },
+    /// What a click on window `id` would do, looked up off the main thread.
+    ForceCloseFound(u32, crate::forceclose::Found),
+    /// These processes have been killed but have not ended. Drop their windows.
+    ForceCloseDrop(Vec<(u32, Arc<std::os::fd::OwnedFd>)>),
     /// `Core1.Screenshot(name)` — capture the scene into the shell's private
     /// screenshot directory (see src/screenshot.rs; the name is a sanitized basename).
     /// A whole screen. `output` names the connector to capture (DP-1, HDMI-A-1);
     /// `None` keeps the old behaviour of choosing for the caller.
+    ///
+    /// `from_shot` (on all three captures) is set when the request came over
+    /// the-shot's own control channel. The picture then leaves the-shot's overlay
+    /// out ([`crate::state::TheCore::is_shot_surface`]). Every other caller gets the
+    /// screen as it is, overlay and all.
+    ///
+    /// `pointer` (on all three) says whether the picture shows the mouse pointer
+    /// (the-shot's "Show pointer"; see [`crate::screenshot::Pointer`]).
     Screenshot {
         name: String,
         output: Option<String>,
+        from_shot: bool,
+        pointer: crate::screenshot::Pointer,
     },
     /// `Core1.ScreenshotArea(x, y, w, h, name)` — the same capture cropped to a
     /// LOGICAL region (the-shot's drag-rectangle).
@@ -148,9 +226,39 @@ pub enum DbusCmd {
         w: i32,
         h: i32,
         name: String,
+        from_shot: bool,
+        pointer: crate::screenshot::Pointer,
     },
     /// `Core1.ScreenshotWindow(id, name)` — cropped to a window's current geometry.
-    ScreenshotWindow { id: u32, name: String },
+    ScreenshotWindow {
+        id: u32,
+        name: String,
+        from_shot: bool,
+        pointer: crate::screenshot::Pointer,
+    },
+    /// the-shot's `REC`: start a screen recording ([`crate::recording`]). `owner`
+    /// names the control connection that asked. The reply is `OK recording` or
+    /// `ERR <reason>`.
+    RecordStart {
+        req: crate::recording::RecordRequest,
+        owner: u64,
+        reply: async_channel::Sender<String>,
+    },
+    /// the-shot's `REC_STOP`: `OK stopped`, or `OK idle` when none ran.
+    RecordStop {
+        reply: async_channel::Sender<String>,
+    },
+    /// the-shot's `REC_STATE`: `OK recording <ms>` or `OK idle`.
+    RecordState {
+        reply: async_channel::Sender<String>,
+    },
+    /// the-shot's `WINDOWS`: `OK windows <id> ...`, the windows on screen, the
+    /// topmost first.
+    WindowStack {
+        reply: async_channel::Sender<String>,
+    },
+    /// A control connection of the-shot closed: stop the recording it started.
+    RecordOwnerGone(u64),
     /// `Windows1.Activate(id, _timestamp)` — focus a window, switching to its
     /// workspace first if needed. (The timestamp is accepted per the spec but unused
     /// until focus-stealing prevention exists.)
@@ -158,10 +266,18 @@ pub enum DbusCmd {
     /// `Windows1.Close(id)` — ask the window to close (xdg close request).
     CloseWindow(u32),
     /// `Windows1.MoveToWorkspace(id, ws)` — relocate a window (`ws` pre-validated).
-    MoveWindow { id: u32, ws: u32 },
+    MoveWindow {
+        id: u32,
+        ws: u32,
+    },
     /// `Windows1.SetState(id, state, value)` — `minimized` / `maximized` /
-    /// `fullscreen` on or off, as if the window had asked for it itself.
-    SetWindowState { id: u32, state: String, value: bool },
+    /// `fullscreen` / `compositor-fullscreen` on or off, as if the window had asked
+    /// for it itself (the last one: as if the user had pressed the shortcut).
+    SetWindowState {
+        id: u32,
+        state: String,
+        value: bool,
+    },
     /// `Outputs1.Apply(config_json)` — reconfigure the outputs (mode / position /
     /// orientation / enabled / mirror / primary). The compositor validates and applies
     /// on its thread; `reply` carries `"ok"` or `"error: <reason>"` back to the
@@ -187,6 +303,26 @@ pub enum DbusCmd {
     /// at every libinput device plus the seat keyboard's repeat info. Sent by
     /// the settings app right after it writes the file.
     ReloadInput,
+    /// `Core1.AllowVoice`: the shipped entries that the owner took off the
+    /// list of places Voice may not use.
+    VoiceAllowed(Vec<String>),
+    /// `Core1.PreviewNightLight(kelvin)`; 0 ends the preview.
+    PreviewNightLight(u32),
+    /// `Core1.ToggleVoice()`.
+    ToggleVoice,
+    /// `Core1.StopVoiceWork()`.
+    StopVoiceWork,
+    /// `Core1.RecordGesture(timeout_ms)`: answer `reply` with the next touchpad
+    /// gesture's shape as JSON, or "" when cancelled or out of time.
+    RecordGesture {
+        reply: async_channel::Sender<String>,
+        timeout: std::time::Duration,
+    },
+    /// `Core1.CancelGestureRecording`.
+    CancelGestureRecording,
+    /// `Core1.InjectGesture`, the dev hatch: a finished gesture of this shape,
+    /// as if the touchpad had made it.
+    InjectGesture(crate::gesture_bind::Shape),
     /// A client asked the shell to exit (`Core1.Quit`). Stops the event loop; the process
     /// then exits with the shutdown code so the supervisor ends the session.
     Quit,
@@ -196,25 +332,44 @@ pub enum DbusCmd {
 /// blocking zbus emit must never run on the calloop thread).
 #[derive(Debug, Clone)]
 pub enum BusSignal {
+    AgentsChanged,
     /// `Workspaces1.ActiveChanged(id)`.
     ActiveChanged(u32),
     /// `Workspaces1.WorkspacesChanged(count)` — the workspace COUNT changed
     /// (dynamic growth/collapse, policy change); re-render pills/pagers.
     WorkspacesChanged(u32),
     /// `Overview1.StateChanged(state, progress)`.
-    OverviewChanged { state: u32, progress: f64 },
+    OverviewChanged {
+        state: u32,
+        progress: f64,
+    },
     /// `Windows1.Changed` — the window list (or any window's metadata) changed.
     WindowsChanged,
     /// `Windows1.FocusChanged(id)` — keyboard focus moved to window `id` (0 = none).
     FocusChanged(u32),
     /// `Outputs1.Changed` — hotplug, mode, layout, or mirror change; re-fetch GetState.
     OutputsChanged,
+    /// `PropertiesChanged` for `Outputs1.FreeAreas`.
+    FreeAreasChanged,
     /// `Workspaces1.LayoutsChanged(json)` — per-workspace mode list changed.
     LayoutsChanged(String),
     /// `PropertiesChanged` for `Core1.BlurActive`.
     BlurActiveChanged,
+    /// `PropertiesChanged` for `Core1.IntroActive`.
+    IntroActiveChanged,
     /// `PropertiesChanged` for `Core1.ScreencastActive`.
     ScreencastActiveChanged,
+    /// `PropertiesChanged` for `Core1.VoiceLooking`.
+    VoiceLookingChanged,
+    /// `PropertiesChanged` for `Core1.Panels`.
+    PanelsChanged,
+    /// `PropertiesChanged` for `Core1.NightLight`.
+    NightLightChanged,
+    /// `PropertiesChanged` for `Core1.Gamepads`.
+    GamepadsChanged,
+    /// `PropertiesChanged` for `Core1.Voice`.
+    VoiceChanged,
+    IdleStatusChanged,
 }
 
 /// The compositor's end of the queue to the bus-emit thread.
@@ -339,13 +494,22 @@ pub struct WinRecord {
     /// The connector the window is on ("DP-1"). Empty for a window on an inactive
     /// workspace, which is not on any screen to be on.
     pub output: String,
-    /// "maximized" / "fullscreen" / "floating" / "tiled", as they apply.
+    /// "maximized" / "fullscreen" / "compositor-fullscreen" / "floating" / "tiled" /
+    /// "snapped", as they apply.
     pub states: Vec<String>,
 }
+
+/// What the bars leave free, by connector: x, y, width and height within the screen.
+pub type FreeAreas = HashMap<String, (i32, i32, i32, i32)>;
 
 /// Lock-free snapshot the compositor keeps current so the bus thread can serve
 /// reads (`GetSnapshot`, `ActiveWorkspace`) without touching compositor state.
 pub struct SharedState {
+    pub(crate) idle_status: std::sync::Mutex<(String, bool, String, bool)>,
+    /// Refuse captures before the control socket or the bus advertises a path.
+    /// The compositor checks again when each request runs.
+    pub(crate) session_locked: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) agents: Arc<crate::agent::Manager>,
     active: AtomicU32,
     /// Overview stage (0 HIDDEN / 1 WINDOW_PICKER / 2 APP_GRID-reserved), for the
     /// `Overview1.State` property read path.
@@ -359,16 +523,31 @@ pub struct SharedState {
     /// The Outputs1 snapshot, pre-serialized JSON (see [`crate::displays::StateSnapshot`]).
     /// Same clone-out contract as `windows`.
     outputs_json: std::sync::Mutex<String>,
-    /// GNOME-style reduced-animations policy (virtual/software GPU) — clients
-    /// (the bar's slide-in, the wallpaper's zoom-settle) read it via the
-    /// `Core1.ReducedAnimations` property and skip their entry animations.
+    /// `Outputs1.FreeAreas`: x, y, width and height within each screen.
+    free_areas: std::sync::Mutex<FreeAreas>,
+    /// GNOME-style reduced-animations policy (virtual/software GPU). Clients
+    /// such as the bar's slide-in read it via the `Core1.ReducedAnimations`
+    /// property and skip their entry animations. The wallpaper's login fade is
+    /// drawn by the compositor (`crate::scene`) and follows the same policy.
     reduced_animations: std::sync::atomic::AtomicBool,
     /// Whether the compositor blurs behind shell surfaces right now, for the
     /// `Core1.BlurActive` property (see [`crate::blur`]).
     blur_active: std::sync::atomic::AtomicBool,
+    /// `Core1.IntroActive` property (see [`crate::intro`]).
+    intro_active: std::sync::atomic::AtomicBool,
     /// Whether a screencast reads the screen right now, for the
     /// `Core1.ScreencastActive` property (see [`crate::screencopy::CastActivity`]).
     screencast_active: std::sync::atomic::AtomicBool,
+    /// `Core1.VoiceLooking`.
+    voice_looking: std::sync::atomic::AtomicBool,
+    /// `Core1.Panels` (see [`crate::panels`]).
+    panels: std::sync::Mutex<Vec<String>>,
+    /// The `Core1.NightLight` state as JSON (see `crate::nightlight`).
+    night_light_json: std::sync::Mutex<String>,
+    /// The `Core1.Gamepads` state as JSON (see `crate::gamepad`).
+    gamepads_json: std::sync::Mutex<String>,
+    /// The `Core1.Voice` state (see `crate::voice`).
+    voice: std::sync::Mutex<&'static str>,
     /// Number of workspaces (ids are positional: 0..count). Dynamic policy
     /// grows/shrinks it; the single writer is the compositor thread.
     workspace_count: AtomicU32,
@@ -393,7 +572,10 @@ pub struct SharedState {
 impl SharedState {
     pub fn new(active: u32, workspace_count: u32) -> Arc<Self> {
         Arc::new(Self {
+            session_locked: Arc::default(),
+            idle_status: Default::default(),
             active: AtomicU32::new(active),
+            agents: crate::agent::Manager::new(),
             input_state_json: std::sync::Mutex::new("{}".to_string()),
             stats_json: std::sync::Mutex::new(crate::perf::PerfStats::new().stats_json()),
             overview: AtomicU32::new(0),
@@ -402,7 +584,14 @@ impl SharedState {
             outputs_json: std::sync::Mutex::new(r#"{"backend":"none","outputs":[]}"#.to_string()),
             reduced_animations: std::sync::atomic::AtomicBool::new(false),
             blur_active: std::sync::atomic::AtomicBool::new(false),
+            intro_active: std::sync::atomic::AtomicBool::new(false),
             screencast_active: std::sync::atomic::AtomicBool::new(false),
+            voice_looking: std::sync::atomic::AtomicBool::new(false),
+            panels: std::sync::Mutex::new(Vec::new()),
+            free_areas: std::sync::Mutex::default(),
+            night_light_json: std::sync::Mutex::new("{}".to_string()),
+            gamepads_json: std::sync::Mutex::new(r#"{"pads":[]}"#.to_string()),
+            voice: std::sync::Mutex::new("unavailable"),
             workspace_count: AtomicU32::new(workspace_count),
             workspace_policy_json: std::sync::Mutex::new(r#"{"policy":"dynamic"}"#.into()),
             layouts: std::sync::Mutex::new(Vec::new()),
@@ -523,20 +712,102 @@ impl SharedState {
 
     /// Compositor (single writer): store whether blur is on.
     pub fn set_blur_active(&self, on: bool) {
-        self.blur_active.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.blur_active
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn blur_active(&self) -> bool {
         self.blur_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Compositor (single writer): store whether the session intro covers the screens.
+    pub fn set_intro_active(&self, on: bool) {
+        self.intro_active
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn intro_active(&self) -> bool {
+        self.intro_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Compositor (single writer): store whether a screencast runs.
     pub fn set_screencast_active(&self, on: bool) {
-        self.screencast_active.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.screencast_active
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn screencast_active(&self) -> bool {
-        self.screencast_active.load(std::sync::atomic::Ordering::Relaxed)
+        self.screencast_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Compositor (single writer): store whether Voice looks at or uses a
+    /// real screen. True if that changed it.
+    pub fn set_voice_looking(&self, on: bool) -> bool {
+        self.voice_looking
+            .swap(on, std::sync::atomic::Ordering::Relaxed)
+            != on
+    }
+
+    pub fn voice_looking(&self) -> bool {
+        self.voice_looking
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Compositor (single writer): store the free areas. Returns whether they changed.
+    pub fn set_free_areas(&self, next: FreeAreas) -> bool {
+        let mut areas = self.free_areas.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *areas != next;
+        *areas = next;
+        changed
+    }
+
+    /// Compositor (single writer): store the open panels. Returns whether they changed.
+    pub fn set_panels(&self, open: Vec<String>) -> bool {
+        let mut panels = self.panels.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *panels != open;
+        *panels = open;
+        changed
+    }
+
+    pub fn panels(&self) -> Vec<String> {
+        self.panels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_night_light_json(&self, json: String) {
+        *self
+            .night_light_json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = json;
+    }
+
+    pub fn set_voice(&self, state: &'static str) {
+        *self.voice.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    pub fn voice(&self) -> &'static str {
+        *self.voice.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn night_light_json(&self) -> String {
+        self.night_light_json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_gamepads_json(&self, json: String) {
+        *self.gamepads_json.lock().unwrap_or_else(|e| e.into_inner()) = json;
+    }
+
+    pub fn gamepads_json(&self) -> String {
+        self.gamepads_json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_outputs(&self, next: String) -> bool {
@@ -551,6 +822,18 @@ impl SharedState {
             }
             Err(_) => true,
         }
+    }
+
+    /// Both lists are sorted by window id. A title or size change does not
+    /// replace the app that a voice command would bring forward.
+    pub(crate) fn same_window_ids(&self, next: &[WinRecord]) -> bool {
+        self.windows.lock().is_ok_and(|cur| {
+            cur.len() == next.len()
+                && cur
+                    .iter()
+                    .zip(next)
+                    .all(|(a, b)| a.id == b.id && a.app_id == b.app_id)
+        })
     }
 
     /// Compositor (single writer): store the fresh snapshot + focused id, returning
@@ -586,9 +869,20 @@ fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
 /// This is the M0 stand-in for the Registry1 capability handshake
 /// (shell-bus-api.md §5): instead of recorded per-component grants, the caller
 /// is verified by process identity on every call.
-async fn authorize_component(
+pub(crate) async fn authorize_component(
     header: &zbus::message::Header<'_>,
     conn: &zbus::Connection,
+) -> zbus::fdo::Result<u32> {
+    authorize_component_as(header, conn, None).await
+}
+
+/// [`authorize_component`] narrowed to one component: with `only` set (a script
+/// path relative to the shell root, such as [`crate::authz::SETTINGS_SCRIPT`]),
+/// the other shell components are refused too.
+async fn authorize_component_as(
+    header: &zbus::message::Header<'_>,
+    conn: &zbus::Connection,
+    only: Option<&str>,
 ) -> zbus::fdo::Result<u32> {
     let sender = header
         .sender()
@@ -603,7 +897,7 @@ async fn authorize_component(
     {
         if let Some(pidfd) = creds.process_fd() {
             use std::os::fd::AsFd;
-            return match crate::authz::pidfd_allowed(pidfd.as_fd(), creds.process_id()) {
+            return match crate::authz::pidfd_allowed_as(pidfd.as_fd(), creds.process_id(), only) {
                 Some(pid) => Ok(pid),
                 None => {
                     tracing::warn!(%sender, pid = ?creds.process_id(), "shell bus: privileged call refused, not a shell component");
@@ -618,7 +912,7 @@ async fn authorize_component(
         .get_connection_unix_process_id(sender.to_owned().into())
         .await
         .map_err(to_fdo)?;
-    if crate::authz::pid_allowed(pid) {
+    if crate::authz::pid_allowed_as(pid, only) {
         Ok(pid)
     } else {
         tracing::warn!(%sender, pid, "shell bus: privileged call refused — not a shell component");
@@ -639,6 +933,16 @@ struct Core1 {
 
 #[zbus::interface(name = "org.theshell.Core1")]
 impl Core1 {
+    /// Visible app, automatic suspend support, blocker, lock or blank active.
+    #[zbus(property)]
+    fn idle_status(&self) -> (String, bool, String, bool) {
+        self.shared
+            .idle_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Returns `a{sv}` with at least `{ active_workspace: u, workspaces: au }`.
     /// `ReducedAnimations` — true on virtual/software GPUs: shell components
     /// should skip entry animations (the compositor already jumps its own).
@@ -658,12 +962,183 @@ impl Core1 {
         self.shared.blur_active()
     }
 
-    /// `ScreencastActive` is true while the screencast portal reads the screen
-    /// through wlr-screencopy, and for about two seconds after it stops. The bar
-    /// shows a recording indicator while it is true.
+    /// `IntroActive` is true while the session intro covers the screens. It
+    /// turns false once, when the intro ends, and is false from the start when
+    /// `shell.intro.timing` is "none" or animations are reduced. The bars wait
+    /// for it before they slide in.
+    #[zbus(property)]
+    fn intro_active(&self) -> bool {
+        self.shared.intro_active()
+    }
+
+    /// `ScreencastActive` is true while the screencast portal reads the screen:
+    /// while an ext-image-copy-capture session runs, and while it uses
+    /// wlr-screencopy plus about two seconds after that stops. The bar shows a
+    /// recording indicator while it is true.
     #[zbus(property)]
     fn screencast_active(&self) -> bool {
         self.shared.screencast_active()
+    }
+
+    /// `VoiceLooking` is true while a Voice task looks at or uses a real
+    /// screen. Every bar shows a recording sign then.
+    #[zbus(property)]
+    fn voice_looking(&self) -> bool {
+        self.shared.voice_looking()
+    }
+
+    /// `Panels` names the desktop's own panels that are open: `launcher`, `magic`
+    /// (Magic Cursor), `screenshot`, `edit-bars` and `bar-menu` (quick settings
+    /// or any other menu of a bar).
+    #[zbus(property)]
+    fn panels(&self) -> Vec<String> {
+        self.shared.panels()
+    }
+
+    /// `NightLight` is the night light state as JSON: the settings from
+    /// `nightLight` in config.json (`enabled`, `temperature`, `schedule`,
+    /// `from`, `to`), whether the screens are warm now (`warm`), the local
+    /// time that changes next (`nextChange`), today's `sunrise` and `sunset`
+    /// for the time zone (`polar` is "day" or "night" when the sun does not
+    /// rise or set), the `zone`, whether it has coordinates (`located`),
+    /// whether the sunset schedule used the manual times for lack of them
+    /// (`usingManualTimes`), and whether any screen takes a gamma ramp
+    /// (`supported`, null in a nested session or before a screen is up).
+    #[zbus(property)]
+    fn night_light(&self) -> String {
+        self.shared.night_light_json()
+    }
+
+    /// `Gamepads` is the connected game controllers as JSON: `pads`, each with
+    /// its `name`, its `kind` ("steam", "deck", "steam-2015", "xbox",
+    /// "playstation", "nintendo" or "other"), its `status` ("off", "checking",
+    /// "ready", "taken" or "failed"), the apps that have it open (`by`),
+    /// whether it acts as a mouse by itself now (`mouseMode`), and the sysfs
+    /// directory that may hold its battery (`hid`).
+    #[zbus(property)]
+    fn gamepads(&self) -> String {
+        self.shared.gamepads_json()
+    }
+
+    /// `PreviewNightLight(u kelvin)`: show `kelvin` on every screen now, with
+    /// no fade, for the warmth slider in Settings and quick settings. 0 ends
+    /// the preview and goes back to what the schedule says. A preview ends by
+    /// itself four seconds after its last call.
+    ///
+    /// PRIVILEGED: shell components only. Any other peer could tint the
+    /// screen.
+    async fn preview_night_light(
+        &self,
+        kelvin: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx
+            .send(DbusCmd::PreviewNightLight(kelvin))
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `SwitchStyle(b dark)`: get ready for the dark or the light style. Returns
+    /// when every screen holds a copy of what it shows, within a tenth of a
+    /// second. Write `org.gnome.desktop.interface color-scheme` right after:
+    /// everything repaints below the copies, and they fade out
+    /// (`the-theme/style-switch.js` does both).
+    ///
+    /// PRIVILEGED: shell components only. Any other peer could keep an old
+    /// picture over the screen.
+    async fn switch_style(
+        &self,
+        dark: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        let (reply, ready) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::SwitchStyle { dark, reply })
+            .map_err(to_fdo)?;
+        // A locked session drops the command, and with it the sender.
+        let _ = ready.recv().await;
+        Ok(())
+    }
+
+    /// `FadeLook()`: get ready for a new accent color. Returns as `SwitchStyle`
+    /// does. Write `shell.accent` to config.json right after
+    /// (`changeLook` in `the-theme/style-switch.js` does both).
+    ///
+    /// PRIVILEGED: shell components only, like `SwitchStyle`.
+    async fn fade_look(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        let (reply, ready) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::FadeLook { reply })
+            .map_err(to_fdo)?;
+        // A locked session drops the command, and with it the sender.
+        let _ = ready.recv().await;
+        Ok(())
+    }
+
+    /// `ForceClose() -> name`: the user clicks a window and its app ends at once.
+    /// Returns the app's name, or nothing if the user cancelled or the app could
+    /// not be closed. The caller never chooses the app.
+    ///
+    /// PRIVILEGED: shell components only. It takes the pointer.
+    async fn force_close(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component(&header, conn).await?;
+        let (reply, name) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::ForceClose { reply })
+            .map_err(to_fdo)?;
+        // Cancelling drops the sender.
+        Ok(name.recv().await.unwrap_or_default())
+    }
+
+    /// `Voice` says whether a conversation keeps the microphone on: "off",
+    /// "on", "muted", or "unavailable" while Voice is turned off. It never
+    /// says what was heard.
+    #[zbus(property)]
+    fn voice(&self) -> &str {
+        self.shared.voice()
+    }
+
+    /// `ToggleVoice()`: start a conversation with Voice or end it, for the
+    /// quick settings. The Core asks for consent itself, and the microphone
+    /// opens only once its label is on every screen.
+    ///
+    /// PRIVILEGED: shell components only. Any other peer could turn the
+    /// microphone on.
+    /// `StopVoiceWork()`: end all of Voice's work on the screens, as Escape
+    /// twice does. The bar's recording sign calls it.
+    ///
+    /// PRIVILEGED: shell components only.
+    async fn stop_voice_work(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx.send(DbusCmd::StopVoiceWork).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    async fn toggle_voice(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx.send(DbusCmd::ToggleVoice).map_err(to_fdo)?;
+        Ok(())
     }
 
     async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
@@ -715,6 +1190,139 @@ impl Core1 {
         Ok(())
     }
 
+    /// `VoiceAllowed() -> as`: the shipped entries that the owner took off the
+    /// list of places Voice may not use.
+    async fn voice_allowed(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<Vec<String>> {
+        authorize_component(&header, conn).await?;
+        Ok(crate::live::sites::taken_off())
+    }
+
+    /// `AllowVoice(s entry, b allow) -> b`: take a shipped entry off the list
+    /// of places Voice may not use, or put it back. Taking it off needs a yes
+    /// to a question that Core writes itself, so neither Voice nor the caller
+    /// can do it alone. False if the user said no.
+    ///
+    /// PRIVILEGED: shell components only.
+    async fn allow_voice(
+        &self,
+        entry: &str,
+        allow: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<bool> {
+        authorize_component(&header, conn).await?;
+        let group = crate::live::sites::removable(entry)
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("This entry stays on the list.".into()))?;
+        if allow {
+            let (reply, rx) = async_channel::bounded(1);
+            let name = match entry.strip_prefix('*') {
+                Some(end) => format!("names that end in \"{end}\""),
+                None => format!("\"{entry}\""),
+            };
+            self.cmd_tx
+                .send(DbusCmd::Confirm {
+                    title: "Open this to Voice?".into(),
+                    body: format!("This takes {name} off the list \"{group}\". Voice can then see it after it asks you once per login. If it may use your apps, it can also click and type there."),
+                    reply,
+                    mode: PromptMode::Confirm,
+                })
+                .map_err(to_fdo)?;
+            if rx.recv().await.ok().as_deref() != Some("confirm") {
+                return Ok(false);
+            }
+        }
+        let list = crate::live::sites::take_off(entry, allow).map_err(to_fdo)?;
+        self.cmd_tx
+            .send(DbusCmd::VoiceAllowed(list))
+            .map_err(to_fdo)?;
+        Ok(true)
+    }
+
+    /// `RecordGesture(u timeout_ms) -> s`: wait for the next touchpad gesture
+    /// and return its shape as JSON (`{"type":"pinch","fingers":5,
+    /// "direction":"in"}`, no direction for a hold), or "" when the wait was
+    /// cancelled, replaced by a newer call, or ran out of time. The timeout is
+    /// capped at 30 s. While it waits, every gesture goes to the recording and
+    /// none to apps, the shell or the custom bindings. A gesture too small to
+    /// read (a swipe that barely moved, a tap) keeps it waiting.
+    ///
+    /// PRIVILEGED: the Settings app only. A caller learns nothing secret, but
+    /// it could keep the user's gestures from working.
+    async fn record_gesture(
+        &self,
+        timeout_ms: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<String> {
+        authorize_component_as(&header, conn, Some(crate::authz::SETTINGS_SCRIPT)).await?;
+        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::RecordGesture { reply, timeout })
+            .map_err(to_fdo)?;
+        // The Core answers exactly once; a dropped sender means it went away.
+        Ok(rx.recv().await.unwrap_or_default())
+    }
+
+    /// `CancelGestureRecording()`: end a `RecordGesture` wait, which returns "".
+    /// PRIVILEGED: the Settings app only.
+    async fn cancel_gesture_recording(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component_as(&header, conn, Some(crate::authz::SETTINGS_SCRIPT)).await?;
+        self.cmd_tx
+            .send(DbusCmd::CancelGestureRecording)
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `InjectGesture(s shape)`: act as if the touchpad had made a gesture of
+    /// this shape (`{"type":"pinch","fingers":5,"direction":"in"}`): it answers
+    /// a waiting `RecordGesture`, or runs the custom binding for it. A dev and
+    /// test hatch for sessions without a touchpad (the nested one), OFF unless
+    /// the Core runs with `THESHELL_DEV_GESTURES=1`; also privileged.
+    async fn inject_gesture(
+        &self,
+        shape: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        if !dev_hatch("THESHELL_DEV_GESTURES") {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "InjectGesture is a dev hatch; set THESHELL_DEV_GESTURES=1".into(),
+            ));
+        }
+        authorize_component(&header, conn).await?;
+        if shape.len() > 256 {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "InjectGesture takes a short JSON object".into(),
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(shape)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let shape = crate::gesture_bind::parse_shape(&value)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.into()))?;
+        self.cmd_tx
+            .send(DbusCmd::InjectGesture(shape))
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
+    async fn lock(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        self.cmd_tx.send(DbusCmd::Lock).map_err(to_fdo)
+    }
+
     /// Ask the shell to exit cleanly (M0: quits the compositor, which ends the session;
     /// real power management is later). Marshals to the compositor thread and returns —
     /// never stops the loop from the zbus thread. PRIVILEGED: shell components only
@@ -726,6 +1334,96 @@ impl Core1 {
     ) -> zbus::fdo::Result<()> {
         authorize_component(&header, conn).await?;
         self.cmd_tx.send(DbusCmd::Quit).map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `RunFile(s path, as env)`: run the file at `path` as a program, on the
+    /// Core's display and into app.slice like the overview's launches. The dock
+    /// and the launcher call this for a pinned program or an AppImage, because
+    /// every way they could spawn it themselves (setsid, systemd-run, GLib) runs
+    /// a file the kernel refuses with /bin/sh. The Core checks the file and runs
+    /// it through execv (`crate::runfile`), off the compositor thread. `env`
+    /// may carry `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`; anything else
+    /// in it is dropped. Returns the started process's pid once it is spawned,
+    /// or 0 when the Core refused the file (it logs why and notifies the user).
+    /// The placeholder window hands the pid to `ReplaceWhenMapped`.
+    /// PRIVILEGED: shell components only, so an app can't use the shell to
+    /// start programs outside its own sandbox.
+    async fn run_file(
+        &self,
+        path: &str,
+        env: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<u32> {
+        authorize_component(&header, conn).await?;
+        if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "RunFile takes an absolute path".into(),
+            ));
+        }
+        let env = crate::runfile::allowed_run_env(&env);
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::RunFile {
+                path: path.into(),
+                env,
+                reply,
+            })
+            .map_err(to_fdo)?;
+        // The check and the spawn run on a launch thread, never on the
+        // compositor's; a sender dropped without an answer means nothing ran.
+        Ok(rx.recv().await.unwrap_or(0))
+    }
+
+    /// `LaunchFailed(s failure)`: an app the shell started failed within a minute.
+    /// `failure` is JSON, the fields of [`crate::launchfail::Failure`]. The Core
+    /// tells the user, unless the app had shown a window. PRIVILEGED: shell
+    /// components only, because "Try again" runs the command in it.
+    async fn launch_failed(
+        &self,
+        failure: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        let failure = (failure.len() <= 256 * 1024)
+            .then(|| serde_json::from_str(failure).ok())
+            .flatten()
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("not a failed launch".into()))?;
+        self.cmd_tx
+            .send(DbusCmd::LaunchFailed(Box::new(failure)))
+            .map_err(to_fdo)?;
+        Ok(())
+    }
+
+    /// `NoteLaunch(u pid, s output)`: the shell started process `pid` from screen
+    /// `output`, a connector name. For a few seconds that process's windows, and
+    /// those of its descendants, open on that screen instead of the one under
+    /// the pointer. The launcher and the app grid pass their own screen, so an
+    /// app started by keyboard opens where it was typed. An empty or unknown
+    /// `output` means the screen under the pointer when the call arrives: a bar
+    /// or dock click. PRIVILEGED: shell components only, so an app cannot steer
+    /// another process's windows.
+    async fn note_launch(
+        &self,
+        pid: u32,
+        output: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component(&header, conn).await?;
+        if pid == 0 || output.len() > 64 || output.chars().any(char::is_control) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "NoteLaunch takes a pid and a connector name".into(),
+            ));
+        }
+        self.cmd_tx
+            .send(DbusCmd::NoteLaunch {
+                pid,
+                output: output.to_string(),
+            })
+            .map_err(to_fdo)?;
         Ok(())
     }
 
@@ -768,7 +1466,7 @@ impl Core1 {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<String> {
-        if std::env::var_os("THESHELL_DEV_BUS_CONFIRM").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_CONFIRM") {
             authorize_component(&header, conn).await?;
         }
         // Bounded(1): the Core sends exactly one decision. Awaiting recv() parks this bus
@@ -798,11 +1496,16 @@ impl Core1 {
     /// failed render/encode/write the file simply never appears and the reason is in
     /// the Core's log — poll for the file with a timeout.
     async fn screenshot(&self, name: &str) -> zbus::fdo::Result<String> {
+        if self.shared.session_locked.load(Ordering::Acquire) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "The session is locked.".into(),
+            ));
+        }
         // The session-bus screenshot methods are a DEV/verification escape hatch,
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -821,6 +1524,8 @@ impl Core1 {
             .send(DbusCmd::Screenshot {
                 name: name.to_string(),
                 output: None,
+                from_shot: false,
+                pointer: crate::screenshot::Pointer::Off,
             })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
@@ -839,11 +1544,16 @@ impl Core1 {
         h: i32,
         name: &str,
     ) -> zbus::fdo::Result<String> {
+        if self.shared.session_locked.load(Ordering::Acquire) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "The session is locked.".into(),
+            ));
+        }
         // The session-bus screenshot methods are a DEV/verification escape hatch,
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -870,6 +1580,8 @@ impl Core1 {
                 w,
                 h,
                 name: name.to_string(),
+                from_shot: false,
+                pointer: crate::screenshot::Pointer::Off,
             })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
@@ -878,11 +1590,16 @@ impl Core1 {
     /// `ScreenshotWindow(u id, s name) → s path` — cropped to the window's current
     /// geometry (Windows1 ids). Same contract as Screenshot otherwise.
     async fn screenshot_window(&self, id: u32, name: &str) -> zbus::fdo::Result<String> {
+        if self.shared.session_locked.load(Ordering::Acquire) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "The session is locked.".into(),
+            ));
+        }
         // The session-bus screenshot methods are a DEV/verification escape hatch,
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -901,6 +1618,8 @@ impl Core1 {
             .send(DbusCmd::ScreenshotWindow {
                 id,
                 name: name.to_string(),
+                from_shot: false,
+                pointer: crate::screenshot::Pointer::Off,
             })
             .map_err(to_fdo)?;
         Ok(path.display().to_string())
@@ -1112,8 +1831,10 @@ impl Overview1 {
     /// icons start), `left`, `right`, `bottom` (bars to keep clear of), `width`,
     /// `height`, `cards` (how many workspace cards the row has) with `cardX<i>`,
     /// `cardY<i>`, `cardW<i>`, `cardH<i>` for each (what a click or a dropped app
-    /// lands on), and `animMs` (how long a stage change takes, so the client
-    /// stays mapped through its fade-out). PRIVILEGED: shell components only.
+    /// lands on), `animMs` (how long a stage change takes, so the client
+    /// stays mapped through its fade-out), and `dark` (1 when the overview is
+    /// drawn dark, 0 when light, so the client's search field matches the
+    /// picker's). PRIVILEGED: shell components only.
     async fn grid_layout(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -1121,7 +1842,9 @@ impl Overview1 {
     ) -> zbus::fdo::Result<HashMap<String, i32>> {
         authorize_component(&header, conn).await?;
         let (reply, rx) = async_channel::bounded(1);
-        self.cmd_tx.send(DbusCmd::GridLayout { reply }).map_err(to_fdo)?;
+        self.cmd_tx
+            .send(DbusCmd::GridLayout { reply })
+            .map_err(to_fdo)?;
         rx.recv()
             .await
             .map_err(|_| zbus::fdo::Error::Failed("compositor unavailable".into()))
@@ -1190,10 +1913,7 @@ impl Windows1 {
                 );
                 // The client's pid (0 = unknown): the dock resolves a relaunch
                 // command from it for apps with no .desktop entry.
-                m.insert(
-                    "pid".into(),
-                    OwnedValue::try_from(Value::from(w.pid)).ok()?,
-                );
+                m.insert("pid".into(), OwnedValue::try_from(Value::from(w.pid)).ok()?);
                 Some(m)
             })
             .collect()
@@ -1238,7 +1958,9 @@ impl Windows1 {
     ) -> zbus::fdo::Result<()> {
         let caller_pid = authorize_component(&header, conn).await?;
         if token.len() > 256 || app_id.len() > 256 {
-            return Err(zbus::fdo::Error::InvalidArgs("token or app id too long".into()));
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "token or app id too long".into(),
+            ));
         }
         self.cmd_tx
             .send(DbusCmd::ReplaceWhenMapped {
@@ -1288,7 +2010,12 @@ impl Windows1 {
 
     /// `SetState(u id, s state, b value)` — `minimized`, `maximized` or
     /// `fullscreen`, on or off, applied as if the window had asked for it itself
-    /// (so the same layout rules apply). Any other state name is refused.
+    /// (so the same layout rules apply). `compositor-fullscreen` is the
+    /// compositor's own full screen (`crate::compositor_fullscreen`): the window
+    /// fills its screen but the app is not told. `fullscreen` off ends either
+    /// kind. `snapped-left` and `snapped-right` on snap the window to that half of
+    /// its screen, as the snap shortcuts do; off does nothing. Any other state
+    /// name is refused.
     /// PRIVILEGED: shell components only.
     async fn set_state(
         &self,
@@ -1300,9 +2027,17 @@ impl Windows1 {
     ) -> zbus::fdo::Result<()> {
         // The state names are public; checking them first costs an unauthorised
         // caller nothing and lets the contract test cover both answers.
-        if !matches!(state, "minimized" | "maximized" | "fullscreen") {
+        if !matches!(
+            state,
+            "minimized"
+                | "maximized"
+                | "fullscreen"
+                | "compositor-fullscreen"
+                | "snapped-left"
+                | "snapped-right"
+        ) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "unknown window state {state:?}; one of minimized|maximized|fullscreen"
+                "unknown window state {state:?}; one of minimized|maximized|fullscreen|compositor-fullscreen|snapped-left|snapped-right"
             )));
         }
         authorize_component(&header, conn).await?;
@@ -1347,6 +2082,17 @@ impl Outputs1 {
     /// snapshot, not gated.
     async fn get_state(&self) -> String {
         self.shared.outputs_snapshot()
+    }
+
+    /// `FreeAreas`: what the bars leave free of each screen that is on, by
+    /// connector. Changes announce themselves with `PropertiesChanged`. Not gated.
+    #[zbus(property)]
+    fn free_areas(&self) -> FreeAreas {
+        self.shared
+            .free_areas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// `Apply(s config_json) → s` — reconfigure outputs. The payload is
@@ -1451,38 +2197,62 @@ pub fn spawn_named(
     cmd_tx: Sender<DbusCmd>,
 ) -> mpsc::Receiver<zbus::Result<Connection>> {
     let (conn_tx, conn_rx) = mpsc::channel();
+    let _ = shared.agents.commands.set(cmd_tx.clone());
+    // Only the owner of the Core bus name may retire previous runs.
+    let agents = (name == BUS_NAME).then(|| shared.agents.clone());
+    let (ready, agent_ready) = async_channel::bounded(1);
 
     std::thread::Builder::new()
         .name("the-core-shellbus".into())
-        .spawn(move || match build(name.clone(), shared, cmd_tx.clone()) {
-            Ok(conn) => {
-                // Hand a clone to the compositor for signal emission, then keep
-                // the original alive forever.
-                if conn_tx.send(Ok(conn.clone())).is_err() {
-                    tracing::warn!("shell bus: nobody is listening for the connection");
+        .spawn(
+            move || match build(name.clone(), shared, cmd_tx.clone(), agent_ready) {
+                Ok(conn) => {
+                    // Hand a clone to the compositor for signal emission, then keep
+                    // the original alive forever.
+                    if conn_tx.send(Ok(conn.clone())).is_err() {
+                        tracing::warn!("shell bus: nobody is listening for the connection");
+                    }
+                    if let Err(e) = emit_ready(&conn) {
+                        tracing::warn!(error = %e, "shell bus: failed to emit Ready");
+                    }
+                    // A portal that never replies must not delay the first agent sweep.
+                    let portal = conn.inner().clone();
+                    conn.inner()
+                        .executor()
+                        .spawn(
+                            async move {
+                                // Listen first, so that no change falls between.
+                                let changes = style_changes(&portal).await.ok();
+                                follow_style(
+                                    changes,
+                                    || detect_dark_theme(&portal),
+                                    |dark| cmd_tx.send(DbusCmd::ThemeDetected(dark)).is_ok(),
+                                )
+                                .await
+                            },
+                            "follow the dark style",
+                        )
+                        .detach();
+                    tracing::info!(%name, "shell bus: serving");
+                    if let Some(manager) = agents {
+                        if manager.wait_for_enable() {
+                            crate::agent::cleanup_leftovers(&manager);
+                        }
+                        ready.close();
+                    }
+                    // Park in a loop: thread::park() may wake spuriously, and we must
+                    // keep `conn` alive for the life of the process (dropping it tears
+                    // the service down).
+                    loop {
+                        std::thread::park();
+                    }
                 }
-                if let Err(e) = emit_ready(&conn) {
-                    tracing::warn!(error = %e, "shell bus: failed to emit Ready");
+                Err(e) => {
+                    tracing::error!(%name, error = %e, "shell bus: failed to start");
+                    let _ = conn_tx.send(Err(e));
                 }
-                // One blocking portal round-trip for the desktop color-scheme (the
-                // overview backdrop theme) — HERE on the bus thread, never calloop.
-                // No portal / no preference → the compositor keeps its dark default.
-                if let Some(dark) = detect_dark_theme(&conn) {
-                    let _ = cmd_tx.send(DbusCmd::ThemeDetected(dark));
-                }
-                tracing::info!(%name, "shell bus: serving");
-                // Park in a loop: thread::park() may wake spuriously, and we must
-                // keep `conn` alive for the life of the process (dropping it tears
-                // the service down).
-                loop {
-                    std::thread::park();
-                }
-            }
-            Err(e) => {
-                tracing::error!(%name, error = %e, "shell bus: failed to start");
-                let _ = conn_tx.send(Err(e));
-            }
-        })
+            },
+        )
         .expect("failed to spawn the shell-bus thread");
 
     conn_rx
@@ -1492,8 +2262,23 @@ fn build(
     name: String,
     shared: Arc<SharedState>,
     cmd_tx: Sender<DbusCmd>,
+    agent_ready: async_channel::Receiver<()>,
 ) -> zbus::Result<Connection> {
-    zbus::blocking::connection::Builder::session()?
+    let mut builder = zbus::blocking::connection::Builder::session()?;
+    if name == BUS_NAME {
+        builder = builder.serve_at(
+            crate::agent::PATH,
+            crate::agent::Service(shared.agents.clone(), agent_ready),
+        )?;
+    }
+    builder
+        // zbus asks for names with AllowReplacement and ReplaceExisting unless told
+        // otherwise. Any other process asking for the same name then took it over,
+        // and the name was gone for good once that process exited: the bar, Settings
+        // and the screenshot tool lost the compositor until the next login. A second
+        // compositor on the same bus now fails to start its bus instead.
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .name(name)?
         .serve_at(
             CORE_PATH,
@@ -1572,9 +2357,9 @@ impl Diagnostics1 {
 
 /// Read the desktop color-scheme via the settings portal (works on the session bus the
 /// Core already holds; the read is one round-trip). `Some(true)` = prefer-dark,
-/// `Some(false)` = prefer-light, `None` = no portal / no preference — caller keeps its
-/// default. Runs on the BUS thread (blocking call), never the compositor.
-pub fn detect_dark_theme(conn: &Connection) -> Option<bool> {
+/// `Some(false)` = light or no preference, which the rest of the shell shows as
+/// light too, `None` = no portal. Runs on the zbus executor.
+pub async fn detect_dark_theme(conn: &zbus::Connection) -> Option<bool> {
     let reply = conn
         .call_method(
             Some("org.freedesktop.portal.Desktop"),
@@ -1583,111 +2368,225 @@ pub fn detect_dark_theme(conn: &Connection) -> Option<bool> {
             "Read",
             &("org.freedesktop.appearance", "color-scheme"),
         )
+        .await
         .ok()?;
     // `Read` returns `v`; the appearance value nests as variant(variant(u32)).
     let body = reply.body();
     let value: zbus::zvariant::Value = body.deserialize().ok()?;
-    fn unwrap_u32(v: &zbus::zvariant::Value) -> Option<u32> {
-        match v {
-            zbus::zvariant::Value::U32(n) => Some(*n),
-            zbus::zvariant::Value::Value(inner) => unwrap_u32(inner),
-            _ => None,
-        }
+    style_number(&value)
+}
+
+/// The portal's number: 0 no preference, 1 dark, 2 light.
+fn style_number(v: &zbus::zvariant::Value) -> Option<bool> {
+    match v {
+        zbus::zvariant::Value::U32(n) => Some(*n == 1),
+        zbus::zvariant::Value::Value(inner) => style_number(inner),
+        _ => None,
     }
-    match unwrap_u32(&value) {
-        Some(1) => Some(true),  // prefer dark
-        Some(2) => Some(false), // prefer light
-        _ => None,              // 0 = no preference (or unexpected shape)
+}
+
+/// The portal's news about the appearance settings.
+async fn style_changes(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.portal.Desktop")?
+        .path("/org/freedesktop/portal/desktop")?
+        .interface("org.freedesktop.portal.Settings")?
+        .member("SettingChanged")?
+        .arg(0, "org.freedesktop.appearance")?
+        .arg(1, "color-scheme")?
+        .build();
+    zbus::MessageStream::for_match_rule(rule, conn, Some(8)).await
+}
+
+/// Whether the Core was started with the development switch `name` set to 1.
+pub(crate) fn dev_hatch(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// Ask for the style now and again after each change, and pass each answer to
+/// `tell` until that returns false. Any program can send the change signal, so
+/// only the portal's answer counts. The signals are taken off the queue while a
+/// question is open: zbus stops reading the whole connection once a queue is
+/// full, so a burst of them would keep the answer away, and every other reply.
+async fn follow_style<S, F>(
+    mut changes: Option<S>,
+    mut ask: impl FnMut() -> F,
+    tell: impl Fn(bool) -> bool,
+) where
+    S: futures_lite::Stream + Unpin,
+    F: std::future::Future<Output = Option<bool>>,
+{
+    use std::task::Poll;
+    loop {
+        let mut again = false;
+        let answer = {
+            let mut question = std::pin::pin!(ask());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(answer) = question.as_mut().poll(cx) {
+                    return Poll::Ready(answer);
+                }
+                while let Some(stream) = changes.as_mut() {
+                    match stream.poll_next(cx) {
+                        Poll::Ready(Some(_)) => again = true,
+                        Poll::Ready(None) => changes = None,
+                        Poll::Pending => break,
+                    }
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        if answer.is_some_and(|dark| !tell(dark)) {
+            return;
+        }
+        if again {
+            continue;
+        }
+        let Some(stream) = changes.as_mut() else {
+            return;
+        };
+        if stream.next().await.is_none() {
+            return;
+        }
     }
 }
 
 /// Emit `org.theshell.Core1.Ready` from outside a handler.
-pub fn emit_ready(conn: &Connection) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
+fn emit_ready(conn: &Connection) -> zbus::Result<()> {
+    let iface = conn.object_server().interface::<_, Core1>(CORE_PATH)?;
     zbus::block_on(Core1::ready(iface.signal_emitter()))
 }
 
-/// Emit `PropertiesChanged` for `org.theshell.Core1.BlurActive` (bus-emit thread only).
-pub fn emit_blur_active_changed(conn: &Connection) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
-    zbus::block_on(async {
-        let core = iface.get();
-        core.blur_active_changed(iface.signal_emitter()).await
-    })
-}
-
-/// Emit `PropertiesChanged` for `org.theshell.Core1.ScreencastActive` (bus-emit thread only).
-pub fn emit_screencast_active_changed(conn: &Connection) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Core1>(CORE_PATH)?;
-    zbus::block_on(async {
-        let core = iface.get();
-        core.screencast_active_changed(iface.signal_emitter()).await
-    })
-}
-
-/// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler.
+/// Emit `sig` on `conn`.
 ///
 /// `zbus::block_on` blocks the calling thread until the send completes, so this is
 /// driven from the dedicated `the-core-bus-emit` thread (see
 /// [`TheCore::init_shell_bus`](crate::state)), NEVER the compositor thread — a wedged
 /// bus must not stall the calloop loop.
+pub(crate) fn emit_signal(conn: &Connection, sig: &BusSignal) -> zbus::Result<()> {
+    let server = conn.object_server();
+    macro_rules! core_prop {
+        ($method:ident) => {{
+            let iface = server.interface::<_, Core1>(CORE_PATH)?;
+            zbus::block_on(async { iface.get().$method(iface.signal_emitter()).await })
+        }};
+    }
+    match sig {
+        BusSignal::ActiveChanged(id) => {
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+            zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), *id))
+        }
+        BusSignal::WorkspacesChanged(count) => {
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+            zbus::block_on(Workspaces1::workspaces_changed(
+                iface.signal_emitter(),
+                *count,
+            ))
+        }
+        BusSignal::LayoutsChanged(layouts) => {
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
+            zbus::block_on(Workspaces1::layouts_changed(
+                iface.signal_emitter(),
+                layouts,
+            ))
+        }
+        BusSignal::OverviewChanged { state, progress } => {
+            let iface = server.interface::<_, Overview1>(OVERVIEW_PATH)?;
+            zbus::block_on(Overview1::state_changed(
+                iface.signal_emitter(),
+                *state,
+                *progress,
+            ))
+        }
+        BusSignal::WindowsChanged => {
+            let iface = server.interface::<_, Windows1>(WINDOWS_PATH)?;
+            zbus::block_on(Windows1::changed(iface.signal_emitter()))
+        }
+        BusSignal::FocusChanged(id) => {
+            let iface = server.interface::<_, Windows1>(WINDOWS_PATH)?;
+            zbus::block_on(Windows1::focus_changed(iface.signal_emitter(), *id))
+        }
+        BusSignal::AgentsChanged => {
+            let iface = server.interface::<_, crate::agent::Service>(crate::agent::PATH)?;
+            zbus::block_on(crate::agent::Service::changed(iface.signal_emitter()))
+        }
+        BusSignal::OutputsChanged => {
+            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
+            zbus::block_on(Outputs1::changed(iface.signal_emitter()))
+        }
+        BusSignal::FreeAreasChanged => {
+            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
+            zbus::block_on(async { iface.get().free_areas_changed(iface.signal_emitter()).await })
+        }
+        BusSignal::BlurActiveChanged => core_prop!(blur_active_changed),
+        BusSignal::IntroActiveChanged => core_prop!(intro_active_changed),
+        BusSignal::IdleStatusChanged => core_prop!(idle_status_changed),
+        BusSignal::NightLightChanged => core_prop!(night_light_changed),
+        BusSignal::GamepadsChanged => core_prop!(gamepads_changed),
+        BusSignal::VoiceChanged => core_prop!(voice_changed),
+        BusSignal::VoiceLookingChanged => core_prop!(voice_looking_changed),
+        BusSignal::ScreencastActiveChanged => core_prop!(screencast_active_changed),
+        BusSignal::PanelsChanged => core_prop!(panels_changed),
+    }
+}
+
+/// Emit `PropertiesChanged` for `org.theshell.Core1.BlurActive`.
+pub fn emit_blur_active_changed(conn: &Connection) -> zbus::Result<()> {
+    emit_signal(conn, &BusSignal::BlurActiveChanged)
+}
+
+/// Emit `PropertiesChanged` for `org.theshell.Core1.ScreencastActive`.
+pub fn emit_screencast_active_changed(conn: &Connection) -> zbus::Result<()> {
+    emit_signal(conn, &BusSignal::ScreencastActiveChanged)
+}
+
+/// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler.
 pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-    zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), id))
+    emit_signal(conn, &BusSignal::ActiveChanged(id))
 }
 
-/// Emit `org.theshell.Workspaces1.WorkspacesChanged(count)` — bus-emit thread only.
-pub fn emit_workspaces_changed(conn: &Connection, count: u32) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-    zbus::block_on(Workspaces1::workspaces_changed(
-        iface.signal_emitter(),
-        count,
-    ))
-}
+#[cfg(test)]
+mod style_tests {
+    use std::cell::{Cell, RefCell};
+    use std::task::Poll;
 
-/// Emit `org.theshell.Workspaces1.LayoutsChanged(json)` — bus-emit thread only.
-pub fn emit_layouts_changed(conn: &Connection, layouts: &str) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-    zbus::block_on(Workspaces1::layouts_changed(iface.signal_emitter(), layouts))
-}
-
-/// Emit `org.theshell.Overview1.StateChanged(state, progress)` from outside a handler.
-/// Same threading contract as [`emit_active_changed`]: only the bus-emit thread.
-pub fn emit_overview_changed(conn: &Connection, state: u32, progress: f64) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Overview1>(OVERVIEW_PATH)?;
-    zbus::block_on(Overview1::state_changed(
-        iface.signal_emitter(),
-        state,
-        progress,
-    ))
-}
-
-/// Emit `org.theshell.Windows1.Changed` from outside a handler (bus-emit thread only).
-pub fn emit_windows_changed(conn: &Connection) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Windows1>(WINDOWS_PATH)?;
-    zbus::block_on(Windows1::changed(iface.signal_emitter()))
-}
-
-/// Emit `org.theshell.Windows1.FocusChanged(id)` (bus-emit thread only).
-pub fn emit_focus_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Windows1>(WINDOWS_PATH)?;
-    zbus::block_on(Windows1::focus_changed(iface.signal_emitter(), id))
-}
-
-/// Emit `org.theshell.Outputs1.Changed` (bus-emit thread only).
-pub fn emit_outputs_changed(conn: &Connection) -> zbus::Result<()> {
-    let object_server = conn.object_server();
-    let iface = object_server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
-    zbus::block_on(Outputs1::changed(iface.signal_emitter()))
+    // zbus reads nothing more from the connection while a queue is full, so the
+    // answer only comes once somebody takes the signals out.
+    #[test]
+    fn a_burst_of_signals_does_not_keep_the_answer_away() {
+        let (tx, rx) = async_channel::bounded::<()>(8);
+        for _ in 0..8 {
+            tx.try_send(()).unwrap();
+        }
+        let asked = Cell::new(0);
+        let told = RefCell::new(Vec::new());
+        let queue = rx.clone();
+        let ask = || {
+            asked.set(asked.get() + 1);
+            let (queue, n) = (queue.clone(), asked.get());
+            std::future::poll_fn(move |cx| {
+                if queue.is_empty() {
+                    return Poll::Ready(Some(n == 2));
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+        };
+        let follow = super::follow_style(Some(Box::pin(rx)), ask, |dark| {
+            told.borrow_mut().push(dark);
+            // The second answer is about the burst. Nothing follows it.
+            if told.borrow().len() == 2 {
+                tx.close();
+            }
+            true
+        });
+        zbus::block_on(futures_lite::future::or(follow, async {
+            async_io::Timer::after(std::time::Duration::from_secs(20)).await;
+            panic!("the answer never came");
+        }));
+        assert_eq!(*told.borrow(), [false, true]);
+    }
 }
 
 #[cfg(test)]
@@ -1695,7 +2594,9 @@ mod signal_queue_tests {
     use super::{signal_queue, BusSignal};
 
     fn drain(rx: &super::SignalReceiver, n: usize) -> Vec<String> {
-        (0..n).map(|_| format!("{:?}", rx.recv().unwrap())).collect()
+        (0..n)
+            .map(|_| format!("{:?}", rx.recv().unwrap()))
+            .collect()
     }
 
     #[test]

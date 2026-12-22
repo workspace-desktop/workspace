@@ -16,11 +16,11 @@
 use std::collections::HashSet;
 
 use smithay::desktop::{Space, Window};
-use smithay::utils::{Logical, Point, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Orientation,
+    set_placement, window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, Orientation,
     Placement, PointerAction, TabBar, WinId,
 };
 
@@ -33,9 +33,10 @@ pub struct Mixed {
     /// so the per-commit dialog check never re-floats a window the user manually tiled
     /// with Super+F.
     auto_handled: HashSet<WinId>,
-    /// Freshly-floated dialogs awaiting a one-shot centre over their parent, once they
-    /// settle the natural size they take after we drop their forced tile size. Cleared
-    /// after centring, so the dialog is then freely user-movable (no snap-back).
+    /// Freshly auto-floated windows awaiting a one-shot centre (over their parent, or
+    /// over the work area), once they settle the natural size they take after we drop
+    /// their forced tile size. Cleared after centring, so the window is then freely
+    /// user-movable (no snap-back).
     needs_recenter: HashSet<WinId>,
 }
 
@@ -46,6 +47,23 @@ impl Default for Mixed {
 }
 
 impl Mixed {
+    /// Tell the tiled subset whether one of the floats is fullscreen, before any
+    /// call into it that arranges (an arrange, a new or adopted tile, a float handed
+    /// back to the tree). Its arrange then drops the gutters and tab strips under
+    /// that float and keeps the reflowed tiles behind it (`Tiled::cover_outside`).
+    fn sync_cover(&mut self, space: &Space<Window>) {
+        let floating = &self.floating;
+        self.tiled.cover_outside = space
+            .elements()
+            // Front to back, so a cap keeps the frontmost floats.
+            .rev()
+            .filter_map(|w| window_state(w).map(|s| (s.id, w)))
+            .filter(|(id, w)| floating.contains(id) && super::is_fullscreen(w))
+            .map(|(id, _)| id)
+            .take(super::RESTACK_FALLBACK_FULLSCREEN)
+            .collect();
+    }
+
     /// An empty Mixed workspace, BSP tiling for the tiled subset (the default).
     pub fn new() -> Self {
         Self::with_strategy(TilingStrategy::Bsp)
@@ -90,40 +108,72 @@ impl Mixed {
     }
 
     /// The window `dialog`'s parent toplevel, if it has one mapped in `space`.
-    pub(super) fn parent_window<'a>(space: &'a Space<Window>, dialog: &Window) -> Option<&'a Window> {
+    pub(super) fn parent_window<'a>(
+        space: &'a Space<Window>,
+        dialog: &Window,
+    ) -> Option<&'a Window> {
         let parent = dialog.toplevel()?.parent()?;
         space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == parent))
     }
 
-    /// Centre a floating `dialog` over its parent window (or, with no parent, over the
-    /// work `area`), using the dialog's current size. Transient dialogs follow their
-    /// parent; free-floated windows (no parent) are left where the user put them.
-    pub(super) fn center_over_parent(space: &mut Space<Window>, area: LayoutArea, dialog: &Window) {
+    /// The size a floating window will show at: its geometry once it has one, else
+    /// the fixed size it asked for (min == max), else nothing yet (zero). A window
+    /// floated at its first commit has no buffer, but a fixed-size one already said
+    /// how big it will be.
+    fn expected_size(window: &Window) -> Size<i32, Logical> {
+        let size = window.geometry().size;
+        if size.w > 0 && size.h > 0 {
+            return size;
+        }
+        let Some(toplevel) = window.toplevel() else {
+            return size;
+        };
+        smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+            let mut cached = states
+                .cached_state
+                .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+            let c = cached.current();
+            if c.min_size.w > 0 && c.min_size == c.max_size && c.min_size.h > 0 {
+                c.min_size
+            } else {
+                size
+            }
+        })
+    }
+
+    /// Centre an auto-floated window over its parent (a dialog), or over the work
+    /// `area` of its screen when it has none (a fixed-size app such as the screencast
+    /// picker), at its expected size. With no size known yet it stays where it is.
+    /// True only when it was centred at the size it really has: a centre at the size
+    /// it asked for is not final, so the settle centre keeps trying until the window
+    /// has its geometry. A fullscreen or maximised window is left where that placed
+    /// it and counts as done once it has a size.
+    pub(super) fn center_float(
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let real = window.geometry().size;
         // A window that went fullscreen or maximised (even before its first buffer)
         // sits where that placed it; centring would pull it off the screen's origin.
-        if Self::is_fullscreen_or_maximized(dialog) {
-            return;
+        if Self::is_fullscreen_or_maximized(window) {
+            return real.w > 0 && real.h > 0;
         }
-        let over = match Self::parent_window(space, dialog) {
+        let size = Self::expected_size(window);
+        if size.w <= 0 || size.h <= 0 {
+            return false;
+        }
+        let over = match Self::parent_window(space, window) {
             Some(p) => Rectangle::new(
                 space.element_location(p).unwrap_or(area.rect.loc),
                 p.geometry().size,
             ),
-            None => return, // no parent → user-positioned, don't move it
+            None => area.rect,
         };
-        let size = dialog.geometry().size;
-        // Centre over the parent, then clamp into the work area so a dialog WIDER or
-        // TALLER than its parent near a screen edge can't land partly off-screen.
-        let r = area.rect;
-        let max_x = (r.loc.x + r.size.w - size.w).max(r.loc.x);
-        let max_y = (r.loc.y + r.size.h - size.h).max(r.loc.y);
-        let loc = Point::from((
-            (over.loc.x + (over.size.w - size.w) / 2).clamp(r.loc.x, max_x),
-            (over.loc.y + (over.size.h - size.h) / 2).clamp(r.loc.y, max_y),
-        ));
-        space.map_element(dialog.clone(), loc, false);
+        space.map_element(window.clone(), centred_in(over, size, area.rect), false);
+        real.w > 0 && real.h > 0
     }
 
     /// Whether `window` is fullscreen or maximised, in its current or its pending
@@ -134,7 +184,8 @@ impl Mixed {
             return false;
         };
         let has = |states: &smithay::wayland::shell::xdg::ToplevelState| {
-            states.states.contains(XdgState::Fullscreen) || states.states.contains(XdgState::Maximized)
+            states.states.contains(XdgState::Fullscreen)
+                || states.states.contains(XdgState::Maximized)
         };
         let pending = t.with_pending_state(|s| has(s));
         pending || has(&t.current_state())
@@ -183,13 +234,19 @@ impl Mixed {
     }
 
     /// Map `window` as floating (client owns its geometry): advertise the work area
-    /// as bounds and map at its origin, exactly as [`Floating`](super::floating) does.
+    /// as bounds and map it centred on the work area, or on its parent. A window with
+    /// no size yet maps at the area's origin; the settle centre places it once it
+    /// has one.
     pub(super) fn map_floating(space: &mut Space<Window>, area: LayoutArea, window: Window) {
         // A window arriving from another screen carries that screen's size, and screens
         // are not the same size. Landing a 1276px-wide window on a 1080px monitor and
         // calling it floating is not the client owning its geometry, it is us handing
         // over a window that does not fit. Bound it by the work area; anything smaller
         // is left exactly as the client wants it.
+        // A fullscreen window keeps its screen-sized buffer at the output origin.
+        if super::keeps_fullscreen_place(space, &window) {
+            return;
+        }
         let size = window.geometry().size;
         let capped = super::fit_within(size, area.rect.size);
         if let Some(toplevel) = window.toplevel() {
@@ -202,11 +259,43 @@ impl Mixed {
             });
             toplevel.send_pending_configure();
         }
-        space.map_element(window, area.rect.loc, false);
+        space.map_element(window.clone(), area.rect.loc, false);
+        // Centred at the capped size: that is the size it is told to take.
+        // A fullscreen or maximised window keeps the area's origin.
+        let expected = Self::expected_size(&window);
+        if expected.w > 0 && expected.h > 0 && !Self::is_fullscreen_or_maximized(&window) {
+            let size = super::fit_within(expected, area.rect.size);
+            let over = Self::parent_window(space, &window)
+                .map(|p| {
+                    Rectangle::new(
+                        space.element_location(p).unwrap_or(area.rect.loc),
+                        p.geometry().size,
+                    )
+                })
+                .unwrap_or(area.rect);
+            space.map_element(window, centred_in(over, size, area.rect), false);
+        }
     }
 }
 
+/// Where a floating window of `size` goes centred over `over`, kept inside `area`.
+/// One larger than the area keeps the area's top-left corner, so its title bar
+/// stays on screen.
+fn centred_in(
+    over: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    let max_x = (area.loc.x + area.size.w - size.w).max(area.loc.x);
+    let max_y = (area.loc.y + area.size.h - size.h).max(area.loc.y);
+    Point::from((
+        (over.loc.x + (over.size.w - size.w) / 2).clamp(area.loc.x, max_x),
+        (over.loc.y + (over.size.h - size.h) / 2).clamp(area.loc.y, max_y),
+    ))
+}
+
 impl Layout for Mixed {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "mixed"
     }
@@ -220,6 +309,7 @@ impl Layout for Mixed {
             }
             Self::map_floating(space, area, window);
         } else {
+            self.sync_cover(space);
             self.tiled.map_new(space, area, window);
         }
     }
@@ -236,6 +326,10 @@ impl Layout for Mixed {
                 self.floating.insert(id);
                 // The decision travelled with the window; do not re-make it here.
                 self.auto_handled.insert(id);
+            }
+            // Fullscreen: tracked here from now on, but not resized or moved.
+            if super::keeps_fullscreen_place(space, &window) {
+                return;
             }
             // KEEP WHERE IT IS, clamped into the new screen. map_floating puts a
             // window at the work-area origin, which is right for one appearing for the
@@ -255,6 +349,7 @@ impl Layout for Mixed {
                 space.map_element(window, clamped, false);
             }
         } else {
+            self.sync_cover(space);
             self.tiled.map_new(space, area, window);
         }
     }
@@ -271,6 +366,7 @@ impl Layout for Mixed {
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         // Tile the tiled subset; floating windows aren't in the tree, so the tiled
         // arrange leaves them where the user (or map_new) put them.
+        self.sync_cover(space);
         self.tiled.arrange(space, area);
 
         // Collect the floating windows in their current bottom-to-top z-order.
@@ -285,15 +381,29 @@ impl Layout for Mixed {
             // marks the floating ones, and `workspace.rs` snapshots stashed windows
             // from `placement` — a stale Tiled value would silently lose a float.
             set_placement(window, Placement::Floating);
-            // And no tiled states on a float (a no-op once shed).
-            super::shed_tiled_states(window);
+            // And no tiled states on a float (a no-op once shed), except on one
+            // an edge snap placed, whose states `arrange_all` keeps.
+            if !crate::snap::snapped_at(space, window) {
+                super::shed_tiled_states(window);
+            }
         }
         // Floating windows stay ABOVE the tiled ones: `Tiled::arrange` re-maps changed
         // tiles with `map_element`, which re-inserts them at the top of the stack, so
         // a tiled reflow would otherwise cover a floating dialog. Re-raise the floats
         // (in their existing relative order) back on top.
-        for window in &floats {
-            space.raise_element(window, false);
+        // Not while a tile or a float is fullscreen in place: the tiled arrange has
+        // already put the stacking from before back, so the fullscreen app stays over
+        // what it covers and a float raised over it (clicked, new) stays in front.
+        // Re-raising here would put every float over a fullscreen tile, and every
+        // float opened before a fullscreen float back over it, on every arrange.
+        let fullscreen = !self.tiled.cover_outside.is_empty()
+            || space.elements().any(|w| {
+                super::is_fullscreen(w) && window_state(w).is_some_and(|s| self.tiled.tracks(s.id))
+            });
+        if !fullscreen {
+            for window in &floats {
+                space.raise_element(window, false);
+            }
         }
     }
 
@@ -338,7 +448,9 @@ impl Layout for Mixed {
             });
             toplevel.send_pending_configure();
         }
-        Self::center_over_parent(space, area, window);
+        // Centred now if its size is known (a fixed-size window says it up front);
+        // the settle centre on a later commit corrects it once the size is real.
+        Self::center_float(space, area, window);
         true
     }
 
@@ -352,14 +464,12 @@ impl Layout for Mixed {
             return false;
         };
         // One-shot: consume the pending-centre flag and centre once. Removing it here
-        // means later commits (and user drags) leave the dialog where it sits. A
-        // dialog's first commit carries no buffer yet, so it has no size; centring
-        // then would put its corner on the parent's centre. Keep the flag until the
-        // commit that gives it a size.
-        if !Self::has_size(window) || !self.needs_recenter.remove(&id) {
+        // means later commits (and user drags) leave the window where it sits. A
+        // window without its geometry yet keeps the flag for a later commit.
+        if !self.needs_recenter.contains(&id) || !Self::center_float(space, area, window) {
             return false;
         }
-        Self::center_over_parent(space, area, window);
+        self.needs_recenter.remove(&id);
         true
     }
 
@@ -387,6 +497,7 @@ impl Layout for Mixed {
         if self.floating.remove(&id) {
             // float -> tile: hand it back to the tiled layout, which inserts it into
             // the tree (and marks it Placement::Tiled). The next arrange sizes it.
+            self.sync_cover(space);
             self.tiled.map_new(space, area, window.clone());
         } else {
             // tile -> float: drop it from the tree; it keeps its current on-screen
@@ -394,7 +505,7 @@ impl Layout for Mixed {
             self.tiled.forget(window);
             self.floating.insert(id);
             set_placement(window, Placement::Floating);
-            // Tile -> float: the states go now, not at the next arrange (Sol review).
+            // Tile -> float: the states go now, not at the next arrange.
             super::shed_tiled_states(window);
         }
     }
@@ -447,10 +558,6 @@ impl Layout for Mixed {
         false
     }
 
-    fn gutters(&self) -> &[Gutter] {
-        self.tiled.gutters()
-    }
-
     fn tab_bars(&self) -> &[TabBar] {
         self.tiled.tab_bars()
     }
@@ -473,13 +580,11 @@ impl Layout for Mixed {
         area: LayoutArea,
         pos: Point<f64, Logical>,
     ) -> PointerAction {
-        // A press over a floating window starts a free move; otherwise fall through
-        // to the tiled hit-test (gutter resize, else nothing).
+        // A press over a floating window stays with the window instead of
+        // hitting a tiled gutter underneath it.
         if let Some((window, _)) = space.element_under(pos) {
             if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
-                return PointerAction::Move {
-                    window: window.clone(),
-                };
+                return PointerAction::None;
             }
         }
         self.tiled.pointer_action(space, area, pos)
@@ -504,6 +609,10 @@ impl Layout for Mixed {
         // Only tiled windows drag through DragTileGrab (which calls this); floating
         // windows use MoveSurfaceGrab and never reach here.
         self.tiled.drag_end(space, area, window, pos);
+    }
+
+    fn focus(&mut self, win: WinId) -> bool {
+        self.tiled.focus(win)
     }
 
     fn snapshot(&self, space: &Space<Window>) -> LayoutSnapshot {
@@ -534,6 +643,51 @@ mod tests {
         Rectangle::new((0, 0).into(), (100, 100).into())
     }
 
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_window_without_a_parent_centres_on_the_work_area() {
+        // The screencast picker: 658x435 on a 1920x1080 screen whose bar takes the
+        // top 32 pixels. Centred in what is left, not at its corner.
+        let area = r(0, 32, 1920, 1048);
+        let at = centred_in(area, (658, 435).into(), area);
+        assert_eq!(at, Point::from((631, 338)));
+        // The same on a second screen to the right: its own work area.
+        let right = r(1920, 0, 2560, 1440);
+        assert_eq!(
+            centred_in(right, (658, 435).into(), right),
+            Point::from((2871, 502))
+        );
+    }
+
+    #[test]
+    fn a_dialog_centres_on_its_parent_but_stays_in_the_work_area() {
+        let area = r(0, 0, 1920, 1080);
+        // Over its parent.
+        let parent = r(100, 100, 800, 600);
+        assert_eq!(
+            centred_in(parent, (400, 200).into(), area),
+            Point::from((300, 300))
+        );
+        // A parent near the right edge: the dialog is pushed back on screen.
+        let parent = r(1700, 900, 200, 150);
+        assert_eq!(
+            centred_in(parent, (400, 300).into(), area),
+            Point::from((1520, 780))
+        );
+    }
+
+    #[test]
+    fn a_window_larger_than_the_work_area_keeps_its_top_left_corner() {
+        let area = r(0, 32, 1280, 688);
+        assert_eq!(
+            centred_in(area, (1500, 900).into(), area),
+            Point::from((0, 32))
+        );
+    }
+
     #[test]
     fn from_snapshot_partitions_float_and_tile() {
         let snap = LayoutSnapshot {
@@ -558,7 +712,13 @@ mod tests {
         m.needs_recenter.insert(4);
         m.needs_recenter.insert(5);
         m.cancel_recenter(4);
-        assert!(!m.needs_recenter.contains(&4), "the dragged dialog no longer waits");
-        assert!(m.needs_recenter.contains(&5), "other dialogs keep their centre");
+        assert!(
+            !m.needs_recenter.contains(&4),
+            "the dragged dialog no longer waits"
+        );
+        assert!(
+            m.needs_recenter.contains(&5),
+            "other dialogs keep their centre"
+        );
     }
 }

@@ -1,7 +1,9 @@
-//! `zwlr_screencopy_v1`. The global is advertised only to the screencast portal (see
-//! `GlobalDispatch::can_view` below): the protocol has no consent step, and the portal
-//! is what asks the user. Smithay 0.7 ships no handler, so the manager and dispatch
-//! live here, built on the same offscreen render as the PNG screenshot
+//! `zwlr_screencopy_v1`, and the capture queue it shares with
+//! `ext-image-copy-capture-v1` ([`crate::imagecopy`]). Both globals are advertised
+//! only to the screencast portal (see [`screencast_visible`]): the protocols have no
+//! consent step, and the portal is what asks the user. Smithay 0.7 ships no handler
+//! for either, so the managers and dispatch live here and in `imagecopy.rs`, built on
+//! the same offscreen render as the PNG screenshot
 //! ([`crate::screenshot::capture_offscreen`]).
 //!
 //! Flow: a client binds the manager and calls `capture_output` (optionally a region); we
@@ -14,6 +16,9 @@
 //!   its output has damage ([`TheCore::screencopy_output_damaged`]) and the drain checks
 //!   again. Recording a static screen costs no read-backs.
 //!
+//! An ext frame's `capture` joins the same queue as a `copy_with_damage` (see
+//! [`Reply`]), so both protocols share the renders, the targets and the limits below.
+//!
 //! Each shape (output, region, cursor setting) keeps its offscreen texture and damage
 //! tracker between captures ([`Shape`]), so a repeat capture allocates nothing and
 //! redraws only what changed. A [`Ledger`] per shape holds the damage each client
@@ -23,6 +28,7 @@
 use std::time::{Duration, Instant};
 
 use smithay::output::{Output, WeakOutput};
+use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
@@ -32,7 +38,7 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
-use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size};
+use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size, Transform};
 use smithay::wayland::shm::{self, BufferData};
 
 use crate::screenshot::{CaptureSink, CaptureTarget};
@@ -61,6 +67,14 @@ const MAX_CAPTURE_FAILURES: u8 = 3;
 /// How long such a copy waits before the next try, unless damage wakes it sooner.
 /// An idle screen sends no damage, and the copy may be owed some it never got.
 const CAPTURE_RETRY: Duration = Duration::from_millis(50);
+/// Minimum spacing between two screencopy drains. Caps a client spraying plain
+/// `copy` requests or rapid pointer motion at ~144 Hz, while a 60 Hz stream
+/// whose frames arrive 16.7 ms apart drains after [`DRAIN_COALESCE`].
+const DRAIN_MIN_INTERVAL: Duration = Duration::from_millis(7);
+/// Short yield before draining a ready capture. Lets Wayland clients whose
+/// `wl_surface.frame` callbacks were just sent commit their next frame before
+/// the capture runs, and coalesces multi-client requests arriving together.
+const DRAIN_COALESCE: Duration = Duration::from_millis(2);
 /// How long `Core1.ScreencastActive` stays true after the last screencopy frame
 /// went away. xdg-desktop-portal-wlr destroys each frame once it is ready and makes
 /// the next one when PipeWire wants another buffer, so a running screencast has
@@ -69,9 +83,14 @@ const CAPTURE_RETRY: Duration = Duration::from_millis(50);
 const CAST_HOLD: Duration = Duration::from_secs(2);
 
 /// Whether a screencast is running, for `Core1.ScreencastActive`. Only the
-/// screencast portal can see the screencopy global (see `can_view`), so a live
-/// screencopy frame means a screencast. A `copy_with_damage` waiting on a static
-/// screen keeps its frame alive, so a recording of an idle screen counts too.
+/// screencast portal can see the capture globals (see [`screencast_visible`]), so
+/// a live screencopy frame or ext capture session means a screencast. A
+/// `copy_with_damage` waiting on a static screen keeps its frame alive, so a
+/// recording of an idle screen counts too.
+///
+/// An ext session counts from its creation until it is stopped or destroyed. That
+/// is a steadier signal than frames, which come and go: a session needs no hold,
+/// and the last one going away turns the screencast off at once.
 ///
 /// The bus hears about it twice per screencast, when it starts and when it stops.
 /// The hold timer is armed only when the last frame goes away, so a running
@@ -80,6 +99,8 @@ const CAST_HOLD: Duration = Duration::from_secs(2);
 pub struct CastActivity {
     /// Screencopy frame objects that exist right now, across all clients.
     live: usize,
+    /// Ext capture sessions that exist and were not stopped.
+    sessions: usize,
     /// When `live` last dropped to zero, while the screencast still counts as on.
     idle_since: Option<Instant>,
     /// The value last published on the bus.
@@ -108,20 +129,40 @@ impl CastActivity {
         !std::mem::replace(&mut self.active, true)
     }
 
-    /// A frame went away. True when the hold timer has to be armed.
+    /// A frame went away. True when the hold timer has to be armed. A live ext
+    /// session keeps the screencast on by itself, so it needs no hold.
     fn frame_destroyed(&mut self, now: Instant) -> bool {
         self.live = self.live.saturating_sub(1);
-        if self.live > 0 || !self.active {
+        if self.live > 0 || self.sessions > 0 || !self.active {
             return false;
         }
         self.idle_since = Some(now);
         !std::mem::replace(&mut self.timer_armed, true)
     }
 
+    /// An ext session started. True when this turns the screencast on.
+    pub(crate) fn session_started(&mut self) -> bool {
+        self.sessions = self.sessions.saturating_add(1);
+        self.idle_since = None;
+        !std::mem::replace(&mut self.active, true)
+    }
+
+    /// An ext session stopped or went away. True when this turns the screencast
+    /// off: it was the last session, no screencopy frame is live and no hold for
+    /// one is running.
+    pub(crate) fn session_ended(&mut self) -> bool {
+        self.sessions = self.sessions.saturating_sub(1);
+        if self.sessions > 0 || self.live > 0 || self.idle_since.is_some() || !self.active {
+            return false;
+        }
+        self.active = false;
+        true
+    }
+
     /// The hold timer fired.
     fn hold_elapsed(&mut self, now: Instant) -> HoldCheck {
         match self.idle_since {
-            Some(since) if self.live == 0 => {
+            Some(since) if self.live == 0 && self.sessions == 0 => {
                 let due = since + CAST_HOLD;
                 if now < due {
                     return HoldCheck::Wait(due - now);
@@ -172,13 +213,40 @@ pub struct ShapeKey {
     cursor: bool,
 }
 
-/// One `copy` or `copy_with_damage` waiting to be served.
+/// The frame a queued copy answers.
+pub enum Reply {
+    /// A `zwlr_screencopy_frame_v1`. With `with_damage` (`copy_with_damage`) it waits
+    /// for a change, and sends damage events before `ready`.
+    Wlr {
+        frame: ZwlrScreencopyFrameV1,
+        with_damage: bool,
+    },
+    /// An `ext_image_copy_capture_frame_v1` of the capture session `session` (see
+    /// [`crate::imagecopy`]). It waits for a change unless the session never got a
+    /// frame, and its damage is what changed since the session's last frame.
+    Ext {
+        frame: ExtImageCopyCaptureFrameV1,
+        session: ObjectId,
+    },
+}
+
+/// Why a copy failed. Screencopy has a single `failed` event. The ext protocol
+/// tells the client whether to retry, to reallocate its buffers or to give up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The capture did not work. The client may try again.
+    Capture,
+    /// The client's buffer does not match what we advertised.
+    Buffer,
+    /// The screen went away.
+    Stopped,
+}
+
+/// One `copy`, `copy_with_damage` or ext `capture` waiting to be served.
 pub struct PendingCopy {
-    frame: ZwlrScreencopyFrameV1,
+    reply: Reply,
     buffer: WlBuffer,
     data: FrameState,
-    /// `copy_with_damage`: wait for a change, and send damage events before `ready`.
-    with_damage: bool,
     /// Failed captures since the last one that worked for this copy.
     failures: u8,
     /// When the retry timer of this copy's last failure lets it try again. Another
@@ -187,7 +255,17 @@ pub struct PendingCopy {
 }
 
 impl PendingCopy {
-    fn key(&self) -> ShapeKey {
+    pub(crate) fn new(reply: Reply, buffer: WlBuffer, data: FrameState) -> Self {
+        PendingCopy {
+            reply,
+            buffer,
+            data,
+            failures: 0,
+            retry_at: None,
+        }
+    }
+
+    pub(crate) fn key(&self) -> ShapeKey {
         ShapeKey {
             region: self.data.region,
             output_geo: self.data.output_geo,
@@ -195,13 +273,53 @@ impl PendingCopy {
         }
     }
 
-    /// The ledger tracks damage per client BUFFER, not per client: the
+    /// Wait for a change before serving, and report damage when served.
+    fn with_damage(&self) -> bool {
+        match &self.reply {
+            Reply::Wlr { with_damage, .. } => *with_damage,
+            Reply::Ext { .. } => true,
+        }
+    }
+
+    /// Screencopy tracks damage per client BUFFER, not per client: the
     /// xdg-desktop-portal-wlr runs every screencast session over one Wayland
     /// connection, so per-client history let one stream's copy clear another's
-    /// damage (review). A stream rotates several buffers, so per-buffer history can
+    /// damage. A stream rotates several buffers, so per-buffer history can
     /// report more damage than the stream's last frame needs, never less.
+    ///
+    /// An ext frame reports what changed since its session's last `ready`, so its
+    /// history is per session. The client tracks its buffers itself.
     fn ledger_key(&self) -> ObjectId {
-        self.buffer.id()
+        match &self.reply {
+            Reply::Wlr { .. } => self.buffer.id(),
+            Reply::Ext { session, .. } => session.clone(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match &self.reply {
+            Reply::Wlr { frame, .. } => frame.is_alive(),
+            Reply::Ext { frame, .. } => frame.is_alive(),
+        }
+    }
+
+    fn is_ext(&self) -> bool {
+        matches!(self.reply, Reply::Ext { .. })
+    }
+
+    fn answers_wlr(&self, other: &ZwlrScreencopyFrameV1) -> bool {
+        matches!(&self.reply, Reply::Wlr { frame, .. } if frame == other)
+    }
+
+    pub(crate) fn answers_ext(&self, other: &ExtImageCopyCaptureFrameV1) -> bool {
+        matches!(&self.reply, Reply::Ext { frame, .. } if frame == other)
+    }
+
+    fn fail(&self, why: Failure) {
+        match &self.reply {
+            Reply::Wlr { frame, .. } => frame.failed(),
+            Reply::Ext { frame, .. } => crate::imagecopy::frame_failed(frame, why),
+        }
     }
 }
 
@@ -212,6 +330,9 @@ pub struct Shape {
     output: Option<WeakOutput>,
     target: Option<CaptureTarget>,
     ledger: Ledger<ObjectId>,
+    /// True until a successful capture renders the current output and cursor state.
+    /// Set back to true when the output renders damage or the cursor changes.
+    dirty: bool,
     last_used: Instant,
 }
 
@@ -226,7 +347,10 @@ pub struct Owed {
 
 impl Owed {
     fn whole() -> Self {
-        Owed { full: true, rects: Vec::new() }
+        Owed {
+            full: true,
+            rects: Vec::new(),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -248,7 +372,7 @@ impl Owed {
 
     /// The `damage` events for a frame of `size`: never empty, because a
     /// `copy_with_damage` that reports no damage reads as "nothing changed" and
-    /// freezes the consumer's stream (review).
+    /// freezes the consumer's stream.
     fn events(&self, size: Size<i32, BufferCoord>) -> Vec<Rectangle<i32, BufferCoord>> {
         let frame = Rectangle::from_size(size);
         if !self.full {
@@ -276,7 +400,9 @@ pub struct Ledger<K> {
 
 impl<K> Default for Ledger<K> {
     fn default() -> Self {
-        Ledger { entries: Vec::new() }
+        Ledger {
+            entries: Vec::new(),
+        }
     }
 }
 
@@ -350,6 +476,49 @@ fn take_where<T>(v: &mut Vec<T>, pred: impl FnMut(&T) -> bool) -> Vec<T> {
     out
 }
 
+/// Pure decision behind [`can_park_clean`]: park directly in the held list
+/// when the copy waits for damage, its shape already has a live target that
+/// rendered the current screen state, and this ledger key is owed nothing.
+fn should_park_clean(has_target: bool, dirty: bool, with_damage: bool, owes: bool) -> bool {
+    with_damage && has_target && !dirty && !owes
+}
+
+/// Can a newly queued copy park directly in the held list without running a
+/// render check?
+fn can_park_clean(
+    shapes: &[Shape],
+    key: &ShapeKey,
+    with_damage: bool,
+    ledger_key: &ObjectId,
+) -> bool {
+    shapes.iter().find(|s| s.key == *key).is_some_and(|s| {
+        should_park_clean(
+            s.target.is_some(),
+            s.dirty,
+            with_damage,
+            s.ledger.owes(ledger_key),
+        )
+    })
+}
+
+/// How long to wait before the next drain, given when the last drain ran.
+fn drain_delay(last_drain: Option<Instant>, now: Instant) -> Duration {
+    let min_wait = match last_drain {
+        Some(last) => DRAIN_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        None => Duration::ZERO,
+    };
+    min_wait.max(DRAIN_COALESCE)
+}
+
+/// Does a cursor move from `from` to `to` change what this shape shows?
+fn shape_cursor_dirty(shape: &Shape, from: Point<f64, Logical>, to: Point<f64, Logical>) -> bool {
+    shape.key.cursor
+        && shape
+            .key
+            .output_geo
+            .is_some_and(|g| g.to_f64().contains(from) || g.to_f64().contains(to))
+}
+
 /// Does a cursor move from `from` to `to` change what this frame shows? Only if it
 /// draws the cursor and either end lies on its screen: the cursor is drawn only on
 /// the screen that contains the pointer (`crate::cursor::cursor_elements`).
@@ -372,17 +541,24 @@ fn output_still_there(
             .is_some_and(|o| space.output_geometry(&o) == geo)
 }
 
+/// Who may even SEE a capture global (`zwlr_screencopy_manager_v1` and the ext
+/// capture and output source managers). None of these protocols has a consent
+/// step: a client that binds one reads the screen silently, indefinitely. So the
+/// globals are hidden from every client except the screencast portal, which is the
+/// thing that asks the user. The decision was made from the connecting socket's
+/// peer credentials before the client sent a single request (see
+/// `ClientState::for_stream`), so nothing the client does can change it; a client
+/// with no state at all is denied.
+pub(crate) fn screencast_visible(client: &Client) -> bool {
+    client
+        .get_data::<crate::state::ClientState>()
+        .is_some_and(|d| d.screencast_allowed)
+}
+
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
-    /// Who may even SEE this global. `zwlr_screencopy_v1` has no consent step: a client
-    /// that binds it reads the screen silently, indefinitely. So the global is hidden
-    /// from every client except the screencast portal, which is the thing that asks the
-    /// user. The decision was made from the connecting socket's peer credentials before
-    /// the client sent a single request (see `ClientState::for_stream`), so nothing the
-    /// client does can change it; a client with no state at all is denied.
+    /// See [`screencast_visible`].
     fn can_view(client: Client, _global_data: &()) -> bool {
-        client
-            .get_data::<crate::state::ClientState>()
-            .is_some_and(|d| d.screencast_allowed)
+        screencast_visible(&client)
     }
 
     fn bind(
@@ -426,7 +602,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for TheCore {
                 height,
             } => {
                 let region = Rectangle::new((x, y).into(), (width.max(0), height.max(0)).into());
-                state.init_screencopy_frame(frame, &output, Some(region), overlay_cursor != 0, data_init);
+                state.init_screencopy_frame(
+                    frame,
+                    &output,
+                    Some(region),
+                    overlay_cursor != 0,
+                    data_init,
+                );
             }
             Request::Destroy => {}
             _ => {}
@@ -447,16 +629,24 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
         use zwlr_screencopy_frame_v1::Request;
         match request {
             Request::Copy { buffer } => {
-                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), false);
+                let reply = Reply::Wlr {
+                    frame: frame.clone(),
+                    with_damage: false,
+                };
+                state.screencopy_enqueue(reply, buffer, data.clone());
             }
             // copy_with_damage waits for a change, and OWES a damage event right
             // before ready (the protocol is not optional about it). An empty damage
-            // union reads as "nothing changed" and freezes the consumer's stream
-            // (review), so a served one always reports at least one rectangle: what
+            // union reads as "nothing changed" and freezes the consumer's stream,
+            // so a served one always reports at least one rectangle: what
             // changed since this buffer was last filled, or the whole frame when that is
             // unknown (see `Owed::events`).
             Request::CopyWithDamage { buffer } => {
-                state.screencopy_enqueue(frame.clone(), buffer, data.clone(), true);
+                let reply = Reply::Wlr {
+                    frame: frame.clone(),
+                    with_damage: true,
+                };
+                state.screencopy_enqueue(reply, buffer, data.clone());
             }
             Request::Destroy => {}
             _ => {}
@@ -465,9 +655,14 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameState> for TheCore {
 
     /// The client destroyed the frame or disconnected: drop its queued or held copy,
     /// and with it our references to the frame and the client's buffer.
-    fn destroyed(state: &mut Self, _client: ClientId, frame: &ZwlrScreencopyFrameV1, _data: &FrameState) {
-        state.screencopy_pending.retain(|p| &p.frame != frame);
-        state.screencopy_held.retain(|p| &p.frame != frame);
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        frame: &ZwlrScreencopyFrameV1,
+        _data: &FrameState,
+    ) {
+        state.screencopy_pending.retain(|p| !p.answers_wlr(frame));
+        state.screencopy_held.retain(|p| !p.answers_wlr(frame));
         if state.screencopy_cast.frame_destroyed(Instant::now()) {
             state.screencast_arm_hold(CAST_HOLD);
         }
@@ -487,7 +682,9 @@ impl TheCore {
         // Resolve the output's space geometry up front, so the later copy can route
         // the capture to THIS output (not whatever the hook would default to).
         let resolved = Output::from_resource(output);
-        let output_geo = resolved.as_ref().and_then(|out| self.space.output_geometry(out));
+        let output_geo = resolved
+            .as_ref()
+            .and_then(|out| self.space.output_geometry(out));
         let f = data_init.init(
             frame,
             FrameState {
@@ -540,46 +737,104 @@ impl TheCore {
         }
     }
 
+    pub(crate) fn block_copies(&mut self) {
+        for copy in self
+            .screencopy_pending
+            .drain(..)
+            .chain(self.screencopy_held.drain(..))
+        {
+            if copy.is_alive() {
+                copy.fail(Failure::Capture);
+            }
+        }
+        self.screencopy_shapes.clear();
+    }
+
     /// Queue a copy for the next drain tick. Serving copies the moment they arrived
     /// let a capturing client re-request as fast as frames could be produced — an
     /// uncapped full-scene render + read-back loop on the compositor thread (OBS
     /// held the compositor at ~43% CPU and froze it, cursor included, on connect).
     /// One drain per ~7 ms caps the rate just below the fastest panel here, and
     /// every waiter with the same request shape shares a single capture.
-    pub(crate) fn screencopy_enqueue(
-        &mut self,
-        frame: ZwlrScreencopyFrameV1,
-        buffer: WlBuffer,
-        data: FrameState,
-        with_damage: bool,
-    ) {
-        if self.screencopy_pending.len() + self.screencopy_held.len() >= MAX_QUEUED {
-            // The queue is the flood surface the inline path did not have (review).
-            frame.failed();
+    pub(crate) fn screencopy_enqueue(&mut self, reply: Reply, buffer: WlBuffer, data: FrameState) {
+        let copy = PendingCopy::new(reply, buffer, data);
+        if self.locked() || self.screencopy_pending.len() + self.screencopy_held.len() >= MAX_QUEUED
+        {
+            // The queue is the flood surface the inline path did not have.
+            copy.fail(Failure::Capture);
             return;
         }
-        if !output_still_there(&self.space, data.output.as_ref(), data.output_geo) {
+        if !output_still_there(&self.space, copy.data.output.as_ref(), copy.data.output_geo) {
             // The screen went away or moved since the frame was made: its geometry
-            // would now capture something else.
-            frame.failed();
+            // would now capture something else. An ext frame resolves its screen
+            // when it is queued, so for one this means the screen is gone.
+            copy.fail(if copy.is_ext() {
+                Failure::Stopped
+            } else {
+                Failure::Capture
+            });
             return;
         }
-        self.screencopy_pending.push(PendingCopy {
-            frame,
-            buffer,
-            data,
-            with_damage,
-            failures: 0,
-            retry_at: None,
-        });
+        if can_park_clean(
+            &self.screencopy_shapes,
+            &copy.key(),
+            copy.with_damage(),
+            &copy.ledger_key(),
+        ) {
+            self.screencopy_held.push(copy);
+            return;
+        }
+        self.screencopy_pending.push(copy);
         self.screencopy_arm_drain(true);
     }
 
-    /// A render of `output` had damage. Moves the `copy_with_damage` requests held
-    /// for it back into the queue, where the next drain checks whether their shape
-    /// changed. Costs one emptiness check while nobody is recording. Never captures
-    /// inline: the callers hold the renderer.
+    /// An ext frame went away, or was answered outside the queue: drop its copy.
+    pub(crate) fn screencopy_drop_ext(&mut self, frame: &ExtImageCopyCaptureFrameV1) {
+        self.screencopy_pending.retain(|p| !p.answers_ext(frame));
+        self.screencopy_held.retain(|p| !p.answers_ext(frame));
+    }
+
+    /// An ext session stopped or went away. Its damage history goes, and so does
+    /// the target it rendered into unless `shared` (another live session captures
+    /// the same screen with the same cursor setting) or a queued copy still needs
+    /// it. A screencopy client of that shape only loses its damage history: its
+    /// next copy reports the whole frame.
+    pub(crate) fn screencopy_release_session(
+        &mut self,
+        session: &ObjectId,
+        output: Option<&WeakOutput>,
+        cursor: bool,
+        shared: bool,
+    ) {
+        for shape in &mut self.screencopy_shapes {
+            shape.ledger.forget(session);
+        }
+        if shared {
+            return;
+        }
+        let Some(output) = output else {
+            return;
+        };
+        let (pending, held) = (&self.screencopy_pending, &self.screencopy_held);
+        self.screencopy_shapes.retain(|s| {
+            let ours = s.key.region.is_none()
+                && s.key.cursor == cursor
+                && s.output.as_ref() == Some(output);
+            !ours || pending.iter().chain(held).any(|p| p.key() == s.key)
+        });
+    }
+
+    /// A render of `output` had damage. Marks matching shapes dirty and moves the
+    /// `copy_with_damage` requests held for it back into the queue, where the next
+    /// drain checks whether their shape changed. Costs one emptiness check while
+    /// nobody is recording. Never captures inline: the callers hold the renderer.
     pub(crate) fn screencopy_output_damaged(&mut self, output: &Output) {
+        self.live.damaged(output);
+        for s in &mut self.screencopy_shapes {
+            if s.output.as_ref().is_some_and(|o| o == output) {
+                s.dirty = true;
+            }
+        }
         self.screencopy_wake(|p| p.data.output.as_ref().is_some_and(|o| o == output));
     }
 
@@ -596,8 +851,13 @@ impl TheCore {
     ) {
         // A pointer held against a screen edge keeps sending motion that clamps to
         // the same spot: nothing moved, so nothing to capture.
-        if self.screencopy_held.is_empty() || from == to {
+        if from == to || (self.screencopy_held.is_empty() && self.screencopy_shapes.is_empty()) {
             return;
+        }
+        for s in &mut self.screencopy_shapes {
+            if shape_cursor_dirty(s, from, to) {
+                s.dirty = true;
+            }
         }
         self.screencopy_wake(|p| cursor_wakes(&p.data, from, to));
     }
@@ -610,7 +870,9 @@ impl TheCore {
     /// mutex held, and reading the pointer location then would wait on that mutex
     /// forever and freeze the compositor.
     pub(crate) fn screencopy_cursor_image_changed(&mut self) {
-        if self.screencopy_held.is_empty() || self.screencopy_cursor_wake_queued {
+        if (self.screencopy_held.is_empty() && self.screencopy_shapes.is_empty())
+            || self.screencopy_cursor_wake_queued
+        {
             return;
         }
         self.screencopy_cursor_wake_queued = true;
@@ -620,6 +882,11 @@ impl TheCore {
             let Some(at) = state.seat.get_pointer().map(|p| p.current_location()) else {
                 return;
             };
+            for s in &mut state.screencopy_shapes {
+                if shape_cursor_dirty(s, at, at) {
+                    s.dirty = true;
+                }
+            }
             state.screencopy_wake(|p| cursor_wakes(&p.data, at, at));
         });
     }
@@ -639,22 +906,20 @@ impl TheCore {
     /// goes with it. A held copy would otherwise keep its queue slot and wait for
     /// damage that a static screen never sends. A later buffer with a reused
     /// protocol id has a new `ObjectId`, and starts owed the whole frame either way.
+    ///
+    /// An ext frame fails with `buffer_constraints`, which tells the client to get a
+    /// new buffer and try again. xdg-desktop-portal-wlr gets here when PipeWire takes
+    /// its buffers back while a frame waits: on a format change mid-stream, and when
+    /// the consumer disconnects at the end of a share, where it logs "buffer
+    /// constraint mismatch" once and the share ends anyway. `stopped` or `unknown`
+    /// would make it end the share, which is wrong for a format change.
     pub(crate) fn screencopy_buffer_destroyed(&mut self, buffer: &WlBuffer) {
-        let into_it = |p: &PendingCopy| &p.buffer == buffer;
-        if self.screencopy_held.iter().chain(&self.screencopy_pending).any(into_it) {
-            let mut dead = take_where(&mut self.screencopy_held, into_it);
-            dead.extend(take_where(&mut self.screencopy_pending, into_it));
-            for p in dead {
-                p.frame.failed();
-            }
-        }
-        if self.screencopy_shapes.is_empty() {
-            return;
-        }
-        let id = buffer.id();
-        for shape in &mut self.screencopy_shapes {
-            shape.ledger.forget(&id);
-        }
+        buffer_gone(
+            &mut self.screencopy_pending,
+            &mut self.screencopy_held,
+            &mut self.screencopy_shapes,
+            buffer,
+        );
     }
 
     /// Fail the copies whose screen went away or moved, and free its targets. Runs
@@ -667,23 +932,47 @@ impl TheCore {
             return;
         }
         let space = &self.space;
-        let gone = |p: &PendingCopy| !output_still_there(space, p.data.output.as_ref(), p.data.output_geo);
+        let gone =
+            |p: &PendingCopy| !output_still_there(space, p.data.output.as_ref(), p.data.output_geo);
         let mut dead = take_where(&mut self.screencopy_held, gone);
         dead.extend(take_where(&mut self.screencopy_pending, gone));
-        for p in dead {
-            p.frame.failed();
+        let mut moved = Vec::new();
+        for mut p in dead {
+            if !p.is_ext() {
+                p.fail(Failure::Capture);
+                continue;
+            }
+            // An ext session outlives a move of its screen: the copy follows it and
+            // starts over on a new shape. One whose screen went away fails here, and
+            // `crate::imagecopy::outputs_changed` stops its session.
+            match p
+                .data
+                .output
+                .as_ref()
+                .and_then(WeakOutput::upgrade)
+                .and_then(|o| space.output_geometry(&o))
+            {
+                Some(geo) => {
+                    p.data.output_geo = Some(geo);
+                    moved.push(p);
+                }
+                None => p.fail(Failure::Stopped),
+            }
         }
         self.screencopy_shapes
             .retain(|s| output_still_there(space, s.output.as_ref(), s.key.output_geo));
+        if !moved.is_empty() {
+            self.screencopy_pending.extend(moved);
+            self.screencopy_arm_drain(false);
+        }
     }
 
     fn screencopy_arm_drain(&mut self, inline_fallback: bool) {
         if self.screencopy_drain_armed {
             return;
         }
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-            std::time::Duration::from_millis(7),
-        );
+        let delay = drain_delay(self.screencopy_last_drain, Instant::now());
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
         match self.loop_handle.insert_source(timer, |_, _, d| {
             d.state.screencopy_drain_armed = false;
             d.state.screencopy_drain();
@@ -701,7 +990,7 @@ impl TheCore {
                 // ask again.
                 tracing::warn!(error = %e, "screencopy: no drain timer; failing queued copies");
                 for p in std::mem::take(&mut self.screencopy_pending) {
-                    p.frame.failed();
+                    p.fail(Failure::Capture);
                 }
             }
         }
@@ -713,7 +1002,7 @@ impl TheCore {
         // OBS scene with several captures of one output costs one render, not N).
         let mut groups: Vec<(ShapeKey, Vec<PendingCopy>)> = Vec::new();
         for p in pending {
-            if !p.frame.is_alive() {
+            if !p.is_alive() {
                 continue; // destroyed (or its client died) while queued
             }
             let key = p.key();
@@ -721,6 +1010,9 @@ impl TheCore {
                 Some((_, v)) => v.push(p),
                 None => groups.push((key, vec![p])),
             }
+        }
+        if !groups.is_empty() {
+            self.screencopy_last_drain = Some(Instant::now());
         }
         for (key, waiters) in groups {
             self.screencopy_serve_group(key, waiters);
@@ -736,35 +1028,19 @@ impl TheCore {
         let Some(capture) = self.capture_hook.clone() else {
             tracing::warn!("screencopy: no capture backend (TTY backend?)");
             for p in waiters {
-                p.frame.failed();
+                p.fail(Failure::Capture);
             }
             return;
         };
-        let mut shape = match self.screencopy_shapes.iter().position(|s| s.key == key) {
-            Some(i) => self.screencopy_shapes.swap_remove(i),
-            None => {
-                if self.screencopy_shapes.len() >= MAX_SHAPES {
-                    // Free the least recently used target. Its clients only lose
-                    // their damage history: their next copy reports the whole frame.
-                    if let Some(i) = self
-                        .screencopy_shapes
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, s)| s.last_used)
-                        .map(|(i, _)| i)
-                    {
-                        self.screencopy_shapes.swap_remove(i);
-                    }
-                }
-                Shape {
-                    key,
-                    output: waiters.first().and_then(|p| p.data.output.clone()),
-                    target: None,
-                    ledger: Ledger::default(),
-                    last_used: Instant::now(),
-                }
-            }
-        };
+        let output = waiters.first().and_then(|p| p.data.output.clone());
+        let mut shape = take_shape(&mut self.screencopy_shapes, key, output);
+        // The transform an ext frame reports: the buffer is in panel orientation, as
+        // for screencopy, and this is the rotation the user sees.
+        let transform = shape
+            .output
+            .as_ref()
+            .and_then(WeakOutput::upgrade)
+            .map_or(Transform::Normal, |o| self.visible_transform(&o));
         // Output-local region → global space coordinates (the hook's contract). A
         // whole-output capture becomes the output's full geometry, so it routes to the
         // RIGHT monitor on multi-output instead of the space's first.
@@ -773,20 +1049,14 @@ impl TheCore {
             (Some(geo), None) => Some(geo),
             (None, r) => r, // output already gone; the hook will fail the frame
         };
-        // The render runs even when the damage misses a region's crop: the kept
-        // texture has to match the tracker's state for the next age-1 render. It
-        // redraws only the damage, and the sink skips the read-back.
-        let mut sink = ServeSink {
-            waiters,
-            serve: Vec::new(),
-            hold: Vec::new(),
-            ledger: &mut shape.ledger,
-        };
-        if !capture(self, global_region, key.cursor, &mut shape.target, &mut sink) {
-            tracing::debug!("screencopy: capture failed");
-        }
-        let (hold, retry) = sink.finish();
-        shape.last_used = Instant::now();
+        let (hold, retry) = serve_shape(&mut shape, waiters, transform, |target, sink| {
+            let scene = crate::screenshot::CaptureScene {
+                cursor: key.cursor,
+                upright: false,
+                marks: true,
+            };
+            capture(self, global_region, scene, target, sink)
+        });
         self.screencopy_shapes.push(shape);
         self.screencopy_held.extend(hold);
         if retry {
@@ -807,7 +1077,7 @@ impl TheCore {
         }) {
             tracing::warn!(error = %e, "screencopy: no retry timer; failing the copies");
             for p in take_where(&mut self.screencopy_held, |p| p.retry_at.is_some()) {
-                p.frame.failed();
+                p.fail(Failure::Capture);
             }
         }
     }
@@ -839,13 +1109,14 @@ impl TheCore {
                 return true;
             }
             s.target = None;
+            s.dirty = true;
             pending.iter().chain(held).any(|p| p.key() == s.key)
         });
         self.screencopy_arm_evict();
     }
 
     /// Publish `Core1.ScreencastActive`. Called only when it changed.
-    fn screencast_publish(&mut self, active: bool) {
+    pub(crate) fn screencast_publish(&mut self, active: bool) {
         tracing::info!(active, "screencopy: ScreencastActive changed");
         self.shared.set_screencast_active(active);
         if let Some(tx) = self.bus_signal_tx.as_ref() {
@@ -856,20 +1127,116 @@ impl TheCore {
     /// Check again after `after` whether the screencast stopped (see [`CastActivity`]).
     fn screencast_arm_hold(&mut self, after: Duration) {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-        if let Err(e) = self.loop_handle.insert_source(Timer::from_duration(after), |_, _, d| {
-            match d.state.screencopy_cast.hold_elapsed(Instant::now()) {
-                HoldCheck::Wait(left) => TimeoutAction::ToDuration(left),
-                HoldCheck::Off => {
-                    d.state.screencast_publish(false);
-                    TimeoutAction::Drop
+        if let Err(e) = self
+            .loop_handle
+            .insert_source(Timer::from_duration(after), |_, _, d| {
+                match d.state.screencopy_cast.hold_elapsed(Instant::now()) {
+                    HoldCheck::Wait(left) => TimeoutAction::ToDuration(left),
+                    HoldCheck::Off => {
+                        d.state.screencast_publish(false);
+                        TimeoutAction::Drop
+                    }
+                    HoldCheck::Done => TimeoutAction::Drop,
                 }
-                HoldCheck::Done => TimeoutAction::Drop,
-            }
-        }) {
+            })
+        {
             tracing::warn!(error = %e, "screencopy: no screencast hold timer; it stays on");
             self.screencopy_cast.timer_failed();
         }
     }
+}
+
+/// `buffer` was destroyed: fail the copies into it and forget its damage history
+/// (see [`TheCore::screencopy_buffer_destroyed`]). Screencopy keys that history by
+/// buffer, so a new buffer starts owed the whole frame anyway. An ext session keys
+/// it by session, so a failed ext copy also makes its session owed the whole frame:
+/// the client's next frame goes into a new buffer that holds nothing yet, and on a
+/// still screen it would otherwise wait for damage that does not come.
+pub(crate) fn buffer_gone(
+    pending: &mut Vec<PendingCopy>,
+    held: &mut Vec<PendingCopy>,
+    shapes: &mut [Shape],
+    buffer: &WlBuffer,
+) {
+    let into_it = |p: &PendingCopy| &p.buffer == buffer;
+    if held.iter().chain(pending.iter()).any(into_it) {
+        let mut dead = take_where(held, into_it);
+        dead.extend(take_where(pending, into_it));
+        for p in dead {
+            if let Reply::Ext { session, .. } = &p.reply {
+                forget_in_shapes(shapes, session);
+            }
+            p.fail(Failure::Buffer);
+        }
+    }
+    forget_in_shapes(shapes, &buffer.id());
+}
+
+/// Forget what `key` (a client buffer, or an ext session) is owed in every shape:
+/// its next copy reports the whole frame and is served without waiting.
+pub(crate) fn forget_in_shapes(shapes: &mut [Shape], key: &ObjectId) {
+    for shape in shapes {
+        shape.ledger.forget(key);
+    }
+}
+
+/// The kept shape for `key`, taken out of `shapes`, or a new one for `output`. A new
+/// one past [`MAX_SHAPES`] frees the least recently used target. Its clients only
+/// lose their damage history: their next copy reports the whole frame.
+pub(crate) fn take_shape(
+    shapes: &mut Vec<Shape>,
+    key: ShapeKey,
+    output: Option<WeakOutput>,
+) -> Shape {
+    if let Some(i) = shapes.iter().position(|s| s.key == key) {
+        return shapes.swap_remove(i);
+    }
+    if shapes.len() >= MAX_SHAPES {
+        if let Some(i) = shapes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(i, _)| i)
+        {
+            shapes.swap_remove(i);
+        }
+    }
+    Shape {
+        key,
+        output,
+        target: None,
+        ledger: Ledger::default(),
+        dirty: true,
+        last_used: Instant::now(),
+    }
+}
+
+/// Render `shape` once through `capture` and answer every waiter that is due. The
+/// render runs even when the damage misses a region's crop: the kept texture has to
+/// match the tracker's state for the next age-1 render. It redraws only the damage,
+/// and the sink skips the read-back. Returns the copies to hold, and whether some
+/// of them wait for a retry. `transform` is what ext frames report.
+pub(crate) fn serve_shape(
+    shape: &mut Shape,
+    waiters: Vec<PendingCopy>,
+    transform: Transform,
+    capture: impl FnOnce(&mut Option<CaptureTarget>, &mut dyn CaptureSink) -> bool,
+) -> (Vec<PendingCopy>, bool) {
+    let mut sink = ServeSink {
+        waiters,
+        serve: Vec::new(),
+        hold: Vec::new(),
+        ledger: &mut shape.ledger,
+        transform,
+    };
+    if capture(&mut shape.target, &mut sink) {
+        shape.dirty = false;
+    } else {
+        tracing::debug!("screencopy: capture failed");
+        shape.dirty = true;
+    }
+    shape.last_used = Instant::now();
+    sink.finish()
 }
 
 /// Serves one shape's waiters from inside the capture: decides who is due once the
@@ -882,6 +1249,7 @@ struct ServeSink<'a> {
     /// Nothing new for them; they wait for the next damaged render.
     hold: Vec<PendingCopy>,
     ledger: &'a mut Ledger<ObjectId>,
+    transform: Transform,
 }
 
 impl CaptureSink for ServeSink<'_> {
@@ -892,7 +1260,7 @@ impl CaptureSink for ServeSink<'_> {
     ) -> bool {
         let waiters = std::mem::take(&mut self.waiters);
         let (serve, mut hold) = split_ready(self.ledger, damage, waiters, |p| {
-            (p.with_damage, p.ledger_key())
+            (p.with_damage(), p.ledger_key())
         });
         // The capture worked for the copies it holds: their retries start over, and
         // a stale retry timer leaves them alone.
@@ -905,14 +1273,66 @@ impl CaptureSink for ServeSink<'_> {
         !self.serve.is_empty()
     }
 
+    fn blit_gpu(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        texture: &smithay::backend::renderer::gles::GlesTexture,
+        tex_size: Size<i32, BufferCoord>,
+        crop: Rectangle<i32, BufferCoord>,
+    ) -> bool {
+        let mut shm_waiters = Vec::new();
+        for p in std::mem::take(&mut self.serve) {
+            if matches!(p.reply, Reply::Ext { .. }) {
+                if let Ok(mut dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&p.buffer).cloned() {
+                    self.serve_one_dmabuf(&p, renderer, texture, tex_size, crop, &mut dmabuf);
+                    continue;
+                }
+            }
+            shm_waiters.push(p);
+        }
+        self.serve = shm_waiters;
+        !self.serve.is_empty()
+    }
+
     fn pixels(&mut self, pixels: &[u8], size: Size<i32, BufferCoord>) {
         for p in std::mem::take(&mut self.serve) {
-            serve_one(&p, self.ledger, pixels, size);
+            serve_one(&p, self.ledger, pixels, size, self.transform);
         }
     }
 }
 
 impl ServeSink<'_> {
+    /// Blit one ext frame directly into a client DMABUF on the GPU and answer it.
+    fn serve_one_dmabuf(
+        &mut self,
+        p: &PendingCopy,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        texture: &smithay::backend::renderer::gles::GlesTexture,
+        tex_size: Size<i32, BufferCoord>,
+        crop: Rectangle<i32, BufferCoord>,
+        dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
+    ) {
+        let Reply::Ext { frame, .. } = &p.reply else {
+            return;
+        };
+        if !p.buffer.is_alive() {
+            tracing::warn!("screencopy: dmabuf destroyed before blit");
+            self.ledger.mark_full(&p.ledger_key());
+            p.fail(Failure::Buffer);
+            return;
+        }
+        if let Err(reason) =
+            crate::screenshot::blit_texture_to_dmabuf(renderer, texture, tex_size, crop, dmabuf)
+        {
+            tracing::warn!(reason, "screencopy: dmabuf blit rejected");
+            self.ledger.mark_full(&p.ledger_key());
+            p.fail(Failure::Buffer);
+            return;
+        }
+        let owed = self.ledger.take(&p.ledger_key());
+        crate::imagecopy::frame_ready(frame, self.transform, &owed.events(crop.size));
+    }
+
     /// Answer what the failed capture left unanswered, if anything; hand back the
     /// copies to hold, and whether some of them wait for a retry. A
     /// `copy_with_damage` goes back on hold for a retry, a plain copy or one out of
@@ -923,12 +1343,12 @@ impl ServeSink<'_> {
         let mut retry = false;
         let retry_at = Instant::now() + CAPTURE_RETRY;
         for mut p in self.waiters.into_iter().chain(self.serve) {
-            if retry_after_failure(p.with_damage, &mut p.failures) {
+            if retry_after_failure(p.with_damage(), &mut p.failures) {
                 p.retry_at = Some(retry_at);
                 hold.push(p);
                 retry = true;
             } else {
-                p.frame.failed();
+                p.fail(Failure::Capture);
             }
         }
         (hold, retry)
@@ -947,31 +1367,46 @@ fn retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
     retry_at.is_some_and(|at| at <= now)
 }
 
-/// Blit one frame and answer it: flags, the owed damage (for `copy_with_damage`),
-/// then `ready`. On failure the client is owed the whole frame next time, since it
-/// never got this one.
+/// Blit one frame and answer it. Screencopy gets flags, the owed damage (for
+/// `copy_with_damage`), then `ready`; an ext frame gets its transform, damage and
+/// presentation time, then `ready`. On failure the client is owed the whole frame
+/// next time, since it never got this one.
 fn serve_one(
     p: &PendingCopy,
     ledger: &mut Ledger<ObjectId>,
     pixels: &[u8],
     size: Size<i32, BufferCoord>,
+    transform: Transform,
 ) {
     let (sw, sh) = (size.w.max(0) as usize, size.h.max(0) as usize);
-    if let Err(reason) = blit_into_shm(&p.buffer, pixels, sw, sh) {
+    // Each protocol takes the formats it advertised: one for screencopy, the
+    // session's list for ext (see `crate::imagecopy::SHM_FORMATS`).
+    let formats: &[wl_shm::Format] = match &p.reply {
+        Reply::Wlr { .. } => &[wl_shm::Format::Abgr8888],
+        Reply::Ext { .. } => &crate::imagecopy::SHM_FORMATS,
+    };
+    if let Err(reason) = blit_into_shm(&p.buffer, formats, pixels, sw, sh) {
         tracing::warn!(reason, "screencopy: blit rejected");
         ledger.mark_full(&p.ledger_key());
-        p.frame.failed();
+        p.fail(Failure::Buffer);
         return;
     }
     let owed = ledger.take(&p.ledger_key());
+    let (frame, with_damage) = match &p.reply {
+        Reply::Wlr { frame, with_damage } => (frame, *with_damage),
+        Reply::Ext { frame, .. } => {
+            crate::imagecopy::frame_ready(frame, transform, &owed.events(size));
+            return;
+        }
+    };
     // The blit un-flipped the read-back, so the buffer really is top-down now and
     // no y_invert is owed.
-    p.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
-    if p.with_damage && p.frame.version() >= 2 {
+    frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+    if with_damage && frame.version() >= 2 {
         // Owed IMMEDIATELY before ready, after flags, which strict clients require
-        // first (review).
+        // first.
         for r in owed.events(size) {
-            p.frame.damage(
+            frame.damage(
                 r.loc.x.max(0) as u32,
                 r.loc.y.max(0) as u32,
                 r.size.w.max(0) as u32,
@@ -983,20 +1418,28 @@ fn serve_one(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = now.as_secs();
-    p.frame.ready((secs >> 32) as u32, secs as u32, now.subsec_nanos());
+    frame.ready((secs >> 32) as u32, secs as u32, now.subsec_nanos());
 }
 
 /// Copy the bottom-up read-back into the client's shm buffer, after checking every
 /// client-controlled field of it.
-fn blit_into_shm(buffer: &WlBuffer, pixels: &[u8], sw: usize, sh: usize) -> Result<(), &'static str> {
+/// `formats` lists the shm formats the client may use. All of them must share the
+/// read-back's byte layout (`Abgr8888`, or `Xbgr8888`, whose fourth byte is unused).
+fn blit_into_shm(
+    buffer: &WlBuffer,
+    formats: &[wl_shm::Format],
+    pixels: &[u8],
+    sw: usize,
+    sh: usize,
+) -> Result<(), &'static str> {
     if !buffer.is_alive() {
         // The client destroyed the buffer while the frame was parked: the pool
         // mapping is pinned only by our clone, and a ready() would lie about a
-        // frame nobody can see (review). The inline path could never hit this.
+        // frame nobody can see. The inline path could never hit this.
         return Err("buffer destroyed");
     }
     let blit = shm::with_buffer_contents_mut(buffer, |ptr, len, data: BufferData| {
-        if data.format != wl_shm::Format::Abgr8888 {
+        if !formats.contains(&data.format) {
             return Err("unexpected buffer format");
         }
         // `BufferData`'s fields are CLIENT-controlled i32s. Reject anything negative or
@@ -1044,7 +1487,7 @@ fn blit_into_shm(buffer: &WlBuffer, pixels: &[u8], sw: usize, sh: usize) -> Resu
 ///
 /// The orientation is the whole point. `screenshot::capture_offscreen` renders through a
 /// `Transform::Flipped180` damage tracker and returns GL read-back order, i.e. row 0 is the
-/// BOTTOM of the screen — which is why the PNG path (`screenshot::write_png`) walks its rows
+/// BOTTOM of the screen — which is why the PNG path (`screenshot::picture`) walks its rows
 /// in reverse. This path used to copy row-for-row while claiming the source was top-down;
 /// both comments could not be right, and on real hardware the screencast came out upside
 /// down while screenshots did not (user report: OBS on the DRM session).
@@ -1055,6 +1498,51 @@ fn blit_into_shm(buffer: &WlBuffer, pixels: &[u8], sw: usize, sh: usize) -> Resu
 ///
 /// Returns false (rather than panicking or writing out of bounds) if either side is too
 /// small — this runs on the compositor thread, where a panic is a dead session.
+/// Copy one RGBA row of `row_bytes` (a multiple of 4) from `src` to `dst`,
+/// setting every pixel's alpha byte to 255. On x86_64 this uses baseline SSE2
+/// (16 bytes per iteration) so the copy runs at full memory bandwidth; LLVM
+/// otherwise splits 8-byte scalar loads when the alpha byte is overwritten.
+#[inline]
+fn copy_row_opaque(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    // The unsafe loop below relies on this bound for both slices, so release
+    // builds must not depend on the debug assertion above.
+    let len = src.len().min(dst.len());
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128,
+        };
+        let end = len & !15;
+        // SAFETY: x86_64 always provides SSE2; `i + 16 <= len` for every iteration
+        // and `len` is the shorter slice's length, and `src` and `dst` do not
+        // alias because `dst` is `&mut [u8]`.
+        unsafe {
+            let mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr();
+            while i < end {
+                let v = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                let o = _mm_or_si128(v, mask);
+                _mm_storeu_si128(dp.add(i) as *mut __m128i, o);
+                i += 16;
+            }
+        }
+    }
+
+    for (out, inp) in dst[i..len]
+        .chunks_exact_mut(4)
+        .zip(src[i..len].chunks_exact(4))
+    {
+        out[0] = inp[0];
+        out[1] = inp[1];
+        out[2] = inp[2];
+        out[3] = 255;
+    }
+}
+
 fn blit_bottom_up(
     pixels: &[u8],
     w: usize,
@@ -1083,12 +1571,7 @@ fn blit_bottom_up(
         ) else {
             return false;
         };
-        for (out, inp) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-            out[0] = inp[0];
-            out[1] = inp[1];
-            out[2] = inp[2];
-            out[3] = 255; // post-composite alpha is meaningless; force opaque
-        }
+        copy_row_opaque(s, d);
     }
     true
 }
@@ -1121,7 +1604,10 @@ mod tests {
         assert!(cast.frame_created(), "the first frame turns it on");
         assert!(!cast.frame_created(), "a second frame announces nothing");
         assert!(!cast.frame_destroyed(t0), "one frame is still live");
-        assert!(cast.frame_destroyed(t0), "the last frame arms the hold timer");
+        assert!(
+            cast.frame_destroyed(t0),
+            "the last frame arms the hold timer"
+        );
         assert!(cast.active);
 
         // Frames come and go while the timer runs: no second timer, no change.
@@ -1129,7 +1615,10 @@ mod tests {
         let t1 = t0 + CAST_HOLD / 2;
         assert!(!cast.frame_destroyed(t1));
         // The timer fires a hold after the first gap; the last gap is younger.
-        assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Wait(CAST_HOLD / 2));
+        assert_eq!(
+            cast.hold_elapsed(t0 + CAST_HOLD),
+            HoldCheck::Wait(CAST_HOLD / 2)
+        );
         assert!(cast.active);
         assert_eq!(cast.hold_elapsed(t1 + CAST_HOLD), HoldCheck::Off);
         assert!(!cast.active);
@@ -1149,13 +1638,58 @@ mod tests {
         // A frame is live when the timer fires: it stops, the screencast stays on.
         assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Done);
         assert!(cast.active);
-        assert!(cast.frame_destroyed(t0 + CAST_HOLD), "the next gap arms a new timer");
+        assert!(
+            cast.frame_destroyed(t0 + CAST_HOLD),
+            "the next gap arms a new timer"
+        );
 
         // A timer that could not be armed leaves it on and lets the next gap retry.
         cast.timer_failed();
         assert!(!cast.frame_created());
         assert!(cast.frame_destroyed(t0 + CAST_HOLD * 2));
         assert!(cast.active);
+    }
+
+    #[test]
+    fn an_ext_session_keeps_the_screencast_on_without_a_hold() {
+        let t0 = std::time::Instant::now();
+        let mut cast = CastActivity::default();
+        assert!(cast.session_started(), "the first session turns it on");
+        assert!(!cast.session_started());
+        // Screencopy frames that come and go meanwhile arm no hold.
+        assert!(!cast.frame_created());
+        assert!(!cast.frame_destroyed(t0));
+        assert!(!cast.session_ended());
+        assert!(cast.active);
+        // The last session turns it off at once.
+        assert!(cast.session_ended());
+        assert!(!cast.active);
+        // Ending a session that was never counted changes nothing.
+        assert!(!cast.session_ended());
+        assert!(!cast.active);
+    }
+
+    #[test]
+    fn a_session_and_screencopy_frames_hand_over_cleanly() {
+        let t0 = std::time::Instant::now();
+        let mut cast = CastActivity::default();
+        // A screencopy hold runs when a session starts: the session takes over.
+        assert!(cast.frame_created());
+        assert!(cast.frame_destroyed(t0), "the hold timer is armed");
+        assert!(!cast.session_started());
+        assert!(cast.session_ended(), "no frame and no hold left");
+        assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Done);
+        assert!(!cast.active);
+
+        // A session ends while a screencopy frame is live: the frame keeps it on,
+        // and its hold turns it off later.
+        assert!(cast.session_started());
+        assert!(!cast.frame_created());
+        assert!(!cast.session_ended());
+        assert!(cast.active);
+        assert!(cast.frame_destroyed(t0), "now the frame needs a hold");
+        assert_eq!(cast.hold_elapsed(t0 + CAST_HOLD), HoldCheck::Off);
+        assert!(!cast.active);
     }
 
     #[test]
@@ -1270,10 +1804,16 @@ mod tests {
 
     #[test]
     fn damage_events_are_clipped_to_the_frame_and_never_empty() {
-        let owed = Owed { full: false, rects: vec![rect(90, 40, 20, 20)] };
+        let owed = Owed {
+            full: false,
+            rects: vec![rect(90, 40, 20, 20)],
+        };
         assert_eq!(owed.events(frame()), vec![rect(90, 40, 10, 10)]);
         // Entirely outside: report the whole frame rather than nothing.
-        let outside = Owed { full: false, rects: vec![rect(200, 200, 5, 5)] };
+        let outside = Owed {
+            full: false,
+            rects: vec![rect(200, 200, 5, 5)],
+        };
         assert_eq!(outside.events(frame()), vec![rect(0, 0, 100, 50)]);
         assert_eq!(Owed::default().events(frame()), vec![rect(0, 0, 100, 50)]);
     }
@@ -1281,7 +1821,11 @@ mod tests {
     /// `(with_damage, client)` stands in for a pending copy.
     type Waiters = Vec<(bool, u32)>;
 
-    fn split(ledger: &mut Ledger<u32>, damage: &[Rectangle<i32, BufferCoord>], waiters: Waiters) -> (Waiters, Waiters) {
+    fn split(
+        ledger: &mut Ledger<u32>,
+        damage: &[Rectangle<i32, BufferCoord>],
+        waiters: Waiters,
+    ) -> (Waiters, Waiters) {
         split_ready(ledger, damage, waiters, |w| *w)
     }
 
@@ -1340,9 +1884,20 @@ mod tests {
     fn cursor_motion_wakes_only_cursor_captures_of_the_screens_it_touches() {
         use super::{cursor_wakes, FrameState};
         use smithay::utils::{Logical, Point};
-        let left = Some(Rectangle::<i32, Logical>::new((0, 0).into(), (100, 100).into()));
-        let cursor = FrameState { output_geo: left, overlay_cursor: true, ..Default::default() };
-        let plain = FrameState { output_geo: left, overlay_cursor: false, ..Default::default() };
+        let left = Some(Rectangle::<i32, Logical>::new(
+            (0, 0).into(),
+            (100, 100).into(),
+        ));
+        let cursor = FrameState {
+            output_geo: left,
+            overlay_cursor: true,
+            ..Default::default()
+        };
+        let plain = FrameState {
+            output_geo: left,
+            overlay_cursor: false,
+            ..Default::default()
+        };
         let p = |x: f64, y: f64| Point::<f64, Logical>::from((x, y));
         assert!(cursor_wakes(&cursor, p(10.0, 10.0), p(20.0, 20.0)));
         // Leaving the screen and entering it both change it.
@@ -1353,7 +1908,10 @@ mod tests {
         // A capture without the cursor never wakes on motion.
         assert!(!cursor_wakes(&plain, p(10.0, 10.0), p(20.0, 20.0)));
         // Nor one whose screen is unknown.
-        let lost = FrameState { overlay_cursor: true, ..Default::default() };
+        let lost = FrameState {
+            overlay_cursor: true,
+            ..Default::default()
+        };
         assert!(!cursor_wakes(&lost, p(10.0, 10.0), p(20.0, 20.0)));
     }
 
@@ -1403,13 +1961,19 @@ mod tests {
             )
         };
         let (a, b) = (make("A"), make("B"));
-        let mut held = vec![(1, Some(a.downgrade())), (2, Some(b.downgrade())), (3, None)];
+        let mut held = vec![
+            (1, Some(a.downgrade())),
+            (2, Some(b.downgrade())),
+            (3, None),
+        ];
         let woken = take_where(&mut held, |(_, o)| o.as_ref().is_some_and(|o| o == &b));
         assert_eq!(woken.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![2]);
         assert_eq!(held.len(), 2);
         // A dropped output no longer matches anything.
         drop(a);
-        assert!(held.iter().all(|(_, o)| o.as_ref().and_then(|o| o.upgrade()).is_none()));
+        assert!(held
+            .iter()
+            .all(|(_, o)| o.as_ref().and_then(|o| o.upgrade()).is_none()));
     }
 
     /// One distinct byte per row, so a flip is unmistakable.
@@ -1432,7 +1996,18 @@ mod tests {
         // Output row 0 must be the screen's TOP, i.e. source row h-1.
         for y in 0..h {
             let got = dst[y * w * 4];
-            assert_eq!(got, (h - 1 - y) as u8, "output row {y} came from the wrong source row");
+            assert_eq!(
+                got,
+                (h - 1 - y) as u8,
+                "output row {y} came from the wrong source row"
+            );
+            for x in 0..w {
+                assert_eq!(
+                    dst[y * w * 4 + x * 4 + 3],
+                    255,
+                    "alpha not forced at ({x},{y})"
+                );
+            }
         }
     }
 
@@ -1447,7 +2022,11 @@ mod tests {
         assert_eq!(dst[offset + dstride], 0); // second = bottom
         for y in 0..h {
             for x in 0..w {
-                assert_eq!(dst[offset + y * dstride + x * 4 + 3], 255, "alpha not forced");
+                assert_eq!(
+                    dst[offset + y * dstride + x * 4 + 3],
+                    255,
+                    "alpha not forced"
+                );
             }
         }
         // Bytes outside every written row are untouched.
@@ -1463,5 +2042,74 @@ mod tests {
         assert!(!blit_bottom_up(&pixels, w, h, &mut small, 0, w * 4));
         let mut dst = vec![0u8; w * h * 4];
         assert!(!blit_bottom_up(&pixels[..16], w, h, &mut dst, 0, w * 4));
+    }
+
+    #[test]
+    fn simd_row_blit_matches_scalar_across_widths_and_unaligned_offsets() {
+        for w in [1usize, 2, 3, 4, 5, 7, 8, 9, 17] {
+            let h = 3usize;
+            let mut pixels = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    pixels.extend_from_slice(&[
+                        (x as u8).wrapping_mul(7),
+                        y as u8,
+                        (x ^ y) as u8,
+                        13,
+                    ]);
+                }
+            }
+            for offset in [0usize, 1, 3, 5] {
+                let dstride = w * 4 + 3;
+                let mut dst = vec![0xAAu8; offset + dstride * h + 7];
+                assert!(blit_bottom_up(&pixels, w, h, &mut dst, offset, dstride));
+                for y in 0..h {
+                    let sy = h - 1 - y;
+                    for x in 0..w {
+                        let si = (sy * w + x) * 4;
+                        let di = offset + y * dstride + x * 4;
+                        assert_eq!(dst[di], pixels[si]);
+                        assert_eq!(dst[di + 1], pixels[si + 1]);
+                        assert_eq!(dst[di + 2], pixels[si + 2]);
+                        assert_eq!(dst[di + 3], 255);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drain_delay_runs_immediately_past_the_minimum_interval() {
+        use super::{drain_delay, DRAIN_COALESCE, DRAIN_MIN_INTERVAL};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert_eq!(drain_delay(None, t0), DRAIN_COALESCE);
+        assert_eq!(
+            drain_delay(Some(t0), t0 + Duration::from_millis(2)),
+            DRAIN_MIN_INTERVAL - Duration::from_millis(2)
+        );
+        assert_eq!(
+            drain_delay(Some(t0), t0 + DRAIN_MIN_INTERVAL),
+            DRAIN_COALESCE
+        );
+        assert_eq!(
+            drain_delay(Some(t0), t0 + Duration::from_millis(17)),
+            DRAIN_COALESCE
+        );
+    }
+
+    #[test]
+    fn clean_with_damage_copy_parks_only_when_target_is_fresh_and_nothing_is_owed() {
+        use super::should_park_clean;
+        // Clean target, waits for damage, nothing owed: park directly without rendering.
+        assert!(should_park_clean(true, false, true, false));
+        // Plain copy never parks.
+        assert!(!should_park_clean(true, false, false, false));
+        // No target yet: must render once.
+        assert!(!should_park_clean(false, false, true, false));
+        // Output or cursor changed since last capture: must render.
+        assert!(!should_park_clean(true, true, true, false));
+        // Client or buffer is owed earlier damage: must serve.
+        assert!(!should_park_clean(true, false, true, true));
     }
 }

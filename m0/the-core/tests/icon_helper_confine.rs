@@ -10,7 +10,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
-use the_core::iconhelper::{decode_with, force_fd_walk, spawn_helper, Decoded, FdWalk, Kind, DEADLINE};
+use the_core::iconhelper::{
+    decode_with, force_fd_walk, spawn_helper, Decoded, FdWalk, Kind, DEADLINE,
+};
 
 const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="9" height="9" fill="red"/></svg>"#;
 const CHILD_ENV: &str = "THESHELL_TEST_LOW_LIMITS";
@@ -31,7 +33,11 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 fn limit(pid: u32, name: &str) -> Vec<String> {
     let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
     let line = limits.lines().find(|l| l.starts_with(name)).unwrap();
-    line[name.len()..].split_whitespace().take(2).map(String::from).collect()
+    line[name.len()..]
+        .split_whitespace()
+        .take(2)
+        .map(String::from)
+        .collect()
 }
 
 /// Runs this test binary again with `ulimit -t 1 -n 14` applied, as a session
@@ -41,14 +47,22 @@ fn low_inherited_limits_clamp_instead_of_failing() {
     let _serial = one_at_a_time();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "with_low_limits", "--test-threads=1", "--nocapture"])
+        .args([
+            "--exact",
+            "with_low_limits",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(CHILD_ENV, "1")
         .process_group(0);
     // SAFETY: setrlimit only, between fork and exec.
     unsafe {
         command.pre_exec(|| {
             for (resource, value) in [(libc::RLIMIT_CPU, 1), (libc::RLIMIT_NOFILE, 14)] {
-                let lim = libc::rlimit { rlim_cur: value, rlim_max: value };
+                let lim = libc::rlimit {
+                    rlim_cur: value,
+                    rlim_max: value,
+                };
                 if libc::setrlimit(resource, &lim) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -93,7 +107,10 @@ static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 /// binary are left alone.
 extern "C" fn open_fd_before_fork() {
     let me = unsafe { libc::pthread_self() } as u64;
-    if ARMED_THREAD.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if ARMED_THREAD
+        .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     let mut pipe = [0; 2];
@@ -117,15 +134,28 @@ fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
     let _serial = one_at_a_time();
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
-        assert_eq!(unsafe { libc::pthread_atfork(Some(open_fd_before_fork), None, None) }, 0);
+        assert_eq!(
+            unsafe { libc::pthread_atfork(Some(open_fd_before_fork), None, None) },
+            0
+        );
     });
     for walk in [FdWalk::Range, FdWalk::Proc, FdWalk::Limit] {
         force_fd_walk(walk);
         ARMED_THREAD.store(unsafe { libc::pthread_self() } as u64, Ordering::SeqCst);
         let mut child = spawn_helper(exe()).unwrap();
-        assert_eq!(ARMED_THREAD.load(Ordering::SeqCst), 0, "{walk:?}: the handler ran");
-        let (read_end, high) = (PIPE_READ.swap(-1, Ordering::SeqCst), PIPE_WRITE.swap(-1, Ordering::SeqCst));
-        assert!(read_end >= 0 && high >= 900, "{walk:?}: the handler opened its pipe");
+        assert_eq!(
+            ARMED_THREAD.load(Ordering::SeqCst),
+            0,
+            "{walk:?}: the handler ran"
+        );
+        let (read_end, high) = (
+            PIPE_READ.swap(-1, Ordering::SeqCst),
+            PIPE_WRITE.swap(-1, Ordering::SeqCst),
+        );
+        assert!(
+            read_end >= 0 && high >= 900,
+            "{walk:?}: the handler opened its pipe"
+        );
         unsafe {
             libc::close(high);
             libc::fcntl(read_end, libc::F_SETFL, libc::O_NONBLOCK);
@@ -133,11 +163,18 @@ fn an_fd_opened_right_before_the_fork_does_not_reach_the_helper() {
         // No other test here forks while this one runs, so a copy of the
         // write end could only be in the helper. The wait ends at the first
         // end of file; the bound is for a loaded machine.
-        let mut pfd = libc::pollfd { fd: read_end, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: read_end,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         unsafe { libc::poll(&mut pfd, 1, 30_000) };
         let mut byte = 0u8;
         let n = unsafe { libc::read(read_end, (&mut byte as *mut u8).cast(), 1) };
-        assert_eq!(n, 0, "{walk:?}: end of file, not EAGAIN: the helper holds no copy");
+        assert_eq!(
+            n, 0,
+            "{walk:?}: end of file, not EAGAIN: the helper holds no copy"
+        );
         unsafe { libc::close(read_end) };
         let _ = child.kill();
         let _ = child.wait();

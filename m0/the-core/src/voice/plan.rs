@@ -272,7 +272,7 @@ pub(super) fn plan(core: &mut TheCore, text: &str) -> Plan {
                     .icons
                     .app_name_for(id)
                     .map(str::to_owned)
-                    .or_else(|| appsearch::lookup_window_app(id).map(|i| i.name));
+                    .or_else(|| appsearch::known_window_app(id).map(|i| i.name));
                 closed_names(name.as_deref(), id)
             })
             .collect();

@@ -16,7 +16,11 @@ fn a_killed_helper_leaves_no_zombie() {
             48,
             Duration::ZERO,
         );
-        assert_eq!(got, the_core::iconhelper::Decoded::Transient, "no time to answer");
+        assert_eq!(
+            got,
+            the_core::iconhelper::Decoded::Transient,
+            "no time to answer"
+        );
     }
     // No child left, exited or not: waitpid has nothing to reap.
     let mut status = 0;

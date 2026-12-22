@@ -471,7 +471,10 @@ impl TheCore {
             }
             None => {
                 tracing::debug!(output = %output.name(), "style: no copy of this screen");
-                self.style_fade.covers.remove(output);
+                // This frame still has the earlier copy, so ask for another.
+                if self.style_fade.covers.remove(output).is_some() {
+                    self.queue_redraw_output(output);
+                }
             }
         }
         if self.style_fade.waiting.is_empty() {

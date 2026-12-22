@@ -276,7 +276,7 @@ function lineChild(ctx, life, argv, { onStart = null, onLine }) {
 export const TILING_MODES = [
     'tiled', 'bsp', 'mixed', 'mixed-bsp', 'mixed-rows', 'mixed-row', 'rows', 'row',
     'monocle', 'stack', 'spiral', 'dwindle', 'smeary', 'smeary-horizontal',
-    'smeary-vertical', 'rio',
+    'smeary-vertical', 'rio', 'chill',
 ];
 
 // The mode the Tiling pill turns on is config's `layout.tilingMode` when the core

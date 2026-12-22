@@ -51,3 +51,14 @@ certificate bundle; and MPL-2.0, a file-level copyleft, for `option-ext`
 does not extend to the rest of the program). CI checks the graph against that
 list; `cargo deny --config ../../deny.toml list` in either crate directory
 prints the full inventory.
+
+## Sounds
+
+Files in `m0/the-theme/sounds`. The ones not listed here belong to Workspace.
+
+- `startup.ogg`: "UI Completed Status Alert Notification SFX002" by Headphaze,
+  made shorter and quieter. <https://freesound.org/people/Headphaze/sounds/277032/>,
+  licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- `warning.ogg`: "Warning sound notification" by Froey_.
+  <https://freesound.org/people/Froey_/sounds/818442/>, released under
+  [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).

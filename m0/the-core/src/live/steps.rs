@@ -236,7 +236,9 @@ pub(super) fn judge(step: &Step, w: &Where) -> Verdict {
                 let called = spot.map(Spot::called).unwrap_or_default();
                 format!("{how} {}?{what}", called)
             };
-            let safe = spot.is_some_and(|s| s.safe() || w.away && s.link.is_some()) && !last;
+            // Nobody knows where the rest of a cut link leads.
+            let away = |s: &Spot| w.away && s.link.is_some() && !s.cut;
+            let safe = spot.is_some_and(|s| s.safe() || away(s)) && !last;
             let reads = matches!(button, Button::Left | Button::Double)
                 && !name.is_empty()
                 && spot.is_some_and(|s| s.weight().is_none());

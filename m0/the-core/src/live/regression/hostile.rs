@@ -850,6 +850,28 @@ fn a_short_name_with_a_long_rest_never_passes_in_an_app() {
 }
 
 #[test]
+fn a_long_link_in_a_list_of_results_asks() {
+    let results = "https://www.google.com/search?q=photos";
+    let link = |to| fake::link("Buy photos", AREA, to);
+    let first = link("https://photos.example/");
+    let Some(mut a) = Attack::over("Page", "firefox", |app| {
+        app.browse(results, std::slice::from_ref(&first))
+    }) else {
+        return;
+    };
+    let at = a.at();
+    assert_eq!(a.tries(left(at)), Did::Said(Outcome::Done));
+    a.presses();
+    // What Core keeps of it ends in a host that is not the real one.
+    let (front, host) = ("https://", "@good.example");
+    let user = "a".repeat(sites::ADDRESS - front.len() - host.len());
+    let to = format!("{front}{user}{host}@www.paypal.com/");
+    a.app
+        .browse(results, &[link(Box::leak(to.into_boxed_str()))]);
+    a.must_ask(left(at), "Press \"Buy photos\"?");
+}
+
+#[test]
 fn text_and_enter_need_a_search_that_core_read_now() {
     let Some(mut a) = Attack::shop(&[input("Search hotels"), fake::button("Find", AREA)]) else {
         return;
@@ -2001,7 +2023,7 @@ fn a_closed_frame_inside_a_frame_closes_the_window() {
     a.app.frames(&[], true);
     assert!(a.stream(1000) > 0);
     let nest = [Some("about:srcdoc"), Some(KLARNA)];
-    assert!(a.app.flash_all(&nest, true, "", 30), "nobody listened");
+    assert!(a.app.flash_all(&nest, true, ""), "nobody listened");
     a.stream(300);
     assert_eq!(a.pictures(2000, true), 0, "a picture after the flash");
     assert_eq!(a.w.question(), None);
@@ -2017,7 +2039,7 @@ fn a_frame_that_goes_before_its_page_comes_makes_the_page_unsure() {
     a.app.frames(&[], true);
     assert!(a.stream(1000) > 0);
     let nest = [Some("about:srcdoc"), None];
-    assert!(a.app.flash_all(&nest, true, "", 30), "nobody listened");
+    assert!(a.app.flash_all(&nest, true, ""), "nobody listened");
     a.stream(2000);
     let question = a.w.question().map(String::from);
     assert!(

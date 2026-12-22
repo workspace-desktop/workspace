@@ -1,0 +1,712 @@
+//! Drags, resizes and workspace changes that something cuts short: a password prompt,
+//! the lock screen, a screen that is unplugged, an app that closes out of order.
+use smithay::backend::input::ButtonState;
+use smithay::input::pointer::{ButtonEvent, GrabStartData, MotionEvent};
+use smithay::output::{Output, Scale};
+use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
+use smithay::reexports::wayland_protocols::xdg::shell::client::{
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, XdgToplevel},
+    xdg_wm_base::XdgWmBase,
+};
+use smithay::reexports::wayland_server::Display;
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry, wl_shm, wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+
+use crate::layout::{window_state, LayoutKind};
+use crate::rio::{RioAction, RioPhase, SweepPurpose};
+use crate::screenfit::desk::{plug, DP1_ID, DP2_ID};
+use crate::state::{ClientState, TheCore};
+use crate::workspace::WorkspacePolicy;
+
+const LEFT: u32 = 0x110;
+
+#[derive(Default)]
+struct App {
+    compositor: Option<WlCompositor>,
+    shell: Option<XdgWmBase>,
+    shm: Option<wl_shm::WlShm>,
+    /// The last size each window was asked for.
+    sizes: std::collections::HashMap<usize, (i32, i32)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for App {
+    fn event(
+        app: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
+                "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
+                "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for App {
+    fn event(
+        _: &mut Self,
+        surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, usize> for App {
+    fn event(
+        app: &mut Self,
+        _: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+            app.sizes.insert(*slot, (width, height));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore WlCompositor);
+wayland_client::delegate_noop!(App: ignore WlSurface);
+wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(App: ignore WlShmPool);
+wayland_client::delegate_noop!(App: ignore WlBuffer);
+wayland_client::delegate_noop!(App: ignore XdgWmBase);
+
+type Window = smithay::desktop::Window;
+
+/// Two screens of 1280 by 800 next to each other, and one app.
+struct Desk {
+    events: calloop::EventLoop<'static, crate::CalloopData>,
+    data: crate::CalloopData,
+    conn: Connection,
+    queue: EventQueue<App>,
+    app: App,
+    pool: WlShmPool,
+    side: Output,
+    windows: Vec<(WlSurface, XdgSurface, XdgToplevel)>,
+}
+
+impl Desk {
+    fn new(mode: &str) -> Self {
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut display_handle = display.handle();
+        let mut state = TheCore::new(&mut events, display);
+        let mut screen = |name, id, x| {
+            plug(
+                &mut state,
+                name,
+                id,
+                (1280, 800),
+                Transform::Normal,
+                Scale::Integer(1),
+                (x, 0),
+            )
+        };
+        screen("DP-1", DP1_ID, 0);
+        let side = screen("DP-2", DP2_ID, 1280);
+        state.displays.primary = Some("DP-1".into());
+        state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
+        let (server, client) = UnixStream::pair().unwrap();
+        display_handle
+            .insert_client(server, Arc::new(ClientState::default()))
+            .unwrap();
+        let mut data = crate::CalloopData {
+            state,
+            display_handle,
+        };
+        let conn = Connection::from_socket(client).unwrap();
+        let mut queue = conn.new_event_queue();
+        let _registry = conn.display().get_registry(&queue.handle(), ());
+        let mut app = App::default();
+        for _ in 0..3 {
+            pump(&mut events, &mut data, &conn, &mut queue, &mut app);
+        }
+        let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+        let len = 1280 * 800 * 4;
+        pixels.set_len(len as u64).unwrap();
+        let shm = app.shm.as_ref().unwrap();
+        let pool = shm.create_pool(pixels.as_fd(), len, &queue.handle(), ());
+        Self {
+            events,
+            data,
+            conn,
+            queue,
+            app,
+            pool,
+            side,
+            windows: Vec::new(),
+        }
+    }
+
+    fn state(&mut self) -> &mut TheCore {
+        &mut self.data.state
+    }
+
+    fn pump(&mut self) {
+        for _ in 0..3 {
+            pump(
+                &mut self.events,
+                &mut self.data,
+                &self.conn,
+                &mut self.queue,
+                &mut self.app,
+            );
+        }
+    }
+
+    /// Open a window. It takes the size it is asked for, else 300 by 200.
+    fn open(&mut self) -> (usize, Window) {
+        let slot = self.windows.len();
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.shell.as_ref().unwrap();
+        let xdg = shell.get_xdg_surface(&surface, &q, ());
+        let top = xdg.get_toplevel(&q, slot);
+        surface.commit();
+        self.windows.push((surface, xdg, top));
+        let known: Vec<_> = self.data.state.space.elements().cloned().collect();
+        self.pump();
+        let window = self
+            .data
+            .state
+            .space
+            .elements()
+            .find(|w| !known.contains(w))
+            .unwrap()
+            .clone();
+        self.draw(slot);
+        (slot, window)
+    }
+
+    /// The app draws `slot` at the size it was last asked for.
+    fn draw(&mut self, slot: usize) {
+        let size = self.app.sizes.get(&slot).copied();
+        let (w, h) = size.filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((300, 200));
+        let q = self.queue.handle();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self.pool.create_buffer(0, w, h, 4 * w, format, &q, ());
+        let surface = &self.windows[slot].0;
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+    }
+
+    fn at(&self, window: &Window) -> Option<Point<i32, Logical>> {
+        self.data.state.space.element_location(window)
+    }
+
+    /// Where the drop of `window` would put it, by the screen under its middle.
+    fn screen(&self, window: &Window) -> Option<String> {
+        self.data.state.output_under_window(window)
+    }
+
+    fn focused(&self) -> Option<crate::layout::WinId> {
+        self.data.state.focused_window_id()
+    }
+
+    fn focus(&mut self, window: &Window) {
+        let surface = window.toplevel().unwrap().wl_surface().clone();
+        let keyboard = self.data.state.seat.get_keyboard().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.set_focus(&mut self.data.state, Some(surface), serial);
+    }
+
+    fn point(&mut self, to: (f64, f64)) {
+        let pointer = self.data.state.seat.get_pointer().unwrap();
+        let event = MotionEvent {
+            location: to.into(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 0,
+        };
+        pointer.motion(&mut self.data.state, None, &event);
+    }
+
+    fn button(&mut self, state: ButtonState) {
+        let pointer = self.data.state.seat.get_pointer().unwrap();
+        let event = ButtonEvent {
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 0,
+            button: LEFT,
+            state,
+        };
+        pointer.button(&mut self.data.state, &event);
+    }
+
+    fn press(&mut self, at: (f64, f64)) -> GrabStartData<TheCore> {
+        self.point(at);
+        self.button(ButtonState::Pressed);
+        GrabStartData {
+            focus: None,
+            button: LEFT,
+            location: at.into(),
+        }
+    }
+
+    /// Pick up `window` where the pointer is and carry it to `to`.
+    fn drag(&mut self, window: &Window, to: (f64, f64)) {
+        let from = self.at(window).unwrap() + Point::from((40, 40));
+        let start = self.press((from.x.into(), from.y.into()));
+        let serial = SERIAL_COUNTER.next_serial();
+        let state = self.state();
+        assert!(state.start_window_move(window.clone(), start, serial));
+        self.point(to);
+    }
+
+    /// What the hotplug code does when the side screen goes.
+    fn unplug(&mut self) {
+        let side = self.side.clone();
+        let state = self.state();
+        let gone = state.space.output_geometry(&side).unwrap();
+        let left = Rectangle::new((0, 0).into(), gone.size);
+        crate::udev::rehome_stranded(&mut state.space, gone, left);
+        state.space.unmap_output(&side);
+        crate::udev::end_grabs_of_lost_screen(state);
+        state.arrange_all();
+        crate::udev::keep_pointer_on_a_screen(state);
+        self.pump();
+    }
+}
+
+fn pump(
+    events: &mut calloop::EventLoop<'static, crate::CalloopData>,
+    data: &mut crate::CalloopData,
+    conn: &Connection,
+    queue: &mut EventQueue<App>,
+    app: &mut App,
+) {
+    conn.flush().unwrap();
+    events.dispatch(Duration::ZERO, data).unwrap();
+    data.display_handle.flush_clients().unwrap();
+    if let Some(read) = conn.prepare_read() {
+        let _ = read.read();
+    }
+    queue.dispatch_pending(app).unwrap();
+}
+
+#[test]
+fn a_prompt_puts_a_dragged_tile_back() {
+    let mut desk = Desk::new("tiled");
+    let (_, a) = desk.open();
+    let (_, b) = desk.open();
+    let before = (desk.at(&a), desk.at(&b));
+    let over = before.1.unwrap() + Point::from((60, 60));
+    desk.drag(&a, (over.x.into(), over.y.into()));
+    assert_ne!(desk.at(&a), before.0);
+    let prompt = b.toplevel().unwrap().wl_surface().clone();
+    desk.state().apply_modal(Some(prompt));
+    desk.pump();
+    assert_eq!((desk.at(&a), desk.at(&b)), before);
+    // The same move with a real release swaps them.
+    desk.state().apply_modal(None);
+    desk.button(ButtonState::Released);
+    desk.drag(&a, (over.x.into(), over.y.into()));
+    desk.button(ButtonState::Released);
+    desk.pump();
+    assert_ne!((desk.at(&a), desk.at(&b)), before);
+}
+
+#[test]
+fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
+    // A tile in the hand.
+    let mut desk = Desk::new("tiled");
+    let (slot, w) = desk.open();
+    desk.state().hand_window_to_output(&w, "DP-2");
+    desk.state().arrange_all();
+    desk.pump();
+    desk.draw(slot);
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
+    desk.drag(&w, (1700.0, 300.0));
+    desk.unplug();
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+    let pointer = desk.state().seat.get_pointer().unwrap();
+    assert!(pointer.current_location().x < 1280.0);
+
+    // A tile carried down until most of it is below the screen.
+    let mut desk = Desk::new("tiled");
+    let (slot, w) = desk.open();
+    desk.state().hand_window_to_output(&w, "DP-2");
+    desk.state().arrange_all();
+    desk.pump();
+    desk.draw(slot);
+    let tile = desk.app.sizes[&slot];
+    desk.drag(&w, (1700.0, 790.0));
+    assert_eq!(desk.screen(&w), None);
+    desk.unplug();
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+    assert!(!desk.state().window_floats(&w));
+    assert_eq!(desk.app.sizes[&slot], tile);
+
+    // A float left like that is noted, so it goes back when the screen returns.
+    let mut desk = Desk::new("floating");
+    let (_, w) = desk.open();
+    let state = desk.state();
+    state.space.map_element(w.clone(), (1500, 750), false);
+    let side = state.space.outputs().find(|o| o.name() == "DP-2").unwrap();
+    let side = state.space.output_geometry(side).unwrap();
+    let mut book = Default::default();
+    crate::screenreturn::remember_away(&mut book, &state.space, &state.workspaces, 0, "side", side);
+    assert_eq!(book.len(), 1);
+
+    // A float being resized from its top left corner. Its app answers later.
+    let mut desk = Desk::new("floating");
+    let (slot, w) = desk.open();
+    let state = desk.state();
+    state.space.map_element(w.clone(), (1500, 200), false);
+    let start = desk.press((1505.0, 205.0));
+    let serial = SERIAL_COUNTER.next_serial();
+    let state = desk.state();
+    assert!(state.start_window_resize(w.clone(), start, serial, (1505.0, 205.0).into()));
+    desk.point((1455.0, 155.0));
+    desk.unplug();
+    desk.draw(slot);
+    assert_eq!(desk.app.sizes[&slot], (350, 250));
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+
+    // Let go just before the screen goes.
+    let mut desk = Desk::new("floating");
+    let (slot, w) = desk.open();
+    let state = desk.state();
+    state.space.map_element(w.clone(), (1500, 200), false);
+    let start = desk.press((1505.0, 205.0));
+    let serial = SERIAL_COUNTER.next_serial();
+    let state = desk.state();
+    assert!(state.start_window_resize(w.clone(), start, serial, (1505.0, 205.0).into()));
+    desk.point((1455.0, 155.0));
+    desk.button(ButtonState::Released);
+    let side = desk.data.state.space.output_geometry(&desk.side).unwrap();
+    let left = Rectangle::new((0, 0).into(), side.size);
+    crate::udev::rehome_stranded(&mut desk.state().space, side, left);
+    desk.pump();
+    desk.draw(slot);
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+}
+
+#[test]
+fn fewer_workspaces_wait_for_a_prompt() {
+    let mut desk = Desk::new("floating");
+    let state = desk.state();
+    state.set_workspace_policy(WorkspacePolicy::Fixed { count: 4 });
+    let mut windows = Vec::new();
+    for i in [0, 1, 3] {
+        desk.state().activate_workspace(i);
+        windows.push(desk.open().1);
+    }
+    let shown = |s: &TheCore| s.space.elements().count();
+    let kept = |s: &TheCore| s.workspaces.iter().map(|w| w.stashed.len()).sum::<usize>();
+    let prompt = windows[2].toplevel().unwrap().wl_surface().clone();
+    let state = desk.state();
+    state.apply_modal(Some(prompt));
+    state.set_workspace_policy(WorkspacePolicy::Fixed { count: 2 });
+    assert_eq!((state.workspaces.len(), state.active_workspace), (4, 3));
+    state.apply_modal(None);
+    assert_eq!((state.workspaces.len(), state.active_workspace), (2, 1));
+    assert_eq!((shown(state), kept(state)), (2, 1));
+    state.activate_workspace(0);
+    assert_eq!((shown(state), kept(state)), (1, 2));
+}
+
+#[test]
+fn an_app_cannot_change_the_workspace_behind_the_lock_screen() {
+    let mut desk = Desk::new("floating");
+    let (_, a) = desk.open();
+    let (other, b) = desk.open();
+    let (a_id, b_id) = (window_state(&a).unwrap().id, window_state(&b).unwrap().id);
+    let lock = |desk: &mut Desk, w: &Window| {
+        desk.focus(w);
+        let surface = w.toplevel().unwrap().wl_surface().clone();
+        let state = desk.state();
+        state.lock.active = Some(1);
+        state.lock.restore = Some(surface);
+    };
+    lock(&mut desk, &a);
+    desk.windows[other].2.set_fullscreen(None);
+    desk.pump();
+    assert_eq!(desk.state().active_workspace, 0);
+    assert!(desk.at(&a).is_some());
+    desk.state().end_lock();
+    assert_eq!(desk.focused(), Some(a_id));
+    assert_eq!(desk.state().active_workspace, 0);
+
+    // The window that had the keyboard minimises itself. The next one gets it.
+    let mut desk = Desk::new("floating");
+    let (first, a) = desk.open();
+    let (_, b) = desk.open();
+    assert_eq!(window_state(&b).unwrap().id, b_id);
+    lock(&mut desk, &a);
+    desk.windows[first].2.set_minimized();
+    desk.pump();
+    assert!(desk.at(&a).is_none());
+    // It stays minimised until the user is back: no workspace switches now.
+    let id = window_state(&a).unwrap().id as u32;
+    assert!(!desk.state().restore_window_by_id(id));
+    assert!(desk.at(&a).is_none());
+    desk.focus(&a);
+    desk.state().end_lock();
+    assert_eq!(desk.focused(), Some(b_id));
+    assert!(desk.state().restore_window_by_id(id));
+    assert!(desk.at(&a).is_some());
+
+    // Its window closes, and its surface stays.
+    let mut desk = Desk::new("floating");
+    let (first, a) = desk.open();
+    let (_, b) = desk.open();
+    assert_eq!(window_state(&b).unwrap().id, b_id);
+    lock(&mut desk, &a);
+    let (_surface, xdg, top) = desk.windows.remove(first);
+    top.destroy();
+    xdg.destroy();
+    desk.pump();
+    let state = desk.state();
+    assert!(state.lock.restore.as_ref().is_some_and(|s| s.alive()));
+    state.end_lock();
+    assert_eq!(desk.focused(), Some(b_id));
+}
+
+#[test]
+fn an_app_that_closes_its_surface_first_leaves_nothing_behind() {
+    let mut desk = Desk::new("floating");
+    let (slot, w) = desk.open();
+    let id = window_state(&w).unwrap().id;
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    assert!(desk.state().fullscreen_origins.contains_key(&id));
+    let (surface, xdg, top) = desk.windows.remove(slot);
+    surface.destroy();
+    desk.pump();
+    desk.state().space.refresh();
+    top.destroy();
+    xdg.destroy();
+    desk.pump();
+    let state = desk.state();
+    assert!(state.fullscreen_origins.is_empty());
+    assert!(state.maximize_homes.is_empty());
+    assert!(!state.mru_windows.contains(&id));
+}
+
+#[test]
+fn a_new_screen_mode_waits_for_the_end_of_a_callback() {
+    // The settings changed and nobody noticed before the drag did.
+    let stale = |desk: &mut Desk| {
+        let kinds = &mut desk.state().workspaces[0].kinds;
+        assert_eq!(
+            kinds.insert("DP-1".into(), LayoutKind::Rows).unwrap(),
+            LayoutKind::Tiled
+        );
+    };
+    let kind = |desk: &mut Desk| desk.state().workspaces[0].kinds["DP-1"];
+
+    let mut desk = Desk::new("tiled");
+    let (_, a) = desk.open();
+    let (_, b) = desk.open();
+    let over = desk.at(&b).unwrap() + Point::from((60, 60));
+    desk.drag(&a, (over.x.into(), over.y.into()));
+    stale(&mut desk);
+    desk.button(ButtonState::Released);
+    assert_eq!(kind(&mut desk), LayoutKind::Rows);
+    desk.pump();
+    assert_eq!(kind(&mut desk), LayoutKind::Tiled);
+
+    // The gap between the two, moved to and fro.
+    let edge = desk.at(&a).unwrap().x.max(desk.at(&b).unwrap().x);
+    let at = (f64::from(edge) - 4.0, 400.0);
+    let action = desk.state().with_layout_on("DP-1", |layout, space, area| {
+        layout.pointer_action(space, area, at.into())
+    });
+    let crate::layout::PointerAction::ResizeGutter { gutter } = action else {
+        panic!("no gap at {at:?}");
+    };
+    let start = desk.press(at);
+    let grab = crate::grabs::GutterResizeGrab::new(start, gutter, "DP-1".into(), at.into());
+    let pointer = desk.state().seat.get_pointer().unwrap();
+    let serial = SERIAL_COUNTER.next_serial();
+    let focus = smithay::input::pointer::Focus::Clear;
+    pointer.set_grab(desk.state(), grab, serial, focus);
+    stale(&mut desk);
+    desk.point((at.0 + 50.0, at.1));
+    desk.point((at.0 + 20.0, at.1));
+    assert_eq!(kind(&mut desk), LayoutKind::Rows);
+    desk.pump();
+    assert_eq!(kind(&mut desk), LayoutKind::Tiled);
+}
+
+#[test]
+fn a_window_maximised_as_a_float_becomes_a_tile_afterwards() {
+    let mut desk = Desk::new("tiled");
+    let (slot, w) = desk.open();
+    let tile = (desk.at(&w), desk.app.sizes[&slot]);
+    let state = desk.state();
+    state.set_workspace_layout(0, LayoutKind::Floating);
+    desk.app.sizes.insert(slot, (300, 200));
+    desk.draw(slot);
+    desk.state().space.map_element(w.clone(), (200, 200), false);
+    desk.windows[slot].2.set_maximized();
+    desk.pump();
+    desk.draw(slot);
+    desk.state().set_workspace_layout(0, LayoutKind::Tiled);
+    desk.pump();
+    desk.state().arrange_all();
+    desk.windows[slot].2.unset_maximized();
+    desk.pump();
+    assert_eq!((desk.at(&w), desk.app.sizes[&slot]), tile);
+}
+
+#[test]
+fn a_tile_maximised_before_it_took_its_size_gets_it_afterwards() {
+    let mut desk = Desk::new("tiled");
+    let (slot, w) = desk.open();
+    let tile = (desk.at(&w), desk.app.sizes[&slot]);
+    let (other, _) = desk.open();
+    desk.draw(slot);
+    assert_ne!(desk.app.sizes[&slot], tile.1);
+    // Its neighbour closes. It is asked to fill the screen, and maximises itself first.
+    let (surface, xdg, top) = desk.windows.remove(other);
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    desk.pump();
+    assert_eq!(desk.app.sizes[&slot], tile.1);
+    desk.windows[slot].2.set_maximized();
+    desk.pump();
+    desk.draw(slot);
+    desk.state().arrange_all();
+    desk.windows[slot].2.unset_maximized();
+    desk.pump();
+    assert_eq!((desk.at(&w), desk.app.sizes[&slot]), tile);
+}
+
+#[test]
+fn rio_leaves_fullscreen_alone_and_the_release_to_nobody() {
+    let mut desk = Desk::new("rio");
+    let (slot, w) = desk.open();
+    let on = |desk: &Desk, w: &Window| {
+        let at = desk.at(w).unwrap() + Point::from((20, 20));
+        Point::<f64, Logical>::from((at.x.into(), at.y.into()))
+    };
+    let held = ("mouse".to_string(), LEFT);
+    let pick = |desk: &mut Desk, action, at| {
+        let state = desk.state();
+        state.rio.phase = Some(RioPhase::Pick(action));
+        state.rio.held.push(held.clone());
+        state.rio_button(true, true, at, true);
+    };
+    // The press that hides or closes a window is still down.
+    let at = on(&desk, &w);
+    pick(&mut desk, RioAction::Hide, at);
+    assert!(desk.state().rio.phase.is_none());
+    assert!(desk.state().swallowed_buttons.contains(&held));
+    desk.pump();
+    assert!(desk.at(&w).is_none());
+    let id = window_state(&w).unwrap().id as u32;
+    assert!(desk.state().restore_window_by_id(id));
+
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(slot);
+    let place = (desk.at(&w), desk.app.sizes[&slot]);
+    for action in [RioAction::Move, RioAction::Resize] {
+        let at = on(&desk, &w);
+        pick(&mut desk, action, at);
+        assert!(desk.state().rio.phase.is_none());
+    }
+    desk.pump();
+    assert_eq!((desk.at(&w), desk.app.sizes[&slot]), place);
+}
+
+#[test]
+fn a_tile_swept_with_rio_floats_and_leaves_no_hole() {
+    let rect = Rectangle::new((300, 200).into(), (400, 300).into());
+    let sweep = |desk: &mut Desk, w: &Window| {
+        let state = desk.state();
+        state.rio.phase = Some(RioPhase::Sweep {
+            purpose: SweepPurpose::Resize(w.clone()),
+            anchor: Some((300.0, 200.0).into()),
+            current: (700.0, 500.0).into(),
+        });
+        state.rio_button(false, false, (700.0, 500.0).into(), true);
+        desk.pump();
+    };
+    // A mode with nothing but tiles keeps them.
+    let mut desk = Desk::new("tiled");
+    let (_, w) = desk.open();
+    let before = (desk.at(&w), desk.app.sizes[&0]);
+    sweep(&mut desk, &w);
+    assert_eq!((desk.at(&w), desk.app.sizes[&0]), before);
+
+    let mut desk = Desk::new("mixed");
+    let (_, a) = desk.open();
+    let (_, b) = desk.open();
+    sweep(&mut desk, &a);
+    assert!(desk.state().window_floats(&a));
+    assert_eq!(desk.at(&a), Some(rect.loc));
+    assert_eq!(desk.app.sizes[&0], (400, 300));
+    // The other one has the screen for itself.
+    assert!(desk.app.sizes[&1].0 > 1200, "{:?}", desk.app.sizes);
+    assert!(!desk.state().window_floats(&b));
+
+    // On to a screen with nothing but tiles. It becomes one of them.
+    let mut desk = Desk::new("mixed");
+    let (_, w) = desk.open();
+    let state = desk.state();
+    let area = state.work_area_for("DP-2");
+    let nothing = crate::layout::LayoutSnapshot { items: vec![] };
+    let tiled = crate::layout::build(LayoutKind::Tiled, nothing, area);
+    let ws = &mut state.workspaces[0];
+    ws.layouts.insert("DP-2".into(), tiled);
+    ws.kinds.insert("DP-2".into(), ws.kind);
+    desk.state().rio.phase = Some(RioPhase::Sweep {
+        purpose: SweepPurpose::Resize(w.clone()),
+        anchor: Some((1580.0, 200.0).into()),
+        current: (1980.0, 500.0).into(),
+    });
+    let state = desk.state();
+    state.rio_button(false, false, (1980.0, 500.0).into(), true);
+    desk.pump();
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
+    assert!(!desk.state().window_floats(&w));
+    assert!(desk.app.sizes[&0].0 > 1200, "{:?}", desk.app.sizes);
+
+    // The window went fullscreen during the sweep.
+    let mut desk = Desk::new("mixed");
+    let (slot, w) = desk.open();
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(slot);
+    let before = (desk.at(&w), desk.app.sizes[&slot]);
+    sweep(&mut desk, &w);
+    assert_eq!((desk.at(&w), desk.app.sizes[&slot]), before);
+
+    // Without a layout yet, the mode decides, on every screen.
+    let mut desk = Desk::new("mixed");
+    let (_, b) = desk.open();
+    let ws = &mut desk.state().workspaces[0];
+    ws.clear_layouts();
+    ws.kind = LayoutKind::Rio;
+    assert!(desk.state().window_floats(&b));
+}

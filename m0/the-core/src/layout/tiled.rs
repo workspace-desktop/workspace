@@ -13,8 +13,8 @@
 //! - The tree stores only [`WinId`]s in its leaves and mints [`NodeId`]s
 //!   internally.
 //! - [`Tiled::compute`] is a pure function `area -> Vec<(WinId, Rectangle)>`: it
-//!   walks the tree and lays out rects with a fixed [`GAP`] gutter, touching no
-//!   compositor state.
+//!   walks the tree and lays out rects with a [`gap`] gutter and an [`edge_margin`]
+//!   inset from the area, touching no compositor state.
 //! - [`Tiled::diff`] is the pure configure-diff: given the freshly computed
 //!   rects it returns only the ones whose geometry *changed* vs the per-window
 //!   cache, which is exactly what must be re-`configure`d.
@@ -37,34 +37,82 @@ use super::{
     Orientation, Placement, PointerAction, Side, TabBar, TabSegment, WinId,
 };
 
-/// Inset applied around and between tiles, in logical pixels. A single knob: it
-/// is subtracted as a half-gap on every interior edge of every leaf, so adjacent
-/// tiles end up `GAP` px apart — and the whole grid is inset by a further `GAP`
-/// from the work-area edge, so the margin around the outside MATCHES the gutters
-/// inside it. Bumping this is the only change needed to retune spacing.
-static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+/// Default for both [`gap`] and [`edge_margin`] (config `layout.gap`), in
+/// logical pixels.
+pub const DEFAULT_GAP: i32 = 8;
+
+/// Space between tiles, in logical pixels. It is subtracted as a half-gap on
+/// every interior edge of every leaf, so adjacent tiles end up `gap()` px apart.
+static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(DEFAULT_GAP);
+
+/// Space between the grid and the work-area edge, in logical pixels (config
+/// `layout.edgeMargin`, which falls back to `layout.gap`, so by default the
+/// margin around the grid matches the gutters inside it).
+static EDGE_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(DEFAULT_GAP);
+
+/// Clamp a configured spacing to 0..=128 and round it UP to even: the layout
+/// splits the gap half-and-half between neighbors, so an odd width would round
+/// down twice (5 -> 4, 1 -> 0) while gutter hit-testing still used the
+/// requested width. The edge margin is rounded the same way so both settings
+/// behave alike.
+pub(crate) fn even_px(px: i32) -> i32 {
+    ((px.clamp(0, 128) + 1) / 2) * 2
+}
 
 /// Set the tile gutter width (config `layout.gap`, px). Applied by
 /// [`TheCore::with_layout`](crate::state) before every layout pass.
 pub fn set_gap(px: i32) {
-    // Rounded UP to even: the layout splits the gap half-and-half between
-    // neighbors, so an odd width would round down twice (5 -> 4, 1 -> 0)
-    // while gutter hit-testing still used the requested width.
-    let even = ((px.clamp(0, 128) + 1) / 2) * 2;
-    GAP_PX.store(even, std::sync::atomic::Ordering::Relaxed);
+    GAP_PX.store(even_px(px), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Set the margin between the grid and the work-area edge (config
+/// `layout.edgeMargin`, px, already resolved to the gap when unset). Applied
+/// next to [`set_gap`].
+pub fn set_edge_margin(px: i32) {
+    EDGE_PX.store(even_px(px), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test `(gap, edge margin)` override, so a test can lay out with other
+    /// spacings without racing the tests that read the globals on other threads.
+    static TEST_SPACING: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `gap` and `edge` as the spacing on this thread only.
+#[cfg(test)]
+pub(crate) fn with_spacing<R>(gap: i32, edge: i32, f: impl FnOnce() -> R) -> R {
+    TEST_SPACING.with(|s| s.set(Some((even_px(gap), even_px(edge)))));
+    let out = f();
+    TEST_SPACING.with(|s| s.set(None));
+    out
 }
 
 /// The current tile gutter width.
-fn gap() -> i32 {
+pub(crate) fn gap() -> i32 {
+    #[cfg(test)]
+    if let Some((g, _)) = TEST_SPACING.with(|s| s.get()) {
+        return g;
+    }
     GAP_PX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The current margin between the grid and the work-area edge. Chill, snapped
+/// windows and (when `layout.maximizeGap` is on) maximised windows keep it too.
+pub(crate) fn edge_margin() -> i32 {
+    #[cfg(test)]
+    if let Some((_, e)) = TEST_SPACING.with(|s| s.get()) {
+        return e;
+    }
+    EDGE_PX.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Default split axis for a freshly created two-window split. Horizontal =
 /// side-by-side (the new window opens to the right of the focused one).
 const DEFAULT_ORIENTATION: Orientation = Orientation::Horizontal;
 
-/// Extra px around a gutter's `GAP`-wide strip that still counts as a grab, so the
-/// 4px gap between tiles is comfortably clickable.
+/// Extra px around a gutter's `gap()`-wide strip that still counts as a grab, so
+/// even a narrow gap between tiles is comfortably clickable.
 const GUTTER_GRAB_SLOP: i32 = 6;
 
 /// Height (px) of a stack's tab strip, reserved at the top of the tile; the active
@@ -484,12 +532,11 @@ impl Tree {
         let orientation = match side {
             Side::Left | Side::Right => Orientation::Horizontal,
             Side::Top | Side::Bottom => Orientation::Vertical,
-            Side::Center => DEFAULT_ORIENTATION,
         };
-        // new_win goes BEFORE target for Left/Top, AFTER for Right/Bottom/Center.
+        // new_win goes BEFORE target for Left/Top, AFTER for Right/Bottom.
         let children = match side {
             Side::Left | Side::Top => vec![new_leaf, target],
-            _ => vec![target, new_leaf],
+            Side::Right | Side::Bottom => vec![target, new_leaf],
         };
 
         // Resolve target's parent BEFORE inserting the new split. `parent_of` scans
@@ -617,7 +664,7 @@ impl Tree {
 }
 
 /// Pure geometry: walk `tree` over `area`, emitting one rect per leaf. Each leaf
-/// rect is the node's slice of its parent's span, inset by [`GAP`]. Recursive,
+/// rect is the node's slice of its parent's span, inset by [`gap`]. Recursive,
 /// allocation-light, and entirely free of compositor state — the unit tests
 /// exercise this directly.
 fn layout_tree(
@@ -626,13 +673,15 @@ fn layout_tree(
 ) -> Vec<(WinId, Rectangle<i32, Logical>)> {
     let mut out = Vec::with_capacity(tree.len());
     if let Some(root) = tree.root {
-        // Outer margin: a FULL gap, so the space around the grid reads the same as
-        // the space between tiles. Each leaf then takes another half-gap off its own
-        // edges, and two neighbours contribute half each — so an interior gutter is
-        // gap() wide and the outer margin is gap() too. (It used to inset by half,
-        // which made the screen edge look half as loose as every gutter and left the
-        // wallpaper barely visible around the grid.)
-        layout_node(tree, root, inset(area, gap()), &mut out, 0);
+        // Outer margin: the whole edge margin, applied once here. Each leaf then
+        // takes a half-gap off its interior edges only (see `gap_cell`), and two
+        // neighbours contribute half each, so an interior gutter is gap() wide and
+        // the space at the screen edge is edge_margin(). By default the two match.
+        layout_node(tree, root, inset(area, edge_margin()), &mut out, 0);
+        let bounds = tile_bounds(area);
+        for (_, r) in out.iter_mut() {
+            *r = keep_inside(*r, bounds);
+        }
     }
     out
 }
@@ -740,8 +789,40 @@ fn inset(rect: Rectangle<i32, Logical>, by: i32) -> Rectangle<i32, Logical> {
     )
 }
 
-/// Inset a child cell's *interior* edges by `GAP / 2` so adjacent siblings end up
-/// `GAP` px apart. The first/last child along the split axis keep their outer
+/// Where tiles may go: the work area inset by the edge margin, or the whole work
+/// area when the margin leaves nothing.
+fn tile_bounds(area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    let inner = inset(area, edge_margin());
+    if inner.size.w > 0 && inner.size.h > 0 {
+        inner
+    } else {
+        area
+    }
+}
+
+/// `r` shrunk to fit `bounds` and moved the shortest way inside it. On a screen
+/// with more tiles than fit, a tile narrower than the gap would otherwise start
+/// past the work area, at or beyond the next screen's origin, and that screen
+/// would take the window.
+fn keep_inside(
+    r: Rectangle<i32, Logical>,
+    bounds: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let w = r.size.w.min(bounds.size.w.max(1));
+    let h = r.size.h.min(bounds.size.h.max(1));
+    let x = r.loc.x.clamp(
+        bounds.loc.x,
+        bounds.loc.x + (bounds.size.w - w.max(1)).max(0),
+    );
+    let y = r.loc.y.clamp(
+        bounds.loc.y,
+        bounds.loc.y + (bounds.size.h - h.max(1)).max(0),
+    );
+    Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+}
+
+/// Inset a child cell's *interior* edges by `gap() / 2` so adjacent siblings end
+/// up `gap()` px apart. The first/last child along the split axis keep their outer
 /// edge flush (the outer margin is already applied once at the root in
 /// [`layout_tree`]); only shared boundaries are gapped.
 fn gap_cell(
@@ -752,18 +833,23 @@ fn gap_cell(
 ) -> Rectangle<i32, Logical> {
     let half = gap() / 2;
     let (mut loc, mut size) = (cell.loc, cell.size);
+    // A cell narrower than half the gap keeps its start inside itself, so the
+    // gutters built from these cells stay where the tiles are.
+    let lead = |len: i32| half.min((len - 1).max(0));
     if horizontal {
         if idx > 0 {
-            loc.x += half;
-            size.w -= half;
+            let s = lead(size.w);
+            loc.x += s;
+            size.w -= s;
         }
         if idx + 1 < count {
             size.w -= half;
         }
     } else {
         if idx > 0 {
-            loc.y += half;
-            size.h -= half;
+            let s = lead(size.h);
+            loc.y += s;
+            size.h -= s;
         }
         if idx + 1 < count {
             size.h -= half;
@@ -964,10 +1050,16 @@ pub struct Tiled {
     gutters: Vec<Gutter>,
     /// Stack tab strips from the last [`arrange`](Tiled::arrange) (drawn + clicked).
     tabs: Vec<TabBar>,
+    /// Windows outside the tree that cover it fullscreen: Mixed's fullscreen floats
+    /// (a few at most). Mixed sets this before every call that arranges. The arrange
+    /// then treats the tree as covered, the same as for a fullscreen tile: no
+    /// gutters or tab strips, and the stacking from before its re-maps comes back.
+    pub(super) cover_outside: Vec<WinId>,
 }
 
 impl Tiled {
     /// A fresh, empty BSP tiled layout.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -981,8 +1073,8 @@ impl Tiled {
     }
 
     /// Re-absorb the windows described by `snap` as tiled leaves (BSP), in snapshot
-    /// order. Used by [`build`](super::build) when a workspace is switched *to*
-    /// Tiled so existing windows are tiled rather than dropped.
+    /// order.
+    #[cfg(test)]
     pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
         Self::from_snapshot_with(snap, TilingStrategy::Bsp)
     }
@@ -1012,12 +1104,14 @@ impl Tiled {
         if ids.is_empty() {
             return Vec::new();
         }
-        // Outer margin, so the wallpaper shows around the grid and the screen edge
-        // reads the same as the gutters inside it (see `layout_tree`): half here,
-        // half again per tile below. MONOCLE is deliberately excluded — its contract
-        // is that every window fills the work area exactly (Macroscope High), which
-        // is also what a user picking "one window at a time" is asking for.
-        let outer = inset(area, gap() / 2);
+        // Outer margin, so the wallpaper shows around the grid (see `layout_tree`).
+        // Every tile below loses a half-gap on all four sides, so the area is first
+        // inset by the edge margin minus that half-gap; an edge margin smaller than
+        // half the gap makes this negative, which grows the area instead. MONOCLE
+        // is deliberately excluded: its contract is that every window fills the
+        // work area exactly (Macroscope High), which is also what a user picking
+        // "one window at a time" is asking for.
+        let outer = inset(area, edge_margin() - gap() / 2);
         let raw = match self.strategy {
             TilingStrategy::Rows => rows(outer, &ids),
             TilingStrategy::Monocle => monocle(area, &ids),
@@ -1030,14 +1124,17 @@ impl Tiled {
         if self.strategy == TilingStrategy::Monocle {
             return raw;
         }
+        let bounds = tile_bounds(area);
         raw.into_iter()
             .map(|(id, r)| {
                 // Gap each tile, but never drop one: on a degenerate (overcrowded)
                 // output a 0-px tile is clamped to 1px so the window still gets new
-                // geometry rather than going stale at an old position.
+                // geometry rather than going stale at an old position. An edge
+                // margin under half the gap grew `outer` past the work area, so the
+                // tile is then pulled back inside it.
                 let r = inset(r, gap() / 2);
                 let size = Size::from((r.size.w.max(1), r.size.h.max(1)));
-                (id, Rectangle::new(r.loc, size))
+                (id, keep_inside(Rectangle::new(r.loc, size), bounds))
             })
             .collect()
     }
@@ -1090,8 +1187,6 @@ impl Tiled {
                     self.tree.insert(dragged, None);
                 }
             }
-            // Float-out belongs to Mixed mode; in pure tiling it snaps back.
-            DropZone::Float => {}
             // Smeary zones never reach a BSP tree.
             DropZone::NewLane { .. } | DropZone::InLane { .. } => {}
         }
@@ -1194,6 +1289,7 @@ impl Tiled {
 }
 
 impl Layout for Tiled {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "tiled"
     }
@@ -1212,7 +1308,10 @@ impl Layout for Tiled {
 
         // Map first so the window is in the Space; arrange() then reconciles every
         // tile's geometry (including this one) and configures the changed ones.
-        space.map_element(window, area.rect.loc, true);
+        // A fullscreen window handed over from another screen stays where it is.
+        if !crate::layout::keeps_fullscreen_place(space, &window) {
+            space.map_element(window, area.rect.loc, true);
+        }
         self.arrange(space, area);
     }
 
@@ -1252,13 +1351,34 @@ impl Layout for Tiled {
             .filter_map(|w| Some((window_state(w)?.id, w.clone())))
             .collect();
 
+        // A tile that is fullscreen in place (or a fullscreen float of Mixed's,
+        // `cover_outside`) covers the screen, so its gutters and tab strips would
+        // take clicks and draw on top of it. There are none while it lasts; the
+        // arrange after unfullscreen brings them back.
+        let covered_by_fullscreen = !self.cover_outside.is_empty()
+            || by_id.iter().any(|(id, w)| {
+                self.tree.leaves.contains_key(id) && crate::layout::is_fullscreen(w)
+            });
+        if covered_by_fullscreen {
+            self.gutters.clear();
+            self.tabs.clear();
+        }
+        // The whole stacking order before the arrange, every screen's windows,
+        // restored below if a tile gets re-mapped.
+        let order_before: Vec<Window> = if covered_by_fullscreen {
+            space.elements().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let mut remapped: HashSet<WinId> = HashSet::new();
+
         // Stack members under the active tab are fully covered by it (same rect,
         // mapped below): mark them so the render loops stop sending them frame
         // callbacks — a hidden tab otherwise keeps rendering at full rate. Every
         // window on this screen is set explicitly, true or false, each arrange.
         // ... but only under an active tab that is actually opaque. A translucent
         // active window (a terminal at 90 %) shows the tabs behind it, and a member
-        // whose frame callbacks stop would freeze in that see-through (review).
+        // whose frame callbacks stop would freeze in that see-through.
         // What the client declared opaque decides; no declaration means not opaque.
         let covered: HashSet<WinId> = self
             .tree
@@ -1285,8 +1405,16 @@ impl Layout for Tiled {
         for (id, window) in &by_id {
             // Only THIS tree's windows: by_id holds every mapped window, and an
             // arrange of one screen must not uncover another screen's stacks.
-            if self.tree.leaves.contains_key(id) {
-                crate::layout::set_covered(window, covered.contains(id));
+            if let Some(&leaf) = self.tree.leaves.get(id) {
+                // A fullscreen member is shown in front of its stack, not hidden.
+                let hidden = covered.contains(id) && !crate::layout::is_fullscreen(window);
+                crate::layout::set_covered(window, hidden);
+                // The placement mark follows the tree on every arrange, as Smeary's
+                // does. Only map_new, drops and swaps set it before, so a window built
+                // into the tree from a snapshot kept a stale Floating mark: Windows1
+                // reported the tile as floating, and a rebuild from a stash read it
+                // as a float (VM run).
+                set_placement(window, Placement::Tiled(leaf));
             }
         }
 
@@ -1312,7 +1440,9 @@ impl Layout for Tiled {
                 let Some(window) = by_id.get(id) else {
                     continue;
                 };
-                if crate::layout::premaximize_geometry(window).is_none() {
+                if crate::layout::premaximize_geometry(window).is_none()
+                    || crate::layout::is_fullscreen(window)
+                {
                     continue;
                 }
                 crate::layout::set_premaximize_geometry(window, None);
@@ -1349,16 +1479,10 @@ impl Layout for Tiled {
         // make `space.elements().last()` (used for focus) wrong. Skipping the
         // no-op map keeps z-order — and is also the configure-storm guard.
         for (id, geo) in computed {
-            if !changed_ids.contains(&id) {
-                // Unchanged tile: no re-map (z-order) and no size — but its tiled
-                // states are re-asserted, a no-op configure unless something shed
-                // them (a floating screen's sweep while the window was in transit
-                // between screens). Tiles wear them, floats do not, on every arrange
-                // from both sides.
-                if let Some(toplevel) = by_id.get(&id).and_then(|w| w.toplevel()) {
-                    toplevel.with_pending_state(|state| crate::layout::set_tiled_states(state, true));
-                    toplevel.send_pending_configure();
-                }
+            // Fullscreen in place: no tile size, no tiled states, no re-map. Its tile
+            // is forgotten too, so the first arrange after fullscreen sends it.
+            if by_id.get(&id).is_some_and(crate::layout::is_fullscreen) {
+                self.configured.remove(&id);
                 continue;
             }
             let Some(window) = by_id.get(&id) else {
@@ -1377,24 +1501,45 @@ impl Layout for Tiled {
                 // larger monitor arrives still sized for the one it left and overflows
                 // (report: Zen would not shrink onto the smaller top screen); re-issue
                 // the maximise for this work area rather than leave it be.
-                let want = area.rect;
+                let want = crate::state::maximize_area(area.rect);
                 let have = Rectangle::new(
                     space.element_location(window).unwrap_or_default(),
                     window.geometry().size,
                 );
-                if have != want {
+                // A terminal keeps to whole rows and never has this very size. It must
+                // not come to the front on every arrange for that.
+                if have.loc != want.loc {
                     space.map_element(window.clone(), want.loc, false);
-                    if let Some(toplevel) = window.toplevel() {
-                        toplevel.with_pending_state(|state| {
+                    remapped.insert(id);
+                }
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        if have != want {
                             state.size = Some(want.size);
-                            crate::layout::set_tiled_states(state, true);
-                        });
-                        toplevel.send_pending_configure();
-                    }
+                        }
+                        crate::layout::set_tiled_states(state, true);
+                    });
+                    toplevel.send_pending_configure();
+                }
+                // Forget the tile, so the first arrange after unmaximising sends it.
+                self.configured.remove(&id);
+                continue;
+            }
+            if !changed_ids.contains(&id) {
+                // Unchanged tile: no re-map (z-order) and no size — but its tiled
+                // states are re-asserted, a no-op configure unless something shed
+                // them (a floating screen's sweep while the window was in transit
+                // between screens). Tiles wear them, floats do not, on every arrange
+                // from both sides.
+                if let Some(toplevel) = by_id.get(&id).and_then(|w| w.toplevel()) {
+                    toplevel
+                        .with_pending_state(|state| crate::layout::set_tiled_states(state, true));
+                    toplevel.send_pending_configure();
                 }
                 continue;
             }
             space.map_element(window.clone(), geo.loc, false);
+            remapped.insert(id);
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some(geo.size);
@@ -1403,6 +1548,60 @@ impl Layout for Tiled {
                 toplevel.send_pending_configure();
             }
         }
+        if remapped.is_empty() {
+            return;
+        }
+        // A stack's active tab maps last so it covers the other members. When only
+        // another member was re-mapped (it left fullscreen, so its tile was sent
+        // again), that member went on top of the active tab: the active one goes
+        // back over it.
+        let lift: Vec<(Vec<WinId>, WinId)> = self
+            .tree
+            .nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Stack { wins, active } if tab_needs_lift(wins, *active, &remapped) => {
+                    Some((wins.clone(), wins[*active]))
+                }
+                _ => None,
+            })
+            .collect();
+        if !covered_by_fullscreen {
+            for (_, active) in &lift {
+                if let Some(window) = by_id.get(active) {
+                    space.raise_element(window, false);
+                }
+            }
+            return;
+        }
+        // The re-mapped tiles went to the top of the stack, over the fullscreen
+        // window. Put the stacking from before the arrange back: the fullscreen
+        // window stays in front of the tiles it covered, a tile raised over it
+        // (focused from the overview, a new window) stays in front, and other
+        // screens' windows keep their place, so `space.elements().last()` still
+        // names the window that was on top. A lifted active tab goes just above
+        // its stack's top member.
+        let mut want = order_before;
+        let id_of = |w: &Window| window_state(w).map(|s| s.id);
+        let (tree, outside) = (&self.tree, &self.cover_outside);
+        let ours = |w: &Window| {
+            id_of(w).is_some_and(|id| tree.leaves.contains_key(&id) || outside.contains(&id))
+        };
+        for (wins, active) in &lift {
+            let other = |w: &Window| id_of(w).is_some_and(|id| id != *active && wins.contains(&id));
+            lift_above(
+                &mut want,
+                // Only tiled members: a member that is still fullscreen stays over
+                // the active tab.
+                |w| other(w) && !crate::layout::is_fullscreen(w),
+                |w| id_of(w) == Some(*active),
+                // Any fullscreen window of this layout covers, in the stack or
+                // not: another tile or a Mixed float fullscreen on this screen
+                // stays over the active tab.
+                |w| ours(w) && id_of(w) != Some(*active) && crate::layout::is_fullscreen(w),
+            );
+        }
+        crate::layout::restore_stacking(space, &want, ours);
     }
 
     fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
@@ -1459,10 +1658,6 @@ impl Layout for Tiled {
         }
         set_placement(new, Placement::Tiled(leaf));
         true
-    }
-
-    fn gutters(&self) -> &[Gutter] {
-        &self.gutters
     }
 
     fn tab_bars(&self) -> &[TabBar] {
@@ -1600,6 +1795,21 @@ impl Layout for Tiled {
             .resize_boundary(gutter.node, gutter.boundary, delta_fraction);
     }
 
+    fn focus(&mut self, win: WinId) -> bool {
+        let Some(&node_id) = self.tree.leaves.get(&win) else {
+            return false;
+        };
+        if let Some(Node::Stack { wins, active }) = self.tree.nodes.get_mut(&node_id) {
+            if let Some(idx) = wins.iter().position(|&w| w == win) {
+                if *active != idx {
+                    *active = idx;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn allows_floating(&self) -> bool {
         // Pure Tiled tiles everything.
         false
@@ -1613,6 +1823,59 @@ impl Layout for Tiled {
             collect_leaves(&self.tree, root, &mut items, space, 0);
         }
         LayoutSnapshot { items }
+    }
+}
+
+/// Whether a stack's active tab must go back over the other members after an
+/// arrange: another member was re-mapped (to the top of the stack) and the active
+/// one was not.
+fn tab_needs_lift(wins: &[WinId], active: usize, remapped: &HashSet<WinId>) -> bool {
+    let Some(a) = wins.get(active) else {
+        return false;
+    };
+    !remapped.contains(a) && wins.iter().any(|w| w != a && remapped.contains(w))
+}
+
+/// Move the entry `is_active` picks to just above the highest entry `is_member`
+/// picks, in a bottom-to-top stacking order, but never above an entry `is_cover`
+/// picks that was above it (a member of the stack that is still fullscreen).
+/// Members above such a cover drop to just below the active entry instead, in
+/// their order. No change when the active entry is above every member.
+fn lift_above<T>(
+    order: &mut Vec<T>,
+    is_member: impl Fn(&T) -> bool,
+    is_active: impl Fn(&T) -> bool,
+    is_cover: impl Fn(&T) -> bool,
+) {
+    let Some(mut a) = order.iter().position(&is_active) else {
+        return;
+    };
+    let first_cover = |order: &Vec<T>, a: usize| {
+        order
+            .iter()
+            .skip(a + 1)
+            .position(&is_cover)
+            .map_or(order.len(), |i| a + 1 + i)
+    };
+    let mut i = first_cover(order, a) + 1;
+    while i < order.len() {
+        if is_member(&order[i]) {
+            // Removing at `i` and inserting at `a < i` leaves the entries after
+            // `i` where they were, so the walk goes on at `i + 1`.
+            let entry = order.remove(i);
+            order.insert(a, entry);
+            a += 1;
+        }
+        i += 1;
+    }
+    let limit = first_cover(order, a);
+    let Some(top) = order[..limit].iter().rposition(&is_member) else {
+        return;
+    };
+    if top > a {
+        let entry = order.remove(a);
+        // The member at `top` moved down one: inserting at `top` lands right above it.
+        order.insert(top, entry);
     }
 }
 
@@ -1671,7 +1934,7 @@ fn gutters_for(tree: &Tree, area: Rectangle<i32, Logical>) -> Vec<Gutter> {
     if let Some(root) = tree.root {
         // Same outer inset as `layout_tree` — a gutter strip that does not line up
         // with the tiles it sits between cannot be grabbed.
-        gutters_node(tree, root, inset(area, gap()), &mut out, 0);
+        gutters_node(tree, root, inset(area, edge_margin()), &mut out, 0);
     }
     out
 }
@@ -1765,6 +2028,66 @@ fn gutters_node(
 mod tests {
     use super::*;
 
+    /// A non-active tab left fullscreen: its tile was sent again and re-mapped to
+    /// the top, the active tab was not. The active one goes back over it.
+    #[test]
+    fn unfullscreen_of_a_background_tab_lifts_the_active_tab() {
+        let wins = [1, 2, 3];
+        let set = |ids: &[WinId]| ids.iter().copied().collect::<HashSet<WinId>>();
+        assert!(
+            tab_needs_lift(&wins, 2, &set(&[1])),
+            "a background member was re-mapped"
+        );
+        assert!(
+            !tab_needs_lift(&wins, 2, &set(&[1, 3])),
+            "the active one was re-mapped after it"
+        );
+        assert!(
+            !tab_needs_lift(&wins, 2, &set(&[3])),
+            "only the active one moved"
+        );
+        assert!(!tab_needs_lift(&wins, 2, &set(&[7])), "another tile");
+        assert!(
+            !tab_needs_lift(&wins, 9, &set(&[1])),
+            "a broken active index"
+        );
+
+        // The stacking a fullscreen restore wants: 2 (the ex-fullscreen member) was
+        // on top, 9 is a window raised over it. The active tab 3 goes right above 2,
+        // and 9 stays in front.
+        let mut order = vec![1, 3, 5, 2, 9];
+        lift_above(&mut order, |w| [1, 2].contains(w), |w| *w == 3, |_| false);
+        assert_eq!(order, vec![1, 5, 2, 3, 9]);
+        // Already above every member: no change.
+        let mut order = vec![1, 2, 3, 9];
+        lift_above(&mut order, |w| [1, 2].contains(w), |w| *w == 3, |_| false);
+        assert_eq!(order, vec![1, 2, 3, 9]);
+    }
+
+    /// Two background members were fullscreen and one left. The one that
+    /// left was raised on its way out, so the stack reads active 3, fullscreen 4,
+    /// ex-fullscreen 2 from the bottom. The active tab must not go over 4: 2 drops
+    /// below the active tab instead, and 4 stays on top.
+    #[test]
+    fn lifting_the_active_tab_stays_under_a_fullscreen_member() {
+        let member = |w: &WinId| [1, 2].contains(w);
+        let cover = |w: &WinId| *w == 4;
+        let mut order = vec![3, 4, 2];
+        lift_above(&mut order, member, |w| *w == 3, cover);
+        assert_eq!(order, vec![2, 3, 4]);
+
+        // Other windows keep their place, members below the cover are lifted over
+        // as before, and members above it keep their order below the active tab.
+        let mut order = vec![9, 3, 1, 4, 8, 2, 7];
+        lift_above(&mut order, |w| [1, 2, 7].contains(w), |w| *w == 3, cover);
+        assert_eq!(order, vec![9, 2, 7, 1, 3, 4, 8]);
+
+        // A cover below the active tab changes nothing.
+        let mut order = vec![4, 1, 3];
+        lift_above(&mut order, member, |w| *w == 3, cover);
+        assert_eq!(order, vec![4, 1, 3]);
+    }
+
     fn area(w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new(Point::from((0, 0)), Size::from((w, h)))
     }
@@ -1823,7 +2146,7 @@ mod tests {
         assert!(!overlaps_any(&rects), "tiled rects must not overlap");
     }
 
-    // (a) One window fills the whole area minus the outer gap margin.
+    // (a) One window fills the whole area minus the outer edge margin.
     #[test]
     fn one_window_fills_area_minus_gaps() {
         let t = tiled_with(1);
@@ -1831,8 +2154,9 @@ mod tests {
         assert_eq!(rects.len(), 1);
         let (win, r) = rects[0];
         assert_eq!(win, 1);
-        // Single leaf == root inset by a FULL gap on every side, so the wallpaper
-        // shows around it by the same amount as an interior gutter.
+        // Single leaf == root inset by the edge margin on every side, which by
+        // default equals the gap, so the wallpaper shows around it by the same
+        // amount as an interior gutter.
         assert_eq!(r.loc, Point::from((gap(), gap())));
         assert_eq!(r.size, Size::from((1000 - 2 * gap(), 800 - 2 * gap())));
     }
@@ -1923,7 +2247,10 @@ mod tests {
         // And it now fills the area minus gaps, like a fresh single window.
         let rects = t.compute(area(1000, 800));
         assert_eq!(rects.len(), 1);
-        assert_eq!(rects[0].1.size, Size::from((1000 - 2 * gap(), 800 - 2 * gap())));
+        assert_eq!(
+            rects[0].1.size,
+            Size::from((1000 - 2 * gap(), 800 - 2 * gap()))
+        );
     }
 
     // (f) Output-resize re-flows proportionally (same tree, different area).
@@ -2027,7 +2354,7 @@ mod tests {
         assert_eq!(g.boundary, 0);
         assert_eq!(g.axis, Orientation::Horizontal);
         assert_eq!(g.span, 1000 - 2 * gap()); // the split area, minus the outer margin
-                                        // Deep inside the left tile is not a gutter.
+                                              // Deep inside the left tile is not a gutter.
         assert!(t.gutter_under(Point::from((120.0, 400.0)), 6).is_none());
     }
 
@@ -2178,6 +2505,197 @@ mod tests {
         // Gapped, so strictly inside the area and not exactly covering it.
         assert!(covered(&r) < 1000 * 600);
         assert!(r.iter().all(|(_, rect)| rect.size.w > 0 && rect.size.h > 0));
+    }
+
+    #[test]
+    fn the_default_spacing_is_8_px() {
+        assert_eq!(DEFAULT_GAP, 8);
+        // Nothing in the tests calls set_gap or set_edge_margin, so the globals
+        // still hold their initial values.
+        assert_eq!((gap(), edge_margin()), (8, 8));
+    }
+
+    #[test]
+    fn spacing_is_clamped_and_rounded_up_to_even() {
+        assert_eq!(even_px(5), 6);
+        assert_eq!(even_px(24), 24);
+        assert_eq!(even_px(-3), 0);
+        assert_eq!(even_px(500), 128);
+        assert_eq!(with_spacing(5, 7, || (gap(), edge_margin())), (6, 8));
+    }
+
+    /// Assert `rects` sit `edge` px inside `a` on all four sides and that every
+    /// tile is exactly `gap` px from its nearest neighbour on the right and
+    /// below (among the tiles it faces). Returns how many gutters it checked.
+    fn assert_spacing(
+        rects: &[(WinId, Rectangle<i32, Logical>)],
+        a: Rectangle<i32, Logical>,
+        gap: i32,
+        edge: i32,
+        what: &str,
+    ) -> usize {
+        let min_x = rects.iter().map(|(_, r)| r.loc.x).min().unwrap();
+        let min_y = rects.iter().map(|(_, r)| r.loc.y).min().unwrap();
+        let max_x = rects.iter().map(|(_, r)| r.loc.x + r.size.w).max().unwrap();
+        let max_y = rects.iter().map(|(_, r)| r.loc.y + r.size.h).max().unwrap();
+        assert_eq!(
+            (min_x, min_y, max_x, max_y),
+            (
+                a.loc.x + edge,
+                a.loc.y + edge,
+                a.loc.x + a.size.w - edge,
+                a.loc.y + a.size.h - edge
+            ),
+            "{what}: outer inset"
+        );
+        let mut gutters = 0;
+        for (_, r) in rects {
+            let right = rects
+                .iter()
+                .filter(|(_, b)| r.loc.y < b.loc.y + b.size.h && b.loc.y < r.loc.y + r.size.h)
+                .map(|(_, b)| b.loc.x - (r.loc.x + r.size.w))
+                .filter(|d| *d >= 0)
+                .min();
+            let below = rects
+                .iter()
+                .filter(|(_, b)| r.loc.x < b.loc.x + b.size.w && b.loc.x < r.loc.x + r.size.w)
+                .map(|(_, b)| b.loc.y - (r.loc.y + r.size.h))
+                .filter(|d| *d >= 0)
+                .min();
+            for d in [right, below].into_iter().flatten() {
+                assert_eq!(d, gap, "{what}: gutter after {r:?}");
+                gutters += 1;
+            }
+        }
+        gutters
+    }
+
+    #[test]
+    fn bsp_edge_margin_and_gap_are_separate() {
+        // Window 3 splits window 2's tile top and bottom: [1 | [2 / 3]], so there
+        // are gutters along both axes.
+        let mut t = tiled_with(2);
+        let leaf2 = *t.tree.leaves.get(&2).unwrap();
+        t.tree.split_leaf(leaf2, 3, Side::Bottom);
+        let a = area(1000, 800);
+        let r = with_spacing(8, 24, || t.compute(a));
+        assert_eq!(r.len(), 3);
+        assert!(!overlaps_any(&r));
+        let gutters = assert_spacing(&r, a, 8, 24, "bsp 8/24");
+        assert!(gutters >= 2, "gutters across both splits: {r:?}");
+        let mut xs: Vec<i32> = r.iter().map(|(_, r)| r.loc.x).collect();
+        let mut ys: Vec<i32> = r.iter().map(|(_, r)| r.loc.y).collect();
+        xs.sort();
+        xs.dedup();
+        ys.sort();
+        ys.dedup();
+        assert!(
+            xs.len() > 1 && ys.len() > 1,
+            "the tiles split both ways: {r:?}"
+        );
+        // And the default spacing keeps the edge equal to the gap.
+        let r = with_spacing(8, 8, || t.compute(a));
+        assert_spacing(&r, a, 8, 8, "bsp 8/8");
+    }
+
+    #[test]
+    fn bsp_gutters_follow_the_edge_margin() {
+        let t = tiled_with(2);
+        let (gutters, mut rects) = with_spacing(8, 24, || {
+            (
+                gutters_for(&t.tree, area(1000, 800)),
+                t.compute(area(1000, 800)),
+            )
+        });
+        rects.sort_by_key(|(_, r)| r.loc.x);
+        assert_eq!(gutters.len(), 1);
+        let g = gutters[0];
+        let (left, right) = (rects[0].1, rects[1].1);
+        // The strip spans the inset area and sits exactly between the two tiles.
+        assert_eq!(g.span, 1000 - 2 * 24);
+        assert_eq!(g.rect.loc.x, left.loc.x + left.size.w);
+        assert_eq!(g.rect.loc.x + g.rect.size.w, right.loc.x);
+        assert_eq!((g.rect.loc.y, g.rect.size.h), (24, 800 - 2 * 24));
+    }
+
+    #[test]
+    fn dynamic_strategies_use_the_edge_margin_outside_and_the_gap_inside() {
+        for strategy in [
+            TilingStrategy::Rows,
+            TilingStrategy::Spiral,
+            TilingStrategy::Dwindle,
+        ] {
+            let mut t = tiled_with(3);
+            t.strategy = strategy;
+            let a = area(1200, 600);
+            for (gap, edge) in [(8, 24), (16, 0), (8, 8)] {
+                let r = with_spacing(gap, edge, || t.compute(a));
+                assert_eq!(r.len(), 3, "{strategy:?}");
+                assert!(!overlaps_any(&r), "{strategy:?} {gap}/{edge}");
+                let what = format!("{strategy:?} {gap}/{edge}");
+                assert!(
+                    assert_spacing(&r, a, gap, edge, &what) >= 2,
+                    "{what}: gutters checked"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overcrowded_tiles_stay_on_their_screen() {
+        // An edge margin under half the gap, with more windows than fit, used to
+        // put the last tiles past the work area (at x = 1920 on a 1920 px screen,
+        // which is the next screen's origin).
+        let strategies = [
+            TilingStrategy::Bsp,
+            TilingStrategy::Rows,
+            TilingStrategy::Spiral,
+            TilingStrategy::Dwindle,
+        ];
+        let areas = [
+            Rectangle::new(Point::from((1920, 0)), Size::from((1920, 1080))),
+            area(1280, 720),
+            area(800, 600),
+            area(100, 100),
+        ];
+        for strategy in strategies {
+            for a in areas {
+                for (gap, edge) in [
+                    (4, 0),
+                    (8, 0),
+                    (32, 0),
+                    (64, 0),
+                    (128, 0),
+                    (128, 8),
+                    (8, 128),
+                ] {
+                    for n in 1..=24 {
+                        let mut t = tiled_with(n);
+                        t.strategy = strategy;
+                        let r = with_spacing(gap, edge, || t.compute(a));
+                        assert_eq!(r.len(), n as usize);
+                        for (id, rect) in &r {
+                            let inside = rect.loc.x >= a.loc.x
+                                && rect.loc.y >= a.loc.y
+                                && rect.loc.x < a.loc.x + a.size.w
+                                && rect.loc.y < a.loc.y + a.size.h
+                                && rect.loc.x + rect.size.w <= a.loc.x + a.size.w
+                                && rect.loc.y + rect.size.h <= a.loc.y + a.size.h;
+                            assert!(inside, "{strategy:?} {a:?} gap {gap} edge {edge} n {n}: tile {id} at {rect:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monocle_ignores_the_edge_margin() {
+        let mut t = tiled_with(2);
+        t.strategy = TilingStrategy::Monocle;
+        let a = area(800, 600);
+        let r = with_spacing(8, 24, || t.compute(a));
+        assert!(r.iter().all(|(_, rect)| *rect == a), "{r:?}");
     }
 
     #[test]

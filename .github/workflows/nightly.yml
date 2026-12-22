@@ -136,7 +136,7 @@ jobs:
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config zstd \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libpipewire-0.3-dev libclang-dev
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.source.outputs.sha }}
@@ -169,6 +169,9 @@ jobs:
         run: |
           $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
+          if [ -f m0/the-voice/Cargo.toml ]; then
+            $AS_RUNNER cargo build --release --locked --manifest-path m0/the-voice/Cargo.toml
+          fi
       - name: Assemble the tarball
         env:
           VERSION: ${{ needs.source.outputs.version }}

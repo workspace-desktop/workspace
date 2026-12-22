@@ -1,0 +1,13 @@
+[
+ { "doc": {}, "on": [] },
+ { "doc": { "labs": [] }, "on": [] },
+ { "doc": { "labs": { "voice": "yes", "widgets": 1 } }, "on": [] },
+ { "doc": { "labs": { "voice": true } }, "on": ["voice"] },
+ { "doc": { "labs": { "voiceMemory": true } }, "on": [] },
+ { "doc": { "labs": { "voice": true, "voiceMemory": true, "widgets": true, "agentWorkspaces": true, "tour": true } }, "on": ["voice", "voiceMemory", "widgets", "agentWorkspaces", "tour"] },
+ { "doc": { "tour": { "enabled": true } }, "on": [] },
+ { "doc": { "voice": { "enabled": true } }, "on": ["voice", "voiceMemory"] },
+ { "doc": { "voice": { "enabled": true }, "voiceMemory": { "enabled": false } }, "on": ["voice"] },
+ { "doc": { "voice": { "enabled": true }, "labs": { "voice": true } }, "on": ["voice"] },
+ { "doc": { "voice": { "enabled": false }, "agentWorkspaces": { "enabled": true } }, "on": ["agentWorkspaces"] }
+]

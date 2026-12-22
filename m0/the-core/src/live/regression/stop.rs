@@ -15,6 +15,38 @@ impl World {
     }
 }
 
+/// The screen locks, or the mouse is gone, while a button is down on Voice's label.
+/// A later click belongs to the window under it, press and release.
+#[test]
+fn a_button_held_on_voice_does_not_eat_a_later_release() {
+    use crate::gamepad::backend::{Button as Event, PadBackend, PadDevice, PadEvent};
+    use smithay::backend::input::InputEvent;
+    let device = || PadDevice("mouse".into());
+    let button = |state: &mut crate::state::TheCore, pressed| {
+        state.process_input_event::<PadBackend>(InputEvent::PointerButton {
+            event: PadEvent {
+                device: device(),
+                usec: 0,
+                what: Event {
+                    code: 0x110,
+                    pressed,
+                },
+            },
+        });
+    };
+    let mut w = World::new();
+    let state = &mut w.data.state;
+    button(state, true);
+    state.live.swallowed = Some("mouse".into());
+    state.reset_lock_shortcuts();
+    button(state, false);
+    assert!(!state.live.button_pending());
+
+    state.live.swallowed = Some("mouse".into());
+    state.process_input_event::<PadBackend>(InputEvent::DeviceRemoved { device: device() });
+    assert!(!state.live.button_pending());
+}
+
 #[test]
 fn two_taps_end_both_tasks_and_release_what_they_hold() {
     let Some((mut w, mut p, s, mut h, app, _keep)) = one_page() else {

@@ -35,10 +35,13 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture};
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+};
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{
-    ffi, GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType,
+    ffi, GlesError, GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName,
+    UniformType,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet};
 use smithay::backend::renderer::{Bind, ContextId, Offscreen, Renderer, Texture};
@@ -47,8 +50,10 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Buffer as BufferCoords, Logical, Physical, Rectangle, Scale, Size, Transform};
-use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::utils::{
+    Buffer as BufferCoords, Logical, Physical, Rectangle, Scale, Size, Transform,
+};
+use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 
 use crate::state::TheCore;
 
@@ -89,13 +94,20 @@ pub struct BlurCfg {
 
 impl Default for BlurCfg {
     fn default() -> Self {
-        Self { enabled: true, strength: 5, transparency: 0.25, bars: HashMap::new() }
+        Self {
+            enabled: true,
+            strength: 5,
+            transparency: 0.25,
+            bars: HashMap::new(),
+        }
     }
 }
 
 /// A transparency value: a number clamped to 0..=0.8, anything else `None`.
 fn transparency_of(v: Option<&serde_json::Value>) -> Option<f32> {
-    v.and_then(|t| t.as_f64()).filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 0.8) as f32)
+    v.and_then(|t| t.as_f64())
+        .filter(|t| t.is_finite())
+        .map(|t| t.clamp(0.0, 0.8) as f32)
 }
 
 /// Parse the blur settings of a config document. A missing or malformed value
@@ -103,20 +115,26 @@ fn transparency_of(v: Option<&serde_json::Value>) -> Option<f32> {
 pub fn parse_blur_cfg(doc: &serde_json::Value) -> BlurCfg {
     let d = BlurCfg::default();
     let shell = doc.get("shell");
-    let enabled = shell.and_then(|s| s.get("blur")).and_then(|b| b.as_bool()).unwrap_or(d.enabled);
+    let enabled = shell
+        .and_then(|s| s.get("blur"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(d.enabled);
     let strength = shell
         .and_then(|s| s.get("blurStrength"))
         .and_then(|s| s.as_f64())
         .filter(|s| s.is_finite())
         .map(|s| s.round().clamp(1.0, 10.0) as u8)
         .unwrap_or(d.strength);
-    let transparency = transparency_of(shell.and_then(|s| s.get("transparency"))).unwrap_or(d.transparency);
+    let transparency =
+        transparency_of(shell.and_then(|s| s.get("transparency"))).unwrap_or(d.transparency);
     let mut bars = HashMap::new();
     if let Some(list) = doc.get("bars").and_then(|b| b.as_array()) {
         // The bar loader keeps the first of two bars with one id; so does this.
         let mut seen = std::collections::HashSet::new();
         for bar in list {
-            let Some(id) = bar.get("id").and_then(|i| i.as_str()) else { continue };
+            let Some(id) = bar.get("id").and_then(|i| i.as_str()) else {
+                continue;
+            };
             if !seen.insert(id) {
                 continue;
             }
@@ -127,7 +145,12 @@ pub fn parse_blur_cfg(doc: &serde_json::Value) -> BlurCfg {
             }
         }
     }
-    BlurCfg { enabled, strength, transparency, bars }
+    BlurCfg {
+        enabled,
+        strength,
+        transparency,
+        bars,
+    }
 }
 
 /// The blur settings, re-read from disk only after [`crate::cfgwatch`] reports a
@@ -136,7 +159,9 @@ pub fn blur_config() -> Arc<BlurCfg> {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<crate::cfgwatch::Cached<Arc<BlurCfg>>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    crate::cfgwatch::cached(&mut guard, |doc| Arc::new(doc.map(parse_blur_cfg).unwrap_or_default()))
+    crate::cfgwatch::cached(&mut guard, |doc| {
+        Arc::new(doc.map(parse_blur_cfg).unwrap_or_default())
+    })
 }
 
 /// `THESHELL_BLUR_SOFTWARE=1` allows blur on software GL, for testing in a VM
@@ -204,8 +229,10 @@ fn guarded_strength(strength: u8, level: GuardLevel) -> u8 {
 /// A shell layer surface that gets blur, by namespace: a bar (or overview dash,
 /// see `namespaceFor` in the-bar's surface.js) with its id, or one of the other
 /// surfaces on the list. `None` for everything else. An allowlist, because the
-/// shell has layers that must stay sharp behind: the screenshot and prompt
-/// scrims, the wallpaper's edit HUD, the display identify badges.
+/// shell has layers that must stay sharp behind: the screenshot overlay (its
+/// region frame has to show the screen as it is) and the display identify
+/// badges. The system prompt is not on it either: it gets blur by surface, not
+/// by namespace (see [`modal_mask`]).
 #[derive(Debug, PartialEq)]
 enum ShellSurface<'a> {
     Bar(&'a str),
@@ -213,9 +240,22 @@ enum ShellSurface<'a> {
 }
 
 fn shell_surface(namespace: &str) -> Option<ShellSurface<'_>> {
-    // As the-grid, the-launcher and the-notifications set them.
-    const OTHERS: [&str; 3] = ["theshell-grid", "theshell-launcher", "theshell-notifications"];
-    if let Some(id) = namespace.strip_prefix("theshell-bar:").or_else(|| namespace.strip_prefix("theshell-dash:")) {
+    // As the-grid, the-launcher, the-notifications, the-wallpaper's edit mode
+    // (edit-mode.js) and the Magic Cursor sheet (the-agent/sheet.js) set them.
+    // A process whose surface is not here must say so to the theme
+    // (`unblurred` in theme.js), or its sheets stay see-through and sharp.
+    const OTHERS: [&str; 5] = [
+        "theshell-grid",
+        "theshell-launcher",
+        "theshell-notifications",
+        "theshell-edit-hud",
+        crate::magic::NAMESPACE,
+    ];
+    if let Some(id) = namespace
+        .strip_prefix("theshell-bar:")
+        .or_else(|| namespace.strip_prefix("theshell-dash:"))
+        .or_else(|| crate::reveal::parse(namespace).map(|(_, _, id)| id))
+    {
         return Some(ShellSurface::Bar(id));
     }
     OTHERS.contains(&namespace).then_some(ShellSurface::Other)
@@ -236,10 +276,17 @@ pub fn mask_ramp(transparency: f32) -> (f32, f32) {
     (from, to)
 }
 
+/// The desktop widgets' surfaces (`theshell-widget:<id>`, see the-widgets).
+pub const WIDGET_NAMESPACE: &str = "theshell-widget:";
+
 /// The mask ramp for a layer surface, or `None` when it gets no blur: not on
-/// Top or Overlay, not on the list, a bar with `"blur": false`, or a surface
-/// whose transparency is 0, which draws an opaque body nothing shows through.
+/// Top or Overlay (a desktop widget: not on Bottom), not on the list, a bar
+/// with `"blur": false`, or a surface whose transparency is 0, which draws an
+/// opaque body nothing shows through.
 pub fn surface_mask(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<(f32, f32)> {
+    if layer == Layer::Bottom && namespace.starts_with(WIDGET_NAMESPACE) {
+        return (cfg.transparency > 0.0).then(|| mask_ramp(cfg.transparency));
+    }
     if !matches!(layer, Layer::Top | Layer::Overlay) {
         return None;
     }
@@ -256,10 +303,40 @@ pub fn surface_mask(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<(f32
     (transparency > 0.0).then(|| mask_ramp(transparency))
 }
 
+/// The mask ramp for the live system modal (the-prompt), or `None` when the shell
+/// is opaque (transparency 0). The modal is picked by its surface, never by its
+/// namespace: a client cannot get a full-screen blur by naming a layer like it.
+/// Its scrim is translucent over the whole screen, so the blur covers the screen
+/// behind the dialog.
+pub fn modal_mask(cfg: &BlurCfg) -> Option<(f32, f32)> {
+    (cfg.transparency > 0.0).then(|| mask_ramp(cfg.transparency))
+}
+
+/// The mask ramp for the popups of a layer surface that gets no blur itself, or
+/// `None`. Only the-wallpaper's surfaces (`theshell-wallpaper:<connector>`, see
+/// wallpaper.js) are on this list, and only on the Background layer: the
+/// desktop icons live on them, and their Stack popover is a translucent shell
+/// popover. Their other menus draw opaque bodies, so blur behind them never
+/// shows. The wallpaper picture itself stays sharp, and every other
+/// Background or Bottom surface gets nothing, its popups included.
+pub fn popup_mask(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<(f32, f32)> {
+    if layer != Layer::Background
+        || namespace
+            .strip_prefix("theshell-wallpaper:")
+            .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    (cfg.transparency > 0.0).then(|| mask_ramp(cfg.transparency))
+}
+
 /// Whether a `GL_RENDERER` string names a software rasteriser.
 pub fn is_software_renderer(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.is_empty() || ["llvmpipe", "softpipe", "swrast", "swiftshader", "software"].iter().any(|s| n.contains(s))
+    n.is_empty()
+        || ["llvmpipe", "softpipe", "swrast", "swiftshader", "software"]
+            .iter()
+            .any(|s| n.contains(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +352,8 @@ struct Stale {
 
 impl Stale {
     fn add(&mut self, damage: &[Rectangle<i32, Physical>]) {
-        self.rects.extend(damage.iter().copied().filter(|r| !r.is_empty()));
+        self.rects
+            .extend(damage.iter().copied().filter(|r| !r.is_empty()));
         if self.rects.len() > MAX_STALE_RECTS {
             let bbox = self.rects.iter().copied().reduce(|a, b| a.merge(b));
             self.rects.clear();
@@ -284,7 +362,9 @@ impl Stale {
     }
 
     fn hits(&self, area: &[Rectangle<i32, Physical>]) -> bool {
-        self.rects.iter().any(|r| area.iter().any(|a| a.overlaps(*r)))
+        self.rects
+            .iter()
+            .any(|r| area.iter().any(|a| a.overlaps(*r)))
     }
 
     fn clear(&mut self) {
@@ -302,7 +382,12 @@ struct TexKey {
 }
 
 /// Whether the blur must be drawn again this frame.
-fn must_redraw(have: Option<TexKey>, want: TexKey, stale: &Stale, reach: &[Rectangle<i32, Physical>]) -> bool {
+fn must_redraw(
+    have: Option<TexKey>,
+    want: TexKey,
+    stale: &Stale,
+    reach: &[Rectangle<i32, Physical>],
+) -> bool {
     have != Some(want) || stale.hits(reach)
 }
 
@@ -335,7 +420,9 @@ const SANE: i32 = 1 << 24;
 
 /// Whether `r` is inside [`SANE`] bounds.
 fn sane<K>(r: Rectangle<i32, K>) -> bool {
-    [r.loc.x, r.loc.y].iter().all(|v| (-SANE..=SANE).contains(v))
+    [r.loc.x, r.loc.y]
+        .iter()
+        .all(|v| (-SANE..=SANE).contains(v))
         && [r.size.w, r.size.h].iter().all(|v| (0..=SANE).contains(v))
 }
 
@@ -400,16 +487,27 @@ pub struct Guard {
 
 impl Default for Guard {
     fn default() -> Self {
-        Self { level: GuardLevel::Full, samples: HashMap::new(), global: VecDeque::new() }
+        Self {
+            level: GuardLevel::Full,
+            samples: HashMap::new(),
+            global: VecDeque::new(),
+        }
     }
 }
 
 /// Whether `samples` (oldest first, all within the window) took more than
 /// [`SHARE`] of the window together, each counted up to `cap`, spread over at
 /// least half of it.
-fn hogs_the_time(samples: impl Iterator<Item = (Instant, Duration)> + Clone, at: Instant, cap: Duration) -> bool {
+fn hogs_the_time(
+    samples: impl Iterator<Item = (Instant, Duration)> + Clone,
+    at: Instant,
+    cap: Duration,
+) -> bool {
     let count = samples.clone().count();
-    let span = samples.clone().next().map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(t));
+    let span = samples
+        .clone()
+        .next()
+        .map_or(Duration::ZERO, |(t, _)| at.saturating_duration_since(t));
     let share: Duration = samples.map(|(_, d)| d.min(cap)).sum();
     count >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2 && share > GUARD_WINDOW.mul_f32(SHARE)
 }
@@ -423,11 +521,20 @@ fn hogs_the_time(samples: impl Iterator<Item = (Instant, Duration)> + Clone, at:
 fn slow_and_sustained(samples: &[(Instant, Duration)]) -> bool {
     let mut times: Vec<Duration> = samples.iter().map(|(_, d)| *d).collect();
     times.sort_unstable();
-    if times.get(times.len() / 2).is_none_or(|m| *m <= GUARD_BUDGET) {
+    if times
+        .get(times.len() / 2)
+        .is_none_or(|m| *m <= GUARD_BUDGET)
+    {
         return false;
     }
-    let slow: Vec<(Instant, Duration)> = samples.iter().copied().filter(|(_, d)| *d > GUARD_BUDGET).collect();
-    let (Some((first, _)), Some((last, _))) = (slow.first(), slow.last()) else { return false };
+    let slow: Vec<(Instant, Duration)> = samples
+        .iter()
+        .copied()
+        .filter(|(_, d)| *d > GUARD_BUDGET)
+        .collect();
+    let (Some((first, _)), Some((last, _))) = (slow.first(), slow.last()) else {
+        return false;
+    };
     let span = last.saturating_duration_since(*first);
     let busy: Duration = slow.iter().map(|(_, d)| (*d).min(HEAVY_CAP)).sum();
     let spread = slow.len() >= GUARD_MIN_SAMPLES && span >= GUARD_WINDOW / 2;
@@ -448,7 +555,13 @@ impl Guard {
 
     /// A frame on `output` that did `work` took `took`. Returns the new level
     /// when this frame made the guard step down.
-    pub fn record(&mut self, output: &str, at: Instant, took: Duration, work: Work) -> Option<GuardLevel> {
+    pub fn record(
+        &mut self,
+        output: &str,
+        at: Instant,
+        took: Duration,
+        work: Work,
+    ) -> Option<GuardLevel> {
         if self.level == GuardLevel::Off {
             return None;
         }
@@ -457,15 +570,25 @@ impl Guard {
         }
         let window = self.samples.entry(output.to_string()).or_default();
         window.push_back((at, took, work));
-        while window.front().is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
+        while window
+            .front()
+            .is_some_and(|(t, _, _)| at.saturating_duration_since(*t) > GUARD_WINDOW)
+        {
             window.pop_front();
         }
         let all: Vec<(Instant, Duration)> = window.iter().map(|(t, d, _)| (*t, *d)).collect();
-        let redraws: Vec<(Instant, Duration)> =
-            window.iter().filter(|(_, _, w)| *w == Work::Redraw).map(|(t, d, _)| (*t, *d)).collect();
+        let redraws: Vec<(Instant, Duration)> = window
+            .iter()
+            .filter(|(_, _, w)| *w == Work::Redraw)
+            .map(|(t, d, _)| (*t, *d))
+            .collect();
         let hogging = hogs_the_time(all.iter().copied(), at, SHARE_CAP);
         self.global.push_back((at, took));
-        while self.global.front().is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW) {
+        while self
+            .global
+            .front()
+            .is_some_and(|(t, _)| at.saturating_duration_since(*t) > GUARD_WINDOW)
+        {
             self.global.pop_front();
         }
         // Across outputs each sample counts up to HEAVY_CAP: frames that rotate
@@ -670,11 +793,10 @@ struct PassProgram {
     offset: i32,
 }
 
-#[derive(Clone)]
-struct Programs {
+#[derive(Clone, Copy)]
+struct PassPrograms {
     down: PassProgram,
     up: PassProgram,
-    composite: GlesTexProgram,
     /// Smithay sets attribute divisors on GLES 3 (instanced draws); the passes
     /// reset theirs.
     divisors: bool,
@@ -685,6 +807,17 @@ struct Programs {
     /// vertex arrays while a vertex array object is bound.
     quad: u32,
 }
+
+#[derive(Clone)]
+struct Programs {
+    passes: PassPrograms,
+    composite: GlesTexProgram,
+}
+
+/// The compiled Kawase pass shaders, kept on the renderer's EGL context.
+/// Compiled separately from the live composite shader so static callers like
+/// [`blur_once`] never compile the six unused composite shader variants.
+struct BlurPasses(Option<PassPrograms>);
 
 /// The compiled blur shaders, kept on the renderer's EGL context like the corner
 /// shader in [`crate::scene`]. `None` when they failed to compile: blur stays off
@@ -746,30 +879,17 @@ unsafe fn compile_pass(gl: &ffi::Gles2, frag: &str) -> Option<PassProgram> {
     })
 }
 
-fn programs(renderer: &mut GlesRenderer) -> Option<Programs> {
-    if let Some(p) = renderer.egl_context().user_data().get::<BlurPrograms>() {
-        return p.0.clone();
+fn pass_programs(renderer: &mut GlesRenderer) -> Option<PassPrograms> {
+    if let Some(p) = renderer.egl_context().user_data().get::<BlurPasses>() {
+        return p.0;
     }
-    let composite = renderer
-        .compile_custom_texture_shader(
-            COMPOSITE_FRAG,
-            &[
-                UniformName::new("blur", UniformType::_1i),
-                UniformName::new("src_uv", UniformType::_4f),
-                UniformName::new("blur_rect", UniformType::_4f),
-                UniformName::new("clip", UniformType::_4f),
-                UniformName::new("halfpixel", UniformType::_2f),
-                UniformName::new("offset", UniformType::_1f),
-                UniformName::new("mask", UniformType::_2f),
-                UniformName::new("vflip", UniformType::_1f),
-            ],
-        )
-        .map_err(|e| tracing::warn!(error = ?e, "blur: the composite shader failed to compile"))
-        .ok();
     let passes = renderer
         .with_context(|gl| unsafe {
             let version = gl_string(gl, ffi::VERSION);
-            let gles3 = version.split_whitespace().nth(2).is_some_and(|v| !v.starts_with('2'));
+            let gles3 = version
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|v| !v.starts_with('2'));
             let down = compile_pass(gl, DOWN_FRAG)?;
             let up = compile_pass(gl, UP_FRAG)?;
             let mut quad = 0;
@@ -786,18 +906,60 @@ fn programs(renderer: &mut GlesRenderer) -> Option<Programs> {
             gl.BindBuffer(ffi::ARRAY_BUFFER, bound as u32);
             let divisors = gles3 && gl.VertexAttribDivisor.is_loaded();
             let vaos = gles3 && gl.BindVertexArray.is_loaded();
-            Some((down, up, divisors, vaos, quad))
+            Some(PassPrograms {
+                down,
+                up,
+                divisors,
+                vaos,
+                quad,
+            })
         })
         .ok()
         .flatten();
+    if passes.is_none() {
+        tracing::warn!("blur: the pass shaders failed to compile; blur stays off on this GPU");
+    }
+    renderer
+        .egl_context()
+        .user_data()
+        .insert_if_missing(|| BlurPasses(passes));
+    passes
+}
+
+fn programs(renderer: &mut GlesRenderer) -> Option<Programs> {
+    if let Some(p) = renderer.egl_context().user_data().get::<BlurPrograms>() {
+        return p.0.clone();
+    }
+    let passes = pass_programs(renderer);
+    let composite = passes.and_then(|_| {
+        renderer
+            .compile_custom_texture_shader(
+                COMPOSITE_FRAG,
+                &[
+                    UniformName::new("blur", UniformType::_1i),
+                    UniformName::new("src_uv", UniformType::_4f),
+                    UniformName::new("blur_rect", UniformType::_4f),
+                    UniformName::new("clip", UniformType::_4f),
+                    UniformName::new("halfpixel", UniformType::_2f),
+                    UniformName::new("offset", UniformType::_1f),
+                    UniformName::new("mask", UniformType::_2f),
+                    UniformName::new("vflip", UniformType::_1f),
+                ],
+            )
+            .map_err(|e| tracing::warn!(error = ?e, "blur: the composite shader failed to compile"))
+            .ok()
+    });
     let compiled = match (composite, passes) {
-        (Some(composite), Some((down, up, divisors, vaos, quad))) => Some(Programs { down, up, composite, divisors, vaos, quad }),
+        (Some(composite), Some(passes)) => Some(Programs { passes, composite }),
         _ => {
             tracing::warn!("blur: the shaders failed to compile; blur stays off on this GPU");
             None
         }
     };
-    renderer.egl_context().user_data().insert_if_missing(|| BlurPrograms(compiled.clone()));
+    renderer
+        .egl_context()
+        .user_data()
+        .insert_if_missing(|| BlurPrograms(compiled.clone()));
     compiled
 }
 
@@ -810,7 +972,9 @@ unsafe fn gl_string(gl: &ffi::Gles2, name: u32) -> String {
     if p.is_null() {
         String::new()
     } else {
-        std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
+        std::ffi::CStr::from_ptr(p as *const std::ffi::c_char)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -824,14 +988,19 @@ pub(crate) fn renderer_is_software(renderer: &mut GlesRenderer) -> bool {
         return info.software;
     }
     // SAFETY: with_context makes the context current.
-    let name = renderer.with_context(|gl| unsafe { gl_string(gl, ffi::RENDERER) }).unwrap_or_default();
+    let name = renderer
+        .with_context(|gl| unsafe { gl_string(gl, ffi::RENDERER) })
+        .unwrap_or_default();
     let software = is_software_renderer(&name) && !software_allowed();
     if software {
         tracing::info!(renderer = %name, "blur: software GL, blur stays off");
     } else {
         tracing::info!(renderer = %name, "blur: GL renderer can blur");
     }
-    renderer.egl_context().user_data().insert_if_missing(|| GlInfo { software });
+    renderer
+        .egl_context()
+        .user_data()
+        .insert_if_missing(|| GlInfo { software });
     software
 }
 
@@ -886,21 +1055,37 @@ impl BlurTextures {
 }
 
 fn texture(renderer: &mut GlesRenderer, w: i32, h: i32) -> Result<GlesTexture, GlesError> {
-    let tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, Size::<i32, BufferCoords>::from((w.max(1), h.max(1))))?;
+    let tex: GlesTexture = renderer.create_buffer(
+        Fourcc::Abgr8888,
+        Size::<i32, BufferCoords>::from((w.max(1), h.max(1))),
+    )?;
     let id = tex.tex_id();
     // A non-power-of-two texture must clamp on GLES2, and the passes must not
     // wrap the far edge in.
     renderer.with_context(|gl| unsafe {
         gl.BindTexture(ffi::TEXTURE_2D, id);
-        gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
-        gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+        gl.TexParameteri(
+            ffi::TEXTURE_2D,
+            ffi::TEXTURE_WRAP_S,
+            ffi::CLAMP_TO_EDGE as i32,
+        );
+        gl.TexParameteri(
+            ffi::TEXTURE_2D,
+            ffi::TEXTURE_WRAP_T,
+            ffi::CLAMP_TO_EDGE as i32,
+        );
         gl.BindTexture(ffi::TEXTURE_2D, 0);
     })?;
     Ok(tex)
 }
 
 /// A texture of `w`×`h`, reusing `old` when it already has that size.
-fn texture_sized(renderer: &mut GlesRenderer, old: Option<OwnedTex>, w: i32, h: i32) -> Result<OwnedTex, GlesError> {
+fn texture_sized(
+    renderer: &mut GlesRenderer,
+    old: Option<OwnedTex>,
+    w: i32,
+    h: i32,
+) -> Result<OwnedTex, GlesError> {
     match old {
         Some(t) if t.0.size() == Size::from((w.max(1), h.max(1))) => Ok(t),
         _ => texture(renderer, w, h).map(OwnedTex),
@@ -917,14 +1102,26 @@ static QUAD: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
 /// 0 active with nothing bound, attribute array off, the array buffer and
 /// vertex array that were bound). A GL error in the passes fails the chain,
 /// which marks the screen as unable to blur.
-fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTexture, levels: &[GlesTexture], offset: f32) -> Result<(), GlesError> {
+fn run_chain(
+    renderer: &mut GlesRenderer,
+    programs: &PassPrograms,
+    scene: &GlesTexture,
+    levels: &[GlesTexture],
+    offset: f32,
+) -> Result<(), GlesError> {
     let size = |t: &GlesTexture| {
         let s = t.size();
         (t.tex_id(), s.w.max(1), s.h.max(1))
     };
     let scene = size(scene);
     let levels: Vec<(u32, i32, i32)> = levels.iter().map(size).collect();
-    let (down, up, divisors, vaos, quad) = (programs.down, programs.up, programs.divisors, programs.vaos, programs.quad);
+    let (down, up, divisors, vaos, quad) = (
+        programs.down,
+        programs.up,
+        programs.divisors,
+        programs.vaos,
+        programs.quad,
+    );
     // SAFETY: with_context makes the context current; every pointer handed to
     // GL outlives the call that reads it.
     let complete = renderer.with_context(|gl| unsafe {
@@ -950,7 +1147,13 @@ fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTextu
         gl.BindBuffer(ffi::ARRAY_BUFFER, quad);
         gl.ActiveTexture(ffi::TEXTURE0);
         let draw = |p: PassProgram, src: (u32, i32, i32), dst: (u32, i32, i32)| -> bool {
-            gl.FramebufferTexture2D(ffi::FRAMEBUFFER, ffi::COLOR_ATTACHMENT0, ffi::TEXTURE_2D, dst.0, 0);
+            gl.FramebufferTexture2D(
+                ffi::FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                dst.0,
+                0,
+            );
             if gl.CheckFramebufferStatus(ffi::FRAMEBUFFER) != ffi::FRAMEBUFFER_COMPLETE {
                 return false;
             }
@@ -1008,7 +1211,7 @@ fn run_chain(renderer: &mut GlesRenderer, programs: &Programs, scene: &GlesTextu
 /// (reusing its textures when the sizes match).
 fn draw_blur<E: RenderElement<GlesRenderer>>(
     renderer: &mut GlesRenderer,
-    programs: &Programs,
+    programs: &PassPrograms,
     below: &[E],
     scale: f64,
     key: TexKey,
@@ -1029,10 +1232,14 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
         let halved: Vec<Halved<'_, E>> = below.iter().map(Halved).collect();
         let mut target = renderer.bind(&mut scene.0)?;
         let mut tracker = OutputDamageTracker::new((hw, hh), scale, Transform::Normal);
-        tracker.render_output(renderer, &mut target, 0, &halved, CLEAR).map_err(|e| match e {
-            smithay::backend::renderer::damage::Error::Rendering(e) => e,
-            smithay::backend::renderer::damage::Error::OutputNoMode(_) => GlesError::FramebufferBindingError,
-        })?;
+        tracker
+            .render_output(renderer, &mut target, 0, &halved, CLEAR)
+            .map_err(|e| match e {
+                smithay::backend::renderer::damage::Error::Rendering(e) => e,
+                smithay::backend::renderer::damage::Error::OutputNoMode(_) => {
+                    GlesError::FramebufferBindingError
+                }
+            })?;
     }
 
     let mut levels = Vec::with_capacity(n as usize);
@@ -1045,7 +1252,11 @@ fn draw_blur<E: RenderElement<GlesRenderer>>(
     }
     let level_textures: Vec<GlesTexture> = levels.iter().map(|l| l.0.clone()).collect();
     run_chain(renderer, programs, &scene.0, &level_textures, offset)?;
-    Ok(BlurTextures { scene: Some(scene), levels, full: (hw * 2, hh * 2).into() })
+    Ok(BlurTextures {
+        scene: Some(scene),
+        levels,
+        full: (hw * 2, hh * 2).into(),
+    })
 }
 
 /// The blur strength the static backdrop gets right now, or `None` while blur
@@ -1076,13 +1287,25 @@ pub fn blur_once<E: RenderElement<GlesRenderer>>(
     full: (i32, i32),
     strength: u8,
 ) -> Result<(GlesTexture, Size<i32, Physical>, u32, f32), GlesError> {
-    let programs = programs(renderer).ok_or(GlesError::ShaderCompileError)?;
+    let programs = pass_programs(renderer).ok_or(GlesError::ShaderCompileError)?;
     let (iterations, offset) = strength_params(strength);
-    let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
+    let key = TexKey {
+        full,
+        scale: scale.to_bits(),
+        iterations,
+        offset: offset.to_bits(),
+    };
     let tex = draw_blur(renderer, &programs, below, scale, key, offset, None)?;
-    // The rest of the chain is dropped here and marks the renderers for cleanup.
-    let level1 = tex.levels.first().map(|t| t.0.clone()).ok_or(GlesError::FramebufferBindingError)?;
-    Ok((level1, tex.full, iterations, offset))
+    let full = tex.full;
+    let level1 = tex
+        .levels
+        .first()
+        .map(|t| t.0.clone())
+        .ok_or(GlesError::FramebufferBindingError)?;
+    drop(tex);
+    // Delete the temporary half-size scene and deeper mip levels immediately.
+    let _ = renderer.cleanup_texture_cache();
+    Ok((level1, full, iterations, offset))
 }
 
 /// An element drawn at half size around the origin, by reference: how the
@@ -1112,9 +1335,16 @@ impl<E: Element> Element for Halved<'_, E> {
         halve(self.0.geometry(scale))
     }
 
-    fn opaque_regions(&self, scale: Scale<f64>) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
-        let regions: Vec<Rectangle<i32, Physical>> = self.0.opaque_regions(scale).iter().copied().collect();
-        smithay::backend::renderer::utils::OpaqueRegions::from_slice(&halve_opaque(self.0.geometry(scale), &regions))
+    fn opaque_regions(
+        &self,
+        scale: Scale<f64>,
+    ) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+        let regions: Vec<Rectangle<i32, Physical>> =
+            self.0.opaque_regions(scale).iter().copied().collect();
+        smithay::backend::renderer::utils::OpaqueRegions::from_slice(&halve_opaque(
+            self.0.geometry(scale),
+            &regions,
+        ))
     }
 
     fn alpha(&self) -> f32 {
@@ -1130,7 +1360,10 @@ impl<E: Element> Element for Halved<'_, E> {
 /// [`halve`]`(geo)`, rounded inward: each halved region stays inside what the
 /// halved element draws, so the offscreen pass can skip what is under it
 /// without leaving a pixel undrawn.
-fn halve_opaque(geo: Rectangle<i32, Physical>, regions: &[Rectangle<i32, Physical>]) -> Vec<Rectangle<i32, Physical>> {
+fn halve_opaque(
+    geo: Rectangle<i32, Physical>,
+    regions: &[Rectangle<i32, Physical>],
+) -> Vec<Rectangle<i32, Physical>> {
     let half = halve(geo);
     let (gx, gy) = (i64::from(geo.loc.x), i64::from(geo.loc.y));
     let (hx, hy) = (i64::from(half.loc.x), i64::from(half.loc.y));
@@ -1140,9 +1373,17 @@ fn halve_opaque(geo: Rectangle<i32, Physical>, regions: &[Rectangle<i32, Physica
         .filter_map(|r| {
             let (x0, y0) = (gx + i64::from(r.loc.x), gy + i64::from(r.loc.y));
             let (x1, y1) = (x0 + i64::from(r.size.w), y0 + i64::from(r.size.h));
-            let (x0, y0) = (x0.div_euclid(2) + i64::from(x0.rem_euclid(2) != 0), y0.div_euclid(2) + i64::from(y0.rem_euclid(2) != 0));
+            let (x0, y0) = (
+                x0.div_euclid(2) + i64::from(x0.rem_euclid(2) != 0),
+                y0.div_euclid(2) + i64::from(y0.rem_euclid(2) != 0),
+            );
             let (x1, y1) = (x1.div_euclid(2), y1.div_euclid(2));
-            (x1 > x0 && y1 > y0).then(|| Rectangle::new((c(x0 - hx), c(y0 - hy)).into(), (c(x1 - x0), c(y1 - y0)).into()))
+            (x1 > x0 && y1 > y0).then(|| {
+                Rectangle::new(
+                    (c(x0 - hx), c(y0 - hy)).into(),
+                    (c(x1 - x0), c(y1 - y0)).into(),
+                )
+            })
         })
         .collect()
 }
@@ -1203,7 +1444,11 @@ impl Element for BlurElement {
         self.geo
     }
 
-    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         match &self.partial {
             _ if commit == Some(self.commit) => DamageSet::default(),
             Some((before, damage)) if commit == Some(*before) => DamageSet::from_slice(damage),
@@ -1367,7 +1612,9 @@ fn behind_sig<E: Element>(below: &[E], reach: &[Rectangle<i32, Physical>], scale
             continue;
         }
         e.id().hash(&mut h);
-        e.current_commit().distance(Some(CommitCounter::default())).hash(&mut h);
+        e.current_commit()
+            .distance(Some(CommitCounter::default()))
+            .hash(&mut h);
         [g.loc.x, g.loc.y, g.size.w, g.size.h].hash(&mut h);
         // The alpha it is drawn with (the overview fades things), to 1/1024.
         ((e.alpha().clamp(0.0, 1.0) * 1024.0).round() as u16).hash(&mut h);
@@ -1398,16 +1645,31 @@ fn screens_changed(seen: Option<&Screens>, now: &Screens) -> bool {
 /// and identity, see [`output_key`]) with size, scale, rotation, place and
 /// refresh rate, the mirrors, and the primary.
 fn screens_now(state: &TheCore) -> Screens {
-    let mut mirrors: Vec<(String, String)> = state.displays.mirrors.iter().map(|(m, src)| (m.clone(), src.clone())).collect();
+    let mut mirrors: Vec<(String, String)> = state
+        .displays
+        .mirrors
+        .iter()
+        .map(|(m, src)| (m.clone(), src.clone()))
+        .collect();
     mirrors.sort();
     Screens {
         outputs: state
             .space
             .outputs()
             .map(|o| {
-                let at = state.space.output_geometry(o).map_or((0, 0), |g| (g.loc.x, g.loc.y));
+                let at = state
+                    .space
+                    .output_geometry(o)
+                    .map_or((0, 0), |g| (g.loc.x, g.loc.y));
                 let refresh = o.current_mode().map_or(0, |m| m.refresh);
-                (output_key(o), output_full(o).unwrap_or_default(), o.current_scale().fractional_scale().to_bits(), o.current_transform(), at, refresh)
+                (
+                    output_key(o),
+                    output_full(o).unwrap_or_default(),
+                    o.current_scale().fractional_scale().to_bits(),
+                    o.current_transform(),
+                    at,
+                    refresh,
+                )
             })
             .collect(),
         mirrors,
@@ -1466,7 +1728,12 @@ pub struct BlurState {
     degraded: HashMap<String, Instant>,
     /// Captures whose pixels were not read back, waiting for their render's
     /// sync point: the guard key, when they started, their work, the sync point.
-    capture_fences: VecDeque<(String, Instant, Work, smithay::backend::renderer::sync::SyncPoint)>,
+    capture_fences: VecDeque<(
+        String,
+        Instant,
+        Work,
+        smithay::backend::renderer::sync::SyncPoint,
+    )>,
     /// Whether the timer that checks them runs.
     fence_check_armed: bool,
     /// The blur figures (`blur_kib`, `blur_redraws`, and the overview's
@@ -1491,7 +1758,11 @@ pub struct BlurState {
 impl BlurState {
     /// GPU memory the blur holds right now, in bytes.
     pub fn texture_bytes(&self) -> usize {
-        self.outputs.values().filter_map(|o| o.tex.as_ref()).map(BlurTextures::bytes).sum()
+        self.outputs
+            .values()
+            .filter_map(|o| o.tex.as_ref())
+            .map(BlurTextures::bytes)
+            .sum()
     }
 
     /// See [`note_frame`]. Returns true when the guard stepped down, so the
@@ -1552,7 +1823,11 @@ impl BlurState {
             return;
         }
         if let Some(level) = self.guard.force_step() {
-            tracing::warn!(output, ?level, "blur: flips stopped arriving while drawing blur; turning blur down");
+            tracing::warn!(
+                output,
+                ?level,
+                "blur: flips stopped arriving while drawing blur; turning blur down"
+            );
         }
     }
 
@@ -1573,26 +1848,36 @@ impl BlurState {
     /// after that: the GPU is still overloaded as far as anyone can tell, so
     /// blur goes off.
     fn still_degraded(&mut self, output: &str, now: Instant) {
-        if self.degraded.get(output).is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
+        if self
+            .degraded
+            .get(output)
+            .is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
             && self.guard.level() != GuardLevel::Off
         {
             self.guard.force_step();
             if self.guard.level() != GuardLevel::Off {
                 self.guard.force_step();
             }
-            tracing::warn!(output, "blur: still self-paced while drawing blur; blur is off until flips return");
+            tracing::warn!(
+                output,
+                "blur: still self-paced while drawing blur; blur is off until flips return"
+            );
         }
     }
 
-    /// The next moment a held texture expires: a scene copy [`SCENE_FREE`]
-    /// after its last redraw, a screen's textures [`IDLE_FREE`] after it last
-    /// showed a blurred surface.
+    /// The next moment a held texture expires: a scene copy and scratch mip
+    /// levels [`SCENE_FREE`] after their last redraw, or a screen's textures
+    /// [`IDLE_FREE`] after it last showed a blurred surface.
     fn next_expiry(&self) -> Option<Instant> {
         self.outputs
             .values()
             .flat_map(|o| {
-                let scene = o.tex.as_ref().and_then(|t| t.scene.as_ref()).map(|_| o.last_redraw + SCENE_FREE);
-                [scene, (!o.in_use).then_some(o.last_used + IDLE_FREE)]
+                let scratch = o
+                    .tex
+                    .as_ref()
+                    .filter(|t| t.scene.is_some() || t.levels.len() > 1)
+                    .map(|_| o.last_redraw + SCENE_FREE);
+                [scratch, (!o.in_use).then_some(o.last_used + IDLE_FREE)]
             })
             .flatten()
             .min()
@@ -1606,6 +1891,10 @@ impl BlurState {
             if now.saturating_duration_since(o.last_redraw) >= SCENE_FREE {
                 if let Some(t) = o.tex.as_mut() {
                     t.scene = None;
+                    // Only `levels[0]` is read when compositing a blurred
+                    // surface; `levels[1..]` are scratch mips used only during
+                    // `run_chain` and reallocated on demand when blur redraws.
+                    t.levels.truncate(1);
                 }
             }
         }
@@ -1694,7 +1983,9 @@ struct BlurOutputId(u64);
 pub fn output_key(output: &Output) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    output.user_data().insert_if_missing(|| BlurOutputId(NEXT.fetch_add(1, Ordering::Relaxed)));
+    output
+        .user_data()
+        .insert_if_missing(|| BlurOutputId(NEXT.fetch_add(1, Ordering::Relaxed)));
     let id = output.user_data().get::<BlurOutputId>().map_or(0, |i| i.0);
     format!("{}/{}", output.name(), id)
 }
@@ -1725,7 +2016,22 @@ struct Target {
     /// A popup's window geometry, relative to its surface: GTK draws its shadow
     /// outside of it.
     clip: Option<Rectangle<i32, Logical>>,
+    /// The only part of a large, mostly clear surface that needs blur. The
+    /// rest costs nothing then: no blur passes, no pixels drawn.
+    part: Option<Rectangle<i32, Logical>>,
     mask: (f32, f32),
+    /// A desktop widget. There can be many, so the shell's own surfaces come
+    /// first, and a widget left without blur does not turn BlurActive off.
+    widget: bool,
+}
+
+/// How a layer surface takes part in the blur: behind itself and its popups
+/// ([`surface_mask`]), or behind its popups only ([`popup_mask`]). `None` for
+/// no blur at all.
+fn layer_blur(cfg: &BlurCfg, namespace: &str, layer: Layer) -> Option<((f32, f32), bool)> {
+    surface_mask(cfg, namespace, layer)
+        .map(|m| (m, true))
+        .or_else(|| popup_mask(cfg, namespace, layer).map(|m| (m, false)))
 }
 
 /// The surfaces that want blur on `view`, at most [`MAX_TARGETS`]: the layer
@@ -1737,29 +2043,70 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool)
     // draws itself (crate::backdrop), and is see-through over the workspace row
     // the compositor draws there. Blurring behind it again would only redo the
     // backdrop, and the live windows in the row would rerun the chain on every
-    // frame they change.
+    // frame they change. The wallpaper's popups go too: the overview draws the
+    // wallpaper scaled into the workspace row, not where a backdrop would sit.
     let overview = state.overview_render_active();
-    let mut layers: Vec<(WlSurface, (f32, f32))> = {
+    type Part = Option<Rectangle<i32, Logical>>;
+    // Surface, mask ramp, blurred itself (not only its popups), part, desktop widget.
+    type Entry = (WlSurface, (f32, f32), bool, Part, bool);
+    let mut layers: Vec<Entry> = {
         let map = layer_map_for_output(view);
         // `layers()` runs back to front: reversed, the cap keeps the front-most.
         map.layers()
             .rev()
-            .filter(|l| !crate::overview::is_live_modal(state, l.wl_surface()))
             .filter(|l| !(overview && l.namespace() == crate::overview::GRID_NAMESPACE))
-            .filter_map(|l| Some((l.wl_surface().clone(), surface_mask(cfg, l.namespace(), l.layer())?)))
-            .filter(|(s, _)| s.is_alive())
+            .filter(|l| !state.reveal.hidden(l))
+            // The Magic Cursor panel is the sheet surface that takes the keyboard.
+            // The surfaces that only draw the selection get no blur.
+            .filter(|l| {
+                l.namespace() != crate::magic::NAMESPACE
+                    || (state.magic_panel(view).is_some()
+                        && crate::handlers::layer_keyboard_interactivity(l)
+                            != KeyboardInteractivity::None)
+            })
+            .filter_map(|l| {
+                let (mask, own) = if crate::overview::is_live_modal(state, l.wl_surface()) {
+                    (modal_mask(cfg)?, true)
+                } else {
+                    layer_blur(cfg, l.namespace(), l.layer())?
+                };
+                let part = (l.namespace() == crate::magic::NAMESPACE)
+                    .then(|| state.magic_panel(view))
+                    .flatten();
+                // The overview draws the desktop, widgets too, scaled into the
+                // workspace row, where no backdrop would line up.
+                let widget = own && l.layer() == Layer::Bottom;
+                ((own && !widget) || !overview)
+                    .then(|| (l.wl_surface().clone(), mask, own, part, widget))
+            })
+            .filter(|(s, ..)| s.is_alive())
             .take(MAX_TARGETS + 1)
             .collect()
     };
-    let mut capped = layers.len() > MAX_TARGETS;
+    let mut capped = layers.get(MAX_TARGETS).is_some_and(|l| !l.4);
     layers.truncate(MAX_TARGETS);
-    let mut out: Vec<Target> =
-        layers.iter().map(|(surface, mask)| Target { surface: surface.clone(), clip: None, mask: *mask }).collect();
-    for (surface, mask) in &layers {
+    let mut out: Vec<Target> = layers
+        .iter()
+        .filter(|(_, _, own, _, widget)| *own && !*widget)
+        .map(|(surface, mask, _, part, _)| Target {
+            surface: surface.clone(),
+            clip: None,
+            part: *part,
+            mask: *mask,
+            widget: false,
+        })
+        .collect();
+    for (surface, mask, ..) in &layers {
         let room = MAX_TARGETS.saturating_sub(out.len());
         let mut popups: Vec<Target> = PopupManager::popups_for_surface(surface)
             .take(room + 1)
-            .map(|(popup, _)| Target { surface: popup.wl_surface().clone(), clip: Some(popup.geometry()), mask: *mask })
+            .map(|(popup, _)| Target {
+                surface: popup.wl_surface().clone(),
+                clip: Some(popup.geometry()),
+                part: None,
+                mask: *mask,
+                widget: false,
+            })
             .collect();
         if popups.len() > room {
             capped = true;
@@ -1767,6 +2114,16 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool)
         }
         out.extend(popups);
     }
+    let room = MAX_TARGETS.saturating_sub(out.len());
+    out.extend(layers.iter().filter(|(.., widget)| *widget).take(room).map(
+        |(surface, mask, ..)| Target {
+            surface: surface.clone(),
+            clip: None,
+            part: None,
+            mask: *mask,
+            widget: true,
+        },
+    ));
     if capped {
         log_skip_once("more blurred surfaces than one screen takes");
     }
@@ -1785,8 +2142,13 @@ fn targets(state: &TheCore, view: &Output, cfg: &BlurCfg) -> (Vec<Target>, bool)
 /// real one give no sample at all), and the guard's sustain rule and median
 /// keep a one-off stall from tripping it.
 pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Duration {
-    let interval = Duration::from_micros(1_000_000_000 / u64::from(refresh_mhz.clamp(1_000, 1_000_000).unsigned_abs()));
-    latency.min(FLIP_SAMPLE_MAX).saturating_sub(interval).max(composed)
+    let interval = Duration::from_micros(
+        1_000_000_000 / u64::from(refresh_mhz.clamp(1_000, 1_000_000).unsigned_abs()),
+    );
+    latency
+        .min(FLIP_SAMPLE_MAX)
+        .saturating_sub(interval)
+        .max(composed)
 }
 
 /// The guard sample for a flip that completed at `now`, from what the frame
@@ -1794,9 +2156,20 @@ pub fn flip_cost(latency: Duration, composed: Duration, refresh_mhz: i32) -> Dur
 /// its blur work). Used for real flip events and for flips the lost-vblank
 /// watchdog gives up on: a GPU-bound blur frame that takes longer than the
 /// watchdog still counts, with the time so far (capped by [`flip_cost`]).
-pub fn flip_sample(flip: Option<(Instant, Duration, Work)>, now: Instant, refresh_mhz: i32) -> Option<(Duration, Work)> {
+pub fn flip_sample(
+    flip: Option<(Instant, Duration, Work)>,
+    now: Instant,
+    refresh_mhz: i32,
+) -> Option<(Duration, Work)> {
     let (started, composed, work) = flip?;
-    Some((flip_cost(now.saturating_duration_since(started), composed, refresh_mhz), work))
+    Some((
+        flip_cost(
+            now.saturating_duration_since(started),
+            composed,
+            refresh_mhz,
+        ),
+        work,
+    ))
 }
 
 /// Whether a screen that just went to self-paced frames (its flip events stopped
@@ -1853,15 +2226,26 @@ pub fn note_capture(
 /// The sync point after the throwaway blur chain the last capture drew, if it
 /// drew one: what times that work when the capture's own render drew nothing
 /// (its sync point is reached at once then).
-pub fn take_capture_chain_sync(state: &mut TheCore) -> Option<smithay::backend::renderer::sync::SyncPoint> {
+pub fn take_capture_chain_sync(
+    state: &mut TheCore,
+) -> Option<smithay::backend::renderer::sync::SyncPoint> {
     state.blur.capture_chain_sync.take()
 }
 
 /// Time blur work by its sync point: the sample is the time from `started`
 /// until the sync point is reached, found by the shared fence check without
 /// waiting on anything.
-fn track_fence(state: &mut TheCore, key: String, started: Instant, work: Work, sync: smithay::backend::renderer::sync::SyncPoint) {
-    state.blur.capture_fences.push_back((key, started, work, sync));
+fn track_fence(
+    state: &mut TheCore,
+    key: String,
+    started: Instant,
+    work: Work,
+    sync: smithay::backend::renderer::sync::SyncPoint,
+) {
+    state
+        .blur
+        .capture_fences
+        .push_back((key, started, work, sync));
     // More waiting than the GPU should ever have behind it: the oldest is
     // charged the cap and dropped, which keeps the queue and its checks small.
     while state.blur.capture_fences.len() > MAX_FENCES {
@@ -1879,9 +2263,19 @@ fn track_fence(state: &mut TheCore, key: String, started: Instant, work: Work, s
 /// the sample waits for its sync point (see [`track_fence`]); else, or when no
 /// sync point could be made, it is the compose time. True when the guard
 /// stepped down right away.
-pub fn skipped_frame(state: &mut TheCore, output: &Output, started: Instant, work: Option<Work>) -> bool {
+pub fn skipped_frame(
+    state: &mut TheCore,
+    output: &Output,
+    started: Instant,
+    work: Option<Work>,
+) -> bool {
     let key = output_key(output);
-    let sync = state.blur.chain_sync.take().filter(|(k, _)| *k == key).map(|(_, s)| s);
+    let sync = state
+        .blur
+        .chain_sync
+        .take()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, s)| s);
     match (work, sync) {
         (Some(Work::Redraw), Some(sync)) => {
             track_fence(state, key, started, Work::Redraw, sync);
@@ -1894,7 +2288,8 @@ pub fn skipped_frame(state: &mut TheCore, output: &Output, started: Instant, wor
 /// A sync point after the blur passes just submitted, when the GPU supports
 /// fences. Flushed so it signals without anyone waiting on it.
 fn chain_fence(renderer: &mut GlesRenderer) -> Option<smithay::backend::renderer::sync::SyncPoint> {
-    let fence = smithay::backend::egl::fence::EGLFence::create(renderer.egl_context().display()).ok()?;
+    let fence =
+        smithay::backend::egl::fence::EGLFence::create(renderer.egl_context().display()).ok()?;
     // SAFETY: with_context makes the context current; Flush takes no pointers.
     let _ = renderer.with_context(|gl| unsafe { gl.Flush() });
     Some(smithay::backend::renderer::sync::SyncPoint::from(fence))
@@ -1910,15 +2305,17 @@ fn arm_fence_check(state: &mut TheCore) {
     if state.blur.fence_check_armed || state.blur.capture_fences.is_empty() {
         return;
     }
-    let armed = state.loop_handle.insert_source(Timer::from_duration(FENCE_POLL), |_, _, data| {
-        settle_fences(&mut data.state);
-        if data.state.blur.capture_fences.is_empty() {
-            data.state.blur.fence_check_armed = false;
-            TimeoutAction::Drop
-        } else {
-            TimeoutAction::ToDuration(FENCE_POLL)
-        }
-    });
+    let armed = state
+        .loop_handle
+        .insert_source(Timer::from_duration(FENCE_POLL), |_, _, data| {
+            settle_fences(&mut data.state);
+            if data.state.blur.capture_fences.is_empty() {
+                data.state.blur.fence_check_armed = false;
+                TimeoutAction::Drop
+            } else {
+                TimeoutAction::ToDuration(FENCE_POLL)
+            }
+        });
     state.blur.fence_check_armed = armed.is_ok();
 }
 
@@ -1930,7 +2327,10 @@ fn settle_fences(state: &mut TheCore) {
     for (key, started, work, sync) in waiting {
         match fence_cost(sync.is_reached(), started.elapsed()) {
             Some(took) => stepped |= state.blur.note_frame(&key, took, Some(work)),
-            None => state.blur.capture_fences.push_back((key, started, work, sync)),
+            None => state
+                .blur
+                .capture_fences
+                .push_back((key, started, work, sync)),
         }
     }
     if stepped {
@@ -2013,6 +2413,8 @@ struct Found {
     index: usize,
     target: Target,
     geo: Rectangle<i32, Physical>,
+    /// Where `geo` starts within the surface, see [`Target::part`].
+    at: smithay::utils::Point<i32, Physical>,
     alpha: f32,
     mask: GlesTexture,
     src: Rectangle<f64, BufferCoords>,
@@ -2044,14 +2446,25 @@ fn find<E: Element>(
     full: (i32, i32),
 ) -> Lookup {
     let id = Id::from_wayland_resource(&t.surface);
-    let Some(&at) = index.get(&id) else { return Lookup::Absent };
+    let Some(&at) = index.get(&id) else {
+        return Lookup::Absent;
+    };
     let geo = elements[at].geometry(Scale::from(scale));
     // Nothing of it on this screen: no backdrop to draw, so no blur work.
-    if geo.is_empty() || !t.surface.is_alive() || !overlaps64(geo, Rectangle::from_size(full.into())) {
+    if geo.is_empty()
+        || !t.surface.is_alive()
+        || !overlaps64(geo, Rectangle::from_size(full.into()))
+    {
         return Lookup::Absent;
     }
     // Opaque all over: its backdrop would never show, so no blur work either.
-    if fully_opaque(geo.size, elements[at].opaque_regions(Scale::from(scale)).iter().copied()) {
+    if fully_opaque(
+        geo.size,
+        elements[at]
+            .opaque_regions(Scale::from(scale))
+            .iter()
+            .copied(),
+    ) {
         return Lookup::Absent;
     }
     if !sane(geo) || t.clip.is_some_and(|c| !sane(c)) {
@@ -2059,7 +2472,14 @@ fn find<E: Element>(
         return Lookup::Refused;
     }
     let Some(inner) = smithay::wayland::compositor::with_states(&t.surface, |states| {
-        WaylandSurfaceRenderElement::<GlesRenderer>::from_surface(renderer, &t.surface, states, (0.0, 0.0).into(), 1.0, Kind::Unspecified)
+        WaylandSurfaceRenderElement::<GlesRenderer>::from_surface(
+            renderer,
+            &t.surface,
+            states,
+            (0.0, 0.0).into(),
+            1.0,
+            Kind::Unspecified,
+        )
     })
     .ok()
     .flatten() else {
@@ -2076,14 +2496,18 @@ fn find<E: Element>(
         return Lookup::Refused;
     }
     let mask = mask.clone();
+    let Some((part, src)) = part_of(geo, inner.src(), t.part, scale) else {
+        return Lookup::Absent;
+    };
     Lookup::Found(Box::new(Found {
         index: at,
-        geo,
+        geo: part,
+        at: part.loc - geo.loc,
         // The surface's alpha in this frame (the overview fades some in).
         alpha: elements[at].alpha(),
         y_inverted: mask.is_y_inverted(),
         mask,
-        src: inner.src(),
+        src,
         commit: inner.current_commit(),
         logical: inner.geometry(Scale::from(1.0)).size,
         inner,
@@ -2091,10 +2515,45 @@ fn find<E: Element>(
     }))
 }
 
+/// The piece of a surface drawn at `geo` from `src` that `part` (logical,
+/// relative to the surface) covers, on screen and in the buffer. The whole
+/// surface without a `part`, `None` when nothing of it is left.
+fn part_of(
+    geo: Rectangle<i32, Physical>,
+    src: Rectangle<f64, BufferCoords>,
+    part: Option<Rectangle<i32, Logical>>,
+    scale: f64,
+) -> Option<(Rectangle<i32, Physical>, Rectangle<f64, BufferCoords>)> {
+    let Some(part) = part else {
+        return Some((geo, src));
+    };
+    let mut wanted: Rectangle<i32, Physical> = part.to_physical_precise_round(scale);
+    wanted.loc += geo.loc;
+    let shown = wanted.intersection(geo).filter(|r| !r.is_empty())?;
+    let (kx, ky) = (
+        src.size.w / f64::from(geo.size.w),
+        src.size.h / f64::from(geo.size.h),
+    );
+    let at = shown.loc - geo.loc;
+    let piece = Rectangle::new(
+        (
+            src.loc.x + f64::from(at.x) * kx,
+            src.loc.y + f64::from(at.y) * ky,
+        )
+            .into(),
+        (f64::from(shown.size.w) * kx, f64::from(shown.size.h) * ky).into(),
+    );
+    Some((shown, piece))
+}
+
 /// Whether opaque regions (relative to the surface) cover all of a surface of
 /// `size`.
-fn fully_opaque(size: Size<i32, Physical>, opaque: impl Iterator<Item = Rectangle<i32, Physical>>) -> bool {
-    !size.is_empty() && Rectangle::subtract_rects_many([Rectangle::from_size(size)], opaque).is_empty()
+fn fully_opaque(
+    size: Size<i32, Physical>,
+    opaque: impl Iterator<Item = Rectangle<i32, Physical>>,
+) -> bool {
+    !size.is_empty()
+        && Rectangle::subtract_rects_many([Rectangle::from_size(size)], opaque).is_empty()
 }
 
 /// At most this many blurred surfaces per screen and frame. The shell shows a
@@ -2125,10 +2584,17 @@ impl<E: Element> Element for Ref<'_, E> {
     fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
         self.0.geometry(scale)
     }
-    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         self.0.damage_since(scale, commit)
     }
-    fn opaque_regions(&self, scale: Scale<f64>) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+    fn opaque_regions(
+        &self,
+        scale: Scale<f64>,
+    ) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
         self.0.opaque_regions(scale)
     }
     fn alpha(&self) -> f32 {
@@ -2153,7 +2619,10 @@ impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for Ref<'_, E> {
 }
 
 /// `damage` (output-local) where it falls on `geo`, relative to `geo`.
-fn local_damage(damage: &[Rectangle<i32, Physical>], geo: Rectangle<i32, Physical>) -> Vec<Rectangle<i32, Physical>> {
+fn local_damage(
+    damage: &[Rectangle<i32, Physical>],
+    geo: Rectangle<i32, Physical>,
+) -> Vec<Rectangle<i32, Physical>> {
     damage
         .iter()
         .filter(|d| overlaps64(**d, geo))
@@ -2200,7 +2669,12 @@ where
         // Mirrors are mapped in the space too (at their source's place). A
         // screen that went away takes its textures along; [`apply`] has the
         // renderers delete them at the end of the frame.
-        let alive: Vec<String> = state.space.outputs().map(output_key).chain([name.clone()]).collect();
+        let alive: Vec<String> = state
+            .space
+            .outputs()
+            .map(output_key)
+            .chain([name.clone()])
+            .collect();
         state.blur.sweep(now, &alive);
     }
     let level = state.blur.guard.level();
@@ -2234,7 +2708,11 @@ where
     }
     // Whether this screen's GPU can blur at all. Only blur that is on and
     // wanted asks, so the shaders compile on first use.
-    let programs = if renderer_is_software(renderer) { None } else { programs(renderer) };
+    let programs = if renderer_is_software(renderer) {
+        None
+    } else {
+        programs(renderer)
+    };
     let Some(programs) = programs else {
         if live {
             state.blur.capable.insert(name.clone(), Some(false));
@@ -2255,9 +2733,10 @@ where
         let index = index;
         let mut picked: Vec<Found> = Vec::new();
         for t in wanted {
+            let widget = t.widget;
             match find(renderer, elements, &index, t, scale, full) {
                 Lookup::Found(f) => picked.push(*f),
-                Lookup::Refused => refused = true,
+                Lookup::Refused => refused |= !widget,
                 Lookup::Absent => {}
             }
         }
@@ -2269,12 +2748,15 @@ where
     let keep = within_budget(found.iter().map(|f| f.geo), full);
     if keep < found.len() {
         log_skip_once("more blurred area than one screen takes");
+        refused |= found[keep..].iter().any(|f| !f.target.widget);
         found.truncate(keep);
-        refused = true;
     }
     if found.is_empty() {
         if live {
-            state.blur.capable.insert(name.clone(), refused.then_some(false));
+            state
+                .blur
+                .capable
+                .insert(name.clone(), refused.then_some(false));
             for key in [&name, &back_key] {
                 if let Some(o) = state.blur.outputs.get_mut(key) {
                     o.in_use = false;
@@ -2287,7 +2769,12 @@ where
 
     let strength = guarded_strength(cfg.strength, level);
     let (iterations, offset) = strength_params(strength);
-    let key = TexKey { full, scale: scale.to_bits(), iterations, offset: offset.to_bits() };
+    let key = TexKey {
+        full,
+        scale: scale.to_bits(),
+        iterations,
+        offset: offset.to_bits(),
+    };
     let reach = reach_px(iterations, offset);
     let context = renderer.context_id();
 
@@ -2297,7 +2784,10 @@ where
     // lies within the blur's reach of a surface behind it, the surfaces behind
     // the back-most such one get a blur of their own. Two at most per screen:
     // surfaces that would need a third get none, and count as refused.
-    let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found.iter().map(|f| (f.index, expand(f.geo, reach))).collect();
+    let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found
+        .iter()
+        .map(|f| (f.index, expand(f.geo, reach)))
+        .collect();
     let target_set: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let (first, last) = (found[0].index, found[found.len() - 1].index);
     let between: Vec<(usize, Rectangle<i32, Physical>)> = (first + 1..last)
@@ -2307,8 +2797,10 @@ where
     let (split, dropped) = plan_groups(&targets_reach, &between);
     if !dropped.is_empty() {
         log_skip_once("blurred surfaces that would need a third blur");
+        refused |= found
+            .iter()
+            .any(|f| dropped.contains(&f.index) && !f.target.widget);
         found.retain(|f| !dropped.contains(&f.index));
-        refused = true;
     }
     // Surfaces that keep their backdrop are left out of the scenes; a dropped
     // one is drawn like any other surface, and shows in the blur behind it.
@@ -2316,7 +2808,9 @@ where
     let groups: Vec<(String, Vec<Found>)> = match split {
         None => vec![(name.clone(), std::mem::take(&mut found))],
         Some(at) => {
-            let (front, back): (Vec<Found>, Vec<Found>) = std::mem::take(&mut found).into_iter().partition(|f| f.index < at);
+            let (front, back): (Vec<Found>, Vec<Found>) = std::mem::take(&mut found)
+                .into_iter()
+                .partition(|f| f.index < at);
             vec![(name.clone(), front), (back_key.clone(), back)]
         }
     };
@@ -2340,8 +2834,20 @@ where
             .filter(|(i, _)| !skip.contains(&(front + 1 + i)))
             .map(|(_, e)| Ref(e))
             .collect();
-        let reach_area: Vec<Rectangle<i32, Physical>> = group.iter().map(|f| expand(f.geo, reach)).collect();
-        let job = ChainJob { cache: &cache, name: &name, key, offset, reach, scale, full, context: &context, now, live };
+        let reach_area: Vec<Rectangle<i32, Physical>> =
+            group.iter().map(|f| expand(f.geo, reach)).collect();
+        let job = ChainJob {
+            cache: &cache,
+            name: &name,
+            key,
+            offset,
+            reach,
+            scale,
+            full,
+            context: &context,
+            now,
+            live,
+        };
         match chain(state, renderer, &programs, &job, &below, &reach_area) {
             Some(c) => {
                 redrew |= c.redrew;
@@ -2354,7 +2860,11 @@ where
     if live {
         // A failed blur, or a surface that cannot be masked, counts against
         // BlurActive even when others on this screen get blur.
-        let capable = if chain_failed { Some(false) } else { Some(!refused) };
+        let capable = if chain_failed {
+            Some(false)
+        } else {
+            Some(!refused)
+        };
         state.blur.capable.insert(name.clone(), capable);
     }
 
@@ -2385,7 +2895,12 @@ where
             // `full` is twice the half-size copy (an odd width rounds up): the
             // copy maps physical x to x / 2, so its texture coordinate is
             // x / full, not x / the output width.
-            let (x, y, w, h) = (geo.loc.x as f32 / fw, geo.loc.y as f32 / fh, geo.size.w as f32 / fw, geo.size.h as f32 / fh);
+            let (x, y, w, h) = (
+                geo.loc.x as f32 / fw,
+                geo.loc.y as f32 / fh,
+                geo.size.w as f32 / fw,
+                geo.size.h as f32 / fh,
+            );
             let blur_rect = [x, y, w, h];
             let mask_range = [f.target.mask.0, f.target.mask.1];
             let sig: Sig = (
@@ -2398,31 +2913,40 @@ where
             );
             let oid = f.target.surface.id();
             let (id, commit, partial) = if live {
-                let slot = state.blur.slots.entry((name.clone(), oid.clone())).or_insert_with(|| Slot {
-                    id: Id::new(),
-                    commit: CommitCounter::default(),
-                    sig,
-                    partial: None,
-                });
+                let slot = state
+                    .blur
+                    .slots
+                    .entry((name.clone(), oid.clone()))
+                    .or_insert_with(|| Slot {
+                        id: Id::new(),
+                        commit: CommitCounter::default(),
+                        sig,
+                        partial: None,
+                    });
                 if slot.sig != sig {
                     // Only the client's pixels or the blur changed: repaint only
                     // what changed, as far as it is known.
-                    let same_place = (slot.sig.2, slot.sig.3, slot.sig.4, slot.sig.5) == (sig.2, sig.3, sig.4, sig.5);
-                    let mut damage: Option<Vec<Rectangle<i32, Physical>>> = same_place.then(Vec::new);
+                    let same_place = (slot.sig.2, slot.sig.3, slot.sig.4, slot.sig.5)
+                        == (sig.2, sig.3, sig.4, sig.5);
+                    let mut damage: Option<Vec<Rectangle<i32, Physical>>> =
+                        same_place.then(Vec::new);
                     if let Some(d) = damage.as_mut() {
                         if slot.sig.0 != sig.0 {
-                            let size = Rectangle::from_size(geo.size);
+                            let drawn = Rectangle::new(f.at, geo.size);
                             d.extend(
                                 f.inner
                                     .damage_since(Scale::from(scale), Some(slot.sig.0))
                                     .iter()
-                                    .filter_map(|r| r.intersection(size)),
+                                    .filter_map(|r| r.intersection(drawn))
+                                    .map(|r| Rectangle::new(r.loc - f.at, r.size)),
                             );
                         }
                     }
                     if slot.sig.1 != sig.1 {
                         match (&c.redraw_damage, damage.as_mut()) {
-                            (Some(r), Some(d)) if slot.sig.1 == c.generation_before => d.extend(local_damage(r, geo)),
+                            (Some(r), Some(d)) if slot.sig.1 == c.generation_before => {
+                                d.extend(local_damage(r, geo))
+                            }
                             _ => damage = None,
                         }
                     }
@@ -2436,7 +2960,9 @@ where
                 // The live identity when the picture is the live one; else an
                 // element of its own, which the capture's tracker draws in full.
                 match state.blur.slots.get(&(name.clone(), oid)) {
-                    Some(slot) if slot.sig == sig => (slot.id.clone(), slot.commit, slot.partial.clone()),
+                    Some(slot) if slot.sig == sig => {
+                        (slot.id.clone(), slot.commit, slot.partial.clone())
+                    }
                     _ => (Id::new(), CommitCounter::default(), None),
                 }
             };
@@ -2470,7 +2996,10 @@ where
     // Every chain run counts, a capture's throwaway blur too.
     state.perf.blur_redraws += chain_runs;
     if live {
-        state.blur.slots.retain(|(o, s), _| o != &name || seen.contains(s));
+        state
+            .blur
+            .slots
+            .retain(|(o, s), _| o != &name || seen.contains(s));
         arm_expiry(state);
     }
     if redrew {
@@ -2495,13 +3024,19 @@ fn screen_of(cache: &str) -> &str {
 /// the blurred surfaces' indices with their reach, front-most first. Surfaces
 /// behind the split get a blur of their own, which leaves the elements in front
 /// of them out. `None` (the common case) means one blur serves them all.
-fn split_at(targets: &[(usize, Rectangle<i32, Physical>)], between: impl Iterator<Item = (usize, Rectangle<i32, Physical>)>) -> Option<usize> {
+fn split_at(
+    targets: &[(usize, Rectangle<i32, Physical>)],
+    between: impl Iterator<Item = (usize, Rectangle<i32, Physical>)>,
+) -> Option<usize> {
     let mut split = None;
     for (i, geo) in between {
         if geo.is_empty() {
             continue;
         }
-        if targets.iter().any(|(t, reach)| *t > i && overlaps64(*reach, geo)) {
+        if targets
+            .iter()
+            .any(|(t, reach)| *t > i && overlaps64(*reach, geo))
+        {
             split = Some(i);
         }
     }
@@ -2521,11 +3056,17 @@ fn plan_groups(
     let Some(split) = split_at(targets, between.iter().copied()) else {
         return (None, Vec::new());
     };
-    let mut front: Vec<(usize, Rectangle<i32, Physical>)> = targets.iter().copied().filter(|(i, _)| *i < split).collect();
+    let mut front: Vec<(usize, Rectangle<i32, Physical>)> = targets
+        .iter()
+        .copied()
+        .filter(|(i, _)| *i < split)
+        .collect();
     let mut dropped = Vec::new();
     while let Some(&(end, _)) = front.last() {
         let inner = between.iter().copied().filter(|(i, _)| *i < end);
-        let Some(again) = split_at(&front, inner) else { break };
+        let Some(again) = split_at(&front, inner) else {
+            break;
+        };
         dropped.extend(front.iter().filter(|(i, _)| *i > again).map(|(i, _)| *i));
         front.retain(|(i, _)| *i < again);
     }
@@ -2605,10 +3146,25 @@ fn chain<E: RenderElement<GlesRenderer>>(
         let mut redraw_damage = None;
         if entry.tex.is_none() || must_redraw(entry.key, key, &entry.stale, reach_area) {
             let partial = entry.tex.is_some() && entry.key == Some(key);
-            match draw_blur(renderer, programs, below, scale, key, job.offset, entry.tex.take()) {
+            match draw_blur(
+                renderer,
+                &programs.passes,
+                below,
+                scale,
+                key,
+                job.offset,
+                entry.tex.take(),
+            ) {
                 Ok(tex) => {
                     if partial {
-                        redraw_damage = Some(entry.stale.rects.iter().map(|r| expand(*r, job.reach)).collect());
+                        redraw_damage = Some(
+                            entry
+                                .stale
+                                .rects
+                                .iter()
+                                .map(|r| expand(*r, job.reach))
+                                .collect(),
+                        );
                     }
                     state.blur.generation += 1;
                     entry.tex = Some(tex);
@@ -2663,18 +3219,34 @@ fn chain<E: RenderElement<GlesRenderer>>(
             redraw_damage: None,
             redrew: false,
         };
-        match state.blur.outputs.get(job.cache).filter(|o| o.context == *job.context) {
+        match state
+            .blur
+            .outputs
+            .get(job.cache)
+            .filter(|o| o.context == *job.context)
+        {
             Some(o) if o.failed.is_some() => None,
             Some(o) if current(o) => Some(cached(o.tex.as_ref()?, o.generation)),
             // Not drawn on this GPU yet (another GPU, or before the first live
             // blur frame), or the screen changed since: a throwaway blur, with a
             // generation no live frame uses.
-            _ => match draw_blur(renderer, programs, below, scale, key, job.offset, None) {
+            _ => match draw_blur(
+                renderer,
+                &programs.passes,
+                below,
+                scale,
+                key,
+                job.offset,
+                None,
+            ) {
                 // A throwaway blur is blur work like a live redraw. Its sync
                 // point times it when the capture itself draws nothing.
                 Ok(tex) if !tex.levels.is_empty() => {
                     state.blur.capture_chain_sync = chain_fence(renderer);
-                    Some(Chain { redrew: true, ..cached(&tex, u64::MAX) })
+                    Some(Chain {
+                        redrew: true,
+                        ..cached(&tex, u64::MAX)
+                    })
                 }
                 Ok(_) => None,
                 Err(e) => {
@@ -2710,6 +3282,21 @@ fn within_budget(geos: impl Iterator<Item = Rectangle<i32, Physical>>, full: (i3
     kept
 }
 
+/// Drop cached shell blur textures and overview blurred backdrops when the
+/// session locks, delete them in the GLES renderers immediately, and cancel
+/// the idle-expiry timer. Workspace wallpaper copies in `backdrop.snaps` stay
+/// so workspace slides right after unlock do not flash blank.
+pub(crate) fn release_locked_caches(state: &mut TheCore) {
+    if let Some((_, token)) = state.blur.expiry_armed.take() {
+        state.loop_handle.remove(token);
+    }
+    state.blur.outputs.clear();
+    state.blur.slots.clear();
+    state.backdrop.release_blurred();
+    clean_dropped(state, None);
+    sync_blur_stats(state, true);
+}
+
 /// The one place every output change (bring-up, hotplug, mode change, a
 /// display-settings apply, a nested window resize) reaches the blur, through
 /// `refresh_outputs_snapshot`: with the last screen gone no frame runs that
@@ -2727,7 +3314,11 @@ pub fn outputs_changed(state: &mut TheCore) {
     crate::backdrop::sweep_outputs(state);
     clean_dropped(state, None);
     sync_blur_stats(state, true);
-    let active = blur_active(blur_config().enabled, state.blur.guard.level(), &capability(state));
+    let active = blur_active(
+        blur_config().enabled,
+        state.blur.guard.level(),
+        &capability(state),
+    );
     publish(state, active);
 }
 
@@ -2743,8 +3334,13 @@ pub fn outputs_changed(state: &mut TheCore) {
 pub(crate) fn sync_blur_stats(state: &mut TheCore, now: bool) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     // The overview's backdrops and wallpaper copies count too (crate::backdrop).
-    state.perf.blur_kib = ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
-    let figures = (state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs);
+    state.perf.blur_kib =
+        ((state.blur.texture_bytes() + state.backdrop.texture_bytes()) / 1024) as u64;
+    let figures = (
+        state.perf.blur_kib,
+        state.perf.blur_redraws,
+        state.perf.backdrop_blurs,
+    );
     if state.blur.stats_published == Some(figures) {
         return;
     }
@@ -2758,14 +3354,21 @@ pub(crate) fn sync_blur_stats(state: &mut TheCore, now: bool) {
     if state.blur.stats_timer_armed {
         return;
     }
-    let armed = state.loop_handle.insert_source(Timer::from_duration(Duration::from_millis(250)), |_, _, data| {
-        let state = &mut data.state;
-        state.blur.stats_timer_armed = false;
-        let json = state.perf.stats_json();
-        state.shared.set_stats_json(json);
-        state.blur.stats_published = Some((state.perf.blur_kib, state.perf.blur_redraws, state.perf.backdrop_blurs));
-        TimeoutAction::Drop
-    });
+    let armed = state.loop_handle.insert_source(
+        Timer::from_duration(Duration::from_millis(250)),
+        |_, _, data| {
+            let state = &mut data.state;
+            state.blur.stats_timer_armed = false;
+            let json = state.perf.stats_json();
+            state.shared.set_stats_json(json);
+            state.blur.stats_published = Some((
+                state.perf.blur_kib,
+                state.perf.blur_redraws,
+                state.perf.backdrop_blurs,
+            ));
+            TimeoutAction::Drop
+        },
+    );
     state.blur.stats_timer_armed = armed.is_ok();
 }
 
@@ -2800,23 +3403,31 @@ pub(crate) fn clean_renderers(state: &mut TheCore, current: Option<&mut GlesRend
 /// the timer never spins.
 fn arm_expiry(state: &mut TheCore) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    let Some(due) = state.blur.next_expiry() else { return };
-    if state.blur.expiry_armed.is_some_and(|(armed, _)| armed <= due) {
+    let Some(due) = state.blur.next_expiry() else {
+        return;
+    };
+    if state
+        .blur
+        .expiry_armed
+        .is_some_and(|(armed, _)| armed <= due)
+    {
         return;
     }
     // An earlier deadline replaces the armed timer: only one is ever live.
     if let Some((_, token)) = state.blur.expiry_armed.take() {
         state.loop_handle.remove(token);
     }
-    let armed = state.loop_handle.insert_source(Timer::from_deadline(due), |_, _, data| {
-        let state = &mut data.state;
-        state.blur.expiry_armed = None;
-        state.blur.expire(Instant::now());
-        clean_dropped(state, None);
-        sync_blur_stats(state, true);
-        arm_expiry(state);
-        TimeoutAction::Drop
-    });
+    let armed = state
+        .loop_handle
+        .insert_source(Timer::from_deadline(due), |_, _, data| {
+            let state = &mut data.state;
+            state.blur.expiry_armed = None;
+            state.blur.expire(Instant::now());
+            clean_dropped(state, None);
+            sync_blur_stats(state, true);
+            arm_expiry(state);
+            TimeoutAction::Drop
+        });
     if let Ok(token) = armed {
         state.blur.expiry_armed = Some((due, token));
     }
@@ -2839,10 +3450,15 @@ mod tests {
         assert_eq!(c.strength, 10);
         assert!((c.transparency - 0.8).abs() < 1e-6);
 
-        let low = parse_blur_cfg(&serde_json::json!({ "shell": { "blurStrength": -4, "transparency": -1 } }));
+        let low = parse_blur_cfg(
+            &serde_json::json!({ "shell": { "blurStrength": -4, "transparency": -1 } }),
+        );
         assert_eq!(low.strength, 1);
         assert_eq!(low.transparency, 0.0);
-        assert_eq!(parse_blur_cfg(&serde_json::json!({ "shell": { "blurStrength": 6.6 } })).strength, 7);
+        assert_eq!(
+            parse_blur_cfg(&serde_json::json!({ "shell": { "blurStrength": 6.6 } })).strength,
+            7
+        );
 
         let junk = parse_blur_cfg(&serde_json::json!({
             "shell": { "blur": "yes", "blurStrength": "max", "transparency": null },
@@ -2869,10 +3485,29 @@ mod tests {
         let dup = parse_blur_cfg(&serde_json::json!({
             "bars": [ { "id": "top", "blur": false }, { "id": "top", "blur": true }, { "id": "dock" }, { "id": "dock", "blur": false } ]
         }));
-        assert_eq!(dup.bars["top"].blur, Some(false), "the first bar with an id wins");
-        assert!(!dup.bars.contains_key("dock"), "a later duplicate does not add an override");
-        assert_eq!(c.bars["top"], BarBlur { blur: Some(false), transparency: None });
-        assert_eq!(c.bars["dock"], BarBlur { blur: None, transparency: Some(0.5) });
+        assert_eq!(
+            dup.bars["top"].blur,
+            Some(false),
+            "the first bar with an id wins"
+        );
+        assert!(
+            !dup.bars.contains_key("dock"),
+            "a later duplicate does not add an override"
+        );
+        assert_eq!(
+            c.bars["top"],
+            BarBlur {
+                blur: Some(false),
+                transparency: None
+            }
+        );
+        assert_eq!(
+            c.bars["dock"],
+            BarBlur {
+                blur: None,
+                transparency: Some(0.5)
+            }
+        );
     }
 
     #[test]
@@ -2894,6 +3529,27 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_surface_takes_the_same_part_of_its_buffer() {
+        let geo = Rectangle::new((1920, 0).into(), (3840, 2160).into());
+        let src = Rectangle::new((0.0, 0.0).into(), (2560.0, 1440.0).into());
+        assert_eq!(part_of(geo, src, None, 1.5), Some((geo, src)));
+        let panel = Rectangle::new((100, 40).into(), (440, 700).into());
+        let (shown, piece) = part_of(geo, src, Some(panel), 1.5).unwrap();
+        assert_eq!(shown, Rectangle::new((2070, 60).into(), (660, 1050).into()));
+        assert_eq!(
+            piece,
+            Rectangle::new((100.0, 40.0).into(), (440.0, 700.0).into())
+        );
+        // A panel past the edge is cut off there, and one outside has no blur.
+        let low = Rectangle::new((2400, 1000).into(), (440, 700).into());
+        let (shown, piece) = part_of(geo, src, Some(low), 1.5).unwrap();
+        assert_eq!((shown.size.w, shown.size.h), (240, 660));
+        assert_eq!((piece.size.w, piece.size.h), (160.0, 440.0));
+        let away = Rectangle::new((2560, 0).into(), (440, 700).into());
+        assert_eq!(part_of(geo, src, Some(away), 1.5), None);
+    }
+
+    #[test]
     fn the_guard_halves_the_strength() {
         assert_eq!(guarded_strength(5, GuardLevel::Full), 5);
         assert_eq!(guarded_strength(5, GuardLevel::Reduced), 3);
@@ -2905,23 +3561,155 @@ mod tests {
     fn namespaces() {
         let cfg = BlurCfg::default();
         let thr = mask_ramp(cfg.transparency);
-        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Top), Some(thr));
-        assert_eq!(surface_mask(&cfg, "theshell-dash:dock", Layer::Overlay), Some(thr));
-        assert_eq!(surface_mask(&cfg, "theshell-grid", Layer::Overlay), Some(thr));
-        assert_eq!(surface_mask(&cfg, "theshell-notifications", Layer::Top), Some(thr));
-        assert_eq!(surface_mask(&cfg, "theshell-launcher", Layer::Overlay), Some(thr));
+        assert_eq!(
+            surface_mask(&cfg, "theshell-bar:top", Layer::Top),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-dash:dock", Layer::Overlay),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-grid", Layer::Overlay),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-notifications", Layer::Top),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-launcher", Layer::Overlay),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-magic", Layer::Overlay),
+            Some(thr)
+        );
+        // A desktop widget, on the Bottom layer only.
+        assert_eq!(
+            surface_mask(&cfg, "theshell-widget:weather", Layer::Bottom),
+            Some(thr)
+        );
+        for layer in [Layer::Background, Layer::Top, Layer::Overlay] {
+            assert_eq!(surface_mask(&cfg, "theshell-widget:weather", layer), None);
+        }
+        assert_eq!(
+            surface_mask(&cfg, "xtheshell-widget:a", Layer::Bottom),
+            None
+        );
         // Never the lower layers, other clients, or the excluded shell surfaces.
         assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Bottom), None);
-        assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Background), None);
+        assert_eq!(
+            surface_mask(&cfg, "theshell-bar:top", Layer::Background),
+            None
+        );
         assert_eq!(surface_mask(&cfg, "waybar", Layer::Top), None);
         assert_eq!(surface_mask(&cfg, "xtheshell-bar:top", Layer::Top), None);
         assert_eq!(surface_mask(&cfg, "theshell-shot", Layer::Overlay), None);
-        assert_eq!(surface_mask(&cfg, "theshell-prompt-abc", Layer::Overlay), None);
-        assert_eq!(surface_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Top), None);
-        assert_eq!(surface_mask(&cfg, "theshell-edit-hud", Layer::Overlay), None);
-        assert_eq!(surface_mask(&cfg, "theshell-identify", Layer::Overlay), None);
+        assert_eq!(
+            surface_mask(&cfg, "theshell-prompt-abc", Layer::Overlay),
+            None
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Top),
+            None
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-edit-hud", Layer::Overlay),
+            Some(thr)
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-identify", Layer::Overlay),
+            None
+        );
         assert_eq!(surface_mask(&cfg, "theshell-grid-x", Layer::Overlay), None);
         assert_eq!(surface_mask(&cfg, "theshell-", Layer::Top), None);
+    }
+
+    #[test]
+    fn the_system_modal_follows_the_shell_transparency() {
+        let cfg = BlurCfg::default();
+        assert_eq!(modal_mask(&cfg), Some(mask_ramp(cfg.transparency)));
+        let opaque = parse_blur_cfg(&serde_json::json!({ "shell": { "transparency": 0.0 } }));
+        assert_eq!(modal_mask(&opaque), None);
+        // Its namespace alone gets nothing: only the live modal surface does.
+        assert_eq!(
+            layer_blur(&cfg, "theshell-prompt-0123456789abcdef", Layer::Overlay),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_wallpapers_popups_get_blur_below_the_top_layer() {
+        let cfg = BlurCfg::default();
+        let thr = mask_ramp(cfg.transparency);
+        // The wallpaper's popups (the desktop Stack popover, the icon menus).
+        assert_eq!(
+            layer_blur(&cfg, "theshell-wallpaper:DP-1", Layer::Background),
+            Some((thr, false))
+        );
+        assert_eq!(
+            layer_blur(&cfg, "theshell-wallpaper:winit", Layer::Background),
+            Some((thr, false))
+        );
+        // The wallpaper surface itself never: popups only.
+        assert_eq!(
+            surface_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Background),
+            None
+        );
+        // Not on another layer, not another Background or Bottom surface.
+        assert_eq!(
+            popup_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Bottom),
+            None
+        );
+        assert_eq!(
+            popup_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Top),
+            None
+        );
+        assert_eq!(
+            popup_mask(&cfg, "theshell-wallpaper:DP-1", Layer::Overlay),
+            None
+        );
+        assert_eq!(
+            popup_mask(&cfg, "theshell-wallpaper:", Layer::Background),
+            None
+        );
+        assert_eq!(
+            popup_mask(&cfg, "theshell-wallpaper", Layer::Background),
+            None
+        );
+        assert_eq!(
+            popup_mask(&cfg, "xtheshell-wallpaper:DP-1", Layer::Background),
+            None
+        );
+        for ns in [
+            "theshell-bar:top",
+            "theshell-dash:dock",
+            "theshell-grid",
+            "swaybg",
+            "wallpaper",
+            "theshell-edit-hud",
+        ] {
+            for layer in [Layer::Background, Layer::Bottom] {
+                assert_eq!(layer_blur(&cfg, ns, layer), None, "{ns} on {layer:?}");
+            }
+        }
+        // Top and Overlay shell surfaces keep blurring themselves too.
+        assert_eq!(
+            layer_blur(&cfg, "theshell-bar:top", Layer::Top),
+            Some((thr, true))
+        );
+        // An opaque shell (transparency 0) or blur turned down to nothing: no backdrop.
+        let opaque = parse_blur_cfg(&serde_json::json!({ "shell": { "transparency": 0.0 } }));
+        assert_eq!(
+            layer_blur(&opaque, "theshell-wallpaper:DP-1", Layer::Background),
+            None
+        );
+        let see = parse_blur_cfg(&serde_json::json!({ "shell": { "transparency": 0.6 } }));
+        assert_eq!(
+            popup_mask(&see, "theshell-wallpaper:DP-1", Layer::Background),
+            Some(mask_ramp(0.6))
+        );
     }
 
     #[test]
@@ -2931,14 +3719,29 @@ mod tests {
             "bars": [ { "id": "top", "blur": false }, { "id": "dock", "transparency": 0.8 }, { "id": "see", "transparency": 0.3 } ]
         }));
         assert_eq!(surface_mask(&cfg, "theshell-bar:top", Layer::Top), None);
-        assert_eq!(surface_mask(&cfg, "theshell-dash:top", Layer::Top), None, "the dash form of the same bar");
-        assert_eq!(surface_mask(&cfg, "theshell-bar:dock", Layer::Top), Some(mask_ramp(0.8)));
+        assert_eq!(
+            surface_mask(&cfg, "theshell-dash:top", Layer::Top),
+            None,
+            "the dash form of the same bar"
+        );
+        assert_eq!(
+            surface_mask(&cfg, "theshell-bar:dock", Layer::Top),
+            Some(mask_ramp(0.8))
+        );
         // Transparency 0 is an opaque body: nothing to blur behind it.
         assert_eq!(surface_mask(&cfg, "theshell-bar:other", Layer::Top), None);
         assert_eq!(surface_mask(&cfg, "theshell-grid", Layer::Overlay), None);
-        assert_eq!(surface_mask(&cfg, "theshell-bar:see", Layer::Top), Some(mask_ramp(0.3)), "a bar's own transparency wins");
-        let opaque_bar = parse_blur_cfg(&serde_json::json!({ "bars": [ { "id": "top", "transparency": 0 } ] }));
-        assert_eq!(surface_mask(&opaque_bar, "theshell-bar:top", Layer::Top), None);
+        assert_eq!(
+            surface_mask(&cfg, "theshell-bar:see", Layer::Top),
+            Some(mask_ramp(0.3)),
+            "a bar's own transparency wins"
+        );
+        let opaque_bar =
+            parse_blur_cfg(&serde_json::json!({ "bars": [ { "id": "top", "transparency": 0 } ] }));
+        assert_eq!(
+            surface_mask(&opaque_bar, "theshell-bar:top", Layer::Top),
+            None
+        );
         assert!(surface_mask(&opaque_bar, "theshell-grid", Layer::Overlay).is_some());
     }
 
@@ -2950,7 +3753,10 @@ mod tests {
         for i in 0..=80 {
             let t = i as f32 / 100.0;
             let (from, to) = mask_ramp(t);
-            assert!(from > SHADOW_MAX, "the shadow gets no blur at transparency {t}");
+            assert!(
+                from > SHADOW_MAX,
+                "the shadow gets no blur at transparency {t}"
+            );
             assert!(from < to, "a ramp, not a step, at transparency {t}");
             assert!(to <= 1.0 - t, "the body gets full blur at transparency {t}");
         }
@@ -2965,9 +3771,14 @@ mod tests {
         assert!(is_software_renderer("Software Rasterizer"));
         assert!(is_software_renderer("Mesa swrast"));
         assert!(is_software_renderer("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver-5.0.0)"));
-        assert!(is_software_renderer(""), "an unknown renderer counts as software");
+        assert!(
+            is_software_renderer(""),
+            "an unknown renderer counts as software"
+        );
         assert!(!is_software_renderer("SVGA3D; build: RELEASE; LLVM;"));
-        assert!(!is_software_renderer("AMD Radeon RX 580 Series (radeonsi, polaris10, LLVM 17.0.6)"));
+        assert!(!is_software_renderer(
+            "AMD Radeon RX 580 Series (radeonsi, polaris10, LLVM 17.0.6)"
+        ));
         assert!(!is_software_renderer("NVIDIA GeForce GTX 1060/PCIe/SSE2"));
     }
 
@@ -2977,11 +3788,19 @@ mod tests {
 
     #[test]
     fn redraw_only_for_damage_in_reach() {
-        let key = TexKey { full: (2560, 1440), scale: 1.0f64.to_bits(), iterations: 2, offset: 4.0f32.to_bits() };
+        let key = TexKey {
+            full: (2560, 1440),
+            scale: 1.0f64.to_bits(),
+            iterations: 2,
+            offset: 4.0f32.to_bits(),
+        };
         let bar = [expand(r(0, 0, 2560, 32), 80)];
         let mut stale = Stale::default();
         assert!(must_redraw(None, key, &stale, &bar), "nothing drawn yet");
-        assert!(!must_redraw(Some(key), key, &stale, &bar), "nothing changed");
+        assert!(
+            !must_redraw(Some(key), key, &stale, &bar),
+            "nothing changed"
+        );
         // A window changing far below the bar.
         stale.add(&[r(400, 800, 300, 300)]);
         assert!(!must_redraw(Some(key), key, &stale, &bar));
@@ -2995,9 +3814,15 @@ mod tests {
         assert!(must_redraw(Some(key), key, &stale, &bar));
         stale.clear();
         // A scale, size or strength change.
-        let other = TexKey { scale: 1.5f64.to_bits(), ..key };
+        let other = TexKey {
+            scale: 1.5f64.to_bits(),
+            ..key
+        };
         assert!(must_redraw(Some(key), other, &stale, &bar));
-        let stronger = TexKey { iterations: 3, ..key };
+        let stronger = TexKey {
+            iterations: 3,
+            ..key
+        };
         assert!(must_redraw(Some(key), stronger, &stale, &bar));
     }
 
@@ -3020,38 +3845,107 @@ mod tests {
         let full = (1000, 1000);
         let screen = r(0, 0, 1000, 1000);
         // A bar and a popover: well inside.
-        assert_eq!(within_budget([r(0, 0, 1000, 40), r(100, 40, 300, 400)].into_iter(), full), 2);
+        assert_eq!(
+            within_budget([r(0, 0, 1000, 40), r(100, 40, 300, 400)].into_iter(), full),
+            2
+        );
         // A full-screen grid, a bar, a full-screen spoof and more: two screens' worth.
         let many = std::iter::repeat_n(screen, 32);
         assert_eq!(within_budget(many, full), 2);
         // Off-screen parts do not count; a surface wholly off screen costs nothing.
-        assert_eq!(within_budget([r(-5000, -5000, 10, 10), screen, screen].into_iter(), full), 3);
+        assert_eq!(
+            within_budget([r(-5000, -5000, 10, 10), screen, screen].into_iter(), full),
+            3
+        );
         // Absurd geometry cannot overflow the sum.
-        assert_eq!(within_budget([r(i32::MIN, i32::MIN, i32::MAX, i32::MAX)].into_iter(), full), 1);
+        assert_eq!(
+            within_budget(
+                [r(i32::MIN, i32::MIN, i32::MAX, i32::MAX)].into_iter(),
+                full
+            ),
+            1
+        );
     }
 
     #[test]
     fn mirroring_counts_as_a_screen_change() {
-        let one = |name: &str| (name.to_string(), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (0, 0), 60_000);
-        let extended = Screens { outputs: vec![one("DP-1"), one("DP-2")], mirrors: vec![], primary: Some("DP-1".into()) };
-        let mirrored = Screens { mirrors: vec![("DP-2".into(), "DP-1".into())], ..extended.clone() };
-        assert!(!screens_changed(None, &extended), "the first look is no change");
+        let one = |name: &str| {
+            (
+                name.to_string(),
+                (2560, 1440),
+                1.0f64.to_bits(),
+                Transform::Normal,
+                (0, 0),
+                60_000,
+            )
+        };
+        let extended = Screens {
+            outputs: vec![one("DP-1"), one("DP-2")],
+            mirrors: vec![],
+            primary: Some("DP-1".into()),
+        };
+        let mirrored = Screens {
+            mirrors: vec![("DP-2".into(), "DP-1".into())],
+            ..extended.clone()
+        };
+        assert!(
+            !screens_changed(None, &extended),
+            "the first look is no change"
+        );
         // The last screen unplugged, then one like it plugged in: a change each time.
         let none = Screens::default();
         assert!(screens_changed(Some(&extended), &none));
         assert!(screens_changed(Some(&none), &extended));
         assert!(!screens_changed(Some(&extended), &extended.clone()));
-        assert!(screens_changed(Some(&extended), &mirrored), "same modes, now mirrored");
+        assert!(
+            screens_changed(Some(&extended), &mirrored),
+            "same modes, now mirrored"
+        );
         assert!(screens_changed(Some(&mirrored), &extended));
-        let other_primary = Screens { primary: Some("DP-2".into()), ..extended.clone() };
-        assert!(screens_changed(Some(&extended), &other_primary), "same screens, another primary");
+        let other_primary = Screens {
+            primary: Some("DP-2".into()),
+            ..extended.clone()
+        };
+        assert!(
+            screens_changed(Some(&extended), &other_primary),
+            "same screens, another primary"
+        );
         // Another monitor on the same port: another identity.
-        let swapped = Screens { outputs: vec![one("DP-1/7"), one("DP-2")], ..extended.clone() };
+        let swapped = Screens {
+            outputs: vec![one("DP-1/7"), one("DP-2")],
+            ..extended.clone()
+        };
         assert!(screens_changed(Some(&extended), &swapped));
         // Moved in the layout, or another refresh rate at the same size.
-        let moved = Screens { outputs: vec![one("DP-1"), (String::from("DP-2"), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (2560, 0), 60_000)], ..extended.clone() };
+        let moved = Screens {
+            outputs: vec![
+                one("DP-1"),
+                (
+                    String::from("DP-2"),
+                    (2560, 1440),
+                    1.0f64.to_bits(),
+                    Transform::Normal,
+                    (2560, 0),
+                    60_000,
+                ),
+            ],
+            ..extended.clone()
+        };
         assert!(screens_changed(Some(&extended), &moved));
-        let faster = Screens { outputs: vec![(String::from("DP-1"), (2560, 1440), 1.0f64.to_bits(), Transform::Normal, (0, 0), 144_000), one("DP-2")], ..extended.clone() };
+        let faster = Screens {
+            outputs: vec![
+                (
+                    String::from("DP-1"),
+                    (2560, 1440),
+                    1.0f64.to_bits(),
+                    Transform::Normal,
+                    (0, 0),
+                    144_000,
+                ),
+                one("DP-2"),
+            ],
+            ..extended.clone()
+        };
         assert!(screens_changed(Some(&extended), &faster));
     }
 
@@ -3064,16 +3958,31 @@ mod tests {
         // The common case: nothing but the two of them, or something between
         // them far from the bar: one blur.
         assert_eq!(split_at(&[popover, bar], std::iter::empty()), None);
-        assert_eq!(split_at(&[popover, bar], [(4, r(1000, 1000, 50, 50))].into_iter()), None);
+        assert_eq!(
+            split_at(&[popover, bar], [(4, r(1000, 1000, 50, 50))].into_iter()),
+            None
+        );
         // Something between them only near the popover, which is in front of
         // it, does not count either.
         let far_bar = (6, expand(r(0, 1400, 2560, 40), reach));
-        assert_eq!(split_at(&[popover, far_bar], [(4, r(120, 60, 50, 50))].into_iter()), None);
+        assert_eq!(
+            split_at(&[popover, far_bar], [(4, r(120, 60, 50, 50))].into_iter()),
+            None
+        );
         // A translucent surface between them, within the bar's reach: the bar
         // gets a blur of its own, split at the back-most such surface.
-        assert_eq!(split_at(&[popover, bar], [(3, r(10, 10, 50, 50)), (5, r(500, 20, 50, 50))].into_iter()), Some(5));
+        assert_eq!(
+            split_at(
+                &[popover, bar],
+                [(3, r(10, 10, 50, 50)), (5, r(500, 20, 50, 50))].into_iter()
+            ),
+            Some(5)
+        );
         // Empty elements never split.
-        assert_eq!(split_at(&[popover, bar], [(4, r(10, 10, 0, 0))].into_iter()), None);
+        assert_eq!(
+            split_at(&[popover, bar], [(4, r(10, 10, 0, 0))].into_iter()),
+            None
+        );
     }
 
     #[test]
@@ -3093,7 +4002,11 @@ mod tests {
         // Four surfaces, three separations: only the front one keeps a
         // backdrop in the front group.
         let four = [near(1, 0), near(3, 0), near(5, 0), near(7, 0)];
-        let seps = [(2, r(10, 10, 20, 20)), (4, r(10, 10, 20, 20)), (6, r(10, 10, 20, 20))];
+        let seps = [
+            (2, r(10, 10, 20, 20)),
+            (4, r(10, 10, 20, 20)),
+            (6, r(10, 10, 20, 20)),
+        ];
         let (split, mut dropped) = plan_groups(&four, &seps);
         dropped.sort();
         assert_eq!((split, dropped), (Some(6), vec![3, 5]));
@@ -3103,9 +4016,18 @@ mod tests {
     fn a_surface_off_the_screen_does_not_overlap_it() {
         let screen = Rectangle::<i32, Physical>::from_size((2560, 1440).into());
         assert!(overlaps64(r(0, 0, 2560, 32), screen));
-        assert!(!overlaps64(r(2560, 0, 300, 400), screen), "just past the right edge");
-        assert!(!overlaps64(r(0, -40, 2560, 40), screen), "just above the top");
-        assert!(overlaps64(r(-10, -10, 20, 20), screen), "a corner on it counts");
+        assert!(
+            !overlaps64(r(2560, 0, 300, 400), screen),
+            "just past the right edge"
+        );
+        assert!(
+            !overlaps64(r(0, -40, 2560, 40), screen),
+            "just above the top"
+        );
+        assert!(
+            overlaps64(r(-10, -10, 20, 20), screen),
+            "a corner on it counts"
+        );
         assert!(!overlaps64(r(i32::MAX - 5, 0, 5, 5), screen));
     }
 
@@ -3136,7 +4058,11 @@ mod tests {
         let mut st = BlurState::default();
         st.guard.force_step();
         st.flips_lost("DP-1", false);
-        assert_eq!(st.guard.level(), GuardLevel::Reduced, "one step for one lost flip");
+        assert_eq!(
+            st.guard.level(),
+            GuardLevel::Reduced,
+            "one step for one lost flip"
+        );
         assert!(!st.may_retry(), "but blur is held down");
     }
 
@@ -3169,21 +4095,41 @@ mod tests {
         // Absolute, the region lies inside the halved geometry.
         assert!(half.loc.x + o.loc.x >= half.loc.x && half.loc.y + o.loc.y >= half.loc.y);
         assert!(o.loc.x + o.size.w <= half.size.w && o.loc.y + o.size.h <= half.size.h);
-        assert_eq!((half.loc.x + o.loc.x, half.loc.y + o.loc.y), (51, 26), "ceil of 50.5 and 25.5");
-        assert_eq!((half.loc.x + o.loc.x + o.size.w, half.loc.y + o.loc.y + o.size.h), (200, 125), "floor of 200.5 and 125.5");
+        assert_eq!(
+            (half.loc.x + o.loc.x, half.loc.y + o.loc.y),
+            (51, 26),
+            "ceil of 50.5 and 25.5"
+        );
+        assert_eq!(
+            (
+                half.loc.x + o.loc.x + o.size.w,
+                half.loc.y + o.loc.y + o.size.h
+            ),
+            (200, 125),
+            "floor of 200.5 and 125.5"
+        );
         // A one-pixel strip vanishes rather than growing.
         assert!(halve_opaque(r(1, 0, 10, 10), &[r(3, 0, 1, 10)]).is_empty());
         // Negative positions round inward too.
         let neg = halve_opaque(r(-7, -7, 10, 10), &[Rectangle::from_size((10, 10).into())]);
         let nh = halve(r(-7, -7, 10, 10));
-        assert_eq!((nh.loc.x + neg[0].loc.x, nh.loc.x + neg[0].loc.x + neg[0].size.w), (-3, 1));
+        assert_eq!(
+            (
+                nh.loc.x + neg[0].loc.x,
+                nh.loc.x + neg[0].loc.x + neg[0].size.w
+            ),
+            (-3, 1)
+        );
     }
 
     #[test]
     fn a_swept_screen_reports_its_dropped_textures() {
         let t0 = Instant::now();
         let mut st = BlurState::default();
-        st.outputs.insert("DP-1".into(), OutputBlur::new(ContextId::new(), (64, 64), 1.0, t0));
+        st.outputs.insert(
+            "DP-1".into(),
+            OutputBlur::new(ContextId::new(), (64, 64), 1.0, t0),
+        );
         // Nothing held yet: nothing to clean.
         assert!(!st.sweep(t0, &["DP-1".to_string()]));
         assert!(!st.sweep(t0, &[]), "an entry without textures goes quietly");
@@ -3194,8 +4140,14 @@ mod tests {
     fn an_opaque_surface_needs_no_backdrop() {
         let size = Size::<i32, Physical>::from((400, 300));
         assert!(fully_opaque(size, [r(0, 0, 400, 300)].into_iter()));
-        assert!(fully_opaque(size, [r(0, 0, 400, 150), r(0, 150, 400, 150)].into_iter()), "in pieces");
-        assert!(!fully_opaque(size, [r(0, 0, 400, 299)].into_iter()), "one row shows through");
+        assert!(
+            fully_opaque(size, [r(0, 0, 400, 150), r(0, 150, 400, 150)].into_iter()),
+            "in pieces"
+        );
+        assert!(
+            !fully_opaque(size, [r(0, 0, 400, 299)].into_iter()),
+            "one row shows through"
+        );
         assert!(!fully_opaque(size, std::iter::empty()));
     }
 
@@ -3206,11 +4158,22 @@ mod tests {
         let mut st = BlurState::default();
         // A skipped live frame's blur (plain key), a capture's, and one of a
         // screen that went away.
-        st.capture_fences.push_back(("DP-1/1".into(), t0, Work::Redraw, SyncPoint::signaled()));
-        st.capture_fences.push_back(("capture:DP-1/1".into(), t0, Work::Redraw, SyncPoint::signaled()));
-        st.capture_fences.push_back(("HDMI-1/2".into(), t0, Work::Redraw, SyncPoint::signaled()));
+        st.capture_fences
+            .push_back(("DP-1/1".into(), t0, Work::Redraw, SyncPoint::signaled()));
+        st.capture_fences.push_back((
+            "capture:DP-1/1".into(),
+            t0,
+            Work::Redraw,
+            SyncPoint::signaled(),
+        ));
+        st.capture_fences
+            .push_back(("HDMI-1/2".into(), t0, Work::Redraw, SyncPoint::signaled()));
         st.sweep(t0, &["DP-1/1".to_string()]);
-        let kept: Vec<&str> = st.capture_fences.iter().map(|(k, _, _, _)| k.as_str()).collect();
+        let kept: Vec<&str> = st
+            .capture_fences
+            .iter()
+            .map(|(k, _, _, _)| k.as_str())
+            .collect();
         assert_eq!(kept, ["DP-1/1", "capture:DP-1/1"]);
         // And once reached, each is charged its time.
         for (_, started, _, sync) in &st.capture_fences {
@@ -3222,7 +4185,12 @@ mod tests {
     fn a_retry_drops_blur_work_still_waiting() {
         use smithay::backend::renderer::sync::SyncPoint;
         let mut st = BlurState::default();
-        st.capture_fences.push_back(("DP-1/1".into(), Instant::now(), Work::Redraw, SyncPoint::signaled()));
+        st.capture_fences.push_back((
+            "DP-1/1".into(),
+            Instant::now(),
+            Work::Redraw,
+            SyncPoint::signaled(),
+        ));
         st.chain_sync = Some(("DP-1/1".into(), SyncPoint::signaled()));
         st.drop_pending_work();
         assert!(st.capture_fences.is_empty() && st.chain_sync.is_none());
@@ -3258,7 +4226,13 @@ mod tests {
         assert_eq!(left.loc.x + left.size.w, right.loc.x);
     }
 
-    fn feed(g: &mut Guard, out: &str, start: Instant, ms: u64, frames: u32) -> (Instant, Option<GuardLevel>) {
+    fn feed(
+        g: &mut Guard,
+        out: &str,
+        start: Instant,
+        ms: u64,
+        frames: u32,
+    ) -> (Instant, Option<GuardLevel>) {
         let mut stepped = None;
         let mut t = start;
         for _ in 0..frames {
@@ -3331,8 +4305,15 @@ mod tests {
             .ok()?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(node).ok()?;
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+            })?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node)
+            .ok()?;
         let gbm = GbmDevice::new(file).ok()?;
         // SAFETY: this test owns the device; nothing else drives it.
         let display = unsafe { EGLDisplay::new(gbm) }.ok()?;
@@ -3344,8 +4325,15 @@ mod tests {
     fn read(renderer: &mut GlesRenderer, tex: &GlesTexture) -> Vec<[u8; 4]> {
         use smithay::backend::renderer::ExportMem;
         let size = tex.size();
-        let mapping = renderer.copy_texture(tex, Rectangle::from_size(size), Fourcc::Abgr8888).unwrap();
-        renderer.map_texture(&mapping).unwrap().chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        let mapping = renderer
+            .copy_texture(tex, Rectangle::from_size(size), Fourcc::Abgr8888)
+            .unwrap();
+        renderer
+            .map_texture(&mapping)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect()
     }
 
     #[test]
@@ -3362,12 +4350,38 @@ mod tests {
         }
         let programs = programs(&mut renderer).expect("the blur shaders compile");
         // A 64x64 screen, red on top, blue below.
-        let red = SolidColorRenderElement::new(Id::new(), r(0, 0, 64, 32), CommitCounter::default(), [1.0, 0.0, 0.0, 1.0], Kind::Unspecified);
-        let blue = SolidColorRenderElement::new(Id::new(), r(0, 32, 64, 32), CommitCounter::default(), [0.0, 0.0, 1.0, 1.0], Kind::Unspecified);
+        let red = SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 0, 64, 32),
+            CommitCounter::default(),
+            [1.0, 0.0, 0.0, 1.0],
+            Kind::Unspecified,
+        );
+        let blue = SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 32, 64, 32),
+            CommitCounter::default(),
+            [0.0, 0.0, 1.0, 1.0],
+            Kind::Unspecified,
+        );
         let scene = [red, blue];
         let (n, offset) = strength_params(1);
-        let key = TexKey { full: (64, 64), scale: 1.0f64.to_bits(), iterations: n, offset: offset.to_bits() };
-        let tex = draw_blur(&mut renderer, &programs, &scene, 1.0, key, offset, None).expect("the blur draws");
+        let key = TexKey {
+            full: (64, 64),
+            scale: 1.0f64.to_bits(),
+            iterations: n,
+            offset: offset.to_bits(),
+        };
+        let tex = draw_blur(
+            &mut renderer,
+            &programs.passes,
+            &scene,
+            1.0,
+            key,
+            offset,
+            None,
+        )
+        .expect("the blur draws");
         assert_eq!(tex.full, (64, 64).into());
         assert_eq!(tex.levels.len(), n as usize);
         let level1 = tex.levels[0].0.clone();
@@ -3375,10 +4389,23 @@ mod tests {
         let px = read(&mut renderer, &level1);
         let row = |y: usize| px[y * 16 + 8];
         // GL row 0 holds the top of the screen, at every level.
-        assert!(row(0)[0] > 200 && row(0)[2] < 50, "top is red: {:?}", row(0));
-        assert!(row(15)[2] > 200 && row(15)[0] < 50, "bottom is blue: {:?}", row(15));
+        assert!(
+            row(0)[0] > 200 && row(0)[2] < 50,
+            "top is red: {:?}",
+            row(0)
+        );
+        assert!(
+            row(15)[2] > 200 && row(15)[0] < 50,
+            "bottom is blue: {:?}",
+            row(15)
+        );
         // Either side of the edge takes some of the other colour.
-        assert!(row(7)[2] > 8 && row(8)[0] > 8, "the edge is blurred: {:?} {:?}", row(7), row(8));
+        assert!(
+            row(7)[2] > 8 && row(8)[0] > 8,
+            "the edge is blurred: {:?} {:?}",
+            row(7),
+            row(8)
+        );
 
         // The composite over a surface that draws only its left half, once from
         // a plain buffer and once from a y-inverted one (as GL clients may send).
@@ -3389,7 +4416,9 @@ mod tests {
             }
         }
         for y_inverted in [false, true] {
-            let mask = renderer.import_memory(&mask, Fourcc::Abgr8888, (64, 64).into(), y_inverted).unwrap();
+            let mask = renderer
+                .import_memory(&mask, Fourcc::Abgr8888, (64, 64).into(), y_inverted)
+                .unwrap();
             assert_eq!(mask.is_y_inverted(), y_inverted);
             let (from, to) = mask_ramp(0.25);
             let backdrop = BlurElement {
@@ -3413,12 +4442,28 @@ mod tests {
             {
                 let mut target = renderer.bind(&mut out).unwrap();
                 let mut tracker = OutputDamageTracker::new((64, 64), 1.0, Transform::Normal);
-                tracker.render_output(&mut renderer, &mut target, 0, &[backdrop], [0.0, 0.0, 0.0, 0.0]).unwrap();
+                tracker
+                    .render_output(
+                        &mut renderer,
+                        &mut target,
+                        0,
+                        &[backdrop],
+                        [0.0, 0.0, 0.0, 0.0],
+                    )
+                    .unwrap();
             }
             let px = read(&mut renderer, &out);
             let at = |x: usize, y: usize| px[y * 64 + x];
-            assert!(at(8, 2)[0] > 200 && at(8, 2)[3] == 255, "blurred red top left ({y_inverted}): {:?}", at(8, 2));
-            assert!(at(8, 61)[2] > 200 && at(8, 61)[3] == 255, "blurred blue bottom left ({y_inverted}): {:?}", at(8, 61));
+            assert!(
+                at(8, 2)[0] > 200 && at(8, 2)[3] == 255,
+                "blurred red top left ({y_inverted}): {:?}",
+                at(8, 2)
+            );
+            assert!(
+                at(8, 61)[2] > 200 && at(8, 61)[3] == 255,
+                "blurred blue bottom left ({y_inverted}): {:?}",
+                at(8, 61)
+            );
             assert_eq!(at(48, 2)[3], 0, "no blur where the surface draws nothing");
             assert_eq!(at(48, 61)[3], 0);
         }
@@ -3442,7 +4487,10 @@ mod tests {
         let e = expand(huge, 600);
         assert_eq!(e.size.w, i32::MAX);
         assert!(!sane(huge));
-        assert!(!sane(Rectangle::<i32, Logical>::new((1_500_000_000, 0).into(), (1_500_000_000, 1).into())));
+        assert!(!sane(Rectangle::<i32, Logical>::new(
+            (1_500_000_000, 0).into(),
+            (1_500_000_000, 1).into()
+        )));
         assert!(!sane(r(i32::MIN, 0, 10, 10)));
         assert!(sane(r(-100, 0, 2560, 1440)));
     }
@@ -3450,11 +4498,20 @@ mod tests {
     #[test]
     fn blur_active_needs_every_screen_to_blur() {
         let mut capable = HashMap::new();
-        assert!(!blur_active(true, GuardLevel::Full, &capable), "nothing drawn yet");
+        assert!(
+            !blur_active(true, GuardLevel::Full, &capable),
+            "nothing drawn yet"
+        );
         capable.insert("DP-2".to_string(), None);
-        assert!(!blur_active(true, GuardLevel::Full, &capable), "no backdrop drawn anywhere yet");
+        assert!(
+            !blur_active(true, GuardLevel::Full, &capable),
+            "no backdrop drawn anywhere yet"
+        );
         capable.insert("DP-1".to_string(), Some(true));
-        assert!(blur_active(true, GuardLevel::Full, &capable), "a screen without shell surfaces does not count");
+        assert!(
+            blur_active(true, GuardLevel::Full, &capable),
+            "a screen without shell surfaces does not count"
+        );
         assert!(blur_active(true, GuardLevel::Reduced, &capable));
         assert!(!blur_active(true, GuardLevel::Off, &capable));
         assert!(!blur_active(false, GuardLevel::Full, &capable));
@@ -3476,7 +4533,10 @@ mod tests {
         // Still showing a blurred surface, no scene copy: nothing to time.
         assert_eq!(st.next_expiry(), None);
         assert!(!st.expire(t0 + IDLE_FREE * 10));
-        assert!(st.outputs.contains_key("DP-1"), "a still desktop keeps its blur");
+        assert!(
+            st.outputs.contains_key("DP-1"),
+            "a still desktop keeps its blur"
+        );
         // The blurred surface went: the textures go IDLE_FREE later, not before.
         st.outputs.get_mut("DP-1").unwrap().in_use = false;
         assert_eq!(st.next_expiry(), Some(t0 + IDLE_FREE));
@@ -3507,7 +4567,11 @@ mod tests {
         let mut stepped = None;
         for _ in 0..6 {
             t += Duration::from_millis(420);
-            let cost = flip_cost(Duration::from_millis(420), Duration::from_millis(400), 60_000);
+            let cost = flip_cost(
+                Duration::from_millis(420),
+                Duration::from_millis(400),
+                60_000,
+            );
             stepped = stepped.or(g.record("DP-1", t, cost, Work::Redraw));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
@@ -3530,12 +4594,32 @@ mod tests {
         let mut t = Instant::now();
         for i in 0..240 {
             t += Duration::from_millis(16);
-            let latency = if i == 100 { Duration::from_secs(2) } else { Duration::from_millis(16) };
-            assert_eq!(g.record("DP-1", t, flip_cost(latency, Duration::from_millis(2), 60_000), Work::Redraw), None);
+            let latency = if i == 100 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(16)
+            };
+            assert_eq!(
+                g.record(
+                    "DP-1",
+                    t,
+                    flip_cost(latency, Duration::from_millis(2), 60_000),
+                    Work::Redraw
+                ),
+                None
+            );
         }
         // Nor does a stall alone.
         let mut g = Guard::default();
-        assert_eq!(g.record("DP-1", Instant::now(), flip_cost(Duration::from_secs(2), Duration::from_millis(2), 60_000), Work::Redraw), None);
+        assert_eq!(
+            g.record(
+                "DP-1",
+                Instant::now(),
+                flip_cost(Duration::from_secs(2), Duration::from_millis(2), 60_000),
+                Work::Redraw
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3545,22 +4629,30 @@ mod tests {
         assert_eq!(flip_sample(None, t0, 60_000), None);
         // A 300 ms GPU-bound blur flip, timed when the 170 ms watchdog fires
         // late or when the real event comes: over budget either way.
-        let (cost, work) = flip_sample(Some((t0, ms(2), Work::Redraw)), t0 + ms(300), 60_000).unwrap();
+        let (cost, work) =
+            flip_sample(Some((t0, ms(2), Work::Redraw)), t0 + ms(300), 60_000).unwrap();
         assert!(cost > GUARD_BUDGET);
         assert_eq!(work, Work::Redraw);
-        let (cost, _) = flip_sample(Some((t0, ms(2), Work::Composite)), t0 + ms(170), 60_000).unwrap();
+        let (cost, _) =
+            flip_sample(Some((t0, ms(2), Work::Composite)), t0 + ms(170), 60_000).unwrap();
         assert!(cost > GUARD_BUDGET);
         // Repeated, they trip the guard.
         let mut g = Guard::default();
         let mut stepped = None;
         for i in 1..=8u32 {
             let start = t0 + ms(300) * (i - 1);
-            let (cost, work) = flip_sample(Some((start, ms(2), Work::Redraw)), start + ms(300), 60_000).unwrap();
+            let (cost, work) =
+                flip_sample(Some((start, ms(2), Work::Redraw)), start + ms(300), 60_000).unwrap();
             stepped = stepped.or(g.record("DP-1", start + ms(300), cost, work));
         }
         assert_eq!(stepped, Some(GuardLevel::Reduced));
         // A flip stuck for seconds counts for at most a second.
-        let (cost, _) = flip_sample(Some((t0, ms(2), Work::Redraw)), t0 + Duration::from_secs(5), 60_000).unwrap();
+        let (cost, _) = flip_sample(
+            Some((t0, ms(2), Work::Redraw)),
+            t0 + Duration::from_secs(5),
+            60_000,
+        )
+        .unwrap();
         assert!(cost < Duration::from_secs(1));
     }
 
@@ -3586,7 +4678,11 @@ mod tests {
         let mut t = Instant::now();
         for i in 0..300 {
             t += Duration::from_millis(16);
-            let work = if i % 3 == 0 { Work::Redraw } else { Work::Composite };
+            let work = if i % 3 == 0 {
+                Work::Redraw
+            } else {
+                Work::Composite
+            };
             assert_eq!(g.record("DP-1", t, Duration::from_millis(3), work), None);
         }
     }
@@ -3598,9 +4694,25 @@ mod tests {
         let mut g = Guard::default();
         let t = Instant::now();
         for i in 0..3 {
-            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
+            assert_eq!(
+                g.record(
+                    "DP-1",
+                    t + Duration::from_millis(16 * i),
+                    Duration::from_millis(40),
+                    Work::Redraw
+                ),
+                None
+            );
         }
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(1100), Duration::from_millis(1), Work::Composite), None);
+        assert_eq!(
+            g.record(
+                "DP-1",
+                t + Duration::from_millis(1100),
+                Duration::from_millis(1),
+                Work::Composite
+            ),
+            None
+        );
     }
 
     #[test]
@@ -3622,7 +4734,10 @@ mod tests {
         for i in 0..600 {
             t += Duration::from_millis(5);
             let out = ["DP-1", "DP-2", "HDMI-1"][i % 3];
-            assert_eq!(g.record(out, t, Duration::from_millis(3), Work::Composite), None);
+            assert_eq!(
+                g.record(out, t, Duration::from_millis(3), Work::Composite),
+                None
+            );
         }
     }
 
@@ -3634,8 +4749,14 @@ mod tests {
         assert_eq!(fence_cost(false, ms(4)), None, "still running");
         assert_eq!(fence_cost(true, ms(6)), Some(ms(6)));
         // A sync point that never comes costs the cap, and the checks stop.
-        assert_eq!(fence_cost(false, Duration::from_secs(1)), Some(FLIP_SAMPLE_MAX));
-        assert_eq!(fence_cost(true, Duration::from_secs(5)), Some(FLIP_SAMPLE_MAX));
+        assert_eq!(
+            fence_cost(false, Duration::from_secs(1)),
+            Some(FLIP_SAMPLE_MAX)
+        );
+        assert_eq!(
+            fence_cost(true, Duration::from_secs(5)),
+            Some(FLIP_SAMPLE_MAX)
+        );
     }
 
     #[test]
@@ -3647,8 +4768,14 @@ mod tests {
         let mut stepped = false;
         for _ in 0..8 {
             t += Duration::from_millis(500);
-            stepped |= st.guard.record("DP-1", t, Duration::from_millis(2), Work::Composite).is_some();
-            stepped |= st.guard.record("capture:DP-1", t, Duration::from_millis(450), Work::Redraw).is_some();
+            stepped |= st
+                .guard
+                .record("DP-1", t, Duration::from_millis(2), Work::Composite)
+                .is_some();
+            stepped |= st
+                .guard
+                .record("capture:DP-1", t, Duration::from_millis(450), Work::Redraw)
+                .is_some();
         }
         assert!(stepped);
         assert_ne!(st.guard.level(), GuardLevel::Full);
@@ -3672,11 +4799,26 @@ mod tests {
     fn two_frames_of_most_of_a_second_trip_the_guard() {
         let mut g = Guard::default();
         let t = Instant::now();
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(900), Work::Redraw), None, "one frame under a second alone does not");
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(900), Duration::from_millis(900), Work::Redraw), Some(GuardLevel::Reduced));
+        assert_eq!(
+            g.record("DP-1", t, Duration::from_millis(900), Work::Redraw),
+            None,
+            "one frame under a second alone does not"
+        );
+        assert_eq!(
+            g.record(
+                "DP-1",
+                t + Duration::from_millis(900),
+                Duration::from_millis(900),
+                Work::Redraw
+            ),
+            Some(GuardLevel::Reduced)
+        );
         // A frame of 1.5 s steps down at once.
         let mut g = Guard::default();
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(1500), Work::Redraw), Some(GuardLevel::Reduced));
+        assert_eq!(
+            g.record("DP-1", t, Duration::from_millis(1500), Work::Redraw),
+            Some(GuardLevel::Reduced)
+        );
     }
 
     #[test]
@@ -3697,12 +4839,31 @@ mod tests {
         let mut g = Guard::default();
         let t = Instant::now();
         // Two slow frames, two seconds apart, and nothing else.
-        assert_eq!(g.record("DP-1", t, Duration::from_millis(40), Work::Redraw), None);
-        assert_eq!(g.record("DP-1", t + Duration::from_millis(1900), Duration::from_millis(40), Work::Redraw), None);
+        assert_eq!(
+            g.record("DP-1", t, Duration::from_millis(40), Work::Redraw),
+            None
+        );
+        assert_eq!(
+            g.record(
+                "DP-1",
+                t + Duration::from_millis(1900),
+                Duration::from_millis(40),
+                Work::Redraw
+            ),
+            None
+        );
         // A burst of slow frames in a short stretch is not sustained either.
         let mut g = Guard::default();
         for i in 0..10 {
-            assert_eq!(g.record("DP-1", t + Duration::from_millis(16 * i), Duration::from_millis(40), Work::Redraw), None);
+            assert_eq!(
+                g.record(
+                    "DP-1",
+                    t + Duration::from_millis(16 * i),
+                    Duration::from_millis(40),
+                    Work::Redraw
+                ),
+                None
+            );
         }
     }
 }

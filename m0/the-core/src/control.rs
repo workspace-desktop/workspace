@@ -16,11 +16,17 @@
 //! [`DbusCmd`](crate::bus::DbusCmd) calloop channel the session bus uses, so the capture
 //! runs on the compositor thread through the existing, rate-limited path.
 //!
-//! ## Wire format (UTF-8, newline-framed, one request → one reply)
+//! ## Wire format (UTF-8, newline-framed)
 //! ```text
-//!   FULL <name>\n                 -> OK <path>\n | ERR <reason>\n
-//!   AREA <x> <y> <w> <h> <name>\n
-//!   WINDOW <id> <name>\n
+//!   IDLE [SLEEP] [<pid>[:<sandbox id>] ...]  -> no reply (portal only)
+//!   FULL [+pointer|+pointer-also] [<output>] <name>\n   -> OK <path>\n | ERR <reason>\n
+//!   AREA [+pointer] <x> <y> <w> <h> <name>\n
+//!   WINDOW [+pointer] <id> <name>\n
+//!   REC [+pointer] [+audio=desktop|+audio=desktop+mic] [+encoder=<name>] FULL <output>|AREA <x> <y> <w> <h>|WINDOW <id>\n
+//!                                 -> OK recording\n | OK recording indicator\n
+//!   REC_STOP\n                    -> OK stopped\n | OK idle\n
+//!   REC_STATE\n                   -> OK recording <ms>\n | OK idle\n
+//!   WINDOWS\n                     -> OK windows <id> ...\n  (on screen, the topmost first)
 //!   MODAL <namespace>\n           -> OK\n | ERR <reason>\n   (S2, the-prompt only)
 //!   MODAL_OFF <namespace>\n       -> OK\n                    (same token clears the role)
 //!   RESULT <choice> <namespace>\n -> OK\n                    (the-prompt reports the decision)
@@ -39,7 +45,7 @@ use std::os::unix::net::UnixStream;
 use calloop::channel::Sender;
 
 use crate::bus::{DbusCmd, PromptMode};
-use crate::screenshot::path_for;
+use crate::screenshot::{path_for, Pointer};
 
 /// A request line is bounded: a valid one is short (a kind, a few ints, a bare name).
 /// A holder of the fd that never sends a newline must not grow the read buffer without
@@ -104,12 +110,17 @@ fn valid_name(name: &str) -> bool {
 /// input grab, and the-prompt cannot capture the screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
-    /// the-shot: `FULL`/`AREA`/`WINDOW` captures only.
+    /// the-shot: `FULL`/`AREA`/`WINDOW` captures, and the recording verbs
+    /// `REC`/`REC_STOP`/`REC_STATE` (served in [`serve`], tied to the connection).
     Screenshot,
+    /// the recording's stop control (the-shot/rec-indicator.js), which the Core starts
+    /// with a recording: `REC_STOP`/`REC_STATE` only. It cannot capture or start a
+    /// recording. The recording belongs to this connection once it runs, so it ends
+    /// when the stop control goes away.
+    Recording,
     /// the-prompt: `MODAL`/`MODAL_OFF`/`RESULT` only.
     Modal,
-    /// the-portal (S3 consent broker): `CONFIRM` (ask consent, blocks for the decision) plus
-    /// captures — it brokers a portal Screenshot request into a consent prompt + a capture.
+    /// the-portal asks for consent with `CONFIRM` before it requests a screenshot.
     Portal,
 }
 
@@ -145,61 +156,13 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     let permitted = match channel {
         Channel::Modal => matches!(kind, "MODAL" | "MODAL_OFF" | "RESULT" | "SECRET"),
         Channel::Screenshot => matches!(kind, "FULL" | "AREA" | "WINDOW"),
-        Channel::Portal => matches!(
-            kind,
-            "CONFIRM" | "INFO" | "AUTH" | "AUTH_ECHO" | "FULL" | "AREA" | "WINDOW"
-        ),
+        // REC_STOP and REC_STATE go through handle_rec (serve); nothing else.
+        Channel::Recording => false,
+        // The reader handles prompts and idle updates in serve.
+        Channel::Portal => matches!(kind, "FULL" | "AREA" | "WINDOW"),
     };
     if !permitted {
         return format!("ERR '{kind}' not permitted on this channel");
-    }
-
-    // `CONFIRM <b64 title> <b64 body>` (consent) / `AUTH <b64 title> <b64 body>` (polkit
-    // password) — the-portal raises the modal and BLOCKS the serve thread until the user
-    // responds. CONFIRM replies `OK <choice>` (confirm/cancel/timeout); AUTH replies
-    // `OK SECRET:<base64>` (the typed secret) or `OK cancel`. Both reuse one
-    // `DbusCmd::Confirm` whose reply we wait on here; `password` selects the entry variant.
-    if matches!(kind, "CONFIRM" | "INFO" | "AUTH" | "AUTH_ECHO") {
-        let [t, b] = args[..] else {
-            return format!("ERR {kind} expects base64 title and body");
-        };
-        let (Ok(title), Ok(body)) = (b64_decode(t), b64_decode(b)) else {
-            return format!("ERR {kind} title/body must be valid base64 UTF-8");
-        };
-        let mode = match kind {
-            "AUTH" => PromptMode::Secret,
-            "AUTH_ECHO" => PromptMode::VisibleInput,
-            "INFO" => PromptMode::Info,
-            _ => PromptMode::Confirm,
-        };
-        tracing::info!(?mode, "control: modal requested on portal channel");
-        let (reply, reply_rx) = async_channel::bounded(1);
-        if cmd_tx
-            .send(DbusCmd::Confirm {
-                title,
-                body,
-                reply,
-                mode,
-            })
-            .is_err()
-        {
-            return "ERR compositor gone".into();
-        }
-        // Bounded by the-prompt's safety timeout (THESHELL_PROMPT_TIMEOUT, default 120s) +
-        // PromptGone (a crash → cancel), never indefinite.
-        let outcome = reply_rx
-            .recv_blocking()
-            .unwrap_or_else(|_| "cancel".to_string());
-        // NEVER log an auth outcome — it may carry the secret. Log only that it resolved.
-        if matches!(mode, PromptMode::Secret | PromptMode::VisibleInput) {
-            tracing::info!(
-                provided = outcome != "cancel",
-                "control: auth secret collected"
-            );
-        } else {
-            tracing::info!(choice = %outcome, "control: consent decided");
-        }
-        return format!("OK {outcome}");
     }
 
     // `SECRET <namespace> [<base64 secret>]` — the-prompt submits a password-mode secret. The
@@ -291,7 +254,16 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
         };
     }
 
-    // Screenshot kinds: the name is the LAST token; fixed numeric fields sit between.
+    // Screenshot kinds: an optional pointer flag first, then the fixed fields, and
+    // the name LAST. `+pointer` draws the mouse pointer; `+pointer-also` writes the
+    // picture without it and, when the pointer is on that screen, a second one with
+    // it (screenshot::Pointer). A connector never starts with '+'.
+    let (pointer, args) = match args.first() {
+        Some(&"+pointer") => (Pointer::On, &args[1..]),
+        Some(&"+pointer-also") => (Pointer::Also, &args[1..]),
+        Some(flag) if flag.starts_with('+') => return format!("ERR unknown flag '{flag}'"),
+        _ => (Pointer::Off, &args[..]),
+    };
     let Some((&name, nums)) = args.split_last() else {
         return "ERR missing name".into();
     };
@@ -302,6 +274,9 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
         return "ERR XDG_RUNTIME_DIR unset; screenshots unavailable".into();
     };
 
+    // the-shot's own captures leave its overlay out of the picture. The portal's
+    // FULL is a capture for some other app and shows the screen as it is.
+    let from_shot = channel == Channel::Screenshot;
     let cmd = match kind {
         // `FULL <name>` still means "choose a screen for me". `FULL <output> <name>`
         // names one. Without this there was NO way to ask for a particular screen, so
@@ -309,6 +284,8 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
         "FULL" if nums.is_empty() => DbusCmd::Screenshot {
             name: name.to_string(),
             output: None,
+            from_shot,
+            pointer,
         },
         "FULL" if nums.len() == 1 => {
             if !valid_name(nums[0]) {
@@ -317,6 +294,8 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
             DbusCmd::Screenshot {
                 name: name.to_string(),
                 output: Some(nums[0].to_string()),
+                from_shot,
+                pointer,
             }
         }
         "AREA" if nums.len() == 4 => {
@@ -337,6 +316,8 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
                 w,
                 h,
                 name: name.to_string(),
+                from_shot,
+                pointer,
             }
         }
         "WINDOW" if nums.len() == 1 => {
@@ -346,6 +327,8 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
             DbusCmd::ScreenshotWindow {
                 id,
                 name: name.to_string(),
+                from_shot,
+                pointer,
             }
         }
         _ => return format!("ERR unknown request '{kind}'"),
@@ -357,14 +340,50 @@ fn handle(line: &str, cmd_tx: &Sender<DbusCmd>, channel: Channel) -> String {
     format!("OK {}", path.display())
 }
 
-/// Start a portal authentication prompt without blocking the portal control reader.
-/// The reader must remain available for `CANCEL_AUTH` while the modal is visible.
+/// Numbers the control connections, so a recording knows which one started it.
+static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The recording verbs, the-shot's channel only: `REC [flags] FULL <output>`,
+/// `REC [flags] AREA <x> <y> <w> <h>`, `REC [flags] WINDOW <id>` (flags:
+/// `+pointer`, `+audio=desktop`, `+audio=desktop+mic`, `+encoder=<name>`),
+/// `REC_STOP` and `REC_STATE` (see [`crate::recording`]), and `WINDOWS`, the
+/// windows a click in the tool's window mode can pick. Each waits for the
+/// compositor thread's answer. `owner` is the connection the request came on.
+fn handle_rec(line: &str, cmd_tx: &Sender<DbusCmd>, owner: u64) -> String {
+    let mut it = line.split_whitespace();
+    let kind = it.next().unwrap_or_default();
+    let args: Vec<&str> = it.collect();
+    let (reply, rx) = async_channel::bounded(1);
+    let cmd = match kind {
+        "REC" => match crate::recording::parse_request(&args) {
+            Ok(req) => DbusCmd::RecordStart { req, owner, reply },
+            Err(e) => return format!("ERR {e}"),
+        },
+        "REC_STOP" if args.is_empty() => DbusCmd::RecordStop { reply },
+        "REC_STATE" if args.is_empty() => DbusCmd::RecordState { reply },
+        "WINDOWS" if args.is_empty() => DbusCmd::WindowStack { reply },
+        _ => return format!("ERR malformed '{kind}' request"),
+    };
+    if cmd_tx.send(cmd).is_err() {
+        return "ERR compositor gone".into();
+    }
+    rx.recv_blocking()
+        .unwrap_or_else(|_| "ERR compositor gone".into())
+}
+
+/// Keep the reader available for IDLE and CANCEL_AUTH while a prompt is visible.
 /// Returns the reply receiver and a weak handle on the reply channel, which names this
 /// request in a later [`DbusCmd::CancelPrompt`].
-fn begin_portal_auth(
+fn begin_portal_prompt(
     line: &str,
     cmd_tx: &Sender<DbusCmd>,
-) -> Result<(async_channel::Receiver<String>, async_channel::WeakSender<String>), String> {
+) -> Result<
+    (
+        async_channel::Receiver<String>,
+        async_channel::WeakSender<String>,
+    ),
+    String,
+> {
     let mut it = line.split_whitespace();
     let kind = it.next().unwrap_or_default();
     let args: Vec<_> = it.collect();
@@ -375,6 +394,7 @@ fn begin_portal_auth(
         return Err(format!("ERR {kind} title/body must be valid base64 UTF-8"));
     };
     let mode = match kind {
+        "CONFIRM" => PromptMode::Confirm,
         "AUTH_ECHO" => PromptMode::VisibleInput,
         "INFO" => PromptMode::Info,
         _ => PromptMode::Secret,
@@ -401,12 +421,31 @@ fn begin_portal_auth(
 /// `gone_token`, if set (the modal channel passes the prompt's namespace token), makes the
 /// thread emit [`DbusCmd::PromptGone`] when the connection ends — AFTER every line it read,
 /// so a queued `RESULT` is always delivered before the Core's cancel-fallback fires.
+///
+/// Returns the connection's number, which a recording started on it carries as its
+/// owner, or None when no thread serves it.
 pub fn serve(
     stream: UnixStream,
     cmd_tx: Sender<DbusCmd>,
     channel: Channel,
     gone_token: Option<String>,
-) {
+    locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<u64> {
+    serve_with_memory(stream, cmd_tx, channel, gone_token, locked, None)
+}
+
+pub(crate) fn serve_with_memory(
+    stream: UnixStream,
+    cmd_tx: Sender<DbusCmd>,
+    channel: Channel,
+    gone_token: Option<String>,
+    locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut memory: Option<crate::memory::apps::Session>,
+) -> Option<u64> {
+    let connection = NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A connection that can own a recording says when it ends, on every path, so a
+    // recording never outlives the process that can stop it.
+    let owns_recordings = matches!(channel, Channel::Screenshot | Channel::Recording);
     let spawned = std::thread::Builder::new()
         .name("the-core-control".into())
         .spawn(move || {
@@ -414,6 +453,9 @@ pub fn serve(
                 Ok(w) => w,
                 Err(e) => {
                     tracing::warn!(error = %e, "control: cannot clone stream");
+                    if owns_recordings {
+                        let _ = cmd_tx.send(DbusCmd::RecordOwnerGone(connection));
+                    }
                     // Still signal gone so a caller waiting on this prompt isn't left hanging.
                     if let Some(tok) = gone_token {
                         let _ = cmd_tx.send(DbusCmd::PromptGone(tok));
@@ -432,10 +474,10 @@ pub fn serve(
             };
             let mut reader = BufReader::with_capacity(capacity, stream);
             let mut buf = Vec::with_capacity(MAX_LINE);
-            let auth_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            // The reply channel of the AUTH in flight, so a cancel names that request
-            // and cannot reach a prompt some other caller opened.
-            let mut auth_owner: Option<async_channel::WeakSender<String>> = None;
+            let mut scopes = std::collections::HashMap::new();
+            let prompt_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Disconnect cancels either prompt. CANCEL_AUTH applies only to authentication.
+            let mut prompt_owner: Option<(async_channel::WeakSender<String>, bool)> = None;
             loop {
                 match read_line_capped(&mut reader, &mut buf) {
                     Ok(0) => break, // EOF
@@ -448,62 +490,135 @@ pub fn serve(
                 let line = String::from_utf8_lossy(&buf);
                 let line = line.trim_end_matches('\r');
 
+                if channel == Channel::Portal && line.split_whitespace().next() == Some("IDLE") {
+                    let owners: Vec<_> = line
+                        .split_whitespace()
+                        .skip(1)
+                        .filter(|item| *item != "SLEEP")
+                        .take(32)
+                        .filter_map(|item| {
+                            let (pid, app) = item.split_once(':').unwrap_or((item, ""));
+                            let pid = pid.parse::<u32>().ok()?;
+                            (pid > 0 && app.len() <= 96).then(|| (pid, app.to_owned()))
+                        })
+                        .collect();
+                    // Cache misses too, but forget a PID when its last request ends.
+                    scopes.retain(|pid, _| owners.iter().any(|(owner, _)| owner == pid));
+                    let mut holds = crate::idle::PortalHolds {
+                        scopes: Vec::new(),
+                        owners,
+                        sleep: line.split_whitespace().any(|item| item == "SLEEP"),
+                    };
+                    for (pid, app) in &mut holds.owners {
+                        let scope = scopes
+                            .entry(*pid)
+                            .or_insert_with(|| crate::authz::process_flatpak_scope(*pid));
+                        if let Some(unit) = scope {
+                            holds.scopes.push(unit.clone());
+                            app.clear();
+                        }
+                    }
+                    // IDLE has no reply. A prompt may already be waiting for one.
+                    if cmd_tx.send(DbusCmd::IdleOwners(connection, holds)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Polkit cancellation can arrive while the original AUTH request is waiting
                 // for the secure modal. It deliberately has no separate wire reply: cancelling
                 // the Core prompt resolves the original AUTH with `OK cancel`.
                 if channel == Channel::Portal && line == "CANCEL_AUTH" {
-                    if auth_pending.load(std::sync::atomic::Ordering::SeqCst) {
-                        if let Some(owner) = auth_owner.clone() {
+                    if prompt_pending.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Some((owner, true)) = prompt_owner.clone() {
                             let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
                         }
                     }
                     continue;
                 }
 
-                // AUTH is the one request whose reply is written by a waiter thread, leaving
-                // this reader free to receive CANCEL_AUTH. The portal serializes all ordinary
-                // requests, so no other reply can interleave while AUTH is pending.
                 let kind = line.split_whitespace().next().unwrap_or_default();
-                if channel == Channel::Portal && matches!(kind, "AUTH" | "AUTH_ECHO" | "INFO") {
-                    if auth_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        if writeln!(writer, "ERR authentication prompt already pending").is_err() {
+                if matches!(kind, "FULL" | "AREA" | "WINDOW" | "WINDOWS" | "REC")
+                    && locked.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    if writeln!(writer, "ERR session locked").is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if channel == Channel::Portal
+                    && matches!(kind, "CONFIRM" | "AUTH" | "AUTH_ECHO" | "INFO")
+                {
+                    if prompt_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if writeln!(writer, "ERR prompt already pending").is_err() {
                             break;
                         }
                         continue;
                     }
-                    match begin_portal_auth(line, &cmd_tx) {
+                    match begin_portal_prompt(line, &cmd_tx) {
                         Ok((rx, owner)) => {
-                            auth_owner = Some(owner.clone());
-                            let Ok(mut auth_writer) = writer.try_clone() else {
-                                auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                            prompt_owner = Some((owner.clone(), kind != "CONFIRM"));
+                            let Ok(mut prompt_writer) = writer.try_clone() else {
+                                prompt_pending.store(false, std::sync::atomic::Ordering::SeqCst);
                                 let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
                                 break;
                             };
-                            let pending = auth_pending.clone();
+                            let pending = prompt_pending.clone();
                             let spawned = std::thread::Builder::new()
-                                .name("the-core-auth-reply".into())
+                                .name("the-core-prompt-reply".into())
                                 .spawn(move || {
                                     let outcome =
                                         rx.recv_blocking().unwrap_or_else(|_| "cancel".to_string());
                                     // Never log `outcome`: it may contain the base64 secret.
                                     pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    let _ = writeln!(auth_writer, "OK {outcome}");
+                                    let _ = writeln!(prompt_writer, "OK {outcome}");
                                     wipe_string(outcome);
                                 });
                             if spawned.is_err() {
-                                auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                                prompt_pending.store(false, std::sync::atomic::Ordering::SeqCst);
                                 let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
-                                if writeln!(writer, "ERR cannot wait for authentication").is_err() {
+                                if writeln!(writer, "ERR cannot wait for prompt").is_err() {
                                     break;
                                 }
                             }
                         }
                         Err(reply) => {
-                            auth_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                            prompt_pending.store(false, std::sync::atomic::Ordering::SeqCst);
                             if writeln!(writer, "{reply}").is_err() {
                                 break;
                             }
                         }
+                    }
+                    continue;
+                }
+
+                if channel == Channel::Modal && matches!(kind, "MEMORY" | "STOP" | "FORCE") {
+                    let (Some(session), Some(token)) = (&mut memory, &gone_token) else {
+                        break;
+                    };
+                    if locked.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let reply = session.request(line, token, &cmd_tx);
+                    if writeln!(writer, "{reply}").is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Recording: the-shot's channel, and tied to this connection. The stop
+                // control's channel may only stop it and ask how long it has run.
+                let rec_verb = match channel {
+                    Channel::Screenshot => {
+                        matches!(kind, "REC" | "REC_STOP" | "REC_STATE" | "WINDOWS")
+                    }
+                    Channel::Recording => matches!(kind, "REC_STOP" | "REC_STATE"),
+                    _ => false,
+                };
+                if rec_verb {
+                    let reply = handle_rec(line, &cmd_tx, connection);
+                    if writeln!(writer, "{reply}").is_err() {
+                        break;
                     }
                     continue;
                 }
@@ -513,10 +628,17 @@ pub fn serve(
                     break;
                 }
             }
+            if owns_recordings {
+                let _ = cmd_tx.send(DbusCmd::RecordOwnerGone(connection));
+            }
             wipe(&mut buf);
-            if channel == Channel::Portal && auth_pending.load(std::sync::atomic::Ordering::SeqCst)
+            if channel == Channel::Portal {
+                let _ = cmd_tx.send(DbusCmd::IdleOwners(connection, Default::default()));
+            }
+            if channel == Channel::Portal
+                && prompt_pending.load(std::sync::atomic::Ordering::SeqCst)
             {
-                if let Some(owner) = auth_owner.take() {
+                if let Some((owner, _)) = prompt_owner {
                     let _ = cmd_tx.send(DbusCmd::CancelPrompt(owner));
                 }
             }
@@ -526,8 +648,12 @@ pub fn serve(
                 let _ = cmd_tx.send(DbusCmd::PromptGone(tok));
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "control: failed to spawn reader thread");
+    match spawned {
+        Ok(_) => Some(connection),
+        Err(e) => {
+            tracing::warn!(error = %e, "control: failed to spawn reader thread");
+            None
+        }
     }
 }
 
@@ -535,6 +661,7 @@ pub fn serve(
 mod tests {
     use super::{handle, read_line_capped, serve, valid_name, wipe, Channel};
     use crate::bus::{DbusCmd, PromptMode};
+    use crate::screenshot::Pointer;
     use calloop::channel::{channel, Event};
     use calloop::EventLoop;
     use std::io::{BufRead, BufReader, Write};
@@ -583,7 +710,7 @@ mod tests {
         assert!(handle("FULL DP-2 shot-2", &tx, Channel::Screenshot).starts_with("OK "));
         let mut seen = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
-            if let DbusCmd::Screenshot { name, output } = cmd {
+            if let DbusCmd::Screenshot { name, output, .. } = cmd {
                 seen.push((name, output));
             }
         }
@@ -594,6 +721,196 @@ mod tests {
                 ("shot-2".to_string(), Some("DP-2".to_string())),
             ]
         );
+    }
+
+    /// Only the-shot's own captures leave its overlay out. A portal capture is for
+    /// another app and gets the screen as it is.
+    #[test]
+    fn only_the_shot_channel_hides_the_shot_overlay() {
+        let dir = std::env::temp_dir().join(format!("stc-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp runtime dir");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let (tx, rx) = channel::<DbusCmd>();
+        for line in [
+            "FULL s1",
+            "FULL DP-1 s2",
+            "AREA 0 0 10 10 s3",
+            "WINDOW 7 s4",
+        ] {
+            assert!(
+                handle(line, &tx, Channel::Screenshot).starts_with("OK "),
+                "{line}"
+            );
+            assert!(
+                handle(line, &tx, Channel::Portal).starts_with("OK "),
+                "{line}"
+            );
+        }
+        let mut flags = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                DbusCmd::Screenshot { from_shot, .. }
+                | DbusCmd::ScreenshotArea { from_shot, .. }
+                | DbusCmd::ScreenshotWindow { from_shot, .. } => flags.push(from_shot),
+                _ => panic!("unexpected command"),
+            }
+        }
+        // Each line went to the-shot's channel first, then to the portal's.
+        assert_eq!(flags, [true, false, true, false, true, false, true, false]);
+    }
+
+    /// The pointer flag comes first and works on all three captures; an unknown
+    /// flag is an error, never taken for a connector or a name.
+    #[test]
+    fn captures_take_a_pointer_flag() {
+        let dir = std::env::temp_dir().join(format!("stc-ptr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp runtime dir");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let (tx, rx) = channel::<DbusCmd>();
+        for line in [
+            "FULL s1",
+            "FULL +pointer s2",
+            "FULL +pointer-also DP-1 s3",
+            "AREA +pointer 0 0 10 10 s4",
+            "WINDOW +pointer 7 s5",
+            "WINDOW 7 s6",
+        ] {
+            assert!(
+                handle(line, &tx, Channel::Screenshot).starts_with("OK "),
+                "{line}"
+            );
+        }
+        assert!(handle("FULL +cursor s7", &tx, Channel::Screenshot).starts_with("ERR"));
+        assert!(handle("FULL +pointer", &tx, Channel::Screenshot).starts_with("ERR"));
+        let mut seen = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                DbusCmd::Screenshot {
+                    name,
+                    output,
+                    pointer,
+                    ..
+                } => seen.push((name, output, pointer)),
+                DbusCmd::ScreenshotArea { name, pointer, .. }
+                | DbusCmd::ScreenshotWindow { name, pointer, .. } => {
+                    seen.push((name, None, pointer))
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+        let s = |n: &str| n.to_string();
+        assert_eq!(
+            seen,
+            vec![
+                (s("s1"), None, Pointer::Off),
+                (s("s2"), None, Pointer::On),
+                (s("s3"), Some(s("DP-1")), Pointer::Also),
+                (s("s4"), None, Pointer::On),
+                (s("s5"), None, Pointer::On),
+                (s("s6"), None, Pointer::Off),
+            ]
+        );
+    }
+
+    #[test]
+    fn locked_control_channels_refuse_every_capture_before_queueing() {
+        for channel_kind in [Channel::Screenshot, Channel::Portal] {
+            let (tx, rx) = channel::<DbusCmd>();
+            let (core, mut client) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            serve(core, tx, channel_kind, None, locked).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            for line in [
+                "FULL shot",
+                "AREA 0 0 50 50 shot",
+                "WINDOW 3 shot",
+                "REC FULL DP-1",
+            ] {
+                writeln!(client, "{line}").unwrap();
+                let mut reply = String::new();
+                reader.read_line(&mut reply).unwrap();
+                assert_eq!(reply, "ERR session locked\n");
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// Recording belongs to the-shot's channel alone: the portal and the prompt
+    /// cannot start one.
+    #[test]
+    fn only_the_shot_channel_may_record() {
+        let (tx, rx) = channel::<DbusCmd>();
+        for ch in [Channel::Portal, Channel::Modal] {
+            for line in ["REC FULL DP-1", "REC_STOP", "REC_STATE"] {
+                assert!(handle(line, &tx, ch).starts_with("ERR"), "{line}");
+            }
+        }
+        assert!(rx.try_recv().is_err(), "nothing reached the compositor");
+    }
+
+    /// The stop control's channel (the-shot/rec-indicator.js) can stop the recording
+    /// and ask how long it has run, and nothing else: no captures, no new recording.
+    /// When it closes, the Core hears that this connection is gone, so a recording it
+    /// owns ends with it.
+    #[test]
+    fn the_stop_control_channel_only_stops_and_asks() {
+        let (tx, rx) = channel::<DbusCmd>();
+        let (core, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let id = serve(core, tx, Channel::Recording, None, Default::default())
+            .expect("a thread serves it");
+        let rx = {
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut client = client;
+            let mut ask = |line: &str| {
+                writeln!(client, "{line}").unwrap();
+                let mut reply = String::new();
+                reader.read_line(&mut reply).unwrap();
+                reply
+            };
+            for line in [
+                "REC FULL DP-1",
+                "FULL shot",
+                "AREA 0 0 100 100 shot",
+                "WINDOW 3 shot",
+                "WINDOWS",
+            ] {
+                assert!(ask(line).starts_with("ERR"), "{line}");
+            }
+            assert!(rx.try_recv().is_err(), "nothing reached the compositor");
+
+            // REC_STATE waits for the compositor's answer; answer it from here.
+            let answer = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    match rx.try_recv() {
+                        Ok(DbusCmd::RecordState { reply }) => {
+                            let _ = reply.send_blocking("OK recording 5".into());
+                            break;
+                        }
+                        Ok(_) => panic!("only REC_STATE was asked"),
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                rx
+            });
+            assert_eq!(ask("REC_STATE"), "OK recording 5\n");
+            answer.join().unwrap()
+            // The client's ends close here.
+        };
+        let mut gone = None;
+        for _ in 0..200 {
+            if let Ok(DbusCmd::RecordOwnerGone(owner)) = rx.try_recv() {
+                gone = Some(owner);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(gone, Some(id), "the connection's end names it");
     }
 
     #[test]
@@ -654,6 +971,68 @@ mod tests {
     }
 
     #[test]
+    fn portal_can_block_and_release_sleep_while_locked() {
+        let (tx, rx) = channel::<DbusCmd>();
+        let (core, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let id = serve(
+            core,
+            tx,
+            Channel::Portal,
+            None,
+            std::sync::Arc::new(true.into()),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let receive = || {
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(cmd) = rx.try_recv() {
+                    return cmd;
+                }
+                assert!(std::time::Instant::now() < end, "portal reader blocked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        writeln!(client, "CONFIRM VGl0bGU= Qm9keQ==").unwrap();
+        let DbusCmd::Confirm {
+            mode: PromptMode::Confirm,
+            reply,
+            ..
+        } = receive()
+        else {
+            panic!()
+        };
+        writeln!(client, "CANCEL_AUTH").unwrap();
+        for (line, sleep) in [("IDLE SLEEP", true), ("IDLE", false)] {
+            writeln!(client, "{line}").unwrap();
+            let DbusCmd::IdleOwners(source, holds) = receive() else {
+                panic!()
+            };
+            assert_eq!(source, id);
+            assert_eq!(holds.sleep, sleep);
+            assert!(holds.owners.is_empty());
+        }
+        reply.try_send("cancel".into()).unwrap();
+        let mut result = String::new();
+        reader.read_line(&mut result).unwrap();
+        assert_eq!(result, "OK cancel\n");
+
+        writeln!(client, "CONFIRM VGl0bGU= Qm9keQ==").unwrap();
+        let DbusCmd::Confirm { reply, .. } = receive() else {
+            panic!()
+        };
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(matches!(receive(), DbusCmd::IdleOwners(..)));
+        let DbusCmd::CancelPrompt(owner) = receive() else {
+            panic!()
+        };
+        assert!(owner.upgrade().unwrap().same_channel(&reply));
+    }
+
+    #[test]
     fn portal_auth_cancel_resolves_the_original_request() {
         struct Driver {
             pending: Option<async_channel::Sender<String>>,
@@ -666,7 +1045,7 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        serve(core, tx, Channel::Portal, None);
+        serve(core, tx, Channel::Portal, None, Default::default());
 
         let mut event_loop: EventLoop<Driver> = EventLoop::try_new().unwrap();
         event_loop

@@ -13,8 +13,8 @@
 //! is a commit, and those are published at once.
 
 use smithay::desktop::Window;
-use smithay::utils::IsAlive;
 use smithay::reexports::wayland_server::Resource;
+use smithay::utils::IsAlive;
 
 use crate::bus::{BusSignal, WinRecord};
 use crate::layout;
@@ -50,11 +50,12 @@ fn record(
     // The client's pid, so the shell can answer "how do I relaunch this?" for an
     // app with no .desktop entry (an AppImage pinned to the dock could not be
     // launched again — user report). 0 when the credentials are unavailable.
-    let pid = dh
-        .get_client(surface.id())
-        .ok()
-        .and_then(|c| c.get_credentials(dh).ok())
-        .map(|c| c.pid as u32)
+    let pid = crate::agent_desk::origin(window)
+        .map(|o| o.pid)
+        .or_else(|| {
+            let client = dh.get_client(surface.id()).ok()?;
+            Some(client.get_credentials(dh).ok()?.pid as u32)
+        })
         .unwrap_or(0);
     Some(WinRecord {
         id,
@@ -77,19 +78,30 @@ fn record(
             // Fullscreen is read off the toplevel's committed state, not inferred: a
             // fullscreen window is neither maximised nor an ordinary tile, and reporting
             // it as one left Windows1 consumers unable to tell the difference at all.
-            if toplevel
-                .current_state()
-                .states
-                .contains(smithay::reexports::wayland_protocols::xdg::shell::server::
-                    xdg_toplevel::State::Fullscreen)
+            // The compositor's own full screen is fullscreen to every consumer;
+            // "compositor-fullscreen" tells a menu which kind to end.
+            let own = crate::compositor_fullscreen::is_on(window);
+            if own
+                || toplevel
+                    .current_state()
+                    .states
+                    .contains(smithay::reexports::wayland_protocols::xdg::shell::server::
+                        xdg_toplevel::State::Fullscreen)
             {
                 out.push("fullscreen".to_string());
+            }
+            if own {
+                out.push("compositor-fullscreen".to_string());
             }
             if let Some(s) = layout::window_state(window) {
                 out.push(match s.placement {
                     layout::Placement::Floating => "floating".to_string(),
                     layout::Placement::Tiled(_) => "tiled".to_string(),
                 });
+            }
+            // A half or quarter an edge snap gave it, on top of "floating".
+            if crate::snap::is_snapped(window, rect.loc) {
+                out.push("snapped".to_string());
             }
             out
         },
@@ -113,6 +125,7 @@ struct SnapshotKey {
     fullscreen: bool,
     maximized: bool,
     tiled: bool,
+    snapped: bool,
     geometry: (i32, i32, i32, i32),
     focused: bool,
     output: String,
@@ -145,6 +158,7 @@ fn classify(old: Option<&SnapshotKey>, new: &SnapshotKey) -> Option<WindowsChang
         || old.fullscreen != new.fullscreen
         || old.maximized != new.maximized
         || old.tiled != new.tiled
+        || old.snapped != new.snapped
         || old.output != new.output
     {
         Some(WindowsChange::Metadata)
@@ -235,6 +249,77 @@ enum Home<'a, P> {
     Minimized(&'a P, &'a str),
 }
 
+/// Run `restore` for every id, then `refit` for every window it brought back,
+/// then `raise` for each of them in batch order. Returns the windows that came
+/// back, in batch order. The order matters twice. A restore re-arranges every
+/// screen, so a refit done between two restores would be undone by the second
+/// one. A refit remaps its window, which puts it on top, so the raises come last
+/// and leave the last window of the batch on top.
+fn restore_then_refit<S, T>(
+    state: &mut S,
+    ids: &[u32],
+    mut restore: impl FnMut(&mut S, u32) -> Option<T>,
+    mut refit: impl FnMut(&mut S, &T),
+    mut raise: impl FnMut(&mut S, &T),
+) -> Vec<T> {
+    let restored: Vec<T> = ids.iter().filter_map(|&id| restore(state, id)).collect();
+    for r in &restored {
+        refit(state, r);
+    }
+    for r in &restored {
+        raise(state, r);
+    }
+    restored
+}
+
+/// The screen a minimised window goes back to, and whether its saved location
+/// must be clamped into that screen. `is_layout_screen` says whether a name is a
+/// mapped screen that is not a mirror. The saved screen when it still is one,
+/// with the saved location as it is. Else the source of the mirror it became,
+/// else `fallback`, and either way the location is clamped, since the saved one
+/// may now be on another screen or on none.
+fn restore_screen(
+    saved: &str,
+    is_layout_screen: impl Fn(&str) -> bool,
+    mirror_source: Option<&str>,
+    fallback: impl FnOnce() -> String,
+) -> (String, bool) {
+    if is_layout_screen(saved) {
+        return (saved.to_string(), false);
+    }
+    match mirror_source.filter(|src| is_layout_screen(src)) {
+        Some(src) => (src.to_string(), true),
+        None => (fallback(), true),
+    }
+}
+
+/// Make the PENDING state of a restored fullscreen window cover a whole screen of
+/// `size`: fullscreen, that size, and none of the tiled states the layout gave it
+/// on adoption. The pending state, not the committed one, decides: it already
+/// holds a fullscreen change the client asked for but has not committed yet.
+/// A window in the compositor's own full screen (`compositor`) gets that size and
+/// keeps the maximised and tiled states the mode gave it. Returns false, changing
+/// nothing, when the window is in neither.
+fn fullscreen_refit(
+    st: &mut smithay::wayland::shell::xdg::ToplevelState,
+    size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    compositor: bool,
+) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+    if st.states.contains(XdgState::Fullscreen) {
+        st.size = Some(size);
+        layout::set_tiled_states(st, false);
+        return true;
+    }
+    if compositor {
+        st.size = Some(size);
+        st.states.set(XdgState::Maximized);
+        layout::set_tiled_states(st, true);
+        return true;
+    }
+    false
+}
+
 /// Find the window `is_it` picks, looking where the snapshot does and in the same
 /// order: the Space, then every workspace's stash, then the minimised list.
 /// Generic so the search can be tested without Wayland windows.
@@ -279,7 +364,8 @@ impl TheCore {
                 .map(|m| (&m.window, &m.loc, m.output.as_str())),
         )?;
         let toplevel = window.toplevel()?;
-        let fullscreen = toplevel.current_state().states.contains(State::Fullscreen);
+        let fullscreen = toplevel.current_state().states.contains(State::Fullscreen)
+            || crate::compositor_fullscreen::is_on(window);
         let maximized = toplevel.current_state().states.contains(State::Maximized);
         // The placement is decided by the layout, not the client, and can change
         // on a commit that moves nothing (a dialog auto-floated once its parent
@@ -295,6 +381,7 @@ impl TheCore {
             Home::Stash(loc) => (*loc, String::new()),
             Home::Minimized(loc, out) => (*loc, out.to_string()),
         };
+        let snapped = crate::snap::is_snapped(window, loc);
         let size = window.geometry().size;
         let focused = self
             .seat
@@ -315,8 +402,14 @@ impl TheCore {
                 .data_map
                 .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
                 .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()));
-            let title = toplevel_data.as_ref().and_then(|g| g.title.as_deref()).unwrap_or("");
-            let app_id = toplevel_data.as_ref().and_then(|g| g.app_id.as_deref()).unwrap_or("");
+            let title = toplevel_data
+                .as_ref()
+                .and_then(|g| g.title.as_deref())
+                .unwrap_or("");
+            let app_id = toplevel_data
+                .as_ref()
+                .and_then(|g| g.app_id.as_deref())
+                .unwrap_or("");
             let geometry = (loc.x, loc.y, size.w, size.h);
             if let Some(old) = last.as_ref() {
                 if old.title == title
@@ -324,6 +417,7 @@ impl TheCore {
                     && old.fullscreen == fullscreen
                     && old.maximized == maximized
                     && old.tiled == tiled
+                    && old.snapped == snapped
                     && old.geometry == geometry
                     && old.focused == focused
                     && old.output == output
@@ -337,6 +431,7 @@ impl TheCore {
                 fullscreen,
                 maximized,
                 tiled,
+                snapped,
                 geometry,
                 focused,
                 output,
@@ -400,6 +495,8 @@ impl TheCore {
     /// queue the `Changed` / `FocusChanged` signals. Idempotent and cheap — safe to
     /// call from every coarse "something about windows moved" site.
     pub fn refresh_windows_snapshot(&mut self) {
+        self.reveal.windows_changed = true;
+        self.mark_inhibitors_dirty();
         // The workspace population may have changed (map/close/move): keep the
         // dynamic invariant before publishing the snapshot. Idempotent, cheap,
         // and re-entrancy-guarded (activate paths call back into here).
@@ -414,8 +511,14 @@ impl TheCore {
                 w.geometry().size,
             );
             let on = self.output_under_window(w).unwrap_or_default();
-            if let Some(r) = record(&dh, w, self.active_workspace as u32, rect, focused.as_ref(), on)
-            {
+            if let Some(r) = record(
+                &dh,
+                w,
+                self.active_workspace as u32,
+                rect,
+                focused.as_ref(),
+                on,
+            ) {
                 records.push(r);
             }
         }
@@ -458,6 +561,16 @@ impl TheCore {
             .find(|r| r.focused)
             .map(|r| r.id)
             .unwrap_or(0);
+        self.voice_check_window_ids(&records);
+        let open = |r: &WinRecord| crate::agent::games::Open {
+            id: r.id,
+            app_id: r.app_id.clone(),
+            title: r.title.clone(),
+            fullscreen: r.states.iter().any(|s| s == "fullscreen"),
+        };
+        self.shared
+            .agents
+            .windows_changed(records.iter().map(open).collect());
         let (changed, focus_changed) = self.shared.update_windows(records, focused_id);
         if let Some(tx) = &self.bus_signal_tx {
             if changed && tx.send(BusSignal::WindowsChanged).is_err() {
@@ -499,7 +612,10 @@ impl TheCore {
             return false;
         };
         let id = st.id;
-        let output = self.output_under_window(window).unwrap_or_default();
+        let output = self
+            .snap_home_screen(window)
+            .or_else(|| self.output_under_window(window))
+            .unwrap_or_default();
         let idx = self.active_workspace;
         let floating = self.workspaces[idx]
             .layout(&output)
@@ -511,6 +627,7 @@ impl TheCore {
             .and_then(|k| k.current_focus())
             .is_some_and(|f| window.toplevel().is_some_and(|t| *t.wl_surface() == f));
         self.cancel_pointer_grab();
+        crate::grabs::resize_grab::cancel(window);
         self.forget_window_everywhere(window);
         self.space.unmap_elem(window);
         window.set_activated(false);
@@ -529,7 +646,7 @@ impl TheCore {
             // Focus must not stay on a surface that is no longer mapped. Clear it
             // FIRST: `focus_new_window` refuses under a modal and only queues the
             // hand-over while the overview or a keyboard layer is up, either of
-            // which would otherwise leave the keyboard pointed at nothing (review).
+            // which would otherwise leave the keyboard pointed at nothing.
             if let Some(k) = self.seat.get_keyboard() {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 k.set_focus(self, None, serial);
@@ -549,16 +666,71 @@ impl TheCore {
     /// Put a minimised window back where it was, on the workspace it came from,
     /// adopted by that screen's layout as tiled or floating as it was, and focus it.
     pub fn restore_window_by_id(&mut self, id: u32) -> bool {
-        let Some(i) = self.minimized_index(id) else {
+        let Some((window, on)) = self.restore_minimized(id) else {
             return false;
         };
+        // Refit first: it remaps the window, which raises it, and the focus then
+        // goes to the window that is on top.
+        self.refit_fullscreen(&window, &on);
+        self.focus_new_window(&window);
+        // The focus refreshes the pointer itself, but it defers when a layer
+        // surface holds the keyboard. The refit may have moved the window, and
+        // the restore may have pushed others aside (Chill, a tiled reflow), all
+        // under a pointer that did not move: hit-test again. The callers are bus
+        // requests and an idle, never a grab.
+        self.refresh_pointer_focus();
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+        true
+    }
+    /// Restore several minimised windows, then refit the fullscreen ones among
+    /// them. Each restore re-arranges every screen, which would undo a refit done
+    /// for an earlier window in the batch, so the refits wait for the last restore.
+    /// A refit remaps its window on top, so the windows are raised again in batch
+    /// order afterwards, and the last one, now on top, gets the focus.
+    pub fn restore_windows_by_id(&mut self, ids: &[u32]) {
+        let restored = restore_then_refit(
+            self,
+            ids,
+            |s, id| s.restore_minimized(id),
+            |s, (w, on)| {
+                s.refit_fullscreen(w, on);
+            },
+            |s, (w, _)| s.space.raise_element(w, false),
+        );
+        let Some((top, _)) = restored.last() else {
+            return;
+        };
+        self.focus_new_window(top);
+        // The focus may defer (a layer surface holds the keyboard) and skip its
+        // own pointer refresh, but the stacking changed either way.
+        self.refresh_pointer_focus();
+        self.queue_redraw();
+        self.refresh_windows_snapshot();
+    }
+    /// The restore itself, without the fullscreen refit or the focus: returns the
+    /// window and the screen it belongs on. The caller refits it with
+    /// `refit_fullscreen` and then focuses it.
+    fn restore_minimized(&mut self, id: u32) -> Option<(Window, String)> {
+        let i = self.minimized_index(id)?;
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
             tracing::info!(id, "restore refused: a system modal is active");
-            return false;
+            return None;
+        }
+        // A locked session switches no workspace, so the window would land on
+        // the wrong one.
+        if self.locked() {
+            tracing::info!(id, "restore refused: the session is locked");
+            return None;
         }
         let m = self.minimized.remove(i);
+        // Whatever brings it back (the dock, the taskbar, Show desktop), it is no
+        // longer one of the windows Show desktop hid.
+        if self.show_desktop.as_mut().is_some_and(|b| b.forget(id)) {
+            self.show_desktop = None;
+        }
         if !m.window.alive() {
-            return false;
+            return None;
         }
         if self.overview_showing() {
             self.set_overview(false, true);
@@ -572,12 +744,21 @@ impl TheCore {
         // screen — mapped INSIDE that screen, clamped to fit — rather than at
         // coordinates nothing displays, where a layout minted for a dead
         // connector would be pruned by the next arrange and the window tracked
-        // by nothing (review).
-        let live = self.space.outputs().any(|o| o.name() == m.output);
+        // by nothing. A screen that mirrors another now counts as gone:
+        // it stays mapped, at its source's origin, but no layout runs on it, and
+        // a fullscreen window refit to it would take the mirror's size. The
+        // window goes to the mirror's source instead.
+        let (on, clamp) = restore_screen(
+            &m.output,
+            |name| {
+                !self.displays.mirrors.contains_key(name)
+                    && self.space.outputs().any(|o| o.name() == name)
+            },
+            self.displays.mirror_source(&m.output).map(String::as_str),
+            || self.layout_output_name(),
+        );
         let mut loc = m.loc;
-        let mut on = m.output.clone();
-        if !live {
-            on = self.layout_output_name();
+        if clamp {
             if let Some(target) = self
                 .space
                 .outputs()
@@ -596,22 +777,62 @@ impl TheCore {
         }
         self.space.map_element(m.window.clone(), loc, true);
         // The screen it is on now; its layout adopts it the way a cross-screen
-        // hand-off does.
-        let on = self.output_under_window(&m.window).unwrap_or(on);
+        // hand-off does. This is also the screen a fullscreen window fills again
+        // when the caller refits it. The layout may put it in a tile whose centre sits on the next
+        // screen, and the arrange then hands it there, so the screen is fixed now
+        // and not looked up after the arrange. A floating snap goes back to the
+        // screen it was snapped on while that one still holds it, even if screens
+        // moved and another now covers its place; the next arrange refits it there.
+        // `!clamp`: the saved screen is still a live layout screen, and `on` is it.
+        let home = !clamp && m.floating && self.snap_home_at(&m.window, &m.output, loc);
+        let on = if home {
+            on
+        } else {
+            self.output_under_window(&m.window).unwrap_or(on)
+        };
         let w = m.window.clone();
         let floating = m.floating;
         self.with_layout_on(&on, |layout, space, area| {
             layout.adopt(space, area, w, floating)
         });
+        self.snap_keep_origin(&m.window, &on, loc);
         self.arrange_all();
-        self.focus_new_window(&m.window);
         tracing::info!(id, "window restored");
-        self.queue_redraw();
-        self.refresh_windows_snapshot();
+        Some((m.window, on))
+    }
+    /// Configure a fullscreen `window` to the full geometry of the screen named
+    /// `output` and map it at that screen's origin. The layout that adopted it on
+    /// restore fit it to the work area, which leaves out the bar, and a fullscreen
+    /// window keeps the bar hidden, so that strip would show wallpaper. No-op for
+    /// a window whose pending state is not fullscreen: one that asked to leave
+    /// fullscreen while minimised stays out of it, and one that asked for it
+    /// before its last commit gets it. A mirror is never the screen: when
+    /// `output` is one, or is gone, the window fills the layout screen. Returns
+    /// whether it remapped the window, which also puts it on top of the stack.
+    pub(crate) fn refit_fullscreen(&mut self, window: &Window, output: &str) -> bool {
+        let Some(toplevel) = window.toplevel() else {
+            return false;
+        };
+        let Some(geo) = self
+            .space
+            .outputs()
+            .find(|o| o.name() == output && !self.displays.mirrors.contains_key(output))
+            .cloned()
+            .or_else(|| self.layout_output())
+            .and_then(|o| self.space.output_geometry(&o))
+        else {
+            return false;
+        };
+        let compositor = crate::compositor_fullscreen::is_on(window);
+        if !toplevel.with_pending_state(|st| fullscreen_refit(st, geo.size, compositor)) {
+            return false;
+        }
+        toplevel.send_pending_configure();
+        self.space.map_element(window.clone(), geo.loc, false);
         true
     }
     /// Minimise a window that is STASHED on an inactive workspace — without
-    /// activating that workspace (review): it leaves the stash and is recorded
+    /// activating that workspace: it leaves the stash and is recorded
     /// against that workspace's stable id, so it restores there.
     pub(crate) fn minimize_stashed(&mut self, window: &Window) -> bool {
         let Some((ws, pos)) = self.workspaces.iter().enumerate().find_map(|(i, ws)| {
@@ -684,11 +905,23 @@ impl TheCore {
                 let Some(t) = w.toplevel().cloned() else {
                     return;
                 };
+                let own = crate::compositor_fullscreen::is_on(&w);
                 match (other, value) {
+                    ("compositor-fullscreen", on) => self.set_compositor_fullscreen(&w, on),
+                    // "fullscreen" off ends either kind: the window list reports both
+                    // as fullscreen.
+                    ("fullscreen", false) if own => self.set_compositor_fullscreen(&w, false),
                     ("maximized", true) => self.maximize_request(t),
                     ("maximized", false) => self.unmaximize_request(t),
                     ("fullscreen", true) => self.fullscreen_request(t, None),
                     ("fullscreen", false) => self.unfullscreen_request(t),
+                    ("snapped-left", true) => {
+                        self.snap_to_zone(&w, crate::snap::SnapZone::Left);
+                    }
+                    ("snapped-right", true) => {
+                        self.snap_to_zone(&w, crate::snap::SnapZone::Right);
+                    }
+                    ("snapped-left" | "snapped-right", false) => {}
                     _ => tracing::warn!(state = other, "SetState: unknown window state"),
                 }
             }
@@ -715,7 +948,7 @@ impl TheCore {
                     .is_some_and(|o| layout.tracks(o.id) && !layout.floats(o.id))
         })
     }
-    fn window_by_id(&self, id: u32) -> Option<(Window, usize)> {
+    pub(crate) fn window_by_id(&self, id: u32) -> Option<(Window, usize)> {
         if let Some(w) = self
             .space
             .elements()
@@ -935,8 +1168,8 @@ pub fn pid_descends_from(pid: u32, ancestor: u32, ancestor_start: u64) -> bool {
         if cur <= 1 {
             return false;
         }
-        let Some(ppid) = proc_stat_fields(cur)
-            .and_then(|f| f.get(1).and_then(|p| p.parse::<u32>().ok()))
+        let Some(ppid) =
+            proc_stat_fields(cur).and_then(|f| f.get(1).and_then(|p| p.parse::<u32>().ok()))
         else {
             return false;
         };
@@ -946,7 +1179,10 @@ pub fn pid_descends_from(pid: u32, ancestor: u32, ancestor_start: u64) -> bool {
 }
 
 pub fn app_id_matches(hint: &str, app_id: &str) -> bool {
-    let hint = hint.trim().trim_end_matches(".desktop").to_ascii_lowercase();
+    let hint = hint
+        .trim()
+        .trim_end_matches(".desktop")
+        .to_ascii_lowercase();
     let app_id = app_id.trim().to_ascii_lowercase();
     if hint.is_empty() || app_id.is_empty() {
         return false;
@@ -982,7 +1218,12 @@ impl TheCore {
             .and_then(|c| c.get_credentials(&dh).ok())
             .map(|c| c.pid as u32);
         if owner != Some(caller_pid) {
-            tracing::warn!(placeholder, caller_pid, ?owner, "placeholder: not the caller's window");
+            tracing::warn!(
+                placeholder,
+                caller_pid,
+                ?owner,
+                "placeholder: not the caller's window"
+            );
             return;
         }
         if token.is_empty() && app_id.is_empty() {
@@ -993,7 +1234,11 @@ impl TheCore {
         // right after it, once the launched pid is known. The second call updates the
         // first entry in place: a token the app presented in between stays claimed.
         let launched_start = proc_start_time(launched_pid).unwrap_or(0);
-        if let Some(p) = self.placeholders.iter_mut().find(|p| p.placeholder == placeholder) {
+        if let Some(p) = self
+            .placeholders
+            .iter_mut()
+            .find(|p| p.placeholder == placeholder)
+        {
             p.token = token;
             p.app_id = app_id;
             p.launched_pid = launched_pid;
@@ -1115,9 +1360,15 @@ impl TheCore {
         });
         if !swapped {
             // The layout could not swap: give the window back a place of its own.
-            let (o, at) = self.new_window_layout_target();
+            let (o, at) = self.new_window_layout_target(window);
             let w = window.clone();
-            self.with_layout_in(&o, at, |layout, space, area| layout.adopt(space, area, w, false));
+            self.with_layout_in(&o, at, |layout, space, area| {
+                layout.adopt(space, area, w, false)
+            });
+        }
+        if swapped {
+            // A placeholder the snap assist opened hands over its snap too.
+            self.snap_inherit(&placeholder, window);
         }
         tracing::info!(
             placeholder = wait.placeholder,
@@ -1141,11 +1392,17 @@ mod placeholder_tests {
 
     #[test]
     fn app_ids_match_desktop_ids_loosely() {
-        assert!(app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Nautilus"));
+        assert!(app_id_matches(
+            "org.gnome.Nautilus.desktop",
+            "org.gnome.Nautilus"
+        ));
         assert!(app_id_matches("org.gnome.nautilus", "org.gnome.Nautilus"));
         assert!(app_id_matches("firefox.desktop", "org.mozilla.firefox"));
         assert!(app_id_matches("Firefox", "firefox"));
-        assert!(!app_id_matches("org.gnome.Nautilus.desktop", "org.gnome.Console"));
+        assert!(!app_id_matches(
+            "org.gnome.Nautilus.desktop",
+            "org.gnome.Console"
+        ));
         assert!(!app_id_matches("", "org.gnome.Console"));
         assert!(!app_id_matches("org.gnome.Console", ""));
     }
@@ -1179,7 +1436,12 @@ mod home_tests {
     fn the_space_wins_over_a_stale_stash_entry() {
         let space = [7];
         let stashes = [(7, (1, 1))];
-        let found = find_home(|w: &i32| *w == 7, space.iter(), stashes.iter(), std::iter::empty());
+        let found = find_home(
+            |w: &i32| *w == 7,
+            space.iter(),
+            stashes.iter(),
+            std::iter::empty(),
+        );
         assert_eq!(found, Some((&7, Home::Space)));
     }
 }
@@ -1196,6 +1458,7 @@ mod throttle_tests {
             fullscreen: false,
             maximized: false,
             tiled: true,
+            snapped: false,
             geometry: (0, 0, 800, 600),
             focused: false,
             output: "DP-1".into(),
@@ -1207,11 +1470,31 @@ mod throttle_tests {
         let old = key();
         assert_eq!(classify(Some(&old), &old.clone()), None);
         assert_eq!(classify(None, &old), Some(WindowsChange::Metadata));
-        let moved = SnapshotKey { geometry: (5, 5, 810, 600), ..key() };
+        let moved = SnapshotKey {
+            geometry: (5, 5, 810, 600),
+            ..key()
+        };
         assert_eq!(classify(Some(&old), &moved), Some(WindowsChange::Geometry));
-        let retitled = SnapshotKey { title: "Home".into(), ..moved.clone() };
-        assert_eq!(classify(Some(&old), &retitled), Some(WindowsChange::Metadata));
-        let focused = SnapshotKey { focused: true, ..retitled };
+        let retitled = SnapshotKey {
+            title: "Home".into(),
+            ..moved.clone()
+        };
+        assert_eq!(
+            classify(Some(&old), &retitled),
+            Some(WindowsChange::Metadata)
+        );
+        let snapped = SnapshotKey {
+            snapped: true,
+            ..moved.clone()
+        };
+        assert_eq!(
+            classify(Some(&old), &snapped),
+            Some(WindowsChange::Metadata)
+        );
+        let focused = SnapshotKey {
+            focused: true,
+            ..retitled
+        };
         assert_eq!(classify(Some(&old), &focused), Some(WindowsChange::Focus));
     }
 
@@ -1219,13 +1502,19 @@ mod throttle_tests {
     fn the_first_change_goes_out_at_once_and_a_burst_waits_for_the_interval() {
         let t0 = Instant::now();
         let mut th = WindowsThrottle::default();
-        assert_eq!(th.note(WindowsChange::Metadata, t0), ThrottleStep::PublishNow);
+        assert_eq!(
+            th.note(WindowsChange::Metadata, t0),
+            ThrottleStep::PublishNow
+        );
         th.published(t0);
         // A title flipping every frame for the next 100 ms: one trailing publish.
         let due = t0 + WindowsThrottle::METADATA_INTERVAL;
         for ms in 1..100 {
             let now = t0 + Duration::from_millis(ms);
-            assert_eq!(th.note(WindowsChange::Metadata, now), ThrottleStep::PublishAt(due));
+            assert_eq!(
+                th.note(WindowsChange::Metadata, now),
+                ThrottleStep::PublishAt(due)
+            );
         }
         assert_eq!(th.due(due), Some(due));
         th.published(due);
@@ -1260,7 +1549,10 @@ mod throttle_tests {
         let mut th = WindowsThrottle::default();
         th.published(t0);
         let now = t0 + Duration::from_millis(1);
-        assert!(matches!(th.note(WindowsChange::Geometry, now), ThrottleStep::PublishAt(_)));
+        assert!(matches!(
+            th.note(WindowsChange::Geometry, now),
+            ThrottleStep::PublishAt(_)
+        ));
         assert_eq!(th.note(WindowsChange::Focus, now), ThrottleStep::PublishNow);
     }
 
@@ -1270,10 +1562,16 @@ mod throttle_tests {
         let mut th = WindowsThrottle::default();
         // A window maps (a direct refresh), then sets its title on the next commit.
         th.carried();
-        assert_eq!(th.note(WindowsChange::Metadata, t0), ThrottleStep::PublishNow);
+        assert_eq!(
+            th.note(WindowsChange::Metadata, t0),
+            ThrottleStep::PublishNow
+        );
         th.published(t0);
         let now = t0 + Duration::from_millis(5);
-        assert!(matches!(th.note(WindowsChange::Metadata, now), ThrottleStep::PublishAt(_)));
+        assert!(matches!(
+            th.note(WindowsChange::Metadata, now),
+            ThrottleStep::PublishAt(_)
+        ));
         // A workspace switch carries it: nothing waits any more.
         th.carried();
         assert_eq!(th.due(now), None);
@@ -1285,6 +1583,118 @@ mod throttle_tests {
         let mut th = WindowsThrottle::default();
         th.published(t0);
         let later = t0 + WindowsThrottle::GEOMETRY_INTERVAL;
-        assert_eq!(th.note(WindowsChange::Geometry, later), ThrottleStep::PublishNow);
+        assert_eq!(
+            th.note(WindowsChange::Geometry, later),
+            ThrottleStep::PublishNow
+        );
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{fullscreen_refit, restore_screen, restore_then_refit};
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    use smithay::wayland::shell::xdg::ToplevelState;
+
+    const TILED: [State; 4] = [
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ];
+
+    #[test]
+    fn restores_then_refits_then_raises_in_batch_order() {
+        let mut log: Vec<String> = Vec::new();
+        let restored = restore_then_refit(
+            &mut log,
+            &[1, 2, 3],
+            // Window 2 is gone and does not come back.
+            |log, id| {
+                log.push(format!("restore {id}"));
+                (id != 2).then_some(id)
+            },
+            |log, id| log.push(format!("refit {id}")),
+            |log, id| log.push(format!("raise {id}")),
+        );
+        assert_eq!(restored, [1, 3]);
+        assert_eq!(
+            log,
+            [
+                "restore 1",
+                "restore 2",
+                "restore 3",
+                "refit 1",
+                "refit 3",
+                "raise 1",
+                "raise 3"
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_restored_reports_nothing() {
+        let mut calls = 0;
+        assert!(restore_then_refit(
+            &mut calls,
+            &[4],
+            |_, _| None::<u32>,
+            |n, _| *n += 1,
+            |n, _| *n += 1
+        )
+        .is_empty());
+        assert_eq!(calls, 0);
+    }
+
+    // DP-1 and DP-2 extend; HDMI-A-1 now mirrors DP-1.
+    fn extends(name: &str) -> bool {
+        matches!(name, "DP-1" | "DP-2")
+    }
+
+    #[test]
+    fn a_screen_that_still_extends_keeps_the_window_where_it_was() {
+        let (on, clamp) = restore_screen("DP-2", extends, None, || "DP-1".into());
+        assert_eq!((on.as_str(), clamp), ("DP-2", false));
+    }
+
+    #[test]
+    fn a_screen_that_became_a_mirror_sends_the_window_to_its_source() {
+        let (on, clamp) = restore_screen("HDMI-A-1", extends, Some("DP-1"), || "DP-2".into());
+        assert_eq!((on.as_str(), clamp), ("DP-1", true));
+    }
+
+    #[test]
+    fn a_gone_screen_or_a_dead_mirror_source_falls_back_to_the_layout_screen() {
+        let (on, clamp) = restore_screen("HDMI-A-2", extends, None, || "DP-2".into());
+        assert_eq!((on.as_str(), clamp), ("DP-2", true));
+        let (on, clamp) = restore_screen("HDMI-A-1", extends, Some("DP-3"), || "DP-2".into());
+        assert_eq!((on.as_str(), clamp), ("DP-2", true));
+    }
+
+    #[test]
+    fn a_pending_fullscreen_window_gets_the_screen_and_loses_its_tile() {
+        let mut st = ToplevelState::default();
+        st.states.set(State::Fullscreen);
+        for s in TILED {
+            st.states.set(s);
+        }
+        st.size = Some((960, 1040).into());
+        assert!(fullscreen_refit(&mut st, (1920, 1080).into(), false));
+        assert_eq!(st.size, Some((1920, 1080).into()));
+        assert!(st.states.contains(State::Fullscreen));
+        for s in TILED {
+            assert!(!st.states.contains(s));
+        }
+    }
+
+    #[test]
+    fn a_window_that_left_fullscreen_before_committing_is_not_forced_back() {
+        // Its committed state would still say fullscreen; the pending one does not.
+        let mut st = ToplevelState::default();
+        st.states.set(State::TiledLeft);
+        st.size = Some((960, 1040).into());
+        let before = st.clone();
+        assert!(!fullscreen_refit(&mut st, (1920, 1080).into(), false));
+        assert_eq!(st, before);
     }
 }

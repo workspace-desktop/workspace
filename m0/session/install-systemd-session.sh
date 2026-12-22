@@ -7,12 +7,19 @@
 #   bash install-systemd-session.sh --no-build
 set -eu
 
+DO_BUILD=1
+for arg in "$@"; do
+    case "$arg" in
+        --no-build) DO_BUILD=0 ;;
+        -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "install-systemd-session.sh: unknown option $arg" >&2; exit 2 ;;
+    esac
+done
+
 HERE="$(cd "$(dirname "$0")/.." && pwd)"   # m0/
 PREFIX="$HOME/.local/lib/workspace"
 UNIT_DIR="$HOME/.config/systemd/user"
 DATA_DIR="$HOME/.local/share/workspace"
-DO_BUILD=1
-[ "${1:-}" = "--no-build" ] && DO_BUILD=0
 
 # ONE installer at a time. Two runs share $PREFIX, and with fixed staging names they
 # also share their scratch and backup trees: the second run's `rm -rf` deletes the tree
@@ -45,9 +52,20 @@ fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/the-core/target}"
 case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$HERE/the-core/$TARGET_DIR" ;; esac
 CORE_BIN="$TARGET_DIR/release/the-core"
+LOCK_BIN="$TARGET_DIR/release/the-lock"
+[ -x "$LOCK_BIN" ] || { echo "the-lock release binary missing: $LOCK_BIN"; exit 1; }
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
-# Build both crates before changing the installed payload. --no-build accepts a
+# A source tree without the helper must not pick up a stale shared target.
+VOICE_TARGET="${CARGO_TARGET_DIR:-$HERE/the-voice/target}"
+case "$VOICE_TARGET" in /*) ;; *) VOICE_TARGET="$HERE/the-voice/$VOICE_TARGET" ;; esac
+VOICE_BIN="$VOICE_TARGET/release/the-voice"
+if [ "$DO_BUILD" = 1 ] && [ -f "$HERE/the-voice/Cargo.toml" ]; then
+    echo "==> Building the-voice (release)"
+    ( cd "$HERE/the-voice" && cargo build --release --locked )
+fi
+
+# Build the crates before changing the installed payload. --no-build accepts a
 # compositor-only tree; the resolver remains optional in that case.
 RESOLVER_TARGET="${CARGO_TARGET_DIR:-$HERE/the-resolver/target}"
 case "$RESOLVER_TARGET" in /*) ;; *) RESOLVER_TARGET="$HERE/the-resolver/$RESOLVER_TARGET" ;; esac
@@ -83,6 +101,8 @@ BUILD_INFO="$PREFIX/.BUILD-INFO.src.$RUN_ID"
 #   name in $PREFIX|source|mode (files only; an empty mode means a directory)
 PAYLOAD=(
     "the-core|$CORE_BIN|755"
+    "cursor-env.sh|$HERE/session/lib/cursor-env.sh|644"
+    "the-lock|$LOCK_BIN|755"
     "run-gjs.sh|$HERE/session/lib/run-gjs.sh|755"
     "crash-marker.sh|$HERE/session/lib/crash-marker.sh|755"
     "recover-components.sh|$HERE/session/lib/recover-components.sh|755"
@@ -94,6 +114,20 @@ PAYLOAD=(
     "workspace-restore|$HERE/session/workspace-restore.sh|755"
     "BUILD-INFO|$BUILD_INFO|644"
 )
+# Older compositor-only builds can still install with --no-build.
+if [ -x "$TARGET_DIR/release/workspace-agent" ]; then
+    PAYLOAD+=("workspace-agent|$TARGET_DIR/release/workspace-agent|755")
+fi
+if [ -x "$TARGET_DIR/release/workspace-xsettings" ]; then
+    PAYLOAD+=("workspace-xsettings|$TARGET_DIR/release/workspace-xsettings|755")
+fi
+if [ -f "$HERE/the-voice/Cargo.toml" ] && [ -x "$VOICE_BIN" ] && [ -f "$VOICE_BIN" ]; then
+    PAYLOAD+=("the-voice|$VOICE_BIN|755")
+else
+    # Retire an older helper in the same transaction. On failure it goes back
+    # alongside its matching Core. No executable means voice is unavailable.
+    PAYLOAD+=("the-voice||retire")
+fi
 # The GJS component trees + shared config/theme. Staged then SWAPPED, never
 # rm -rf'd in place: a live bar watches its extension directory, so deleting the
 # tree under a running session made every extension vanish at once and left an
@@ -138,7 +172,11 @@ payload_abort() {
         payload_entry "$spec"
         stuck=0
         if [ "$publishing" = 1 ]; then
-            if [ -n "$mode" ]; then
+            if [ "$mode" = retire ]; then
+                if [ -e "$old" ] || [ -L "$old" ]; then
+                    mv -T "$old" "$PREFIX/$name" || stuck=1
+                fi
+            elif [ -n "$mode" ]; then
                 if [ -e "$old" ]; then
                     # Stopped between the hard link and the rename: both names are the
                     # same file and the live one is intact. mv refuses that pair.
@@ -171,8 +209,9 @@ payload_abort() {
         else
             rm -rf "$old"
         fi
-        # BUILD-INFO only describes the build, and installs from before it had none.
-        if [ "$name" != BUILD-INFO ] && [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
+        # Older installations may have neither build metadata nor optional helpers.
+        case "$name" in BUILD-INFO|the-voice) continue ;; esac
+        if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi
     done
@@ -293,6 +332,7 @@ fi
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
     rm -rf "$stage" "$old"
+    if [ "$mode" = retire ]; then continue; fi
     if [ -n "$mode" ]; then
         install -m"$mode" "$src" "$stage" || payload_abort "copying $name failed"
     else
@@ -302,7 +342,11 @@ done
 publishing=1
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
-    if [ -n "$mode" ]; then
+    if [ "$mode" = retire ]; then
+        if [ -f "$PREFIX/$name" ] || [ -L "$PREFIX/$name" ]; then
+            mv -T "$PREFIX/$name" "$old" || payload_abort "retiring $name failed"
+        fi
+    elif [ -n "$mode" ]; then
         # A file is replaced by one rename, so it is never missing. The hard link
         # keeps the old copy for a rollback.
         if [ -e "$PREFIX/$name" ]; then
@@ -320,6 +364,9 @@ trap - EXIT INT TERM HUP
 rm -f "$BUILD_INFO"
 for spec in "${PAYLOAD[@]}"; do
     payload_entry "$spec"
+    if [ "$mode" = retire ] && { [ -e "$old" ] || [ -L "$old" ]; }; then
+        echo "    Retired $name because this build does not include it."
+    fi
     rm -rf "$old" || echo "    NOTE: could not remove $old" >&2
 done
 for leftover in "${stale_old[@]}"; do
@@ -339,7 +386,7 @@ EXEC_Q=$(printf '%s' "$PREFIX/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; 
 # Verified with GLib's loader: spaces, & | ( ) [ ] $ ' and \ in the prefix launch the
 # exact script; a prefix containing " or % is rejected by GLib itself (its binary-token
 # scan cannot read \" or %%) — a GLib limit, not this writer's.
-# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the prefix would be sed syntax (review).
+# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the prefix would be sed syntax.
 EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
 # The monitor (tools/workspace-monitor) as an app too: process/CPU/memory view of
@@ -353,7 +400,7 @@ echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \
          workspace-notifications.service workspace-xwayland.service \
-         workspace-x11.socket workspace-x11-hold.service \
+         workspace-x11.socket workspace-x11-hold.service workspace-xsettings.service \
          workspace-recover.service workspace-recover.timer \
          workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"
@@ -378,6 +425,9 @@ systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at n
 install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
+if [ -x "$TARGET_DIR/release/workspace-agent" ]; then
+    ln -sfn "$PREFIX/workspace-agent" "$HOME/.local/bin/workspace-agent"
+fi
 # Whole-or-not: a reader between truncate and write would see an empty record.
 printf '%s\n' "$(cd "$HERE/.." && pwd)" > "$DATA_DIR/.source-tree.$$" \
     && mv -f "$DATA_DIR/.source-tree.$$" "$DATA_DIR/source-tree"

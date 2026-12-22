@@ -12,6 +12,12 @@
 //! animated one, a desktop icon's hover) is blurred again at most once a second;
 //! a timer brings the last change in when no other frame does.
 //!
+//! The app grid owns its screen, so the wallpaper there reads as frosted glass:
+//! a second blur at a higher strength ([`grid_strength`]) is kept per output
+//! that showed the grid, blurred once by the same rules, and cross-fades in
+//! with the grid's motion ([`prepare_grid`]). It costs one more texture of the
+//! same size, and nothing per frame beyond the texture read.
+//!
 //! The same texture rounds the workspace cards. A corner patch draws the
 //! backdrop in the square at a card corner, outside the corner's quarter disc,
 //! so the card reads as rounded over a backdrop that is not one flat colour.
@@ -40,15 +46,37 @@ use std::time::{Duration, Instant};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
 use smithay::backend::renderer::gles::{
-    GlesError, GlesFrame, GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName,
-    UniformType,
+    GlesError, GlesFrame, GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture, Uniform,
+    UniformName, UniformType,
 };
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::{ContextId, Renderer, Texture};
 use smithay::output::Output;
-use smithay::utils::{Buffer as BufferCoords, Logical, Physical, Rectangle, Scale, Size, Transform};
+use smithay::utils::{
+    Buffer as BufferCoords, Logical, Physical, Rectangle, Scale, Size, Transform,
+};
 
 use crate::state::TheCore;
+
+/// Element slots of the app grid's backdrop start here, clear of the overview's
+/// own (slot 0 and the card patches) and of the copies ([`SNAPSHOT_SLOT_BASE`]).
+const GRID_SLOT_BASE: usize = 1 << 19;
+
+/// The blur strength of the app grid's backdrop for the overview's `base`
+/// strength: clearly stronger, so the wallpaper reads as frosted glass under
+/// the grid's sheet, whatever the bars use.
+pub fn grid_strength(base: u8) -> u8 {
+    base.saturating_add(4).clamp(7, 10)
+}
+
+/// Which of an output's two blurred backdrops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// Behind the window picker, at the configured strength.
+    Overview,
+    /// Behind the app grid, at [`grid_strength`].
+    AppGrid,
+}
 
 /// The least time between two blurs of a screen's backdrop for new wallpaper
 /// content. A new size, scale or strength blurs at once.
@@ -202,7 +230,10 @@ fn programs(renderer: &mut GlesRenderer) -> Option<Programs> {
     })()
     .map_err(|e| tracing::warn!(error = ?e, "backdrop: the shaders failed to compile; the overview keeps a flat backdrop"))
     .ok();
-    renderer.egl_context().user_data().insert_if_missing(|| BackdropPrograms(compiled.clone()));
+    renderer
+        .egl_context()
+        .user_data()
+        .insert_if_missing(|| BackdropPrograms(compiled.clone()));
     compiled
 }
 
@@ -281,6 +312,8 @@ const MAX_CONTEXTS_PER_OUTPUT: usize = 8;
 #[derive(Default)]
 pub struct BackdropState {
     outputs: HashMap<OutKey, Cached>,
+    /// The app grid's stronger backdrop, per output that showed the grid.
+    grid: HashMap<OutKey, Cached>,
     /// Element identities per output, by slot number (see [`Prepared`]). A map,
     /// not a list: slot numbers are sparse (the copies start at
     /// [`SNAPSHOT_SLOT_BASE`]), and a list grew to a million entries per screen.
@@ -313,7 +346,12 @@ impl BackdropState {
             let s = t.size();
             s.w.max(0) as usize * s.h.max(0) as usize * 4
         };
-        self.outputs.values().filter_map(|c| c.tex.as_ref()).map(|b| bytes(&b.tex)).sum::<usize>()
+        self.outputs
+            .values()
+            .chain(self.grid.values())
+            .filter_map(|c| c.tex.as_ref())
+            .map(|b| bytes(&b.tex))
+            .sum::<usize>()
             + self.snaps.values().map(|s| bytes(&s.tex.0)).sum::<usize>()
     }
 
@@ -321,16 +359,20 @@ impl BackdropState {
     /// copies stay, they are not blur.
     pub fn release_blurred(&mut self) {
         self.outputs.clear();
+        self.grid.clear();
     }
 
     /// Whether any screen holds a blurred backdrop.
     pub fn has_blurred(&self) -> bool {
-        !self.outputs.is_empty()
+        !(self.outputs.is_empty() && self.grid.is_empty())
     }
 
     /// The screens (by `output_key`) with a blurred backdrop that worked.
     pub fn blurred_outputs(&self) -> impl Iterator<Item = &str> {
-        self.outputs.iter().filter(|(_, c)| c.tex.is_some()).map(|((o, _), _)| o.as_str())
+        self.outputs
+            .iter()
+            .filter(|(_, c)| c.tex.is_some())
+            .map(|((o, _), _)| o.as_str())
     }
 
     /// Whether `output`'s backdrop ran the blur chain in this frame; clears it.
@@ -342,7 +384,11 @@ impl BackdropState {
 
     /// Whether any cache holds an entry.
     pub fn holds_anything(&self) -> bool {
-        !(self.outputs.is_empty() && self.snaps.is_empty() && self.watch.is_empty() && self.slots.is_empty())
+        !(self.outputs.is_empty()
+            && self.grid.is_empty()
+            && self.snaps.is_empty()
+            && self.watch.is_empty()
+            && self.slots.is_empty())
     }
 
     /// `key` drew something now.
@@ -358,10 +404,13 @@ impl BackdropState {
         let keep = retained_keys(&self.seen, now);
         let keep_key = |k: &OutKey| keep.contains(k);
         self.outputs.retain(|k, _| keep_key(k));
+        self.grid.retain(|k, _| keep_key(k));
         self.slots.retain(|k, _| keep_key(k));
         self.snaps.retain(|(k, _, _), _| keep_key(k));
         self.watch.retain(|k, _| keep_key(k));
-        self.wakeups.due.retain(|(o, _), _| o == ALL_OUTPUTS || live.contains(o));
+        self.wakeups
+            .due
+            .retain(|(o, _), _| o == ALL_OUTPUTS || live.contains(o));
         self.redrew.retain(|o| live.contains(o));
         self.seen.retain(|k, _| keep_key(k));
         next_idle(&self.seen)
@@ -373,7 +422,11 @@ impl BackdropState {
             .entry(output.clone())
             .or_default()
             .entry(index)
-            .or_insert_with(|| Slot { id: Id::new(), commit: CommitCounter::default(), sig: 0 });
+            .or_insert_with(|| Slot {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                sig: 0,
+            });
         if slot.sig != sig {
             slot.sig = sig;
             slot.commit.increment();
@@ -390,9 +443,15 @@ fn output_full(output: &Output) -> Option<(i32, i32)> {
 }
 
 /// Whether the cached wallpaper list still matches what is mapped now.
-fn same_wallpaper(cached: &[(Id, CommitCounter)], now: &[WaylandSurfaceRenderElement<GlesRenderer>]) -> bool {
+fn same_wallpaper(
+    cached: &[(Id, CommitCounter)],
+    now: &[WaylandSurfaceRenderElement<GlesRenderer>],
+) -> bool {
     cached.len() == now.len()
-        && cached.iter().zip(now).all(|((id, commit), e)| id == e.id() && *commit == e.current_commit())
+        && cached
+            .iter()
+            .zip(now)
+            .all(|((id, commit), e)| id == e.id() && *commit == e.current_commit())
 }
 
 /// What one overview frame on one output needs to draw the blurred backdrop.
@@ -401,21 +460,65 @@ pub struct Prepared {
     blurred: Blurred,
     programs: Programs,
     generation: u64,
+    /// Added to every element slot, so the two backdrops never share one.
+    slot_base: usize,
+}
+
+impl BackdropState {
+    fn cache(&mut self, look: Look) -> &mut HashMap<OutKey, Cached> {
+        match look {
+            Look::Overview => &mut self.outputs,
+            Look::AppGrid => &mut self.grid,
+        }
+    }
 }
 
 /// The blurred backdrop for `output`, blurring the wallpaper first when the
 /// cached one no longer matches. `None` while blur is off, while the wallpaper
 /// is not mapped, or when the GPU cannot run the shaders: the caller then draws
 /// the flat backdrop.
-pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output) -> Option<Prepared> {
-    state.backdrop.touch(&(crate::blur::output_key(output), renderer.context_id()), Instant::now());
+pub fn prepare(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+) -> Option<Prepared> {
+    prepare_in(state, renderer, output, Look::Overview)
+}
+
+/// The app grid's stronger backdrop for `output`, like [`prepare`]. Asked only
+/// while the grid shows on `output`, so a screen that never showed it keeps no
+/// second texture.
+pub fn prepare_grid(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+) -> Option<Prepared> {
+    prepare_in(state, renderer, output, Look::AppGrid)
+}
+
+fn prepare_in(
+    state: &mut TheCore,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    look: Look,
+) -> Option<Prepared> {
+    state.backdrop.touch(
+        &(crate::blur::output_key(output), renderer.context_id()),
+        Instant::now(),
+    );
     sweep(state);
-    let Some(strength) = crate::blur::static_strength(state, renderer) else {
-        // Blur is off for this renderer: free this screen's texture, a later
+    let Some(base) = crate::blur::static_strength(state, renderer) else {
+        // Blur is off for this renderer: free this screen's textures, a later
         // switch-on blurs again. The other screens keep theirs; each is asked
         // when it is drawn.
-        state.backdrop.outputs.remove(&(crate::blur::output_key(output), renderer.context_id()));
+        let key = (crate::blur::output_key(output), renderer.context_id());
+        state.backdrop.outputs.remove(&key);
+        state.backdrop.grid.remove(&key);
         return None;
+    };
+    let (strength, slot_base) = match look {
+        Look::Overview => (base, 0),
+        Look::AppGrid => (grid_strength(base), GRID_SLOT_BASE),
     };
     let programs = programs(renderer)?;
     let full = output_full(output)?;
@@ -427,13 +530,15 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
     if wallpaper.is_empty() {
         // No wallpaper (its client exited or shows nothing): its blur is of a
         // picture that is gone. Drop it; the OwnedTex has it deleted.
-        state.backdrop.outputs.remove(&(name, context));
+        let key = (name, context);
+        state.backdrop.outputs.remove(&key);
+        state.backdrop.grid.remove(&key);
         return None;
     }
     let okey: OutKey = (name.clone(), context.clone());
     let now = Instant::now();
     // (same frame: size, scale, strength and context; same wallpaper content)
-    let (same_frame, same_content, held_back) = match state.backdrop.outputs.get(&okey) {
+    let (same_frame, same_content, held_back) = match state.backdrop.cache(look).get(&okey) {
         Some(c) => (
             // A failed blur counts as stale again after RETRY_FAILED.
             c.context == context
@@ -453,7 +558,7 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
         fresh = true;
         let wait = state
             .backdrop
-            .outputs
+            .cache(look)
             .get(&okey)
             .map(|c| REBLUR_EVERY.saturating_sub(now.saturating_duration_since(c.at)))
             .unwrap_or(REBLUR_EVERY);
@@ -469,12 +574,21 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             Ok((tex, tex_full, _, offset)) => {
                 state.perf.backdrop_blurs += 1;
                 owner = Some(crate::blur::OwnedTex(tex.clone()));
-                Some(Blurred { tex, full: tex_full, offset })
+                Some(Blurred {
+                    tex,
+                    full: tex_full,
+                    offset,
+                })
             }
             Err(e) => {
                 tracing::warn!(output = %name, error = ?e, "backdrop: blurring the wallpaper failed; flat backdrop, trying again in a while");
                 // The overview may sit still by then: bring the frame that retries.
-                wake_in(state, &name, Wake::Retry, RETRY_FAILED + Duration::from_millis(20));
+                wake_in(
+                    state,
+                    &name,
+                    Wake::Retry,
+                    RETRY_FAILED + Duration::from_millis(20),
+                );
                 None
             }
         };
@@ -484,17 +598,26 @@ pub fn prepare(state: &mut TheCore, renderer: &mut GlesRenderer, output: &Output
             full,
             scale: scale.to_bits(),
             strength,
-            wallpaper: wallpaper.iter().map(|e| (e.id().clone(), e.current_commit())).collect(),
+            wallpaper: wallpaper
+                .iter()
+                .map(|e| (e.id().clone(), e.current_commit()))
+                .collect(),
             tex,
             generation: state.backdrop.generation,
             at: now,
             _owner: owner,
         };
-        state.backdrop.outputs.insert(okey.clone(), cached);
+        state.backdrop.cache(look).insert(okey.clone(), cached);
     }
-    let cached = state.backdrop.outputs.get(&okey)?;
+    let cached = state.backdrop.cache(look).get(&okey)?;
     let blurred = cached.tex.clone()?;
-    Some(Prepared { output: okey, blurred, programs, generation: cached.generation })
+    Some(Prepared {
+        output: okey,
+        blurred,
+        programs,
+        generation: cached.generation,
+        slot_base,
+    })
 }
 
 /// The keys that stay, from when each was last seen: per output, its most
@@ -593,11 +716,13 @@ impl Wakeups {
         self.due.values().min().copied()
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.due.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.due.is_empty()
     }
 }
@@ -624,7 +749,9 @@ fn wake_in_at(state: &mut TheCore, kind: Wake, at: Instant) {
 /// for the next after it fires.
 fn arm_next_wake(state: &mut TheCore) {
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    let Some(next) = state.backdrop.wakeups.next(Instant::now()) else { return };
+    let Some(next) = state.backdrop.wakeups.next(Instant::now()) else {
+        return;
+    };
     if let Some((at, token)) = state.backdrop.wake_armed {
         if at <= next {
             return;
@@ -632,18 +759,20 @@ fn arm_next_wake(state: &mut TheCore) {
         state.loop_handle.remove(token);
         state.backdrop.wake_armed = None;
     }
-    let armed = state.loop_handle.insert_source(Timer::from_deadline(next), |_, _, data| {
-        data.state.backdrop.wake_armed = None;
-        data.state.queue_redraw();
-        // Idle contexts go also with the overview closed, when no frame of it
-        // would run the sweep; their OwnedTex marks the renderers.
-        sweep(&mut data.state);
-        crate::blur::clean_dropped(&mut data.state, None);
-        // Outside any frame: publish at once when the limit allows.
-        crate::blur::sync_blur_stats(&mut data.state, true);
-        arm_next_wake(&mut data.state);
-        TimeoutAction::Drop
-    });
+    let armed = state
+        .loop_handle
+        .insert_source(Timer::from_deadline(next), |_, _, data| {
+            data.state.backdrop.wake_armed = None;
+            data.state.queue_redraw();
+            // Idle contexts go also with the overview closed, when no frame of it
+            // would run the sweep; their OwnedTex marks the renderers.
+            sweep(&mut data.state);
+            crate::blur::clean_dropped(&mut data.state, None);
+            // Outside any frame: publish at once when the limit allows.
+            crate::blur::sync_blur_stats(&mut data.state, true);
+            arm_next_wake(&mut data.state);
+            TimeoutAction::Drop
+        });
     if let Ok(token) = armed {
         state.backdrop.wake_armed = Some((next, token));
     }
@@ -659,7 +788,12 @@ pub enum Corner {
 }
 
 impl Corner {
-    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+    pub const ALL: [Corner; 4] = [
+        Corner::TopLeft,
+        Corner::TopRight,
+        Corner::BottomLeft,
+        Corner::BottomRight,
+    ];
 
     /// The centre of the corner's quarter disc in fractions of the patch: the
     /// patch corner that points into the card.
@@ -681,7 +815,33 @@ fn sig(parts: &[u64]) -> u64 {
 }
 
 fn rect_bits(r: Rectangle<i32, Physical>) -> [u64; 4] {
-    [r.loc.x as u64, r.loc.y as u64, r.size.w as u64, r.size.h as u64]
+    [
+        r.loc.x as u64,
+        r.loc.y as u64,
+        r.size.w as u64,
+        r.size.h as u64,
+    ]
+}
+
+/// Where the patch over one corner of `card` is drawn. It starts from the card's
+/// edges as drawn: rounding the patch by itself left a line of the card beside
+/// it on a fractional scale.
+pub(crate) fn corner_patch(
+    card: Rectangle<i32, Logical>,
+    radius: i32,
+    oscale: f64,
+    corner: Corner,
+) -> Rectangle<i32, Physical> {
+    let card = card.to_physical_precise_round(oscale);
+    let r = (f64::from(radius) * oscale).round() as i32;
+    let (right, bottom) = (card.loc.x + card.size.w - r, card.loc.y + card.size.h - r);
+    let at = match corner {
+        Corner::TopLeft => card.loc,
+        Corner::TopRight => (right, card.loc.y).into(),
+        Corner::BottomLeft => (card.loc.x, bottom).into(),
+        Corner::BottomRight => (right, bottom).into(),
+    };
+    Rectangle::new(at, (r, r).into())
 }
 
 impl Prepared {
@@ -714,8 +874,19 @@ impl Prepared {
         };
         let [gx, gy, gw, gh] = rect_bits(geo);
         let [c0, c1, c2] = corner_uniform.map(|v| v.to_bits() as u64);
-        let parts = [self.generation, dim.to_bits() as u64, alpha.to_bits() as u64, gx, gy, gw, gh, c0, c1, c2];
-        let (id, commit) = state.slot(&self.output, slot, sig(&parts));
+        let parts = [
+            self.generation,
+            dim.to_bits() as u64,
+            alpha.to_bits() as u64,
+            gx,
+            gy,
+            gw,
+            gh,
+            c0,
+            c1,
+            c2,
+        ];
+        let (id, commit) = state.slot(&self.output, self.slot_base + slot, sig(&parts));
         Some(BackdropElement {
             id,
             commit,
@@ -733,7 +904,14 @@ impl Prepared {
     }
 
     /// The whole backdrop for an output of logical `size` at `oscale`. Slot 0.
-    pub fn full(&self, state: &mut BackdropState, size: Size<i32, Logical>, oscale: f64, dim: f32, alpha: f32) -> Option<BackdropElement> {
+    pub fn full(
+        &self,
+        state: &mut BackdropState,
+        size: Size<i32, Logical>,
+        oscale: f64,
+        dim: f32,
+        alpha: f32,
+    ) -> Option<BackdropElement> {
         let geo = Rectangle::<i32, Logical>::from_size(size).to_physical_precise_round(oscale);
         self.element(state, 0, geo, dim, alpha, None)
     }
@@ -758,19 +936,13 @@ impl Prepared {
         if radius <= 0 || card.size.w < 2 * radius || card.size.h < 2 * radius {
             return;
         }
+        let clip = clip.to_physical_precise_round(oscale);
         for (k, corner) in Corner::ALL.into_iter().enumerate() {
-            let (x, y) = match corner {
-                Corner::TopLeft => (card.loc.x, card.loc.y),
-                Corner::TopRight => (card.loc.x + card.size.w - radius, card.loc.y),
-                Corner::BottomLeft => (card.loc.x, card.loc.y + card.size.h - radius),
-                Corner::BottomRight => (card.loc.x + card.size.w - radius, card.loc.y + card.size.h - radius),
-            };
-            let patch = Rectangle::<i32, Logical>::new((x, y).into(), (radius, radius).into());
+            let geo = corner_patch(card, radius, oscale, corner);
             // A corner cut off by the clip is not drawn: the patch would show outside it.
-            if !clip.contains_rect(patch) {
+            if !clip.contains_rect(geo) {
                 continue;
             }
-            let geo = patch.to_physical_precise_round(oscale);
             if let Some(e) = self.element(state, 1 + index * 8 + k, geo, dim, alpha, Some(corner)) {
                 out.push(e);
             }
@@ -801,7 +973,9 @@ impl Prepared {
         let clip = clip.to_physical_precise_round(oscale);
         let bands = shadow_bands(c, b, r);
         for (k, band) in bands.into_iter().enumerate() {
-            let Some(band) = band.and_then(|b| b.intersection(clip)) else { continue };
+            let Some(band) = band.and_then(|b| b.intersection(clip)) else {
+                continue;
+            };
             let card_rel = [
                 (c.loc.x - band.loc.x) as f32,
                 (c.loc.y - band.loc.y) as f32,
@@ -810,8 +984,24 @@ impl Prepared {
             ];
             let [bx, by, bw, bh] = rect_bits(band);
             let [cx, cy, cw, ch] = rect_bits(c);
-            let parts = [alpha.to_bits() as u64, r as u64, b as u64, bx, by, bw, bh, cx, cy, cw, ch];
-            let (id, commit) = state.slot(&self.output, 1 + index * 8 + 4 + k, sig(&parts));
+            let parts = [
+                alpha.to_bits() as u64,
+                r as u64,
+                b as u64,
+                bx,
+                by,
+                bw,
+                bh,
+                cx,
+                cy,
+                cw,
+                ch,
+            ];
+            let (id, commit) = state.slot(
+                &self.output,
+                self.slot_base + 1 + index * 8 + 4 + k,
+                sig(&parts),
+            );
             out.push(ShadowElement {
                 id,
                 commit,
@@ -830,9 +1020,15 @@ impl Prepared {
 /// each also covering the corner squares, and beside it between those. Only
 /// what lies within `reach + radius` of the card's edge is covered, so the
 /// inside of a card is never shaded. Pure.
-pub fn shadow_bands(card: Rectangle<i32, Physical>, reach: i32, radius: i32) -> [Option<Rectangle<i32, Physical>>; 4] {
+pub fn shadow_bands(
+    card: Rectangle<i32, Physical>,
+    reach: i32,
+    radius: i32,
+) -> [Option<Rectangle<i32, Physical>>; 4] {
     let (x, y, w, h) = (card.loc.x, card.loc.y, card.size.w, card.size.h);
-    let rect = |x: i32, y: i32, w: i32, h: i32| (w > 0 && h > 0).then(|| Rectangle::new((x, y).into(), (w, h).into()));
+    let rect = |x: i32, y: i32, w: i32, h: i32| {
+        (w > 0 && h > 0).then(|| Rectangle::new((x, y).into(), (w, h).into()))
+    };
     let side_h = h - 2 * radius;
     [
         rect(x - reach, y - reach, w + 2 * reach, reach + radius),
@@ -885,10 +1081,15 @@ fn pick_themed(entry: Option<&serde_json::Value>, theme: &str) -> Option<String>
 
 /// A `{ default, outputs }` scope for a screen and theme: the screen's entry,
 /// else the default. As imageInScope in wallpaper.js.
-fn image_in_scope(scope: Option<&serde_json::Value>, connector: &str, theme: &str) -> Option<String> {
+fn image_in_scope(
+    scope: Option<&serde_json::Value>,
+    connector: &str,
+    theme: &str,
+) -> Option<String> {
     let scope = scope?.as_object()?;
     let outputs = scope.get("outputs").and_then(|o| o.as_object());
-    pick_themed(outputs.and_then(|o| o.get(connector)), theme).or_else(|| pick_themed(scope.get("default"), theme))
+    pick_themed(outputs.and_then(|o| o.get(connector)), theme)
+        .or_else(|| pick_themed(scope.get("default"), theme))
 }
 
 impl WsWallpapers {
@@ -909,7 +1110,11 @@ impl WsWallpapers {
     pub fn key(&self, ws: usize, connector: &str, dark: bool) -> String {
         // How the picture is laid on the screen is part of what it shows: a
         // copy taken in `cover` is not the picture in `tile`.
-        format!("{}|mode:{}", self.source_key(ws, connector, dark), self.mode())
+        format!(
+            "{}|mode:{}",
+            self.source_key(ws, connector, dark),
+            self.mode()
+        )
     }
 
     /// The scaling mode, as normalizeMode in wallpaper.js reads it.
@@ -927,7 +1132,9 @@ impl WsWallpapers {
     fn source_key(&self, ws: usize, connector: &str, dark: bool) -> String {
         let theme = self.theme(dark);
         let wss = self.wp.get("workspaces").and_then(|w| w.as_object());
-        if let Some(path) = image_in_scope(wss.and_then(|w| w.get(&ws.to_string())), connector, theme) {
+        if let Some(path) =
+            image_in_scope(wss.and_then(|w| w.get(&ws.to_string())), connector, theme)
+        {
             return format!("ws:{path}");
         }
         let source = match self.wp.get("source").and_then(|s| s.as_str()) {
@@ -939,7 +1146,9 @@ impl WsWallpapers {
                         .wp
                         .get("outputs")
                         .and_then(|o| o.as_object())
-                        .is_some_and(|o| o.values().any(|v| pick_themed(Some(v), "light").is_some()));
+                        .is_some_and(|o| {
+                            o.values().any(|v| pick_themed(Some(v), "light").is_some())
+                        });
                 if any_image {
                     "image"
                 } else {
@@ -949,11 +1158,20 @@ impl WsWallpapers {
         };
         if source == "folder" {
             let folder = self.wp.get("folder");
-            let dir = folder.and_then(|f| f.get(theme)).and_then(|d| d.as_str()).unwrap_or("");
-            let rotation = folder.and_then(|f| f.get("rotation")).and_then(|r| r.as_str()).unwrap_or("");
+            let dir = folder
+                .and_then(|f| f.get(theme))
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
+            let rotation = folder
+                .and_then(|f| f.get("rotation"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("");
             return format!("folder:{theme}:{dir}:{rotation}");
         }
-        format!("img:{}", image_in_scope(Some(&self.wp), connector, theme).unwrap_or_default())
+        format!(
+            "img:{}",
+            image_in_scope(Some(&self.wp), connector, theme).unwrap_or_default()
+        )
     }
 
     pub fn any(&self) -> bool {
@@ -969,11 +1187,19 @@ impl WsWallpapers {
 /// Read the `wallpaper` config. A workspace override counts when its key is a
 /// workspace index and its value not null; at most 64 are looked at.
 pub fn parse_ws_wallpapers(doc: &serde_json::Value) -> WsWallpapers {
-    let wp = doc.get("wallpaper").filter(|w| w.is_object()).cloned().unwrap_or(serde_json::Value::Null);
+    let wp = doc
+        .get("wallpaper")
+        .filter(|w| w.is_object())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let any = wp
         .get("workspaces")
         .and_then(|w| w.as_object())
-        .is_some_and(|m| m.iter().take(64).any(|(k, v)| k.parse::<usize>().is_ok() && !v.is_null()));
+        .is_some_and(|m| {
+            m.iter()
+                .take(64)
+                .any(|(k, v)| k.parse::<usize>().is_ok() && !v.is_null())
+        });
     WsWallpapers { wp, any }
 }
 
@@ -982,7 +1208,9 @@ pub fn ws_wallpapers() -> Arc<WsWallpapers> {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<crate::cfgwatch::Cached<Arc<WsWallpapers>>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    crate::cfgwatch::cached(&mut guard, |doc| Arc::new(doc.map(parse_ws_wallpapers).unwrap_or_default()))
+    crate::cfgwatch::cached(&mut guard, |doc| {
+        Arc::new(doc.map(parse_ws_wallpapers).unwrap_or_default())
+    })
 }
 
 /// A workspace's wallpaper, copied while it was current.
@@ -1034,7 +1262,10 @@ impl<E: Element> Element for Scaled<'_, E> {
         let r = self.0.geometry(scale);
         let f = |v: i32| (v as f64 * self.1).round() as i32;
         let (x0, y0) = (f(r.loc.x), f(r.loc.y));
-        let (x1, y1) = (f(r.loc.x.saturating_add(r.size.w)), f(r.loc.y.saturating_add(r.size.h)));
+        let (x1, y1) = (
+            f(r.loc.x.saturating_add(r.size.w)),
+            f(r.loc.y.saturating_add(r.size.h)),
+        );
         Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
     }
 
@@ -1086,7 +1317,9 @@ fn render_snapshot<E: RenderElement<GlesRenderer>>(
         .render_output(renderer, &mut target, 0, &scaled, [0.0, 0.0, 0.0, 1.0])
         .map_err(|e| match e {
             smithay::backend::renderer::damage::Error::Rendering(e) => e,
-            smithay::backend::renderer::damage::Error::OutputNoMode(_) => GlesError::FramebufferBindingError,
+            smithay::backend::renderer::damage::Error::OutputNoMode(_) => {
+                GlesError::FramebufferBindingError
+            }
         })?;
     drop(target);
     Ok(tex)
@@ -1115,10 +1348,19 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         sweep(state);
     }
     // Nothing held for this screen and nothing to copy: no work on this frame.
-    if !cfg.any() && !state.backdrop.outputs.contains_key(&okey) {
+    if !cfg.any()
+        && !state.backdrop.outputs.contains_key(&okey)
+        && !state.backdrop.grid.contains_key(&okey)
+    {
         return;
     }
-    let Some(full) = output_full(output) else { return };
+    // Without copies to take, only a wallpaper that went away matters.
+    if !cfg.any() && crate::overview::wallpaper_shown(output) {
+        return;
+    }
+    let Some(full) = output_full(output) else {
+        return;
+    };
     let scale = output.current_scale().fractional_scale();
     let mut wallpaper = Vec::new();
     crate::overview::wallpaper_elements(renderer, output, 1.0, scale, &mut wallpaper);
@@ -1127,6 +1369,7 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         // with the overview closed: what was made from it goes, the blurred
         // backdrop and this screen's copies, and the sweep runs.
         state.backdrop.outputs.remove(&okey);
+        state.backdrop.grid.remove(&okey);
         state.backdrop.snaps.retain(|(k, _, _), _| *k != okey);
         state.backdrop.watch.remove(&okey);
         sweep(state);
@@ -1144,14 +1387,20 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     {
         let connector = output.name();
         let dark = state.overview.dark;
-        let keys: Vec<String> = (0..state.workspaces.len()).map(|i| cfg.key(i, &connector, dark)).collect();
+        let keys: Vec<String> = (0..state.workspaces.len())
+            .map(|i| cfg.key(i, &connector, dark))
+            .collect();
         // Only this screen's copies are judged here: the keys are this screen's
         // pictures, and another screen's copies (another wallpaper) are its own
         // frame's business. This screen's copies of another size (a mode or
         // rotation change) would stretch: they go too, and are taken again.
-        let dropped = purge_copies(&mut state.backdrop.snaps, &name, &keys, dark, |k, snap: &Snap| {
-            *k == okey && snap.full != full
-        });
+        let dropped = purge_copies(
+            &mut state.backdrop.snaps,
+            &name,
+            &keys,
+            dark,
+            |k, snap: &Snap| *k == okey && snap.full != full,
+        );
         if dropped {
             // What was dropped may be the picture showing now: take it again
             // once it is steady.
@@ -1163,14 +1412,18 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         }
     }
     let active = state.active_workspace;
-    let watch = state.backdrop.watch.entry(okey.clone()).or_insert_with(|| SnapWatch {
-        seen: Vec::new(),
-        changed_at: now,
-        active,
-        switched_at: now,
-        waiting: false,
-        kept: false,
-    });
+    let watch = state
+        .backdrop
+        .watch
+        .entry(okey.clone())
+        .or_insert_with(|| SnapWatch {
+            seen: Vec::new(),
+            changed_at: now,
+            active,
+            switched_at: now,
+            waiting: false,
+            kept: false,
+        });
     if watch.active != active {
         watch.active = active;
         watch.switched_at = now;
@@ -1178,19 +1431,30 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
         watch.kept = false;
     }
     if !same_wallpaper(&watch.seen, &wallpaper) {
-        watch.seen = wallpaper.iter().map(|e| (e.id().clone(), e.current_commit())).collect();
+        watch.seen = wallpaper
+            .iter()
+            .map(|e| (e.id().clone(), e.current_commit()))
+            .collect();
         watch.changed_at = now;
         watch.waiting = false;
         watch.kept = false;
     }
     // Kept means a copy of the picture showing now exists for this renderer; the
     // purge above may have dropped it.
-    let showing_key = (okey.clone(), cfg.key(active, &output.name(), state.overview.dark), state.overview.dark);
+    let showing_key = (
+        okey.clone(),
+        cfg.key(active, &output.name(), state.overview.dark),
+        state.overview.dark,
+    );
     if watch.kept && state.backdrop.snaps.contains_key(&showing_key) {
         return;
     }
     watch.kept = false;
-    let due = if watch.waiting { watch.switched_at + SNAPSHOT_SWITCH_WAIT } else { watch.changed_at + SNAPSHOT_SETTLE };
+    let due = if watch.waiting {
+        watch.switched_at + SNAPSHOT_SWITCH_WAIT
+    } else {
+        watch.changed_at + SNAPSHOT_SETTLE
+    };
     if now < due {
         wake_in(state, &name, Wake::Copy, due - now);
         return;
@@ -1226,7 +1490,6 @@ pub fn snapshot_tick(state: &mut TheCore, renderer: &mut GlesRenderer, output: &
     }
 }
 
-
 /// Drop `output`'s copies whose picture key is not one of `keys` (no workspace
 /// shows it on that screen any more), of the other theme, or that `stale`
 /// rejects; other screens' copies stay. Returns whether anything went. Pure.
@@ -1238,19 +1501,27 @@ fn purge_copies<T>(
     stale: impl Fn(&OutKey, &T) -> bool,
 ) -> bool {
     let before = snaps.len();
-    snaps.retain(|(k, key, d), snap| k.0 != output || (*d == dark && keys.contains(key) && !stale(k, snap)));
+    snaps.retain(|(k, key, d), snap| {
+        k.0 != output || (*d == dark && keys.contains(key) && !stale(k, snap))
+    });
     snaps.len() != before
 }
 
 /// Keep at most `cap` copies for `key` (one output and context), dropping the
 /// least recently shown. Generic over the copy so the rule can be tested. Pure.
-fn cap_copies<T: HasUsed>(snaps: &mut HashMap<(OutKey, String, bool), T>, key: &OutKey, cap: usize) {
+fn cap_copies<T: HasUsed>(
+    snaps: &mut HashMap<(OutKey, String, bool), T>,
+    key: &OutKey,
+    cap: usize,
+) {
     loop {
         let mine = snaps.iter().filter(|((k, _, _), _)| k == key);
         if mine.clone().count() <= cap {
             break;
         }
-        let Some(oldest) = mine.min_by_key(|(_, s)| s.used()).map(|(k, _)| k.clone()) else { break };
+        let Some(oldest) = mine.min_by_key(|(_, s)| s.used()).map(|(k, _)| k.clone()) else {
+            break;
+        };
         snaps.remove(&oldest);
     }
 }
@@ -1277,11 +1548,15 @@ pub enum CardPicture {
 }
 
 /// The wallpaper of workspace `ws`'s card at `card` (logical, output-local).
+/// A collapsing card can share its old workspace index with a surviving card.
+/// Each needs a distinct slot for damage tracking.
+#[allow(clippy::too_many_arguments)]
 pub fn card_picture(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
     output: &Output,
     ws: usize,
+    slot: usize,
     card: Rectangle<i32, Logical>,
     visible: Rectangle<i32, Logical>,
     oscale: f64,
@@ -1293,8 +1568,14 @@ pub fn card_picture(
     }
     let name = crate::blur::output_key(output);
     let context = renderer.context_id();
-    state.backdrop.touch(&(name.clone(), context.clone()), Instant::now());
-    let key = ((name.clone(), context.clone()), cfg.key(ws, &connector, state.overview.dark), state.overview.dark);
+    state
+        .backdrop
+        .touch(&(name.clone(), context.clone()), Instant::now());
+    let key = (
+        (name.clone(), context.clone()),
+        cfg.key(ws, &connector, state.overview.dark),
+        state.overview.dark,
+    );
     let full = output_full(output);
     let Some(snap) = state
         .backdrop
@@ -1309,19 +1590,51 @@ pub fn card_picture(
     let (tex, generation) = (snap.tex.0.clone(), snap.generation);
     // The part of the copy the visible part of the card shows.
     let ts = tex.size();
-    let (kx, ky) = (ts.w as f64 / card.size.w.max(1) as f64, ts.h as f64 / card.size.h.max(1) as f64);
+    let (kx, ky) = (
+        ts.w as f64 / card.size.w.max(1) as f64,
+        ts.h as f64 / card.size.h.max(1) as f64,
+    );
     let src = Rectangle::<f64, BufferCoords>::new(
-        (f64::from(visible.loc.x - card.loc.x) * kx, f64::from(visible.loc.y - card.loc.y) * ky).into(),
-        (f64::from(visible.size.w) * kx, f64::from(visible.size.h) * ky).into(),
+        (
+            f64::from(visible.loc.x - card.loc.x) * kx,
+            f64::from(visible.loc.y - card.loc.y) * ky,
+        )
+            .into(),
+        (
+            f64::from(visible.size.w) * kx,
+            f64::from(visible.size.h) * ky,
+        )
+            .into(),
     );
     let [gx, gy, gw, gh] = rect_bits(geo);
-    let src_bits = [src.loc.x.to_bits(), src.loc.y.to_bits(), src.size.w.to_bits(), src.size.h.to_bits()];
+    let src_bits = [
+        src.loc.x.to_bits(),
+        src.loc.y.to_bits(),
+        src.size.w.to_bits(),
+        src.size.h.to_bits(),
+    ];
     let (id, commit) = state.backdrop.slot(
         &(name, context),
-        SNAPSHOT_SLOT_BASE + ws,
-        sig(&[generation, gx, gy, gw, gh, src_bits[0], src_bits[1], src_bits[2], src_bits[3]]),
+        SNAPSHOT_SLOT_BASE + slot,
+        sig(&[
+            generation,
+            gx,
+            gy,
+            gw,
+            gh,
+            src_bits[0],
+            src_bits[1],
+            src_bits[2],
+            src_bits[3],
+        ]),
     );
-    CardPicture::Copy(SnapshotElement { id, commit, geo, src, tex })
+    CardPicture::Copy(SnapshotElement {
+        id,
+        commit,
+        geo,
+        src,
+        tex,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,7 +1667,11 @@ impl Element for SnapshotElement {
         self.geo
     }
 
-    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         if commit == Some(self.commit) {
             DamageSet::default()
         } else {
@@ -1380,7 +1697,17 @@ impl RenderElement<GlesRenderer> for SnapshotElement {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        frame.render_texture_from_to(&self.tex, src, dst, damage, opaque_regions, Transform::Normal, 1.0, None, &[])
+        frame.render_texture_from_to(
+            &self.tex,
+            src,
+            dst,
+            damage,
+            opaque_regions,
+            Transform::Normal,
+            1.0,
+            None,
+            &[],
+        )
     }
 }
 
@@ -1417,7 +1744,11 @@ impl Element for BackdropElement {
         self.geo
     }
 
-    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         if commit == Some(self.commit) {
             DamageSet::default()
         } else {
@@ -1509,7 +1840,11 @@ impl Element for ShadowElement {
         self.geo
     }
 
-    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
         if commit == Some(self.commit) {
             DamageSet::default()
         } else {
@@ -1535,7 +1870,8 @@ impl RenderElement<GlesRenderer> for ShadowElement {
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), GlesError> {
-        let size = Size::<i32, BufferCoords>::from((self.geo.size.w.max(1), self.geo.size.h.max(1)));
+        let size =
+            Size::<i32, BufferCoords>::from((self.geo.size.w.max(1), self.geo.size.h.max(1)));
         frame.render_pixel_shader_to(
             &self.program,
             Rectangle::from_size((size.w as f64, size.h as f64).into()),
@@ -1544,7 +1880,10 @@ impl RenderElement<GlesRenderer> for ShadowElement {
             Some(damage),
             self.alpha,
             &[
-                Uniform::new("card", (self.card[0], self.card[1], self.card[2], self.card[3])),
+                Uniform::new(
+                    "card",
+                    (self.card[0], self.card[1], self.card[2], self.card[3]),
+                ),
                 Uniform::new("radius", self.radius),
                 Uniform::new("reach", self.reach),
                 Uniform::new("strength", SHADOW_ALPHA),
@@ -1561,6 +1900,44 @@ mod tests {
         Rectangle::new((x, y).into(), (w, h).into())
     }
 
+    /// No pixel of the card shows past its corner patches on any scale.
+    #[test]
+    fn corner_patches_meet_the_drawn_edges() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for x in 270..290 {
+                for w in 1360..1370 {
+                    let card = Rectangle::new((x, 205).into(), (w, 769).into());
+                    let drawn: Rectangle<i32, Physical> = card.to_physical_precise_round(scale);
+                    let patch = corner_patch(card, 21, scale, Corner::BottomRight);
+                    assert_eq!(patch.loc.x + patch.size.w, drawn.loc.x + drawn.size.w);
+                    assert_eq!(patch.loc.y + patch.size.h, drawn.loc.y + drawn.size.h);
+                    let patch = corner_patch(card, 21, scale, Corner::TopLeft);
+                    assert_eq!(patch.loc, drawn.loc);
+                }
+            }
+        }
+    }
+
+    /// The app grid's backdrop always blurs further than the overview's, up to
+    /// the strongest setting, and reads as frosted even at the weakest.
+    #[test]
+    fn the_app_grid_blurs_further_than_the_overview() {
+        let reach = |s: u8| {
+            let (n, o) = crate::blur::strength_params(s);
+            crate::blur::reach_px(n, o)
+        };
+        for base in 1..=10u8 {
+            let grid = grid_strength(base);
+            assert!((7..=10).contains(&grid), "{base} gives {grid}");
+            if base < 10 {
+                assert!(reach(grid) > reach(base), "{base} gives {grid}");
+            }
+        }
+        assert_eq!(grid_strength(3), 7);
+        assert_eq!(grid_strength(0), 7);
+        assert_eq!(grid_strength(u8::MAX), 10);
+    }
+
     /// The bands cover the ring around a card out to the shadow's reach, and
     /// never reach further into the card than its corner radius.
     #[test]
@@ -1570,8 +1947,18 @@ mod tests {
         let bands: Vec<_> = bands.into_iter().flatten().collect();
         assert_eq!(bands.len(), 4);
         // Every point of the ring just outside the card is in some band.
-        for (px, py) in [(90, 150), (505, 150), (300, 90), (300, 305), (90, 90), (510, 310)] {
-            assert!(bands.iter().any(|b| b.contains((px, py))), "({px},{py}) not shaded");
+        for (px, py) in [
+            (90, 150),
+            (505, 150),
+            (300, 90),
+            (300, 305),
+            (90, 90),
+            (510, 310),
+        ] {
+            assert!(
+                bands.iter().any(|b| b.contains((px, py))),
+                "({px},{py}) not shaded"
+            );
         }
         // The middle of the card is in none.
         assert!(!bands.iter().any(|b| b.contains((300, 200))));
@@ -1588,8 +1975,15 @@ mod tests {
             .ok()?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(node).ok()?;
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+            })?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node)
+            .ok()?;
         let gbm = GbmDevice::new(file).ok()?;
         // SAFETY: this test owns the device; nothing else drives it.
         let display = unsafe { EGLDisplay::new(gbm) }.ok()?;
@@ -1599,18 +1993,36 @@ mod tests {
 
     /// Draw `elements` into a fresh 64x64 texture cleared to transparent and
     /// read it back, row 0 first.
-    fn draw<E: RenderElement<GlesRenderer>>(renderer: &mut GlesRenderer, elements: &[E]) -> Vec<[u8; 4]> {
+    fn draw<E: RenderElement<GlesRenderer>>(
+        renderer: &mut GlesRenderer,
+        elements: &[E],
+    ) -> Vec<[u8; 4]> {
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::damage::OutputDamageTracker;
         use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
-        let mut out: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (64, 64).into()).unwrap();
+        let mut out: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (64, 64).into())
+            .unwrap();
         {
             let mut target = renderer.bind(&mut out).unwrap();
             let mut tracker = OutputDamageTracker::new((64, 64), 1.0, Transform::Normal);
-            tracker.render_output(renderer, &mut target, 0, elements, [0.0, 0.0, 0.0, 0.0]).unwrap();
+            tracker
+                .render_output(renderer, &mut target, 0, elements, [0.0, 0.0, 0.0, 0.0])
+                .unwrap();
         }
-        let mapping = renderer.copy_texture(&out, Rectangle::from_size((64, 64).into()), Fourcc::Abgr8888).unwrap();
-        renderer.map_texture(&mapping).unwrap().chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        let mapping = renderer
+            .copy_texture(
+                &out,
+                Rectangle::from_size((64, 64).into()),
+                Fourcc::Abgr8888,
+            )
+            .unwrap();
+        renderer
+            .map_texture(&mapping)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect()
     }
 
     /// The backdrop on a real GPU: the shaders compile, the dim darkens, a corner
@@ -1627,20 +2039,34 @@ mod tests {
             eprintln!("software GL; the backdrop would be flat, skipping");
             return;
         }
-        let red = SolidColorRenderElement::new(Id::new(), r(0, 0, 64, 64), CommitCounter::default(), [1.0, 0.0, 0.0, 1.0], Kind::Unspecified);
-        let (tex, full, _, offset) = crate::blur::blur_once(&mut renderer, &[red], 1.0, (64, 64), 1).expect("the wallpaper blurs");
+        let red = SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 0, 64, 64),
+            CommitCounter::default(),
+            [1.0, 0.0, 0.0, 1.0],
+            Kind::Unspecified,
+        );
+        let (tex, full, _, offset) =
+            crate::blur::blur_once(&mut renderer, &[red], 1.0, (64, 64), 1)
+                .expect("the wallpaper blurs");
         let prepared = Prepared {
             output: ("T".into(), renderer.context_id()),
             blurred: Blurred { tex, full, offset },
             programs: programs(&mut renderer).expect("the backdrop shaders compile"),
             generation: 1,
+            slot_base: 0,
         };
         let mut state = BackdropState::default();
 
-        let full_el = prepared.full(&mut state, (64, 64).into(), 1.0, 0.5, 1.0).unwrap();
+        let full_el = prepared
+            .full(&mut state, (64, 64).into(), 1.0, 0.5, 1.0)
+            .unwrap();
         let px = draw(&mut renderer, &[full_el]);
         let mid = px[32 * 64 + 32];
-        assert!((110..=145).contains(&mid[0]) && mid[1] < 10 && mid[3] == 255, "dimmed red: {mid:?}");
+        assert!(
+            (110..=145).contains(&mid[0]) && mid[1] < 10 && mid[3] == 255,
+            "dimmed red: {mid:?}"
+        );
 
         let card = Rectangle::<i32, Logical>::new((16, 16).into(), (32, 32).into());
         let mut patches = Vec::new();
@@ -1659,7 +2085,17 @@ mod tests {
         // corners are rounded and the two off screen are not drawn.
         let upper = Rectangle::<i32, Logical>::new((16, -20).into(), (32, 40).into());
         patches.clear();
-        prepared.corners(&mut state, 1, upper, screen, 12, 1.0, 1.0, 1.0, &mut patches);
+        prepared.corners(
+            &mut state,
+            1,
+            upper,
+            screen,
+            12,
+            1.0,
+            1.0,
+            1.0,
+            &mut patches,
+        );
         assert_eq!(patches.len(), 2, "the on-screen corners only");
         let px = draw(&mut renderer, &patches);
         let at = |x: usize, y: usize| px[y * 64 + x];
@@ -1673,7 +2109,10 @@ mod tests {
         let at = |x: usize, y: usize| px[y * 64 + x];
         let near = at(15, 32)[3];
         let far = at(2, 32)[3];
-        assert!(near > far && near > 20, "the shadow fades out: {near} then {far}");
+        assert!(
+            near > far && near > 20,
+            "the shadow fades out: {near} then {far}"
+        );
         assert_eq!(at(32, 32)[3], 0, "no shadow on the card");
         assert_eq!(at(20, 32)[3], 0, "nor just inside its edge");
     }
@@ -1687,17 +2126,39 @@ mod tests {
             eprintln!("no GPU render node; skipping the GL copy test");
             return;
         };
-        let red = SolidColorRenderElement::new(Id::new(), r(0, 0, 64, 32), CommitCounter::default(), [1.0, 0.0, 0.0, 1.0], Kind::Unspecified);
-        let blue = SolidColorRenderElement::new(Id::new(), r(0, 32, 64, 32), CommitCounter::default(), [0.0, 0.0, 1.0, 1.0], Kind::Unspecified);
-        let tex = render_snapshot(&mut renderer, &[red, blue], (64, 64), 1.0).expect("the copy renders");
+        let red = SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 0, 64, 32),
+            CommitCounter::default(),
+            [1.0, 0.0, 0.0, 1.0],
+            Kind::Unspecified,
+        );
+        let blue = SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 32, 64, 32),
+            CommitCounter::default(),
+            [0.0, 0.0, 1.0, 1.0],
+            Kind::Unspecified,
+        );
+        let tex =
+            render_snapshot(&mut renderer, &[red, blue], (64, 64), 1.0).expect("the copy renders");
         assert_eq!(tex.size(), (64, 64).into(), "under the cap, full size");
         let src = Rectangle::from_size((64.0, 64.0).into());
-        let el = SnapshotElement { id: Id::new(), commit: CommitCounter::default(), geo: r(0, 0, 64, 64), src, tex };
+        let el = SnapshotElement {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            geo: r(0, 0, 64, 64),
+            src,
+            tex,
+        };
         let px = draw(&mut renderer, &[el]);
         let top = px[4 * 64 + 32];
         let bottom = px[60 * 64 + 32];
         assert!(top[0] > 200 && top[2] < 50, "top stays red: {top:?}");
-        assert!(bottom[2] > 200 && bottom[0] < 50, "bottom stays blue: {bottom:?}");
+        assert!(
+            bottom[2] > 200 && bottom[0] < 50,
+            "bottom stays blue: {bottom:?}"
+        );
     }
 
     #[test]
@@ -1720,12 +2181,19 @@ mod tests {
         let w = parse_ws_wallpapers(&doc);
         assert!(w.any());
         let key = |ws| w.key(ws, "DP-1", true);
-        assert_eq!(key(0), "img:/g.png|mode:cover", "no override shows the global wallpaper");
+        assert_eq!(
+            key(0),
+            "img:/g.png|mode:cover",
+            "no override shows the global wallpaper"
+        );
         assert_eq!(key(1), "ws:/a.png|mode:cover");
         assert_eq!(key(1), key(2), "the same override is the same picture");
         assert_eq!(key(3), key(0), "null is no override");
         assert!(!parse_ws_wallpapers(&serde_json::json!({})).any());
-        assert!(!parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "workspaces": [1, 2] } })).any());
+        assert!(!parse_ws_wallpapers(
+            &serde_json::json!({ "wallpaper": { "workspaces": [1, 2] } })
+        )
+        .any());
     }
 
     /// The picture is resolved per screen and theme, as the-wallpaper does: an
@@ -1737,7 +2205,10 @@ mod tests {
             "default": { "light": "/day.png", "dark": "/night.png" },
             "workspaces": { "1": { "outputs": { "HDMI-A-1": "/side.png" } } }
         } }));
-        assert!(w.same_picture(0, 1, "DP-1", true), "an override for another screen changes nothing here");
+        assert!(
+            w.same_picture(0, 1, "DP-1", true),
+            "an override for another screen changes nothing here"
+        );
         assert!(!w.same_picture(0, 1, "HDMI-A-1", true));
         assert_eq!(w.key(0, "DP-1", true), "img:/night.png|mode:cover");
         assert_eq!(w.key(0, "DP-1", false), "img:/day.png|mode:cover");
@@ -1750,8 +2221,12 @@ mod tests {
             "theme": "light", "mode": "tiled", "default": { "light": "/day.png", "dark": "/night.png" } } }));
         assert_eq!(tiled.key(0, "DP-1", true), "img:/day.png|mode:tile");
         // No image configured: the folder source.
-        let folder = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": { "folder": { "dark": "/walls" } } }));
-        assert!(folder.key(0, "DP-1", true).starts_with("folder:dark:/walls"));
+        let folder = parse_ws_wallpapers(
+            &serde_json::json!({ "wallpaper": { "folder": { "dark": "/walls" } } }),
+        );
+        assert!(folder
+            .key(0, "DP-1", true)
+            .starts_with("folder:dark:/walls"));
     }
 
     #[test]
@@ -1778,6 +2253,9 @@ mod tests {
     /// leak shows the most.
     #[test]
     fn the_gl_reblur_and_copies_do_not_grow() {
+        let _rss = crate::RSS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use smithay::backend::renderer::element::solid::SolidColorRenderElement;
         let Some(mut renderer) = headless_renderer() else {
             eprintln!("no GPU render node; skipping the GL churn test");
@@ -1786,14 +2264,30 @@ mod tests {
         let rss_kib = || {
             std::fs::read_to_string("/proc/self/status")
                 .ok()
-                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(str::to_string))
-                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<i64>().ok()))
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .map(str::to_string)
+                })
+                .and_then(|l| {
+                    l.split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<i64>().ok())
+                })
                 .unwrap_or(0)
         };
-        let scene = [SolidColorRenderElement::new(Id::new(), r(0, 0, 1024, 768), CommitCounter::default(), [0.3, 0.5, 0.7, 1.0], Kind::Unspecified)];
+        let scene = [SolidColorRenderElement::new(
+            Id::new(),
+            r(0, 0, 1024, 768),
+            CommitCounter::default(),
+            [0.3, 0.5, 0.7, 1.0],
+            Kind::Unspecified,
+        )];
         let mut kept = None;
         let mut round = |renderer: &mut GlesRenderer, strength: u8| {
-            let (tex, _, _, _) = crate::blur::blur_once(renderer, &scene, 1.0, (1024, 768), strength).expect("blurs");
+            let (tex, _, _, _) =
+                crate::blur::blur_once(renderer, &scene, 1.0, (1024, 768), strength)
+                    .expect("blurs");
             let copy = render_snapshot(renderer, &scene, (1024, 768), 1.0).expect("copies");
             // What the cache does: the new picture replaces the old one.
             kept = Some((tex, copy));
@@ -1810,7 +2304,10 @@ mod tests {
         let grown = rss_kib() - before;
         eprintln!("GL churn: {grown} KiB after 200 rounds");
         assert!(kept.is_some());
-        assert!(grown < 16 * 1024, "200 re-blurs grew the process by {grown} KiB");
+        assert!(
+            grown < 16 * 1024,
+            "200 re-blurs grew the process by {grown} KiB"
+        );
     }
 
     /// A retry seconds away survives any number of short wake-ups for other
@@ -1825,13 +2322,28 @@ mod tests {
             let now = t0 + Duration::from_millis(i);
             // Every render asks for the same copy deadline again.
             w.want("DP-1", Wake::Copy, t0 + Duration::from_millis(400), now);
-            w.want(&format!("OUT-{}", i % 3), Wake::Reblur, now + Duration::from_millis(20), now);
+            w.want(
+                &format!("OUT-{}", i % 3),
+                Wake::Reblur,
+                now + Duration::from_millis(20),
+                now,
+            );
         }
-        assert!(w.len() <= 5, "one deadline per screen and purpose: {}", w.len());
+        assert!(
+            w.len() <= 5,
+            "one deadline per screen and purpose: {}",
+            w.len()
+        );
         let first = w.next(t0).expect("a short wake-up is pending");
-        assert!(first < t0 + Duration::from_secs(1), "the earliest comes first");
+        assert!(
+            first < t0 + Duration::from_secs(1),
+            "the earliest comes first"
+        );
         // Past the short ones, the retry is still there.
-        assert_eq!(w.next(t0 + Duration::from_secs(1)), Some(t0 + Duration::from_secs(5)));
+        assert_eq!(
+            w.next(t0 + Duration::from_secs(1)),
+            Some(t0 + Duration::from_secs(5))
+        );
         assert_eq!(w.len(), 1);
         assert_eq!(w.next(t0 + Duration::from_secs(6)), None);
         assert!(w.is_empty());
@@ -1854,11 +2366,24 @@ mod tests {
         // closed): its newest stays, the next overview reuses it.
         seen.insert(key("HDMI-A-1/2", 0), now - Duration::from_secs(500));
         let kept = retained_keys(&seen, now);
-        assert!(kept.contains(&key("DP-1/1", 0)) && kept.contains(&key("DP-1/1", 1)) && kept.contains(&key("DP-1/1", 2)));
-        assert!(!kept.contains(&key("DP-1/1", 3)), "the context that stopped drawing goes");
-        assert!(kept.contains(&key("HDMI-A-1/2", 0)), "an output's newest context is never retired");
+        assert!(
+            kept.contains(&key("DP-1/1", 0))
+                && kept.contains(&key("DP-1/1", 1))
+                && kept.contains(&key("DP-1/1", 2))
+        );
+        assert!(
+            !kept.contains(&key("DP-1/1", 3)),
+            "the context that stopped drawing goes"
+        );
+        assert!(
+            kept.contains(&key("HDMI-A-1/2", 0)),
+            "an output's newest context is never retired"
+        );
         // The next idle deadline is the oldest non-newest context's.
-        assert_eq!(next_idle(&seen), Some(now - Duration::from_secs(60) + CONTEXT_IDLE));
+        assert_eq!(
+            next_idle(&seen),
+            Some(now - Duration::from_secs(60) + CONTEXT_IDLE)
+        );
     }
 
     /// Cache rule: renderers churning faster than CONTEXT_IDLE still leave at
@@ -1898,16 +2423,24 @@ mod tests {
         for k in [&live_key, &retired, &gone] {
             st.slot(k, 1, 1);
         }
-        st.wakeups.want("DP-2/3", Wake::Copy, now + Duration::from_secs(1), now);
-        st.wakeups.want(ALL_OUTPUTS, Wake::Idle, now + Duration::from_secs(1), now);
+        st.wakeups
+            .want("DP-2/3", Wake::Copy, now + Duration::from_secs(1), now);
+        st.wakeups
+            .want(ALL_OUTPUTS, Wake::Idle, now + Duration::from_secs(1), now);
         st.redrew.push("DP-2/3".into());
         let next = st.sweep(&["DP-1/1".to_string()], now);
         assert!(st.slots.contains_key(&live_key));
-        assert!(!st.slots.contains_key(&retired), "a retired context's slots go");
+        assert!(
+            !st.slots.contains_key(&retired),
+            "a retired context's slots go"
+        );
         assert!(!st.slots.contains_key(&gone), "a gone output's slots go");
         assert_eq!(st.seen.len(), 1);
         assert!(st.wakeups.due.keys().all(|(o, _)| o != "DP-2/3"));
-        assert!(st.wakeups.due.contains_key(&(ALL_OUTPUTS.to_string(), Wake::Idle)));
+        assert!(st
+            .wakeups
+            .due
+            .contains_key(&(ALL_OUTPUTS.to_string(), Wake::Idle)));
         assert!(st.redrew.is_empty());
         assert_eq!(next, None, "one context left: nothing to go idle");
     }
@@ -1928,14 +2461,27 @@ mod tests {
         let kb: OutKey = ("DP-1/1".into(), b);
         let mut snaps: HashMap<(OutKey, String, bool), T> = HashMap::new();
         for i in 0..20u64 {
-            snaps.insert((ka.clone(), format!("ws:{i}"), true), T(t0 + Duration::from_secs(i)));
-            snaps.insert((kb.clone(), format!("ws:{i}"), true), T(t0 + Duration::from_secs(i)));
+            snaps.insert(
+                (ka.clone(), format!("ws:{i}"), true),
+                T(t0 + Duration::from_secs(i)),
+            );
+            snaps.insert(
+                (kb.clone(), format!("ws:{i}"), true),
+                T(t0 + Duration::from_secs(i)),
+            );
         }
         cap_copies(&mut snaps, &ka, 16);
         cap_copies(&mut snaps, &kb, 16);
         assert_eq!(snaps.keys().filter(|(k, _, _)| *k == ka).count(), 16);
-        assert_eq!(snaps.keys().filter(|(k, _, _)| *k == kb).count(), 16, "the other context keeps its own set");
-        assert!(!snaps.contains_key(&(ka.clone(), "ws:0".into(), true)), "the least recently shown went");
+        assert_eq!(
+            snaps.keys().filter(|(k, _, _)| *k == kb).count(),
+            16,
+            "the other context keeps its own set"
+        );
+        assert!(
+            !snaps.contains_key(&(ka.clone(), "ws:0".into(), true)),
+            "the least recently shown went"
+        );
         assert!(snaps.contains_key(&(ka, "ws:19".into(), true)));
     }
 
@@ -1952,12 +2498,30 @@ mod tests {
         let never = |_: &OutKey, _: &u8| false;
         for _ in 0..10 {
             // Each screen's frame, with its own keys.
-            assert!(!purge_copies(&mut snaps, "DP-1/1", &["ws:/left.png".into()], true, never));
-            assert!(!purge_copies(&mut snaps, "HDMI-A-1/2", &["ws:/right.png".into()], true, never));
+            assert!(!purge_copies(
+                &mut snaps,
+                "DP-1/1",
+                &["ws:/left.png".into()],
+                true,
+                never
+            ));
+            assert!(!purge_copies(
+                &mut snaps,
+                "HDMI-A-1/2",
+                &["ws:/right.png".into()],
+                true,
+                never
+            ));
         }
         assert_eq!(snaps.len(), 2, "both screens keep their copies");
         // A picture no workspace shows on that screen any more goes, there only.
-        assert!(purge_copies(&mut snaps, "DP-1/1", &["ws:/other.png".into()], true, never));
+        assert!(purge_copies(
+            &mut snaps,
+            "DP-1/1",
+            &["ws:/other.png".into()],
+            true,
+            never
+        ));
         assert_eq!(snaps.len(), 1);
         assert!(snaps.contains_key(&(right, "ws:/right.png".into(), true)));
     }
@@ -1971,8 +2535,16 @@ mod tests {
             "default": "/a.png", "workspaces": { "1": { "default": "/b.png" } } } }));
         let two = parse_ws_wallpapers(&serde_json::json!({ "wallpaper": {
             "default": "/c.png", "workspaces": { "1": { "default": "/b.png" } } } }));
-        assert_ne!(one.key(0, "DP-1", true), two.key(0, "DP-1", true), "a new global wallpaper is a new picture");
-        assert_eq!(one.key(1, "DP-1", true), two.key(1, "DP-1", true), "an override that stayed is the same picture");
+        assert_ne!(
+            one.key(0, "DP-1", true),
+            two.key(0, "DP-1", true),
+            "a new global wallpaper is a new picture"
+        );
+        assert_eq!(
+            one.key(1, "DP-1", true),
+            two.key(1, "DP-1", true),
+            "an override that stayed is the same picture"
+        );
         assert!(one.same_picture(0, 2, "DP-1", true) && !one.same_picture(0, 1, "DP-1", true));
     }
 

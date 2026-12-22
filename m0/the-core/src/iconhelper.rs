@@ -35,10 +35,9 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// The hidden first argument that makes the Core's executable a helper.
@@ -161,19 +160,9 @@ impl Kind {
 
 /// The executable the worker runs as a helper: `/proc/self/exe` in the Core.
 /// Unit tests run inside the test harness, which is no helper, so there the
-/// default is none and decoding fails until a test sets the real binary.
-static HELPER_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// Use `exe` as the helper executable (integration tests pass the built Core).
-/// Only the first call counts.
-pub fn set_helper_exe(exe: impl Into<PathBuf>) {
-    let _ = HELPER_EXE.set(Some(exe.into()));
-}
-
+/// default is none and decoding fails.
 fn helper_exe() -> Option<&'static Path> {
-    HELPER_EXE
-        .get_or_init(|| (!cfg!(test)).then(|| PathBuf::from("/proc/self/exe")))
-        .as_deref()
+    (!cfg!(test)).then_some(Path::new("/proc/self/exe"))
 }
 
 /// Was this process started as a helper?
@@ -292,7 +281,13 @@ fn no_reply(status: ExitStatus) -> Failure {
     }
 }
 
-fn run(exe: &Path, kind: Kind, data: &[u8], px: u16, deadline: Duration) -> Result<Vec<u8>, Failure> {
+fn run(
+    exe: &Path,
+    kind: Kind,
+    data: &[u8],
+    px: u16,
+    deadline: Duration,
+) -> Result<Vec<u8>, Failure> {
     let start = Instant::now();
     let mut child = spawn_helper(exe).map_err(Failure::Spawn)?;
     let reply = talk(&mut child, kind, data, px, start + deadline);
@@ -814,7 +809,10 @@ mod tests {
         assert_eq!((l.rlim_cur, l.rlim_max), (0, 0));
         // This process's own limits clamp the same way.
         for (resource, l) in helper_limits() {
-            let mut have = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let mut have = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             assert_eq!(unsafe { libc::getrlimit(resource, &mut have) }, 0);
             assert!(l.rlim_max <= have.rlim_max && l.rlim_cur <= l.rlim_max);
         }
@@ -845,14 +843,22 @@ mod tests {
             (fds, whole)
         };
         assert_eq!(walk(&buf), (vec![42], true));
-        assert_eq!(walk(&[]), (vec![], true), "an empty buffer is a complete walk");
+        assert_eq!(
+            walk(&[]),
+            (vec![], true),
+            "an empty buffer is a complete walk"
+        );
         // A record whose length runs past the end: incomplete.
         let mut cut = buf.clone();
         let mut rec = vec![0u8; 24];
         rec[16..18].copy_from_slice(&32u16.to_ne_bytes());
         rec[19..22].copy_from_slice(b"7\0\0");
         cut.extend_from_slice(&rec);
-        assert_eq!(walk(&cut), (vec![42], false), "a record cut short ends the walk incomplete");
+        assert_eq!(
+            walk(&cut),
+            (vec![42], false),
+            "a record cut short ends the walk incomplete"
+        );
         // A zero length, and one with no room for a name: incomplete, and the
         // records after them are not read.
         for reclen in [0u16, 19] {
@@ -864,7 +870,11 @@ mod tests {
         // Fewer than a header's bytes left over: incomplete.
         let mut tail = buf.clone();
         tail.extend_from_slice(&[0u8; 10]);
-        assert_eq!(walk(&tail), (vec![42], false), "bytes left after the last record");
+        assert_eq!(
+            walk(&tail),
+            (vec![42], false),
+            "bytes left after the last record"
+        );
     }
 
     #[test]
@@ -884,7 +894,13 @@ mod tests {
         // Raw wait statuses: a signal number alone, or an exit code times 256.
         let end = |raw: i32| decoded(Err(no_reply(ExitStatus::from_raw(raw))));
         assert_eq!(end(libc::SIGKILL), Decoded::Transient, "OOM kill");
-        for signal in [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS, libc::SIGXCPU, libc::SIGTERM] {
+        for signal in [
+            libc::SIGSEGV,
+            libc::SIGABRT,
+            libc::SIGBUS,
+            libc::SIGXCPU,
+            libc::SIGTERM,
+        ] {
             assert_eq!(end(signal), Decoded::Failed, "signal {signal}");
         }
         assert_eq!(end(1 << 8), Decoded::Failed, "exit 1");

@@ -217,6 +217,10 @@ pub fn config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("THESHELL_DISPLAYS") {
         return Some(PathBuf::from(p));
     }
+    // Tests never touch the settings of the person who runs them.
+    if cfg!(test) {
+        return None;
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -285,6 +289,8 @@ pub fn assign_profile(
         if safe {
             cfg.scale = 1.0;
         }
+        // The file can be edited by hand.
+        cfg.scale = cfg.scale.clamp(0.5, 3.0);
         cfg
     };
     let mut used = vec![false; profile.monitors.len()];
@@ -633,6 +639,11 @@ impl DisplayState {
     /// set. Returns true when a profile matched. Called after the connected
     /// set changes (initial bring-up, hotplug).
     pub fn resolve_from_profiles(&mut self) -> bool {
+        // An arrangement still waiting for the user's yes was for other monitors. The
+        // confirmed one counts again, and the countdown finds nothing left to undo.
+        if let Some(confirmed) = self.pending_revert.take() {
+            self.desired = confirmed;
+        }
         let fp = self.current_fingerprint();
         let Some(profile) = self.file.matching_profile(&fp) else {
             // No saved arrangement for this exact set: drop config for departed
@@ -682,9 +693,7 @@ impl DisplayState {
         // at one call site is what keeps `disabled`, `offline`, `mirrors`, `primary`,
         // the Outputs1 snapshot and the udev reconcile agreeing on one set; an override
         // applied during a single scan is silently undone by the next one.
-        if !self.connected.is_empty()
-            && self.connected.keys().all(|c| self.disabled.contains(c))
-        {
+        if !self.connected.is_empty() && self.connected.keys().all(|c| self.disabled.contains(c)) {
             tracing::warn!(
                 "displays: the saved arrangement disables every connected monitor; \
                  re-enabling them so the session stays usable"
@@ -986,7 +995,9 @@ impl crate::state::TheCore {
         }
         // The apply would skip the lost GPU, fail its own check and roll back.
         if crate::udev::gpu_recovering(self) {
-            return Err("the graphics card is recovering from a reset; try again in a few seconds".into());
+            return Err(
+                "the graphics card is recovering from a reset; try again in a few seconds".into(),
+            );
         }
         let req: ApplyRequest =
             serde_json::from_str(config_json).map_err(|e| format!("bad request JSON: {e}"))?;
@@ -1088,6 +1099,15 @@ impl crate::state::TheCore {
     /// actually differs. Call after anything that alters outputs (bring-up,
     /// hotplug, apply, nested-window resize).
     pub fn refresh_outputs_snapshot(&mut self) {
+        self.agent_refresh();
+        self.magic_outputs_changed();
+        self.publish_night_light();
+        // Ext capture sessions of a screen that went away stop, the others get
+        // new constraints when its mode or transform changed.
+        crate::imagecopy::outputs_changed(self);
+        // The live hot corners and their barriers follow the screens.
+        self.hot_corners.outputs_dirty = true;
+        self.mark_inhibitors_dirty();
         // Screencopy requests and targets for a screen that went away or moved.
         self.screencopy_sweep_outputs();
         // Blur state of screens that came or went, even with no screen left to
@@ -1197,6 +1217,30 @@ impl crate::state::TheCore {
                 if tx.send(crate::bus::BusSignal::OutputsChanged).is_err() {
                     tracing::warn!("displays: failed to queue Outputs1.Changed");
                 }
+            }
+        }
+        self.publish_free_areas();
+        // Stage 2 entered with no screen could not start a grid; the first
+        // screen that comes up can.
+        self.ensure_grid_for_overview();
+    }
+
+    /// Tell the bus what the bars leave free of every screen. The desktop widgets
+    /// stand in there. Not part of `GetState`: a bar moves this area, and the bars
+    /// rebuild when `Outputs1.Changed` comes.
+    pub(crate) fn publish_free_areas(&mut self) {
+        let areas = self
+            .space
+            .outputs()
+            .map(|output| {
+                let free = smithay::desktop::layer_map_for_output(output).non_exclusive_zone();
+                let area = (free.loc.x, free.loc.y, free.size.w, free.size.h);
+                (output.name(), area)
+            })
+            .collect();
+        if self.shared.set_free_areas(areas) {
+            if let Some(tx) = &self.bus_signal_tx {
+                let _ = tx.send(crate::bus::BusSignal::FreeAreasChanged);
             }
         }
     }
@@ -1675,6 +1719,41 @@ mod tests {
             !ds.desired.contains_key("DP-1"),
             "a swapped-in panel must not inherit the old panel's settings"
         );
+    }
+
+    #[test]
+    fn an_arrangement_nobody_confirmed_ends_when_the_monitors_change() {
+        let mut ds = DisplayState::default();
+        let at = |x| MonitorConfig {
+            position: (x, 0),
+            scale: 1.0,
+            ..Default::default()
+        };
+        ds.connected.insert("DP-1".into(), id("DEL", "U2720Q", "1"));
+        ds.desired.insert("DP-1".into(), at(999));
+        ds.pending_revert = Some([("DP-1".to_string(), at(5))].into());
+        ds.connected
+            .insert("DP-2".into(), id("BNQ", "EX2780Q", "2"));
+        assert!(!ds.resolve_from_profiles());
+        assert_eq!(ds.desired["DP-1"].position, (5, 0));
+        assert!(ds.pending_revert.is_none());
+    }
+
+    #[test]
+    fn a_saved_scale_no_screen_can_show_is_not_used() {
+        for (saved, used) in [(0.0, 0.5), (-1.0, 0.5), (1e30, 3.0), (1.25, 1.25)] {
+            let me = id("DEL", "U2720Q", "1");
+            let profile = Profile {
+                fingerprint: vec![me.key()],
+                monitors: vec![MonitorConfig {
+                    identity: me.key(),
+                    scale: saved,
+                    ..Default::default()
+                }],
+            };
+            let got = assign_profile(&profile, &[("DP-1".to_string(), me)].into());
+            assert_eq!(got["DP-1"].scale, used);
+        }
     }
 
     #[test]

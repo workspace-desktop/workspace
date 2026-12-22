@@ -23,8 +23,8 @@ use smithay::utils::{Logical, Point, Rectangle};
 
 use super::mixed::Mixed;
 use super::{
-    DropZone, Layout, LayoutArea, LayoutSnapshot, Placement, PointerAction, WinId, set_placement,
-    window_state,
+    set_placement, window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, Placement,
+    PointerAction, WinId,
 };
 
 /// Today's behaviour behind the trait. The `Space` is the model; the only state
@@ -36,6 +36,7 @@ pub struct Floating {
 }
 
 impl Layout for Floating {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "floating"
     }
@@ -61,6 +62,11 @@ impl Layout for Floating {
         // Everything here floats, so there is no placement to carry over — but a window
         // arriving from another screen still has to FIT this one, which map_new does
         // not do for a window that already has a size.
+        // A fullscreen window keeps its screen-sized buffer at the output origin.
+        if super::keeps_fullscreen_place(space, &window) {
+            set_placement(&window, Placement::Floating);
+            return;
+        }
         let size = window.geometry().size;
         let capped = super::fit_within(size, area.rect.size);
         let toplevel = window.toplevel().cloned();
@@ -93,7 +99,7 @@ impl Layout for Floating {
             });
             // A window that is already configured — moved here from another workspace
             // by move_window_to_workspace, which maps rather than adopts — gets no
-            // initial configure to carry this: send it (review). A fresh toplevel's
+            // initial configure to carry this: send it. A fresh toplevel's
             // initial configure follows on its own.
             if toplevel.is_initial_configure_sent() {
                 toplevel.send_pending_configure();
@@ -102,7 +108,10 @@ impl Layout for Floating {
         // A brand-new toplevel has not committed yet, so its parent (if it is a
         // dialog) and its size are unknown. Remember it; settle_recenter centres it
         // over its parent on the commit that brings its first buffer.
-        if window.toplevel().is_some_and(|t| !t.is_initial_configure_sent()) {
+        if window
+            .toplevel()
+            .is_some_and(|t| !t.is_initial_configure_sent())
+        {
             if let Some(id) = window_state(&window).map(|s| s.id) {
                 self.awaiting_size.insert(id);
             }
@@ -110,7 +119,10 @@ impl Layout for Floating {
         // Placement authoritative (the tiled layouts assert theirs the same way):
         // the arrange sweep above recognises this layout's windows by it.
         set_placement(&window, Placement::Floating);
-        space.map_element(window, area.rect.loc, false);
+        // A fullscreen window moved here (another workspace) stays on the output origin.
+        if !super::keeps_fullscreen_place(space, &window) {
+            space.map_element(window, area.rect.loc, false);
+        }
     }
 
     fn forget(&mut self, window: &Window) {
@@ -146,7 +158,7 @@ impl Layout for Floating {
             return false;
         }
         let before = space.element_location(window);
-        Mixed::center_over_parent(space, area, window);
+        Mixed::center_float(space, area, window);
         space.element_location(window) != before
     }
 
@@ -155,25 +167,16 @@ impl Layout for Floating {
         // a window may still wear from a tiled tree (a layout switched to floating, a
         // tile unstashed here, the maximise home) are shed by `TheCore::arrange_all`,
         // which alone can tell a window this layout owns from one a tiled tree on
-        // another screen still tracks (review).
+        // another screen still tracks.
     }
 
     fn pointer_action(
         &mut self,
-        space: &Space<Window>,
+        _space: &Space<Window>,
         _area: LayoutArea,
-        pos: Point<f64, Logical>,
+        _pos: Point<f64, Logical>,
     ) -> PointerAction {
-        // Floating move/resize is client-initiated (xdg move_request /
-        // resize_request → the existing grabs), so we only resolve the window
-        // under the cursor here. The caller decides whether to act on it; today it
-        // does not, preserving behaviour.
-        match space.element_under(pos) {
-            Some((window, _loc)) => PointerAction::Move {
-                window: window.clone(),
-            },
-            None => PointerAction::None,
-        }
+        PointerAction::None
     }
 
     fn drop_target(
@@ -221,7 +224,13 @@ mod tests {
         f.awaiting_size.insert(7);
         f.awaiting_size.insert(8);
         f.cancel_recenter(7);
-        assert!(!f.awaiting_size.contains(&7), "the dragged window no longer waits");
-        assert!(f.awaiting_size.contains(&8), "other windows keep their centre");
+        assert!(
+            !f.awaiting_size.contains(&7),
+            "the dragged window no longer waits"
+        );
+        assert!(
+            f.awaiting_size.contains(&8),
+            "other windows keep their centre"
+        );
     }
 }

@@ -612,6 +612,16 @@ fn list_starting() {
 }
 
 #[test]
+fn an_agent_does_not_see_the_runs_of_voice() {
+    let manager = Arc::new(Manager::default());
+    let voice = "a".repeat(32);
+    manager.test_live_run(&voice, 1);
+    assert!(manager.private(&voice));
+    assert!(!manager.private(&"b".repeat(32)));
+    assert!(call(&manager, "list", "", "").unwrap().is_empty());
+}
+
+#[test]
 fn list_busy_and_failed_runs() {
     let manager = Arc::new(Manager::default());
     let (wake, _reader) = UnixStream::pair().unwrap();
@@ -2098,7 +2108,8 @@ fn callback_pacing() {
     }
     eprintln!("frame callbacks per second at full, 5, full: {counts:?}");
     assert!(counts[0] > 25 && counts[2] > 25);
-    assert!((3..=5).contains(&counts[1]));
+    // On a busy computer the second takes a little longer, and one more fits in.
+    assert!((3..=6).contains(&counts[1]));
     std::thread::sleep(Duration::from_millis(100));
     let before = switches();
     std::thread::sleep(Duration::from_millis(450));

@@ -3,6 +3,7 @@
 //! Lifted from smallvil. Pointer-button press also raises + focuses the window
 //! under the cursor (click-to-focus), satisfying acceptance criterion 2.
 
+use crate::overview::Dragged;
 use smithay::utils::{Logical, Point};
 use smithay::{
     backend::input::{
@@ -13,6 +14,7 @@ use smithay::{
         keyboard::{keysyms, xkb, FilterResult},
         pointer::{
             AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
+            RelativeMotionEvent,
         },
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -22,6 +24,14 @@ use smithay::{
 use crate::grabs::GutterResizeGrab;
 use crate::layout::PointerAction;
 use crate::state::TheCore;
+
+/// Whether a scroll event moves anything: one without a distance ends a scroll.
+fn scrolls<I: InputBackend>(event: &I::PointerAxisEvent) -> bool {
+    [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+        event.amount(axis).is_some_and(|a| a != 0.0)
+            || event.amount_v120(axis).is_some_and(|a| a != 0.0)
+    })
+}
 
 impl TheCore {
     /// Show a resize cursor when the pointer is over something draggable.
@@ -48,8 +58,12 @@ impl TheCore {
             .map(|axis| match axis {
                 // A split laid out along X puts its children side by side, so the
                 // strip between them is dragged left/right.
-                crate::layout::Orientation::Horizontal => smithay::input::pointer::CursorIcon::EwResize,
-                crate::layout::Orientation::Vertical => smithay::input::pointer::CursorIcon::NsResize,
+                crate::layout::Orientation::Horizontal => {
+                    smithay::input::pointer::CursorIcon::EwResize
+                }
+                crate::layout::Orientation::Vertical => {
+                    smithay::input::pointer::CursorIcon::NsResize
+                }
             })
         };
         if icon == self.resize_hint {
@@ -95,6 +109,10 @@ impl TheCore {
     /// The scroll multiplier for the device class `device_id` (a libinput sysname)
     /// belongs to: touchpads and mice have their own.
     fn scroll_multiplier_for(&self, device_id: &str) -> f64 {
+        if device_id.starts_with(crate::gamepad::backend::ID_PREFIX) {
+            // It has its own speed setting.
+            return 1.0;
+        }
         if self.touchpad_ids.contains(device_id) {
             self.input_cfg.touchpad.scroll_multiplier()
         } else {
@@ -138,15 +156,20 @@ impl TheCore {
         }
         // Mid-drag (a move, a resize, a gutter or tile drag) the grab owns the
         // pointer: switching workspace or minimising the window underneath it
-        // would leave the grab's release working on a layout that is gone
-        // (Greptile). The press goes to the grab like any other button.
+        // would leave the grab's release working on a layout that is gone.
+        // The press goes to the grab like any other button.
         if pointer_grabbed {
             return false;
         }
         // A trusted modal owns every input event; a shell action running
         // underneath it would be exactly the bypass the modal role exists to
-        // prevent (review). The press goes on to the modal like any other.
+        // prevent. The press goes on to the modal like any other.
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return false;
+        }
+        // While the Alt+Tab switcher is open, pointer presses select a tile or
+        // dismiss the overlay rather than firing desktop extra-button actions.
+        if self.switcher.is_open() {
             return false;
         }
         let cfg = if self.touchpad_ids.contains(device_id) {
@@ -161,16 +184,16 @@ impl TheCore {
             return false;
         }
         // Keyed by device too: two mice pressing the same code must each keep
-        // their own release to swallow (review).
+        // their own release to swallow.
         self.swallowed_buttons
             .insert((device_id.to_string(), button));
         // A bound button IS the gesture; a Super held meanwhile must not fire the
-        // bare-Super overview on its release as well (CodeRabbit).
+        // bare-Super overview on its release as well.
         self.pending_super_overview = false;
         self.run_button_action(action);
         true
     }
-    fn run_button_action(&mut self, action: crate::inputcfg::ButtonAction) {
+    pub(crate) fn run_button_action(&mut self, action: crate::inputcfg::ButtonAction) {
         use crate::inputcfg::ButtonAction as A;
         use smithay::wayland::shell::xdg::XdgShellHandler;
         match action {
@@ -216,7 +239,7 @@ impl TheCore {
         }
     }
     /// The window that has keyboard focus, if it is a mapped toplevel.
-    fn focused_window(&self) -> Option<smithay::desktop::Window> {
+    pub(crate) fn focused_window(&self) -> Option<smithay::desktop::Window> {
         let focus = self.seat.get_keyboard()?.current_focus()?;
         self.space
             .elements()
@@ -228,7 +251,11 @@ impl TheCore {
     /// [`crate::inputserial`]). Call it after the event was delivered, with the focus
     /// it was delivered to. An event nobody received (`None`) records nothing; see
     /// [`Self::process_input_event`] for what an undelivered press does.
-    fn note_input_delivered(&mut self, serial: smithay::utils::Serial, focus: Option<WlSurface>) {
+    pub(crate) fn note_input_delivered(
+        &mut self,
+        serial: smithay::utils::Serial,
+        focus: Option<WlSurface>,
+    ) {
         let client = focus
             .and_then(|s| smithay::reexports::wayland_server::Resource::client(&s))
             .map(|c| c.id());
@@ -237,7 +264,7 @@ impl TheCore {
     }
     /// The same for a button event, with `grab` the pointer grab it ran through,
     /// taken from [`Self::button_grab`] just before `pointer.button`.
-    fn note_button_delivered(
+    pub(crate) fn note_button_delivered(
         &mut self,
         serial: smithay::utils::Serial,
         grab: crate::inputserial::ButtonGrab,
@@ -254,7 +281,9 @@ impl TheCore {
     /// pointer focus; every other grab is the compositor's own (move, resize, gutter,
     /// rio) or a drag and drop, and a release that ends one restores pointer focus to a
     /// client that never saw the button. Call it outside any grab callback.
-    fn button_grab(pointer: &smithay::input::pointer::PointerHandle<TheCore>) -> crate::inputserial::ButtonGrab {
+    pub(crate) fn button_grab(
+        pointer: &smithay::input::pointer::PointerHandle<TheCore>,
+    ) -> crate::inputserial::ButtonGrab {
         use crate::inputserial::ButtonGrab;
         pointer
             .with_grab(|_, g| {
@@ -268,7 +297,129 @@ impl TheCore {
             })
             .unwrap_or(ButtonGrab::None)
     }
+    pub(crate) fn reset_lock_shortcuts(&mut self) {
+        self.pending_super_overview = false;
+        self.last_super_tap = None;
+        self.shortcut_keys.clear();
+        self.picker_keys.clear();
+        self.switcher_commit_pending = None;
+        self.switcher.swallowed_keys.clear();
+        self.pending_overview_releases.clear();
+        self.snap.held.clear();
+        self.pending_tab_release = false;
+        self.swallowed_buttons.clear();
+        self.lock
+            .released_buttons
+            .extend(self.lock.held_buttons.drain());
+    }
+
+    // Record the device before any grab or shell shortcut can consume the press.
+    fn lock_button(&mut self, device: String, button: u32, state: ButtonState) -> bool {
+        let key = (device, button);
+        match state {
+            ButtonState::Pressed if self.locked() => {
+                self.lock.released_buttons.insert(key);
+                true
+            }
+            ButtonState::Pressed => {
+                self.lock.released_buttons.remove(&key);
+                self.lock.held_buttons.insert(key);
+                false
+            }
+            ButtonState::Released => {
+                self.lock.held_buttons.remove(&key);
+                self.lock.released_buttons.remove(&key)
+            }
+        }
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if !matches!(
+            &event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) {
+            // A queued input event can arrive before an expired timer dispatches.
+            if self.idle_lock_due() {
+                self.request_lock();
+            }
+            self.idle_activity();
+        }
+        if let InputEvent::PointerButton { event, .. } = &event {
+            let device = smithay::backend::input::Device::id(&event.device());
+            if self.lock_button(device.clone(), event.button_code(), event.state()) {
+                // Voice had this press before the screen locked, and waits for its
+                // release. Left behind, it would take the release of a later click.
+                if event.button_code() == 0x110 && event.state() == ButtonState::Released {
+                    self.live_button(&device, false);
+                }
+                return;
+            }
+        }
+        if let InputEvent::PointerButton { event, .. } = &event {
+            if event.button_code() == 0x110
+                && (self.live.connected()
+                    || event.state() == ButtonState::Released && self.live.button_pending())
+                && self.live_button(
+                    &smithay::backend::input::Device::id(&event.device()),
+                    event.state() == ButtonState::Pressed,
+                )
+            {
+                // Voice kept the press, so no client may open a menu with an older one.
+                if event.state() == ButtonState::Pressed {
+                    self.recent_inputs.revoke();
+                }
+                return;
+            }
+        }
+        if !self.live.connected() && self.live.has_permission() {
+            if let InputEvent::Keyboard { event, .. } = &event {
+                if event.state() == KeyState::Pressed && event.key_code().raw() == 9 {
+                    self.live_physical(true);
+                }
+            }
+        } else if self.live.connected() {
+            match &event {
+                InputEvent::Keyboard { event, .. }
+                    if self.voice.live_binding(event.key_code().raw()) =>
+                {
+                    if event.state() == KeyState::Released {
+                        self.finish_live_ink();
+                    }
+                }
+                InputEvent::Keyboard { event, .. } => self.live_key_event(
+                    event.state() == KeyState::Pressed,
+                    event.key_code().raw() == 9,
+                ),
+                InputEvent::PointerButton { event, .. }
+                    if event.state() == ButtonState::Released => {}
+                InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+                    if self.voice.held() => {}
+                InputEvent::PointerMotion { event, .. } => {
+                    let delta = event.delta();
+                    self.live_pointer_distance(delta.x.hypot(delta.y));
+                }
+                InputEvent::PointerMotionAbsolute { event, .. } => {
+                    if let (Some(b), Some(pointer)) = (self.outputs_bbox(), self.seat.get_pointer())
+                    {
+                        let pos = event.position_transformed(b.size) + b.loc.to_f64();
+                        let delta = pos - pointer.current_location();
+                        self.live_pointer_distance(delta.x.hypot(delta.y));
+                    } else {
+                        self.live_physical(false);
+                    }
+                }
+                InputEvent::DeviceRemoved { .. } | InputEvent::DeviceAdded { .. } => {}
+                _ => self.live_physical(false),
+            }
+        }
+        if let InputEvent::DeviceRemoved { device } = &event {
+            let device = smithay::backend::input::Device::id(device);
+            self.voice_device_removed(&device);
+            self.live_button(&device, false);
+        }
+        if self.locked() && !matches!(&event, InputEvent::Keyboard { .. }) {
+            return;
+        }
         // A button or key press that reached no client, because the shell kept it or
         // nothing had focus, revokes every popup grab serial, and a release never moves
         // ownership (see [`crate::inputserial`]). The handler has many early returns,
@@ -284,411 +435,611 @@ impl TheCore {
         self.dispatch_input_event(event);
         if press.is_some() {
             self.recent_inputs.end_event();
+            // A key or button may have started a compositor grab (Super+click, a
+            // titlebar drag). smithay ends the constraint as the grab clears the
+            // pointer focus; the follow-up (the cursor hint, the keyboard blink
+            // for browsers) must not wait for the next motion.
+            if self.constraints.active.is_some() {
+                self.constraint_queue_refresh();
+            }
         }
     }
-    fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
-        match event {
-            InputEvent::Keyboard { event, .. } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
-                let pressed = event.state() == KeyState::Pressed;
-                if pressed {
-                    // Attention follows typing: keys land where the keyboard is.
-                    self.note_attention_keyboard();
-                }
-                // Physical identity of THIS key event, for exact VT-chord
-                // release matching (device ids may be recycled, but not within
-                // the seconds a chord lives).
-                let phys_key = (
-                    smithay::backend::input::Device::id(&event.device()),
-                    event.key_code().raw(),
-                );
 
-                let event_usec = Event::time(&event);
-                let keyboard = self.seat.get_keyboard().unwrap();
-                let intercepted = keyboard.input::<(), _>(
-                    self,
-                    event.key_code(),
-                    event.state(),
-                    serial,
-                    time,
-                    |state, mods, keysym| {
-                        // VT SWITCH (Ctrl+Alt+F1..F12) — checked before EVERYTHING,
-                        // including the modal guard and the overview capture: this is the
-                        // emergency escape hatch on a bare TTY, and a wedged shell (hung
-                        // modal, stuck grab) must never trap the user on our VT. Two
-                        // spellings, because the hatch must survive keymap configuration:
-                        // the XF86Switch_VT_n keysyms xkb synthesizes via srvr_ctrl
-                        // (fkey2vt), AND raw Ctrl+Alt+F1..F12 for keymaps without that
-                        // mapping (e.g. XKB_DEFAULT_OPTIONS=srvrkeys:none — Sol review).
-                        // On the winit/nested backend there's no session, so the chord
-                        // falls through harmlessly to the host compositor's own handling.
-                        let raw_sym = keysym.modified_sym().raw();
-                        // The VT number this sym maps to under EITHER spelling (the
-                        // synthesized XF86 keysym, or the plain F key once the mods
-                        // are up) — used both to fire and to match the pending release.
-                        let sym_vt: Option<i32> = if (keysyms::KEY_XF86Switch_VT_1
-                            ..=keysyms::KEY_XF86Switch_VT_12)
-                            .contains(&raw_sym)
-                        {
-                            Some((raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
-                        } else if (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw_sym) {
-                            Some((raw_sym - keysyms::KEY_F1 + 1) as i32)
-                        } else {
-                            None
-                        };
-                        // A dangling release from a fired chord: if Ctrl/Alt were let
-                        // go BEFORE the F key, the release no longer matches the chord
-                        // predicates below. Swallow ONLY the key that fired — an
-                        // unrelated F key pressed in between keeps its balanced
-                        // press/release delivery (bot review round 2).
-                        // Exact physical-key ownership of pending VT releases:
-                        //  - a RELEASE of a key we owe swallows + clears it (even
-                        //    with the modifiers long gone);
-                        //  - a PLAIN re-press of that key clears the debt and
-                        //    forwards normally (a clean new press/release pair
-                        //    begins — its release must reach the client);
-                        //  - entries older than VT_PENDING_TTL are dead (their
-                        //    release happened on another VT) and are ignored.
-                        // Another keyboard's identical F key has a different
-                        // device id and is untouched. No lifecycle hooks needed.
-                        if state.pending_vt_release.contains_key(&phys_key) {
-                            if !pressed {
-                                // A pending release is swallowed however old: the
-                                // key was HELD this whole time (long chords, slow
-                                // VT round trips) and its down never reached any
-                                // client. Age never expires ownership of a key
-                                // that eventually speaks (bot review round 7).
-                                state.pending_vt_release.remove(&phys_key);
-                                return FilterResult::Intercept(());
-                            } else {
-                                let chord_press = (keysyms::KEY_XF86Switch_VT_1
-                                    ..=keysyms::KEY_XF86Switch_VT_12)
-                                    .contains(&raw_sym)
-                                    || (mods.ctrl && mods.alt);
-                                if !chord_press {
-                                    // Plain re-press: the old debt is void.
-                                    state.pending_vt_release.remove(&phys_key);
-                                }
-                            }
+    /// Return true if the compositor consumed the event.
+    #[cfg(test)]
+    pub(crate) fn route_keyboard_key(
+        &mut self,
+        phys_key: (String, u32),
+        key_state: KeyState,
+        event_usec: u64,
+    ) -> bool {
+        let (dev, code) = phys_key;
+        self.route_keyboard_key_with(code, || dev.clone(), key_state, event_usec)
+    }
+
+    /// Return true if the compositor consumed the event.
+    /// `device_id` is called only when a pending key map is non-empty or a key is intercepted,
+    /// so ordinary typing allocates no device-id string.
+    fn route_keyboard_key_with(
+        &mut self,
+        key_code: u32,
+        device_id: impl FnMut() -> String,
+        key_state: KeyState,
+        event_usec: u64,
+    ) -> bool {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = (event_usec / 1000) as u32;
+        let pressed = key_state == KeyState::Pressed;
+        let ring = self.magic.armed();
+        if pressed {
+            self.reset_magic();
+        }
+        if self.lock.released_keys.remove(&key_code.into()) && !pressed {
+            return true;
+        }
+        if !pressed {
+            self.agent_control_key(key_code, false);
+        }
+        let locked = self.locked();
+        // Smithay logs keycodes and symbols at trace level.
+        let _quiet = locked.then(|| tracing::dispatcher::set_default(&tracing::Dispatch::none()));
+        let keyboard = self.seat.get_keyboard().unwrap();
+        use crate::shortcuts::{Action, Builtin};
+        use smithay::reexports::wayland_server::Resource;
+        use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+        let inhibitor = keyboard
+            .current_focus()
+            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface))
+            .filter(|i| i.is_active() && self.inhibitor_allowed(i));
+        let mut phys = PhysKey::new(key_code, device_id);
+        let mut dispatch = None;
+        let mut watch_key = None;
+        let mut control_key = false;
+        let mut lock_requested = false;
+        let mut voice_action = crate::voice::KeyAction::None;
+        self.voice_key_time(event_usec);
+        let intercepted = keyboard.input::<(), _>(
+            self,
+            key_code.into(),
+            key_state,
+            serial,
+            time,
+            |state, mods, keysym| {
+                // Translate the modified keysym once per event and reuse it below.
+                let modified_sym = keysym.modified_sym();
+                let raw_sym = modified_sym.raw();
+                if !locked && state.voice.first_look(key_code, raw_sym, pressed) {
+                    let taken = inhibitor.is_some();
+                    let first = state.voice_key_first(phys.get(), raw_sym, mods, pressed, taken);
+                    if let Some(action) = first {
+                        voice_action = action;
+                        return FilterResult::Intercept(());
+                    }
+                }
+                if !pressed && state.voice.owns_code(key_code) {
+                    let (owned, action) = state.voice_key(phys.get(), raw_sym, mods, false, false);
+                    if owned {
+                        voice_action = action;
+                        return FilterResult::Intercept(());
+                    }
+                }
+                // VT switching must still work during a modal or session lock.
+                // Nested sessions have no udev backend and leave it to the host.
+                // Only the physical key that switched VTs owes us a release.
+                if !state.pending_vt_release.is_empty()
+                    && state.pending_vt_release.remove(phys.get()).is_some()
+                    && !pressed
+                {
+                    return FilterResult::Intercept(());
+                }
+                if let Some(vt) = vt_request(pressed, raw_sym, mods.ctrl && mods.alt) {
+                    if let Some(udev) = state.udev.as_mut() {
+                        use smithay::backend::session::Session;
+                        voice_action = crate::voice::KeyAction::Cancel;
+                        tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
+                        if let Err(e) = udev.session.change_vt(vt) {
+                            tracing::warn!(error = %e, vt, "vt switch failed");
                         }
-                        // The TTL is PURE map hygiene: entries whose key never
-                        // speaks again (release consumed by another VT, device
-                        // unplugged mid-chord) are pruned only when the map grows
-                        // past any plausible live set. It never gates swallowing.
                         if state.pending_vt_release.len() > 32 {
                             state
                                 .pending_vt_release
                                 .retain(|_, at| at.elapsed() <= crate::state::VT_PENDING_TTL);
                         }
-                        let chord = (keysyms::KEY_XF86Switch_VT_1
-                            ..=keysyms::KEY_XF86Switch_VT_12)
-                            .contains(&raw_sym)
-                            || (mods.ctrl && mods.alt);
-                        if let (Some(vt), true) = (sym_vt, chord) {
-                            if let Some(udev) = state.udev.as_mut() {
-                                if pressed {
-                                    tracing::info!(vt, "vt switch requested (ctrl+alt+f{vt})");
-                                    use smithay::backend::session::Session;
-                                    if let Err(e) = udev.session.change_vt(vt) {
-                                        tracing::warn!(error = %e, vt, "vt switch failed");
-                                    }
-                                    state
-                                        .pending_vt_release
-                                        .insert(phys_key.clone(), std::time::Instant::now());
-                                } else {
-                                    state.pending_vt_release.remove(&phys_key);
-                                }
-                                // Swallow press AND release: no client should see half a
-                                // chord for a key that moved the whole seat elsewhere.
+                        state
+                            .pending_vt_release
+                            .insert(phys.take_owned(), std::time::Instant::now());
+                        return FilterResult::Intercept(());
+                    }
+                }
+                if locked {
+                    // Smithay's grab must see releases even between lockers.
+                    if keyboard
+                        .current_focus()
+                        .is_some_and(|s| !state.lock.owns_surface(&s))
+                    {
+                        return FilterResult::Intercept(());
+                    }
+                    return FilterResult::Forward;
+                }
+                if pressed
+                    && mods.logo
+                    && !mods.ctrl
+                    && !mods.alt
+                    && crate::shortcuts::fold(raw_sym) == keysyms::KEY_l
+                {
+                    lock_requested = true;
+                    return FilterResult::Intercept(());
+                }
+                let picker_release = if !state.picker_keys.is_empty() {
+                    state.picker_keys.remove(phys.get()).filter(|_| !pressed)
+                } else {
+                    None
+                };
+                // A frozen screen shows windows as they were before a GPU
+                // loss, not as they are: a window mapped since then could
+                // have the focus. Presses reach no one until a new frame is
+                // up, and neither do their releases. Keys held from before
+                // still release normally, so none sticks.
+                if pressed {
+                    if crate::udev::display_frozen(state, event_usec) {
+                        state.frozen_keys.insert(phys.take_owned());
+                        return FilterResult::Intercept(());
+                    }
+                    // A plain press starts a new pair: a release lost to a
+                    // VT switch must not swallow this one's.
+                    if !state.frozen_keys.is_empty() {
+                        state.frozen_keys.remove(phys.get());
+                    }
+                } else if !state.frozen_keys.is_empty() && state.frozen_keys.remove(phys.get()) {
+                    // A modifier's release goes out, straight to the client:
+                    // Smithay counted its press as held, and only a release
+                    // the client receives carries the modifier state that
+                    // clears it. No shell chord runs on it.
+                    if modified_sym.is_modifier_key() {
+                        return FilterResult::Forward;
+                    }
+                    return FilterResult::Intercept(());
+                }
+                // Consume releases for keys the Alt+Tab switcher
+                // intercepted before modal routing so an arriving
+                // system modal cannot leave a stale record behind.
+                // A fresh press that will be forwarded retires any
+                // stale entry from a lost release (for example after a
+                // VT switch).
+                if !state.switcher.swallowed_keys.is_empty()
+                    && consume_switcher_swallowed_key(state, pressed, phys.get())
+                {
+                    return FilterResult::Intercept(());
+                }
+                if pressed && raw_sym == keysyms::KEY_Escape {
+                    state.magic_escape();
+                }
+                if pressed && raw_sym == keysyms::KEY_Escape && ring {
+                    state
+                        .shortcut_keys
+                        .insert(phys.take_owned(), std::time::Instant::now());
+                    return FilterResult::Intercept(());
+                }
+                // Settle intercepted keys before a focus change, inhibitor or
+                // config reload can route the release to a different owner.
+                if !pressed
+                    && !state.shortcut_keys.is_empty()
+                    && state.shortcut_keys.remove(phys.get()).is_some()
+                {
+                    return FilterResult::Intercept(());
+                }
+                let blocked = state.modal.as_ref().is_some_and(|s| s.alive());
+                if let Some(enter) = picker_release {
+                    if enter
+                        && !blocked
+                        && inhibitor.is_none()
+                        && picker_active(state)
+                        && !mods.logo
+                        && !mods.ctrl
+                        && !mods.alt
+                    {
+                        state.overview_activate_selection();
+                    }
+                    return FilterResult::Intercept(());
+                }
+                if pressed {
+                    state.pending_super_overview = false;
+                    if !state.shortcut_keys.is_empty() {
+                        if let Some(at) = state.shortcut_keys.get_mut(phys.get()) {
+                            if !blocked && at.elapsed() < crate::state::SHORTCUT_REPEAT_WINDOW {
+                                *at = std::time::Instant::now();
                                 return FilterResult::Intercept(());
                             }
+                            state.shortcut_keys.remove(phys.get());
                         }
-                        // A frozen screen shows windows as they were before a GPU
-                        // loss, not as they are: a window mapped since then could
-                        // have the focus. Presses reach no one until a new frame is
-                        // up, and neither do their releases. Keys held from before
-                        // still release normally, so none sticks.
-                        if pressed {
-                            if crate::udev::display_frozen(state, event_usec) {
-                                state.frozen_keys.insert(phys_key.clone());
-                                return FilterResult::Intercept(());
-                            }
-                            // A plain press starts a new pair: a release lost to a
-                            // VT switch must not swallow this one's.
-                            state.frozen_keys.remove(&phys_key);
-                        } else if state.frozen_keys.remove(&phys_key) {
-                            // A modifier's release goes out, straight to the client:
-                            // Smithay counted its press as held, and only a release
-                            // the client receives carries the modifier state that
-                            // clears it. No shell chord runs on it.
-                            if keysym.modified_sym().is_modifier_key() {
-                                return FilterResult::Forward;
-                            }
+                    }
+                }
+                if state.agent_watch.is_some() {
+                    if !pressed {
+                        return FilterResult::Forward;
+                    }
+                    if state.live_viewer() && state.voice.binding() == raw_sym {
+                        let (owned, next) = state.voice_key(phys.get(), raw_sym, mods, true, false);
+                        if owned {
+                            voice_action = next;
                             return FilterResult::Intercept(());
                         }
-                        // While the system modal is up it owns the keyboard exclusively:
-                        // no compositor chord (Super+Space/F/T/M/G, Print, the Super-tap
-                        // overview) may fire — every key goes to the modal so it can't be
-                        // dismissed or worked around by a global shortcut.
-                        if state.modal.as_ref().is_some_and(|s| s.alive()) {
-                            return FilterResult::Forward;
+                    }
+                    state.frozen_keys.insert(phys.take_owned());
+                    let give = matches!(raw_sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
+                    if state.agent_controlled() && !give {
+                        control_key = true;
+                    } else {
+                        watch_key = Some(raw_sym);
+                    }
+                    return FilterResult::Intercept(());
+                }
+                use crate::shortcuts::{route, Route};
+                let escape = pressed && mods.logo && raw_sym == keysyms::KEY_Escape;
+                match route(blocked, inhibitor.is_some(), escape) {
+                    Route::Shell => {}
+                    Route::Forward => {
+                        state.pending_super_overview = false;
+                        state.last_super_tap = None;
+                        return FilterResult::Forward;
+                    }
+                    Route::ReleaseInhibitor => {
+                        if let Some(i) = &inhibitor {
+                            state.revoked_shortcuts = i.wl_surface().client().map(|c| c.id());
+                            i.inactivate();
                         }
-                        // Type-to-search: while the WINDOW_PICKER stage owns the screen,
-                        // keystrokes build a live filter query instead of reaching any
-                        // client. APP_GRID cedes the keyboard to the grid client, so only
-                        // the plain picker captures here. Modifier chords (Super+X,
-                        // Ctrl/Alt+key) fall through to the bindings below — only
-                        // unmodified text / edit keys are search input.
-                        // A keyboard-interactive LAYER (launcher, screenshot tool)
-                        // holds keyboard focus: its keys are ITS keys — the overview
-                        // capture below must not intercept them (belt-and-braces on
-                        // top of closing the overview when the shot maps).
-                        if state.overview_showing()
-                            && !state.overview.app_grid
-                            && state.focused_layer.is_none()
-                        {
-                            let sym = keysym.modified_sym().raw();
-                            let chord = mods.logo || mods.ctrl || mods.alt;
-                            // Esc while the picker owns the screen: a PRESS with a
-                            // non-empty query clears it (staying in the overview); an
-                            // empty query falls through to the Esc-leaves binding below.
-                            // Either way, the Esc RELEASE is swallowed HERE while still
-                            // showing — no stale `pending_esc_release` to leak later (that
-                            // flag is only for the leave path, whose release lands AFTER
-                            // the overview is already gone, so this guard is false then).
-                            if sym == keysyms::KEY_Escape {
-                                if pressed && !state.overview.search.is_empty() {
-                                    state.clear_overview_search();
-                                    state.queue_redraw();
-                                    return FilterResult::Intercept(());
-                                }
-                                if !pressed {
-                                    return FilterResult::Intercept(());
-                                }
-                            }
-                            if !chord {
-                                let printable =
-                                    char::from_u32(xkb::keysym_to_utf32(keysym.modified_sym()))
-                                        .filter(|c| !c.is_control());
-                                let is_edit = matches!(
-                                    sym,
-                                    keysyms::KEY_BackSpace
-                                        | keysyms::KEY_Return
-                                        | keysyms::KEY_KP_Enter
-                                        | keysyms::KEY_Left
-                                        | keysyms::KEY_Right
-                                );
-                                if is_edit || printable.is_some() {
-                                    let is_enter =
-                                        matches!(sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter);
-                                    if pressed && !is_enter {
-                                        match sym {
-                                            keysyms::KEY_BackSpace => {
-                                                if state.overview.search.pop().is_some() {
-                                                    state.overview_search_changed();
-                                                }
-                                            }
-                                            keysyms::KEY_Left => state.overview_move_selection(-1),
-                                            keysyms::KEY_Right => state.overview_move_selection(1),
-                                            _ => {
-                                                if let Some(c) = printable {
-                                                    state.overview.search.push(c);
-                                                    state.overview_search_changed();
-                                                }
-                                            }
+                        state
+                            .shortcut_keys
+                            .insert(phys.take_owned(), std::time::Instant::now());
+                        return FilterResult::Intercept(());
+                    }
+                }
+                // Type-to-search: while the WINDOW_PICKER stage owns the screen,
+                // keystrokes build a live filter query instead of reaching any
+                // client. APP_GRID cedes the keyboard to the grid client, so only
+                // the plain picker captures here. Modifier chords (Super+X,
+                // Ctrl/Alt+key) fall through to the bindings below — only
+                // unmodified text / edit keys are search input.
+                // A keyboard-interactive LAYER (launcher, screenshot tool)
+                // holds keyboard focus: its keys are ITS keys — the overview
+                // capture below must not intercept them (belt-and-braces on
+                // top of closing the overview when the shot maps).
+                if pressed && picker_active(state) {
+                    let sym = raw_sym;
+                    let chord = mods.logo || mods.ctrl || mods.alt;
+                    if sym == keysyms::KEY_Escape && !state.overview.search.is_empty() {
+                        state.clear_overview_search();
+                        state.queue_redraw();
+                        state
+                            .shortcut_keys
+                            .insert(phys.take_owned(), std::time::Instant::now());
+                        return FilterResult::Intercept(());
+                    }
+                    if !chord {
+                        let printable = char::from_u32(xkb::keysym_to_utf32(modified_sym))
+                            .filter(|c| !c.is_control());
+                        // Tab moves through the results only while searching;
+                        // without a query it stays free.
+                        let searching = !state.overview.search.is_empty();
+                        let is_edit = matches!(
+                            sym,
+                            keysyms::KEY_BackSpace
+                                | keysyms::KEY_Return
+                                | keysyms::KEY_KP_Enter
+                                | keysyms::KEY_Left
+                                | keysyms::KEY_Right
+                                | keysyms::KEY_Up
+                                | keysyms::KEY_Down
+                        ) || (searching
+                            && matches!(sym, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab));
+                        if is_edit || printable.is_some() {
+                            let is_enter =
+                                matches!(sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter);
+                            state.picker_keys.insert(phys.take_owned(), is_enter);
+                            if !is_enter {
+                                match sym {
+                                    keysyms::KEY_BackSpace => {
+                                        if state.overview.search.pop().is_some() {
+                                            state.overview_search_changed();
                                         }
-                                    } else if !pressed && is_enter {
-                                        // Activate on RELEASE, not press: activation leaves the
-                                        // overview, so acting on the press would let THIS key's
-                                        // release (overview now gone, capture guard above false)
-                                        // fall through to the freshly focused client as a bare
-                                        // key-up. On the release we're still in the picker at the
-                                        // guard, so the whole event is intercepted below.
-                                        state.overview_activate_selection();
                                     }
-                                    // Swallow BOTH press and release so a still-focused client
-                                    // never sees a half key event for a key the overview consumed.
-                                    return FilterResult::Intercept(());
+                                    keysyms::KEY_Left => state.overview_move_selection(-1),
+                                    keysyms::KEY_Right | keysyms::KEY_Down => {
+                                        state.overview_move_selection(1)
+                                    }
+                                    keysyms::KEY_Up => state.overview_move_selection(-1),
+                                    keysyms::KEY_Tab => state.overview_jump_group(true),
+                                    keysyms::KEY_ISO_Left_Tab => state.overview_jump_group(false),
+                                    _ => {
+                                        if let Some(c) = printable {
+                                            state.overview.search.push(c);
+                                            state.overview_search_changed();
+                                        }
+                                    }
                                 }
                             }
+                            return FilterResult::Intercept(());
                         }
-                        // Workspace mode SET keys (idempotent): Super+T = Tiling,
-                        // Super+M = Mixed, Super+G = Floating. Act on press; swallow the
-                        // matching release (tracked via pending_super_*_release) so the
-                        // client never sees an unmatched key-up if Super is freed first.
-                        let is_t = keysym.modified_sym().raw() == keysyms::KEY_t;
-                        let is_m = keysym.modified_sym().raw() == keysyms::KEY_m;
-                        let is_g = keysym.modified_sym().raw() == keysyms::KEY_g;
-                        // Super+Space summons the app launcher (a separate process).
-                        let is_space = keysym.modified_sym().raw() == keysyms::KEY_space;
-                        // Log-out escape hatch (see the binding below).
-                        let is_delete = matches!(
-                            keysym.modified_sym().raw(),
-                            keysyms::KEY_Delete | keysyms::KEY_KP_Delete
+                    }
+                }
+                let is_super = matches!(raw_sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
+                let action = if pressed && state.shortcuts.might_match(mods, raw_sym) {
+                    let sym = if mods.shift {
+                        base_keysym(&keysym, key_code, raw_sym)
+                    } else {
+                        raw_sym
+                    };
+                    state
+                        .shortcuts
+                        .lookup(mods, raw_sym, sym, key_code)
+                        .filter(|action| {
+                            !matches!(action, Action::Builtin(Builtin::MagicCursor))
+                                || state.magic.enabled()
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                if state.voice.wants_key(key_code, raw_sym) {
+                    if action.is_some()
+                        && state.voice.binding() == raw_sym
+                        && !state.voice.owns_code(key_code)
+                    {
+                        voice_action = crate::voice::KeyAction::Cancel;
+                    } else {
+                        let (owned, next) = state.voice_key(
+                            phys.get(),
+                            raw_sym,
+                            mods,
+                            pressed,
+                            modified_sym.is_modifier_key(),
                         );
-                        // Super+F toggles the focused window tiled<->floating (Mixed);
-                        // Super+Shift+F pins/unpins its app to always-float. Match both
-                        // cases since Shift maps the modified sym to 'F'.
-                        let is_f =
-                            matches!(keysym.modified_sym().raw(), keysyms::KEY_f | keysyms::KEY_F);
-                        // A bare Super TAP (press → release with nothing between, the
-                        // GNOME gesture) toggles the overview on the RELEASE; Esc leaves
-                        // it. Any other key press while Super is down makes it a chord
-                        // and disarms the tap (the Super+X binds below all do).
-                        let is_super = matches!(
-                            keysym.modified_sym().raw(),
-                            keysyms::KEY_Super_L | keysyms::KEY_Super_R
-                        );
-                        let is_esc = keysym.modified_sym().raw() == keysyms::KEY_Escape;
-                        // PrintScreen opens the screenshot UI (the-shot). Bound here for
-                        // real TTY sessions; a nested host usually grabs the key first —
-                        // the system-control menu button is the always-works path.
-                        let is_print = keysym.modified_sym().raw() == keysyms::KEY_Print;
-                        if pressed {
-                            if is_print {
-                                state.pending_super_overview = false;
-                                // Key REPEATS re-enter here (~50ms apart while held):
-                                // the pending flag doubles as the repeat guard, so
-                                // exactly one spawn per physical keypress.
-                                if !state.pending_print_release {
-                                    state.pending_print_release = true;
-                                    state.spawn_shot_ui();
-                                }
-                                return FilterResult::Intercept(());
-                            }
-                            state.pending_super_overview = is_super;
-                            // `focused_layer.is_none()` is the load-bearing part. A
-                            // keyboard-interactive layer (the screenshot tool, the
-                            // launcher) owns Esc: without this guard the first Esc closed
-                            // the overview BEHIND the tool instead of the tool itself
-                            // (user report). That was previously worked around by
-                            // dismissing the overview when the-shot mapped — which is
-                            // what made the overview-only dock impossible to screenshot,
-                            // because dismissing it unmaps the dash a frame later. Guard
-                            // the key here and the workaround is unnecessary.
-                            if is_esc && state.overview_showing() && state.focused_layer.is_none() {
-                                state.pending_esc_release = true;
-                                state.set_overview(false, true);
-                                return FilterResult::Intercept(());
-                            }
-                            // Escape leaves a rio menu, pick or sweep. The grab is
-                            // dropped after this filter returns (see below), not from
-                            // inside it.
-                            // A rio interaction is checked before the stale-release guard
-                            // below: a lost release must never leave rio without Escape.
-                            if is_esc && state.rio_interaction_active() {
-                                state.rio_cancel_pending = true;
-                                // The matching release is swallowed too (below), or the
-                                // focused client gets a key-up it never saw go down.
-                                state.pending_esc_release = true;
-                                return FilterResult::Intercept(());
-                            }
-                            // Repeats of an Escape whose release is still owed stay ours
-                            // too; the client saw no key-down to match.
-                            if is_esc && state.pending_esc_release {
-                                return FilterResult::Intercept(());
-                            }
-                            if mods.logo && is_t {
-                                state.pending_super_t_release = true;
-                                state.set_active_mode(crate::layout::LayoutKind::Tiled);
-                                return FilterResult::Intercept(());
-                            }
-                            if mods.logo && is_m {
-                                state.pending_super_m_release = true;
-                                state.set_active_mode(crate::layout::LayoutKind::Mixed(
-                                    crate::layout::tiled::TilingStrategy::Bsp,
-                                ));
-                                return FilterResult::Intercept(());
-                            }
-                            if mods.logo && is_g {
-                                state.pending_super_g_release = true;
-                                state.set_active_mode(crate::layout::LayoutKind::Floating);
-                                return FilterResult::Intercept(());
-                            }
-                            // ESCAPE HATCH: Ctrl+Alt+Super+Delete logs out, the same
-                            // clean path as the bar's power menu (fade, exit 42, the
-                            // supervisor ends the session). The bar is the ONLY way out
-                            // otherwise, so a broken or empty bar stranded the session
-                            // with no way to log out (dogfooding report). Deliberately
-                            // a four-key chord: nothing hits it by accident.
-                            if mods.logo && mods.ctrl && mods.alt && is_delete {
-                                state.pending_logout_release = true;
-                                tracing::info!("logout requested via Ctrl+Alt+Super+Delete");
-                                state.start_shutdown_fade();
-                                return FilterResult::Intercept(());
-                            }
-                            if mods.logo && is_space {
-                                state.pending_super_space_release = true;
-                                state.toggle_launcher();
-                                return FilterResult::Intercept(());
-                            }
-                            if mods.logo && is_f {
-                                state.pending_super_f_release = true;
-                                if mods.shift {
-                                    state.toggle_focused_app_always_float();
-                                } else {
-                                    state.toggle_focused_window_float();
-                                }
-                                return FilterResult::Intercept(());
-                            }
-                        } else if is_super && state.pending_super_overview {
-                            // Complete the bare-Super tap: toggle, but FORWARD the
-                            // release. The press was forwarded, so intercepting the
-                            // release would leave the client's modifier state (and
-                            // smithay's forwarded_pressed_keys) claiming Super is held
-                            // forever — every later keystroke would read as Super+key
-                            // until a refocus. A balanced press+release is harmless.
-                            state.pending_super_overview = false;
-                            let now = state.start_time.elapsed();
-                            let double = state
-                                .last_super_tap
-                                .is_some_and(|t| now.saturating_sub(t).as_millis() < 400);
-                            state.last_super_tap = Some(now);
-                            if double && state.overview_stage() != 2 {
-                                // Double-Super → APP_GRID, GNOME-style.
-                                state.set_overview_stage(2, true);
-                            } else {
-                                state.toggle_overview();
-                            }
+                        voice_action = next;
+                        if owned {
+                            return FilterResult::Intercept(());
+                        }
+                    }
+                }
+                if state.switcher.is_open()
+                    || action.as_ref().is_some_and(|a| a.switcher().is_some())
+                {
+                    if let Some(decision) = handle_switcher_key(
+                        state,
+                        pressed,
+                        mods,
+                        raw_sym,
+                        modified_sym.is_modifier_key(),
+                        phys.get(),
+                        action.as_ref(),
+                    ) {
+                        return decision;
+                    }
+                }
+                if pressed {
+                    state.pending_super_overview = is_super;
+                    if raw_sym == keysyms::KEY_Escape && !state.overview_showing() {
+                        if state.focused_layer.is_none() && state.snap_assist_escape() {
+                            state
+                                .shortcut_keys
+                                .insert(phys.take_owned(), std::time::Instant::now());
+                            return FilterResult::Intercept(());
+                        }
+                        if state.rio_interaction_active() {
+                            state.rio_cancel_pending = true;
+                            state
+                                .shortcut_keys
+                                .insert(phys.take_owned(), std::time::Instant::now());
+                            return FilterResult::Intercept(());
+                        }
+                    }
+                    if let Some(action) = action {
+                        if action.switcher().is_some()
+                            || (action == Action::Builtin(Builtin::AgentWatch)
+                                && state.shared.agents.screens().is_empty())
+                            || (action == Action::Builtin(Builtin::CloseOverview)
+                                && (!state.overview_showing() || state.focused_layer.is_some()))
+                        {
                             return FilterResult::Forward;
-                        } else if is_print && state.pending_print_release {
-                            state.pending_print_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_esc && state.pending_esc_release {
-                            state.pending_esc_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_t && state.pending_super_t_release {
-                            state.pending_super_t_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_m && state.pending_super_m_release {
-                            state.pending_super_m_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_g && state.pending_super_g_release {
-                            state.pending_super_g_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_space && state.pending_super_space_release {
-                            state.pending_super_space_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_f && state.pending_super_f_release {
-                            state.pending_super_f_release = false;
-                            return FilterResult::Intercept(());
-                        } else if is_delete && state.pending_logout_release {
-                            state.pending_logout_release = false;
-                            return FilterResult::Intercept(());
                         }
-                        FilterResult::Forward
-                    },
+                        state
+                            .shortcut_keys
+                            .insert(phys.take_owned(), std::time::Instant::now());
+                        dispatch = Some(action);
+                        return FilterResult::Intercept(());
+                    }
+                } else if is_super && state.pending_super_overview {
+                    state.pending_super_overview = false;
+                    let now = state.start_time.elapsed();
+                    let double = state
+                        .last_super_tap
+                        .is_some_and(|t| now.saturating_sub(t).as_millis() < 400);
+                    state.last_super_tap = Some(now);
+                    dispatch = state
+                        .shortcuts
+                        .tap_action(double, state.overview_stage() == 2);
+                }
+                FilterResult::Forward
+            },
+        );
+        // Stopping the run can release the keyboard grab.
+        if let Some(sym) = watch_key {
+            self.agent_key(sym);
+        }
+        if control_key {
+            self.agent_control_key(key_code, true);
+        }
+        self.voice_key_action(voice_action, event_usec);
+        if locked {
+            return intercepted.is_some();
+        }
+        if keyboard.modifier_state().logo != self.reveal.logo_held {
+            self.reveal.input_changed = true;
+        }
+        if lock_requested {
+            self.request_lock();
+            return true;
+        }
+        if intercepted.is_none() {
+            self.note_input_delivered(serial, keyboard.current_focus());
+        }
+        // Record delivery before an action can change keyboard focus.
+        if let Some(action) = dispatch {
+            self.dispatch_shortcut(action);
+        }
+        // Escape asked to end a rio interaction: drop its pointer grab here,
+        // with the keyboard filter off the stack.
+        if self.rio_cancel_pending {
+            self.rio_cancel_pending = false;
+            self.rio_cancel();
+        }
+        if let Some(id) = self.switcher_commit_pending.take() {
+            if let Ok(id32) = u32::try_from(id) {
+                self.focus_window_by_id(id32);
+            }
+        }
+        intercepted.is_some()
+    }
+
+    fn route_voice_motion(&mut self, pos: Point<f64, Logical>, time: u32) -> bool {
+        if !self.voice.grabs_pointer() && !self.live.dragging() {
+            return false;
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+            if !self.live_motion(pos) {
+                self.sample_voice(pos, false);
+            }
+        }
+        true
+    }
+
+    fn dispatch_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if self.agent_watch.is_some() && !matches!(&event, InputEvent::Keyboard { .. }) {
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
+            // As below: nothing moves on a screen the user can't see. The end of a
+            // scroll (all zeros) and button releases still go out.
+            let hidden = match &event {
+                InputEvent::PointerMotion { event, .. } => {
+                    crate::udev::display_frozen(self, Event::time(event))
+                }
+                InputEvent::PointerMotionAbsolute { event, .. } => {
+                    crate::udev::display_frozen(self, Event::time(event))
+                }
+                InputEvent::PointerAxis { event, .. } => {
+                    scrolls::<I>(event) && crate::udev::display_frozen(self, Event::time(event))
+                }
+                _ => false,
+            };
+            if hidden {
+                return;
+            }
+            let (pos, time) = match event {
+                InputEvent::PointerMotion { event, .. } => (
+                    pointer.current_location() + event.delta(),
+                    event.time_msec(),
+                ),
+                InputEvent::PointerMotionAbsolute { event, .. } => {
+                    let Some(bbox) = self.outputs_bbox() else {
+                        return;
+                    };
+                    (
+                        event.position_transformed(bbox.size) + bbox.loc.to_f64(),
+                        event.time_msec(),
+                    )
+                }
+                InputEvent::PointerButton { event, .. } => {
+                    let key = (
+                        smithay::backend::input::Device::id(&event.device()),
+                        event.button_code(),
+                    );
+                    if event.button_code() == 0x110
+                        && self.live_button(&key.0, event.state() == ButtonState::Pressed)
+                    {
+                        return;
+                    }
+                    let down = event.state() == ButtonState::Pressed;
+                    let frozen = down && crate::udev::display_frozen(self, Event::time(&event));
+                    let at = pointer.current_location();
+                    if !frozen && self.agent_button(at, event.button_code(), down) {
+                        if down {
+                            self.swallowed_buttons.insert(key);
+                        } else {
+                            self.swallowed_buttons.remove(&key);
+                        }
+                        return;
+                    }
+                    if event.state() == ButtonState::Pressed {
+                        self.swallowed_buttons.insert(key);
+                        if event.button_code() == 0x110
+                            && !crate::udev::display_frozen(self, Event::time(&event))
+                        {
+                            self.agent_click(pointer.current_location());
+                        }
+                    } else {
+                        self.swallowed_buttons.remove(&key);
+                    }
+                    return;
+                }
+                InputEvent::PointerAxis { event, .. } => {
+                    let speed = self.scroll_multiplier_for(&smithay::backend::input::Device::id(
+                        &event.device(),
+                    ));
+                    let v120 = |axis| event.amount_v120(axis).unwrap_or(0.0);
+                    let amount = |axis| event.amount(axis).unwrap_or(v120(axis) * 15.0 / 120.0);
+                    let stop = |axis| {
+                        event.source() == AxisSource::Finger && event.amount(axis) == Some(0.0)
+                    };
+                    let (x, y) = (Axis::Horizontal, Axis::Vertical);
+                    let wheel = crate::agent::user::Wheel {
+                        source: Some(match event.source() {
+                            AxisSource::Wheel => 0,
+                            AxisSource::Finger => 1,
+                            AxisSource::Continuous => 2,
+                            AxisSource::WheelTilt => 3,
+                        }),
+                        value: (amount(x) * speed, amount(y) * speed),
+                        v120: ((v120(x) * speed) as i32, (v120(y) * speed) as i32),
+                        stop: (stop(x), stop(y)),
+                    };
+                    self.agent_wheel(pointer.current_location(), wheel);
+                    return;
+                }
+                _ => return,
+            };
+            let pos = self.agent_motion(pointer.current_location(), pos);
+            let location = self.clamp_to_outputs(pos);
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location,
+                    time,
+                    serial: SERIAL_COUNTER.next_serial(),
+                },
+            );
+            pointer.frame(self);
+            self.queue_redraw();
+            return;
+        }
+        match event {
+            InputEvent::Keyboard { event, .. } => {
+                self.route_keyboard_key_with(
+                    event.key_code().raw(),
+                    || smithay::backend::input::Device::id(&event.device()),
+                    event.state(),
+                    Event::time(&event),
                 );
-                if intercepted.is_none() {
-                    self.note_input_delivered(serial, keyboard.current_focus());
-                }
-                // Escape asked to end a rio interaction: drop its pointer grab here,
-                // with the keyboard filter off the stack.
-                if self.rio_cancel_pending {
-                    self.rio_cancel_pending = false;
-                    self.rio_cancel();
-                }
             }
             InputEvent::PointerMotion { event, .. } => {
                 // A frozen screen does not draw the cursor either, so motion
@@ -710,10 +1061,44 @@ impl TheCore {
                     return;
                 };
 
+                // A pointer constraint decides first; ending one may move the
+                // cursor to the client's hint, so read `from` after it.
+                let hold = self.constraint_hold();
                 let from = pointer.current_location();
+                let relative = RelativeMotionEvent {
+                    delta: event.delta(),
+                    delta_unaccel: event.delta_unaccel(),
+                    utime: Event::time(&event),
+                };
+                if matches!(hold, crate::constraints::Hold::Locked) {
+                    self.reset_magic();
+                    // The cursor stays; only the client hears of the motion.
+                    let under = self.pointer_surface_under(from);
+                    if crate::constraints::moves(&relative) {
+                        pointer.relative_motion(self, under, &relative);
+                    }
+                    pointer.frame(self);
+                    return;
+                }
                 let pos = self.clamp_to_outputs(from + event.delta());
-                self.check_hot_corner(pos);
-                self.note_attention_at(pos);
+                self.voice_hover(pos);
+                if self.route_voice_motion(pos, event.time_msec()) {
+                    return;
+                }
+                let pos = match &hold {
+                    // A confined pointer skips the hot corners and their barrier.
+                    crate::constraints::Hold::Confined(area) => area.clamp(from, pos),
+                    // A corner where two screens meet may hold the pointer there,
+                    // and so may the edge of a hidden bar where they meet.
+                    _ => {
+                        let pos = self.hot_corner_motion(
+                            pos,
+                            Some((from, event.delta())),
+                            event.time_msec(),
+                        );
+                        self.bar_edge_motion(from, event.delta(), pos)
+                    }
+                };
                 // The overview drag must follow RELATIVE motion too (libinput mice
                 // on the TTY backend) — it only tracked the absolute path before,
                 // so on real hardware the ghost froze and the slop never crossed.
@@ -723,24 +1108,41 @@ impl TheCore {
                         self.queue_redraw();
                     }
                 }
+                self.magic_motion(pos, event.time_msec());
+                self.update_overview_close_hover(pos);
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_surface_under(pos);
                 pointer.motion(
                     self,
-                    under,
+                    under.clone(),
                     &MotionEvent {
                         location: pos,
                         serial,
                         time: event.time_msec(),
                     },
                 );
+                if crate::constraints::moves(&relative) {
+                    pointer.relative_motion(self, under, &relative);
+                }
                 pointer.frame(self);
+                if hold.is_free() {
+                    // The pointer may now sit on a surface that asked for a constraint.
+                    self.constraint_refresh();
+                }
                 self.update_resize_hint(pos);
+                self.snap_assist_motion(pos);
                 self.screencopy_cursor_moved(from, pointer.current_location());
-                // The udev backend draws the cursor itself — every motion is damage.
+                self.reveal.input_changed = true;
+                // The udev backend draws the cursor itself: mark only outputs
+                // touched by the cursor path instead of waking idle CRTCs.
                 if self.udev.is_some() {
-                    self.queue_redraw();
+                    let to = pointer.current_location();
+                    if pointer.is_grabbed() {
+                        self.queue_redraw();
+                    } else {
+                        self.queue_redraw_cursor_move(from, to);
+                    }
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
@@ -758,30 +1160,64 @@ impl TheCore {
                     return;
                 }
 
-                let pos = self
-                    .clamp_to_outputs(event.position_transformed(bbox.size) + bbox.loc.to_f64());
+                let raw = event.position_transformed(bbox.size) + bbox.loc.to_f64();
+                // Clients that use relative motion (games, Pointer Lock) get the
+                // step between two absolute positions. The nested backend only has
+                // absolute motion.
+                let delta =
+                    crate::constraints::absolute_delta(&mut self.constraints.last_absolute, raw);
+                let relative = RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: delta,
+                    utime: Event::time(&event),
+                };
+                let hold = self.constraint_hold();
+                if matches!(hold, crate::constraints::Hold::Locked) {
+                    self.reset_magic();
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        let under = self.pointer_surface_under(pointer.current_location());
+                        if crate::constraints::moves(&relative) {
+                            pointer.relative_motion(self, under, &relative);
+                        }
+                        pointer.frame(self);
+                    }
+                    return;
+                }
+                let pos = self.clamp_to_outputs(raw);
                 // While the hotplug pulse scales the frame, a finger or pen lands on
                 // the picture as drawn: map the contact point back through the
-                // inverse of the pulse around its screen's centre (review). Relative
+                // inverse of the pulse around its screen's centre. Relative
                 // pointers need nothing — their cursor is scaled with the scene.
                 let pos = self.unpulse(pos);
-                self.check_hot_corner(pos);
-                self.note_attention_at(pos);
+                self.voice_hover(pos);
+                if self.route_voice_motion(pos, event.time_msec()) {
+                    return;
+                }
+                let pos = match &hold {
+                    // A confined pointer skips the hot corners.
+                    crate::constraints::Hold::Confined(area) => {
+                        let from = self
+                            .seat
+                            .get_pointer()
+                            .map(|p| p.current_location())
+                            .unwrap_or(pos);
+                        area.clamp(from, pos)
+                    }
+                    _ => self.hot_corner_motion(pos, None, event.time_msec()),
+                };
 
                 // An armed overview drag follows the cursor; past the slop threshold it
                 // becomes a real drag (the renderer draws the ghost + drop feedback).
                 let mut drag_active = false;
                 if self.overview.drag.is_some() {
                     self.update_overview_drag(pos);
-                    drag_active = self
-                        .overview
-                        .drag
-                        .as_ref()
-                        .is_some_and(|d| d.started);
+                    drag_active = self.overview.drag.as_ref().is_some_and(|d| d.started);
                 }
                 if drag_active {
                     self.queue_redraw();
                 }
+                self.magic_motion(pos, event.time_msec());
+                self.update_overview_close_hover(pos);
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let pointer = self.seat.get_pointer().unwrap();
@@ -790,29 +1226,54 @@ impl TheCore {
 
                 pointer.motion(
                     self,
-                    under,
+                    under.clone(),
                     &MotionEvent {
                         location: pos,
                         serial,
                         time: event.time_msec(),
                     },
                 );
+                if crate::constraints::moves(&relative) {
+                    pointer.relative_motion(self, under, &relative);
+                }
                 pointer.frame(self);
+                if hold.is_free() {
+                    self.constraint_refresh();
+                }
                 self.update_resize_hint(pos);
+                self.snap_assist_motion(pos);
                 self.screencopy_cursor_moved(from, pointer.current_location());
-                // The udev backend draws the cursor itself — every motion is damage.
-                // (The drag-redraw above covers the overview case; this is the normal one.)
+                self.reveal.input_changed = true;
+                // The udev backend draws the cursor itself: mark only outputs
+                // touched by the cursor path instead of waking idle CRTCs.
                 if self.udev.is_some() {
-                    self.queue_redraw();
+                    let to = pointer.current_location();
+                    if drag_active || pointer.is_grabbed() {
+                        self.queue_redraw();
+                    } else {
+                        self.queue_redraw_cursor_move(from, to);
+                    }
                 }
             }
             InputEvent::PointerButton { event, .. } => {
+                self.reset_magic();
+                if self.voice_button(
+                    smithay::backend::input::Device::id(&event.device()),
+                    event.button_code(),
+                    event.state() == ButtonState::Pressed,
+                ) {
+                    return;
+                }
                 // A frozen screen: the click would land on what is there now,
                 // not on what the user sees (see the keyboard path). Its release
                 // is swallowed too, like a consumed extra button's.
-                if event.state() == ButtonState::Pressed && crate::udev::display_frozen(self, Event::time(&event)) {
-                    self.swallowed_buttons
-                        .insert((smithay::backend::input::Device::id(&event.device()), event.button_code()));
+                if event.state() == ButtonState::Pressed
+                    && crate::udev::display_frozen(self, Event::time(&event))
+                {
+                    self.swallowed_buttons.insert((
+                        smithay::backend::input::Device::id(&event.device()),
+                        event.button_code(),
+                    ));
                     return;
                 }
                 let pointer = self.seat.get_pointer().unwrap();
@@ -820,11 +1281,6 @@ impl TheCore {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
-                if ButtonState::Pressed == button_state {
-                    // Attention follows clicks — including one that only closes a
-                    // popover or presses a launcher button on another screen.
-                    self.note_attention_at(pointer.current_location());
-                }
                 // BTN_LEFT / BTN_RIGHT from linux/input-event-codes.h.
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
@@ -847,7 +1303,9 @@ impl TheCore {
                     let dev = smithay::backend::input::Device::id(&event.device());
                     match button_state {
                         ButtonState::Pressed => self.rio.held.push((dev, button)),
-                        ButtonState::Released => self.rio.held.retain(|(d, b)| !(*d == dev && *b == button)),
+                        ButtonState::Released => {
+                            self.rio.held.retain(|(d, b)| !(*d == dev && *b == button))
+                        }
                     }
                 }
 
@@ -864,6 +1322,13 @@ impl TheCore {
                 // Any pointer button turns a held Super into a chord (drag/click), not
                 // an overview tap.
                 self.pending_super_overview = false;
+
+                // The release of a press the snap assist took is the assist's too,
+                // even when a modal opened in between: neither the modal nor the
+                // window under the pointer saw that press.
+                if button_state == ButtonState::Released && self.snap.held.remove(&button) {
+                    return;
+                }
 
                 // While the system modal is up it owns all pointer input: deliver the
                 // button straight to it (pointer_surface_under already focused it) and
@@ -893,6 +1358,16 @@ impl TheCore {
                     return;
                 }
 
+                // The snap assist takes presses inside it (and their releases); a
+                // press outside dismisses it and goes on as usual.
+                if self.snap_assist_button(
+                    pointer.current_location(),
+                    button,
+                    button_state == ButtonState::Pressed,
+                ) {
+                    return;
+                }
+
                 // Swallow ONLY the release whose matching press the overview consumed
                 // (per button code, and even if that click closed the overview). Every
                 // OTHER release must fall through to pointer.button: a press that was
@@ -909,30 +1384,39 @@ impl TheCore {
                                 // The drag's own output-local frame (motion kept it
                                 // current) — not the first output + a global pos.
                                 let gloc = pointer.current_location();
-                                let loc = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-                                    gloc.x - drag.origin.x as f64,
-                                    gloc.y - drag.origin.y as f64,
-                                ));
+                                let loc =
+                                    smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                                        gloc.x - drag.origin.x as f64,
+                                        gloc.y - drag.origin.y as f64,
+                                    ));
                                 if drag.started {
-                                    // A DROP answers two INDEPENDENT questions, and this
-                                    // handler used to resolve only one of them.
-                                    //
-                                    // WHICH SCREEN — the output under the cursor at
-                                    // release. The overview draws every monitor, so
-                                    // dragging onto another monitor's spread is the
-                                    // obvious gesture for "put it over there"; but the
-                                    // only action here was the `Thumb` arm below, and
-                                    // `hit()` has no notion of outputs, so such a drop
-                                    // came back `Tile` and did precisely nothing (user
-                                    // report: windows cannot be dragged to other screens
-                                    // from the overview). Hand the window over the same
-                                    // way a desktop tile-drag does — the source layout
-                                    // forgets it, the target adopts it — then let the
-                                    // target's arrange place it.
+                                    // Test the card before handing the window to another
+                                    // screen. A disappearing card takes no drop.
+                                    let drag_output =
+                                        self.space.outputs().find(|o| o.name() == drag.output);
+                                    let hit = self.overview_hit(size, loc, drag_output);
                                     let target_out = self.output_name_at(gloc);
-                                    if target_out != self.output_name_for_window(&drag.window)
-                                        && self.hand_window_to_output(&drag.window, &target_out)
+                                    let window = match &drag.what {
+                                        Dragged::Window(w) => w.clone(),
+                                        Dragged::Agent(pick) => {
+                                            let pick = pick.clone();
+                                            self.drop_agent_pick(&drag, pick, hit, target_out);
+                                            self.queue_redraw();
+                                            return;
+                                        }
+                                    };
+                                    if let crate::overview::OverviewHit::Agent(i) = hit {
+                                        if self.return_to_agent(&window, i) {
+                                            self.queue_redraw();
+                                            return;
+                                        }
+                                    }
+                                    if hit != crate::overview::OverviewHit::Ignore
+                                        && target_out != self.output_name_for_window(&window)
+                                        && self.hand_window_to_output(&window, &target_out)
                                     {
+                                        // Its miniature glides in from the ghost.
+                                        self.note_overview_drop(&drag, &window);
                                         // Settle geometry BEFORE any workspace move: the
                                         // stash records the window's current location, so
                                         // stashing first would preserve the OLD screen's
@@ -940,38 +1424,13 @@ impl TheCore {
                                         self.arrange_all();
                                         self.queue_redraw();
                                     }
-                                    // WHICH WORKSPACE — unchanged: a drop on a workspace
-                                    // thumbnail moves it there. A same-workspace drop is
-                                    // still a no-op, which is now correct rather than
-                                    // load-bearing, because the screen half is handled.
-                                    // `size`/`loc` below are the DRAG's frame — the
-                                    // output the press happened on (drag.out_size /
-                                    // drag.origin). Counting workspaces from the release
-                                    // output would test one screen's coordinates against
-                                    // another screen's strip.
-                                    let drop_ws_count = self
-                                        .space
-                                        .outputs()
-                                        .find(|o| o.name() == drag.output)
-                                        .map(|o| self.workspaces_for_output(o))
-                                        .unwrap_or_else(|| self.workspaces.len());
-                                    let drag_output = self
-                                        .space
-                                        .outputs()
-                                        .find(|o| o.name() == drag.output)
-                                        .cloned();
-                                    if let crate::overview::OverviewHit::Thumb(i) =
-                                        crate::overview::hit(
-                                            size,
-                                            loc,
-                                            drop_ws_count,
-                                            self.active_workspace,
-                                            self.overview_chrome(),
-                                            self.bar_bands_of(drag_output.as_ref()),
-                                            self.picker_target_on(drag_output.as_ref()),
-                                        )
-                                    {
-                                        self.move_window_to_workspace(&drag.window, i);
+                                    if let crate::overview::OverviewHit::Thumb(i) = hit {
+                                        self.move_window_to_workspace(&window, i);
+                                        // Moved to another workspace: it is not in this
+                                        // exposé, so no glide in from the ghost later.
+                                        if !self.space.elements().any(|w| *w == window) {
+                                            self.overview.spread.forget_arrival(&window);
+                                        }
                                         // The dynamic invariant — an emptied workspace
                                         // collapses, exactly one trailing empty stays —
                                         // ran on workspace switches and on leaving the
@@ -980,20 +1439,28 @@ impl TheCore {
                                         // the overview was closed (report).
                                         self.ensure_workspace_invariant();
                                     }
-                                } else {
+                                } else if let Dragged::Agent(pick) = &drag.what {
+                                    // A closer look at what an agent does. Watch
+                                    // closes the overview itself.
+                                    let _ = self.agent_open(&pick.run, &drag.output);
+                                } else if let Dragged::Window(window) = &drag.what {
                                     // A CLICK on a window miniature (never crossed the
                                     // slop): activate it. In the tile that means focus
                                     // + leave the overview; on a thumbnail it switches
                                     // to that workspace (staying in the overview).
                                     match drag.hit {
-                                        crate::overview::OverviewHit::Thumb(i) => {
-                                            self.activate_workspace(i as u32);
+                                        // The row can lose a workspace during the
+                                        // click: go where the window is now.
+                                        crate::overview::OverviewHit::Thumb(_) => {
+                                            if let Some(i) = self.workspace_of(window) {
+                                                self.activate_workspace(i as u32);
+                                            }
                                             if self.focused_layer.is_some() {
                                                 self.refresh_layer_keyboard_focus();
                                             }
                                         }
                                         _ => {
-                                            let id = crate::layout::window_state(&drag.window)
+                                            let id = crate::layout::window_state(window)
                                                 .map(|s| s.id as u32);
                                             if let Some(id) = id {
                                                 self.focus_window_by_id(id); // focuses + leaves
@@ -1005,6 +1472,28 @@ impl TheCore {
                                 }
                             }
                             self.queue_redraw(); // ghost / feedback disappears
+                        }
+                    }
+                    return;
+                }
+
+                // While the Alt+Tab switcher is open, a click on a tile selects
+                // that window and a click outside cancels the switcher. Record
+                // the button in swallowed_buttons so its matching release does
+                // not reach the window behind the overlay.
+                if self.switcher.is_open() && button_state == ButtonState::Pressed {
+                    let dev = smithay::backend::input::Device::id(&event.device());
+                    self.swallowed_buttons.insert((dev, button));
+                    match self.switcher_hit_test(pointer.current_location()) {
+                        Some(crate::switcher::SwitcherClick::Select(id)) => {
+                            self.cancel_switcher();
+                            if let Ok(id32) = u32::try_from(id) {
+                                self.focus_window_by_id(id32);
+                            }
+                        }
+                        Some(crate::switcher::SwitcherClick::InsidePanel) => {}
+                        Some(crate::switcher::SwitcherClick::Outside) | None => {
+                            self.cancel_switcher();
                         }
                     }
                     return;
@@ -1037,34 +1526,17 @@ impl TheCore {
                     if button == BTN_LEFT && self.overview_showing() {
                         // The overview rects are in the pointer's OUTPUT-local
                         // space; resolve that output and shift loc into it.
-                        let gp = smithay::utils::Point::<i32, smithay::utils::Logical>::from((gloc.x as i32, gloc.y as i32));
-                        // Keep the OUTPUT, not just its geometry: the overview spreads
-                        // only that output's windows, so the hit-tests need it too or a
-                        // click would be matched against a different screen's spread.
-                        // Mirrors are skipped, exactly as the renderer skips them. A
-                        // mirror and its source cover the SAME global region, so a plain
-                        // "which output contains this point" answers with whichever the
-                        // iteration reached first. When that was the mirror, the click
-                        // was matched against a spread computed for a different output
-                        // than the one on screen, and clicks and close buttons landed on
-                        // the wrong window or on nothing.
-                        let usable = |o: &&smithay::output::Output| {
-                            !self.displays.mirrors.contains_key(&o.name())
-                        };
-                        let hit_output = self
-                            .space
-                            .outputs()
-                            .filter(usable)
-                            .find(|o| {
-                                self.space.output_geometry(o).is_some_and(|g| g.contains(gp))
-                            })
-                            .or_else(|| self.space.outputs().find(usable))
-                            .cloned();
+                        let hit_output = self.overview_output_at(gloc);
                         let out_geo = hit_output
                             .as_ref()
                             .and_then(|o| self.space.output_geometry(o));
                         let loc = out_geo
-                            .map(|g| smithay::utils::Point::<f64, smithay::utils::Logical>::from((gloc.x - g.loc.x as f64, gloc.y - g.loc.y as f64)))
+                            .map(|g| {
+                                smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                                    gloc.x - g.loc.x as f64,
+                                    gloc.y - g.loc.y as f64,
+                                ))
+                            })
                             .unwrap_or(gloc);
                         let size = out_geo.map(|g| g.size);
                         // During the app grid's entry motion presses on the grid's
@@ -1073,60 +1545,69 @@ impl TheCore {
                         // yet (it takes the pointer once settled). The other screens
                         // stay in the picker and keep their clicks.
                         let grid_entering = self.overview.app_grid
-                            && self.overview_anim_active()
-                            && hit_output.as_ref().is_some_and(|o| self.grid_output().is_some_and(|g| g == *o));
-                        if let Some(size) = size.filter(|_| !grid_entering) {
-                            // Ask the SAME question the renderer asked for this screen:
-                            // a strip that was not drawn must not be clickable.
-                            let ws_count = hit_output
+                            && self.overview_moving()
+                            && hit_output
                                 .as_ref()
-                                .map(|o| self.workspaces_for_output(o))
-                                .unwrap_or_else(|| self.workspaces.len());
-                            let h = crate::overview::hit(
-                                size,
-                                loc,
-                                ws_count,
-                                self.active_workspace,
-                                self.overview_chrome(),
-                                self.bar_bands_of(hit_output.as_ref()),
-                                self.picker_target_on(hit_output.as_ref()),
-                            );
+                                .is_some_and(|o| self.grid_output().is_some_and(|g| g == *o));
+                        // A swipe can still reverse. Ignore presses until the
+                        // fingers release the overview.
+                        let swipe_held = self.overview.anim.held();
+                        if let Some(size) = size.filter(|_| !grid_entering && !swipe_held) {
+                            let h = self.overview_hit(size, loc, hit_output.as_ref());
                             // A press ON a window miniature arms a potential drag; the
                             // action (click-to-activate vs drop-to-move) resolves at
                             // release. Presses on empty overview ground keep their
                             // immediate click semantics. In APP_GRID the grid client
                             // overlay owns all pointer input, so no drags arm here.
                             let btn_origin = out_geo.map(|g| g.loc).unwrap_or_default();
-                            if let Some(w) =
-                                crate::overview::close_button_at(
-                                    self,
-                                    size,
-                                    btn_origin,
-                                    loc,
-                                    hit_output.as_ref(),
-                                )
-                            {
+                            if let Some(w) = crate::overview::close_button_at(
+                                self,
+                                size,
+                                btn_origin,
+                                loc,
+                                hit_output.as_ref(),
+                            ) {
                                 // Close button beats everything under it: no drag
                                 // arms, the overview stays open, the window closes.
                                 if let Some(t) = w.toplevel() {
                                     t.send_close();
                                 }
                                 self.queue_redraw();
-                            } else if let Some(i) = self.overview_app_at(size, loc, hit_output.as_ref()) {
+                            } else if let Some(i) =
+                                self.overview_app_at(size, loc, hit_output.as_ref())
+                            {
                                 // App tiles draw ABOVE the spread: they win the
                                 // hit even when a large window sits underneath.
                                 let app = self.overview.search_apps[i].clone();
                                 // Not during a logout: the teardown's snapshot is
                                 // final, and a launch now would outlive the display.
                                 if self.shutdown_fade_started.is_none() {
-                                    crate::appsearch::launch(&app, self.socket_name.as_os_str());
+                                    let launched = self.note_own_launch();
+                                    crate::appsearch::launch(
+                                        &app,
+                                        self.socket_name.as_os_str(),
+                                        launched,
+                                    );
                                 }
                                 self.set_overview(false, true);
+                            } else if let Some(i) =
+                                self.overview_result_at(size, loc, hit_output.as_ref())
+                            {
+                                // A calculator, Settings or action row (crate::search_panel).
+                                self.run_search_result(i);
+                            } else if self.overview_on_results(size, loc, hit_output.as_ref()) {
+                                // The list's card between rows: nothing under it is hit.
                             } else if let Some((window, _ws)) = self
                                 .picker_target_on(hit_output.as_ref())
                                 .then(|| {
                                     let origin = out_geo.map(|g| g.loc).unwrap_or_default();
-                                    crate::overview::window_at(self, size, origin, loc, hit_output.as_ref())
+                                    crate::overview::window_at(
+                                        self,
+                                        size,
+                                        origin,
+                                        loc,
+                                        hit_output.as_ref(),
+                                    )
                                 })
                                 .flatten()
                             {
@@ -1134,7 +1615,7 @@ impl TheCore {
                                     .map(|g| (g.loc, g.size))
                                     .unwrap_or((smithay::utils::Point::default(), size));
                                 self.overview.drag = Some(crate::overview::OverviewDrag {
-                                    window,
+                                    what: Dragged::Window(window),
                                     press: loc,
                                     pos: loc,
                                     origin,
@@ -1159,6 +1640,30 @@ impl TheCore {
                                             self.refresh_layer_keyboard_focus();
                                         }
                                     }
+                                    // Opens Watch when it stays a click. A drag
+                                    // takes a window out.
+                                    crate::overview::OverviewHit::Agent(i) => {
+                                        let output = hit_output.as_ref();
+                                        let pick = self
+                                            .overview_agent_tile(size, output, i)
+                                            .and_then(|tile| self.agent_pick(i, tile, loc));
+                                        if let Some(pick) = pick {
+                                            let g = out_geo.unwrap_or_default();
+                                            self.overview.drag =
+                                                Some(crate::overview::OverviewDrag {
+                                                    what: Dragged::Agent(pick),
+                                                    press: loc,
+                                                    pos: loc,
+                                                    origin: g.loc,
+                                                    out_size: size,
+                                                    output: output
+                                                        .map(|o| o.name())
+                                                        .unwrap_or_default(),
+                                                    started: false,
+                                                    hit: h,
+                                                });
+                                        }
+                                    }
                                     crate::overview::OverviewHit::Tile
                                     | crate::overview::OverviewHit::Backdrop => {
                                         self.set_overview(false, true)
@@ -1166,11 +1671,25 @@ impl TheCore {
                                     // The search field: the press is swallowed and
                                     // does nothing.
                                     crate::overview::OverviewHit::Ignore => {}
+                                    crate::overview::OverviewHit::SearchClear => {
+                                        if !self.overview.search.is_empty() {
+                                            self.overview.search.clear();
+                                            self.overview_search_changed();
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     return;
+                }
+
+                // Release an outside popup grab before click-to-focus so the
+                // press can focus and reach the surface under the pointer.
+                let closed_menu =
+                    button_state == ButtonState::Pressed && self.press_leaves_popup(&pointer);
+                if closed_menu {
+                    self.end_popup_grab_for_press(&pointer, serial, event.time_msec());
                 }
 
                 // While a keyboard-interactive layer (the launcher) is up it is modal:
@@ -1199,13 +1718,20 @@ impl TheCore {
                     {
                         self.rio_open_menu(loc);
                         self.rio.held.clear();
-                        self.rio.held.push((smithay::backend::input::Device::id(&event.device()), button));
+                        self.rio
+                            .held
+                            .push((smithay::backend::input::Device::id(&event.device()), button));
                         let start_data = PointerGrabStartData {
                             focus: None,
                             button,
                             location: loc,
                         };
-                        pointer.set_grab(self, crate::grabs::RioGrab::new(start_data), serial, Focus::Clear);
+                        pointer.set_grab(
+                            self,
+                            crate::grabs::RioGrab::new(start_data),
+                            serial,
+                            Focus::Clear,
+                        );
                         pointer.button(
                             self,
                             &ButtonEvent {
@@ -1218,7 +1744,6 @@ impl TheCore {
                         pointer.frame(self);
                         return;
                     }
-
                 }
 
                 if ButtonState::Pressed == button_state
@@ -1395,6 +1920,10 @@ impl TheCore {
                     }
                 }
 
+                if closed_menu {
+                    self.hand_back_after_press(serial);
+                }
+
                 let grab = Self::button_grab(&pointer);
                 pointer.button(
                     self,
@@ -1418,17 +1947,24 @@ impl TheCore {
                     self.refresh_pointer_focus();
                 }
             }
+            InputEvent::GestureSwipeBegin { event, .. } => self.on_swipe_begin::<I>(event),
+            InputEvent::GestureSwipeUpdate { event, .. } => self.on_swipe_update::<I>(event),
+            InputEvent::GestureSwipeEnd { event, .. } => self.on_swipe_end::<I>(event),
+            InputEvent::GesturePinchBegin { event, .. } => self.on_pinch_begin::<I>(event),
+            InputEvent::GesturePinchUpdate { event, .. } => self.on_pinch_update::<I>(event),
+            InputEvent::GesturePinchEnd { event, .. } => self.on_pinch_end::<I>(event),
+            InputEvent::GestureHoldBegin { event, .. } => self.on_hold_begin::<I>(event),
+            InputEvent::GestureHoldEnd { event, .. } => self.on_hold_end::<I>(event),
             InputEvent::PointerAxis { event, .. } => {
+                self.reset_magic();
+                if self.voice.grabs_pointer() {
+                    return;
+                }
                 // A frozen screen: scrolling would move content the user can't
                 // see. A zero-length event, the end of a touchpad scroll, still
                 // goes out so a scroll begun before the loss ends cleanly.
-                if crate::udev::display_frozen(self, Event::time(&event)) {
-                    let moves = [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
-                        event.amount(axis).is_some_and(|a| a != 0.0) || event.amount_v120(axis).is_some_and(|a| a != 0.0)
-                    });
-                    if moves {
-                        return;
-                    }
+                if scrolls::<I>(&event) && crate::udev::display_frozen(self, Event::time(&event)) {
+                    return;
                 }
                 let source = event.source();
                 // A wheel notch (or a swipe) while Super is down makes it a chord —
@@ -1437,6 +1973,10 @@ impl TheCore {
                 // (report: "holding Super and scrolling, letting go opens the
                 // overview"). Same rule as pointer buttons and other keys.
                 self.pending_super_overview = false;
+                if self.switcher.is_open() {
+                    self.overview_scroll_accum = 0.0;
+                    return;
+                }
 
                 let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
                     event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
@@ -1451,10 +1991,15 @@ impl TheCore {
                 let scroll_mult = self.scroll_multiplier_for(&dev_id);
                 let horizontal_amount = horizontal_amount * scroll_mult;
                 let vertical_amount = vertical_amount * scroll_mult;
+                if self.scroll_voice(vertical_amount) {
+                    return;
+                }
                 // A pointer grab (a rio menu or sweep, a drag) owns the wheel: the
                 // shell's own wheel bindings below step aside and the event goes to
-                // the grab, which may use or drop it.
-                let pointer_grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+                // the grab, which may use or drop it. A prompt owns it too, like the
+                // keys and the clicks.
+                let shell_wheel = !self.modal.as_ref().is_some_and(|s| s.alive())
+                    && !self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
 
                 // GNOME: while the overview picker owns the screen, the wheel
                 // walks workspaces instead of scrolling any client. One step per
@@ -1464,7 +2009,7 @@ impl TheCore {
                 if self.overview_showing()
                     && !self.overview.app_grid
                     && self.focused_layer.is_none()
-                    && !pointer_grabbed
+                    && shell_wheel
                 {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
@@ -1480,7 +2025,7 @@ impl TheCore {
                         };
                         self.overview_scroll_accum = 0.0;
                         // An EMPTY workspace list would invert the clamp range
-                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        // and panic (min > max) — degrade to a no-op.
                         let last = self.workspaces.len() as i32 - 1;
                         if last >= 0 {
                             let next = (self.active_workspace as i32 + step).clamp(0, last);
@@ -1515,7 +2060,7 @@ impl TheCore {
                     let over_desktop = self.space.element_under(pointer_loc).is_none()
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
-                        && !pointer_grabbed
+                        && shell_wheel
                         && self.focused_layer.is_none()
                         && ((logo && shift) || (!logo && !shift && !ctrl && !alt && over_desktop))
                     {
@@ -1526,7 +2071,11 @@ impl TheCore {
                         };
                         // A wheel notch is 15 units: ~90 px per notch. A finger
                         // swipe already comes in pixels and wants a lighter touch.
-                        let px = if source == AxisSource::Finger { amount * 1.5 } else { amount * 6.0 };
+                        let px = if source == AxisSource::Finger {
+                            amount * 1.5
+                        } else {
+                            amount * 6.0
+                        };
                         if px != 0.0 && self.layout_scroll_at(pointer_loc, px) {
                             self.overview_scroll_accum = 0.0;
                             return;
@@ -1544,7 +2093,11 @@ impl TheCore {
                     .unwrap_or(false);
                 // Desktop only: with the APP_GRID stage or a keyboard-interactive
                 // layer focused, the axis event belongs to that client (bot review).
-                if logo_held && !pointer_grabbed && !self.overview_showing() && self.focused_layer.is_none() {
+                if logo_held
+                    && shell_wheel
+                    && !self.overview_showing()
+                    && self.focused_layer.is_none()
+                {
                     let amount = if vertical_amount != 0.0 {
                         vertical_amount
                     } else {
@@ -1552,10 +2105,14 @@ impl TheCore {
                     };
                     self.overview_scroll_accum += amount;
                     if self.overview_scroll_accum.abs() >= 15.0 {
-                        let step: i32 = if self.overview_scroll_accum > 0.0 { 1 } else { -1 };
+                        let step: i32 = if self.overview_scroll_accum > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
                         self.overview_scroll_accum = 0.0;
                         // An EMPTY workspace list would invert the clamp range
-                        // and panic (min > max) — degrade to a no-op (Kimi).
+                        // and panic (min > max) — degrade to a no-op.
                         let last = self.workspaces.len() as i32 - 1;
                         if last >= 0 {
                             let next = (self.active_workspace as i32 + step).clamp(0, last);
@@ -1607,5 +2164,521 @@ impl TheCore {
             }
             _ => {}
         }
+    }
+}
+
+/// Lazy `(device_id, keycode)` pair so ordinary key events never allocate a device id string.
+struct PhysKey<F> {
+    code: u32,
+    make_device: F,
+    cached: Option<(String, u32)>,
+}
+
+impl<F: FnMut() -> String> PhysKey<F> {
+    fn new(code: u32, make_device: F) -> Self {
+        Self {
+            code,
+            make_device,
+            cached: None,
+        }
+    }
+
+    fn get(&mut self) -> &(String, u32) {
+        let code = self.code;
+        let make = &mut self.make_device;
+        self.cached.get_or_insert_with(|| (make(), code))
+    }
+
+    fn take_owned(&mut self) -> (String, u32) {
+        self.cached
+            .take()
+            .unwrap_or_else(|| ((self.make_device)(), self.code))
+    }
+}
+
+/// Read the level-zero keysym in the key's active layout without allocating a Vec.
+fn base_keysym(
+    keysym: &smithay::input::keyboard::KeysymHandle<'_>,
+    key_code: u32,
+    fallback: u32,
+) -> u32 {
+    let xkb = keysym.xkb().lock().unwrap();
+    let code = key_code.into();
+    // SAFETY: `state` is borrowed only within this lock guard; no ref-count outlives `Xkb`.
+    let layout = unsafe { xkb.state().key_get_layout(code) };
+    xkb.raw_syms_for_key_in_layout(code, smithay::input::keyboard::Layout(layout))
+        .first()
+        .map_or(fallback, |s| s.raw())
+}
+
+fn picker_active(state: &TheCore) -> bool {
+    state.overview_showing() && !state.overview.app_grid && state.focused_layer.is_none()
+}
+
+fn vt_request(pressed: bool, sym: u32, ctrl_alt: bool) -> Option<i32> {
+    if !pressed {
+        return None;
+    }
+    if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&sym) {
+        Some((sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32)
+    } else if ctrl_alt && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&sym) {
+        Some((sym - keysyms::KEY_F1 + 1) as i32)
+    } else {
+        None
+    }
+}
+
+/// Consume key releases matched to presses swallowed by the Alt+Tab switcher.
+/// Runs before modal routing so a modal taking focus cannot leak a stale release.
+fn consume_switcher_swallowed_key(
+    state: &mut TheCore,
+    pressed: bool,
+    phys_key: &(String, u32),
+) -> bool {
+    if !pressed && state.switcher.swallowed_keys.remove(phys_key) {
+        return true;
+    }
+    if pressed && !state.switcher.is_open() {
+        state.switcher.swallowed_keys.remove(phys_key);
+    }
+    false
+}
+
+/// Handle keyboard events for the Alt+Tab switcher. Returns `Some(decision)`
+/// when the switcher owns routing for this key and `None` to continue to normal
+/// compositor bindings.
+fn handle_switcher_key(
+    state: &mut TheCore,
+    pressed: bool,
+    mods: &smithay::input::keyboard::ModifiersState,
+    raw_sym: u32,
+    is_modifier_key: bool,
+    phys_key: &(String, u32),
+    action: Option<&crate::shortcuts::Action>,
+) -> Option<FilterResult<()>> {
+    let switch = action.and_then(crate::shortcuts::Action::switcher);
+    let is_logout_chord = matches!(
+        action,
+        Some(crate::shortcuts::Action::Builtin(
+            crate::shortcuts::Builtin::Logout
+        ))
+    );
+    if !pressed {
+        if state.switcher.is_open() {
+            let held = state.switcher_hold.map_or(mods.alt, |c| {
+                (!c.alt || mods.alt)
+                    && (!c.ctrl || mods.ctrl)
+                    && (!c.logo || mods.logo)
+                    && (c.alt || c.ctrl || c.logo)
+            });
+            if !held {
+                state.switcher_commit_pending = state.switcher.commit();
+                state.queue_redraw();
+            }
+            // Forward non-swallowed releases so clients keep balanced modifier
+            // state, without falling through into shell release handlers.
+            return Some(FilterResult::Forward);
+        }
+        return None;
+    }
+    if state.switcher.is_open() && state.focused_layer.is_none() && !is_logout_chord {
+        state.pending_super_overview = false;
+        // Once open, Tab and the physical key above it navigate the switcher
+        // even if another modifier was pressed after Alt.
+        let navigation = match raw_sym {
+            keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => Some((
+                crate::switcher::SwitcherMode::AllWindows,
+                mods.shift || raw_sym == keysyms::KEY_ISO_Left_Tab,
+            )),
+            _ if phys_key.1 == 49 => Some((crate::switcher::SwitcherMode::SameApp, mods.shift)),
+            _ => None,
+        };
+        if let Some((mode, reverse)) = switch.or(navigation) {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            state.switcher_trigger(mode, reverse);
+            return Some(FilterResult::Intercept(()));
+        }
+        if raw_sym == keysyms::KEY_Escape {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            state.cancel_switcher();
+            return Some(FilterResult::Intercept(()));
+        }
+        if matches!(
+            raw_sym,
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_space
+        ) {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            state.switcher_commit_pending = state.switcher.commit();
+            state.queue_redraw();
+            return Some(FilterResult::Intercept(()));
+        }
+        if matches!(raw_sym, keysyms::KEY_Right | keysyms::KEY_Down) {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            if state.switcher.step(1) {
+                state.queue_redraw();
+            }
+            return Some(FilterResult::Intercept(()));
+        }
+        if matches!(raw_sym, keysyms::KEY_Left | keysyms::KEY_Up) {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            if state.switcher.step(-1) {
+                state.queue_redraw();
+            }
+            return Some(FilterResult::Intercept(()));
+        }
+        if !is_modifier_key {
+            state.switcher.swallowed_keys.insert(phys_key.clone());
+            return Some(FilterResult::Intercept(()));
+        }
+        // Forward modifier presses without falling through into Super-tap or
+        // normal shell bindings while the switcher is open.
+        return Some(FilterResult::Forward);
+    }
+    let (mode, reverse) = switch?;
+    if !state.overview_showing()
+        && !state.overview_render_active()
+        && state.focused_layer.is_none()
+        && !state.rio_interaction_active()
+        && !state.freeze_grab
+        && (state.popup_grab.is_some() || !state.seat.get_pointer().is_some_and(|p| p.is_grabbed()))
+        && state.switcher_trigger(mode, reverse)
+    {
+        state.switcher_hold = Some(*mods);
+        if !mods.alt && !mods.ctrl && !mods.logo {
+            state.switcher_commit_pending = state.switcher.commit();
+        }
+        state.pending_super_overview = false;
+        state.switcher.swallowed_keys.insert(phys_key.clone());
+        return Some(FilterResult::Intercept(()));
+    }
+    None
+}
+
+#[cfg(test)]
+mod switcher_input_tests {
+    use super::{consume_switcher_swallowed_key, handle_switcher_key};
+    use crate::switcher::{SwitcherItem, SwitcherMode};
+    use smithay::input::keyboard::{keysyms, FilterResult, ModifiersState};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    fn test_core() -> crate::state::TheCore {
+        let mut event_loop: EventLoop<crate::CalloopData> = EventLoop::try_new().unwrap();
+        let display: Display<crate::state::TheCore> = Display::new().unwrap();
+        crate::state::TheCore::new(&mut event_loop, display)
+    }
+
+    #[test]
+    fn lock_swallows_only_the_matching_mouse_release() {
+        use super::ButtonState::{Pressed, Released};
+        let mut state = test_core();
+        assert!(!state.lock_button("a".into(), 0x110, Pressed));
+        state.reset_lock_shortcuts();
+        state.lock.active = Some(1);
+        assert!(state.lock_button("b".into(), 0x110, Pressed));
+        state.lock.active = None;
+        assert!(!state.lock_button("c".into(), 0x110, Pressed));
+        assert!(!state.lock_button("c".into(), 0x110, Released));
+        assert!(state.lock_button("b".into(), 0x110, Released));
+        assert!(state.lock_button("a".into(), 0x110, Released));
+    }
+
+    fn open_two_item_switcher(state: &mut crate::state::TheCore) {
+        let items = vec![
+            SwitcherItem {
+                id: 1,
+                app_id: "org.app.One".into(),
+                title: "One".into(),
+                workspace: 0,
+                minimized: false,
+            },
+            SwitcherItem {
+                id: 2,
+                app_id: "org.app.Two".into(),
+                title: "Two".into(),
+                workspace: 0,
+                minimized: false,
+            },
+        ];
+        assert!(state.switcher.open(
+            SwitcherMode::AllWindows,
+            items,
+            "DP-1".into(),
+            0,
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn ordinary_typing_does_not_query_device_id() {
+        use super::KeyState::{Pressed, Released};
+        let mut state = test_core();
+        state.shortcuts = std::sync::Arc::new(crate::shortcuts::Table::parse(None));
+        let device_queries = std::cell::Cell::new(0usize);
+        let mut send = |code, ks, t| {
+            state.route_keyboard_key_with(
+                code,
+                || {
+                    device_queries.set(device_queries.get() + 1);
+                    "kbd".to_string()
+                },
+                ks,
+                t,
+            )
+        };
+        // Plain 'a' press and release: no device id allocated.
+        assert!(!send(38, Pressed, 1000));
+        assert!(!send(38, Released, 2000));
+        // Shifted 'A' press and release: no device id allocated.
+        assert!(!send(50, Pressed, 3000));
+        assert!(!send(38, Pressed, 4000));
+        assert!(!send(38, Released, 5000));
+        assert!(!send(50, Released, 6000));
+        // Ctrl+c press and release: no device id allocated.
+        assert!(!send(37, Pressed, 7000));
+        assert!(!send(54, Pressed, 8000));
+        assert!(!send(54, Released, 9000));
+        assert!(!send(37, Released, 10_000));
+        assert_eq!(device_queries.get(), 0);
+
+        // An actual shortcut (Super+F) queries device id for press and release tracking.
+        assert!(!send(133, Pressed, 11_000));
+        assert!(send(41, Pressed, 12_000));
+        assert!(send(41, Released, 13_000));
+        assert!(!send(133, Released, 14_000));
+        assert!(device_queries.get() > 0);
+    }
+
+    #[test]
+    fn locked_keyboard_skips_launch_switcher_and_overview_bindings() {
+        use super::KeyState::{Pressed, Released};
+        let mut state = test_core();
+        let config = serde_json::json!({
+            "shortcuts": { "custom": [{ "key": "Super+E", "command": ["false"] }] }
+        });
+        state.shortcuts = std::sync::Arc::new(crate::shortcuts::Table::parse(Some(&config)));
+        state.lock.active = Some(1);
+
+        for (code, key_state) in [
+            (133, Pressed),
+            (26, Pressed),
+            (26, Released),
+            (133, Released),
+            (64, Pressed),
+            (23, Pressed),
+            (23, Released),
+            (64, Released),
+            (133, Pressed),
+            (133, Released),
+        ] {
+            assert!(!state.route_keyboard_key(("kbd".into(), code), key_state, 0));
+        }
+
+        assert!(state.shortcut_keys.is_empty());
+        assert!(!state.switcher.is_open());
+        assert_eq!(state.overview_stage(), 0);
+        assert!(state.last_super_tap.is_none());
+    }
+
+    #[test]
+    fn picker_releases_follow_the_press_across_visibility_and_device_changes() {
+        use super::KeyState::{Pressed, Released};
+        let mut state = test_core();
+        let a = ("kbd".to_string(), 38);
+        state.overview.showing = true;
+        assert!(state.route_keyboard_key(a.clone(), Pressed, 0));
+        state.overview.showing = false;
+        assert!(!state.route_keyboard_key(("other".into(), 38), Released, 1));
+        assert!(state.route_keyboard_key(a.clone(), Released, 2));
+        assert!(!state.route_keyboard_key(a.clone(), Pressed, 3));
+        state.overview.showing = true;
+        assert!(!state.route_keyboard_key(a, Released, 4));
+        assert!(!state.route_keyboard_key(("kbd".into(), 36), Released, 5));
+    }
+
+    #[test]
+    fn vt_modifiers_added_after_f1_do_not_claim_its_release() {
+        assert_eq!(super::vt_request(true, keysyms::KEY_F1, false), None);
+        for sym in [keysyms::KEY_F1, keysyms::KEY_XF86Switch_VT_1] {
+            assert_eq!(super::vt_request(false, sym, true), None);
+            assert_eq!(super::vt_request(true, sym, true), Some(1));
+        }
+    }
+
+    #[test]
+    fn shift_held_before_super_still_allows_a_double_tap() {
+        use super::KeyState::{Pressed, Released};
+        let mut state = test_core();
+        state.shortcuts = std::sync::Arc::new(crate::shortcuts::Table::parse(None));
+        state.route_keyboard_key(("kbd".into(), 50), Pressed, 0);
+        for stage in [1, 2] {
+            state.route_keyboard_key(("kbd".into(), 133), Pressed, 1);
+            state.route_keyboard_key(("kbd".into(), 133), Released, 2);
+            assert_eq!(state.overview_stage(), stage);
+        }
+    }
+
+    #[test]
+    fn open_switcher_navigates_with_extra_ctrl() {
+        let mut state = test_core();
+        open_two_item_switcher(&mut state);
+        let mods = ModifiersState {
+            alt: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let before = state.switcher.selected_id();
+        handle_switcher_key(
+            &mut state,
+            true,
+            &mods,
+            keysyms::KEY_Tab,
+            false,
+            &("kbd".into(), 23),
+            None,
+        );
+        assert_ne!(before, state.switcher.selected_id());
+        handle_switcher_key(
+            &mut state,
+            true,
+            &mods,
+            keysyms::KEY_dead_circumflex,
+            false,
+            &("kbd".into(), 49),
+            None,
+        );
+        // Rebuilding the same-app list finds no real windows on this test seat.
+        assert!(!state.switcher.is_open());
+    }
+
+    #[test]
+    fn switcher_key_filter_blocks_modifier_fallthrough_and_commits_on_alt_release() {
+        let mut state = test_core();
+        open_two_item_switcher(&mut state);
+        let tab_key = ("kbd0".to_string(), 23u32);
+        let super_key = ("kbd0".to_string(), 133u32);
+        let alt_key = ("kbd0".to_string(), 64u32);
+
+        let alt_mods = ModifiersState {
+            alt: true,
+            ..Default::default()
+        };
+        let alt_super_mods = ModifiersState {
+            alt: true,
+            logo: true,
+            ..Default::default()
+        };
+
+        // Super press while switcher is open must forward without falling
+        // through to set pending_super_overview.
+        let res = handle_switcher_key(
+            &mut state,
+            true,
+            &alt_super_mods,
+            keysyms::KEY_Super_L,
+            true,
+            &super_key,
+            None,
+        );
+        assert!(matches!(res, Some(FilterResult::Forward)));
+        assert!(!state.pending_super_overview);
+        assert!(state.switcher.is_open());
+
+        // Super release while Alt stays held must also return Forward and keep
+        // the switcher open without falling through to bare-Super overview.
+        let res = handle_switcher_key(
+            &mut state,
+            false,
+            &alt_mods,
+            keysyms::KEY_Super_L,
+            true,
+            &super_key,
+            None,
+        );
+        assert!(matches!(res, Some(FilterResult::Forward)));
+        assert!(state.switcher.is_open());
+
+        // Tab press steps selection and records phys_key for release swallowing.
+        let res = handle_switcher_key(
+            &mut state,
+            true,
+            &alt_mods,
+            keysyms::KEY_Tab,
+            false,
+            &tab_key,
+            Some(&crate::shortcuts::Action::Builtin(
+                crate::shortcuts::Builtin::Switch,
+            )),
+        );
+        assert!(matches!(res, Some(FilterResult::Intercept(()))));
+        assert!(state.switcher.swallowed_keys.contains(&tab_key));
+        assert!(consume_switcher_swallowed_key(&mut state, false, &tab_key));
+        assert!(!state.switcher.swallowed_keys.contains(&tab_key));
+
+        // Logout chord bypasses the open switcher so the escape hatch runs.
+        let logout_mods = ModifiersState {
+            alt: true,
+            ctrl: true,
+            logo: true,
+            ..Default::default()
+        };
+        let del_key = ("kbd0".to_string(), 119u32);
+        assert!(handle_switcher_key(
+            &mut state,
+            true,
+            &logout_mods,
+            keysyms::KEY_Delete,
+            false,
+            &del_key,
+            Some(&crate::shortcuts::Action::Builtin(
+                crate::shortcuts::Builtin::Logout
+            )),
+        )
+        .is_none());
+
+        // Releasing Alt commits the selected window and forwards the modifier.
+        let no_mods = ModifiersState::default();
+        let res = handle_switcher_key(
+            &mut state,
+            false,
+            &no_mods,
+            keysyms::KEY_Alt_L,
+            true,
+            &alt_key,
+            None,
+        );
+        assert!(matches!(res, Some(FilterResult::Forward)));
+        assert!(!state.switcher.is_open());
+        assert_eq!(state.switcher_commit_pending, Some(1));
+    }
+
+    #[test]
+    fn modal_preemption_still_swallows_previously_intercepted_release() {
+        let mut state = test_core();
+        open_two_item_switcher(&mut state);
+        let tab_key = ("kbd0".to_string(), 23u32);
+        let alt_mods = ModifiersState {
+            alt: true,
+            ..Default::default()
+        };
+        let res = handle_switcher_key(
+            &mut state,
+            true,
+            &alt_mods,
+            keysyms::KEY_Tab,
+            false,
+            &tab_key,
+            Some(&crate::shortcuts::Action::Builtin(
+                crate::shortcuts::Builtin::Switch,
+            )),
+        );
+        assert!(matches!(res, Some(FilterResult::Intercept(()))));
+
+        // Cancel as modal arrival does: the held Tab release stays swallowed.
+        state.cancel_switcher();
+        assert!(!state.switcher.is_open());
+        assert!(consume_switcher_swallowed_key(&mut state, false, &tab_key));
+        assert!(!consume_switcher_swallowed_key(&mut state, false, &tab_key));
     }
 }

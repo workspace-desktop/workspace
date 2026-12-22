@@ -4,8 +4,7 @@
 #
 #   bash .github/scripts/package-nightly.sh nightly-20260910-abc123 dist
 #
-# Expects the two release builds to exist already (cargo build --release in
-# m0/the-core and m0/the-resolver).
+# Expects the release builds of m0/the-core, m0/the-resolver and m0/the-voice.
 set -euo pipefail
 
 VERSION="${1:?version label, e.g. nightly-20260910-abc123}"
@@ -15,9 +14,12 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
 CORE="m0/the-core/target/release/the-core"
+LOCK="m0/the-core/target/release/the-lock"
+XSETTINGS="m0/the-core/target/release/workspace-xsettings"
+AGENT="m0/the-core/target/release/workspace-agent"
 RESOLVER="m0/the-resolver/target/release/the-resolver"
 RESOLVER_CTL="m0/the-resolver/target/release/the-resolver-ctl"
-for bin in "$CORE" "$RESOLVER" "$RESOLVER_CTL"; do
+for bin in "$CORE" "$LOCK" "$AGENT" "$XSETTINGS" "$RESOLVER" "$RESOLVER_CTL"; do
     [ -x "$bin" ] || { echo "package-nightly: missing release binary $bin" >&2; exit 1; }
 done
 
@@ -35,6 +37,13 @@ git archive --format=tar HEAD \
 # target dir defaults to m0/the-core/target. Put the binaries where a source build
 # would have left them so --no-build finds them without any extra flag.
 install -Dm755 "$CORE" "$TREE/$CORE"
+install -Dm755 "$LOCK" "$TREE/$LOCK"
+install -Dm755 "$AGENT" "$TREE/$AGENT"
+install -Dm755 "$XSETTINGS" "$TREE/$XSETTINGS"
+if [ -f "$TREE/m0/the-voice/Cargo.toml" ]; then
+    VOICE="m0/the-voice/target/release/the-voice"
+    install -Dm755 "$VOICE" "$TREE/$VOICE"
+fi
 install -Dm755 "$RESOLVER" "$TREE/$RESOLVER"
 install -Dm755 "$RESOLVER_CTL" "$TREE/$RESOLVER_CTL"
 
