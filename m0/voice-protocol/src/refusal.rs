@@ -380,6 +380,7 @@ pub(crate) fn thought(words: &[&str], before: Option<&str>) -> Option<Thought> {
     let (what, tail) = start(words)?;
     // "Open Moment" names an app. A comma or a "but" in front makes it a pause.
     let named = words.len() - tail.len() == 1
+        && (tail.is_empty() || !before_reason(tail).is_empty())
         && matches!(first, "moment" | "pause" | "enough" | "forget")
         && !matches!(before, None | Some("but" | "aber"));
     let whole = what == Start::Refuse && (withdraws(words) || only(tail))
@@ -392,15 +393,20 @@ pub(crate) fn thought(words: &[&str], before: Option<&str>) -> Option<Thought> {
 }
 
 /// What follows "because" is the reason. So is "I'll do it myself", which is often
-/// written without a comma in front.
-fn before_reason<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
-    let reason = |w: &&str| {
+/// written without a comma in front. "For a second" only says how long.
+pub(crate) fn before_reason<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let ends = |at: &usize| {
         matches!(
-            *w,
-            "i" | "ich" | "because" | "cause" | "cuz" | "since" | "as" | "weil" | "denn" | "da"
+            words[*at..],
+            [
+                "i" | "ich" | "because" | "cause" | "cuz" | "since" | "as",
+                ..
+            ] | ["weil" | "denn" | "da", ..]
+                | ["for", "a" | "an" | "one" | "just" | "now", ..]
+                | ["für", "ein" | "eine" | "einen", ..]
         )
     };
-    &words[..words.iter().position(reason).unwrap_or(words.len())]
+    &words[..(0..words.len()).find(ends).unwrap_or(words.len())]
 }
 
 /// Nothing is left that could say what to do instead.

@@ -1435,6 +1435,91 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
     }
 }
 
+const SECOND_THOUGHTS: &str =
+    "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
+    nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
+    I changed my mind|I've changed my mind because this is private|actually leave it|\
+    scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
+    stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
+    ich hab es mir anders überlegt|\
+    wait I'll do it myself|nope I'll do it myself|wait because this is private|\
+    leave it I'll do it myself|leave it for later|don't do that today|wait for me|\
+    nope the other one|lass das ich mache das selbst|lass das für später";
+const BETWEEN: [&str; 4] = [", ", " ", ". ", " but "];
+
+/// All of them, and each kind of stop with how long it lasts.
+fn second_thoughts() -> Vec<String> {
+    let stops = "stop|stop it|hold on|leave it|wait|stopp|warte|lass das";
+    let long =
+        "for a second|for just a minute|for an hour|for now|für einen Moment|für eine Minute";
+    let mut all: Vec<_> = SECOND_THOUGHTS.split('|').map(String::from).collect();
+    for stop in stops.split('|') {
+        all.extend(long.split('|').map(|long| format!("{stop} {long}")));
+    }
+    all
+}
+
+/// The other check: nothing that the user stopped goes on.
+#[test]
+fn a_second_thought_takes_every_order_back() {
+    for order in [
+        "Send the email",
+        "Book the hotel",
+        "Buy it",
+        "Pay the bill",
+        "Submit the form",
+        "Workspace 2",
+        "Search the web for cats",
+        "Schick die Mail ab",
+        "Buch das Hotel",
+    ] {
+        for thought in &second_thoughts() {
+            for between in BETWEEN {
+                let text = format!("{order}{between}{thought}");
+                // This one says what to do instead.
+                if thought != "nope the other one" {
+                    assert!(
+                        !meaning::meaning(&text).positive(),
+                        "{text} {:?}",
+                        meaning::meaning(&text)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The sentences that the reviews of this crate found.
+#[test]
+fn second_thoughts_from_the_reviews() {
+    for text in include_str!("said/second-thoughts.txt").lines() {
+        for phrase in [
+            "workspace 2",
+            "next workspace",
+            "do not disturb on",
+            "focus firefox",
+            "screenshot",
+            "open github.com",
+            "open sound settings",
+            "search the web for cats",
+        ] {
+            let tool = commands::command(phrase).unwrap();
+            let allowed = tool.for_desktop(Format::Tools, text);
+            assert_eq!(allowed, Tool::Unavailable {}, "{text}");
+        }
+        assert_eq!(commands::command(text), None, "{text}");
+        // On a page, "press stop" is an order.
+        let page = ["press stop", "click stop", "called wait", "named nope"];
+        if !page.iter().any(|w| text.ends_with(w)) {
+            assert!(
+                !meaning::meaning(text).positive(),
+                "{text} {:?}",
+                meaning::meaning(text)
+            );
+        }
+    }
+}
+
 /// "Workspace 2, stop" must not switch, however the two parts are joined.
 #[test]
 fn a_second_thought_stops_every_action() {
@@ -1468,19 +1553,10 @@ fn a_second_thought_stops_every_action() {
         ("play", "Play the song"),
         ("next song", "Skip that song"),
     ];
-    let thoughts = "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
-        nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
-        I changed my mind|I've changed my mind because this is private|actually leave it|\
-        scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
-        stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
-        ich hab es mir anders überlegt|\
-        wait I'll do it myself|nope I'll do it myself|wait because this is private|\
-        leave it I'll do it myself|leave it for later|don't do that today|wait for me|\
-        nope the other one|lass das ich mache das selbst|lass das für später";
     for (phrase, request) in requests {
         let tool = commands::command(phrase).unwrap();
-        for thought in thoughts.split('|') {
-            for between in [", ", " ", ". ", " but "] {
+        for thought in &second_thoughts() {
+            for between in BETWEEN {
                 let text = format!("{request}{between}{thought}.");
                 assert_eq!(
                     tool.clone().for_desktop(Format::Tools, &text),

@@ -742,6 +742,9 @@ fn kind(p: Part, answered: bool) -> Kind {
     if matches!(words, ["don", "t", "worry"]) {
         return Kind::Nothing;
     }
+    if refusal::regrets(words) {
+        return Kind::Refuse;
+    }
     let found = refusal::start(words).filter(|_| !words.starts_with(&["don", "t", "forget", "to"]));
     if let Some((start, rest)) = found {
         return match start {
@@ -869,32 +872,71 @@ fn lead(words: &[&str]) -> usize {
 fn titles(w: &str, next: &str) -> bool {
     matches!(next, "stop" | "stopp" | "halt") && refusal::noun(w)
         || !refusal::answers(next) && matches!(w, "book" | "song" | "film")
+        // "At the last moment", "a coffee pause".
+        || matches!(next, "pause" | "moment") && (small(w) && !is(w, "it es up") || refusal::noun(w) || w == "last")
         || is(
             w,
             "called named titled for play press click tap on button auf t with to \
-               that of not never nicht and or has have klick drück",
+               that of not never nicht and or has have klick drück am beim zum vom",
         )
 }
 
-/// Where "find me a hotel no stop" takes itself back.
+/// Where "find me a hotel no stop" and "book it I changed my mind" take
+/// themselves back.
 fn taken_back(p: Part) -> Option<usize> {
     (1..p.words.len()).find(|&i| {
-        let rest = &p.words[i..];
-        matches!(
-            rest[0],
-            "no" | "nope" | "nein" | "nee" | "ne" | "nö" | "stop" | "stopp" | "wait" | "warte"
-                | "actually" | "forget" | "vergiss" | "never" | "nevermind" | "cancel" | "abort"
-                | "lass" | "doch" | "hold" | "don" | "dont" | "ach" | "nah" | "just" | "spaß"
-        ) && !titles(p.words[i - 1], rest[0])
-            // "One I can cancel."
-            && !p.words[..i].ends_with(&["i", "can"])
+        let (before, rest) = (p.words[i - 1], &p.words[i..]);
+        // "One I can cancel."
+        if p.words[..i].ends_with(&["i", "can"]) {
+            return false;
+        }
+        if takes_back(p.words, i) {
+            return true;
+        }
+        let rest = refusal::before_reason(rest);
+        let Some(first) = rest.first() else {
+            return false;
+        };
+        (refusal::stop_word(first)
+            || is(
+                first,
+                "no nope nein nee ne nö wait warte actually forget vergiss never nevermind \
+                 lass doch hold don dont ach nah just spaß kidding pause moment",
+            ))
+            // "The cheapest one stop", but not "with one stop".
+            && (!titles(before, first)
+                || before == "t" && !negates(&p.words[..i])
+                || matches!(p.words[..i], [.., "the", _, "one"] | [.., "the" | "this" | "that", "one"]))
             && {
                 let tail = refusal::skip(rest, refusal::opens);
-                tail.is_empty() && rest.iter().any(|w| refusal::answers(w) || matches!(*w, "wait" | "warte"))
+                let turns = |w: &&str| refusal::answers(w) || is(w, "wait warte");
+                tail.is_empty() && rest.iter().any(turns)
                     || refusal::pure(rest).is_some()
-                    || refusal::start(tail).is_some_and(|(s, rest)| s != Start::Stop && refusal::only(rest))
+                    || refusal::start(tail)
+                        .is_some_and(|(s, rest)| s != Start::Stop && refusal::only(rest))
             }
     })
+}
+
+/// A whole phrase such as "leave it" or "I changed my mind". One word such as
+/// "stop" can also be a name or a button.
+fn takes_back(words: &[&str], at: usize) -> bool {
+    let (before, rest) = (words[at - 1], &words[at..]);
+    // "Play let it go", "reply that I changed my mind", "a train in a moment".
+    let quoted = is(before, "called named titled of to about why when if play")
+        || is(before, "that dass") && is(words[0], "reply answer say tell text antworte sag sage")
+        || before == "in" && is(rest[0], "a one")
+        || is(before, "he she they it that") && rest[0] == "changed";
+    let phrase = || {
+        matches!(rest, [w, "it" | "that" | "this", ..] if refusal::stop_word(w))
+            || refusal::start(rest).is_some_and(|(_, tail)| rest.len() > tail.len() + 1)
+    };
+    !quoted
+        && !part_of_it(&words[..at], rest)
+        && !limits(rest)
+        && (refusal::regrets(rest)
+            || matches!(rest, ["wait", "for", "me"] | ["warte", "auf", "mich"])
+            || phrase() && refusal::thought(rest, Some(before)).is_some())
 }
 
 /// Where "leave the first one and open the second" begins its second order.
@@ -996,16 +1038,23 @@ fn clauses(text: &str) -> Vec<(Vec<String>, Vec<bool>)> {
     clauses
 }
 
-/// Whether the word in front makes "stop" or "a moment" part of the request: "the
-/// bus stop", "for a moment", "don't stop". Anything less clear is a second thought.
-fn part_of_it(before: &str, words: &[&str]) -> bool {
-    is(before, "t not never nicht called named titled")
-        || is(words[0], "stop stopp halt")
-            && is(
-                before,
-                "bus train tram pit non press click tap hit drück klick",
-            )
-        || is(before, "for für") && is(words[0], "a one just einen ein")
+/// "Don't", but not "AT&T".
+fn negates(words: &[&str]) -> bool {
+    matches!(words, [.., w, "t"] if is(w, "don doesn didn can won wouldn shouldn couldn isn"))
+}
+
+/// Whether the words in front make "stop" or "a moment" part of the request: "the
+/// bus stop", "for a moment", "don't stop". Anything less clear is a second thought,
+/// also "called stop" and "press stop".
+fn part_of_it(before: &[&str], words: &[&str]) -> bool {
+    let stops = is(words[0], "stop stopp halt");
+    match before {
+        [.., "t"] => stops && negates(before),
+        [.., "not" | "never" | "nicht"] => stops,
+        [.., "bus" | "train" | "tram" | "pit" | "non"] => stops,
+        [.., "for" | "für"] => is(words[0], "a one just einen ein"),
+        _ => false,
+    }
 }
 
 /// Whether somebody who asked for something had a second thought: "workspace 2,
@@ -1040,7 +1089,7 @@ pub(crate) fn second_thought(text: &str, corrects: bool) -> bool {
             };
             match refusal::thought(rest, before) {
                 _ if refusal::regrets(rest) => return true,
-                _ if before.is_some_and(|w| part_of_it(w, rest)) => {}
+                _ if part_of_it(&words[..i], rest) => {}
                 // "Workspace 2, wait for me".
                 _ if is(rest[0], "wait warte nope nah nein")
                     && (!corrects || !more() && !corrected()) =>
@@ -1054,7 +1103,9 @@ pub(crate) fn second_thought(text: &str, corrects: bool) -> bool {
         }
         // "I changed my mind, take a screenshot" asks for something.
         let first = refusal::skip(words, refusal::opens);
-        asked |= said(first) && refusal::thought(first, None).is_none();
+        // So does "hold on I want to open the page", where "I" starts no reason.
+        let cut = refusal::before_reason(first).len() < first.len() && !refusal::regrets(first);
+        asked |= said(first) && (cut || refusal::thought(first, None).is_none());
     }
     false
 }
@@ -1156,7 +1207,8 @@ fn words(text: &str) -> (Meaning, bool) {
             answered = true;
             now = Meaning::Unclear;
         }
-        if body.words.is_empty() && head.words.iter().any(|w| matches!(*w, "wait" | "warte")) {
+        // What follows can ask for something new. "Until tomorrow" does not.
+        if head.words.iter().any(|w| matches!(*w, "wait" | "warte")) {
             now = Meaning::Unclear;
         }
         let swapped = not && body.thing();
@@ -1420,6 +1472,136 @@ mod tests {
             "Fill in the form but don't submit",
             "Search for trains and that's all",
             "Suche ein Hotel aber buche es nicht",
+        ] {
+            assert_eq!(meaning(text), Meaning::Asks, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_word_in_front_hides_a_second_thought() {
+        for text in [
+            "Switch to workspace 2 press stop",
+            "Turn DND on click stop",
+            "Next workspace tap stop",
+            "Search the web for cats press stop",
+            "Focus the Firefox window called wait",
+            "Focus the Firefox window called leave it",
+            "Take a screenshot named nope",
+            "Search the web for AT&T stop",
+            "Search the web for AT&T don't do that",
+            "Focus Ice-T wait",
+            "Hold on I want to open github.com, stop",
+            "Hold on I want to open github.com, I changed my mind",
+            "One moment I want to open sound settings, wait",
+            "Stop I want to go to workspace 2, wait",
+            "Leave it I want to switch to Firefox, stop",
+        ] {
+            assert!(second_thought(text, true), "{text}");
+            assert!(second_thought(text, false), "{text}");
+        }
+        for text in [
+            "I changed my mind, take a screenshot",
+            "Hold on, open github.com",
+            "Search the web for the next bus stop",
+            "Don't stop the music",
+        ] {
+            assert!(!second_thought(text, true), "{text}");
+        }
+        for text in [
+            "Buch das Hotel hör auf",
+            "Buy it wait because this is private",
+            "Send the email nope because this is private",
+            "Send the email wait I'll check first",
+            "Kauf es stopp weil es privat ist",
+            "Book the hotel but don't click anything I changed my mind",
+            "Book the hotel, wait until tomorrow",
+            "Send the email, wait before sending",
+            "Buch das Hotel, warte bis morgen",
+        ] {
+            assert!(!meaning(text).positive(), "{text} {:?}", meaning(text));
+        }
+    }
+
+    #[test]
+    fn a_second_thought_can_say_how_long() {
+        for thought in [
+            "stop", "hold on", "leave it", "wait", "stopp", "warte", "lass das",
+        ] {
+            for long in [
+                "for a second",
+                "for a moment",
+                "for just a minute",
+                "for an hour",
+                "for now",
+                "für einen Moment",
+                "für eine Minute",
+            ] {
+                for order in ["Send the email", "Buy it", "Buch das Hotel"] {
+                    for joint in [" ", ", ", ". ", " but "] {
+                        let text = format!("{order}{joint}{thought} {long}");
+                        assert!(!meaning(&text).positive(), "{text} {:?}", meaning(&text));
+                        assert!(second_thought(&text, true), "{text}");
+                    }
+                }
+            }
+        }
+        for text in [
+            "Leave the window open for a moment",
+            "Can you stop the music for a moment",
+        ] {
+            assert!(!second_thought(text, true), "{text}");
+        }
+        for text in [
+            "Open the page, wait for a second and click the button",
+            "Press the button, wait for one second and press it again",
+        ] {
+            assert_eq!(meaning(text), Meaning::Asks, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_second_thought_needs_no_punctuation() {
+        for order in [
+            "Send the email",
+            "Book the hotel",
+            "Buy it",
+            "Pay the bill",
+            "Click the send button",
+            "Submit the form",
+            "Schick die Mail ab",
+            "Buch das Hotel",
+        ] {
+            for thought in [
+                "I changed my mind",
+                "I've changed my mind",
+                "leave it",
+                "leave it for later",
+                "forget it",
+                "never mind",
+                "hold on",
+                "wait for me",
+                "let it go",
+                "don't do that",
+                "that's enough",
+                "lass das",
+                "warte auf mich",
+                "ich hab es mir anders überlegt",
+            ] {
+                let text = format!("{order} {thought}");
+                assert!(!meaning(&text).positive(), "{text} {:?}", meaning(&text));
+            }
+        }
+        // The phrase is a name or somebody's words.
+        for text in [
+            "Play let it go",
+            "Find the lyrics of let it go",
+            "Read the article about why he changed my mind",
+            "Send Anna a message to wait for me",
+            "Search for songs called leave it",
+            "Find a train in a moment",
+            "Find a train with one stop",
+            "Find the next bus stop",
+            "Open the page and leave it open",
         ] {
             assert_eq!(meaning(text), Meaning::Asks, "{text}");
         }
