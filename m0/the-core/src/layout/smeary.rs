@@ -522,21 +522,24 @@ impl Smeary {
         let idx = idx.min(lanes.len() - 1);
         self.rebase_active(idx, &lanes);
         let to = Self::fit_offset(self.current_off(), lanes[idx].1, view_len);
-        self.glide_to(to);
+        // Not past an end of the strip: the next arrange would jump back from there.
+        self.glide_to(Self::clamp_off(to, lanes[idx].0, &lanes, view_len));
     }
 
-    /// Clamp a free scroll so the strip never leaves the view behind: the view's
-    /// start stays within `[-gap(), total - view_len + gap()]` (or 0 when the strip
-    /// is shorter than the view).
+    /// The offset `off` from a lane at `anchor`, held so that the strip never leaves
+    /// the view behind: the view's start stays within `[0, total - view_len]`, or at 0
+    /// when the strip is shorter than the view.
+    fn clamp_off(off: f64, anchor: i32, lanes: &[(i32, i32)], view_len: i32) -> f64 {
+        let total = lanes.last().map(|(p, l)| p + l).unwrap_or(0);
+        let max_pos = (total - view_len).max(0) as f64;
+        (anchor as f64 + off).clamp(0.0, max_pos) - anchor as f64
+    }
+
     fn clamp_view(&mut self, view_len: i32) {
         let lanes = self.lane_positions(view_len);
-        let Some(anchor) = lanes.get(self.active).map(|(p, _)| *p as f64) else {
-            return;
-        };
-        let total = lanes.last().map(|(p, l)| p + l).unwrap_or(0) as f64;
-        let max_pos = (total - view_len as f64).max(0.0);
-        let pos = (anchor + self.view_off).clamp(0.0f64.min(max_pos), max_pos);
-        self.view_off = pos - anchor;
+        if let Some(&(anchor, _)) = lanes.get(self.active) {
+            self.view_off = Self::clamp_off(self.view_off, anchor, &lanes, view_len);
+        }
     }
 
     fn recompute_gutters(&mut self, area: LayoutArea, geo: &Geometry) {
@@ -804,11 +807,12 @@ impl Layout for Smeary {
         }
         let view_len = self.axis.main_len(Self::working(area).size);
         self.insert_new_lane(id, view_len);
-        // Map now so the window exists in the Space; arrange places it. A
-        // fullscreen window moved here stays where it is.
+        // Map first so the window is in the Space, then place it. A fullscreen
+        // window moved here stays where it is.
         if !super::keeps_fullscreen_place(space, &window) {
             space.map_element(window, area.rect.loc, false);
         }
+        self.arrange(space, area);
     }
 
     fn adopt(
@@ -1401,6 +1405,27 @@ mod tests {
         assert_eq!(Smeary::fit_offset(-900.0, 300, 1000), end);
         // Longer than the view: start-aligned, no padding.
         assert_eq!(Smeary::fit_offset(-50.0, 1500, 1000), 0.0);
+    }
+
+    #[test]
+    fn a_glide_ends_where_the_next_arrange_leaves_the_view() {
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let mut s = strip(axis, &[&[1], &[2], &[3], &[4]]);
+            s.view_len = 1000 - 2 * edge();
+            for win in [2, 4, 3, 1, 4, 1] {
+                s.focus(win);
+                let to = s.view_off;
+                s.glide = None;
+                s.clamp_view(s.view_len);
+                assert_eq!(s.view_off, to, "{axis:?} {win}");
+            }
+            // A strip that fits the view does not move at all.
+            let mut t = strip(axis, &[]);
+            t.view_len = s.view_len;
+            t.insert_new_lane(1, t.view_len);
+            assert!(!t.focus(1));
+            assert!(!t.anim_active());
+        }
     }
 
     #[test]
