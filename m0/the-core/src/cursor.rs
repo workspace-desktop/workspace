@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+mod find;
 mod theme;
 use theme::{Frame, Frames};
 
@@ -151,9 +152,9 @@ struct IconPaths {
 }
 
 pub(crate) struct CursorCache {
-    theme: xcursor::CursorTheme,
+    theme: find::CursorTheme,
     theme_is_default: bool,
-    default_theme: Option<xcursor::CursorTheme>,
+    default_theme: Option<find::CursorTheme>,
     size: u32,
     paths: HashMap<CursorIcon, IconPaths>,
     targets: HashMap<TargetKey, ImageKey>,
@@ -177,10 +178,10 @@ impl CursorCache {
             .and_then(|s| s.parse().ok())
             .filter(|n| (8..=256).contains(n))
             .unwrap_or(24);
-        Self::new(xcursor::CursorTheme::load(name), name == "default", size)
+        Self::new(find::CursorTheme::load(name), name == "default", size)
     }
 
-    fn new(theme: xcursor::CursorTheme, theme_is_default: bool, size: u32) -> Self {
+    fn new(theme: find::CursorTheme, theme_is_default: bool, size: u32) -> Self {
         Self {
             theme,
             theme_is_default,
@@ -206,7 +207,7 @@ impl CursorCache {
         } else {
             let def = self
                 .default_theme
-                .get_or_insert_with(|| xcursor::CursorTheme::load("default"));
+                .get_or_insert_with(|| find::CursorTheme::load("default"));
             theme::find_icon_path(def, icon)
         };
         let resolved = IconPaths { primary, fallback };
@@ -223,7 +224,7 @@ impl CursorCache {
         }
         let def = self
             .default_theme
-            .get_or_insert_with(|| xcursor::CursorTheme::load("default"));
+            .get_or_insert_with(|| find::CursorTheme::load("default"));
         let found = theme::find_icon_path(def, icon);
         if let Some(entry) = self.paths.get_mut(&icon) {
             entry.fallback = found.clone();
@@ -525,7 +526,7 @@ mod tests {
         let path = dir.join("left_ptr");
         std::fs::write(&path, xcursor_fixture(&[(24, 20), (48, 20)])).unwrap();
 
-        let mut cache = CursorCache::new(xcursor::CursorTheme::load("nonexistent-test"), true, 24);
+        let mut cache = CursorCache::new(find::CursorTheme::load("nonexistent-test"), true, 24);
         cache.paths.insert(
             CursorIcon::Default,
             IconPaths {
@@ -552,7 +553,7 @@ mod tests {
 
     #[test]
     fn fallback_cursors_share_one_entry_across_scales() {
-        let mut cache = CursorCache::new(xcursor::CursorTheme::load("nonexistent-test"), true, 24);
+        let mut cache = CursorCache::new(find::CursorTheme::load("nonexistent-test"), true, 24);
         cache.paths.insert(
             CursorIcon::Default,
             IconPaths {
@@ -571,7 +572,7 @@ mod tests {
 
     #[test]
     fn lru_eviction_preserves_hot_cursors_and_enforces_byte_and_count_caps() {
-        let mut cache = CursorCache::new(xcursor::CursorTheme::load("nonexistent-test"), true, 24);
+        let mut cache = CursorCache::new(find::CursorTheme::load("nonexistent-test"), true, 24);
         let one_mb = vec![0u8; 512 * 512 * 4];
         let hot_key = (CursorIcon::Default, Some(24));
         cache.insert_image(hot_key, Frames::single(&one_mb, (512, 512), (0, 0)));
@@ -606,7 +607,7 @@ mod tests {
         }
 
         // Entry-count cap test with tiny images.
-        let mut small = CursorCache::new(xcursor::CursorTheme::load("nonexistent-test"), true, 24);
+        let mut small = CursorCache::new(find::CursorTheme::load("nonexistent-test"), true, 24);
         let px = [0u8; 16];
         for n in 0..(MAX_CACHED_IMAGES as u32 + 10) {
             small.insert_image(
@@ -634,7 +635,7 @@ mod tests {
         let display = Display::<TheCore>::new().unwrap();
         let dh = display.handle();
         let mut state = TheCore::new(&mut el, display);
-        state.cursors = CursorCache::new(xcursor::CursorTheme::load("nonexistent-test"), true, 24);
+        state.cursors = CursorCache::new(find::CursorTheme::load("nonexistent-test"), true, 24);
         state.cursors.paths.insert(
             CursorIcon::Wait,
             IconPaths {

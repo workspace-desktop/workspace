@@ -1,13 +1,15 @@
 //! Xcursor files can contain dozens of animation frames at every size. Read
 //! the table first so we only allocate and upload the size this output needs.
 
-use super::{CursorIcon, Fourcc, Logical, MemoryBuffer, MemoryRenderBuffer, Point, Transform};
+use super::{
+    find::CursorTheme, CursorIcon, Fourcc, Logical, MemoryBuffer, MemoryRenderBuffer, Point,
+    Transform,
+};
 use smithay::utils::Size;
 use std::{
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
 };
-use xcursor::CursorTheme;
 
 pub(super) struct Frame {
     pub buffer: MemoryRenderBuffer,

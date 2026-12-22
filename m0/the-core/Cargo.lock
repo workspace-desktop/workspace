@@ -2475,7 +2475,6 @@ dependencies = [
  "voice-protocol",
  "wayland-client",
  "x11rb",
- "xcursor",
  "zbus",
  "zeroize",
 ]

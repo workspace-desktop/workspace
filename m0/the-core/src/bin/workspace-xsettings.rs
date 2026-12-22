@@ -12,6 +12,9 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+#[path = "../cursor/find.rs"]
+mod find;
+
 const XCURSOR_IMAGE: u32 = 0xfffd0002;
 
 struct CursorFrame {
@@ -28,7 +31,7 @@ fn word(data: &[u8], offset: usize) -> u32 {
 }
 
 fn find_left_ptr(theme: &str) -> Option<PathBuf> {
-    let lookup = |t: &xcursor::CursorTheme| {
+    let lookup = |t: &find::CursorTheme| {
         let mut best: Option<(PathBuf, usize)> = None;
         for name in ["left_ptr", "default"] {
             if let Some((path, depth)) = t.load_icon_with_depth(name) {
@@ -42,10 +45,10 @@ fn find_left_ptr(theme: &str) -> Option<PathBuf> {
         }
         best.map(|(path, _)| path)
     };
-    let primary = xcursor::CursorTheme::load(theme);
+    let primary = find::CursorTheme::load(theme);
     lookup(&primary).or_else(|| {
         (theme != "default")
-            .then(|| xcursor::CursorTheme::load("default"))
+            .then(|| find::CursorTheme::load("default"))
             .and_then(|fallback| lookup(&fallback))
     })
 }
