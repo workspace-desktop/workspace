@@ -61,11 +61,16 @@ pub(super) fn shown() -> Option<Vec<Named>> {
 /// The process behind the X11 window that shows `title` and has the class
 /// `class`. None if there is no such window, or if it could be more than one app.
 /// The class alone is not enough: the window can be gone by now, and another
-/// one with its class still there.
-pub(super) fn owner_of(found: &[Named], title: &str, class: &str) -> Option<u32> {
-    let mut found = found.iter().filter(|w| w.title == title && w.is(class));
-    let pid = found.next()?.pid;
-    found.all(|w| w.pid == pid).then_some(pid)
+/// one with its class still there. `open` is how many windows looked the same
+/// when the user picked one. With fewer than that here, the picked one may be the
+/// one that went.
+pub(super) fn owner_of(found: &[Named], title: &str, class: &str, open: usize) -> Option<u32> {
+    let found: Vec<_> = found
+        .iter()
+        .filter(|w| w.title == title && w.is(class))
+        .collect();
+    let pid = found.first()?.pid;
+    (found.len() >= open && found.iter().all(|w| w.pid == pid)).then_some(pid)
 }
 
 /// Cut the connection of the X11 app `pid`, for one that a signal cannot end
@@ -236,12 +241,13 @@ fn only_the_window_with_that_title_has_the_owner() {
         window(5, "Mine", "editor"),
         window(5, "Mine", "editor"),
     ];
-    assert_eq!(owner_of(&all, "One", "game"), Some(1));
-    assert_eq!(owner_of(&all, "Mine", "editor"), Some(5));
-    assert_eq!(owner_of(&all, "Same", "game"), None, "two apps");
+    assert_eq!(owner_of(&all, "One", "game", 1), Some(1));
+    assert_eq!(owner_of(&all, "Mine", "editor", 2), Some(5));
+    assert_eq!(owner_of(&all, "Same", "game", 2), None, "two apps");
     // Its window went, and the other one stays.
-    assert_eq!(owner_of(&all[1..2], "One", "game"), None);
-    assert_eq!(owner_of(&all, "One", ""), None);
+    assert_eq!(owner_of(&all[1..2], "One", "game", 1), None);
+    assert_eq!(owner_of(&all[3..4], "Same", "game", 2), None);
+    assert_eq!(owner_of(&all, "One", "", 1), None);
 }
 
 #[test]

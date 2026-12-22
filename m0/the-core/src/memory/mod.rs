@@ -264,6 +264,8 @@ impl TheCore {
             return;
         }
         let Some(wake) = self.memory.worker.as_mut() else {
+            // An idle timer for a missing worker would fire without end.
+            self.memory.awake = false;
             return;
         };
         if wake.write_all(&[active as u8]).is_err() {
@@ -604,6 +606,23 @@ mod tests {
         let off = ConfigDoc::Parsed(serde_json::json!({"notifications":{"memoryWarning":false}}));
         state.memory.configure(&off, Some(&tx));
         assert!(state.memory.worker.is_none());
+    }
+
+    #[test]
+    fn a_worker_that_does_not_start_again_leaves_no_idle_timer() {
+        use crate::shellcfg::ConfigDoc;
+        let mut events = calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = TheCore::new(&mut events, display);
+        let (tx, _rx) = calloop::channel::channel();
+        state.memory.source = Some(Source::Nested("/dev/null".into()));
+        state.memory.configure(&ConfigDoc::Missing, Some(&tx));
+        state.reload_idle(&ConfigDoc::Missing);
+        assert!(state.memory.awake());
+        state.memory.primary(None, None);
+        assert!(state.memory.worker.is_none());
+        state.memory_activity(false);
+        assert!(!state.memory.awake());
     }
 
     #[test]

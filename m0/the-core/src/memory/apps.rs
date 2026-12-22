@@ -546,10 +546,13 @@ pub(crate) struct Target {
 
 impl Target {
     /// Find the app of `win`. Reads every process once, so not for the main
-    /// thread. `owner` holds the process that opened the window's connection.
+    /// thread. `owner` holds the process that opened the window's connection, and
+    /// `same` counts the windows of that connection with the title and the app id
+    /// of `win`, itself included.
     pub fn of(
         win: &crate::bus::WinRecord,
         open: &[crate::bus::WinRecord],
+        same: usize,
         owner: &OwnedFd,
     ) -> Option<Self> {
         let all = processes();
@@ -568,7 +571,12 @@ impl Target {
             owners.extend(shown.iter().flatten().map(|w| w.pid));
             owners.retain(|pid| !bridged(*pid));
             if bridged(win.pid) {
-                Some(super::x11::owner_of(&shown?, &win.title, &win.app_id)?)
+                Some(super::x11::owner_of(
+                    &shown?,
+                    &win.title,
+                    &win.app_id,
+                    same,
+                )?)
             } else {
                 None
             }
@@ -1287,7 +1295,14 @@ mod tests {
     #[test]
     fn a_program_keeps_its_name_when_an_update_replaces_it() {
         let file = std::env::temp_dir().join(format!("the-lock-{}", std::process::id()));
-        std::fs::copy("/usr/bin/sleep", &file).unwrap();
+        // Copied by a program of its own: a file that this process still has open for
+        // writing cannot be run, and another test may start a program just then.
+        let copy = std::process::Command::new("cp")
+            .arg("/usr/bin/sleep")
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(copy.success());
         let mut child = std::process::Command::new(&file).arg("20").spawn().unwrap();
         std::fs::remove_file(&file).unwrap();
         let exe = Identity::read(child.id()).map(|(p, _)| p.exe);
@@ -1315,10 +1330,10 @@ mod tests {
             output: String::new(),
             states: vec![],
         };
-        assert!(Target::of(&win, &[], &owner).is_some());
+        assert!(Target::of(&win, &[], 1, &owner).is_some());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(Target::of(&win, &[], &owner).is_none());
+        assert!(Target::of(&win, &[], 1, &owner).is_none());
     }
 
     #[test]
