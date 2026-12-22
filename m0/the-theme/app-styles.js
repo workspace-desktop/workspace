@@ -45,10 +45,13 @@ function readable(color, bg, fg) {
  */
 export function appPalette({ themeCss = '', dark = false, accent = '#3584e4' } = {}) {
     const { css } = translateTheme(themeCss, dark);
-    const token = (name) => {
+    const token = (name, depth = 0) => {
         // GTK uses the last one when a theme sets a color twice.
-        const v = [...css.matchAll(new RegExp(`@define-color theshell_${name} ([^;]+);`, 'g'))].at(-1)?.[1];
-        return HEX.test(v ?? '') ? v.toLowerCase() : null;
+        const v = [...css.matchAll(new RegExp(`@define-color theshell_${name} ([^;]+);`, 'g'))].at(-1)?.[1].trim() ?? '';
+        // One token may take the color of another.
+        const other = /^@theshell_(\w+)$/.exec(v)?.[1];
+        if (other && depth < 8) return token(other, depth + 1);
+        return HEX.test(v) ? v.toLowerCase() : null;
     };
     const tint = token('panel_tint') ?? token('surface_tint');
     const plain = dark ? '#ffffff' : '#202024';

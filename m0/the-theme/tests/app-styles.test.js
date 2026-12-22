@@ -42,6 +42,11 @@ for (const name of [null, ...middle, ...themes]) {
 }
 
 assert.equal(appPalette({ themeCss: ':root { --theshell-accent: #112233; }\n:root { --theshell-accent: #AABBCC; }' }).accent, '#aabbcc');
+// One token can take the color of another, but not of itself.
+assert.deepEqual(
+    appPalette({ themeCss: ':root { --theshell-panel-tint: #123456; --theshell-accent: var(--theshell-panel-tint); }', dark: true }),
+    appPalette({ themeCss: ':root { --theshell-panel-tint: #123456; --theshell-accent: #123456; }', dark: true }));
+assert.equal(appPalette({ themeCss: ':root { --theshell-accent: var(--theshell-accent); }' }).accent, '#3584e4');
 
 // libadwaita gets both schemes, and nothing that reaches a window without it.
 {
