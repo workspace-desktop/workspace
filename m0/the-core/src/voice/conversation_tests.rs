@@ -560,6 +560,7 @@ fn the_last_request_is_never_an_older_one() {
     assert_eq!(say(&mut c, "Forget that", By::Chatgpt), NOT_SAVED);
     told(&mut c, close, "Closed.", None);
     assert_eq!(c.last_request(), recent);
+    settle(&c);
     let new = s.0.join("voice-memory/new.json/x");
     std::fs::create_dir_all(new).unwrap();
     told(&mut c, "Where is Uppsala?", "In Sweden.", None);
