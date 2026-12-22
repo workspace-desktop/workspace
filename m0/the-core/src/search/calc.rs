@@ -59,14 +59,8 @@ pub fn decimal_separator() -> char {
     })
 }
 
-/// The value of a number literal made of digits, '.' and ','. See
-/// `parseNumberLiteral` in calc.js for the separator rules.
-pub fn parse_number_literal(s: &str, dec: char) -> Option<f64> {
-    let value = plain_literal(s, dec)?.parse::<f64>().ok()?;
-    value.is_finite().then_some(value)
-}
-
-/// The same number without groups and with '.' as the decimal point.
+/// A number literal made of digits, '.' and ',' without its groups and with '.'
+/// as the decimal point. See `plainLiteral` in calc.js for the separator rules.
 fn plain_literal(s: &str, dec: char) -> Option<String> {
     if s.is_empty()
         || s.len() > MAX_LITERAL
