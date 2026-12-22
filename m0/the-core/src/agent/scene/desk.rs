@@ -7,7 +7,7 @@
 use super::{
     card::{Canvas, Card},
     host::{Event, Key, Link},
-    user::Hand,
+    user::{Hand, User},
     Scene, TargetBuffer,
 };
 use smithay::{
@@ -260,6 +260,39 @@ impl Desk {
     }
 }
 
+impl User {
+    /// The user did something here lately, and the agent did nothing since. A
+    /// window on the desktop takes the keyboard, so an agent must not open one.
+    fn asked(&self, within: Duration) -> bool {
+        let recent = |t: Option<Instant>, within| t.is_some_and(|t| t.elapsed() < within);
+        recent(self.last, within)
+            && !recent(self.launched, ANSWER)
+            && self.acted.max(self.launched) < self.last
+    }
+}
+
+#[test]
+fn only_the_user_opens_windows_on_the_desktop() {
+    let asked = |last, acted, launched| {
+        let ago = |secs| Some(Instant::now() - Duration::from_secs(secs?));
+        let mut user = User::default();
+        (user.last, user.acted, user.launched) = (ago(last), ago(acted), ago(launched));
+        [user.asked(ANSWER), user.asked(START)]
+    };
+    assert_eq!(asked(None, None, None), [false, false]);
+    assert_eq!(asked(Some(5), None, None), [true, true]);
+    assert_eq!(asked(Some(20), None, None), [false, true]);
+    assert_eq!(asked(Some(70), None, None), [false, false]);
+    // The agent typed after the user, or before.
+    assert_eq!(asked(Some(5), Some(2), None), [false, false]);
+    assert_eq!(asked(Some(5), Some(8), None), [true, true]);
+    // The agent started a program after the user did something. Its window can
+    // take a while.
+    assert_eq!(asked(Some(20), None, Some(15)), [false, false]);
+    assert_eq!(asked(Some(5), None, Some(8)), [false, false]);
+    assert_eq!(asked(Some(5), None, Some(15)), [true, true]);
+}
+
 impl Scene {
     pub(in crate::agent) fn desk_fd(&self) -> Option<BorrowedFd<'_>> {
         self.desk.as_ref().map(|d| d.link.fd())
@@ -478,15 +511,6 @@ impl Scene {
         }
     }
 
-    /// The user did something here lately, and the agent did nothing since. A
-    /// window on the desktop takes the keyboard, so an agent must not open one.
-    fn asked(&self, within: Duration) -> bool {
-        let recent = |t: Option<Instant>, within| t.is_some_and(|t| t.elapsed() < within);
-        recent(self.user.last, within)
-            && !recent(self.user.launched, ANSWER)
-            && self.user.acted < self.user.last
-    }
-
     /// Whether a window that just opened belongs on the desktop as well: the
     /// dialogs of a pulled-out window, and what the user opens from it.
     pub(super) fn follows(&self, window: &Window) -> bool {
@@ -513,7 +537,7 @@ impl Scene {
                 return false;
             };
             if other.id() == client.id() {
-                if !self.asked(ANSWER) {
+                if !self.user.asked(ANSWER) {
                     return false;
                 }
                 // X11 apps all come through one bridge, so others may be hidden.
@@ -527,7 +551,7 @@ impl Scene {
                         .any(|c| c.id() == client.id());
             }
             let other = pid(&other);
-            self.asked(START)
+            self.user.asked(START)
                 && crate::windows::proc_start_time(other)
                     .is_some_and(|start| crate::windows::pid_descends_from(own, other, start))
         })
