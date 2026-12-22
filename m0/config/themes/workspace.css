@@ -1,0 +1,246 @@
+/* Workspace. Panes of glass: the blurred background colors the pane, a wash
+ * of white and grey lights it from the top left, and one fine rim catches the light. Groups inside
+ * a pane are a thinner sheet of the same glass. */
+:root {
+  --theshell-surface-tint: light-dark(#fafafa, #13151b);
+  --theshell-panel-tint: light-dark(#fafafa, #13151b);
+  --theshell-panel-fg: light-dark(#171717, #ededed);
+  --theshell-backdrop-tint: var(--theshell-panel-tint);
+  --theshell-accent-fg: var(--theshell-accent-text);
+  --theshell-arrow-bg: mix(var(--theshell-panel-glass), light-dark(#f4f6fb, #4a5064), 0.45);
+}
+
+.bar-surface, .theshell-launcher {
+  background-color: var(--theshell-surface-glass);
+  color: var(--theshell-panel-fg);
+}
+.bar-surface {
+  background-image: linear-gradient(to bottom, alpha(light-dark(#ffffff, #dfe6ff), 0.15), alpha(light-dark(#ffffff, #dfe6ff), 0.03));
+  box-shadow: inset 0 -1px alpha(currentColor, 0.10);
+}
+.bar-dock, .theshell-launcher {
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.13), inset 0 1px 1px 1px alpha(#ffffff, 0.24);
+}
+.theshell-menu, .toast, .theshell-widget { background-color: var(--theshell-panel-glass); }
+/* The light on every pane. In light mode a white veil keeps text readable. */
+.theshell-menu, .toast, .theshell-widget, .theshell-launcher, .magic .sheet, .shot-pill, .shot-audio-menu {
+  background-image: linear-gradient(160deg, alpha(light-dark(#ffffff, #dfe6ff), 0.16), alpha(light-dark(#d9dde6, #dfe6ff), 0.05) 46%, transparent 64%, alpha(light-dark(#ffffff, #dfe6ff), 0.07)),
+                    linear-gradient(to bottom, light-dark(#ffffff57, #ffffff00), light-dark(#ffffff38, #ffffff00));
+}
+/* The compositor does not blur behind the screenshot tool, and the Magic Cursor
+   keeps more of its tint because people read and type in it. */
+.magic .sheet, .shot-pill, .shot-audio-menu { background-color: var(--theshell-panel-bg); }
+.magic .sheet, .shot-pill, .shot-audio-menu, .theshell-menu, .toast, .theshell-widget {
+  color: var(--theshell-panel-fg);
+  border-radius: 16px;
+  box-shadow: inset 0 1px 1px alpha(#ffffff, 0.24), inset 0 -1px 1px alpha(#ffffff, 0.05), 0 6px 22px -6px rgba(0,0,0,0.14);
+}
+.magic .sheet, .shot-pill, .shot-audio-menu, .theshell-menu, .theshell-widget, .toast:not(.toast-critical) {
+  border: 1px solid alpha(currentColor, 0.14);
+  border-top-color: alpha(light-dark(#8a8f9a, #ffffff), 0.26);
+}
+.toast:not(.toast-critical) { border-color: alpha(var(--theshell-accent), 0.48); }
+/* The app grid's sheet is frosted glass over the whole screen: the light
+   only, no white veil, so the blurred wallpaper's colours come through. */
+.theshell-grid {
+  background-color: var(--theshell-backdrop-bg);
+  background-image: linear-gradient(160deg, alpha(light-dark(#ffffff, #dfe6ff), 0.16), alpha(light-dark(#d9dde6, #dfe6ff), 0.05) 46%, transparent 64%, alpha(light-dark(#ffffff, #dfe6ff), 0.07));
+  color: var(--theshell-panel-fg);
+  border-radius: 20px 20px 0 0;
+  box-shadow: inset 0 1px 1px alpha(#ffffff, 0.26);
+}
+.sort-bar button:not(.suggested-action), .folder-head button, .folder-head label {
+  color: var(--theshell-panel-fg);
+}
+.sort-bar button:not(.suggested-action), .folder-head button {
+  background: alpha(currentColor, 0.09);
+}
+.sort-bar button:not(.suggested-action):hover, .folder-head button:hover { background: alpha(currentColor, 0.16); }
+.page-dot { background: alpha(var(--theshell-panel-fg), 0.35); }
+.page-dot.current { background: var(--theshell-panel-fg); }
+.grid-label, .theshell-launcher list, .theshell-launcher row:not(:selected) { color: var(--theshell-panel-fg); }
+.theshell-launcher { border-radius: 16px; }
+.theshell-launcher row, .day-number, .start-list row, .grid-cell { border-radius: 9px; }
+.theshell-menu .day-name, .day-number.other-month, .toast-app, .notif-app, .notif-when { opacity: 0.8; }
+
+.theshell-setup, .theshell-placeholder, .settings-dialog, .theshell-monitor,
+.theshell-settings, .theshell-trial {
+  background-color: light-dark(#f1f2f4, #16181d);
+  background-image: linear-gradient(165deg, light-dark(#fbfbfc, #22252c), light-dark(#f1f2f4, #191b21) 46%, light-dark(#e3e5e9, #121419));
+  color: var(--theshell-panel-fg);
+}
+.theshell-setup .titlebar, .theshell-placeholder .titlebar, .settings-dialog .titlebar,
+.theshell-monitor .titlebar, .theshell-settings .titlebar, .theshell-trial .titlebar {
+  background: alpha(var(--theshell-panel-tint), 0.42);
+  color: var(--theshell-panel-fg);
+  border-bottom: 1px solid alpha(currentColor, 0.09);
+  box-shadow: inset 0 1px alpha(#ffffff, 0.14);
+}
+.settings-sidebar {
+  background: alpha(light-dark(#ffffff, #8fa3d8), 0.09);
+  color: var(--theshell-panel-fg);
+}
+.settings-nav-group, .settings-sidebar row label, .settings-nav-row image,
+.titlebar button image, .apps-category-icon, .prompt-title, .prompt-body { color: var(--theshell-panel-fg); }
+.settings-nav-group, .settings-row-subtitle, .dim-label, .search-header, .search-subtitle { opacity: 0.8; }
+.settings-style, .monitor-tile, .theshell-setup .boxed-list, .settings-card, .notif-row {
+  color: var(--theshell-panel-fg);
+  background: linear-gradient(135deg, alpha(light-dark(#ffffff, #dfe6ff), 0.15), alpha(light-dark(#ffffff, #dfe6ff), 0.04) 70%, alpha(light-dark(#ffffff, #dfe6ff), 0.07)),
+              linear-gradient(to bottom, light-dark(#ffffff4d, #08090c3d), light-dark(#ffffff4d, #08090c3d));
+  border: 1px solid alpha(currentColor, 0.11);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 1px alpha(#ffffff, 0.16), 0 4px 14px -6px rgba(0,0,0,0.14);
+}
+.settings-style { padding: 12px 16px; }
+.settings-previews, .magic .preview, .qs-sub {
+  background: alpha(light-dark(#8a93a6, #000000), 0.14);
+  color: var(--theshell-panel-fg);
+  border: 1px solid alpha(currentColor, 0.09);
+  border-radius: 12px;
+  box-shadow: inset 0 1px 3px rgba(0,0,0,0.12), 0 1px alpha(#ffffff, 0.07);
+}
+.settings-previews { padding: 6px; }
+.prompt-card {
+  background: var(--theshell-panel-tint);
+  color: var(--theshell-panel-fg);
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 16px;
+  box-shadow: 0 6px 22px -6px rgba(0,0,0,0.14);
+}
+.settings-badge, .settings-problem, .ts-notice-warning { color: light-dark(#674400, #f8d675); }
+.settings-badge-on { color: light-dark(#074f28, #8ff0a4); }
+.theshell-menu .menu-item-destructive { color: light-dark(#a30e23, #ff9999); }
+.settings-dialog entry, .magic entry, .theshell-settings entry, .theshell-placeholder entry,
+.settings-search, .theshell-menu entry, .theshell-launcher entry, .prompt-card entry, .start-search-field {
+  color: var(--theshell-panel-fg);
+  background: alpha(light-dark(#ffffff, #000000), 0.26);
+  border: 1px solid alpha(currentColor, 0.15);
+  border-radius: 9px;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.10), 0 1px alpha(#ffffff, 0.07);
+}
+
+/* Buttons are a brighter patch of the pane. Rows and app tiles stay flat until hover. */
+.magic button:not(.flat):not(.send):not(:checked),
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action),
+.theshell-setup button:not(.flat):not(.suggested-action),
+.placeholder-app,
+.monitor-switcher button:not(:checked),
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter),
+.qs-pill, .qs-chev, .qs-round, .toast-action, .notif-clear, .start-footer button, .settings-segment,
+.settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked),
+.prompt-card button:not(.suggested-action),
+.taskbar-item:hover, .grid-cell:hover {
+  background: linear-gradient(to bottom, alpha(light-dark(#ffffff, #e6ebff), 0.15), alpha(light-dark(#ffffff, #e6ebff), 0.06));
+  color: var(--theshell-panel-fg);
+  border-color: alpha(currentColor, 0.13);
+  box-shadow: inset 0 1px alpha(#ffffff, 0.15), 0 1px 4px -1px rgba(0,0,0,0.14);
+  text-shadow: none;
+}
+/* Corners belong to the button, not to its state: a button keeps them when it is
+ * chosen, pressed or under the pointer. No state in these selectors. */
+.magic button:not(.flat):not(.send), .settings-dialog button:not(.flat), .theshell-setup button:not(.flat):not(.setup-swatch),
+.placeholder-app, .monitor-switcher button, .shot-pill button:not(.shot-round),
+.qs-pill, .toast-action, .notif-clear, .start-footer button, .settings-segment,
+.settings-card button:not(.flat):not(.up):not(.down), .prompt-card button,
+.taskbar-item, .grid-cell, button.suggested-action { border-radius: 9px; }
+.qs-pill, .qs-chev, .qs-round, .toast-action, .notif-clear, .start-cell, .start-tile,
+.kickoff-app, .start-footer button, .settings-segment, .settings-sidebar row {
+  border-style: solid;
+  border-width: 1px;
+}
+.settings-sidebar row, .start-cell, .start-tile, .kickoff-app { border-color: transparent; }
+.start-cell, .start-tile, .kickoff-app { background: transparent; border-radius: 10px; }
+button.suggested-action { text-shadow: none; }
+/* The app grid's sort bar stays a row of pills, the chosen one included. */
+.sort-bar button { border-radius: 99px; }
+.qs-split-main { border-radius: 8px 0 0 8px; }
+.qs-chev { border-radius: 0 8px 8px 0; }
+.qs-round { border-radius: 99px; }
+.magic button:not(.flat):not(.send):not(:checked):hover,
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action):hover,
+.theshell-setup button:not(.flat):not(.suggested-action):hover,
+.placeholder-app:hover,
+.monitor-switcher button:not(:checked):hover,
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter):hover,
+.qs-pill:hover, .qs-round:hover, .qs-chev:hover, .toast-action:hover, .notif-clear:hover,
+.start-cell:hover, .start-tile:hover, .kickoff-app:hover, .start-footer button:hover,
+.settings-segment:hover, .settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):hover,
+.prompt-card button:not(.suggested-action):hover {
+  background-image: linear-gradient(to bottom, alpha(light-dark(#ffffff, #e6ebff), 0.24), alpha(light-dark(#ffffff, #e6ebff), 0.12));
+  border-color: alpha(currentColor, 0.24);
+  box-shadow: inset 0 1px alpha(#ffffff, 0.22), 0 3px 8px -2px rgba(0,0,0,0.14);
+}
+.magic .send, .magic button:checked, .monitor-switcher button:checked,
+.shot-pill button.shot-on, .shot-pill button:checked,
+.qs-pill:checked, .qs-chev.on, .settings-segment:checked, .settings-choice button:checked,
+button.suggested-action, .day-number.today, .theshell-launcher row:selected {
+  background-color: var(--theshell-accent);
+  background-image: linear-gradient(to bottom, mix(var(--theshell-accent), #ffffff, 0.20), var(--theshell-accent) 45%, var(--theshell-accent) 78%, shade(var(--theshell-accent), 0.92));
+  color: var(--theshell-accent-fg);
+  border-color: shade(var(--theshell-accent), 0.92);
+  box-shadow: inset 0 1px rgba(255,255,255,0.26), 0 2px 8px alpha(var(--theshell-accent), 0.14);
+}
+.qs-pill:checked:hover:not(:active), .qs-chev.on:hover:not(:active), button.suggested-action:hover:not(:active), .settings-segment:checked:hover:not(:active) {
+  border-color: mix(var(--theshell-accent), #ffffff, 0.42);
+  box-shadow: inset 0 1px rgba(255,255,255,0.14), 0 2px 11px 2px alpha(var(--theshell-accent), 0.14);
+}
+.magic button:active, .settings-dialog button:active, .theshell-setup button:active,
+.placeholder-app:active, .monitor-switcher button:active, .shot-pill button:not(.shot-shutter):active,
+.qs-pill:active, .qs-chev.on:active, .qs-chev:active, .qs-round:active, .toast-action:active, .notif-clear:active,
+.start-cell:active, .start-tile:active, .kickoff-app:active, .start-footer button:active, .taskbar-item:active,
+.settings-segment:active, .settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):active,
+.prompt-card button:not(.suggested-action):active,
+.prompt-card button:active, .theshell-trial button:active, button.suggested-action:active {
+  transform: translateY(1px);
+  transition: none;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.20), 0 1px alpha(#ffffff, 0.07);
+}
+.quick-settings scale .scale-track, .settings-card scale .scale-track {
+  background: alpha(var(--theshell-panel-fg), 0.14);
+  border: none;
+  box-shadow: inset 0 1px 2px rgba(0,0,0,0.10);
+  border-radius: 99px;
+  min-height: 6px;
+}
+.quick-settings scale .scale-fill, .settings-card scale .scale-fill { margin: 0; }
+.quick-settings scale .scale-fill, .settings-card scale .scale-fill {
+  background: var(--theshell-accent);
+  border: none;
+  border-radius: 99px;
+  box-shadow: none;
+}
+.quick-settings scale .scale-thumb, .settings-card scale .scale-thumb {
+  background: linear-gradient(to bottom, #ffffff, #f0f0f0);
+  border: 1px solid rgba(0,0,0,0.12);
+  box-shadow: 0 2px 4px rgba(0,0,0,0.14);
+}
+.theshell-settings switch, .theshell-menu switch {
+  background: alpha(var(--theshell-panel-fg), 0.13);
+  border: 1px solid alpha(var(--theshell-panel-fg), 0.13);
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.14);
+}
+.theshell-settings switch:checked, .theshell-menu switch:checked {
+  background: linear-gradient(to bottom, var(--theshell-accent), shade(var(--theshell-accent), 0.86));
+  box-shadow: inset 0 1px 1px rgba(255,255,255,0.14), 0 2px 8px alpha(var(--theshell-accent), 0.14);
+}
+switch .switch-thumb {
+  background: linear-gradient(to bottom, #ffffff, #f0f0f0);
+  border: 1px solid rgba(0,0,0,0.08);
+  box-shadow: 0 2px 4px rgba(0,0,0,0.14);
+}
+.settings-sidebar row:selected, .theshell-menu .menu-item:hover, .start-list row:hover,
+.theshell-launcher row:not(:selected):hover { background: alpha(var(--theshell-accent), 0.12); }
+.theshell-menu separator, .settings-row-sep, .settings-split-sep { background: alpha(var(--theshell-panel-fg), 0.1); }
+.settings-row, .settings-sidebar row, .theshell-setup row { border-radius: 10px; }
+.settings-row:hover, .settings-sidebar row:not(:selected):hover, .theshell-setup row:hover {
+  background: alpha(var(--theshell-accent), 0.05);
+}
+.magic .dim-label, .shot-audio-menu image, .shot-hint, .monitor-level,
+.theshell-setup button.flat, .settings-dialog button.flat, .theshell-monitor button.flat, .theshell-trial button.flat,
+.theshell-setup list, .theshell-placeholder list { color: var(--theshell-panel-fg); }
+.shot-pill label, .shot-audio-menu label { color: inherit; }
+.theshell-placeholder list, .theshell-placeholder row { background: transparent; }
+.monitor-badge-rust { color: light-dark(#752500, #ffb08a); }
+.monitor-badge-js { color: light-dark(#063d70, #a8d1ff); }
+.monitor-badge-x11 { color: light-dark(#224e07, #c6f0aa); }
+.monitor-badge-stale { color: light-dark(#644200, #f8d675); }

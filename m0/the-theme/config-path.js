@@ -260,6 +260,16 @@ export function watchPaths(getPaths, onChange, { delayMs = 200, ensureDirs = [],
         }
         return failed;
     };
+    handle.cancel = () => {
+        for (const id of [debounce, retry, poll]) {
+            if (id) GLib.source_remove(id);
+        }
+        debounce = retry = poll = 0;
+        for (const monitor of handle.monitors.values()) monitor.cancel();
+        handle.monitors.clear();
+        handle.wanted.clear();
+        handle.awaited.clear();
+    };
     refresh();
     return handle;
 }
