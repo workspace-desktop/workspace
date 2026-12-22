@@ -3276,6 +3276,83 @@ fn a_field_is_found_again_after_its_number_moved() {
     let mut three = two();
     three.push(node(44., true));
     assert_eq!(find(three, 1009), None);
+    // The list hides the names, so the number counts with the words it shows.
+    let named = || {
+        let rows = [
+            (2., false, "Address"),
+            (24., true, "City"),
+            (44., true, "Date"),
+        ];
+        Vec::from(rows.map(|(y, page, name)| Node {
+            name: name.into(),
+            ..node(y, page)
+        }))
+    };
+    assert_eq!(find(named(), 1003), Some(44.));
+    assert_eq!(find(named(), 1001), None);
+    let c = controls::Controls::of(TaskId(1), 5, named(), false);
+    let bar = c.locate(5, "Address bar", Some(1001));
+    assert_eq!(bar.map(|a| a.y), Some(2.));
+}
+
+/// Without a plan of its own, a cookie notice in the way ended the question.
+#[test]
+fn a_question_about_an_own_window_leaves_the_cookie_notice_alone() {
+    let own = Grant {
+        place: Place::Window { window: 7 },
+        ..grant("one")
+    };
+    for (place, look_only, words, how, dismisses) in [
+        (grant("one"), false, "What is the heading?", "read", true),
+        (grant("one"), true, "Find a cheap flight", "interact", true),
+        (own.clone(), false, "What is the heading?", "read", false),
+        (own.clone(), true, "Find a cheap flight", "interact", false),
+        (own.clone(), false, "Find a cheap flight", "interact", true),
+    ] {
+        let mut s = Session::default();
+        s.out.look_only = look_only;
+        route(&mut s, &place, words, json!({"route":how}));
+        let t = &s.tasks[0];
+        assert_eq!(t.can_dismiss(&s.out), dismisses, "{words} {look_only}");
+    }
+}
+
+/// The check of a click can break off like the plan does.
+#[tokio::test]
+async fn a_review_that_breaks_off_does_not_hold_the_task() {
+    let mut s = Session::default();
+    let g = grant("one");
+    route(&mut s, &g, "Click the button", json!({"route":"interact"}));
+    s.picture(frame(5, &g));
+    let step = Step::Press {
+        key: "Enter".into(),
+    };
+    s.tasks[0].pending = Some(Pending::Review(40, step));
+    let server = selection::SERVER;
+    let client = Client::new(Provider::Ollama { server }, "local".into()).unwrap();
+    let mut runner = Runner::new(s, client);
+    runner.break_off(40);
+    runner.advance(&Numbered).await;
+    let t = &runner.session.tasks[0];
+    assert!(!matches!(t.pending, Some(Pending::Review(..))));
+    assert_ne!(t.record.state, TaskState::Working);
+}
+
+/// "What does this cost?" and then "make it two" is work and not a question.
+#[test]
+fn a_change_after_a_question_may_act() {
+    let mut s = Session::default();
+    let g = grant("one");
+    route(&mut s, &g, "What is the heading?", json!({"route":"read"}));
+    assert!(s.tasks[0].read_only);
+    route(
+        &mut s,
+        &g,
+        "Change the destination to Paris.",
+        json!({"route":"continue","task":1}),
+    );
+    assert_eq!(s.tasks.len(), 1);
+    assert!(!s.tasks[0].read_only);
 }
 
 #[test]

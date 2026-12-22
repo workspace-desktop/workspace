@@ -695,7 +695,7 @@ impl Session {
                 t.preview = None;
                 t.reference = reference;
                 t.said = said;
-                t.record.words.push_back(self.heard.clone());
+                append(&mut t.record.words, self.heard.clone(), 4);
                 t.record.title = title(&self.heard);
                 t.needs_input = r.route == Interact;
                 t.read_only = r.route == Read;
@@ -852,6 +852,8 @@ impl Session {
                         }
                         append(&mut t.record.words, self.heard.clone(), 4);
                         t.needs_input = false;
+                        // A question got here first. These words ask for a change.
+                        t.read_only = false;
                         if t.watching {
                             t.revise(&mut self.out)
                         } else if t.record.state == TaskState::Paused {

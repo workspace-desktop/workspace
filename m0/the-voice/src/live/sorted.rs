@@ -131,6 +131,48 @@ async fn local(says: &'static str) -> (String, mpsc::Receiver<Value>) {
 /// Say it once. This is what Core gets, and how the screen model took it.
 /// The work goes on for a moment, as the first step can follow the answer.
 async fn say(config: VoiceConfig, words: &'static str, schema: Schema) -> (Body, Option<bool>) {
+    let (said, screen, _running) = turn(config, words, schema).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    (said, screen)
+}
+
+/// The same, until Claude has got that many requests.
+async fn say_and_wait(
+    config: VoiceConfig,
+    words: &'static str,
+    schema: Schema,
+    claude: &mpsc::Receiver<(String, String)>,
+    count: usize,
+) -> (Body, Option<bool>, Vec<(String, String)>) {
+    let (said, screen, _running) = turn(config, words, schema).await;
+    let mut got = Vec::new();
+    for _ in 0..1000 {
+        got.extend(asked(claude));
+        if got.len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (said, screen, got)
+}
+
+/// Voice and its two connections, until this is dropped.
+struct Running {
+    task: tokio::task::JoinHandle<()>,
+    _connections: [UnixStream; 2],
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+
+async fn turn(
+    config: VoiceConfig,
+    words: &'static str,
+    schema: Schema,
+) -> (Body, Option<bool>, Running) {
     let (mut core, peer) = UnixStream::pair().unwrap();
     let (mut live, live_peer) = UnixStream::pair().unwrap();
     let task = tokio::spawn(crate::serve_with_live(
@@ -192,9 +234,11 @@ async fn say(config: VoiceConfig, words: &'static str, schema: Schema) -> (Body,
         screen = Some(alone);
         result = next(&mut core).await;
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    task.abort();
-    (result, screen)
+    let running = Running {
+        task,
+        _connections: [core, live],
+    };
+    (result, screen, running)
 }
 
 fn reply(text: &str) -> Tool {
@@ -299,10 +343,10 @@ async fn the_model_that_answers_hands_over_what_needs_the_screen() {
     ] {
         let claude = steps(&[Some(NOTHING)]);
         let (url, seen) = local(says).await;
-        let (_, screen) = say(config(&url, format), words, schema).await;
+        let config = config(&url, format);
+        let (_, screen, asked) = say_and_wait(config, words, schema, &claude, 1).await;
         assert_eq!(screen, Some(false), "{says}");
         assert_eq!(seen.try_iter().count(), 1);
-        let asked = asked(&claude);
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].0, SCREEN);
         assert!(asked[0].1.contains(words));
@@ -340,9 +384,8 @@ async fn claude_answers_with_the_model_for_answers() {
         ..config("http://127.0.0.1:9/v1", Format::Tools)
     };
     let words = "What is the capital of France?";
-    let (_, screen) = say(config, words, Schema::ReplyOnly).await;
+    let (_, screen, asked) = say_and_wait(config, words, Schema::ReplyOnly, &claude, 1).await;
     assert_eq!(screen, None);
-    let asked = asked(&claude);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].0, ANSWERS);
 }
@@ -411,9 +454,9 @@ async fn a_hand_over_with_a_reason_still_reaches_the_screen() {
             claude_model: Some(ANSWERS.into()),
             ..config("http://127.0.0.1:9/v1", Format::Tools)
         };
-        let (said, screen) = say(config, words, Schema::ReplyOnly).await;
+        let (said, screen, asked) =
+            say_and_wait(config, words, Schema::ReplyOnly, &claude, 2).await;
         assert_eq!(screen, Some(false), "{says}: {said:?}");
-        let asked = asked(&claude);
         assert_eq!(asked.len(), 2, "{says}");
         assert_eq!((&*asked[0].0, &*asked[1].0), (ANSWERS, SCREEN), "{says}");
         assert!(asked[1].1.contains("T3 Code"), "{says}");

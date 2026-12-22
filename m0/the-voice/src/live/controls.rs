@@ -40,19 +40,19 @@ impl Controls {
             .take(72)
             .enumerate()
     }
-    /// A field has no name here, because apps put what is typed into it.
-    /// Say at least whether it belongs to the page or to the browser.
+    /// The name of a control in the list. A field has none here, because apps
+    /// put what is typed into it. Say at least whether it belongs to the page or
+    /// to the browser.
+    fn shown<'a>(&self, frame: u64, n: &'a live_tree::Node) -> &'a str {
+        match n.role {
+            Role::Field if n.page => ON_PAGE,
+            Role::Field if self.nodes(frame).iter().any(|n| n.page) => "Address bar",
+            _ => &n.name,
+        }
+    }
     pub fn list(&self, frame: u64) -> Vec<Value> {
-        let page = self.nodes(frame).iter().any(|n| n.page);
         self.named(frame)
-            .map(|(i, n)| {
-                let name = match n.role {
-                    Role::Field if n.page => ON_PAGE,
-                    Role::Field if page => "Address bar",
-                    _ => &n.name,
-                };
-                json!([1001 + i, format!("{:?}", n.role), name])
-            })
+            .map(|(i, n)| json!([1001 + i, format!("{:?}", n.role), self.shown(frame, n)]))
             .collect()
     }
     /// The numbers of the text fields on the page.
@@ -71,6 +71,7 @@ impl Controls {
             if let Some(n) = node.filter(|n| {
                 n.name.eq_ignore_ascii_case(name)
                     || name == "control"
+                    || name == self.shown(frame, n)
                     || n.role == Role::Field && n.name.is_empty() && (name != ON_PAGE || n.page)
             }) {
                 return Some(n.area);

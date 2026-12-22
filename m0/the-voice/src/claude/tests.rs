@@ -284,6 +284,22 @@ fn turn(schema: Schema, format: Format, long: bool) -> Turn {
     }
 }
 
+/// Quotes and new lines take two bytes on the way to this process.
+#[test]
+fn the_longest_turn_fits_into_the_request() {
+    let quotes = |n| "\"".repeat(n);
+    let said = (quotes(1024), quotes(1024));
+    let turn = Turn {
+        text: quotes(voice_protocol::MAX_TRANSCRIPT_BYTES),
+        earlier: vec![said; 4],
+        facts: vec![quotes(300); 5],
+        ..turn(Schema::Phase1, Format::Tools, true)
+    };
+    assert!(chatgpt::valid(&turn.text, &turn.earlier, &turn.facts));
+    let bytes = serde_json::to_vec(&turn).unwrap().len();
+    assert!((16 * 1024..MAX_INPUT).contains(&bytes), "{bytes}");
+}
+
 fn answer(reply: String, turn: &Turn) -> Result<Value> {
     let server = server(vec![reply]);
     let saved = load(&with_key()).unwrap().unwrap();

@@ -407,12 +407,23 @@ impl<'a> Listener<'a> {
             Mode::Ignoring {
                 silent,
                 change,
-                shown,
+                mut shown,
                 mut probe,
             } => {
-                let reads = at < shown;
+                let mut reads = at < shown;
+                if reads {
+                    match self.engine.feed(pcm) {
+                        // The model holds 30 seconds. From here on it only
+                        // matters whether somebody still talks.
+                        Err(ErrorCode::TranscriptionFailed) => {
+                            self.engine.clear();
+                            self.show(Attending::NeedsName, "");
+                            (reads, shown) = (false, 0);
+                        }
+                        result => result?,
+                    }
+                }
                 let silent = if reads {
-                    self.engine.feed(pcm)?;
                     self.engine.activity().1
                 } else if self.engine.detect(pcm)? {
                     0

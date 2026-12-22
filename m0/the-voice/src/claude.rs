@@ -26,7 +26,8 @@ const ENTRY: &str = "key";
 const FOR_ANSWERS: &str = "claude-haiku-5-5";
 const FOR_SCREEN: &str = "claude-opus-5-5";
 const MAX_KEY: usize = 512;
-const MAX_INPUT: usize = 16 * 1024;
+/// The words, four turns and five facts, with every byte of them escaped twice.
+const MAX_INPUT: usize = 64 * 1024;
 const MAX_CATALOG: usize = 2 * 1024 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 const MAX_EVENT: usize = 64 * 1024;

@@ -46,6 +46,9 @@ impl AudioSource for Fake {
     }
 }
 
+/// The model can't make words of this.
+const NOISE: &str = "\u{0}";
+
 struct Recognizer {
     text: &'static str,
     voiced: bool,
@@ -59,6 +62,9 @@ impl Speech for Recognizer {
         self.voiced.then(|| "switch to workspace two".into())
     }
     fn finish(&mut self, _: &AtomicBool) -> Result<Option<String>, ErrorCode> {
+        if self.text == NOISE {
+            return Err(ErrorCode::TranscriptionFailed);
+        }
         Ok(self.voiced.then(|| self.text.to_owned()))
     }
     fn clear(&mut self) {
@@ -374,6 +380,37 @@ async fn warm_reuses_weights_and_expires() {
     s.exit().await;
     assert_eq!(s.loads.load(Ordering::SeqCst), 1);
     assert_eq!(s.count(), 0);
+}
+
+#[tokio::test]
+async fn noise_does_not_cost_the_loaded_model() {
+    let mut s = Session::new(200, SUCCESS, false, NOISE).await;
+    s.config.warm_seconds = 1;
+    let code = ErrorCode::TranscriptionFailed;
+    for _ in 0..2 {
+        s.listen().await;
+        assert_eq!(s.stop().await, Body::Error { code });
+        s.id += 1;
+    }
+    s.exit().await;
+    assert_eq!(s.loads.load(Ordering::SeqCst), 1);
+}
+
+/// Core sends Cancel while the result is on its way. That must not end the
+/// process, because tasks can still run in it.
+#[tokio::test]
+async fn a_late_cancel_after_a_hold_is_answered() {
+    let mut s = Session::new(200, SUCCESS, false, PRIVATE).await;
+    s.config.warm_seconds = 1;
+    s.submit().await;
+    assert!(matches!(s.receive().await, Body::Result(_)));
+    s.send(Body::Cancel {}).await;
+    assert_eq!(s.receive().await, Body::Cancelled {});
+    s.id += 1;
+    s.requests.lock().unwrap().clear();
+    s.submit().await;
+    assert!(matches!(s.receive().await, Body::Result(_)));
+    s.exit().await;
 }
 
 #[tokio::test]

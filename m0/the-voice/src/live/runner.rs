@@ -73,6 +73,14 @@ impl Runner {
         });
     }
 
+    /// Request `id` ends without an answer.
+    #[cfg(test)]
+    pub(super) fn break_off(&mut self, id: u64) {
+        let handle = self.jobs.spawn(std::future::pending());
+        handle.abort();
+        self.running.insert(id, handle);
+    }
+
     pub fn dispatch(&mut self) -> Vec<Effect> {
         let mut output = Vec::new();
         for effect in self.session.drain() {
@@ -95,7 +103,7 @@ impl Runner {
                                     t.cookie.is_none()
                                         && t.preview.is_none()
                                         && t.ink.is_empty()
-                                        && t.can_dismiss()
+                                        && t.can_dismiss(&self.session.out)
                                 })
                                 && !self.session.tasks.iter().any(|t| {
                                     t.watching
@@ -281,6 +289,8 @@ impl Runner {
                         let id=self.running.iter().find_map(|(&id,h)|(h.id()==e.id()).then_some(id));
                         if let Some(id)=id{
                             self.running.remove(&id);
+                            // Only one of the two waits for this number.
+                            self.session.reviewed(id,Verdict::Unavailable);
                             self.session.reply(id,Err(Failure::Unavailable),pointer);
                         }
                     }

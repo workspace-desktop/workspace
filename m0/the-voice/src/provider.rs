@@ -694,11 +694,10 @@ impl Output {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "needs the recorded answers of a real model"]
     fn recorded_granite_events() {
         let path = "/tmp/ui-shots/voice-mode/spike/raw/llm-gpu-granite3.jsonl";
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return;
-        };
+        let raw = std::fs::read_to_string(path).expect(path);
         let mut count = 0;
         for record in raw.lines() {
             let row: Value = serde_json::from_str(record).unwrap();

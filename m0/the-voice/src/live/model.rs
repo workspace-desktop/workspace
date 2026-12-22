@@ -78,8 +78,11 @@ impl Client {
         {
             return Err(Invalid);
         }
+        // Ollama's names for a model on its own servers, as Settings knows them.
+        // `local_vision` asks the server itself before anything is sent.
+        let name = model.to_ascii_lowercase();
         if matches!(provider, Provider::Ollama { .. })
-            && model.to_ascii_lowercase().contains("cloud")
+            && (name.ends_with(":cloud") || name.ends_with("-cloud"))
         {
             return Err(Invalid);
         }
@@ -416,6 +419,11 @@ mod tests {
             "test:cloud".into()
         )
         .is_err());
+        // Settings offers this one, because it runs here.
+        let here = Provider::Ollama {
+            server: selection::SERVER,
+        };
+        assert!(Client::new(here, "cloudy:7b".into()).is_ok());
         let client = Arc::new(
             Client::new(
                 Provider::ChatGpt {

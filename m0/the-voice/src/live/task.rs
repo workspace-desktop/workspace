@@ -1457,7 +1457,14 @@ impl Task {
         self.consider(out, None)
     }
 
-    pub(super) fn can_dismiss(&self) -> bool {
+    /// The runner asks this before it looks for a cookie notice, because it has no
+    /// plan from the model then. Looking and questions click nothing in a window
+    /// of the user's own.
+    pub(super) fn can_dismiss(&self, out: &Output) -> bool {
+        let looks = out.look_only || self.read_only;
+        if looks && !matches!(self.place, Place::Hidden { .. }) {
+            return false;
+        }
         self.record.words.back().is_some_and(|s| {
             !marking(s)
                 && !host::normalized(s).split_whitespace().any(|w| {
@@ -1475,7 +1482,6 @@ impl Task {
         };
         if !out.judge
             || out.answers_only
-            || self.only_looks(out)
             || self.cookie.is_some()
             || self.remaining == 0
             || self.preview.is_some()
@@ -1483,7 +1489,7 @@ impl Task {
             || self.newer.is_some()
             || self.last_frame != Some(p.frame)
             || !navigation::browser(p)
-            || !self.can_dismiss()
+            || !self.can_dismiss(out)
         {
             return false;
         }

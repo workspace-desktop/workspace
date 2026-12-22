@@ -59,6 +59,8 @@ struct Room {
     loading: AtomicBool,
     /// The speech model mostly guesses.
     unsure: AtomicBool,
+    /// The model holds only this many samples of a sentence, if not zero.
+    limit: AtomicUsize,
     /// Voiced samples of the last sentence that the recognizer got.
     heard: AtomicUsize,
 }
@@ -113,6 +115,10 @@ struct Recognizer {
 
 impl Speech for Recognizer {
     fn feed(&mut self, pcm: &[i16]) -> Result<(), ErrorCode> {
+        let limit = self.room.limit.load(Ordering::SeqCst);
+        if limit > 0 && self.voiced + self.trailing >= limit {
+            return Err(ErrorCode::TranscriptionFailed);
+        }
         if let Some(line) = pcm.iter().find(|s| **s != 0) {
             self.line = (*line / LOUD) as usize;
             self.voiced += pcm.len();
@@ -492,6 +498,21 @@ async fn the_label_gets_the_words_of_the_room_and_no_model_does() {
 
 /// "Everything I say" in Settings. The name is not needed, but Core still
 /// learns whether it was there.
+/// Somebody talks for longer than the speech model can hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_talk_does_not_end_the_conversation() {
+    let mut s = Core::new(Duration::ZERO).await;
+    s.room.limit.store(50 * FRAME, Ordering::SeqCst);
+    s.begin(Attention::Named {}).await;
+    s.say(3);
+    sleep(Duration::from_millis(3500)).await;
+    s.room.limit.store(0, Ordering::SeqCst);
+    s.say(2);
+    assert_eq!(s.transcript().await, "next song.");
+    s.cancel().await;
+    assert_eq!(s.loads.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_sentence_counts_if_the_user_wants_that() {
     let mut s = Core::new(Duration::ZERO).await;

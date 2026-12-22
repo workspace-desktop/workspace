@@ -66,7 +66,7 @@ type Result<T> = std::result::Result<T, End>;
 type Engine = Box<dyn Speech>;
 struct Decoded {
     engine: Engine,
-    text: Option<String>,
+    text: std::result::Result<Option<String>, ErrorCode>,
     alternatives: Vec<Alternative>,
     /// The first moments, if the key was only tapped.
     head: Vec<Buffer>,
@@ -938,7 +938,9 @@ impl Hold<'_> {
         while let Ok(text) = self.pieces.try_recv() {
             self.line.send(Body::Piece { text }).await?;
         }
+        // Noise that cannot be transcribed says nothing against the model.
         *warm = Some((config.speech, engine));
+        let text = text?;
         if self.gate.silent.load(Ordering::Acquire) {
             if let Some(device) = self.gate.device.get() {
                 return Ok(Body::MicrophoneError {
@@ -1114,38 +1116,39 @@ async fn turns(
         let late = begin.is_none() || Some(id) == last;
         // These can cross the result of the turn they belong to.
         if late {
-            let Some(mut open) = room.take() else { return };
-            match begin.map(|b| b.body) {
+            let answer = match begin.map(|b| b.body) {
                 Some(Body::Attend { seconds }) => {
-                    open.shared.attend(seconds);
-                    room = Some(open);
-                    continue;
-                }
-                body @ (None | Some(Body::Cancel {} | Body::Mute {})) => {
-                    if open.close().await.is_err() {
-                        return;
-                    }
-                    let answer = match body {
-                        None => None,
-                        Some(Body::Mute {}) => Some(Body::Muted {}),
-                        Some(_) => Some(Body::Cancelled {}),
-                    };
-                    if let Some(answer) = answer {
-                        if !peer.acknowledge(id, answer).await {
-                            return;
-                        }
-                    }
-                    if let Some(tx) = &live {
-                        let _ = tx.send(LiveInput::Stay(false)).await;
-                    }
-                    match recover(&mut peer, &mut open.listening).await {
-                        Ok(engine) => warm = engine.map(|e| (open.profile, e)),
-                        Err(_) => return,
+                    if let Some(open) = &room {
+                        open.shared.attend(seconds);
                     }
                     continue;
                 }
-                _ => return,
+                None => None,
+                Some(Body::Mute {}) => Some(Body::Muted {}),
+                Some(Body::Cancel {}) => Some(Body::Cancelled {}),
+                Some(_) => return,
+            };
+            // A hold leaves no microphone open, and Mute has closed it already.
+            let mut open = room.take();
+            if let Some(open) = &mut open {
+                if open.close().await.is_err() {
+                    return;
+                }
             }
+            if let Some(answer) = answer {
+                if !peer.acknowledge(id, answer).await {
+                    return;
+                }
+            }
+            let Some(mut open) = open else { continue };
+            if let Some(tx) = &live {
+                let _ = tx.send(LiveInput::Stay(false)).await;
+            }
+            match recover(&mut peer, &mut open.listening).await {
+                Ok(engine) => warm = engine.map(|e| (open.profile, e)),
+                Err(_) => return,
+            }
+            continue;
         }
         let Some(begin) = begin else { return };
         last = Some(id);
@@ -1241,7 +1244,7 @@ async fn turns(
             speech.clear();
             Ok(Decoded {
                 engine: speech,
-                text: text?,
+                text,
                 alternatives,
                 head,
             })
