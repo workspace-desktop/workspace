@@ -1,0 +1,403 @@
+//! One sleeping worker. Only the primary DRM card is sampled. A PSI event
+//! wakes the RAM check, except on kernels that deny unprivileged triggers.
+use super::{Kind, Warning};
+use crate::bus::DbusCmd;
+use calloop::channel::Sender;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1 << 20;
+const PRESSURE: &str = "/proc/pressure/memory";
+
+#[derive(Clone, Debug)]
+pub enum Source {
+    Primary(Option<(PathBuf, smithay::backend::drm::WeakDrmDeviceFd)>),
+    Nested(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    pub kind: Kind,
+    pub total: u64,
+    pub used: u64,
+}
+
+impl Reading {
+    fn reserve(self) -> u64 {
+        match self.kind {
+            Kind::Gpu => (self.total / 10).clamp(384 * MIB, 3072 * MIB),
+            Kind::Ram => (self.total / 12).clamp(512 * MIB, 4096 * MIB),
+        }
+    }
+
+    fn free(self) -> u64 {
+        self.total.saturating_sub(self.used)
+    }
+
+    fn next_ms(self) -> i32 {
+        if self.free() <= self.reserve() * 2 {
+            250
+        } else if self.free() < self.total / 2 {
+            750
+        } else {
+            2000
+        }
+    }
+}
+
+#[derive(Default)]
+struct Episode {
+    since: Option<Instant>,
+    warning: Option<Arc<Warning>>,
+    clear: Option<Instant>,
+}
+
+impl Episode {
+    fn sample(&mut self, r: Reading, pressure: bool, now: Instant) -> Option<Arc<Warning>> {
+        let low = r.free() <= r.reserve();
+        if let Some(w) = &self.warning {
+            w.used.store(r.used, Ordering::Release);
+            let threshold = w.worse_at.load(Ordering::Acquire);
+            if threshold > 0
+                && r.used >= threshold
+                && w.worse_at
+                    .compare_exchange(threshold, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Some(w.clone());
+            }
+            if r.free() >= r.reserve() * 3 / 2 {
+                if now.duration_since(*self.clear.get_or_insert(now)) >= Duration::from_secs(2) {
+                    *self = Self::default();
+                }
+            } else {
+                self.clear = None;
+            }
+        } else if !low || !pressure {
+            self.since = None;
+        } else if now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(500) {
+            let warning = Arc::new(Warning::new(r));
+            self.warning = Some(warning.clone());
+            return Some(warning);
+        }
+        None
+    }
+}
+
+impl Drop for Episode {
+    fn drop(&mut self) {
+        if let Some(w) = &self.warning {
+            w.active.store(false, Ordering::Release);
+            w.end.0.close();
+        }
+    }
+}
+
+fn psi() -> Option<File> {
+    let mut fd = File::options().read(true).write(true).open(PRESSURE).ok()?;
+    // Unprivileged PSI monitors need a multiple of the two second window.
+    fd.write_all(b"some 100000 2000000\0").ok()?;
+    Some(fd)
+}
+
+fn some_us() -> Option<u64> {
+    let text = fs::read_to_string(PRESSURE).ok()?;
+    text.lines()
+        .find(|s| s.starts_with("some "))?
+        .split_once("total=")?
+        .1
+        .parse()
+        .ok()
+}
+
+fn ram() -> Option<Reading> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |key| {
+        text.lines()
+            .find_map(|s| s.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    };
+    let total = field("MemTotal:")?;
+    Some(Reading {
+        kind: Kind::Ram,
+        total,
+        used: total.saturating_sub(field("MemAvailable:")?),
+    })
+}
+
+fn dedicated(flags: Option<u64>) -> bool {
+    const AMDGPU_IDS_FLAGS_FUSION: u64 = 1;
+    flags.is_some_and(|bits| bits & AMDGPU_IDS_FLAGS_FUSION == 0)
+}
+
+// Linux amdgpu_drm.h exposes the APU flag through AMDGPU_INFO_DEV_INFO.
+// Read just the stable prefix through ids_flags on the already open card.
+fn device_flags(fd: &smithay::backend::drm::DrmDeviceFd) -> Option<u64> {
+    use smithay::reexports::drm::Device;
+    if fd.get_driver().ok()?.name() != "amdgpu" {
+        return None;
+    }
+    #[repr(C)]
+    struct Query {
+        address: u64,
+        size: u32,
+        query: u32,
+        args: [u32; 4],
+    }
+    #[repr(C)]
+    struct DeviceInfo {
+        chip: [u32; 8],
+        clocks: [u64; 2],
+        compute_units: [u32; 18],
+        render: [u32; 4],
+        ids_flags: u64,
+    }
+    const INFO: libc::Ioctl = libc::_IOW::<Query>(b'd' as u32, 0x40 + 0x05);
+    const _: () =
+        assert!(size_of::<Query>() == 32 && std::mem::offset_of!(DeviceInfo, ids_flags) == 136);
+    let mut device = std::mem::MaybeUninit::<DeviceInfo>::zeroed();
+    let query = Query {
+        address: device.as_mut_ptr() as u64,
+        size: size_of::<DeviceInfo>() as u32,
+        query: 0x16,
+        args: [0; 4],
+    };
+    // SAFETY: the live amdgpu fd accepts this read-only query and the
+    // kernel writes at most size bytes into our zero-initialized buffer.
+    unsafe {
+        if libc::ioctl(fd.as_raw_fd(), INFO, &query) != 0 {
+            return None;
+        }
+        Some(device.assume_init().ids_flags)
+    }
+}
+
+fn gpu(path: &std::path::Path) -> Option<Reading> {
+    let read = |key| {
+        fs::read_to_string(path.join(key))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let total = read("mem_info_vram_total")?;
+    let used = read("mem_info_vram_used")?;
+    (total >= 512 * MIB).then_some(Reading {
+        kind: Kind::Gpu,
+        total,
+        used,
+    })
+}
+
+pub fn run(mut wake: UnixStream, source: Source, tx: Sender<DbusCmd>) {
+    let fake = matches!(source, Source::Nested(_));
+    let mut probe = match &source {
+        Source::Primary(Some(device)) => Some(device),
+        _ => None,
+    };
+    let mut card = None;
+    let mut graphics = Episode::default();
+    let mut normal = Episode::default();
+    let mut paused = true;
+    let mut trigger = None;
+    let mut previous = None;
+    let mut previous_at = Instant::now();
+    let mut pressure_until = Instant::now();
+    let mut timeout = -1;
+    loop {
+        let mut poll = [
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: trigger.as_ref().map_or(-1, File::as_raw_fd),
+                events: libc::POLLPRI,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both entries point to live descriptors or -1.
+        if unsafe { libc::poll(poll.as_mut_ptr(), 2, timeout) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if poll[0].revents != 0 {
+            let mut value = [0];
+            if wake.read_exact(&mut value).is_err() {
+                return;
+            }
+            paused = value[0] == 0;
+            if paused {
+                timeout = -1;
+                trigger = None;
+                graphics.since = None;
+                normal.since = None;
+                continue;
+            }
+            if !fake {
+                trigger = psi();
+                previous = if trigger.is_none() { some_us() } else { None };
+                previous_at = Instant::now();
+            }
+        }
+        if paused {
+            continue;
+        }
+        let now = Instant::now();
+        if poll[1].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            trigger = None;
+            previous = some_us();
+        }
+        let emit = |episode: &mut Episode, reading: Reading, pressure| {
+            if let Some(w) = episode.sample(reading, pressure, now) {
+                let _ = tx.send(DbusCmd::MemoryWarning(w, false));
+            }
+        };
+        if let Source::Nested(path) = &source {
+            timeout = 250;
+            let fields =
+                crate::gpureset::read_small(&path.to_string_lossy(), 64).unwrap_or_default();
+            let Some((requested, percent)) = fields.trim().split_once(' ') else {
+                continue;
+            };
+            let Ok(percent) = percent.parse::<u64>() else {
+                continue;
+            };
+            for (name, kind, total, episode) in [
+                ("gpu", Kind::Gpu, 24 << 30, &mut graphics),
+                ("ram", Kind::Ram, 64 << 30, &mut normal),
+            ] {
+                let used = if name == requested {
+                    total * percent.min(100) / 100
+                } else {
+                    0
+                };
+                emit(episode, Reading { kind, total, used }, true);
+            }
+            continue;
+        }
+        timeout = -1;
+        if let Some((device, weak)) = probe.take() {
+            if dedicated(weak.upgrade().and_then(|fd| device_flags(&fd))) {
+                card = device
+                    .file_name()
+                    .map(|n| PathBuf::from("/sys/class/drm").join(n).join("device"));
+            }
+        }
+        if let Some(path) = &card {
+            if let Some(r) = gpu(path) {
+                timeout = if graphics.warning.is_some() {
+                    1000
+                } else {
+                    r.next_ms()
+                };
+                emit(&mut graphics, r, true);
+            } else {
+                card = None;
+                graphics = Episode::default();
+            }
+        }
+        let mut pressure = poll[1].revents & libc::POLLPRI != 0;
+        if trigger.is_none() {
+            if now.duration_since(previous_at) >= Duration::from_secs(2) {
+                let current = some_us();
+                pressure |= current
+                    .zip(previous)
+                    .is_some_and(|(us, last)| us.saturating_sub(last) >= 100_000);
+                previous = current;
+                previous_at = now;
+            }
+            if previous.is_some() && timeout < 0 {
+                timeout = 2000;
+            }
+        }
+        if pressure {
+            pressure_until = now + Duration::from_secs(2);
+        }
+        if pressure || normal.since.is_some() || normal.warning.is_some() {
+            if let Some(r) = ram() {
+                emit(&mut normal, r, now < pressure_until);
+            }
+            if normal.since.is_some() || normal.warning.is_some() {
+                let delay = if normal.warning.is_some() { 1000 } else { 500 };
+                if timeout < 0 || timeout > delay {
+                    timeout = delay;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_known_discrete_card_can_warn() {
+        assert!(!dedicated(None));
+        assert!(!dedicated(Some(1)));
+        assert!(!dedicated(Some(0x81)));
+        assert!(dedicated(Some(0x80)));
+    }
+    #[test]
+    fn headroom_scales_and_sampling_speeds_up() {
+        for (kind, gib, mib) in [
+            (Kind::Gpu, 4, 409),
+            (Kind::Gpu, 24, 2457),
+            (Kind::Ram, 8, 682),
+            (Kind::Ram, 64, 4096),
+        ] {
+            let mut r = Reading {
+                kind,
+                total: gib << 30,
+                used: 0,
+            };
+            assert_eq!(r.reserve() / MIB, mib);
+            assert_eq!(r.next_ms(), 2000);
+            r.used = r.total - r.reserve();
+            assert_eq!(r.next_ms(), 250);
+        }
+    }
+    #[test]
+    fn spikes_and_low_available_without_stalls_do_not_warn() {
+        let mut e = Episode::default();
+        let low = Reading {
+            kind: Kind::Ram,
+            total: 8 << 30,
+            used: 7900 * MIB,
+        };
+        let ok = Reading {
+            used: 5 << 30,
+            ..low
+        };
+        let start = Instant::now();
+        let mut sample = |ms, r, psi| e.sample(r, psi, start + Duration::from_millis(ms));
+        assert!(sample(0, low, true).is_none());
+        assert!(sample(250, ok, true).is_none());
+        assert!(sample(500, low, false).is_none());
+        assert!(sample(1100, low, false).is_none());
+        assert!(sample(1200, low, true).is_none());
+        let w = sample(1700, low, true).unwrap();
+        assert!(sample(9000, low, true).is_none());
+        assert!(sample(9100, ok, true).is_none());
+        assert!(sample(10000, low, true).is_none());
+        assert!(w.active.load(Ordering::Acquire));
+        sample(11000, ok, true);
+        sample(13000, ok, true);
+        assert!(!w.active.load(Ordering::Acquire));
+        sample(14000, low, true);
+        assert!(sample(14500, low, true).is_some());
+    }
+}

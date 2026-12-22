@@ -102,7 +102,8 @@ class WorkflowCommandTests(unittest.TestCase):
         ci = yaml.safe_load((repo / '.github/workflows/ci.yml').read_text())
         release = yaml.safe_load((repo / '.github/workflows/nightly.yml').read_text())
         cls.ci_jobs = ci['jobs']
-        cls.target_script = ci['jobs']['pr-target']['steps'][0]['run']
+        target = yaml.safe_load((repo / '.github/workflows/pr-target.yml').read_text())
+        cls.target_script = target['jobs']['pr-target']['steps'][0]['run']
         cls.publish_script = release['jobs']['publish']['steps'][-1]['run']
 
     def test_all_ci_checkouts_use_selected_release_source(self):

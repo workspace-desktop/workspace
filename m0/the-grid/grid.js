@@ -494,7 +494,7 @@ app.connect('activate', () => {
                            border: none; box-shadow: none; background: rgba(255, 255, 255, 0.08);
                            color: #e6e8ee; }
         .sort-bar button:hover { background: rgba(255, 255, 255, 0.16); }
-        .sort-bar button.suggested-action { background: rgba(80, 110, 255, 0.92); color: #ffffff; }
+        .sort-bar button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }
         .theshell-grid .folder-head button { border: none; box-shadow: none;
                            border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: #e6e8ee; }
         .theshell-grid .folder-head button:hover { background: rgba(255, 255, 255, 0.16); }

@@ -49,7 +49,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [develop, preview, main]
   workflow_dispatch:
@@ -144,35 +144,6 @@ jobs:
           chown -R 0:0 "$GITHUB_WORKSPACE"
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
-  # Reads only the event payload and checks out no code.
-  pr-target:
-    name: PR target
-    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot/github_actions/') }}
-    runs-on: self-hosted
-    container:
-      image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
-    timeout-minutes: 5
-    steps:
-      - name: Check integration and promotion branches
-        env:
-          BASE: ${{ github.base_ref }}
-          HEAD: ${{ github.head_ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -eu
-          if [ "$BASE" = develop ]; then
-            exit 0
-          fi
-          if [ "$HEAD_REPO" = "$REPO" ]; then
-            case "$BASE:$HEAD" in
-              preview:release/*|main:preview) exit 0 ;;
-            esac
-          fi
-          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use release/* into preview, then preview into main.'
-          exit 1
-
   core:
     name: the-core · test + clippy
     # Skips Dependabot's action updates; see the header.
@@ -201,7 +172,7 @@ jobs:
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev \
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libsqlite3-dev \
             fonts-dejavu-core
           # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -244,6 +215,13 @@ jobs:
       - name: Clippy
         working-directory: m0/the-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Scratch space, storage and usage helpers
+        run: |
+          for crate in the-scratch the-storage the-usage; do
+            $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
+            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
+          done
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -393,6 +371,15 @@ jobs:
           $AS_RUNNER node m0/the-bar/tests/items.test.js
           $AS_RUNNER node m0/the-bar/tests/menuentry.test.js
           $AS_RUNNER node m0/the-bar/tests/surface.test.js
+          $AS_RUNNER node m0/the-theme/tests/accent.test.js
+          $AS_RUNNER node m0/the-theme/tests/app-styles.test.js
+          $AS_RUNNER node m0/the-theme/tests/bundled.test.js
+          $AS_RUNNER node m0/the-theme/tests/contract.test.js
+          $AS_RUNNER node m0/the-theme/tests/easing.test.js
+          $AS_RUNNER node m0/the-theme/tests/idle-exit.test.js
+          $AS_RUNNER node m0/the-theme/tests/search-field.test.js
+          $AS_RUNNER node m0/the-theme/tests/tooltip.test.js
+          $AS_RUNNER node m0/the-theme/tests/translucency.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -414,6 +401,10 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
+          $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m m0/the-theme/tests/app-styles-io.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/search-field.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/style-switch.test.gjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -521,7 +512,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [the-core, the-resolver]
+        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage]
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.
