@@ -92,7 +92,8 @@ export function parseNumberLiteral(raw, dec = '.') {
         } else {
             const at = s.indexOf(sep);
             const after = s.length - at - 1;
-            if (sep !== dec && after === 3 && at > 0) groupSep = sep;
+            // Nobody groups after a zero: 0.125 is an eighth in every locale.
+            if (sep !== dec && after === 3 && at > 0 && !s.startsWith('0')) groupSep = sep;
             else decimalSep = sep;
         }
     }
@@ -106,7 +107,7 @@ export function parseNumberLiteral(raw, dec = '.') {
     }
     if (groupSep) {
         const groups = intPart.split(groupSep);
-        if (groups[0].length < 1 || groups[0].length > 3) return null;
+        if (groups[0].length < 1 || groups[0].length > 3 || groups[0][0] === '0') return null;
         for (let i = 1; i < groups.length; i++) {
             if (groups[i].length !== 3) return null;
         }
@@ -134,7 +135,8 @@ export function readNumber(s, dec = '.') {
         if (j < s.length && (s[j] === '+' || s[j] === '-')) j++;
         const start = j;
         while (j < s.length && isDigit(s[j])) j++;
-        if (j > start && j - start <= 4) {
+        if (j > start) {
+            if (j - start > 4) return null;
             const exp = Number(s.slice(start, j)) * (s[i + 1] === '-' ? -1 : 1);
             value *= 10 ** exp;
             if (!Number.isFinite(value)) return null;
@@ -189,7 +191,7 @@ export function tokenize(s, dec = '.') {
             let j = i;
             while (j < s.length && isLetter(s[j])) j++;
             const name = s.slice(i, j).toLowerCase();
-            if (!FUNCTIONS.has(name) && !(name in CONSTANTS)) throw new CalcError('unknown name');
+            if (!FUNCTIONS.has(name) && !Object.hasOwn(CONSTANTS, name)) throw new CalcError('unknown name');
             out.push({ t: 'name', v: name });
             i = j;
             continue;
@@ -205,7 +207,7 @@ const check = (v) => {
 };
 
 // Round half away from zero, as Rust's f64::round does.
-export const roundHalfAway = (v) => Math.sign(v) * Math.floor(Math.abs(v) + 0.5);
+export const roundHalfAway = (v) => Math.sign(v) * Math.round(Math.abs(v));
 
 function applyFunction(name, x) {
     switch (name) {
@@ -344,9 +346,10 @@ class Parser {
         }
         if (tok.t === 'name') {
             this.pos++;
-            if (tok.v in CONSTANTS) return CONSTANTS[tok.v];
+            if (Object.hasOwn(CONSTANTS, tok.v)) return CONSTANTS[tok.v];
             this.enter();
-            const arg = this.unary().v;
+            // sqrt(9)^2 squares the root, sqrt 9^2 takes the root of 81.
+            const arg = this.peek()?.t === '(' ? this.primary() : this.unary().v;
             this.depth--;
             this.computed = true;
             return check(applyFunction(tok.v, arg));
@@ -393,20 +396,30 @@ function formatSignificant(v, digits) {
     return String(rounded);
 }
 
-/** A calculator result: up to 10 significant digits, with the locale's decimal separator. */
+/**
+ * A calculator result, with the locale's decimal separator: up to 10 significant
+ * digits. A long number keeps its whole part and two decimals, up to the 15
+ * digits that a double has: 2^34 is 17179869184, not 17179869180.
+ */
 export function formatNumber(v, dec = '.') {
-    const s = formatSignificant(v, 10);
+    const a = Math.abs(v);
+    const whole = a < 1e15 ? String(Math.trunc(a)).length : 0;
+    const s = formatSignificant(v, Math.min(15, Math.max(10, whole + 2)));
     return dec === ',' ? s.replace('.', ',') : s;
 }
 
+/** From here up a double can't tell all hundredths apart. */
+export const HUNDREDTHS_END = 9e13;
+
 /**
- * A converted quantity: two decimals from 1 up, four significant digits below
- * 1, with the locale's decimal separator.
+ * A converted quantity: two decimals from 1 up, none from 9e13 up, four
+ * significant digits below 1, with the locale's decimal separator.
  */
 export function formatQuantity(v, dec = '.') {
     let s;
     const a = Math.abs(v);
-    if (a >= 1 && a < 1e15) s = String(roundHalfAway(v * 100) / 100);
+    if (a >= HUNDREDTHS_END && a < 1e15) s = String(roundHalfAway(v));
+    else if (a >= 1 && a < 1e15) s = String(roundHalfAway(v * 100) / 100);
     else s = formatSignificant(v, 4);
     if (s === '-0') s = '0';
     return dec === ',' ? s.replace('.', ',') : s;

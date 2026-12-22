@@ -1,5 +1,5 @@
 {
- "_comment": "Conversion cases run by m0/the-search/tests/units.test.js and by the-core (src/search/units.rs). With currency true the rates below are loaded. result is \"source = converted\", or null.",
+ "_comment": "Conversion cases run by m0/the-search/tests/calc.test.js and by the-core (src/search/units.rs). With currency true the rates below are loaded. result is \"source = converted\", or null.",
  "rates": {
   "date": "2026-12-11",
   "rates": {
@@ -381,6 +381,60 @@
    "dec": ",",
    "currency": true,
    "result": "1234,56 USD = 1173,20 EUR"
+  },
+  {
+   "input": "5 sq in in cm2",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in² = 32.26 cm²"
+  },
+  {
+   "input": "5 sq in to m2",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in² = 0.003226 m²"
+  },
+  {
+   "input": "5 sq in = cm2",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in² = 32.26 cm²"
+  },
+  {
+   "input": "5 sq in → cm2",
+   "dec": ".",
+   "currency": false,
+   "result": "5 in² = 32.26 cm²"
+  },
+  {
+   "input": "5 m2 in sq in",
+   "dec": ".",
+   "currency": false,
+   "result": "5 m² = 7750.02 in²"
+  },
+  {
+   "input": "0.125 km in m",
+   "dec": ",",
+   "currency": false,
+   "result": "0,125 km = 125 m"
+  },
+  {
+   "input": "0.500 usd",
+   "dec": ",",
+   "currency": true,
+   "result": "0,5 USD = 0,4751 EUR"
+  },
+  {
+   "input": "500000000000001 eur in eur",
+   "dec": ".",
+   "currency": true,
+   "result": "500000000000001 EUR = 500000000000001 EUR"
+  },
+  {
+   "input": "123456789012345.67 m in m",
+   "dec": ".",
+   "currency": false,
+   "result": "123456789012346 m = 123456789012346 m"
   }
  ]
 }

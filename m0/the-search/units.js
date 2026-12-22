@@ -16,7 +16,7 @@
 // (rates.js) when the currency provider is on; EUR converts to USD by
 // default, every other currency to EUR.
 
-import { formatQuantity, readNumber, roundHalfAway } from './calc.js';
+import { formatQuantity, HUNDREDTHS_END, readNumber, roundHalfAway } from './calc.js';
 
 const CONNECTORS = new Set(['in', 'to', 'as', 'into', '=', '->', '→']);
 const CURRENCY_SYMBOLS = { '$': 'USD', '€': 'EUR', '£': 'GBP', '¥': 'JPY' };
@@ -65,10 +65,7 @@ function resolve(text, units, rates) {
     return null;
 }
 
-/**
- * The number and unit text of a quantity query, or null:
- * { value, from, to } where `to` is null without a target unit.
- */
+/** The number of a quantity query and the words after it, or null: { value, words }. */
 function parseQuantityQuery(query, dec = '.') {
     let s = `${query ?? ''}`.trim();
     if (!s || s.length > MAX_QUERY) return null;
@@ -94,14 +91,7 @@ function parseQuantityQuery(query, dec = '.') {
         .trim();
     if (prefix) rest = rest ? `${prefix} ${rest}` : prefix;
     if (!rest) return null;
-    const words = rest.split(/\s+/);
-    const value = sign * n.value;
-    // The first connector that has a unit on both sides splits the query.
-    for (let i = 1; i < words.length - 1; i++) {
-        if (!CONNECTORS.has(words[i].toLowerCase())) continue;
-        return { value, from: words.slice(0, i).join(' '), to: words.slice(i + 1).join(' '), split: i };
-    }
-    return { value, from: words.join(' '), to: null };
+    return { value: sign * n.value, words: rest.split(/\s+/) };
 }
 
 /**
@@ -113,20 +103,19 @@ function parseQuantityQuery(query, dec = '.') {
 export function convert(query, units, { dec = '.', rates = null } = {}) {
     const q = parseQuantityQuery(query, dec);
     if (!q) return null;
-    let from = resolve(q.from, units, rates);
+    const named = (words) => resolve(words.join(' '), units, rates);
+    let from = null;
     let to = null;
-    if (q.to !== null) {
-        to = resolve(q.to, units, rates);
-        // "5 in in cm": the first "in" was the unit. A failed split means the
-        // whole rest names one unit ("5 nautical miles").
-        if (!from || !to) {
-            from = resolve(`${q.from} ${q.to}`, units, rates);
-            to = null;
-            if (!from) return null;
-        }
+    // The first connector with a unit on both sides splits the query: in
+    // "5 sq in in cm2" the first "in" belongs to the unit.
+    for (let i = 1; i < q.words.length - 1 && !to; i++) {
+        if (!CONNECTORS.has(q.words[i].toLowerCase())) continue;
+        from = named(q.words.slice(0, i));
+        to = from && named(q.words.slice(i + 1));
     }
-    if (!from) return null;
     if (!to) {
+        from = named(q.words);
+        if (!from) return null;
         to = from.category === 'currency'
             ? resolve(from.to, units, rates)
             : units.byId.get(`${from.category}:${from.to}`);
@@ -145,9 +134,9 @@ export function convert(query, units, { dec = '.', rates = null } = {}) {
     return { value, unit: to, fromValue: q.value, fromUnit: from, category: from.category };
 }
 
-/** An amount of money: two decimals from 1 up, four significant digits below 1. */
+/** An amount of money: two decimals from 1 up, none from 9e13 up, four significant digits below 1. */
 function formatMoney(v, dec = '.') {
-    if (Math.abs(v) < 1 || Math.abs(v) >= 1e15) return formatQuantity(v, dec);
+    if (Math.abs(v) < 1 || Math.abs(v) >= HUNDREDTHS_END) return formatQuantity(v, dec);
     const cents = roundHalfAway(v * 100);
     const sign = cents < 0 ? '-' : '';
     const a = Math.abs(cents);

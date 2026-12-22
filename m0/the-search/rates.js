@@ -69,12 +69,14 @@ export function parseEcbXml(xml) {
     let date = null;
     const rates = new Map();
     const raw = new Map();
-    const tagRe = /<\s*([A-Za-z_][\w:.-]*)([^<>]*?)\/?\s*>/g;
+    const tagRe = /<\s*([A-Za-z_][\w:.-]*)([^<>]*)>/g;
     for (const m of text.matchAll(tagRe)) {
         if (m[1] !== 'Cube') continue;
         const attrs = new Map();
         const attrRe = /\s+([A-Za-z_][\w-]*)\s*=\s*(?:'([^'<>]*)'|"([^"<>]*)")/gy;
-        const inside = m[2].replace(/\s*\/$/, '');
+        // Without a pattern that backtracks: a tag may have a million spaces.
+        let inside = m[2].trimEnd();
+        if (inside.endsWith('/')) inside = inside.slice(0, -1).trimEnd();
         let at = 0;
         let am;
         attrRe.lastIndex = 0;
