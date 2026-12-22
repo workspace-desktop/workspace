@@ -1487,7 +1487,7 @@ fn blit_into_shm(
 ///
 /// The orientation is the whole point. `screenshot::capture_offscreen` renders through a
 /// `Transform::Flipped180` damage tracker and returns GL read-back order, i.e. row 0 is the
-/// BOTTOM of the screen — which is why the PNG path (`screenshot::write_png`) walks its rows
+/// BOTTOM of the screen — which is why the PNG path (`screenshot::picture`) walks its rows
 /// in reverse. This path used to copy row-for-row while claiming the source was top-down;
 /// both comments could not be right, and on real hardware the screencast came out upside
 /// down while screenshots did not (user report: OBS on the DRM session).

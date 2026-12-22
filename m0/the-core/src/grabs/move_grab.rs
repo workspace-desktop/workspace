@@ -210,13 +210,18 @@ impl PointerGrab<TheCore> for MoveSurfaceGrab {
             )
                 .into(),
         );
-        let _ = data.loop_handle.insert_idle(move |d| {
-            d.state.end_floating_move(&window, Some(&from));
-        });
+        // It went fullscreen during the move: it stays on the output origin that
+        // fullscreen put it on.
+        let fullscreen = self.window.alive() && crate::layout::is_fullscreen(&self.window);
+        if !fullscreen {
+            let _ = data.loop_handle.insert_idle(move |d| {
+                d.state.end_floating_move(&window, Some(&from));
+            });
+        }
         // A drop in an armed zone snaps the window, from an idle queued after the
         // hand-over (`snap_grab_end` never touches the pointer, whose dispatch this
         // runs in).
-        let released = std::mem::take(&mut self.released) && self.window.alive();
+        let released = std::mem::take(&mut self.released) && self.window.alive() && !fullscreen;
         let snaps = data.snap_grab_end(
             &self.window,
             released,

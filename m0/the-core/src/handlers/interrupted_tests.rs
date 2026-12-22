@@ -463,9 +463,15 @@ fn an_app_cannot_change_the_workspace_behind_the_lock_screen() {
     desk.windows[first].2.set_minimized();
     desk.pump();
     assert!(desk.at(&a).is_none());
+    // It stays minimised until the user is back: no workspace switches now.
+    let id = window_state(&a).unwrap().id as u32;
+    assert!(!desk.state().restore_window_by_id(id));
+    assert!(desk.at(&a).is_none());
     desk.focus(&a);
     desk.state().end_lock();
     assert_eq!(desk.focused(), Some(b_id));
+    assert!(desk.state().restore_window_by_id(id));
+    assert!(desk.at(&a).is_some());
 
     // Its window closes, and its surface stays.
     let mut desk = Desk::new("floating");

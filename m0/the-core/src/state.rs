@@ -1248,7 +1248,11 @@ impl TheCore {
                                 | DbusCmd::ReloadInput
                         )
                     {
-                        // Dropping a reply sender cancels its pending call.
+                        // Dropping a reply sender cancels its pending call. A
+                        // password must not stay behind in freed memory.
+                        if let DbusCmd::ModalSecret { secret_b64, .. } = cmd {
+                            crate::control::wipe_string(secret_b64);
+                        }
                         return;
                     }
                     match cmd {
@@ -4281,7 +4285,7 @@ impl TheCore {
         }
         if voice
             || mode == crate::bus::PromptMode::Memory
-            || std::env::var_os("THESHELL_DEV_PROMPT_AUTO").is_none()
+            || !crate::bus::dev_hatch("THESHELL_DEV_PROMPT_AUTO")
         {
             command.env_remove("THESHELL_PROMPT_AUTO");
         }

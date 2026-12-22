@@ -1293,7 +1293,7 @@ impl Core1 {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<()> {
-        if std::env::var_os("THESHELL_DEV_GESTURES").is_none() {
+        if !dev_hatch("THESHELL_DEV_GESTURES") {
             return Err(zbus::fdo::Error::AccessDenied(
                 "InjectGesture is a dev hatch; set THESHELL_DEV_GESTURES=1".into(),
             ));
@@ -1466,7 +1466,7 @@ impl Core1 {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<String> {
-        if std::env::var_os("THESHELL_DEV_BUS_CONFIRM").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_CONFIRM") {
             authorize_component(&header, conn).await?;
         }
         // Bounded(1): the Core sends exactly one decision. Awaiting recv() parks this bus
@@ -1505,7 +1505,7 @@ impl Core1 {
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -1553,7 +1553,7 @@ impl Core1 {
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -1599,7 +1599,7 @@ impl Core1 {
         // OFF by default: in production captures go through the private control channel
         // (fd-gated, see src/control.rs), so no session-bus peer can capture window
         // pixels. THESHELL_DEV_BUS_SCREENSHOT=1 re-enables them for smoke tests.
-        if std::env::var_os("THESHELL_DEV_BUS_SCREENSHOT").is_none() {
+        if !dev_hatch("THESHELL_DEV_BUS_SCREENSHOT") {
             return Err(zbus::fdo::Error::Failed(
                 "session-bus screenshots are disabled; use the private control channel".into(),
             ));
@@ -2221,26 +2221,14 @@ pub fn spawn_named(
                         .executor()
                         .spawn(
                             async move {
-                                let tell = |dark| cmd_tx.send(DbusCmd::ThemeDetected(dark));
                                 // Listen first, so that no change falls between.
-                                let changes = style_changes(&portal).await;
-                                if let Some(dark) = detect_dark_theme(&portal).await {
-                                    let _ = tell(dark);
-                                }
-                                let Ok(mut changes) = changes else { return };
-                                while let Some(msg) = changes.next().await {
-                                    // Any program can send this signal. Only the
-                                    // portal can answer the question.
-                                    if msg.is_err() {
-                                        continue;
-                                    }
-                                    let Some(dark) = detect_dark_theme(&portal).await else {
-                                        continue;
-                                    };
-                                    if tell(dark).is_err() {
-                                        return;
-                                    }
-                                }
+                                let changes = style_changes(&portal).await.ok();
+                                follow_style(
+                                    changes,
+                                    || detect_dark_theme(&portal),
+                                    |dark| cmd_tx.send(DbusCmd::ThemeDetected(dark)).is_ok(),
+                                )
+                                .await
                             },
                             "follow the dark style",
                         )
@@ -2411,6 +2399,59 @@ async fn style_changes(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStr
     zbus::MessageStream::for_match_rule(rule, conn, Some(8)).await
 }
 
+/// Whether the Core was started with the development switch `name` set to 1.
+pub(crate) fn dev_hatch(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// Ask for the style now and again after each change, and pass each answer to
+/// `tell` until that returns false. Any program can send the change signal, so
+/// only the portal's answer counts. The signals are taken off the queue while a
+/// question is open: zbus stops reading the whole connection once a queue is
+/// full, so a burst of them would keep the answer away, and every other reply.
+async fn follow_style<S, F>(
+    mut changes: Option<S>,
+    mut ask: impl FnMut() -> F,
+    tell: impl Fn(bool) -> bool,
+) where
+    S: futures_lite::Stream + Unpin,
+    F: std::future::Future<Output = Option<bool>>,
+{
+    use std::task::Poll;
+    loop {
+        let mut again = false;
+        let answer = {
+            let mut question = std::pin::pin!(ask());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(answer) = question.as_mut().poll(cx) {
+                    return Poll::Ready(answer);
+                }
+                while let Some(stream) = changes.as_mut() {
+                    match stream.poll_next(cx) {
+                        Poll::Ready(Some(_)) => again = true,
+                        Poll::Ready(None) => changes = None,
+                        Poll::Pending => break,
+                    }
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        if answer.is_some_and(|dark| !tell(dark)) {
+            return;
+        }
+        if again {
+            continue;
+        }
+        let Some(stream) = changes.as_mut() else {
+            return;
+        };
+        if stream.next().await.is_none() {
+            return;
+        }
+    }
+}
+
 /// Emit `org.theshell.Core1.Ready` from outside a handler.
 fn emit_ready(conn: &Connection) -> zbus::Result<()> {
     let iface = conn.object_server().interface::<_, Core1>(CORE_PATH)?;
@@ -2503,6 +2544,49 @@ pub fn emit_screencast_active_changed(conn: &Connection) -> zbus::Result<()> {
 /// Emit `org.theshell.Workspaces1.ActiveChanged(id)` from outside a handler.
 pub fn emit_active_changed(conn: &Connection, id: u32) -> zbus::Result<()> {
     emit_signal(conn, &BusSignal::ActiveChanged(id))
+}
+
+#[cfg(test)]
+mod style_tests {
+    use std::cell::{Cell, RefCell};
+    use std::task::Poll;
+
+    // zbus reads nothing more from the connection while a queue is full, so the
+    // answer only comes once somebody takes the signals out.
+    #[test]
+    fn a_burst_of_signals_does_not_keep_the_answer_away() {
+        let (tx, rx) = async_channel::bounded::<()>(8);
+        for _ in 0..8 {
+            tx.try_send(()).unwrap();
+        }
+        let asked = Cell::new(0);
+        let told = RefCell::new(Vec::new());
+        let queue = rx.clone();
+        let ask = || {
+            asked.set(asked.get() + 1);
+            let (queue, n) = (queue.clone(), asked.get());
+            std::future::poll_fn(move |cx| {
+                if queue.is_empty() {
+                    return Poll::Ready(Some(n == 2));
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+        };
+        let follow = super::follow_style(Some(Box::pin(rx)), ask, |dark| {
+            told.borrow_mut().push(dark);
+            // The second answer is about the burst. Nothing follows it.
+            if told.borrow().len() == 2 {
+                tx.close();
+            }
+            true
+        });
+        zbus::block_on(futures_lite::future::or(follow, async {
+            async_io::Timer::after(std::time::Duration::from_secs(20)).await;
+            panic!("the answer never came");
+        }));
+        assert_eq!(*told.borrow(), [false, true]);
+    }
 }
 
 #[cfg(test)]

@@ -184,7 +184,7 @@ impl TheCore {
 
     /// The low memory screen opened. "None" as the alert sound silences it too.
     pub(crate) fn warning_sound(&self) {
-        if self.alert_sound().is_some() {
+        if !self.alerts_are_silent() {
             play(&shipped("warning"));
         }
     }
@@ -201,6 +201,11 @@ impl TheCore {
         if wanted {
             play(&shipped("startup"));
         }
+    }
+
+    /// Whether the user chose "None" as the alert sound.
+    pub(crate) fn alerts_are_silent(&self) -> bool {
+        self.alert_sound().is_none()
     }
 
     fn alert_sound(&self) -> Option<OsString> {

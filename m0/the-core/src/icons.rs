@@ -717,6 +717,10 @@ impl Resolver {
 
         let mut current_root_idx = start_root_idx;
         let mut current_rel = start_rel.to_path_buf();
+        // What the name asked for: a link may lead to a file without an extension.
+        let named = start_rel
+            .extension()
+            .and_then(|_| desktop_icon_kind(start_rel));
 
         'hops: for _ in 0..MAX_SYMLINK_HOPS {
             let mut comps = Vec::new();
@@ -778,7 +782,11 @@ impl Resolver {
             let file_name = comps.last()?;
             let file_str = file_name.to_str()?;
             icon_name(file_str)?;
-            let kind = desktop_icon_kind(Path::new(file_str))?;
+            let target = Path::new(file_str);
+            let kind = match target.extension() {
+                Some(_) => desktop_icon_kind(target)?,
+                None => named?,
+            };
             let c_name = CString::new(file_name.as_bytes()).ok()?;
             // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
             let raw = unsafe {
@@ -2747,6 +2755,16 @@ mod tests {
             assert!(r
                 .open_desktop_icon(rel_link.to_str().unwrap(), 48)
                 .is_some());
+            // The name gives the format when the file behind it has none.
+            std::fs::copy(&themed, base.join("payload")).unwrap();
+            let named = base.join("named.svg");
+            std::os::unix::fs::symlink("payload", &named).unwrap();
+            let kind = |p: &Path| {
+                r.open_desktop_icon(p.to_str().unwrap(), 48)
+                    .map(|(_, kind)| kind)
+            };
+            assert_eq!(kind(&named), kind(&rel_link));
+            assert!(kind(&base.join("payload")).is_none());
         }
     }
 

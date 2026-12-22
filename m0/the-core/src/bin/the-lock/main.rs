@@ -174,8 +174,12 @@ impl Locker {
                 the_core::lock_recovery(nested)
             );
             &recovery
-        } else if self.attempts.delay(Instant::now()).is_some() && !self.attempts.unavailable {
-            "Incorrect password. Wait to try again."
+        } else if self.attempts.delay(Instant::now()).is_some() {
+            if self.attempts.unavailable {
+                "Password check unavailable. Wait to try again."
+            } else {
+                "Incorrect password. Wait to try again."
+            }
         } else if self.caps {
             "Caps Lock is on"
         } else if self.attempts.failed() && self.password.is_empty() {

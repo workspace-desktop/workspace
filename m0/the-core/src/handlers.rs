@@ -2020,7 +2020,7 @@ impl TheCore {
             return under;
         };
         let ws = &self.workspaces[self.active_workspace];
-        if ws.layout(&under).is_none_or(|l| l.tracks(id)) {
+        if ws.layout(&under).is_some_and(|l| l.tracks(id)) {
             return under;
         }
         ws.layouts

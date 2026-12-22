@@ -801,13 +801,15 @@ mod tests {
     fn single_sans_matches_full_renderer_and_falls_back_on_missing_glyphs() {
         let mut full = TextRenderer::new();
         let mut slim = TextRenderer::new_single_sans();
-        if !slim.system_fonts_loaded {
+        // Without any of the single faces the slim renderer is the full one.
+        let single = !slim.system_fonts_loaded;
+        if single {
             assert!(slim.font_system.db().len() <= 2);
         }
         let a = full.rasterize("12:34 •••", 240, 48, 24.0, [255; 3], true);
         let b = slim.rasterize("12:34 •••", 240, 48, 24.0, [255; 3], true);
         assert_eq!(a, b);
-        assert!(!slim.system_fonts_loaded);
+        assert_eq!(slim.system_fonts_loaded, !single);
 
         // A script absent from the single Latin sans face triggers system font fallback.
         let cjk = slim.rasterize("日本語", 240, 48, 24.0, [255; 3], true);

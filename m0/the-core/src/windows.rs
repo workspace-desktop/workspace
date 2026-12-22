@@ -717,6 +717,12 @@ impl TheCore {
             tracing::info!(id, "restore refused: a system modal is active");
             return None;
         }
+        // A locked session switches no workspace, so the window would land on
+        // the wrong one.
+        if self.locked() {
+            tracing::info!(id, "restore refused: the session is locked");
+            return None;
+        }
         let m = self.minimized.remove(i);
         // Whatever brings it back (the dock, the taskbar, Show desktop), it is no
         // longer one of the windows Show desktop hid.

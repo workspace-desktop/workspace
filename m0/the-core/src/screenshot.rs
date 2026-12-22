@@ -946,7 +946,7 @@ pub(crate) fn read_texture_into(
 }
 
 /// Render the scene and write it as a PNG (the `Core1.Screenshot` path). Thin wrapper over
-/// [`capture_offscreen`] + [`write_png`], with a throwaway target: screenshots are rare.
+/// [`capture_offscreen`] + [`write_pngs`], with a throwaway target: screenshots are rare.
 pub fn capture_to_png(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
@@ -963,15 +963,16 @@ pub fn capture_to_png(
         upright: true,
         marks: true,
     };
-    struct PngSink<'p>(&'p Path);
+    struct PngSink<'p>(&'p Path, &'p mut Vec<Picture>);
     impl CaptureSink for PngSink<'_> {
         fn damage(&mut self, _: &[Rectangle<i32, BufferCoord>], _: Size<i32, BufferCoord>) -> bool {
             true
         }
         fn pixels(&mut self, pixels: &[u8], size: Size<i32, BufferCoord>) {
-            write_png(pixels, size, self.0);
+            self.1.extend(picture(pixels, size, self.0));
         }
     }
+    let mut pictures = Vec::new();
     if pointer == Pointer::Also && pointer_on(state, output) {
         // First, see Pointer::Also.
         let with = CaptureScene {
@@ -987,7 +988,7 @@ pub fn capture_to_png(
             region,
             with,
             None,
-            &mut PngSink(&alt),
+            &mut PngSink(&alt, &mut pictures),
         );
     }
     capture_offscreen(
@@ -997,8 +998,9 @@ pub fn capture_to_png(
         region,
         scene,
         None,
-        &mut PngSink(path),
+        &mut PngSink(path, &mut pictures),
     );
+    write_pngs(pictures);
 }
 
 /// Whether the pointer is on `output`, so a capture of it would show the pointer.
@@ -1012,12 +1014,13 @@ fn pointer_on(state: &TheCore, output: &Output) -> bool {
         .is_some_and(|p| geo.to_f64().contains(p.current_location()))
 }
 
-/// Encode RGBA read-back bytes as a top-down opaque PNG. GL read-back is bottom-up,
+/// Upright RGBA pixels, their width and height, and the PNG file they go to.
+type Picture = (Vec<u8>, usize, usize, PathBuf);
+
+/// RGBA read-back bytes as a top-down opaque picture. GL read-back is bottom-up,
 /// so rows are flipped; alpha is forced opaque (post-composite alpha is meaningless,
 /// and tiny-skia treats input as premultiplied — garbage alpha would tint pixels).
-/// The encode + file write run on a DETACHED thread: the GL read-back must happen on
-/// the calloop thread, but nothing after it may block compositing.
-fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
+fn picture(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) -> Option<Picture> {
     let (w, h) = (size.w as usize, size.h as usize);
     if bytes.len() < w * h * 4 {
         tracing::warn!(
@@ -1025,7 +1028,7 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             want = w * h * 4,
             "screenshot: short pixel buffer"
         );
-        return;
+        return None;
     }
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in (0..h).rev() {
@@ -1034,18 +1037,28 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
+    Some((rgba, w, h, path.to_path_buf()))
+}
+
+/// Encode the pictures of one request and write them in order. This runs on a DETACHED
+/// thread: the GL read-back must happen on the calloop thread, but nothing after it may
+/// block compositing. A request is queued or dropped as a whole.
+fn write_pngs(pictures: Vec<Picture>) {
+    let Some((.., last)) = pictures.last() else {
+        return;
+    };
+    let last = last.clone();
     // ONE dedicated writer thread with a small bounded queue: a bus peer flooding
     // Screenshot can neither spawn unbounded threads nor pile up frame-sized buffers —
-    // excess requests drop with a warn (each holds a full RGBA frame).
-    type WriteRequest = (Vec<u8>, usize, usize, PathBuf);
-    type Writer = std::sync::mpsc::SyncSender<WriteRequest>;
+    // excess requests drop with a warn (each holds one or two full RGBA frames).
+    type Writer = std::sync::mpsc::SyncSender<Vec<Picture>>;
     static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
     let tx = WRITER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize, usize, PathBuf)>(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Picture>>(2);
         let spawned = std::thread::Builder::new()
             .name("the-core-screenshot".into())
             .spawn(move || {
-                while let Ok((rgba, w, h, path)) = rx.recv() {
+                for (rgba, w, h, path) in rx.into_iter().flatten() {
                     if let Some(dir) = path.parent() {
                         // 0700: screenshots can contain any window's pixels; don't rely
                         // solely on the parent runtime dir's perms to keep them private.
@@ -1096,9 +1109,9 @@ fn write_png(bytes: &[u8], size: Size<i32, BufferCoord>, path: &Path) {
         }
         tx
     });
-    if tx.try_send((rgba, w, h, path.to_path_buf())).is_err() {
+    if tx.try_send(pictures).is_err() {
         tracing::warn!(
-            ?path,
+            path = ?last,
             "screenshot: writer queue full/closed; request dropped"
         );
     }

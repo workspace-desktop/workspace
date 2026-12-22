@@ -4108,9 +4108,12 @@ pub fn window_at(
         return None;
     }
     let chrome_visible = window_chrome_alpha(live_weights).is_some();
+    // A search draws only the windows that match.
+    let query = state.overview.search.to_lowercase();
     if let Some((w, _, _, _)) = spread_windows_with_settled(state, full, origin, &lay, output)
         .into_iter()
         .rev()
+        .filter(|(w, ..)| window_matches(w, &query))
         .find(|(w, r, _, cell)| {
             let deco_hit = chrome_visible && {
                 let pill_w = state.window_pill_w(w);

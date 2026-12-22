@@ -769,6 +769,7 @@ impl Stopped {
 }
 
 pub(crate) struct Session {
+    silent: bool,
     pub warning: Arc<Warning>,
     shared: Arc<SharedState>,
     source: super::Source,
@@ -778,8 +779,15 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(warning: Arc<Warning>, shared: Arc<SharedState>, source: super::Source) -> Self {
+    /// `silent`: the user chose "None" as the alert sound.
+    pub fn new(
+        warning: Arc<Warning>,
+        shared: Arc<SharedState>,
+        source: super::Source,
+        silent: bool,
+    ) -> Self {
         Self {
+            silent,
             warning,
             shared,
             source,
@@ -1003,6 +1011,7 @@ impl Session {
                     self.shared.session_locked.clone(),
                     Some(pinned.into_iter().map(|(_, fd)| fd).collect()),
                     false,
+                    self.silent,
                 );
             }
         }
@@ -1481,6 +1490,7 @@ mod tests {
             w.clone(),
             SharedState::new(0, 1),
             super::super::Source::Primary(None),
+            false,
         );
         session.rows.push((
             1,

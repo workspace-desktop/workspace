@@ -25,6 +25,14 @@ use crate::grabs::GutterResizeGrab;
 use crate::layout::PointerAction;
 use crate::state::TheCore;
 
+/// Whether a scroll event moves anything: one without a distance ends a scroll.
+fn scrolls<I: InputBackend>(event: &I::PointerAxisEvent) -> bool {
+    [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+        event.amount(axis).is_some_and(|a| a != 0.0)
+            || event.amount_v120(axis).is_some_and(|a| a != 0.0)
+    })
+}
+
 impl TheCore {
     /// Show a resize cursor when the pointer is over something draggable.
     ///
@@ -356,6 +364,10 @@ impl TheCore {
                     event.state() == ButtonState::Pressed,
                 )
             {
+                // Voice kept the press, so no client may open a menu with an older one.
+                if event.state() == ButtonState::Pressed {
+                    self.recent_inputs.revoke();
+                }
                 return;
             }
         }
@@ -915,6 +927,23 @@ impl TheCore {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;
             };
+            // As below: nothing moves on a screen the user can't see. The end of a
+            // scroll (all zeros) and button releases still go out.
+            let hidden = match &event {
+                InputEvent::PointerMotion { event, .. } => {
+                    crate::udev::display_frozen(self, Event::time(event))
+                }
+                InputEvent::PointerMotionAbsolute { event, .. } => {
+                    crate::udev::display_frozen(self, Event::time(event))
+                }
+                InputEvent::PointerAxis { event, .. } => {
+                    scrolls::<I>(event) && crate::udev::display_frozen(self, Event::time(event))
+                }
+                _ => false,
+            };
+            if hidden {
+                return;
+            }
             let (pos, time) = match event {
                 InputEvent::PointerMotion { event, .. } => (
                     pointer.current_location() + event.delta(),
@@ -1934,14 +1963,8 @@ impl TheCore {
                 // A frozen screen: scrolling would move content the user can't
                 // see. A zero-length event, the end of a touchpad scroll, still
                 // goes out so a scroll begun before the loss ends cleanly.
-                if crate::udev::display_frozen(self, Event::time(&event)) {
-                    let moves = [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
-                        event.amount(axis).is_some_and(|a| a != 0.0)
-                            || event.amount_v120(axis).is_some_and(|a| a != 0.0)
-                    });
-                    if moves {
-                        return;
-                    }
+                if scrolls::<I>(&event) && crate::udev::display_frozen(self, Event::time(&event)) {
+                    return;
                 }
                 let source = event.source();
                 // A wheel notch (or a swipe) while Super is down makes it a chord —

@@ -861,6 +861,11 @@ fn device_added(
     // came up (multi-GPU), and mirrors need pinning onto their sources.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
+    // An external GPU that came back brings its screens, and they take back the
+    // windows they had, as in `device_changed`.
+    if state.return_away() {
+        state.arrange_all();
+    }
     state.refresh_outputs_snapshot();
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
@@ -4108,8 +4113,9 @@ fn on_session_event(state: &mut TheCore, event: SessionEvent) {
                         // (A lost-vblank watchdog — tracked for later — would also recover
                         // this, but the drain is needed regardless.)
                         let _ = surface.compositor.frame_submitted();
-                        surface.kernel_flip.pacing_pending = false;
-                        surface.kernel_flip.sequence = None;
+                        // Its event never comes either. Kept, it would take the event
+                        // of the next flip on drivers that send no time with it.
+                        surface.kernel_flip = KernelFlip::default();
                         surface.gamma.invalidate();
                         backend.gamma_waiting |= surface.gamma.needs_update(state.night.shown_k());
                         surface.blur_flip = None; // Not a real flip: nothing for the blur guard to time.
