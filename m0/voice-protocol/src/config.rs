@@ -157,6 +157,17 @@ pub fn valid_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
 
+/// Ollama's names for a model on its own servers, as Settings knows them.
+pub fn cloud_model(model: &str) -> bool {
+    let name = model.to_ascii_lowercase();
+    name.ends_with(":cloud") || name.ends_with("-cloud")
+}
+
+/// A model for "on this computer".
+fn local_model(model: &str) -> bool {
+    !model.is_empty() && !cloud_model(model)
+}
+
 fn claude_model(model: &str) -> bool {
     !model.is_empty() && valid_model(model)
 }
@@ -231,7 +242,7 @@ impl VoiceConfig {
                 && claude_model(model);
         }
         match self.source {
-            Source::Local => !self.enabled || !self.model.is_empty(),
+            Source::Local => !self.enabled || local_model(&self.model),
             Source::Chatgpt => self.profile_id.is_some() && !self.chatgpt_model.is_empty(),
         }
     }
@@ -377,12 +388,12 @@ impl VoiceConfig {
             config.chatgpt_model.clone_from(&old.chatgpt_model);
             config.claude_model.clone_from(&old.claude_model);
         }
-        if config.source == Source::Local && config.enabled && config.model.is_empty() {
+        if config.source == Source::Local && config.enabled && !local_model(&config.model) {
             valid = false;
             if fields.contains_key("model") {
                 config.model.clone_from(&old.model);
             }
-            config.enabled = old.enabled && !config.model.is_empty();
+            config.enabled = old.enabled && local_model(&config.model);
         }
         // The global local-only switch also cancels a turn in progress.
         if config.source == Source::Chatgpt && local_only {

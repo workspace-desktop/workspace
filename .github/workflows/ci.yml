@@ -174,7 +174,7 @@ jobs:
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libsqlite3-dev \
-            fonts-dejavu-core python3 dbus-daemon
+            fonts-dejavu-core python3 dbus-daemon libpipewire-0.3-dev libclang-dev
           # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
@@ -211,7 +211,10 @@ jobs:
 
       - name: Voice crates
         run: |
-          for crate in voice-protocol live-reflex live-tree workspace-chatgpt; do
+          # A login gives every user such a folder. Tests take a lock in it.
+          XDG_RUNTIME_DIR="$($AS_RUNNER mktemp -d)"
+          export XDG_RUNTIME_DIR
+          for crate in voice-protocol live-reflex live-tree workspace-chatgpt the-voice; do
             $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
           done
@@ -524,7 +527,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt]
+        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt, the-voice]
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.

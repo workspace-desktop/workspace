@@ -618,6 +618,32 @@ fn claude_sees_the_screen_only_after_its_own_switch() {
     assert!(!update.valid);
 }
 
+/// "On this computer" never sends words to Ollama's own servers.
+#[test]
+fn a_cloud_model_is_not_a_local_one() {
+    let read = |model: &str, enabled: bool, old: Option<&VoiceConfig>| {
+        let voice = json!({"source":"local","model":model,"enabled":enabled});
+        VoiceConfig::read(Some(&json!({"voice":voice})), old)
+    };
+    let good = read("cloudy:7b", true, None);
+    assert!(good.valid && good.config.is_valid());
+    for model in ["test:cloud", "test:120b-cloud", "Test:Cloud"] {
+        let first = read(model, true, None);
+        assert!(!first.valid && !first.config.enabled);
+        // The settings from before stay on show, and nothing starts.
+        let edited = read(model, true, Some(&good.config));
+        assert!(!edited.valid && edited.config == good.config);
+        // Voice was off with this name, and someone turns it on.
+        let off = read(model, false, None);
+        assert!(off.valid);
+        assert!(!read(model, true, Some(&off.config)).config.enabled);
+
+        let mut sent = good.config.clone();
+        sent.model = model.into();
+        assert!(!sent.is_valid());
+    }
+}
+
 #[test]
 fn destination_change_keeps_the_saved_format() {
     let old = configured();
@@ -1430,8 +1456,97 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
             "move this window to workspace 2",
             "Move this file2 to workspace 2",
         ),
+        (
+            "move this window to workspace 2",
+            "Move this 2file to workspace 2",
+        ),
     ] {
         assert_eq!(check(phrase, speech), Tool::Unavailable {}, "{speech}");
+    }
+}
+
+const SECOND_THOUGHTS: &str =
+    "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
+    nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
+    I changed my mind|I've changed my mind because this is private|actually leave it|\
+    scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
+    stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
+    ich hab es mir anders überlegt|\
+    wait I'll do it myself|nope I'll do it myself|wait because this is private|\
+    leave it I'll do it myself|leave it for later|don't do that today|wait for me|\
+    nope the other one|lass das ich mache das selbst|lass das für später";
+const BETWEEN: [&str; 4] = [", ", " ", ". ", " but "];
+
+/// All of them, and each kind of stop with how long it lasts.
+fn second_thoughts() -> Vec<String> {
+    let stops = "stop|stop it|hold on|leave it|wait|stopp|warte|lass das";
+    let long =
+        "for a second|for just a minute|for an hour|for now|für einen Moment|für eine Minute";
+    let mut all: Vec<_> = SECOND_THOUGHTS.split('|').map(String::from).collect();
+    for stop in stops.split('|') {
+        all.extend(long.split('|').map(|long| format!("{stop} {long}")));
+    }
+    all
+}
+
+/// The other check: nothing that the user stopped goes on.
+#[test]
+fn a_second_thought_takes_every_order_back() {
+    for order in [
+        "Send the email",
+        "Book the hotel",
+        "Buy it",
+        "Pay the bill",
+        "Submit the form",
+        "Workspace 2",
+        "Search the web for cats",
+        "Schick die Mail ab",
+        "Buch das Hotel",
+    ] {
+        for thought in &second_thoughts() {
+            for between in BETWEEN {
+                let text = format!("{order}{between}{thought}");
+                // This one says what to do instead.
+                if thought != "nope the other one" {
+                    assert!(
+                        !meaning::meaning(&text).positive(),
+                        "{text} {:?}",
+                        meaning::meaning(&text)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The sentences that the reviews of this crate found.
+#[test]
+fn second_thoughts_from_the_reviews() {
+    for text in include_str!("said/second-thoughts.txt").lines() {
+        for phrase in [
+            "workspace 2",
+            "next workspace",
+            "do not disturb on",
+            "focus firefox",
+            "screenshot",
+            "open github.com",
+            "open sound settings",
+            "search the web for cats",
+        ] {
+            let tool = commands::command(phrase).unwrap();
+            let allowed = tool.for_desktop(Format::Tools, text);
+            assert_eq!(allowed, Tool::Unavailable {}, "{text}");
+        }
+        assert_eq!(commands::command(text), None, "{text}");
+        // On a page, "press stop" is an order.
+        let page = ["press stop", "click stop", "called wait", "named nope"];
+        if !page.iter().any(|w| text.ends_with(w)) {
+            assert!(
+                !meaning::meaning(text).positive(),
+                "{text} {:?}",
+                meaning::meaning(text)
+            );
+        }
     }
 }
 
@@ -1468,19 +1583,10 @@ fn a_second_thought_stops_every_action() {
         ("play", "Play the song"),
         ("next song", "Skip that song"),
     ];
-    let thoughts = "stop|stop it|stop, I'll do it myself|stop please|uh, stop|wait|no wait|\
-        nope|never mind|nevermind|cancel that|forget it|leave it|let it go|hold on|one moment|\
-        I changed my mind|I've changed my mind because this is private|actually leave it|\
-        scratch that|I take it back|on second thought|that's enough|don't do that|kidding|\
-        stopp|warte|nein|lass das|vergiss es|hör auf|brich ab|\
-        ich hab es mir anders überlegt|\
-        wait I'll do it myself|nope I'll do it myself|wait because this is private|\
-        leave it I'll do it myself|leave it for later|don't do that today|wait for me|\
-        nope the other one|lass das ich mache das selbst|lass das für später";
     for (phrase, request) in requests {
         let tool = commands::command(phrase).unwrap();
-        for thought in thoughts.split('|') {
-            for between in [", ", " ", ". ", " but "] {
+        for thought in &second_thoughts() {
+            for between in BETWEEN {
                 let text = format!("{request}{between}{thought}.");
                 assert_eq!(
                     tool.clone().for_desktop(Format::Tools, &text),

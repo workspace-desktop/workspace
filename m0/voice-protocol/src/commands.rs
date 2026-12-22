@@ -1338,8 +1338,12 @@ fn plain(words: &[&str], known: &[&str]) -> bool {
         known.contains(w)
             || FOCUSED.contains(w)
             || FILLERS.contains(w)
-            // "2" and "50%", but not "file2"
+            // "2", "2nd" and "50%", but not "file2" or "2file"
             || w.starts_with(|c: char| c.is_ascii_digit())
+                && matches!(
+                    w.trim_start_matches(|c: char| c.is_ascii_digit() || ".,:".contains(c)),
+                    "" | "%" | "st" | "nd" | "rd" | "th"
+                )
             || matches!(
                 *w,
                 "a" | "an"
