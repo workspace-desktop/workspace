@@ -1,4 +1,4 @@
-# cargo-deny configuration, shared by m0/the-core and m0/the-resolver:
+# cargo-deny configuration, shared by every crate in m0:
 #   cargo deny --config ../../deny.toml check     (from either crate directory)
 # CI runs the same check on every pull request.
 
@@ -50,6 +50,8 @@ confidence-threshold = 0.8
 # do not fail on them.
 multiple-versions = "warn"
 wildcards = "deny"
+# The crates in m0 name each other by path. None of them is published.
+allow-wildcard-paths = true
 deny = []
 
 [sources]

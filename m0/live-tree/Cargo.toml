@@ -1,0 +1,19 @@
+[package]
+name = "live-tree"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/SilasVogt/Workspace"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+voice-protocol = { path = "../voice-protocol" }
+serde = "1"
+tokio = { version = "1", features = ["net", "time", "macros"] }
+futures-util = "0.3"
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+http = "1"
+
+[dev-dependencies]
+tempfile = "3"

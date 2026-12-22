@@ -173,7 +173,7 @@ jobs:
             ca-certificates curl git build-essential pkg-config \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
             libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libsqlite3-dev \
-            fonts-dejavu-core
+            fonts-dejavu-core python3 dbus-daemon
           # rustup from an earlier run is in the volume; on PATH, the next step reuses it.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
@@ -207,6 +207,13 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
           chown "$owner" /ci-cargo /ci-target
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
+
+      - name: Voice crates
+        run: |
+          for crate in voice-protocol live-reflex live-tree workspace-chatgpt; do
+            $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
+            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
+          done
 
       - name: Tests
         working-directory: m0/the-core
@@ -512,7 +519,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage]
+        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt]
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.

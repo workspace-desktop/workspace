@@ -1,0 +1,279 @@
+Find me a hotel in London.
+No, the cheaper one.
+Put that away, keep working.
+Find me a hotel in Paris as well.
+What have you got going on?
+Circle the price.
+Did you finish that thing from earlier?
+Next workspace.
+Close this window.
+Search for London and tell me the cheapest hotel.
+What was the price of the London hotel earlier?
+Tell me the cheapest price in the other window.
+What is this?
+What does this mean?
+Type here, Dear Sam, thank you for the flowers. Love, Alex.
+What is the cheapest price on this page?
+Show me the Paris one.
+Bring it back.
+Circle the cheapest price.
+How much is a train ticket?
+Please type Dear Alex, see you soon, Sam, in this document.
+What is the price at Cedar Court?
+What does the pink circle mean?
+Tell me about this picture.
+What does this sign mean?
+What is the cheapest room in Berlin?
+Find me a hotel in Paris in the background as well.
+Find me a train to Leeds.
+No, a cheaper one.
+Circle the fare.
+Put this away, I'm still working.
+Look up trains to York in the background.
+What are you working on?
+Find me a recipe for soup.
+No, a quicker one.
+Circle the cooking time.
+Okay, hide that.
+Find a curry recipe in the background.
+What's running right now?
+Find me some roses.
+Which one is the cheapest?
+Circle that price.
+Put it away.
+Find me tulips in the background.
+What are you up to?
+Find a pair of headphones.
+The cheaper one, please.
+Highlight the price.
+Hide it, please.
+Can you look for a charger in the background?
+What is going on?
+Find a book about whales.
+Which one has the lowest price?
+Put a circle around the price.
+Get that out of my way.
+Find me a book about trees in the background.
+What are you doing?
+Look for a campsite in Wales.
+Not that one, a cheaper one.
+Mark the price.
+Hide that for now.
+Search for a campsite in Devon in the background.
+How is it going?
+Find a rental car in Bristol.
+Is there a cheaper one?
+Circle the lowest price.
+Put this away for now.
+Find a car in Oxford in the background.
+What's going on?
+Look for running shoes.
+Which is the cheapest?
+Highlight that price.
+Hide this, please.
+Find me some boots in the background.
+What are you working on right now?
+Find me a cactus.
+No, I want the cheapest one.
+Can you circle the price?
+Put that away for later.
+Look for a fern in the background.
+What are you busy with?
+Find a jazz concert.
+What is the cheapest ticket?
+Highlight it.
+Hide that and keep going.
+Find me a folk concert in the background.
+What have you got running?
+Find me a mountain bike.
+Which of these is cheapest?
+Circle its price.
+Put this away and carry on.
+Find a helmet in the background.
+What are you working on at the moment?
+Find me a ferry to Skye.
+No, the cheapest one.
+Please circle the price.
+Hide it for now.
+Look up ferries to Mull in the background.
+Are you still working?
+Find me a museum in Vienna.
+Which one costs the least?
+Draw a circle around that price.
+Move this out of the way, please.
+Look for a museum in Prague in the background.
+What's running?
+Find us a reading lamp.
+Do you have a cheaper one?
+Mark that price, please.
+Put it away, I'm busy.
+Can you find a desk lamp in the background?
+How far are you?
+Find me a canal boat in Wales.
+Which boat is the cheapest?
+Circle that price for me.
+Okay, put this away and keep going.
+Find a canal boat in Scotland in the background.
+What are you doing right now?
+Could you find me some headphones?
+Please highlight the price.
+Hide that for a moment.
+Look for a microphone in the background.
+Is anything still running?
+Find me a flight to Madrid.
+Find a hotel in London with breakfast, two people, three nights.
+Find me a quiet hotel near the station, under £100.
+Find me a hotel in London. It should have a pool.
+Find a pub in Cardiff, Wales.
+Find a room for two people from Monday to Friday.
+Look for a red bike.
+Look up the opening times of the museum.
+Search for bread recipes.
+Search the page for parking.
+Get me a list of hotels in Leeds.
+Show me the second result.
+Show me more.
+Show me the map.
+Open the first result.
+Open the second one.
+Open a new tab.
+Click the second link.
+Click on reviews.
+Click next.
+Go to the next page.
+Go back to the results.
+Go back.
+Scroll down.
+Scroll down a bit.
+Scroll to the bottom.
+Sort by price.
+Sort them by price.
+Filter by rating.
+Select the cheapest.
+Take the cheaper one.
+Take the second one.
+Choose the first option.
+Pick the cheapest hotel.
+Book the second one.
+Book it.
+Add it to the basket.
+Put it in the basket.
+Compare the first two.
+Read this page to me.
+Read the reviews.
+Read the second paragraph.
+Explain this chart.
+Describe this picture.
+Translate this page.
+Summarize this article.
+Tell me the price.
+Tell me which one is cheaper.
+Give me a summary.
+Give me the cheapest one.
+Type hello world.
+Write a short reply to Anna.
+Make it three nights.
+Make it cheaper.
+Make it for four people.
+Change the date to Friday.
+Change it to Friday.
+Set the date to the 4th of May.
+Try Leeds instead.
+Try Manchester.
+Leeds instead.
+In Leeds instead.
+A hostel instead.
+No, in Leeds instead.
+No, for three nights.
+Actually, for four people.
+Actually, three people.
+No, open the second one.
+No, show me the other one.
+No, find me a train instead.
+Not Leeds, York.
+Nicht Leeds, York.
+No, not the hotel, the hostel.
+The one with breakfast.
+No, the one near the river.
+The last one.
+The next one, please.
+The one on the left.
+Something cheaper, please.
+Anything cheaper?
+Do you have anything cheaper?
+Is there anything cheaper?
+What about the second one?
+How about Leeds?
+Which one has breakfast?
+Which hotel is the cheapest?
+How much is it?
+How much is the second one?
+What does it cost?
+What is this page about?
+What time does the train leave?
+Who wrote this?
+Where is the station?
+Is breakfast included?
+Are dogs allowed?
+Does it have parking?
+Did you find anything?
+Have you found one yet?
+How far along are you?
+I'm looking for a hotel in Leeds.
+I need a hotel in Leeds.
+I want a room in York for two nights.
+I'd like a train to London.
+I'd like the cheaper one.
+I want the second one.
+I'll take the cheaper one.
+Can you find me a train to York?
+Could you open the second one?
+Can you sort these by price?
+Would you show me the map?
+Please find a train to York.
+Okay, open the first one.
+Great, now book the second one.
+Yes, go on.
+Okay, continue.
+Keep looking.
+Keep searching.
+Please carry on.
+Accept the cookies.
+Close the popup.
+Close this tab.
+Play the first video.
+Download the PDF.
+Copy the address.
+Save this picture.
+Delete the second row.
+Rename this file.
+Highlight the total.
+Circle the second one.
+Such ein Hotel in Leipzig.
+Such mir bitte ein Hotel in Leipzig für zwei Personen.
+Kannst du mir ein Hotel in Leipzig suchen?
+Könntest du bitte das zweite öffnen?
+Finde einen Zug nach Berlin.
+Öffne das erste Ergebnis.
+Klick auf das zweite.
+Zeig mir die Karte.
+Zeig mir das zweite.
+Nimm das billigere.
+Nein, nimm das zweite.
+Das billigere bitte.
+Was kostet das zweite?
+Was ist das?
+Wie viel kostet das?
+Welches ist das günstigste?
+Ist das Frühstück dabei?
+Gibt es was Günstigeres?
+Leipzig statt Dresden.
+Ich suche ein Hotel in Leipzig.
+Ich brauche ein Hotel in Leipzig.
+Ich möchte das zweite.
+Mach bitte weiter.
+Scroll nach unten.
+Geh zurück.
+Lies mir das vor.
+Such das Hotel, äh, in Leipzig.
+Find me, uh, a train to York.
