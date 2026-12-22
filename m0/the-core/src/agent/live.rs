@@ -54,7 +54,7 @@ impl Manager {
     pub(crate) fn live_services(&self, id: &str) -> Option<std::sync::Weak<web::Proxy>> {
         let slot = self.slot.try_lock().ok()?;
         let run = slot.runs.get(id)?;
-        if slot.epoch % 2 != 0 || !matches!(run.phase, Phase::Live) || run.feed.live.is_none() {
+        if slot.epoch % 2 != 0 || !run.open() || run.feed.live.is_none() {
             return None;
         }
         Some(Arc::downgrade(run.feed.web.as_ref()?))
@@ -71,7 +71,7 @@ impl Manager {
             return None;
         }
         let run = slot.runs.get_mut(id)?;
-        if !matches!(run.phase, Phase::Live) || run.feed.live.is_none() {
+        if !run.open() || run.feed.live.is_none() {
             return None;
         }
         run.feed.apps.retain(|s| {

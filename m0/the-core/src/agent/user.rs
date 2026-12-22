@@ -344,7 +344,6 @@ impl Run {
                 // thread asks again until it fits.
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.desk.owed.push(Act::Keep);
-                    let _ = self.wake.write(&[1]);
                 }
                 Err(_) => return false,
             }
@@ -355,6 +354,7 @@ impl Run {
             }
             self.feed.reset();
             self.feed.number = 0;
+            let _ = self.wake.write(&[1]);
         }
         true
     }

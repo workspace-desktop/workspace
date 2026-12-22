@@ -243,7 +243,7 @@ impl Manager {
             return None;
         }
         let run = slot.runs.get(id)?;
-        matches!(run.phase, Phase::Live).then_some(run.feed.number)
+        run.open().then_some(run.feed.number)
     }
 
     pub(crate) fn live_watch(&self, id: &str, watch: Option<(u32, u8)>) -> bool {
@@ -259,7 +259,7 @@ impl Manager {
         let Some(run) = slot.runs.get_mut(id) else {
             return false;
         };
-        if !matches!(run.phase, Phase::Live) {
+        if !run.open() {
             return false;
         }
         run.feed.live = watch;
@@ -283,7 +283,7 @@ impl Manager {
         let Some(run) = slot.runs.get_mut(id) else {
             return Ok(None);
         };
-        if !matches!(run.phase, Phase::Live) {
+        if !run.open() {
             return Ok(None);
         }
         if !ready && run.feed.picture.is_some() {
@@ -311,7 +311,7 @@ impl Manager {
         let run = slot
             .runs
             .get_mut(id)
-            .filter(|r| matches!(r.phase, Phase::Live) && !r.desk.kept)
+            .filter(|r| r.open())
             .ok_or("UnknownRun")?;
         if run.feed.readers.len() >= 16 {
             return Err("Busy");
@@ -421,7 +421,7 @@ impl Manager {
         }
         slot.runs
             .iter()
-            .filter(|(_, r)| matches!(r.phase, Phase::Live) && !r.desk.kept)
+            .filter(|(_, r)| r.open())
             .map(|(id, r)| {
                 (
                     id.clone(),
@@ -485,7 +485,7 @@ impl Stream {
         let credit =
             feed.live.is_some() || drawn || feed.readers.iter().any(|r| r.ready && visible(r));
         let locks = lock.changes;
-        let mode = if held || *epoch % 2 != 0 {
+        let mode = if held || kept || *epoch % 2 != 0 {
             0
         } else if feed.live.is_some() {
             LIVE
@@ -741,6 +741,69 @@ mod tests {
         send(&worker, SMALL, seal_bytes(&vec![0; len]).unwrap()).unwrap();
         let (_, frame) = receive(&server, size).unwrap();
         assert_eq!(frame.pixels(|p| p.len()), Some(len - HEADER));
+    }
+
+    /// The user stopped it, and one of its windows is still on the desktop.
+    #[test]
+    fn voice_and_watch_leave_a_kept_run() {
+        let manager = Arc::new(Manager::default());
+        let id = "a".repeat(32);
+        manager.test_live_run(&id, 1);
+        let (ours, _worker) = UnixDatagram::pair().unwrap();
+        let mut slot = manager.slot.lock().unwrap();
+        let desk = &mut slot.runs.get_mut(&id).unwrap().desk;
+        (desk.socket, desk.out) = (Some(ours), 1);
+        drop(slot);
+        let watch = Some((640, 1));
+        manager.watch(Some(&id));
+        assert_eq!(manager.live_number(&id), Some(1));
+        assert!(manager.live_watch(&id, watch));
+        let (_app, web) = manager.live_lifetime(&id).unwrap();
+        assert!(manager.live_services(&id).is_some());
+
+        let mut slot = manager.slot.lock().unwrap();
+        assert!(slot.runs.get_mut(&id).unwrap().keep());
+        drop(slot);
+        // The browser on the desktop still needs its proxy.
+        assert!(web.upgrade().is_some());
+        assert_eq!(manager.live_number(&id), None);
+        assert!(!manager.live_watch(&id, watch));
+        // Not even with a watch that is left over.
+        manager.test_live_picture(&id);
+        let mut slot = manager.slot.lock().unwrap();
+        slot.runs.get_mut(&id).unwrap().feed.live = watch;
+        drop(slot);
+        assert!(matches!(manager.live_frame(&id, true), Ok(None)));
+        assert!(manager.live_services(&id).is_none());
+        assert!(manager.live_lifetime(&id).is_none());
+        let enter = input::Input {
+            control_frame: None,
+            window: format!("{id}-1"),
+            revision: 1,
+            action: input::Gesture::Key("Enter".into()),
+            picture: false,
+        };
+        let refused = manager.live_input(&id, enter).err();
+        assert_eq!(refused, Some("UnknownRun"));
+
+        let (mut control, mut worker) = UnixStream::pair().unwrap();
+        control.set_nonblocking(true).unwrap();
+        let reply = std::thread::spawn(move || {
+            let mut command = [0; COMMAND_SIZE];
+            worker.read_exact(&mut command).unwrap();
+            worker.write_all(&command).unwrap();
+            worker.write_all(&[0; 4]).unwrap();
+            worker
+        });
+        let mut stream = Stream {
+            token: FULL,
+            pending: true,
+            ..Default::default()
+        };
+        stream.update(&manager, &id, &mut control).unwrap();
+        assert_eq!(stream.token & MODE_MASK, 0);
+        drop(control);
+        reply.join().unwrap();
     }
 
     #[test]

@@ -410,6 +410,12 @@ struct Run {
 }
 
 impl Run {
+    /// Agents, Voice and the previews can use it. After a stop it may live on
+    /// for the user's windows on the desktop.
+    fn open(&self) -> bool {
+        matches!(self.phase, Phase::Live) && !self.desk.kept
+    }
+
     fn revoke(&mut self, reply: Option<async_channel::Sender<Reply>>) {
         self.feed.end_apps();
         self.phase = Phase::Stopping;

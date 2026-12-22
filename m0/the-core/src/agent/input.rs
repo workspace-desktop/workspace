@@ -228,7 +228,7 @@ impl Manager {
             return Err("UserInControl");
         }
         let run = slot.runs.get_mut(id).ok_or("UnknownRun")?;
-        if run.feed.live.is_none() || !matches!(run.phase, super::Phase::Live) {
+        if run.feed.live.is_none() || !run.open() {
             return Err("UnknownRun");
         }
         let text_bytes = match input.action {

@@ -87,11 +87,10 @@ fn free_lock(number: u32) -> io::Result<()> {
     if !meta.is_file() || meta.uid() != me || meta.len() > 32 {
         return Err(taken());
     }
-    let pid: i32 = fs::read_to_string(&path)?
-        .trim()
-        .parse()
-        .map_err(|_| taken())?;
-    let pid = Pid::from_raw(pid).ok_or_else(taken)?;
+    let pid = fs::read_to_string(&path)?.trim().parse::<i32>().ok();
+    // Zero and below would name a group of processes.
+    let pid = pid.filter(|pid| *pid > 0).and_then(Pid::from_raw);
+    let pid = pid.ok_or_else(taken)?;
     match smithay::reexports::rustix::process::test_kill_process(pid) {
         Err(smithay::reexports::rustix::io::Errno::SRCH) => fs::remove_file(&path),
         _ => Err(taken()),
@@ -283,8 +282,10 @@ mod tests {
         fs::write(&path, format!("{:>10}\n", gone.id())).unwrap();
         assert!(free_lock(number).is_ok());
         assert!(fs::symlink_metadata(&path).is_err());
-        fs::write(&path, "what").unwrap();
-        assert!(free_lock(number).is_err());
+        for text in ["what", "0", "-1"] {
+            fs::write(&path, text).unwrap();
+            assert!(free_lock(number).is_err());
+        }
         fs::remove_file(&path).unwrap();
     }
 }
