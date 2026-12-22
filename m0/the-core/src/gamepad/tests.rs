@@ -519,6 +519,9 @@ fn an_app_with_all_shortcuts_does_not_get_the_keys_of_the_shell() {
     assert!(!w.core().overview_showing());
     assert_eq!(w.app.keys, []);
     assert!(w.app_has_shortcuts());
+    // Until it has closed, no window is where it seems to be.
+    w.core().overview.anim = crate::overview::StageAnim::settled(crate::overview::HIDDEN);
+    w.pump();
 
     // The user takes them back. That the overview ends the app's pointer lock,
     // and tells it so with a short loss of focus, does not give them away again.
@@ -570,6 +573,9 @@ fn a_back_button_is_the_super_key() {
     w.core().last_super_tap = None;
     w.tap(STEAM);
     assert!(!w.core().overview_showing());
+    // Until it has closed, no window is where it seems to be.
+    w.core().overview.anim = crate::overview::StageAnim::settled(crate::overview::HIDDEN);
+    w.pump();
 
     // Held with the trigger it moves the window, and is no press of its own.
     let window = w.core().focused_window().unwrap();
@@ -845,6 +851,14 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
     let _ = game.wait();
     let hidden = File::open(&node).unwrap();
     turn(&mut w, 600);
+    // On a busy computer it takes longer to see that the last one is gone.
+    for _ in 0..40 {
+        let pad = &w.core().gamepads.pads[0];
+        if pad.status == Status::Taken && pad.by.is_empty() {
+            break;
+        }
+        turn(&mut w, 100);
+    }
     let pad = &w.core().gamepads.pads[0];
     assert!(pad.status == Status::Taken && pad.by.is_empty());
     drop(hidden);
@@ -1024,21 +1038,38 @@ fn controllers_on_one_adapter_are_let_go_together() {
     let hid = PathBuf::from("/sys/pad");
     let first = &mut w.core().gamepads.pads[0];
     (first.found.syspath, first.found.hid) = ("/sys/pad/event9".into(), Some(hid));
-    let (mut two, stream) = (first.found.clone(), first.stream.clone());
+    let mut two = first.found.clone();
     (two.syspath, two.node) = ("/sys/pad/event13".into(), "/dev/input/event13".into());
-    w.core().gamepad_found(two, stream);
+    let mut second = FakePad::new("adapter-second");
+    w.core().gamepad_found(two, Some(second.dir.join("pad")));
     let states = |w: &mut World| -> Vec<Status> {
         w.pump();
         w.core().gamepads.pads.iter().map(|p| p.status).collect()
     };
-    turn(&mut w, 600);
-    assert_eq!(states(&mut w), [Status::Ready, Status::Ready]);
+    let ready = |w: &mut World| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while states(w) != [Status::Ready, Status::Ready] {
+            assert!(Instant::now() < end, "still {:?}", states(w));
+            turn(w, 20);
+        }
+    };
+    ready(&mut w);
+    w.app.keys.clear();
+    w.pad.key(ENTER, true);
+    w.pump();
+    second.key(EAST, true);
+    w.pump();
+    assert_eq!(w.app.keys, [(28, true), (1, true)]);
     let node = w.pad.dir.join("node");
     let app = File::open(&node).unwrap();
     assert_eq!(states(&mut w), [Status::Checking, Status::Checking]);
+    assert_eq!(
+        w.app.keys[2..],
+        [(28, false), (1, false)],
+        "both are let go"
+    );
     drop(app);
-    turn(&mut w, 600);
-    assert_eq!(states(&mut w), [Status::Ready, Status::Ready]);
+    ready(&mut w);
 
     // One of them leaves. The other is still let go when an app comes.
     w.core().gamepad_removed(Path::new("/sys/pad/event13"));

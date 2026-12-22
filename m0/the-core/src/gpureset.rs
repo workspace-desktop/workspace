@@ -67,7 +67,12 @@ impl Drop for RawContext {
         // for deletion, so unbind it first.
         unsafe {
             if egl::GetCurrentContext() == self.context {
-                egl::MakeCurrent(self.display, egl::NO_SURFACE, egl::NO_SURFACE, egl::NO_CONTEXT);
+                egl::MakeCurrent(
+                    self.display,
+                    egl::NO_SURFACE,
+                    egl::NO_SURFACE,
+                    egl::NO_CONTEXT,
+                );
             }
             egl::DestroyContext(self.display, self.context);
         }
@@ -107,7 +112,10 @@ impl GpuContext {
     }
 
     pub fn probe(&self) -> Probe {
-        Probe { status: self.status, fake_lost: self.fake_lost }
+        Probe {
+            status: self.status,
+            fake_lost: self.fake_lost,
+        }
     }
 
     pub fn fake_loss(&mut self) {
@@ -160,8 +168,14 @@ impl Probe {
 /// one, so a failure now is the shortage itself. The rebuild then retries
 /// instead of settling for a context the next rejected submission would end
 /// the process with.
-pub fn create_renderer(display: &EGLDisplay, require_robust: bool) -> Result<(GlesRenderer, GpuContext), String> {
-    let advertised = display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness");
+pub fn create_renderer(
+    display: &EGLDisplay,
+    require_robust: bool,
+) -> Result<(GlesRenderer, GpuContext), String> {
+    let advertised = display
+        .extensions()
+        .iter()
+        .any(|e| e == "EGL_EXT_create_context_robustness");
     // A first start while VRAM is already full can fail where a moment later
     // works. Where the driver offers robustness, a short wait (0.7 s at most,
     // and only on failure) beats a session that a reset would end.
@@ -186,8 +200,17 @@ pub fn create_renderer(display: &EGLDisplay, require_robust: bool) -> Result<(Gl
     let context = EGLContext::new(display).map_err(|e| format!("EGLContext::new: {e}"))?;
     // SAFETY: the-core is single-threaded; this context is created and used only
     // on the calloop thread.
-    let renderer = unsafe { GlesRenderer::new(context) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
-    Ok((renderer, GpuContext { raw: None, status: None, fake_lost: false, display: Some(display.clone()) }))
+    let renderer =
+        unsafe { GlesRenderer::new(context) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
+    Ok((
+        renderer,
+        GpuContext {
+            raw: None,
+            status: None,
+            fake_lost: false,
+            display: Some(display.clone()),
+        },
+    ))
 }
 
 /// Any config at all. The renderer draws into dmabufs, so the config's own
@@ -203,12 +226,21 @@ const ANY_FORMAT: PixelFormatRequirements = PixelFormatRequirements {
 };
 
 fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), String> {
-    if !display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness") {
+    if !display
+        .extensions()
+        .iter()
+        .any(|e| e == "EGL_EXT_create_context_robustness")
+    {
         return Err("EGL_EXT_create_context_robustness missing".into());
     }
     // `from_raw` wants a real config. Smithay's configless context asks for
     // GLES 2, and Mesa hands out the newest ES version for that, so ask the same.
-    let attributes = GlAttributes { version: (2, 0), profile: None, debug: false, vsync: false };
+    let attributes = GlAttributes {
+        version: (2, 0),
+        profile: None,
+        debug: false,
+        vsync: false,
+    };
     let (_, config) = display
         .choose_config(attributes, PixelFormatRequirements::_8_bit())
         .or_else(|_| display.choose_config(attributes, ANY_FORMAT))
@@ -231,9 +263,14 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     };
     if context.is_null() {
         // SAFETY: plain error query.
-        return Err(format!("eglCreateContext failed: {:#x}", unsafe { egl::GetError() }));
+        return Err(format!("eglCreateContext failed: {:#x}", unsafe {
+            egl::GetError()
+        }));
     }
-    let raw = RawContext { display: dpy, context };
+    let raw = RawContext {
+        display: dpy,
+        context,
+    };
     // SAFETY: the context and config come from the system libEGL Smithay loaded,
     // and `GpuContext` keeps the display initialized and destroys the context
     // only after the renderer is dropped.
@@ -242,14 +279,24 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
     // GLES 3.0, Smithay then calls glFinish after texture uploads and texture
     // draws, which stalls the CPU until the GPU is done. With GLES 3.0, which
     // covers current Mesa (llvmpipe included) and NVIDIA, it uses fences.
-    let wrapped = unsafe { EGLContext::from_raw(dpy, config, context) }.map_err(|e| format!("EGLContext::from_raw: {e}"))?;
+    let wrapped = unsafe { EGLContext::from_raw(dpy, config, context) }
+        .map_err(|e| format!("EGLContext::from_raw: {e}"))?;
     // SAFETY: single calloop thread, as above.
-    let mut renderer = unsafe { GlesRenderer::new(wrapped) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
+    let mut renderer =
+        unsafe { GlesRenderer::new(wrapped) }.map_err(|e| format!("GlesRenderer::new: {e}"))?;
     let status = renderer
         .with_context(|gl| unsafe { reset_status_fn(gl) })
         .map_err(|e| format!("make current: {e}"))?
         .ok_or("the GL context has no reset status query")?;
-    Ok((renderer, GpuContext { raw: Some(raw), status: Some(status), fake_lost: false, display: Some(display.clone()) }))
+    Ok((
+        renderer,
+        GpuContext {
+            raw: Some(raw),
+            status: Some(status),
+            fake_lost: false,
+            display: Some(display.clone()),
+        },
+    ))
 }
 
 /// A new EGL display on a new GBM device for `fd`. Smithay shares one display
@@ -258,7 +305,8 @@ pub fn new_display<T>(fd: T) -> Result<EGLDisplay, String>
 where
     T: std::os::fd::AsFd + Send + 'static,
 {
-    let gbm = smithay::backend::allocator::gbm::GbmDevice::new(fd).map_err(|e| format!("GbmDevice::new: {e}"))?;
+    let gbm = smithay::backend::allocator::gbm::GbmDevice::new(fd)
+        .map_err(|e| format!("GbmDevice::new: {e}"))?;
     // SAFETY: the-core is the only EGL user and Smithay owns this display; the
     // GBM device moves into it, so it lives as long as the display.
     unsafe { EGLDisplay::new(gbm) }.map_err(|e| format!("EGLDisplay::new: {e}"))
@@ -268,7 +316,9 @@ where
 /// refuse a second GBM device on one fd. Smithay hands back the old display if
 /// anything still holds it, and then eglTerminate does not run, so client
 /// buffer imports stay allocated. That is a leak, not a crash.
-pub fn display_on(gbm: smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>) -> Result<EGLDisplay, String> {
+pub fn display_on(
+    gbm: smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
+) -> Result<EGLDisplay, String> {
     // SAFETY: as in `new_display`.
     unsafe { EGLDisplay::new(gbm) }.map_err(|e| format!("EGLDisplay::new: {e}"))
 }
@@ -295,7 +345,9 @@ unsafe fn reset_status_fn(gl: &gl::Gles2) -> Option<ResetStatusFn> {
     if ptr.is_null() {
         return None;
     }
-    Some(std::mem::transmute::<*const c_void, ResetStatusFn>(ptr as *const c_void))
+    Some(std::mem::transmute::<*const c_void, ResetStatusFn>(
+        ptr as *const c_void,
+    ))
 }
 
 /// Delay before rebuild number `attempt` (0-based): 100 ms doubling to 2 s.
@@ -336,23 +388,25 @@ pub fn parse_fake(value: &str) -> Option<(Duration, u32)> {
 /// then waits for the pause length. Dropping the sender ends it silently.
 pub fn spawn_notice(cause: LossCause) -> Option<mpsc::Sender<Duration>> {
     let (tx, rx) = mpsc::channel::<Duration>();
-    let spawned = std::thread::Builder::new().name("gpu-reset-notice".into()).spawn(move || {
-        let culprit = (cause == LossCause::Unknown).then(top_vram_user).flatten();
-        let Ok(paused) = rx.recv() else {
-            return;
-        };
-        let (summary, body) = notice_text(cause, paused, culprit.as_ref());
-        // The notification daemon may have died from the same shortage and be
-        // restarting, so try for a few seconds.
-        for _ in 0..5 {
-            match notify(&summary, &body) {
-                Ok(()) => return,
-                Err(e) => tracing::debug!(error = %e, "gpu: notification not delivered yet"),
+    let spawned = std::thread::Builder::new()
+        .name("gpu-reset-notice".into())
+        .spawn(move || {
+            let culprit = (cause == LossCause::Unknown).then(top_vram_user).flatten();
+            let Ok(paused) = rx.recv() else {
+                return;
+            };
+            let (summary, body) = notice_text(cause, paused, culprit.as_ref());
+            // The notification daemon may have died from the same shortage and be
+            // restarting, so try for a few seconds.
+            for _ in 0..5 {
+                match notify(&summary, &body) {
+                    Ok(()) => return,
+                    Err(e) => tracing::debug!(error = %e, "gpu: notification not delivered yet"),
+                }
+                std::thread::sleep(Duration::from_secs(2));
             }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        tracing::warn!("gpu: could not deliver the GPU reset notification");
-    });
+            tracing::warn!("gpu: could not deliver the GPU reset notification");
+        });
     match spawned {
         Ok(_) => Some(tx),
         Err(e) => {
@@ -362,16 +416,25 @@ pub fn spawn_notice(cause: LossCause) -> Option<mpsc::Sender<Duration>> {
     }
 }
 
-fn notice_text(cause: LossCause, paused: Duration, culprit: Option<&(String, u64)>) -> (String, String) {
+fn notice_text(
+    cause: LossCause,
+    paused: Duration,
+    culprit: Option<&(String, u64)>,
+) -> (String, String) {
     let secs = format!("{:.1} s", paused.as_secs_f64());
     match cause {
         LossCause::Unknown => {
             // The driver gives no cause. A rejected submission, the usual one,
             // most often means video memory ran out, so name the biggest user
             // as a lead, not as proof.
-            let mut body = format!("The display froze for {secs}. This usually means video memory ran out.");
+            let mut body =
+                format!("The display froze for {secs}. This usually means video memory ran out.");
             if let Some((name, bytes)) = culprit {
-                body.push_str(&format!(" {} was using {} of it.", escape_markup(name), gib(*bytes)));
+                body.push_str(&format!(
+                    " {} was using {} of it.",
+                    escape_markup(name),
+                    gib(*bytes)
+                ));
             }
             ("Display recovered from a GPU error".into(), body)
         }
@@ -388,10 +451,19 @@ fn gib(bytes: u64) -> String {
 
 /// Process names are chosen by whoever started the process, and the body may be
 /// read as markup.
-fn escape_markup(s: &str) -> String {
+pub(crate) fn escape_markup(s: &str) -> String {
+    escape(s, 64)
+}
+
+/// [`escape_markup`] for a whole line of a program's output.
+pub(crate) fn escape_markup_long(s: &str) -> String {
+    escape(s, 300)
+}
+
+fn escape(s: &str, most: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control())
-        .take(64)
+        .take(most)
         .map(|c| match c {
             '&' => "&amp;".to_string(),
             '<' => "&lt;".to_string(),
@@ -401,7 +473,9 @@ fn escape_markup(s: &str) -> String {
         .collect()
 }
 
-fn notify(summary: &str, body: &str) -> zbus::Result<()> {
+/// A desktop notification from the Core. Blocking: call it off the compositor
+/// thread.
+pub(crate) fn notify(summary: &str, body: &str) -> zbus::Result<()> {
     let conn = zbus::blocking::Connection::session()?;
     let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
     conn.call_method(
@@ -409,7 +483,16 @@ fn notify(summary: &str, body: &str) -> zbus::Result<()> {
         "/org/freedesktop/Notifications",
         Some("org.freedesktop.Notifications"),
         "Notify",
-        &("Workspace", 0u32, "dialog-warning", summary, body, Vec::<&str>::new(), hints, -1i32),
+        &(
+            "Workspace",
+            0u32,
+            "dialog-warning",
+            summary,
+            body,
+            Vec::<&str>::new(),
+            hints,
+            -1i32,
+        ),
     )?;
     Ok(())
 }
@@ -430,11 +513,7 @@ const MAX_FDS_TOTAL: usize = 262_144;
 /// fdinfo of this user's own processes. Sums every GPU; multi-GPU desks may
 /// name a process on the other card.
 pub fn top_vram_user() -> Option<(String, u64)> {
-    let mut per_pid: HashMap<u32, u64> = HashMap::new();
-    for (pid, bytes) in kfd_vram().into_iter().chain(drm_fdinfo_vram()) {
-        let slot = per_pid.entry(pid).or_default();
-        *slot = (*slot).max(bytes);
-    }
+    let per_pid = vram_users(None);
     let (pid, bytes) = per_pid.into_iter().max_by_key(|&(_, b)| b)?;
     if bytes < CULPRIT_MIN_BYTES {
         return None;
@@ -446,13 +525,70 @@ pub fn top_vram_user() -> Option<(String, u64)> {
     Some((name, bytes))
 }
 
-fn kfd_vram() -> Vec<(u32, u64)> {
+/// Match DRM and KFD accounting to the card whose counter triggered the
+/// warning. Reading the topology and device links does not open a GPU.
+pub(crate) struct Card {
+    nodes: Vec<std::path::PathBuf>,
+    pci: String,
+    kfd: Option<String>,
+}
+
+impl Card {
+    pub fn from_device(device: &std::path::Path) -> Option<Self> {
+        let path = std::path::Path::new("/sys/class/drm")
+            .join(device.file_name()?)
+            .join("device");
+        let pci = path.canonicalize().ok()?.file_name()?.to_str()?.to_owned();
+        let nodes = std::fs::read_dir(path.join("drm"))
+            .ok()?
+            .flatten()
+            .map(|entry| std::path::Path::new("/dev/dri").join(entry.file_name()))
+            .collect();
+        let kfd = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|node| {
+                let properties = std::fs::read_to_string(node.path().join("properties")).ok()?;
+                let minor = properties
+                    .lines()
+                    .find_map(|line| line.strip_prefix("drm_render_minor "))?
+                    .parse::<u32>()
+                    .ok()?;
+                if !path.join(format!("drm/renderD{minor}")).exists() {
+                    return None;
+                }
+                let id = std::fs::read_to_string(node.path().join("gpu_id"))
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                Some(format!("vram_{id}"))
+            });
+        Some(Self { nodes, pci, kfd })
+    }
+}
+
+pub(crate) fn vram_users(card: Option<&Card>) -> HashMap<u32, u64> {
+    let mut per_pid: HashMap<u32, u64> = HashMap::new();
+    for (pid, bytes) in kfd_vram(card).into_iter().chain(drm_fdinfo_vram(card)) {
+        let slot = per_pid.entry(pid).or_default();
+        *slot = (*slot).max(bytes);
+    }
+    per_pid
+}
+
+pub(crate) fn kfd_vram(card: Option<&Card>) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/sys/class/kfd/kfd/proc") else {
         return out;
     };
     for entry in dir.flatten().take(MAX_PROCS) {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         let Ok(files) = std::fs::read_dir(entry.path()) else {
@@ -460,8 +596,16 @@ fn kfd_vram() -> Vec<(u32, u64)> {
         };
         let bytes: u64 = files
             .flatten()
-            .filter(|f| f.file_name().to_string_lossy().starts_with("vram_"))
-            .filter_map(|f| read_small(&f.path().to_string_lossy(), 64)?.trim().parse::<u64>().ok())
+            .filter(|f| match card {
+                Some(gpu) => gpu.kfd.as_deref() == f.file_name().to_str(),
+                None => f.file_name().to_string_lossy().starts_with("vram_"),
+            })
+            .filter_map(|f| {
+                read_small(&f.path().to_string_lossy(), 64)?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .fold(0u64, u64::saturating_add);
         if bytes > 0 {
             out.push((pid, bytes));
@@ -470,7 +614,7 @@ fn kfd_vram() -> Vec<(u32, u64)> {
     out
 }
 
-fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
+fn drm_fdinfo_vram(card: Option<&Card>) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
     let Ok(proc_dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -482,7 +626,11 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
         if budget == 0 {
             break;
         }
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
@@ -491,7 +639,11 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
         let mut total = 0u64;
         for fd in fds.flatten().take(MAX_FDS_PER_PROC.min(budget)) {
             budget -= 1;
-            let is_drm = std::fs::read_link(fd.path()).is_ok_and(|t| t.starts_with("/dev/dri/"));
+            // Filter before asking the driver for stats on a sleeping second GPU.
+            let is_drm = std::fs::read_link(fd.path()).is_ok_and(|t| match card {
+                Some(gpu) => gpu.nodes.contains(&t),
+                None => t.starts_with("/dev/dri/"),
+            });
             if !is_drm {
                 continue;
             }
@@ -500,7 +652,7 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
                 continue;
             };
             if let Some((client, kib)) = parse_fdinfo(&info) {
-                if seen.insert(client) {
+                if card.is_none_or(|gpu| gpu.pci == client.0) && seen.insert(client) {
                     total = total.saturating_add(kib.saturating_mul(1024));
                 }
             }
@@ -512,11 +664,16 @@ fn drm_fdinfo_vram() -> Vec<(u32, u64)> {
     out
 }
 
-/// `((pdev, drm-client-id), resident VRAM in KiB)` from one DRM fdinfo file.
-/// Prefers `drm-resident-vram`, falling back to the older `drm-memory-vram`.
+/// `((pdev, drm-client-id), private resident VRAM estimate in KiB)`.
+/// Linux drm-usage-stats defines memory as an alias of resident. After
+/// eviction amdgpu can report both above the total size of requested buffers.
+/// Cap first, then exclude shared buffers. fdinfo gives neither their owners
+/// nor their resident fraction, so this is a conservative estimate.
 fn parse_fdinfo(info: &str) -> Option<((String, u64), u64)> {
     let mut client = None;
     let mut pdev = String::new();
+    let mut total = None;
+    let mut shared = 0;
     let mut resident = None;
     let mut memory = None;
     for line in info.lines() {
@@ -524,22 +681,41 @@ fn parse_fdinfo(info: &str) -> Option<((String, u64), u64)> {
             continue;
         };
         let value = value.trim();
-        let kib = || value.strip_suffix("KiB").unwrap_or(value).trim().parse::<u64>().ok();
+        let kib = || {
+            let mut fields = value.split_whitespace();
+            let size = fields.next()?.parse::<u64>().ok()?;
+            match fields.next() {
+                None => Some(size / 1024),
+                Some("KiB") => Some(size),
+                Some("MiB") => size.checked_mul(1024),
+                _ => None,
+            }
+        };
         match key.trim() {
             "drm-client-id" => client = value.parse::<u64>().ok(),
             "drm-pdev" => pdev = value.to_string(),
+            "drm-total-vram" => total = kib(),
+            "drm-shared-vram" => shared = kib().unwrap_or(0),
             "drm-resident-vram" => resident = kib(),
             "drm-memory-vram" => memory = kib(),
             _ => {}
         }
     }
-    Some(((pdev, client?), resident.or(memory)?))
+    let kib = resident.or(memory)?;
+    Some((
+        (pdev, client?),
+        kib.min(total.unwrap_or(kib)).saturating_sub(shared),
+    ))
 }
 
 /// Read at most `limit` bytes of a small text file.
-fn read_small(path: &str, limit: u64) -> Option<String> {
+pub(crate) fn read_small(path: &str, limit: u64) -> Option<String> {
     let mut s = String::new();
-    std::fs::File::open(path).ok()?.take(limit).read_to_string(&mut s).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit)
+        .read_to_string(&mut s)
+        .ok()?;
     Some(s)
 }
 
@@ -570,7 +746,10 @@ mod tests {
         let info = "drm-driver:\tamdgpu\ndrm-client-id:\t25731\ndrm-pdev:\t0000:0d:00.0\n\
                     drm-total-vram:\t673240 KiB\ndrm-resident-vram:\t2384584 KiB\n\
                     drm-memory-vram:\t1 KiB\n";
-        assert_eq!(parse_fdinfo(info), Some((("0000:0d:00.0".into(), 25731), 2_384_584)));
+        assert_eq!(
+            parse_fdinfo(info),
+            Some((("0000:0d:00.0".into(), 25731), 673_240))
+        );
         let old = "drm-client-id:\t7\ndrm-memory-vram:\t512 KiB\n";
         assert_eq!(parse_fdinfo(old), Some(((String::new(), 7), 512)));
         assert_eq!(parse_fdinfo("drm-resident-vram:\t5 KiB\n"), None);
@@ -578,9 +757,42 @@ mod tests {
     }
 
     #[test]
+    fn vram_after_eviction_counts_only_private_buffers() {
+        let private = |fields: &str| {
+            parse_fdinfo(&format!("drm-client-id: 7\n{fields}"))
+                .unwrap()
+                .1
+        };
+        let core = "drm-total-vram: 461 MiB\ndrm-shared-vram: 269 MiB\n\
+                    drm-resident-vram: 22552 MiB\ndrm-memory-vram: 22552 MiB\ndrm-purgeable-vram: 22234 MiB";
+        assert_eq!(private(core), 192 * 1024);
+        assert_eq!(
+            private("drm-total-vram: 147 MiB\ndrm-resident-vram: 21538 MiB"),
+            147 * 1024
+        );
+        assert_eq!(
+            private("drm-total-vram: 1574 MiB\ndrm-resident-vram: 1574 MiB"),
+            1574 * 1024
+        );
+        assert_eq!(
+            private("drm-total-vram: 2 MiB\ndrm-memory-vram: 3 MiB"),
+            2048
+        );
+        assert_eq!(private("drm-total-vram: 2 MiB\ndrm-resident-vram: 4096"), 4);
+        assert_eq!(
+            private("drm-shared-vram: 1 MiB\ndrm-resident-vram: 9 KiB"),
+            0
+        );
+    }
+
+    #[test]
     fn notice_escapes_process_names() {
         let culprit = ("<b>x&y</b>\u{7}".to_string(), 22u64 << 30);
-        let (summary, body) = notice_text(LossCause::Unknown, Duration::from_millis(4200), Some(&culprit));
+        let (summary, body) = notice_text(
+            LossCause::Unknown,
+            Duration::from_millis(4200),
+            Some(&culprit),
+        );
         assert_eq!(summary, "Display recovered from a GPU error");
         assert_eq!(
             body,
@@ -604,28 +816,43 @@ mod tests {
         fn rss_kib() -> u64 {
             std::fs::read_to_string("/proc/self/status")
                 .ok()
-                .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                })
                 .unwrap_or(0)
         }
         let Some(node) = std::fs::read_dir("/dev/dri").ok().and_then(|d| {
-            d.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))
+            d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+            })
         }) else {
             return;
         };
-        let file = std::sync::Arc::new(std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("open"));
+        let file = std::sync::Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&node)
+                .expect("open"),
+        );
         let mut samples = Vec::new();
         for cycle in 0..=40 {
             let display = new_display(file.clone()).expect("display");
             let (mut renderer, mut gpu) = create_renderer(&display, false).expect("renderer");
             drop(display);
-            let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (256, 256).into()).expect("texture");
+            let mut tex: GlesTexture = renderer
+                .create_buffer(Fourcc::Abgr8888, (256, 256).into())
+                .expect("texture");
             {
                 let mut target = renderer.bind(&mut tex).expect("bind");
                 let mut tracker = OutputDamageTracker::new((256, 256), 1.0, Transform::Normal);
                 let none: &[SolidColorRenderElement] = &[];
-                tracker.render_output(&mut renderer, &mut target, 0, none, [0.0, 0.0, 1.0, 1.0]).expect("render");
+                tracker
+                    .render_output(&mut renderer, &mut target, 0, none, [0.0, 0.0, 1.0, 1.0])
+                    .expect("render");
             }
             drop(tex);
             drop(renderer);
@@ -648,13 +875,18 @@ mod tests {
     fn robust_renderer_on_real_gpu() {
         use smithay::backend::allocator::gbm::GbmDevice;
         let Some(node) = std::fs::read_dir("/dev/dri").ok().and_then(|d| {
-            d.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))
+            d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+            })
         }) else {
             return;
         };
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&node) else {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&node)
+        else {
             return;
         };
         let Ok(gbm) = GbmDevice::new(file) else {
@@ -665,11 +897,21 @@ mod tests {
             return;
         };
         let (mut renderer, mut gpu) = create_renderer(&display, false).expect("a renderer");
-        let advertised = display.extensions().iter().any(|e| e == "EGL_EXT_create_context_robustness");
-        eprintln!("robust: {} (EGL extension advertised: {advertised})", gpu.robust());
+        let advertised = display
+            .extensions()
+            .iter()
+            .any(|e| e == "EGL_EXT_create_context_robustness");
+        eprintln!(
+            "robust: {} (EGL extension advertised: {advertised})",
+            gpu.robust()
+        );
         // Without a robust context a full VRAM ends the session again, so a
         // driver that offers one must get one.
-        assert_eq!(gpu.robust(), advertised, "an advertised robustness extension gives a robust context");
+        assert_eq!(
+            gpu.robust(),
+            advertised,
+            "an advertised robustness extension gives a robust context"
+        );
         let was_robust = gpu.robust();
         assert_eq!(gpu.probe().lost(&mut renderer), None);
         gpu.fake_loss();
@@ -679,7 +921,11 @@ mod tests {
         drop(renderer);
         gpu.release();
         drop(gpu);
-        let file2 = std::fs::OpenOptions::new().read(true).write(true).open(&node).expect("reopen");
+        let file2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&node)
+            .expect("reopen");
         let display2 = new_display(file2).expect("a fresh display");
         // As rebuild_gpu does: a robust context must be rebuilt robust.
         let (mut second, gpu2) = create_renderer(&display2, was_robust).expect("a second renderer");
@@ -693,14 +939,20 @@ mod tests {
         use smithay::backend::renderer::gles::GlesTexture;
         use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
         use smithay::utils::{Rectangle, Transform};
-        let mut tex: GlesTexture = second.create_buffer(Fourcc::Abgr8888, (8, 8).into()).expect("texture");
+        let mut tex: GlesTexture = second
+            .create_buffer(Fourcc::Abgr8888, (8, 8).into())
+            .expect("texture");
         {
             let mut target = second.bind(&mut tex).expect("bind");
             let mut tracker = OutputDamageTracker::new((8, 8), 1.0, Transform::Normal);
             let none: &[SolidColorRenderElement] = &[];
-            tracker.render_output(&mut second, &mut target, 0, none, [1.0, 0.0, 0.0, 1.0]).expect("render");
+            tracker
+                .render_output(&mut second, &mut target, 0, none, [1.0, 0.0, 0.0, 1.0])
+                .expect("render");
         }
-        let mapping = second.copy_texture(&tex, Rectangle::from_size((8, 8).into()), Fourcc::Abgr8888).expect("copy");
+        let mapping = second
+            .copy_texture(&tex, Rectangle::from_size((8, 8).into()), Fourcc::Abgr8888)
+            .expect("copy");
         let pixels = second.map_texture(&mapping).expect("map");
         assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
         assert_eq!(gpu2.probe().lost(&mut second), None);

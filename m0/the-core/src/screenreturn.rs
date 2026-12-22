@@ -204,10 +204,10 @@ pub fn remember_away(
     let Some(shown) = workspaces.get(active) else {
         return;
     };
+    let screens = crate::udev::screens(space);
+    let goes = |b| crate::udev::goes_with(dead, b, &screens);
     for window in space.elements() {
-        let on_dead = space
-            .element_bbox(window)
-            .is_some_and(|b| dead.contains(centre(b)));
+        let on_dead = space.element_bbox(window).is_some_and(goes);
         if let (true, Some(loc)) = (on_dead, space.element_location(window)) {
             remember(window, loc, shown);
         }
@@ -215,7 +215,7 @@ pub fn remember_away(
     for ws in workspaces {
         for (window, loc) in &ws.stashed {
             let b = window.bbox();
-            if dead.contains(centre(Rectangle::new(*loc + b.loc, b.size))) {
+            if goes(Rectangle::new(*loc + b.loc, b.size)) {
                 remember(window, *loc, ws);
             }
         }

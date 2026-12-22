@@ -66,7 +66,8 @@ impl PointerGrab<TheCore> for RioGrab {
         // two devices holding the same button would count as one there.
         let any_down = !data.rio.held.is_empty();
         let pos = handle.current_location();
-        data.rio_button(pressed, any_down, pos);
+        // BTN_LEFT from linux/input-event-codes.h.
+        data.rio_button(pressed, any_down, pos, event.button == 0x110);
         if !data.rio_interaction_active() {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
@@ -166,9 +167,7 @@ impl PointerGrab<TheCore> for RioGrab {
         // client saw the press, so none may see the release. This covers Escape
         // and every other way a grab is cancelled (a workspace switch, a layout
         // change, an output going away); a normal end has already released it.
-        for held in std::mem::take(&mut data.rio.held) {
-            data.swallowed_buttons.insert(held);
-        }
+        data.rio_swallow_held();
         data.rio_end();
     }
 }

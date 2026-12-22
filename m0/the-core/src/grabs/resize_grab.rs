@@ -13,10 +13,19 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{IsAlive, Logical, Point, Rectangle, Size},
-    wayland::{compositor, shell::xdg::SurfaceCachedState},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
+    wayland::{
+        compositor,
+        shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData},
+    },
 };
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+/// How long a finished resize waits for the commit that acks its final
+/// configure. A client that never acks it would otherwise keep pulling the
+/// window back to the resize's anchor on every commit, against later moves.
+const LAST_COMMIT_WAIT: Duration = Duration::from_secs(1);
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,6 +40,17 @@ bitflags::bitflags! {
 
         const TOP_RIGHT    = Self::TOP.bits() | Self::RIGHT.bits();
         const BOTTOM_RIGHT = Self::BOTTOM.bits() | Self::RIGHT.bits();
+    }
+}
+
+impl From<ResizeEdge> for crate::snap::Edges {
+    fn from(e: ResizeEdge) -> Self {
+        crate::snap::Edges {
+            left: e.contains(ResizeEdge::LEFT),
+            right: e.contains(ResizeEdge::RIGHT),
+            top: e.contains(ResizeEdge::TOP),
+            bottom: e.contains(ResizeEdge::BOTTOM),
+        }
     }
 }
 
@@ -49,6 +69,8 @@ pub struct ResizeSurfaceGrab {
 
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
+    /// Keeps Chill from recentring while the window resizes.
+    _hold: super::GrabHold,
 }
 
 impl ResizeSurfaceGrab {
@@ -73,6 +95,7 @@ impl ResizeSurfaceGrab {
             edges,
             initial_rect,
             last_window_size: initial_rect.size,
+            _hold: super::GrabHold::new(),
         }
     }
 }
@@ -91,6 +114,11 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         // The window died mid-resize (remove_window normally cancels the grab
         // first; this is the belt): stop configuring a dead toplevel.
         if !self.window.alive() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
+        // The window went fullscreen mid-resize: the resize ends (see `unset`).
+        if crate::layout::is_fullscreen(&self.window) {
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         }
@@ -285,15 +313,26 @@ impl PointerGrab<TheCore> for ResizeSurfaceGrab {
         let Some(xdg) = self.window.toplevel() else {
             return;
         };
+        // It went fullscreen mid-resize: keep the fullscreen size, and drop the
+        // top/left-edge move the last commit would make, which would push it off
+        // the output origin.
+        if crate::layout::is_fullscreen(&self.window) {
+            xdg.with_pending_state(|state| state.states.unset(xdg_toplevel::State::Resizing));
+            xdg.send_pending_configure();
+            ResizeSurfaceState::with(xdg.wl_surface(), |state| *state = ResizeSurfaceState::Idle);
+            return;
+        }
         xdg.with_pending_state(|state| {
             state.states.unset(xdg_toplevel::State::Resizing);
             state.size = Some(self.last_window_size);
         });
-        xdg.send_pending_configure();
+        let serial = xdg.send_pending_configure();
         ResizeSurfaceState::with(xdg.wl_surface(), |state| {
             *state = ResizeSurfaceState::WaitingForLastCommit {
                 edges: self.edges,
                 initial_rect: self.initial_rect,
+                serial,
+                deadline: Instant::now() + LAST_COMMIT_WAIT,
             };
         });
     }
@@ -309,10 +348,15 @@ enum ResizeSurfaceState {
         edges: ResizeEdge,
         initial_rect: Rectangle<i32, Logical>,
     },
-    /// Resize is done; waiting for the last commit to do the final move.
+    /// Resize is done; waiting for the last commit to do the final move: the
+    /// one that acks the final configure (`serial`), or any commit when that
+    /// configure changed nothing and so was not sent. Past `deadline` the wait
+    /// ends without a move.
     WaitingForLastCommit {
         edges: ResizeEdge,
         initial_rect: Rectangle<i32, Logical>,
+        serial: Option<Serial>,
+        deadline: Instant,
     },
 }
 
@@ -328,18 +372,49 @@ impl ResizeSurfaceState {
         })
     }
 
-    fn commit(&mut self) -> Option<(ResizeEdge, Rectangle<i32, Logical>)> {
+    /// Drop a finished resize's wait for its last commit, see [`cancel`].
+    fn cancel(&mut self) {
+        if matches!(self, Self::WaitingForLastCommit { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
+    /// The resize this commit belongs to, and whether it was the last one.
+    /// `acked` is the configure serial this commit applied, `now` the time of
+    /// the commit.
+    fn commit(
+        &mut self,
+        acked: Option<Serial>,
+        now: Instant,
+    ) -> Option<(ResizeEdge, Rectangle<i32, Logical>, bool)> {
         match *self {
             Self::Resizing {
                 edges,
                 initial_rect,
-            } => Some((edges, initial_rect)),
+            } => Some((edges, initial_rect, false)),
             Self::WaitingForLastCommit {
                 edges,
                 initial_rect,
+                serial,
+                deadline,
             } => {
-                *self = Self::Idle;
-                Some((edges, initial_rect))
+                if now >= deadline {
+                    // The client never acked the final configure in time: stop
+                    // following the anchor, and leave the window where it is.
+                    *self = Self::Idle;
+                    return None;
+                }
+                // A commit the client made before it saw the final configure
+                // still has a size from the drag: keep waiting for the one that
+                // acks it.
+                let last = match serial {
+                    None => true,
+                    Some(serial) => acked.is_some_and(|a| a.is_no_older_than(&serial)),
+                };
+                if last {
+                    *self = Self::Idle;
+                }
+                Some((edges, initial_rect, last))
             }
             Self::Idle => None,
         }
@@ -347,20 +422,46 @@ impl ResizeSurfaceState {
 }
 
 /// Should be called on `WlSurface::commit`: when a window is resized from its top
-/// or left edge, its location must follow.
-pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
+/// or left edge, its location must follow. Returns the window and where it was
+/// before the resize when this commit was the last one of a user resize, so the
+/// caller can make room around it.
+pub fn handle_commit(
+    space: &mut Space<Window>,
+    surface: &WlSurface,
+) -> Option<(Window, Rectangle<i32, Logical>)> {
     let window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned()?;
+    // Fullscreen sits on the output origin: a resize that was still running
+    // when it went fullscreen must not move it. A finished resize waiting for its
+    // last commit is dropped; a running one stays Resizing, so if fullscreen ends
+    // before the next pointer event its top or left edge still follows.
+    if crate::layout::is_fullscreen(&window) {
+        ResizeSurfaceState::with(surface, |state| {
+            if matches!(state, ResizeSurfaceState::WaitingForLastCommit { .. }) {
+                *state = ResizeSurfaceState::Idle;
+            }
+        });
+        return None;
+    }
 
     let mut window_loc = space.element_location(&window)?;
     let geometry = window.geometry();
 
+    // The post-commit hook has already applied this commit's acked configure.
+    let acked = compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|d| d.lock().ok().and_then(|d| d.current_serial))
+    });
+    let mut finished = None;
     let new_loc: Point<Option<i32>, Logical> = ResizeSurfaceState::with(surface, |state| {
         state
-            .commit()
-            .and_then(|(edges, initial_rect)| {
+            .commit(acked, Instant::now())
+            .and_then(|(edges, initial_rect, last)| {
+                finished = last.then_some(initial_rect);
                 edges.intersects(ResizeEdge::TOP_LEFT).then(|| {
                     let new_x = edges
                         .intersects(ResizeEdge::LEFT)
@@ -382,8 +483,106 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
     }
 
     if new_loc.x.is_some() || new_loc.y.is_some() {
-        space.map_element(window, window_loc, false);
+        space.map_element(window.clone(), window_loc, false);
     }
 
-    Some(())
+    finished.map(|before| (window, before))
+}
+
+/// Stop moving `window` after a resize: something else (a move, a maximise, a
+/// layout) places it now, and a late commit must not pull it back to the
+/// resize's anchor. A resize still in progress stays as it is.
+pub fn cancel(window: &Window) {
+    if !window.alive() {
+        return;
+    }
+    if let Some(t) = window.toplevel() {
+        ResizeSurfaceState::with(t.wl_surface(), ResizeSurfaceState::cancel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting_until(serial: Option<u32>, deadline: Instant) -> ResizeSurfaceState {
+        ResizeSurfaceState::WaitingForLastCommit {
+            edges: ResizeEdge::BOTTOM_RIGHT,
+            initial_rect: Rectangle::new((0, 0).into(), (100, 100).into()),
+            serial: serial.map(Serial::from),
+            deadline,
+        }
+    }
+
+    fn waiting(serial: Option<u32>) -> ResizeSurfaceState {
+        waiting_until(serial, Instant::now() + LAST_COMMIT_WAIT)
+    }
+
+    fn now() -> Instant {
+        Instant::now()
+    }
+
+    #[test]
+    fn a_resize_ends_on_the_commit_that_acks_the_final_configure() {
+        let mut state = waiting(Some(10));
+        // Sent before the client saw the final configure: still resizing.
+        assert_eq!(
+            state.commit(Some(Serial::from(9)), now()).map(|c| c.2),
+            Some(false)
+        );
+        assert_eq!(state.commit(None, now()).map(|c| c.2), Some(false));
+        assert!(matches!(
+            state,
+            ResizeSurfaceState::WaitingForLastCommit { .. }
+        ));
+        // The ack of the final configure ends it, once.
+        assert_eq!(
+            state.commit(Some(Serial::from(10)), now()).map(|c| c.2),
+            Some(true)
+        );
+        assert_eq!(state, ResizeSurfaceState::Idle);
+        assert_eq!(state.commit(Some(Serial::from(11)), now()), None);
+    }
+
+    #[test]
+    fn a_resize_whose_final_configure_was_not_needed_ends_on_the_next_commit() {
+        let mut state = waiting(None);
+        assert_eq!(state.commit(None, now()).map(|c| c.2), Some(true));
+        assert_eq!(state, ResizeSurfaceState::Idle);
+    }
+
+    #[test]
+    fn a_resize_whose_final_configure_is_never_acked_stops_waiting() {
+        let start = Instant::now();
+        let mut state = waiting_until(Some(10), start + LAST_COMMIT_WAIT);
+        // Older acks before the deadline still follow the anchor.
+        assert_eq!(
+            state.commit(Some(Serial::from(9)), start).map(|c| c.2),
+            Some(false)
+        );
+        // Past it the wait ends, with no move and no make-room.
+        assert_eq!(
+            state.commit(Some(Serial::from(9)), start + LAST_COMMIT_WAIT),
+            None
+        );
+        assert_eq!(state, ResizeSurfaceState::Idle);
+        assert_eq!(
+            state.commit(Some(Serial::from(10)), start + 2 * LAST_COMMIT_WAIT),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cancelled_wait_moves_nothing_but_a_live_resize_stays() {
+        let mut state = waiting(Some(10));
+        state.cancel();
+        assert_eq!(state, ResizeSurfaceState::Idle);
+        assert_eq!(state.commit(Some(Serial::from(10)), now()), None);
+        let mut live = ResizeSurfaceState::Resizing {
+            edges: ResizeEdge::TOP_LEFT,
+            initial_rect: Rectangle::new((0, 0).into(), (100, 100).into()),
+        };
+        live.cancel();
+        assert!(matches!(live, ResizeSurfaceState::Resizing { .. }));
+    }
 }

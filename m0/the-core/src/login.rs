@@ -98,6 +98,7 @@ pub(crate) fn start(handle: &LoopHandle<'static, CalloopData>) {
                 }
                 EventFromLogin::Resume => {
                     state.clear_sleep_refusal();
+                    state.devices.woke();
                     state.lock.sleeping = false;
                     state.lock.inhibitor = None;
                     state.request_lock();

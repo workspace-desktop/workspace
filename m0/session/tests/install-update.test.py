@@ -69,7 +69,10 @@ if name == 'cargo':
     if os.environ.get('FAIL_CRATE') == crate: sys.exit(1)
     target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release'
     target.mkdir(parents=True, exist_ok=True)
-    for binary in ([crate, crate + '-ctl'] if crate == 'the-resolver' else [crate]):
+    binaries = ([crate, crate + '-ctl'] if crate == 'the-resolver'
+                else [crate] if crate == 'the-voice'
+                else [crate, 'workspace-xsettings', 'workspace-agent', 'the-lock'])
+    for binary in binaries:
         p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
     sys.exit(0)
 if name == 'update-desktop-database': sys.exit(0)
@@ -125,15 +128,66 @@ class InstallUpdateTests(unittest.TestCase):
     def clear_calls(self):
         (self.root / 'calls').write_text('')
 
+    def test_an_unknown_option_changes_nothing(self):
+        for name, option in [('install-systemd-session.sh', '--nobuild'), ('install-session.sh', '--help')]:
+            result = self.run_script(name, option, ok=False)
+            self.assertEqual(result.returncode, 2, result.stderr)
+        result = self.run_script('install-systemd-session.sh', '--help')
+        self.assertIn('--no-build', result.stdout)
+        self.assertEqual(self.calls(), '')
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_installer_builds_both_and_unchanged_install_needs_no_sudo(self):
         self.run_script('install-systemd-session.sh')
         self.assertIn('the-core cargo build --release --locked', self.calls())
+        locker = self.home / '.local/lib/workspace/the-lock'
+        self.assertEqual(locker.stat().st_mode & 0o777, 0o755)
+        self.assertIn('freshly built the-lock', locker.read_text())
         self.assertIn('the-resolver cargo build --release --locked', self.calls())
         self.assertIn('sudo systemctl daemon-reload', self.calls())
         self.clear_calls()
         self.run_script('install-systemd-session.sh', '--no-build')
         self.assertNotIn('sudo ', self.calls())
         self.assertNotIn('cargo ', self.calls())
+
+    def test_voice_helper_is_optional_and_updates_with_core(self):
+        manifest = self.tree / 'm0/the-voice/Cargo.toml'
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.touch()
+        self.run_script('install-systemd-session.sh')
+        installed = self.home / '.local/lib/workspace/the-voice'
+        self.assertIn('the-voice cargo build --release --locked', self.calls())
+        self.assertTrue(os.access(installed, os.X_OK))
+        installed.write_text('old helper')
+        self.clear_calls()
+        self.run_script('workspace-update.sh', str(self.tree), '--no-restart')
+        self.assertIn('the-voice cargo build --release --locked', self.calls())
+        self.assertIn('freshly built the-voice', installed.read_text())
+        manifest.unlink()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertFalse(installed.exists())
+
+    def test_voice_upgrade_and_retirement_roll_back_with_core(self):
+        manifest = self.tree / 'm0/the-voice/Cargo.toml'
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.touch()
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        (prefix / 'the-core').write_text('old core')
+        (prefix / 'the-voice').write_text('old helper')
+        self.env['FAIL_MV'] = '.the-shot.new.'
+        shim = self.bin / 'mv'
+        shim.write_text(COMMAND)
+        shim.chmod(0o755)
+        for missing in [False, True]:
+            if missing:
+                (manifest.parent / 'target/release/the-voice').unlink()
+            self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+            self.assertEqual((prefix / 'the-core').read_text(), 'old core')
+            self.assertEqual((prefix / 'the-voice').read_text(), 'old helper')
+        del self.env['FAIL_MV']
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertFalse((prefix / 'the-voice').exists())
 
     def test_updater_rebuilds_and_installs_changed_resolver(self):
         self.run_script('install-systemd-session.sh')
@@ -478,6 +532,11 @@ class InstallUpdateTests(unittest.TestCase):
         compositor = (units / 'workspace-compositor.service').read_text()
         self.assertIn('After=workspace-x11.socket', compositor)
         self.assertIn('Wants=workspace-x11.socket', compositor)
+        self.assertTrue((self.home / '.local/lib/workspace/cursor-env.sh').is_file())
+        self.assertTrue((self.home / '.local/bin/workspace-agent').is_file())
+        self.assertTrue((self.home / '.local/lib/workspace/workspace-xsettings').is_file())
+        self.assertIn('Wants=workspace-xsettings.service', (units / 'workspace-xwayland.service').read_text())
+        self.assertIn('After=workspace-xwayland.service', (units / 'workspace-xsettings.service').read_text())
         helper = self.home / '.local/lib/workspace/x11-bridge.sh'
         self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
 
@@ -634,7 +693,10 @@ class PackagingTests(unittest.TestCase):
                          ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                           '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']]:
                 subprocess.run(args, cwd=root, check=True, capture_output=True)
-            for crate, binary in [('the-core', 'the-core'), ('the-resolver', 'the-resolver'),
+            for crate, binary in [('the-core', 'the-core'), ('the-core', 'workspace-xsettings'),
+                                  ('the-core', 'the-lock'),
+                                  ('the-core', 'workspace-agent'),
+                                  ('the-resolver', 'the-resolver'),
                                   ('the-resolver', 'the-resolver-ctl')]:
                 p = root / 'm0' / crate / 'target/release' / binary
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -658,6 +720,9 @@ class PackagingTests(unittest.TestCase):
                     members = subprocess.check_output(['tar', '--zstd', '-tf', str(archive)], text=True).splitlines()
                     self.assertIn('workspace-test-fixture/docs/development.md', members)
                     self.assertIn('workspace-test-fixture/AGENTS.md', members)
+                    self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-agent', members)
+                    self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-xsettings', members)
+                    self.assertIn('workspace-test-fixture/m0/the-core/target/release/the-lock', members)
                     self.assertNotIn('workspace-test-fixture/docs/archive/old.md', members)
                     self.assertNotIn('workspace-test-fixture/private-untracked.log', members)
                     subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],

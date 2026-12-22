@@ -32,7 +32,10 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// executable can lose the race with another test's fork: the child holds a
 /// copy of the write fd until it execs, and exec of the file fails with
 /// ETXTBSY meanwhile, which decode_with answers like any spawn failure.
-fn retry_while_busy(mut decode: impl FnMut() -> Decoded, ran: impl Fn(&Decoded) -> bool) -> Decoded {
+fn retry_while_busy(
+    mut decode: impl FnMut() -> Decoded,
+    ran: impl Fn(&Decoded) -> bool,
+) -> Decoded {
     let mut got = decode();
     for _ in 0..100 {
         if ran(&got) {
@@ -309,7 +312,11 @@ fn the_helper_inherits_nothing_and_is_confined() {
         if score.trim() == "1000" {
             break;
         }
-        assert!(Instant::now() < deadline, "oom_score_adj stayed {}", score.trim());
+        assert!(
+            Instant::now() < deadline,
+            "oom_score_adj stayed {}",
+            score.trim()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     // Ends at once on a malformed request, with the failure byte.
@@ -342,7 +349,13 @@ fn spawn_failures_are_transient_and_broken_executables_are_not() {
     for not_a_helper in ["/usr/bin/true", "/usr/bin/false"] {
         if Path::new(not_a_helper).exists() {
             assert_eq!(
-                decode_with(Path::new(not_a_helper), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
+                decode_with(
+                    Path::new(not_a_helper),
+                    Kind::Svg,
+                    SVG.as_bytes(),
+                    16,
+                    DEADLINE
+                ),
                 Decoded::Failed,
                 "{not_a_helper}"
             );
@@ -357,13 +370,18 @@ fn spawn_failures_are_transient_and_broken_executables_are_not() {
 #[test]
 fn a_helper_killed_by_sigkill_is_transient() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sigkill-helper-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("sigkill-helper-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("killed-helper");
     let marker = dir.join("started");
     // The helper runs with an empty environment, so the marker path is in the
     // script; `:` and `kill` are shell builtins and need no PATH.
-    std::fs::write(&script, format!("#!/bin/sh\n: > '{}'\nkill -KILL $$\n", marker.display())).unwrap();
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\n: > '{}'\nkill -KILL $$\n", marker.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     // A deadline far beyond the kill: an answer well before it came from the
     // SIGKILL, not from the Core giving up.
@@ -384,7 +402,10 @@ fn a_helper_killed_by_sigkill_is_transient() {
     std::fs::remove_dir(&dir).unwrap();
     assert!(started, "the stand-in never ran");
     assert_eq!(got, Decoded::Transient);
-    assert!(took < deadline / 2, "it ended by itself, not at the deadline: {took:?}");
+    assert!(
+        took < deadline / 2,
+        "it ended by itself, not at the deadline: {took:?}"
+    );
 }
 
 /// A package upgrade unlinks the running Core. The Core runs its helper
@@ -393,7 +414,8 @@ fn a_helper_killed_by_sigkill_is_transient() {
 /// way, and this test can point it at a deleted copy of the Core.
 #[test]
 fn a_deleted_helper_binary_still_runs() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("deleted-helper-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("deleted-helper-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let copy = dir.join("the-core");
     // The copy's write fd is CLOEXEC and closed when copy returns, before this
@@ -405,7 +427,10 @@ fn a_deleted_helper_binary_still_runs() {
     std::fs::remove_dir(&dir).unwrap();
     let link = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
     let target = std::fs::read_link(&link).unwrap();
-    assert!(target.to_string_lossy().ends_with(" (deleted)"), "{target:?}");
+    assert!(
+        target.to_string_lossy().ends_with(" (deleted)"),
+        "{target:?}"
+    );
     let here = the_core::icons::render_svg_here(SVG.as_bytes(), 16).unwrap();
     let got = retry_while_busy(
         || decode_with(Path::new(&link), Kind::Svg, SVG.as_bytes(), 16, DEADLINE),
@@ -428,7 +453,10 @@ fn measure_helper_cost() {
             let runs = 40;
             let t = Instant::now();
             for _ in 0..runs {
-                assert!(matches!(decode_with(exe(), kind, data, 96, DEADLINE), Decoded::Pixels(_)));
+                assert!(matches!(
+                    decode_with(exe(), kind, data, 96, DEADLINE),
+                    Decoded::Pixels(_)
+                ));
             }
             let helper = t.elapsed() / runs;
             let t = Instant::now();
@@ -455,9 +483,15 @@ fn measure_helper_cost() {
         let runs = 10;
         let t = Instant::now();
         for _ in 0..runs {
-            assert!(matches!(decode_with(exe(), Kind::Svg, &svg, 96, DEADLINE), Decoded::Pixels(_)));
+            assert!(matches!(
+                decode_with(exe(), Kind::Svg, &svg, 96, DEADLINE),
+                Decoded::Pixels(_)
+            ));
         }
-        eprintln!("small parent: svg with the {walk:?} fd walk: helper {:?} per icon", t.elapsed() / runs);
+        eprintln!(
+            "small parent: svg with the {walk:?} fd walk: helper {:?} per icon",
+            t.elapsed() / runs
+        );
     }
     force_fd_walk(FdWalk::Range);
     // fork copies the parent's page tables: measure again with about the

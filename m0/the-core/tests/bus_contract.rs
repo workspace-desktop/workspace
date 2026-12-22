@@ -94,9 +94,17 @@ fn shell_bus_contract_roundtrip() {
                     Event::Msg(DbusCmd::ReloadInput) => {
                         st.reload_input_seen.store(true, Ordering::SeqCst)
                     }
+                    // In the order the test sends them: minimised first, then the
+                    // compositor's own full screen. The flag waits for the last.
                     Event::Msg(DbusCmd::SetWindowState { id, state, value }) => {
-                        assert_eq!((id, state.as_str(), value), (1, "minimized", true));
-                        st.set_state_seen.store(true, Ordering::SeqCst)
+                        match state.as_str() {
+                            "minimized" | "snapped-left" => assert_eq!((id, value), (1, true)),
+                            "compositor-fullscreen" => {
+                                assert_eq!((id, value), (1, true));
+                                st.set_state_seen.store(true, Ordering::SeqCst)
+                            }
+                            other => panic!("unexpected SetWindowState {other:?}"),
+                        }
                     }
                     _ => {}
                 }
@@ -126,6 +134,72 @@ fn shell_bus_contract_roundtrip() {
     )
     .unwrap();
     let core = Proxy::new(&client, test_name.as_str(), CORE_PATH, "org.theshell.Core1").unwrap();
+
+    // The voice process gets only its socket pair. The Core bus says whether a
+    // conversation is on, and shell components can start or end one. Settings
+    // can ask to open a closed place to Voice. The bar shows whether Voice looks
+    // at the screens, and a click on that sign ends Voice's work there. Nothing
+    // else about Voice, and nothing about sound, belongs on the bus.
+    for path in [
+        CORE_PATH,
+        WORKSPACES_PATH,
+        bus::WINDOWS_PATH,
+        "/org/theshell",
+    ] {
+        let proxy = Proxy::new(
+            &client,
+            test_name.as_str(),
+            path,
+            "org.freedesktop.DBus.Introspectable",
+        )
+        .unwrap();
+        let mut xml: String = proxy.call("Introspect", &()).unwrap();
+        // The doc comments are in there too. Only the interface counts.
+        while let Some(start) = xml.find("<!--") {
+            let end = xml[start..].find("-->").unwrap();
+            xml.replace_range(start..start + end + 3, "");
+        }
+        // The root lists the interfaces of the objects below it.
+        if [CORE_PATH, "/org/theshell"].contains(&path) {
+            for allowed in [
+                r#"<property name="Voice" type="s" access="read""#,
+                r#"<method name="ToggleVoice">"#,
+                r#"<method name="VoiceAllowed">"#,
+                r#"<method name="AllowVoice">"#,
+                r#"<property name="VoiceLooking" type="b" access="read""#,
+                r#"<method name="StopVoiceWork">"#,
+            ] {
+                assert_eq!(xml.matches(allowed).count(), 1, "{allowed} in {xml}");
+                xml = xml.replace(allowed, "");
+            }
+        }
+        for name in ["voice", "microphone", "recordaudio"] {
+            assert!(!xml.to_lowercase().contains(name), "{path} exposes {name}");
+        }
+    }
+
+    // A program that is not part of the shell cannot turn the microphone on,
+    // stop Voice or open a closed place to Voice.
+    for call in [
+        &["org.theshell.Core1.ToggleVoice"][..],
+        &["org.theshell.Core1.StopVoiceWork"],
+        &["org.theshell.Core1.VoiceAllowed"],
+        &[
+            "org.theshell.Core1.AllowVoice",
+            "string:paypal",
+            "boolean:true",
+        ],
+    ] {
+        let stranger = std::process::Command::new("dbus-send")
+            .args(["--session", "--print-reply"])
+            .arg(format!("--dest={}", test_name.as_str()))
+            .arg(CORE_PATH)
+            .args(call)
+            .output()
+            .expect("dbus-send");
+        let error = String::from_utf8_lossy(&stranger.stderr);
+        assert!(error.contains("AccessDenied"), "{call:?}: {error}");
+    }
 
     // Initial property value.
     let active0: u32 = ws.get_property("ActiveWorkspace").unwrap();
@@ -185,7 +259,8 @@ fn shell_bus_contract_roundtrip() {
 
     // Core1.ReloadInput: the settings app's "apply the input section now" verb.
     // Fire-and-forget on the bus, so poll for the compositor side to observe it.
-    // Windows1.SetState: a real method now (minimised / maximised / fullscreen).
+    // Windows1.SetState: a real method now (minimised / maximised / fullscreen /
+    // compositor-fullscreen).
     // The name check comes first — an unknown state is InvalidArgs before any
     // privilege check — and a known one is carried to the compositor as
     // DbusCmd::SetWindowState. (What the compositor then does needs a window.)
@@ -211,6 +286,14 @@ fn shell_bus_contract_roundtrip() {
     windows
         .call::<_, _, ()>("SetState", &(1u32, "minimized", true))
         .expect("SetState(minimized) from a component");
+    windows
+        .call::<_, _, ()>("SetState", &(1u32, "compositor-fullscreen", true))
+        .expect("SetState(compositor-fullscreen) from a component");
+    windows
+        .call::<_, _, ()>("SetState", &(1u32, "snapped-left", true))
+        .expect("SetState(snapped-left) from a component");
+    let panels: Vec<String> = core.get_property("Panels").unwrap();
+    assert!(panels.is_empty(), "no panel is open without a compositor");
     let deadline = Instant::now() + Duration::from_secs(2);
     while !set_state_seen.load(Ordering::SeqCst) {
         assert!(
@@ -274,4 +357,45 @@ fn shell_bus_contract_roundtrip() {
     // Teardown.
     running.store(false, Ordering::SeqCst);
     driver.join().unwrap();
+}
+
+/// Nobody else can take the shell bus's name, even when asking to replace it. The
+/// compositor asked with zbus's defaults, which allow replacement, so a second
+/// compositor or test on the same bus took the live session's name.
+#[test]
+fn shell_bus_name_cannot_be_replaced() {
+    if zbus::blocking::Connection::session().is_err() {
+        eprintln!("no session bus available; skipping");
+        return;
+    }
+    let shared = SharedState::new(0, 1);
+    let (cmd_tx, _cmd_channel) = channel::<DbusCmd>();
+    let test_name = format!("org.theshell.CoreReplaceTest.p{}", std::process::id());
+    let conn = match bus::spawn_named(test_name.clone(), shared, cmd_tx).recv() {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => panic!("shell bus failed to start under {test_name}: {e}"),
+        Err(_) => panic!("shell bus thread died before publishing a connection"),
+    };
+
+    let other = Connection::session().expect("second session bus connection");
+    let flags =
+        zbus::fdo::RequestNameFlags::ReplaceExisting | zbus::fdo::RequestNameFlags::DoNotQueue;
+    let reply = other.request_name_with_flags(test_name.as_str(), flags);
+    assert!(
+        !matches!(
+            reply,
+            Ok(zbus::fdo::RequestNameReply::PrimaryOwner
+                | zbus::fdo::RequestNameReply::AlreadyOwner)
+        ),
+        "another connection took the shell bus name: {reply:?}"
+    );
+
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&other).expect("bus proxy");
+    let owner = dbus
+        .get_name_owner(test_name.as_str().try_into().expect("valid bus name"))
+        .expect("the name still has an owner");
+    assert_eq!(
+        owner.as_str(),
+        conn.unique_name().expect("unique name").as_str()
+    );
 }

@@ -1302,6 +1302,21 @@ mod tests {
         }
     }
 
+    /// `spawn` returns a moment before the kernel shows the new program.
+    fn started(child: &std::process::Child) -> Identity {
+        let own = Identity::read(std::process::id()).unwrap().0.exe;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (p, _) = Identity::read(child.id()).unwrap();
+            // While it starts, the kernel has no file for it for a moment.
+            if p.exe != own && p.exe.starts_with('/') {
+                return p;
+            }
+            assert!(std::time::Instant::now() < end, "it never started");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_program_keeps_its_name_when_an_update_replaces_it() {
         let file = std::env::temp_dir().join(format!("the-lock-{}", std::process::id()));
@@ -1315,10 +1330,10 @@ mod tests {
         assert!(copy.success());
         let mut child = std::process::Command::new(&file).arg("20").spawn().unwrap();
         std::fs::remove_file(&file).unwrap();
-        let exe = Identity::read(child.id()).map(|(p, _)| p.exe);
+        let exe = started(&child).exe;
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(exe.as_deref(), file.to_str());
+        assert_eq!(Some(&*exe), file.to_str());
     }
 
     #[test]
@@ -1353,7 +1368,7 @@ mod tests {
             .arg("20")
             .spawn()
             .unwrap();
-        let (p, _) = Identity::read(child.id()).unwrap();
+        let p = started(&child);
         let spared = p.protected();
         let mut t = Target {
             name: "Sleep".into(),
@@ -1420,7 +1435,7 @@ mod tests {
             .spawn()
             .unwrap();
         let fd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
-        let (p, _) = Identity::read(child.id()).unwrap();
+        let p = started(&child);
         assert!(p.valid(&fd));
         let mut changed = p.clone();
         changed.start += 1;
@@ -1451,7 +1466,7 @@ mod tests {
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
         assert_eq!(line, "ready\n");
-        let (p, _) = Identity::read(child.id()).unwrap();
+        let p = started(&child);
         if p.protected() {
             child.kill().unwrap();
             child.wait().unwrap();

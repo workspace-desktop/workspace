@@ -950,7 +950,10 @@ impl TheCore {
                     }
                 }
                 Out::Shell(action) => {
-                    self.gamepad_action(action);
+                    // The screen may still show what was there before a GPU loss.
+                    if !crate::udev::display_frozen(self, usec) {
+                        self.gamepad_action(action);
+                    }
                     continue;
                 }
             };

@@ -106,25 +106,117 @@ const BUILTIN_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width
 /// [`Decoded::Failed`](crate::iconhelper::Decoded::Failed). The icon is scaled
 /// to fit and centred within the square.
 pub fn render_app_icon(app_id: &str, size: u16) -> crate::iconhelper::Decoded {
+    if size == 0 || app_id.contains('/') {
+        return crate::iconhelper::Decoded::Failed;
+    }
+    render_desktop_icon(app_id, size)
+}
+
+/// Resolve a `.desktop` file's `Icon=` field and rasterize it into a square
+/// premultiplied RGBA buffer. Relative icon names go through the icon theme
+/// chain. Absolute paths are opened and validated against the session's trusted
+/// icon and pixmap directories on the live file descriptor before reading, and
+/// still decode inside the confined helper.
+pub(crate) fn render_desktop_icon(icon_field: &str, size: u16) -> crate::iconhelper::Decoded {
     if size == 0 {
         return crate::iconhelper::Decoded::Failed;
     }
-    match resolver().find(app_id, size) {
-        Some(path) => render_icon_file(&path, size),
+    if let Some((file, kind)) = resolver().open_desktop_icon(icon_field, size) {
+        return decode_opened_icon(file, kind, size);
+    }
+    // Snap entries name their icon inside the snap, where no trusted icon
+    // directory reaches (`open_system_icon`).
+    match open_system_icon(icon_field) {
+        Some((file, kind)) => decode_opened_icon(file, kind, size),
         None => crate::iconhelper::Decoded::Failed,
     }
 }
 
-/// Rasterize the theme icon file at `path` like [`render_app_icon`]. The bytes
-/// are read here, with the caps; they are decoded only in a helper process
-/// (`crate::iconhelper`), never in the compositor.
-pub fn render_icon_file(path: &Path, size: u16) -> crate::iconhelper::Decoded {
-    let Some(kind) = icon_kind(path) else {
+/// Where snapd keeps what it installs: the snaps' read-only images, mounted at
+/// `/snap` or `/var/lib/snapd/snap`, and its exported icons and `.desktop` files.
+const SYSTEM_ICON_ROOTS: [&str; 2] = ["/snap/", "/var/lib/snapd/"];
+
+/// Open an absolute `Icon=` path inside snapd's folders: snap entries name
+/// their icon inside the snap (`/snap/firefox/current/default256.png`), and no
+/// trusted icon directory reaches those. Only a root-owned regular PNG or SVG
+/// whose resolved path is still under one of [`SYSTEM_ICON_ROOTS`] counts, so
+/// a name a client or a user-writable `.desktop` file chose cannot point the
+/// reader at a FIFO, a device or a file of its own. The checks run on the open
+/// descriptor, so the file cannot be swapped between the check and the read.
+fn open_system_icon(name: &str) -> Option<(std::fs::File, crate::iconhelper::Kind)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if name.len() > 4096 || name.contains('\0') {
+        return None;
+    }
+    let under = |p: &Path| SYSTEM_ICON_ROOTS.iter().any(|r| p.starts_with(r));
+    let path = Path::new(name);
+    if !under(path) || name.split('/').any(|c| c == ".." || c == ".") {
+        return None;
+    }
+    let kind = desktop_icon_kind(path)?;
+    // The decoder comes from the name's extension: the file it resolves to may
+    // have none (`current/icon.png` linking to `42/icon`).
+    let real = std::fs::canonicalize(path).ok()?;
+    if !under(&real) {
+        return None;
+    }
+    // O_NONBLOCK: a FIFO swapped in must not stall the open; fstat rejects it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&real)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 {
+        return None;
+    }
+    let live = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    under(&live).then_some((file, kind))
+}
+
+/// Resolve and open a theme or desktop icon through the pinned root opener,
+/// returning the live canonical path alongside the file descriptor and format.
+pub(crate) fn open_desktop_icon_live(
+    icon_field: &str,
+    size: u16,
+) -> Option<(PathBuf, std::fs::File, crate::iconhelper::Kind)> {
+    use std::os::fd::AsRawFd;
+
+    if size == 0 {
+        return None;
+    }
+    let (file, kind) = resolver().open_desktop_icon(icon_field, size)?;
+    let canon = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    Some((canon, file, kind))
+}
+
+/// Read an already-opened icon file up to [`MAX_ICON_BYTES`] and decode it in
+/// the confined helper process.
+pub(crate) fn decode_opened_icon(
+    file: std::fs::File,
+    kind: crate::iconhelper::Kind,
+    size: u16,
+) -> crate::iconhelper::Decoded {
+    if size == 0 {
         return crate::iconhelper::Decoded::Failed;
-    };
-    match read_capped(path, MAX_ICON_BYTES) {
+    }
+    match read_file_capped(file, MAX_ICON_BYTES) {
         Some(data) => crate::iconhelper::decode(kind, &data, size),
         None => crate::iconhelper::Decoded::Failed,
+    }
+}
+
+/// Formats accepted for `.desktop` absolute `Icon=` paths. Excludes `.svgz`
+/// because the confined SVG helper decodes uncompressed SVG only.
+fn desktop_icon_kind(path: &Path) -> Option<crate::iconhelper::Kind> {
+    let ext = path.extension()?.to_ascii_lowercase();
+    if ext == "svg" {
+        Some(crate::iconhelper::Kind::Svg)
+    } else if ext == "png" {
+        Some(crate::iconhelper::Kind::Png)
+    } else {
+        None
     }
 }
 
@@ -133,6 +225,7 @@ pub fn render_icon_file(path: &Path, size: u16) -> crate::iconhelper::Decoded {
 /// don't decode). Dispatch on the extension so an unsupported format is an
 /// explicit "no icon" rather than a silent PNG-decode failure on a file that
 /// wasn't a PNG in the first place.
+#[cfg(test)]
 fn icon_kind(path: &Path) -> Option<crate::iconhelper::Kind> {
     let ext = path.extension()?.to_ascii_lowercase();
     if ext == "svg" || ext == "svgz" {
@@ -153,9 +246,13 @@ pub fn render_builtin_icon(size: u16) -> Option<Vec<u8>> {
     render_svg_here(BUILTIN_ICON_SVG.as_bytes(), size)
 }
 
-/// The icon file `name` resolves to at `size` px in the session's themes.
+/// The confined canonical icon file `name` resolves to at `size` px in the
+/// session's themes.
 pub fn find_icon_path(name: &str, size: u16) -> Option<PathBuf> {
-    resolver().find(name, size)
+    if name.contains('/') {
+        return None;
+    }
+    resolver().find_desktop_icon(name, size)
 }
 
 /// `name` as an icon name, or `None` when it can't be one.
@@ -254,11 +351,41 @@ struct Theme {
     found: Vec<(usize, PathBuf)>,
 }
 
+/// Most pinned root directory descriptors kept open by one [`Resolver`].
+/// Real desktops have only a handful of icon and pixmap bases, so this caps
+/// descriptor usage while keeping every discovered root pinned in the kernel.
+const MAX_PINNED_ROOTS: usize = 32;
+
+/// A top-level trusted icon or pixmap root held open with `O_PATH | O_DIRECTORY`
+/// so the kernel keeps its inode pinned for the lifetime of [`Resolver`].
+/// Anchoring every `openat` and `readlinkat` call to this descriptor defeats
+/// file swaps, directory replacement, and inode reuse.
+struct PinnedRoot {
+    canon: PathBuf,
+    fd: std::os::fd::OwnedFd,
+    /// True for sibling Flatpak `app/` directories pinned solely as valid
+    /// symlink targets for exported icons, never as direct `Icon=` roots.
+    symlink_only: bool,
+}
+
+/// Mapping from a discovered trusted directory path to its pinned ancestor root
+/// and canonical relative subdirectory path beneath that root.
+struct TrustedDir {
+    raw: PathBuf,
+    canon: PathBuf,
+    root_idx: usize,
+    rel: PathBuf,
+}
+
 /// The icon search chain for one environment.
 pub(crate) struct Resolver {
     themes: Vec<Theme>,
     /// Unthemed icons, as `<dir>/<name>.<ext>`.
     pixmaps: Vec<PathBuf>,
+    /// Bounded live directory descriptors pinning each top-level trusted root.
+    pinned_roots: Vec<PinnedRoot>,
+    /// Every discovered theme and pixmap directory anchored to `pinned_roots`.
+    trusted_dirs: Vec<TrustedDir>,
     /// Theme names looked up while building, found or not.
     lookups: usize,
 }
@@ -324,21 +451,145 @@ impl Resolver {
         walk.seen.remove(HICOLOR);
         add_theme(HICOLOR, &bases, &mut walk);
         let unthemed: Vec<PathBuf> = bases.iter().chain(pixmaps).cloned().collect();
+        let pixmaps = existing_dirs(&unthemed);
+        let mut pinned_roots: Vec<PinnedRoot> = Vec::new();
+        let mut trusted_dirs: Vec<TrustedDir> = Vec::new();
+        let mut seen_raw = HashSet::new();
+
+        // Pin only the approved top-level icon bases and pixmap directories.
+        for dir in &pixmaps {
+            if !seen_raw.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(canon) = dir.canonicalize() else {
+                continue;
+            };
+            let anchored = pinned_roots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| {
+                    let rel = canon.strip_prefix(&r.canon).ok()?;
+                    Some((idx, rel.to_path_buf(), r.canon.as_os_str().len()))
+                })
+                .max_by_key(|(_, _, len)| *len)
+                .map(|(idx, rel, _)| (idx, rel));
+            let (root_idx, rel) = if let Some(found) = anchored {
+                found
+            } else {
+                if pinned_roots.len() >= MAX_PINNED_ROOTS {
+                    continue;
+                }
+                let Some(root) = pin_root_fd(&canon, false) else {
+                    continue;
+                };
+                let idx = pinned_roots.len();
+                pinned_roots.push(root);
+                (idx, PathBuf::new())
+            };
+            trusted_dirs.push(TrustedDir {
+                raw: dir.clone(),
+                canon,
+                root_idx,
+                rel,
+            });
+        }
+
+        // Flatpak exports icon files as relative symlinks from
+        // `<flatpak>/exports/share/icons/...` into `<flatpak>/app/<id>/...`.
+        // Pin each real sibling `app/` directory with O_NOFOLLOW strictly as a
+        // symlink traversal target, never as a direct `trusted_dirs` entry.
+        for base in &bases {
+            if pinned_roots.len() >= MAX_PINNED_ROOTS {
+                break;
+            }
+            let Ok(canon_base) = base.canonicalize() else {
+                continue;
+            };
+            let Some(root) = pin_flatpak_app_root(&canon_base) else {
+                continue;
+            };
+            let already_pinned = pinned_roots
+                .iter()
+                .any(|r| root.canon.starts_with(&r.canon));
+            if already_pinned {
+                continue;
+            }
+            pinned_roots.push(root);
+        }
+
+        // Theme subdirectories are trusted only when their canonical target
+        // stays inside an already-pinned approved icon or pixmap root. Drop
+        // escaping symlinks from `walk.themes` as well so they never shadow
+        // valid directories in `find`.
+        for theme in &mut walk.themes {
+            theme.found.retain(|(_, dir)| {
+                let Ok(canon) = dir.canonicalize() else {
+                    return false;
+                };
+                let Some((root_idx, rel)) = pinned_roots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.symlink_only)
+                    .filter_map(|(idx, r)| {
+                        let rel = canon.strip_prefix(&r.canon).ok()?;
+                        Some((idx, rel.to_path_buf(), r.canon.as_os_str().len()))
+                    })
+                    .max_by_key(|(_, _, len)| *len)
+                    .map(|(idx, rel, _)| (idx, rel))
+                else {
+                    return false;
+                };
+                if seen_raw.insert(dir.clone()) {
+                    trusted_dirs.push(TrustedDir {
+                        raw: dir.clone(),
+                        canon,
+                        root_idx,
+                        rel,
+                    });
+                }
+                true
+            });
+        }
         Self {
             themes: walk.themes,
-            pixmaps: existing_dirs(&unthemed),
+            pixmaps,
+            pinned_roots,
+            trusted_dirs,
             lookups: walk.lookups,
         }
     }
 
-    /// The file for icon `name` at `px` pixels: the closest size in the first
-    /// theme that has it, else an unthemed icon. PNG wins over SVG in one
-    /// directory, as the spec orders them. XPM is never returned: the Core does
-    /// not decode it, and skipping it lets a later theme or the fallback answer.
-    pub(crate) fn find(&self, name: &str, px: u16) -> Option<PathBuf> {
+    /// Walk candidate icon files for `name` at `px` pixels in theme order (closest
+    /// size in the first theme that has it, PNG before SVG in one directory, then
+    /// pixmaps) and return the first value produced by `accept`.
+    fn find_first<T>(
+        &self,
+        name: &str,
+        px: u16,
+        max_candidates: usize,
+        mut accept: impl FnMut(&Path) -> Option<T>,
+    ) -> Option<T> {
+        use std::ops::ControlFlow;
+
         let name = icon_name(name)?;
         let px = px.max(1) as i32;
         let files = [format!("{name}.png"), format!("{name}.svg")];
+        let mut tried = 0usize;
+        let mut try_dir = |dir: &Path| -> ControlFlow<Option<T>> {
+            for f in &files {
+                if tried >= max_candidates {
+                    return ControlFlow::Break(None);
+                }
+                let p = dir.join(f);
+                if p.is_file() {
+                    tried += 1;
+                    if let Some(hit) = accept(&p) {
+                        return ControlFlow::Break(Some(hit));
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        };
         let mut order: Vec<(i32, bool, usize)> = Vec::new();
         for theme in &self.themes {
             order.clear();
@@ -350,17 +601,334 @@ impl Resolver {
             }));
             order.sort_unstable();
             for &(_, _, i) in &order {
-                if let Some(p) = first_file(&theme.found[i].1, &files) {
-                    return Some(p);
+                if let ControlFlow::Break(hit) = try_dir(&theme.found[i].1) {
+                    return hit;
                 }
             }
         }
-        self.pixmaps.iter().find_map(|dir| first_file(dir, &files))
+        for dir in &self.pixmaps {
+            if let ControlFlow::Break(hit) = try_dir(dir) {
+                return hit;
+            }
+        }
+        None
+    }
+
+    /// The file for icon `name` at `px` pixels: the closest size in the first
+    /// theme that has it, else an unthemed icon. PNG wins over SVG in one
+    /// directory, as the spec orders them. XPM is never returned: the Core does
+    /// not decode it, and skipping it lets a later theme or the fallback answer.
+    #[cfg(test)]
+    pub(crate) fn find(&self, name: &str, px: u16) -> Option<PathBuf> {
+        self.find_first(name, px, 1, |p| Some(p.to_path_buf()))
+    }
+
+    /// Resolve a `.desktop` file's `Icon=` value through the pinned directory
+    /// opener and return the live descriptor's canonical path. Relative names
+    /// search the theme chain; absolute paths are accepted only beneath a
+    /// pinned trusted directory and only for PNG or SVG icons.
+    pub(crate) fn find_desktop_icon(&self, icon_field: &str, px: u16) -> Option<PathBuf> {
+        use std::os::fd::AsRawFd;
+
+        let (file, _) = self.open_desktop_icon(icon_field, px)?;
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    }
+
+    /// Open a `.desktop` file's `Icon=` target strictly through a pinned live
+    /// root directory descriptor, resolving internal symlinks hop by hop so
+    /// neither file swaps nor directory replacement or inode reuse can escape
+    /// the allowlist.
+    fn open_desktop_icon(
+        &self,
+        icon_field: &str,
+        px: u16,
+    ) -> Option<(std::fs::File, crate::iconhelper::Kind)> {
+        const MAX_ICON_CANDIDATES: usize = 16;
+
+        if !icon_field.contains('/') {
+            return self.find_first(icon_field, px, MAX_ICON_CANDIDATES, |path| {
+                let parent = path.parent()?;
+                let file_name = path.file_name()?;
+                let dir = self.trusted_dir_for(parent)?;
+                let rel = if dir.rel.as_os_str().is_empty() {
+                    PathBuf::from(file_name)
+                } else {
+                    dir.rel.join(file_name)
+                };
+                self.open_under_pinned_roots(dir.root_idx, &rel)
+            });
+        }
+        if !icon_field.starts_with('/') || icon_field.len() > 4096 || icon_field.contains('\0') {
+            return None;
+        }
+        let path = Path::new(icon_field);
+        if path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            return None;
+        }
+        let parent = path.parent()?;
+        let file_name = path.file_name()?.to_str()?;
+        icon_name(file_name)?;
+        desktop_icon_kind(Path::new(file_name))?;
+        let dir = self.trusted_dir_for(parent)?;
+        let rel = if dir.rel.as_os_str().is_empty() {
+            PathBuf::from(file_name)
+        } else {
+            dir.rel.join(file_name)
+        };
+        self.open_under_pinned_roots(dir.root_idx, &rel)
+    }
+
+    fn trusted_dir_for(&self, dir: &Path) -> Option<&TrustedDir> {
+        self.trusted_dirs
+            .iter()
+            .find(|d| d.raw == dir || d.canon == dir)
+    }
+
+    fn longest_pinned_root_containing(&self, resolved: &Path) -> Option<(usize, PathBuf)> {
+        self.pinned_roots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                let rel = resolved.strip_prefix(&r.canon).ok()?;
+                if rel.as_os_str().is_empty() {
+                    return None;
+                }
+                Some((idx, rel.to_path_buf(), r.canon.as_os_str().len()))
+            })
+            .max_by_key(|(_, _, len)| *len)
+            .map(|(idx, rel, _)| (idx, rel))
+    }
+
+    fn open_under_pinned_roots(
+        &self,
+        start_root_idx: usize,
+        start_rel: &Path,
+    ) -> Option<(std::fs::File, crate::iconhelper::Kind)> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        const MAX_SYMLINK_HOPS: usize = 8;
+
+        let mut current_root_idx = start_root_idx;
+        let mut current_rel = start_rel.to_path_buf();
+
+        'hops: for _ in 0..MAX_SYMLINK_HOPS {
+            let mut comps = Vec::new();
+            for comp in current_rel.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => comps.push(seg.to_os_string()),
+                    _ => return None,
+                }
+            }
+            if comps.is_empty() {
+                return None;
+            }
+
+            let root = self.pinned_roots.get(current_root_idx)?;
+            if !pinned_root_intact(root) {
+                return None;
+            }
+            let mut current_dir = root.canon.clone();
+            let mut held_dir: Option<OwnedFd> = None;
+
+            for (idx, seg) in comps[..comps.len() - 1].iter().enumerate() {
+                let parent_fd = held_dir
+                    .as_ref()
+                    .map_or(root.fd.as_raw_fd(), |fd| fd.as_raw_fd());
+                let c_seg = CString::new(seg.as_bytes()).ok()?;
+                // SAFETY: `parent_fd` is a live directory fd and `c_seg` is NUL-terminated.
+                let next = unsafe {
+                    libc::openat(
+                        parent_fd,
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next >= 0 {
+                    // SAFETY: `next` is a freshly opened owned file descriptor.
+                    held_dir = Some(unsafe { OwnedFd::from_raw_fd(next) });
+                    current_dir.push(seg);
+                    continue;
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if matches!(errno, Some(libc::ELOOP | libc::ENOTDIR)) {
+                    let target = readlinkat_path(parent_fd, &c_seg)?;
+                    let mut resolved = resolve_lexical(&current_dir, &target)?;
+                    for tail in &comps[idx + 1..] {
+                        resolved.push(tail);
+                    }
+                    let (next_root_idx, next_rel) =
+                        self.longest_pinned_root_containing(&resolved)?;
+                    current_root_idx = next_root_idx;
+                    current_rel = next_rel;
+                    continue 'hops;
+                }
+                return None;
+            }
+
+            let parent_fd = held_dir
+                .as_ref()
+                .map_or(root.fd.as_raw_fd(), |fd| fd.as_raw_fd());
+            let file_name = comps.last()?;
+            let file_str = file_name.to_str()?;
+            icon_name(file_str)?;
+            let kind = desktop_icon_kind(Path::new(file_str))?;
+            let c_name = CString::new(file_name.as_bytes()).ok()?;
+            // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
+            let raw = unsafe {
+                libc::openat(
+                    parent_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw >= 0 {
+                // SAFETY: `raw` is a freshly opened owned file descriptor.
+                let file = unsafe { std::fs::File::from_raw_fd(raw) };
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || meta.len() > MAX_ICON_BYTES {
+                    return None;
+                }
+                return Some((file, kind));
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::ELOOP) {
+                let target = readlinkat_path(parent_fd, &c_name)?;
+                let resolved = resolve_lexical(&current_dir, &target)?;
+                let (next_root_idx, next_rel) = self.longest_pinned_root_containing(&resolved)?;
+                current_root_idx = next_root_idx;
+                current_rel = next_rel;
+                continue 'hops;
+            }
+            return None;
+        }
+        None
     }
 
     fn theme_names(&self) -> Vec<&str> {
         self.themes.iter().map(|t| t.name.as_str()).collect()
     }
+}
+
+fn pin_flatpak_app_root(canon_base: &Path) -> Option<PinnedRoot> {
+    use std::os::fd::AsRawFd;
+
+    if canon_base.file_name()? != "icons" {
+        return None;
+    }
+    let share = canon_base.parent()?;
+    if share.file_name()? != "share" {
+        return None;
+    }
+    let exports = share.parent()?;
+    if exports.file_name()? != "exports" {
+        return None;
+    }
+    let flatpak_root = exports.parent()?;
+    let app_dir = flatpak_root.join("app");
+    let mut root = pin_root_fd(&app_dir, true)?;
+    let live = std::fs::read_link(format!("/proc/self/fd/{}", root.fd.as_raw_fd())).ok()?;
+    if live.parent() != Some(flatpak_root) || live.file_name() != Some(std::ffi::OsStr::new("app"))
+    {
+        return None;
+    }
+    root.canon = live;
+    Some(root)
+}
+
+fn pin_root_fd(canon: &Path, symlink_only: bool) -> Option<PinnedRoot> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(canon.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a freshly opened owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    Some(PinnedRoot {
+        canon: canon.to_path_buf(),
+        fd,
+        symlink_only,
+    })
+}
+
+/// Confirm that a pinned root descriptor still refers to a live directory at
+/// its original canonical path, rejecting renamed or unlinked roots.
+fn pinned_root_intact(root: &PinnedRoot) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `root.fd` is a valid open descriptor and `st` points to writable memory.
+    let ok = unsafe { libc::fstat(root.fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
+    if !ok {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_nlink == 0 {
+        return false;
+    }
+    std::fs::read_link(format!("/proc/self/fd/{}", root.fd.as_raw_fd()))
+        .ok()
+        .is_some_and(|live| live == root.canon)
+}
+
+fn readlinkat_path(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `dir_fd` is a live directory fd, `name` is NUL-terminated, and
+    // `buf` is writable for `buf.len()` bytes.
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+fn resolve_lexical(base_dir: &Path, target: &Path) -> Option<PathBuf> {
+    let mut out = if target.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        base_dir.to_path_buf()
+    };
+    for comp in target.components() {
+        match comp {
+            std::path::Component::RootDir => out = PathBuf::from("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The icon base directories in GTK 4's order (the user's data dir, ~/.icons,
@@ -393,11 +961,6 @@ fn settings_files(config_home: Option<&Path>, config_dirs: &[PathBuf]) -> Vec<Pa
         .take(MAX_BASES)
         .flat_map(|d| ["gtk-4.0", "gtk-3.0"].map(|v| d.join(v).join("settings.ini")))
         .collect()
-}
-
-/// `dir/file` for the first of `files` that is a regular file.
-fn first_file(dir: &Path, files: &[String]) -> Option<PathBuf> {
-    files.iter().map(|f| dir.join(f)).find(|p| p.is_file())
 }
 
 fn absolute_env(var: &str) -> Option<PathBuf> {
@@ -647,13 +1210,17 @@ fn theme_from_settings_ini(text: &str) -> Option<String> {
 /// (not the path) then rejects anything that isn't a regular file. The read is
 /// capped so a hostile theme file can't balloon memory.
 fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
         .ok()?;
+    read_file_capped(f, cap)
+}
+
+fn read_file_capped(f: std::fs::File, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
     let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > cap {
         return None;
@@ -1127,6 +1694,21 @@ pub fn render_png_here(data: &[u8], size: u16) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_root_owned_snap_icon_paths_are_read() {
+        // Outside snapd's folders, a path is never an icon.
+        assert!(open_system_icon("/etc/passwd.png").is_none());
+        assert!(open_system_icon("/tmp/x.png").is_none());
+        // No climbing out of them, and only image files.
+        assert!(open_system_icon("/snap/../etc/x.png").is_none());
+        assert!(open_system_icon("/snap/./x.png").is_none());
+        assert!(open_system_icon("/snap/foo/current/meta/gui/icon.txt").is_none());
+        // A path that does not exist is no icon either.
+        assert!(open_system_icon("/snap/no-such-snap-here/1/icon.png").is_none());
+        // A plain icon name is the theme lookup's job.
+        assert!(open_system_icon("firefox").is_none());
+    }
 
     /// A scratch tree under the temp dir, removed on drop.
     struct Scratch(PathBuf);
@@ -2066,7 +2648,10 @@ mod tests {
         use crate::iconhelper::Decoded;
         assert_eq!(render_app_icon("", 24), Decoded::Failed);
         assert_eq!(render_app_icon("org.gnome.Calculator", 0), Decoded::Failed);
-        assert_eq!(render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24), Decoded::Failed);
+        assert_eq!(
+            render_app_icon("definitely-not-a-real-app-id-xyz-12345", 24),
+            Decoded::Failed
+        );
         assert!(render_builtin_icon(0).is_none());
     }
 
@@ -2099,6 +2684,286 @@ mod tests {
         );
     }
 
+    #[test]
+    fn desktop_icon_allows_trusted_dirs_and_rejects_arbitrary_paths() {
+        let s = Scratch::new("desktop-icon");
+        let base = s.path("icons");
+        let theme_apps = base.join("hicolor/48x48/apps");
+        let outside = s.path("outside");
+        std::fs::create_dir_all(&theme_apps).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            base.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n",
+        )
+        .unwrap();
+        let loose = base.join("com.example.App.desktop.png");
+        let themed = theme_apps.join("themed.svg");
+        let bad_ext = base.join("legacy.xpm");
+        let svgz = base.join("compressed.svgz");
+        let dotfile = base.join(".hidden.png");
+        let untrusted = outside.join("evil.png");
+        for f in [&loose, &themed, &bad_ext, &svgz, &dotfile, &untrusted] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+
+        let r = Resolver::new("hicolor", std::slice::from_ref(&base), &[]);
+        assert_eq!(r.find_desktop_icon("themed", 48), Some(themed.clone()));
+        assert_eq!(
+            r.find_desktop_icon(loose.to_str().unwrap(), 48),
+            Some(loose.canonicalize().unwrap())
+        );
+        assert_eq!(
+            r.find_desktop_icon(themed.to_str().unwrap(), 48),
+            Some(themed.canonicalize().unwrap())
+        );
+        assert!(r.open_desktop_icon(loose.to_str().unwrap(), 48).is_some());
+        assert_eq!(r.find_desktop_icon(untrusted.to_str().unwrap(), 48), None);
+        assert_eq!(r.find_desktop_icon(bad_ext.to_str().unwrap(), 48), None);
+        assert_eq!(r.find_desktop_icon(svgz.to_str().unwrap(), 48), None);
+        assert_eq!(r.find_desktop_icon(dotfile.to_str().unwrap(), 48), None);
+        assert_eq!(r.find_desktop_icon("/etc/passwd", 48), None);
+        let traversal = format!("{}/../outside/evil.png", base.display());
+        assert_eq!(r.find_desktop_icon(&traversal, 48), None);
+        // A symlink inside a trusted dir pointing outside must be rejected,
+        // while an internal symlink inside the trusted root is allowed.
+        #[cfg(unix)]
+        {
+            let escape_link = base.join("escape.png");
+            std::os::unix::fs::symlink(&untrusted, &escape_link).unwrap();
+            assert_eq!(r.find_desktop_icon(escape_link.to_str().unwrap(), 48), None);
+            let internal_link = base.join("internal.svg");
+            std::os::unix::fs::symlink(&themed, &internal_link).unwrap();
+            assert_eq!(
+                r.find_desktop_icon(internal_link.to_str().unwrap(), 48),
+                Some(themed.canonicalize().unwrap())
+            );
+            let rel_link = base.join("relative.svg");
+            std::os::unix::fs::symlink("hicolor/48x48/apps/themed.svg", &rel_link).unwrap();
+            assert_eq!(
+                r.find_desktop_icon(rel_link.to_str().unwrap(), 48),
+                Some(themed.canonicalize().unwrap())
+            );
+            assert!(r
+                .open_desktop_icon(rel_link.to_str().unwrap(), 48)
+                .is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_rejects_replaced_trusted_root() {
+        let s = Scratch::new("desktop-icon-root-swap");
+        let root = s.path("icons");
+        let moved = s.path("old-icons");
+        let outside = s.path("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let trusted_icon = root.join("example.png");
+        let outside_icon = outside.join("example.png");
+        std::fs::write(&trusted_icon, b"trusted").unwrap();
+        std::fs::write(&outside_icon, b"outside").unwrap();
+
+        let r = Resolver::new("hicolor", std::slice::from_ref(&root), &[]);
+        assert!(r
+            .open_desktop_icon(trusted_icon.to_str().unwrap(), 48)
+            .is_some());
+
+        // Replace the trusted root with a symlink to an outside directory.
+        std::fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        assert!(r
+            .open_desktop_icon(trusted_icon.to_str().unwrap(), 48)
+            .is_none());
+        assert_eq!(
+            r.find_desktop_icon(trusted_icon.to_str().unwrap(), 48),
+            None
+        );
+
+        // Delete the original directory completely and recreate a replacement
+        // directory at the original path; the live pinned descriptor still
+        // rejects it without relying on inode non-reuse.
+        std::fs::remove_dir_all(&moved).unwrap();
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&trusted_icon, b"forged").unwrap();
+        assert!(r
+            .open_desktop_icon(trusted_icon.to_str().unwrap(), 48)
+            .is_none());
+        assert_eq!(
+            r.find_desktop_icon(trusted_icon.to_str().unwrap(), 48),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_rejects_escaping_theme_dir_symlink() {
+        let s = Scratch::new("desktop-icon-theme-dir-escape");
+        let base = s.path("icons");
+        let theme_root = base.join("hicolor");
+        let real_apps = theme_root.join("48x48/apps");
+        let outside = s.path("outside");
+        std::fs::create_dir_all(&real_apps).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            theme_root.join("index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps,48x48/alias,48x48/escape\n\n\
+             [48x48/apps]\nSize=48\nType=Fixed\n\n\
+             [48x48/alias]\nSize=48\nType=Fixed\n\n\
+             [48x48/escape]\nSize=48\nType=Fixed\n",
+        )
+        .unwrap();
+        let good_icon = real_apps.join("good.png");
+        let outside_icon = outside.join("secret.png");
+        std::fs::write(&good_icon, b"good").unwrap();
+        std::fs::write(&outside_icon, b"secret").unwrap();
+
+        let alias_dir = theme_root.join("48x48/alias");
+        let escape_dir = theme_root.join("48x48/escape");
+        std::os::unix::fs::symlink(&real_apps, &alias_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &escape_dir).unwrap();
+
+        let r = Resolver::new("hicolor", std::slice::from_ref(&base), &[]);
+        // Internal theme subdir symlink stays within the approved root and works.
+        let alias_icon = alias_dir.join("good.png");
+        assert_eq!(
+            r.find_desktop_icon(alias_icon.to_str().unwrap(), 48),
+            Some(good_icon.canonicalize().unwrap())
+        );
+        assert!(r
+            .open_desktop_icon(alias_icon.to_str().unwrap(), 48)
+            .is_some());
+
+        // Escaping theme subdir symlink is never pinned and cannot be opened
+        // via the symlink path, its canonical outside path, or a theme lookup.
+        let escape_icon = escape_dir.join("secret.png");
+        assert!(r
+            .open_desktop_icon(escape_icon.to_str().unwrap(), 48)
+            .is_none());
+        assert_eq!(r.find_desktop_icon(escape_icon.to_str().unwrap(), 48), None);
+        assert!(r
+            .open_desktop_icon(outside_icon.to_str().unwrap(), 48)
+            .is_none());
+        assert!(r.open_desktop_icon("secret", 48).is_none());
+        assert_eq!(r.find("secret", 48), None);
+
+        // An escaping theme dir listed before a valid dir must not shadow a valid icon.
+        std::fs::write(outside.join("good.png"), b"shadow").unwrap();
+        assert_eq!(r.find("good", 48), Some(real_apps.join("good.png")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_follows_flatpak_export_symlink_into_sibling_app_dir() {
+        let s = Scratch::new("desktop-icon-flatpak-export");
+        let flatpak = s.path("flatpak");
+        let icons_base = flatpak.join("exports/share/icons");
+        let exported_dir = icons_base.join("hicolor/scalable/apps");
+        let commit_icons = flatpak.join(
+            "app/com.example.Chat/x86_64/stable/deadbeef/export/share/icons/hicolor/scalable/apps",
+        );
+        std::fs::create_dir_all(&exported_dir).unwrap();
+        std::fs::create_dir_all(&commit_icons).unwrap();
+        std::fs::write(
+            icons_base.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n",
+        )
+        .unwrap();
+        let target_svg = commit_icons.join("com.example.Chat.svg");
+        std::fs::write(&target_svg, b"<svg/>").unwrap();
+
+        let app_root = flatpak.join("app/com.example.Chat");
+        std::os::unix::fs::symlink("x86_64/stable", app_root.join("current")).unwrap();
+        std::os::unix::fs::symlink("deadbeef", app_root.join("x86_64/stable/active")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../../../app/com.example.Chat/current/active/export/share/icons/hicolor/scalable/apps/com.example.Chat.svg",
+            exported_dir.join("com.example.Chat.svg"),
+        )
+        .unwrap();
+
+        let r = Resolver::new("hicolor", std::slice::from_ref(&icons_base), &[]);
+        assert_eq!(
+            r.find_desktop_icon("com.example.Chat", 48),
+            Some(target_svg.canonicalize().unwrap())
+        );
+        assert!(r.open_desktop_icon("com.example.Chat", 48).is_some());
+        // Direct absolute paths into the symlink-only app/ root stay rejected.
+        assert!(r
+            .open_desktop_icon(target_svg.to_str().unwrap(), 48)
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_rejects_symlinked_flatpak_app_root() {
+        let s = Scratch::new("desktop-icon-flatpak-app-symlink");
+        let flatpak = s.path("flatpak");
+        let icons_base = flatpak.join("exports/share/icons");
+        let exported_dir = icons_base.join("hicolor/scalable/apps");
+        let outside = s.path("outside");
+        std::fs::create_dir_all(&exported_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            icons_base.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join("secret.svg"), b"<svg/>").unwrap();
+        std::os::unix::fs::symlink(&outside, flatpak.join("app")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../../../app/secret.svg",
+            exported_dir.join("steal.svg"),
+        )
+        .unwrap();
+
+        let r = Resolver::new("hicolor", std::slice::from_ref(&icons_base), &[]);
+        assert_eq!(r.find_desktop_icon("steal", 48), None);
+        assert!(r.open_desktop_icon("steal", 48).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_skips_escaping_file_symlink_and_uses_pixmap_fallback() {
+        let s = Scratch::new("desktop-icon-skip-escaping-file");
+        let base = s.path("icons");
+        let pixmaps = s.path("pixmaps");
+        let outside = s.path("outside");
+        let apps_dir = base.join("hicolor/scalable/apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::create_dir_all(&pixmaps).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            base.join("hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n\
+             [scalable/apps]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n",
+        )
+        .unwrap();
+        let outside_svg = outside.join("code.svg");
+        let outside_only = outside.join("only.svg");
+        let pixmap_png = pixmaps.join("code.png");
+        std::fs::write(&outside_svg, b"<svg/>").unwrap();
+        std::fs::write(&outside_only, b"<svg/>").unwrap();
+        std::fs::write(&pixmap_png, b"png").unwrap();
+        std::os::unix::fs::symlink(&outside_svg, apps_dir.join("code.svg")).unwrap();
+        std::os::unix::fs::symlink(&outside_only, apps_dir.join("only.svg")).unwrap();
+
+        let r = Resolver::new(
+            "hicolor",
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&pixmaps),
+        );
+        assert_eq!(
+            r.find_desktop_icon("code", 48),
+            Some(pixmap_png.canonicalize().unwrap())
+        );
+        assert!(r.open_desktop_icon("code", 48).is_some());
+        assert_eq!(r.find_desktop_icon("only", 48), None);
+        assert!(r.open_desktop_icon("only", 48).is_none());
+    }
+
     // Needs this machine's icon themes (Adwaita, AdwaitaLegacy, hicolor and a
     // Zen Browser Flatpak), so CI skips it. Run with
     // `cargo test --lib icons -- --ignored` in a session whose XDG_DATA_DIRS
@@ -2123,6 +2988,10 @@ mod tests {
             let path = find_icon_path(name, 48);
             eprintln!("{name} -> {path:?}");
             assert!(path.is_some(), "{name} resolves");
+            assert!(
+                r.open_desktop_icon(name, 48).is_some(),
+                "{name} opens through pinned roots"
+            );
             // Decoded in this process: unit tests have no helper.
             let px = path.as_deref().and_then(|p| render_file(p, 48));
             assert!(

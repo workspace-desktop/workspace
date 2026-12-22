@@ -171,6 +171,23 @@ async fn verify_user(
     Ok(())
 }
 
+impl Service {
+    /// Voice's own runs belong to the shell. The user watches and stops them from the
+    /// bar. An agent that asks for one hears the same as for a run that is not there.
+    async fn verify(
+        &self,
+        id: &str,
+        header: &zbus::message::Header<'_>,
+        conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        verify_user(header.clone(), conn).await?;
+        if self.0.private(id) && crate::bus::authorize_component(header, conn).await.is_err() {
+            return Err(fdo::Error::Failed("UnknownRun".into()));
+        }
+        Ok(())
+    }
+}
+
 #[zbus::interface(name = "org.theshell.AgentWorkspaces1")]
 impl Service {
     #[zbus(signal)]
@@ -186,7 +203,7 @@ impl Service {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<zvariant::OwnedFd> {
-        verify_user(header, conn).await?;
+        self.verify(id, &header, conn).await?;
         let error = |e: &str| fdo::Error::Failed(e.into());
         let request = input::Request::receive(&self.0, id, socket.into(), len).map_err(error)?;
         self.0
@@ -208,17 +225,20 @@ impl Service {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<zvariant::OwnedFd> {
-        let caller = header.clone();
-        verify_user(header, conn).await?;
+        self.verify(id, &header, conn).await?;
         let error = |e: &str| fdo::Error::Failed(e.into());
         let local = match action {
             "subscribe" => Some(self.0.subscribe(id, window)),
             "preview" => Some(self.0.preview(id)),
-            "status" => Some(self.0.status()),
+            // Every run, also Voice's own.
+            "status" => {
+                crate::bus::authorize_component(&header, conn).await?;
+                Some(self.0.status())
+            }
             "lock-state" => Some(self.0.lock_state()),
             // The user's switch. A stuck agent must not flip it by accident.
             "lock" | "unlock" => {
-                crate::bus::authorize_component(&caller, conn).await?;
+                crate::bus::authorize_component(&header, conn).await?;
                 self.0.set_lock(action == "lock");
                 Some(Ok(Payload::Bytes(vec![])))
             }
@@ -847,6 +867,12 @@ impl Manager {
         Ok(id)
     }
 
+    /// Whether `id` is a run Voice started for itself.
+    fn private(&self, id: &str) -> bool {
+        let slot = self.slot.lock().unwrap();
+        slot.runs.get(id).is_some_and(|r| r.feed.owned)
+    }
+
     fn list<T>(
         &self,
         finish: impl FnOnce(Payload) -> Result<T, &'static str>,
@@ -863,7 +889,7 @@ impl Manager {
             let rows = slot
                 .runs
                 .iter()
-                .filter(|(_, run)| !run.desk.kept)
+                .filter(|(_, run)| !run.desk.kept && !run.feed.owned)
                 .map(|(id, run)| (id.clone(), run.size, run.phase))
                 .collect::<Vec<_>>();
             (slot.epoch, rows)

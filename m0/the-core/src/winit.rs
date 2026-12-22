@@ -23,8 +23,12 @@ use crate::{CalloopData, TheCore};
 
 smithay::backend::renderer::element::render_elements! {
     /// The winit frame: the shell chrome over the 1:1 scene.
-    WinitSceneElements<=GlesRenderer>;
-    Chrome=crate::overlay::OverlayElement<GlesRenderer>,
+    pub(crate) WinitSceneElements<=GlesRenderer>;
+    Unlock=crate::session_lock::UnlockElement,
+    Cover=crate::stylefade::CoverElement,
+    Chrome=crate::overlay::OverlayElement,
+    /// The edge-snap preview and the snap assist (`crate::snap`).
+    Snap=crate::snap::SnapElement,
     Scene=crate::scene::SceneElement,
     /// The overview or the workspace slide, which replace the 1:1 scene.
     Overview=crate::overview::OverviewElement,
@@ -39,7 +43,9 @@ pub fn init_winit(
     state.perf.backend = "winit";
     state.shared.set_stats_json(state.perf.stats_json());
     state.arm_hud_timer();
+    state.memory.nested();
     state.arm_layout_config_watch();
+    state.start_fake_gamepad();
     // Nested runs on the host GPU (no auto-detection here), but the env
     // override must still reach clients via Core1.ReducedAnimations.
     state
@@ -75,13 +81,25 @@ pub fn init_winit(
     let backend = Rc::new(RefCell::new(backend));
 
     // Advertise zwp_linux_dmabuf_v1 with the formats the nested renderer can import,
-    // so GPU-buffer clients (browsers, GTK4-GL, mpv) don't fall back to wl_shm.
-    // Nested there is no DRM node → a plain format list (no default feedback). Keep the
-    // backend reachable from state so dmabuf imports can be validated against THIS
-    // renderer (see DmabufHandler::dmabuf_imported).
+    // so GPU-buffer clients (browsers, GTK4-GL, OBS, mpv) use hardware buffers
+    // instead of falling back to wl_shm or software GL. Use the EGL render node for
+    // default feedback when available, falling back to a plain format list otherwise.
     {
         use smithay::backend::renderer::ImportDma;
-        state.init_dmabuf_global(None, backend.borrow_mut().renderer().dmabuf_formats());
+        let mut b = backend.borrow_mut();
+        let renderer = b.renderer();
+        let render_node =
+            smithay::backend::egl::EGLDevice::device_for_display(renderer.egl_context().display())
+                .ok()
+                .and_then(|dev| dev.try_get_render_node().ok().flatten());
+        state.init_dmabuf_global(render_node.map(|n| n.dev_id()), renderer.dmabuf_formats());
+        if let Some(node) = render_node {
+            state.winit_capture_dmabuf = crate::imagecopy::dmabuf_constraints_from(
+                node.dev_id(),
+                renderer.egl_context().dmabuf_render_formats(),
+            );
+        }
+        drop(b);
         state.winit_backend = Some(Rc::clone(&backend));
     }
 
@@ -164,7 +182,7 @@ pub fn init_winit(
     data.state.capture_hook = Some(Rc::new(
         move |state: &mut TheCore,
               region,
-              cursor,
+              scene: crate::screenshot::CaptureScene,
               target: &mut Option<crate::screenshot::CaptureTarget>,
               sink: &mut dyn crate::screenshot::CaptureSink| {
             let mut b = cap_backend.borrow_mut();
@@ -173,20 +191,23 @@ pub fn init_winit(
                 b.renderer(),
                 &cap_output,
                 region,
-                crate::screenshot::CaptureScene { cursor, upright: false },
+                scene,
                 Some(target),
                 sink,
             )
         },
     ));
 
+    let live_backend = Rc::clone(&backend);
+    data.state.live.nested = Some(Rc::new(move |state| {
+        if let Ok(mut backend) = live_backend.try_borrow_mut() {
+            state.live_render(backend.renderer());
+            true
+        } else {
+            false
+        }
+    }));
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
-
-    // Becomes true after the first `bind()`. Until then the EGL surface has never
-    // been made current, so querying its buffer age returns BAD_SURFACE (logged at
-    // ERROR by smithay even though we swallow the value) — so skip the query on the
-    // first frame and pass age 0 (full repaint), which is correct anyway.
-    let mut bound_once = false;
 
     event_loop
         .handle()
@@ -207,6 +228,7 @@ pub fn init_winit(
                     );
                     // Re-arrange layer surfaces (exclusive zones) for the new size.
                     smithay::desktop::layer_map_for_output(&output).arrange();
+                    state.reveal.layers_changed = true;
                     // Reflow the active tiling layout (tiles, gutters AND tab strips
                     // are all derived from the work area, which just changed).
                     state.arrange_all();
@@ -215,7 +237,9 @@ pub fn init_winit(
                     state.queue_redraw();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Focus(false) => state.voice_session(false),
                 WinitEvent::Focus(true) => {
+                    state.voice_session(true);
                     // The nested window regained focus (e.g. returning from the host
                     // GNOME overview while running nested). The Core's keyboard focus
                     // never changed, so clients got no wl_keyboard.enter — and a GTK
@@ -237,15 +261,16 @@ pub fn init_winit(
                     // *later* dispatch) re-arms the Timer cleanly for the next frame.
                     state.redraw_queued = false;
                     let frame_started = std::time::Instant::now();
+                    state.last_redraw_at = Some(frame_started);
+                    state.advance_voice_ink();
 
                     // The scene chrome (drop pill, tab strips + labels, constraint
                     // tints) is gathered by crate::overlay::chrome_elements INSIDE the
                     // bind below — it needs the bound renderer for texture imports.
                     let mut backend = backend.borrow_mut();
-                    // buffer_age feeds the damage tracker so it can reuse the
-                    // previous buffer's contents (only meaningful once bound — see
-                    // `bound_once`). On the very first frame pass 0 (full repaint).
-                    let age = if bound_once {
+                    // EGL rejects buffer age queries before the first live
+                    // frame and after a screenshot bound an offscreen texture.
+                    let age = if backend.egl_surface().is_current() {
                         backend.buffer_age().unwrap_or(0)
                     } else {
                         0
@@ -256,6 +281,7 @@ pub fn init_winit(
                     // We still fall through to the cleanup below (refresh / popups /
                     // flush_clients) so a dropped frame doesn't stall clients.
                     let mut blur_work = None;
+                    let mut voice_indicator = false;
                     let render_result = match backend.bind() {
                         Err(e) => {
                             tracing::error!(?e, "winit: bind failed; skipping frame");
@@ -263,94 +289,143 @@ pub fn init_winit(
                             None
                         }
                         Ok((renderer, mut framebuffer)) => {
-                        bound_once = true;
-                        state.ws_slide_tick();
-                        crate::barhide::track_pointer(state);
-                        crate::backdrop::snapshot_tick(state, renderer, &output);
-                        let recomposed = state.overview_render_active() || state.ws_slide_active_for(&output);
-                        // The system modal goes in front of everything.
-                        let mut elements: Vec<WinitSceneElements> =
-                            crate::overview::modal_elements(state, renderer, &output)
-                                .into_iter()
-                                .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
-                                .collect();
-                        if recomposed {
-                            // Overview mode: the scene is recomposed (backdrop, the
-                            // shrunken rounded tile, the workspace strip, the bar on
-                            // top) instead of space::render_output's 1:1 composition.
-                            // The normal overlays (drop pill, tab chrome) belong to
-                            // the 1:1 scene and are skipped with it.
-                            // The exit fade must cover the overview too (logout
-                            // from the power menu while it's open).
-                            if let Some(alpha) = state.shutdown_fade_alpha() {
-                                let geo =
-                                    state.space.output_geometry(&output).unwrap_or_default();
-                                // Alpha in the buffer color: full damage per fade
-                                // frame (see overlay.rs for the dirty-rect story).
-                                state
-                                    .shutdown_fade_buffer
-                                    .update(geo.size, [0.0, 0.0, 0.0, alpha]);
-                                elements.push(WinitSceneElements::Overview(
-                                    crate::overview::OverviewElement::Chrome(
-                                        smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
-                                            &state.shutdown_fade_buffer,
-                                            (0, 0),
-                                            output.current_scale().fractional_scale(),
-                                            1.0,
-                                            smithay::backend::renderer::element::Kind::Unspecified,
-                                        ),
-                                    ),
-                                ));
+                            let protected = state.locked() || state.idle.blanked();
+                            if !protected {
+                                state.ws_slide_tick();
+                                crate::barhide::track_pointer(state);
+                                state.slide_bars(&output);
+                                crate::backdrop::snapshot_tick(state, renderer, &output);
                             }
-                            let scene = if state.overview_render_active() {
-                                crate::overview::overview_elements(state, renderer, &output, false)
+                            let mut elements = if protected {
+                                state.lock_elements(renderer, &output)
+                                    .into_iter()
+                                    .map(WinitSceneElements::Overview)
+                                    .collect()
+                            } else if let Some(watch) = crate::agent_watch::full_elements(state, renderer, &output) {
+                                watch.into_iter().map(WinitSceneElements::Chrome).collect()
                             } else {
-                                // Workspace-switch slide: the workspaces on screen glide
-                                // over a static wallpaper.
-                                crate::overview::slide_elements(
-                                    state, renderer, &output,
-                                )
+                                let recomposed = state.scene_recomposed(&output);
+                                // The system modal goes in front of everything.
+                                let mut elements: Vec<WinitSceneElements> =
+                                    crate::overview::modal_elements(state, renderer, &output)
+                                        .into_iter()
+                                        .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
+                                        .collect();
+                                if let Some(dim) = state.memory_dim(&output) {
+                                    elements.push(crate::overview::OverviewElement::Chrome(dim).into());
+                                }
+                                let voice_at = elements.len();
+                                if recomposed {
+                                    // No 1:1 pass here: let go of its close pictures
+                                    // (see `Polish::release_pictures`).
+                                    state.polish.release_pictures(&output.name());
+                                    // Overview mode: the scene is recomposed (backdrop, the
+                                    // shrunken rounded tile, the workspace strip, the bar on
+                                    // top) instead of space::render_output's 1:1 composition.
+                                    // The normal overlays (drop pill, tab chrome) belong to
+                                    // the 1:1 scene and are skipped with it.
+                                    // The exit fade must cover the overview too (logout
+                                    // from the power menu while it's open).
+                                    if let Some(alpha) = state.shutdown_fade_alpha() {
+                                        let geo =
+                                            state.space.output_geometry(&output).unwrap_or_default();
+                                        // Alpha in the buffer color: full damage per fade
+                                        // frame (see overlay.rs for the dirty-rect story).
+                                        state
+                                            .shutdown_fade_buffer
+                                            .update(geo.size, [0.0, 0.0, 0.0, alpha]);
+                                        elements.push(WinitSceneElements::Overview(
+                                            crate::overview::OverviewElement::Chrome(
+                                                smithay::backend::renderer::element::solid::SolidColorRenderElement::from_buffer(
+                                                    &state.shutdown_fade_buffer,
+                                                    (0, 0),
+                                                    output.current_scale().fractional_scale(),
+                                                    1.0,
+                                                    smithay::backend::renderer::element::Kind::Unspecified,
+                                                ),
+                                            ),
+                                        ));
+                                    }
+                                    let scene = if state.overview_render_active() {
+                                        crate::overview::overview_elements(state, renderer, &output, false)
+                                    } else {
+                                        // Workspace-switch slide: the workspaces on screen glide
+                                        // over a static wallpaper.
+                                        crate::overview::slide_elements(
+                                            state, renderer, &output, false,
+                                        )
+                                    };
+                                    elements.extend(scene.into_iter().map(WinitSceneElements::Overview));
+                                } else {
+                                    // The 1:1 scene with the shell chrome on top, shared with the
+                                    // udev render path. See crate::overlay::chrome_elements and
+                                    // crate::scene::scene_elements.
+                                    let oscale = output.current_scale().fractional_scale();
+                                    elements.extend(
+                                        crate::snap::snap_elements(state, renderer, &output, oscale)
+                                            .into_iter()
+                                            .map(WinitSceneElements::Snap),
+                                    );
+                                    elements.extend(
+                                        crate::overlay::chrome_elements(
+                                            state,
+                                            renderer,
+                                            &output,
+                                            oscale,
+                                            true,
+                                        )
+                                            .into_iter()
+                                            .map(WinitSceneElements::Chrome),
+                                    );
+                                    elements.extend(
+                                        crate::scene::scene_elements(state, renderer, &output, crate::scene::ScenePass::Primary)
+                                            .into_iter()
+                                            .map(WinitSceneElements::Scene),
+                                    );
+                                }
+                                blur_work = crate::blur::apply(
+                                    state,
+                                    renderer,
+                                    &output,
+                                    &output,
+                                    &mut elements,
+                                    crate::blur::Pass::Live,
+                                    |b| WinitSceneElements::Scene(crate::scene::SceneElement::Blur(b)),
+                                );
+                                let voice = state.voice_elements(renderer, &output, &elements[voice_at..]);
+                                voice_indicator = !voice.is_empty();
+                                let (live, recording) = state.live_elements(renderer, &output);
+                                state.keep_marks(&output, &live, &voice);
+                                elements.splice(voice_at..voice_at, voice.into_iter().map(WinitSceneElements::Chrome));
+                                if state.agent_watch.is_some() {
+                                    let watch = crate::agent_watch::elements(state, renderer, &output, &elements);
+                                    elements.splice(..0, watch.into_iter().map(WinitSceneElements::Chrome));
+                                }
+                                voice_indicator |= recording;
+                                let at = if state.agent_watch.is_some() { 0 } else { voice_at };
+                                elements.splice(at..at, live.into_iter().map(WinitSceneElements::Chrome));
+                                state.paint_unlock(&output, &mut elements);
+                                state.paint_style_fade(renderer, &output, &mut elements, 0, voice_indicator);
+                                elements
                             };
-                            elements.extend(scene.into_iter().map(WinitSceneElements::Overview));
-                        } else {
-                            // The 1:1 scene with the shell chrome on top, shared with the
-                            // udev render path. See crate::overlay::chrome_elements and
-                            // crate::scene::scene_elements.
-                            let oscale = output.current_scale().fractional_scale();
-                            elements.extend(
-                                crate::overlay::chrome_elements(state, renderer, oscale)
-                                    .into_iter()
-                                    .map(WinitSceneElements::Chrome),
-                            );
-                            elements.extend(
-                                crate::scene::scene_elements(state, renderer, &output, true)
-                                    .into_iter()
-                                    .map(WinitSceneElements::Scene),
-                            );
-                        }
-                        blur_work = crate::blur::apply(
-                            state,
-                            renderer,
-                            &output,
-                            &output,
-                            &mut elements,
-                            crate::blur::Pass::Live,
-                            |b| WinitSceneElements::Scene(crate::scene::SceneElement::Blur(b)),
-                        );
-                        match damage_tracker.render_output(
-                            renderer,
-                            &mut framebuffer,
-                            age,
-                            &elements,
-                            [0.1, 0.1, 0.1, 1.0],
-                        ) {
-                            Ok(r) => Some(r),
-                            Err(e) => {
-                                tracing::error!(?e, "winit: frame render failed; skipping frame");
-                                state.queue_redraw();
-                                None
+                            let size = state.space.output_geometry(&output).unwrap_or_default().size;
+                            if let Some(shade) = state.idle.shade(&output, size) {
+                                elements.insert(0, WinitSceneElements::Overview(crate::overview::OverviewElement::Chrome(shade)));
                             }
-                        }
+                            match damage_tracker.render_output(
+                                renderer,
+                                &mut framebuffer,
+                                age,
+                                &elements,
+                                [0.1, 0.1, 0.1, 1.0],
+                            ) {
+                                Ok(r) => Some(r),
+                                Err(e) => {
+                                    tracing::error!(?e, "winit: frame render failed; skipping frame");
+                                    state.queue_redraw();
+                                    None
+                                }
+                            }
                         }
                     };
 
@@ -369,6 +444,9 @@ pub fn init_winit(
                     let had_damage = render_result.as_ref().is_some_and(|r| r.damage.is_some());
                     let mut submit_failed = false;
                     if let Some(damage) = render_result.and_then(|r| r.damage) {
+                        // A nested window never changes a monitor's mode: the
+                        // intro starts on its first frame (crate::intro).
+                        state.intro_note_frame(&output, false);
                         if let Err(e) = backend.submit(Some(damage)) {
                             // Swap failed (lost EGL surface / driver error): drop the
                             // frame, retry next tick, and DON'T send frame callbacks for
@@ -378,6 +456,7 @@ pub fn init_winit(
                             submit_failed = true;
                         }
                     }
+                    if !rendered || submit_failed { state.interrupt_voice(); }
                     // Send frame callbacks whenever a render RAN for committed surfaces — even a
                     // damage-less frame — as long as we didn't fail to present it. A
                     // `wl_surface.frame` callback means "now is a good time to draw", NOT "your
@@ -393,10 +472,15 @@ pub fn init_winit(
                     // compose+submit; a clean no-damage pass counts as a skip.
                     if rendered && !submit_failed {
                         if had_damage {
+                            state.voice.submitted(&output, voice_indicator, frame_started);
                             // Wakes copy_with_damage requests held for this output.
                             // Never inline: the capture borrows this backend.
                             state.screencopy_output_damaged(&output);
-                            state.perf.record_frame(frame_started.elapsed());
+                            let elapsed = frame_started.elapsed();
+                            state.perf.record_frame(elapsed);
+                            if cfg!(debug_assertions) && state.memory.token.is_some() {
+                                tracing::info!(micros = elapsed.as_micros(), "nested memory frame");
+                            }
                             let refresh = output.current_mode().map_or(60_000, |m| m.refresh);
                             let cost = crate::blur::flip_cost(frame_started.elapsed(), composed, refresh);
                             crate::blur::note_frame(state, &output, cost, blur_work);
@@ -411,21 +495,34 @@ pub fn init_winit(
                         if let Some(json) = state.perf.stats_json_if_stale() {
                             state.shared.set_stats_json(json);
                         }
+                        state.lock.nested_frame();
                     }
-                    if rendered && !submit_failed {
+                    if rendered && !submit_failed && !state.locked() && !state.idle.blanked() {
                         let now = state.start_time.elapsed();
                         let throttle = Some(Duration::from_millis(16));
                         // Covered tabs are hidden only in the normal scene; the overview and
                         // the slide show them as thumbnails that must keep animating.
-                        let covered_hidden = !(state.overview_render_active() || state.ws_slide_active_for(&output));
+                        let covered_hidden = !state.scene_recomposed(&output);
                         state.space.elements().for_each(|window| {
                             if covered_hidden && crate::layout::is_covered(window) {
                                 return; // under a stack's active tab: nothing to draw for
                             }
                             window.send_frame(&output, now, throttle, |_, _| Some(output.clone()))
                         });
+                        // Flip and Flow draw some windows the loop above skips.
+                        state.send_switcher_card_frames(&output, now);
                         for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                            if state.reveal.suppress_frame(layer) {
+                                continue;
+                            }
                             layer.send_frame(&output, now, throttle, |_, _| Some(output.clone()));
+                        }
+                        // Xwayland waits for this callback before it will update
+                        // the cursor image in a pointer-inclusive capture.
+                        if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &state.cursor_status {
+                            smithay::desktop::utils::send_frames_surface_tree(
+                                cursor, &output, now, throttle, |_, _| Some(output.clone()),
+                            );
                         }
                     }
                     drop(backend);
@@ -433,7 +530,9 @@ pub fn init_winit(
                     state.space.refresh();
                     state.popups.cleanup();
                     let _ = display.flush_clients();
+                    state.last_redraw_at = Some(std::time::Instant::now());
 
+                    if state.locked() || state.idle.blanked() { return; }
                     // NO unconditional request_redraw here (that was the busy loop).
                     // Damage that arrives later (a future dispatch — the loop is
                     // single-threaded, so nothing runs *during* this render) calls
@@ -449,11 +548,14 @@ pub fn init_winit(
                     });
                     if (overlay_anim_active && state.drag_preview.is_some())
                         || state.overview_anim_active()
+                        || state.overview_spread_gliding()
                         || state.ws_slide_anim_active()
                         || state.session_anim_active()
                         || state.hotplug_pulse_active()
                         || state.polish.anim_active(std::time::Instant::now())
+                        || state.switcher_anim_active()
                         || state.layout_anim_active()
+                        || state.snap_anim_active()
                     {
                         // A layout glide (Smeary) moves windows each frame: re-arrange first.
                         if state.layout_anim_active() {
@@ -469,7 +571,6 @@ pub fn init_winit(
                     // of exiting.
                     state.finish_shutdown();
                 }
-                _ => (),
             }
         })?;
 

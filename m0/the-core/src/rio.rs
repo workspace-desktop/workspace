@@ -23,8 +23,8 @@ use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRen
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::Window;
-use smithay::reexports::wayland_server::Resource;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, Transform};
 
 use crate::layout::LayoutKind;
@@ -57,6 +57,8 @@ pub enum RioAction {
     NewTerminal,
     Resize,
     Move,
+    /// Not a menu row: [`crate::forceclose`] waits for its click here.
+    ForceClose,
     Delete,
     Hide,
     /// Bring a hidden window back (its `Windows1` id).
@@ -223,7 +225,7 @@ impl TheCore {
             return false;
         };
         let out = self.output_name_at(pos);
-        self.kind_for_output(ws.kind, &out) == LayoutKind::Rio
+        self.kind_for_output(self.active_workspace, ws.kind, &out) == LayoutKind::Rio
     }
 
     pub fn rio_interaction_active(&self) -> bool {
@@ -248,16 +250,41 @@ impl TheCore {
     /// Open the menu at `at`. The caller sets the [`crate::grabs::RioGrab`].
     pub fn rio_open_menu(&mut self, at: Point<f64, Logical>) {
         let mut items = vec![
-            RioMenuItem { label: "New".into(), action: RioAction::New },
-            RioMenuItem { label: "New Terminal".into(), action: RioAction::NewTerminal },
-            RioMenuItem { label: "Resize".into(), action: RioAction::Resize },
-            RioMenuItem { label: "Move".into(), action: RioAction::Move },
-            RioMenuItem { label: "Delete".into(), action: RioAction::Delete },
-            RioMenuItem { label: "Hide".into(), action: RioAction::Hide },
+            RioMenuItem {
+                label: "New".into(),
+                action: RioAction::New,
+            },
+            RioMenuItem {
+                label: "New Terminal".into(),
+                action: RioAction::NewTerminal,
+            },
+            RioMenuItem {
+                label: "Resize".into(),
+                action: RioAction::Resize,
+            },
+            RioMenuItem {
+                label: "Move".into(),
+                action: RioAction::Move,
+            },
+            RioMenuItem {
+                label: "Delete".into(),
+                action: RioAction::Delete,
+            },
+            RioMenuItem {
+                label: "Hide".into(),
+                action: RioAction::Hide,
+            },
         ];
         // Hidden windows of this workspace, newest last, like rio's menu tail.
-        let ws_id = self.workspaces.get(self.active_workspace).map(|w| w.stable_id);
-        for m in self.minimized.iter().filter(|m| Some(m.workspace_id) == ws_id) {
+        let ws_id = self
+            .workspaces
+            .get(self.active_workspace)
+            .map(|w| w.stable_id);
+        for m in self
+            .minimized
+            .iter()
+            .filter(|m| Some(m.workspace_id) == ws_id)
+        {
             if !m.window.alive() {
                 continue;
             }
@@ -268,7 +295,10 @@ impl TheCore {
                 .filter(|t| !t.trim().is_empty())
                 .or_else(|| crate::layout::app_id_of(&m.window))
                 .unwrap_or_else(|| "Window".to_string());
-            items.push(RioMenuItem { label: short_label(&label), action: RioAction::Unhide(id) });
+            items.push(RioMenuItem {
+                label: short_label(&label),
+                action: RioAction::Unhide(id),
+            });
         }
         // Keep the menu inside the screen it opened on. The origin floors the
         // pointer position exactly as `hit` and the press test do: rounding up
@@ -279,13 +309,22 @@ impl TheCore {
         if let Some(geo) = self
             .space
             .outputs()
-            .find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(at)))
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.to_f64().contains(at))
+            })
             .and_then(|o| self.space.output_geometry(o))
         {
             origin.x = origin.x.min(geo.loc.x + geo.size.w - MENU_W).max(geo.loc.x);
             origin.y = origin.y.min(geo.loc.y + geo.size.h - h).max(geo.loc.y);
         }
-        let menu = RioMenu { origin, items, hover: None, armed: false };
+        let menu = RioMenu {
+            origin,
+            items,
+            hover: None,
+            armed: false,
+        };
         let hover = menu.hit(at);
         self.rio.phase = Some(RioPhase::Menu(RioMenu { hover, ..menu }));
         self.queue_redraw();
@@ -301,11 +340,19 @@ impl TheCore {
                     self.queue_redraw();
                 }
             }
-            Some(RioPhase::Sweep { anchor: Some(_), current, .. }) => {
+            Some(RioPhase::Sweep {
+                anchor: Some(_),
+                current,
+                ..
+            }) => {
                 *current = pos;
                 self.queue_redraw();
             }
-            Some(RioPhase::Moving { window, start, initial }) => {
+            Some(RioPhase::Moving {
+                window,
+                start,
+                initial,
+            }) => {
                 if !window.alive() {
                     self.rio.phase = None;
                     return;
@@ -318,6 +365,7 @@ impl TheCore {
                 self.update_preferred_scale_of(&window);
                 self.queue_redraw();
             }
+            Some(RioPhase::Pick(RioAction::ForceClose)) => self.force_close_hover(pos),
             _ => {}
         }
     }
@@ -325,7 +373,13 @@ impl TheCore {
     /// A button changed while the Rio grab is held; `any_down` says whether any
     /// button is still held after it. Ends the interaction (the grab checks
     /// `phase` afterwards) once it is complete or cancelled.
-    pub fn rio_button(&mut self, pressed: bool, any_down: bool, pos: Point<f64, Logical>) {
+    pub fn rio_button(
+        &mut self,
+        pressed: bool,
+        any_down: bool,
+        pos: Point<f64, Logical>,
+        left: bool,
+    ) {
         let Some(phase) = self.rio.phase.take() else {
             return;
         };
@@ -334,7 +388,8 @@ impl TheCore {
                 if pressed {
                     // The opening press itself always keeps the menu; afterwards a
                     // press outside dismisses it and one inside waits for the release.
-                    let p: Point<i32, Logical> = (pos.x.floor() as i32, pos.y.floor() as i32).into();
+                    let p: Point<i32, Logical> =
+                        (pos.x.floor() as i32, pos.y.floor() as i32).into();
                     if !menu.armed || menu.rect().contains(p) {
                         self.rio.phase = Some(RioPhase::Menu(menu));
                     }
@@ -344,7 +399,10 @@ impl TheCore {
                     Some(action) => self.rio_select(action),
                     None if !menu.armed => {
                         // The opening press let go on no row: the menu stays for a click.
-                        self.rio.phase = Some(RioPhase::Menu(RioMenu { armed: true, ..menu }));
+                        self.rio.phase = Some(RioPhase::Menu(RioMenu {
+                            armed: true,
+                            ..menu
+                        }));
                     }
                     None => {}
                 }
@@ -355,12 +413,29 @@ impl TheCore {
                     self.rio.phase = Some(RioPhase::Pick(action));
                     return;
                 }
-                let Some((window, _)) = self.space.element_under(pos).map(|(w, l)| (w.clone(), l)) else {
+                if action == RioAction::ForceClose {
+                    if self.force_close_press(left, pos) {
+                        self.rio.phase = Some(RioPhase::Pick(action));
+                    } else {
+                        self.rio_swallow_held();
+                        self.rio_end();
+                    }
+                    return;
+                }
+                let Some((window, _)) = self.space.element_under(pos).map(|(w, l)| (w.clone(), l))
+                else {
                     return; // clicked on nothing: rio cancels
                 };
                 let Some(id) = crate::layout::window_state(&window).map(|s| s.id as u32) else {
                     return;
                 };
+                // A fullscreen window stays on its screen, as with the other ways to
+                // move and resize.
+                if matches!(action, RioAction::Resize | RioAction::Move)
+                    && crate::layout::is_fullscreen(&window)
+                {
+                    return;
+                }
                 match action {
                     RioAction::Resize => {
                         self.rio.phase = Some(RioPhase::Sweep {
@@ -372,9 +447,14 @@ impl TheCore {
                     RioAction::Move => {
                         // The user places it now; a pending dialog centre must not undo it.
                         self.cancel_pending_centre(&window);
+                        self.forget_away(&window);
                         let initial = self.space.element_location(&window).unwrap_or_default();
                         self.space.raise_element(&window, true);
-                        self.rio.phase = Some(RioPhase::Moving { window, start: pos, initial });
+                        self.rio.phase = Some(RioPhase::Moving {
+                            window,
+                            start: pos,
+                            initial,
+                        });
                     }
                     // Closing and hiding refresh pointer focus or drop the grab, which
                     // must not happen inside this grab's own button callback: an idle
@@ -392,14 +472,26 @@ impl TheCore {
                     _ => {}
                 }
             }
-            RioPhase::Sweep { purpose, anchor, current } => {
+            RioPhase::Sweep {
+                purpose,
+                anchor,
+                current,
+            } => {
                 match anchor {
                     None if pressed => {
-                        self.rio.phase = Some(RioPhase::Sweep { purpose, anchor: Some(pos), current: pos });
+                        self.rio.phase = Some(RioPhase::Sweep {
+                            purpose,
+                            anchor: Some(pos),
+                            current: pos,
+                        });
                     }
                     None => {
                         // The release of the picking click: keep waiting for the sweep.
-                        self.rio.phase = Some(RioPhase::Sweep { purpose, anchor, current });
+                        self.rio.phase = Some(RioPhase::Sweep {
+                            purpose,
+                            anchor,
+                            current,
+                        });
                     }
                     Some(a) if !pressed && !any_down => {
                         let rect = sweep_rect(a, pos);
@@ -408,19 +500,35 @@ impl TheCore {
                         }
                     }
                     Some(a) => {
-                        self.rio.phase = Some(RioPhase::Sweep { purpose, anchor: Some(a), current });
+                        self.rio.phase = Some(RioPhase::Sweep {
+                            purpose,
+                            anchor: Some(a),
+                            current,
+                        });
                     }
                 }
             }
-            RioPhase::Moving { .. } => {
+            RioPhase::Moving {
+                window,
+                start,
+                initial,
+            } => {
                 // A second button going up and down mid-drag changes nothing; the
                 // drag ends when the last button lifts, and the window stays put.
                 if pressed || any_down {
-                    self.rio.phase = Some(phase);
+                    self.rio.phase = Some(RioPhase::Moving {
+                        window,
+                        start,
+                        initial,
+                    });
+                } else {
+                    self.rio_hand_over_after_move(window);
                 }
             }
         }
         if self.rio.phase.is_none() {
+            // The button that picked the window is still down.
+            self.rio_swallow_held();
             self.rio_end();
         } else {
             self.rio_cursor();
@@ -431,12 +539,24 @@ impl TheCore {
     fn rio_select(&mut self, action: RioAction) {
         match action {
             RioAction::New => {
-                self.rio.phase = Some(RioPhase::Sweep { purpose: SweepPurpose::New, anchor: None, current: (0.0, 0.0).into() });
+                self.rio.phase = Some(RioPhase::Sweep {
+                    purpose: SweepPurpose::New,
+                    anchor: None,
+                    current: (0.0, 0.0).into(),
+                });
             }
             RioAction::NewTerminal => {
-                self.rio.phase = Some(RioPhase::Sweep { purpose: SweepPurpose::NewTerminal, anchor: None, current: (0.0, 0.0).into() });
+                self.rio.phase = Some(RioPhase::Sweep {
+                    purpose: SweepPurpose::NewTerminal,
+                    anchor: None,
+                    current: (0.0, 0.0).into(),
+                });
             }
-            RioAction::Resize | RioAction::Move | RioAction::Delete | RioAction::Hide => {
+            RioAction::Resize
+            | RioAction::Move
+            | RioAction::ForceClose
+            | RioAction::Delete
+            | RioAction::Hide => {
                 self.rio.phase = Some(RioPhase::Pick(action));
             }
             RioAction::Unhide(id) => {
@@ -454,15 +574,21 @@ impl TheCore {
                 let launch = matches!(purpose, SweepPurpose::NewTerminal).then_some("terminal");
                 // Only a placeholder that really started can claim the rectangle.
                 if let Some(pid) = self.spawn_placeholder(launch) {
-                    self.rio
-                        .pending_sweeps
-                        .push_back(PendingSweep { rect, since: Instant::now(), pid });
+                    self.rio.pending_sweeps.push_back(PendingSweep {
+                        rect,
+                        since: Instant::now(),
+                        pid,
+                    });
                 }
             }
+            // From an idle: this runs inside the pointer's dispatch, where an arrange
+            // must not touch the pointer.
             SweepPurpose::Resize(window) => {
-                if window.alive() {
-                    self.place_window_at(&window, rect);
-                }
+                let _ = self.loop_handle.insert_idle(move |data| {
+                    if window.alive() && data.state.space.elements().any(|w| *w == window) {
+                        data.state.float_window_at(&window, rect);
+                    }
+                });
             }
         }
     }
@@ -473,6 +599,7 @@ impl TheCore {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         // A placement the user swept wins over a pending dialog centre.
         self.cancel_pending_centre(window);
+        self.forget_away(window);
         self.space.map_element(window.clone(), rect.loc, true);
         self.update_preferred_scale_of(window);
         crate::layout::set_premaximize_geometry(window, None);
@@ -507,33 +634,57 @@ impl TheCore {
             .and_then(|t| dh.get_client(t.wl_surface().id()).ok())
             .and_then(|c| c.get_credentials(&dh).ok())
             .map(|c| c.pid as u32);
-        let Some(idx) = self.rio.pending_sweeps.iter().position(|p| Some(p.pid) == pid) else {
+        let Some(idx) = self
+            .rio
+            .pending_sweeps
+            .iter()
+            .position(|p| Some(p.pid) == pid)
+        else {
             return;
         };
         let Some(pending) = self.rio.pending_sweeps.remove(idx) else {
             return;
         };
         let rect = pending.rect;
-        // Float it wherever the workspace's layout put it, then place it.
-        let out = self.output_name_for_window(window);
-        let Some(ws) = self.workspaces.get(self.active_workspace) else {
-            return;
-        };
-        let floats = ws
-            .layout(&out)
-            .zip(crate::layout::window_state(window))
-            .is_some_and(|(l, s)| l.floats(s.id));
-        if !floats {
-            let w = window.clone();
-            self.with_layout_on(&out, |layout, space, area| layout.toggle_float(space, area, &w));
-        }
-        self.place_window_at(window, rect);
-        self.arrange_all();
-        self.place_window_at(window, rect);
+        self.float_window_at(window, rect);
         tracing::info!(?rect, "rio: placed a swept placeholder");
     }
 
-    fn rio_cursor(&mut self) {
+    /// Float `window` wherever its layout put it, then place it.
+    fn float_window_at(&mut self, window: &Window, rect: Rectangle<i32, Logical>) {
+        // It can have gone fullscreen during the sweep.
+        if crate::layout::is_fullscreen(window) {
+            return;
+        }
+        let out = self.layout_output_for_window(window);
+        if !self.window_floats(window) {
+            let w = window.clone();
+            self.with_layout_on(&out, |layout, space, area| {
+                layout.toggle_float(space, area, &w)
+            });
+            // A mode with nothing but tiles keeps the window in its tile.
+            if !self.window_floats(window) {
+                return;
+            }
+        }
+        self.place_window_at(window, rect);
+        self.arrange_all();
+        // The rectangle can be on another screen. One with nothing but tiles has just
+        // given the window a tile.
+        if self.window_floats(window) {
+            self.place_window_at(window, rect);
+        }
+    }
+
+    /// The grab ends with a button down. No app saw the press, so none may see
+    /// the release.
+    pub(crate) fn rio_swallow_held(&mut self) {
+        for held in std::mem::take(&mut self.rio.held) {
+            self.swallowed_buttons.insert(held);
+        }
+    }
+
+    pub(crate) fn rio_cursor(&mut self) {
         let icon = match self.rio.phase {
             Some(RioPhase::Pick(_)) | Some(RioPhase::Sweep { .. }) => Some(CursorIcon::Crosshair),
             Some(RioPhase::Moving { .. }) => Some(CursorIcon::Move),
@@ -548,12 +699,28 @@ impl TheCore {
 
     /// The grab ended (done or cancelled): clear everything the menu showed.
     pub fn rio_end(&mut self) {
-        self.rio.phase = None;
+        // A Move cut short (Escape, a workspace switch) leaves the window where the
+        // pointer took it, so it needs the same hand-over as a finished one.
+        if let Some(RioPhase::Moving { window, .. }) = self.rio.phase.take() {
+            self.rio_hand_over_after_move(window);
+        }
+        self.force_close_end();
         self.rio.held.clear();
         self.rio.labels.clear();
         self.cursor_status = CursorImageStatus::default_named();
         self.screencopy_cursor_image_changed();
         self.queue_redraw();
+    }
+
+    /// A Move ended: hand `window` to the layout of the screen it now sits on, as
+    /// a released `MoveSurfaceGrab` does. A window moved off a Rio screen, whose
+    /// layout tracks nothing, onto a Mixed or tiled one was otherwise owned by no
+    /// layout, so the next drag took it for a tile and snapped it back. From an
+    /// idle: this runs inside the pointer's dispatch (see `end_floating_move`).
+    fn rio_hand_over_after_move(&mut self, window: Window) {
+        let _ = self.loop_handle.insert_idle(move |d| {
+            d.state.end_floating_move(&window, None);
+        });
     }
 
     /// Escape: drop the grab; its `unset` calls [`Self::rio_end`].
@@ -581,7 +748,10 @@ impl TheCore {
         match std::fs::metadata(&script) {
             Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
             Ok(_) => {
-                tracing::warn!(?script, "placeholder is not an executable file; not spawning");
+                tracing::warn!(
+                    ?script,
+                    "placeholder is not an executable file; not spawning"
+                );
                 return None;
             }
             Err(e) => {
@@ -591,6 +761,7 @@ impl TheCore {
         }
         let mut command = std::process::Command::new(&script);
         command.env("CORE_WAYLAND_DISPLAY", &self.socket_name);
+        crate::state::apply_gjs_glibc_tunables(&mut command);
         if let Some(l) = launch {
             command.arg("--launch").arg(l);
         }
@@ -614,7 +785,9 @@ impl TheCore {
                         if data.state.placeholder_children.is_empty() {
                             smithay::reexports::calloop::timer::TimeoutAction::Drop
                         } else {
-                            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(Duration::from_secs(5))
+                            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                                Duration::from_secs(5),
+                            )
                         }
                     });
                 }
@@ -640,10 +813,12 @@ pub fn rio_elements(
     state: &mut TheCore,
     renderer: &mut GlesRenderer,
     scale: f64,
-) -> Vec<OverlayElement<GlesRenderer>> {
+) -> Vec<OverlayElement> {
     let sscale = Scale::from(scale);
     let mut out = Vec::new();
-    let TheCore { rio, text_renderer, .. } = state;
+    let TheCore {
+        rio, text_renderer, ..
+    } = state;
     match rio.phase.as_ref() {
         Some(RioPhase::Menu(menu)) => {
             let rect = menu.rect();
@@ -653,7 +828,14 @@ pub fn rio_elements(
                 let key = item.label.clone();
                 let text = &mut *text_renderer;
                 let buf = rio.labels.entry(key).or_insert_with(|| {
-                    let rgba = text.rasterize(&item.label, row.size.w - 2 * PAD, ITEM_H, FONT_PX, MENU_TEXT, false);
+                    let rgba = text.rasterize(
+                        &item.label,
+                        row.size.w - 2 * PAD,
+                        ITEM_H,
+                        FONT_PX,
+                        MENU_TEXT,
+                        false,
+                    );
                     MemoryRenderBuffer::from_slice(
                         &rgba,
                         Fourcc::Abgr8888,
@@ -673,7 +855,7 @@ pub fn rio_elements(
                     None,
                     Kind::Unspecified,
                 ) {
-                    out.push(OverlayElement::Memory(e));
+                    out.push(OverlayElement::Memory(e.into()));
                 }
             }
             if let Some(i) = menu.hover {
@@ -696,16 +878,26 @@ pub fn rio_elements(
                 Kind::Unspecified,
             )));
         }
-        Some(RioPhase::Sweep { anchor: Some(a), current, .. }) => {
+        Some(RioPhase::Sweep {
+            anchor: Some(a),
+            current,
+            ..
+        }) => {
             let rect = sweep_rect(*a, *current);
             if rect.size.w <= 0 || rect.size.h <= 0 {
                 return out;
             }
             let edges = [
                 Rectangle::new(rect.loc, (rect.size.w, OUTLINE).into()),
-                Rectangle::new((rect.loc.x, rect.loc.y + rect.size.h - OUTLINE).into(), (rect.size.w, OUTLINE).into()),
+                Rectangle::new(
+                    (rect.loc.x, rect.loc.y + rect.size.h - OUTLINE).into(),
+                    (rect.size.w, OUTLINE).into(),
+                ),
                 Rectangle::new(rect.loc, (OUTLINE, rect.size.h).into()),
-                Rectangle::new((rect.loc.x + rect.size.w - OUTLINE, rect.loc.y).into(), (OUTLINE, rect.size.h).into()),
+                Rectangle::new(
+                    (rect.loc.x + rect.size.w - OUTLINE, rect.loc.y).into(),
+                    (OUTLINE, rect.size.h).into(),
+                ),
             ];
             for (buf, edge) in rio.outline.iter_mut().zip(edges) {
                 buf.update(edge.size, SWEEP_LINE);
@@ -740,9 +932,18 @@ mod tests {
         let r = sweep_rect((300.0, 200.0).into(), (100.0, 50.0).into());
         assert_eq!(r, Rectangle::new((100, 50).into(), (200, 150).into()));
         assert!(sweep_is_big_enough(r));
-        assert!(!sweep_is_big_enough(sweep_rect((0.0, 0.0).into(), (99.0, 400.0).into())));
-        assert!(!sweep_is_big_enough(sweep_rect((0.0, 0.0).into(), (400.0, 59.0).into())));
-        assert!(sweep_is_big_enough(sweep_rect((0.0, 0.0).into(), (100.0, 60.0).into())));
+        assert!(!sweep_is_big_enough(sweep_rect(
+            (0.0, 0.0).into(),
+            (99.0, 400.0).into()
+        )));
+        assert!(!sweep_is_big_enough(sweep_rect(
+            (0.0, 0.0).into(),
+            (400.0, 59.0).into()
+        )));
+        assert!(sweep_is_big_enough(sweep_rect(
+            (0.0, 0.0).into(),
+            (100.0, 60.0).into()
+        )));
     }
 
     #[test]
@@ -750,7 +951,10 @@ mod tests {
         let menu = RioMenu {
             origin: (10, 20).into(),
             items: (0..3)
-                .map(|i| RioMenuItem { label: format!("row {i}"), action: RioAction::New })
+                .map(|i| RioMenuItem {
+                    label: format!("row {i}"),
+                    action: RioAction::New,
+                })
                 .collect(),
             hover: None,
             armed: false,
@@ -758,9 +962,18 @@ mod tests {
         assert_eq!(menu.rect().size.h, 3 * ITEM_H + 2 * PAD);
         assert_eq!(menu.hit((15.0, 21.0).into()), None, "padding is not a row");
         assert_eq!(menu.hit((20.0, (20 + PAD + 1) as f64).into()), Some(0));
-        assert_eq!(menu.hit((20.0, (20 + PAD + ITEM_H + 1) as f64).into()), Some(1));
-        assert_eq!(menu.hit((20.0, (20 + PAD + 2 * ITEM_H + 1) as f64).into()), Some(2));
-        assert_eq!(menu.hit((20.0, (20 + PAD + 3 * ITEM_H + 1) as f64).into()), None);
+        assert_eq!(
+            menu.hit((20.0, (20 + PAD + ITEM_H + 1) as f64).into()),
+            Some(1)
+        );
+        assert_eq!(
+            menu.hit((20.0, (20 + PAD + 2 * ITEM_H + 1) as f64).into()),
+            Some(2)
+        );
+        assert_eq!(
+            menu.hit((20.0, (20 + PAD + 3 * ITEM_H + 1) as f64).into()),
+            None
+        );
         assert_eq!(menu.hit((500.0, 30.0).into()), None);
     }
 

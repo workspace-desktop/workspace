@@ -1,5 +1,6 @@
 [Unit]
 Description=Workspace X11 bridge (xwayland-satellite)
+Wants=workspace-xsettings.service
 # X11-only apps and native modules that assume an X display (Discord's
 # discord_utils segfaults its renderer in a loop without one — first-day
 # dogfooding report). xwayland-satellite is a rootless Xwayland that talks

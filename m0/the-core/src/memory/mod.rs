@@ -337,6 +337,8 @@ impl TheCore {
                 if self.memory.session.take().is_some() {
                     self.memory.reply = None;
                     self.memory_fallback(w);
+                } else {
+                    self.warning_sound();
                 }
             }
         }
@@ -532,6 +534,10 @@ async fn action(summary: &str, body: &str, warning: &Warning, quiet: bool) -> zb
             zbus::zvariant::Value::from(if quiet { 0u8 } else { 2u8 }),
         ),
         ("suppress-sound", zbus::zvariant::Value::from(quiet)),
+        (
+            "sound-file",
+            zbus::zvariant::Value::from(crate::sounds::warning_file()),
+        ),
     ]);
     let id: u32 = proxy
         .call(

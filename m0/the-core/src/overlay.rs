@@ -19,32 +19,119 @@ use smithay::backend::renderer::element::{
     memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
     render_elements,
     solid::{SolidColorBuffer, SolidColorRenderElement},
-    Kind,
+    texture::TextureRenderElement,
+    Element, Id, Kind, RenderElement, UnderlyingStorage,
 };
-use smithay::backend::renderer::ImportMem;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Transform};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
+use smithay::backend::renderer::{ImportMem, Renderer};
+use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Transform};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::layout::{DropZone, TabBar, WinId, TAB_DETACH_W};
 use crate::text::TextRenderer;
 
 render_elements! {
-    pub OverlayElement<R> where R: ImportMem;
+    /// GL only: every compositor path renders with the GLES renderer, and the
+    /// switcher's cards draw through a GLES shader.
+    pub OverlayElement<=GlesRenderer>;
     Solid = SolidColorRenderElement,
-    Memory = MemoryRenderBufferRenderElement<R>,
+    VoiceGlass = crate::voice::wave::Panel,
+    Watch = Shared<TextureRenderElement<GlesTexture>>,
+    Memory = Shared<MemoryRenderBufferRenderElement<GlesRenderer>>,
+    /// A window card of the flip or flow Alt+Tab switcher (GL only).
+    Card = crate::switcher3d::CardElement,
+    Intro = crate::intro::IntroQuad<GlesRenderer>,
+}
+
+/// An element that the frame and a later capture both draw. Smithay's picture
+/// elements have no `Clone`.
+pub struct Shared<E>(Rc<E>);
+
+impl<E> Clone for Shared<E> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<E> From<E> for Shared<E> {
+    fn from(element: E) -> Self {
+        Self(Rc::new(element))
+    }
+}
+
+impl<E: Element> Element for Shared<E> {
+    fn id(&self) -> &Id {
+        self.0.id()
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.0.current_commit()
+    }
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.0.location(scale)
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        self.0.src()
+    }
+    fn transform(&self) -> Transform {
+        self.0.transform()
+    }
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.0.geometry(scale)
+    }
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        self.0.damage_since(scale, commit)
+    }
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        self.0.opaque_regions(scale)
+    }
+    fn alpha(&self) -> f32 {
+        self.0.alpha()
+    }
+    fn kind(&self) -> Kind {
+        self.0.kind()
+    }
+}
+
+impl<R: Renderer, E: RenderElement<R>> RenderElement<R> for Shared<E> {
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), R::Error> {
+        self.0.draw(frame, src, dst, damage, opaque_regions)
+    }
+    fn underlying_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        self.0.underlying_storage(renderer)
+    }
+}
+
+impl OverlayElement {
+    /// A copy for a capture the user starts. The switcher's cards and the
+    /// intro are never among Voice's marks, so they have none.
+    pub fn mark_copy(&self) -> Option<Self> {
+        Some(match self {
+            Self::Solid(e) => Self::Solid(e.clone()),
+            Self::VoiceGlass(e) => Self::VoiceGlass(e.clone()),
+            Self::Watch(e) => Self::Watch(e.clone()),
+            Self::Memory(e) => Self::Memory(e.clone()),
+            _ => return None,
+        })
+    }
 }
 
 /// Translucency of overlay fills at full progress (a pill is a hint, not opaque).
 const OVERLAY_ALPHA: f32 = 0.40;
 /// Pill scale at the start of the appear animation (grows to 1.0).
 const APPEAR_SCALE: f32 = 0.92;
-
-/// Ease-out cubic on `t` in `[0, 1]` — fast then settling, the standard "appear"
-/// curve. A reusable building block for any [`OverlayElement`] animation.
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
-}
 
 /// Shrink `rect` toward its own centre by `factor` (`1.0` = identity). Used to grow
 /// the pill in from a slightly smaller size.
@@ -60,26 +147,29 @@ fn scaled_about_center(rect: Rectangle<i32, Logical>, factor: f32) -> Rectangle<
 }
 
 /// Build the drop-pill overlay for the current drag preview, if any, at animation
-/// `progress` in `[0, 1]` (the pill fades + scales in). Reuses the caller-owned
+/// `progress` in `[0, 1]` (the pill fades and scales in on `curve`). Reuses the caller-owned
 /// `buffer` so the render element's id stays stable across frames (correct damage
 /// tracking for a moving pill). `scale` is the output scale.
-pub fn drop_pill_elements<R: ImportMem>(
+pub fn drop_pill_elements(
     preview: Option<(DropZone, Rectangle<i32, Logical>)>,
     buffer: &mut SolidColorBuffer,
     scale: f64,
     progress: f32,
-) -> Vec<OverlayElement<R>> {
+    curve: crate::easing::Curve,
+) -> Vec<OverlayElement> {
     let Some((zone, rect)) = preview else {
         return Vec::new();
     };
-    let t = ease_out_cubic(progress);
-    let alpha = OVERLAY_ALPHA * t;
+    // The scale may bounce past 1 on the springy curve; the alpha may not.
+    let t = curve.ease_f32(progress);
+    let alpha = OVERLAY_ALPHA * t.clamp(0.0, 1.0);
     let rect = scaled_about_center(rect, APPEAR_SCALE + (1.0 - APPEAR_SCALE) * t);
 
-    // Colour by intent: split/move = blue, swap = green. (Alpha applied below.)
+    // Colour by intent: split/move = the shell accent, swap = green. (Alpha
+    // applied below.)
     let color = match zone {
         DropZone::Swap { .. } => [0.25, 0.85, 0.45, 1.0],
-        _ => [0.30, 0.55, 1.0, 1.0],
+        _ => crate::accent::rgba(1.0),
     };
     buffer.update(rect.size, color);
 
@@ -89,19 +179,18 @@ pub fn drop_pill_elements<R: ImportMem>(
     vec![OverlayElement::Solid(elem)]
 }
 
-/// Active-tab accent fill and the dimmer inactive-tab fill (opaque chrome).
-const TAB_ACTIVE: [f32; 4] = [0.30, 0.55, 1.00, 1.0];
+/// The inactive-tab fill (opaque chrome). The active tab takes the shell accent.
 const TAB_INACTIVE: [f32; 4] = [0.18, 0.18, 0.20, 1.0];
 
 /// Build the stack tab-strip overlays: one solid segment per tab, the active one
 /// accented. `buffers` is a caller-owned per-window cache so each tab's render
 /// element keeps a STABLE id across frames (HashMap key = window, so it's immune to
 /// tree-iteration order) — required for correct damage tracking. No text yet.
-pub fn tab_bar_elements<R: ImportMem>(
+pub fn tab_bar_elements(
     bars: &[TabBar],
     buffers: &mut HashMap<WinId, SolidColorBuffer>,
     scale: f64,
-) -> Vec<OverlayElement<R>> {
+) -> Vec<OverlayElement> {
     // Drop cached buffers for windows that are no longer tabs (closed/unstacked) so
     // the cache can't grow unbounded — WinIds are never reused.
     let live: std::collections::HashSet<WinId> = bars
@@ -111,10 +200,11 @@ pub fn tab_bar_elements<R: ImportMem>(
     buffers.retain(|win, _| live.contains(win));
 
     let scale = Scale::from(scale);
+    let active = crate::accent::rgba(1.0);
     let mut out = Vec::new();
     for bar in bars {
         for tab in &bar.tabs {
-            let color = if tab.active { TAB_ACTIVE } else { TAB_INACTIVE };
+            let color = if tab.active { active } else { TAB_INACTIVE };
             let buf = buffers
                 .entry(tab.win)
                 .or_insert_with(|| SolidColorBuffer::new((0, 0), color));
@@ -140,11 +230,11 @@ const CONSTRAINT_ALPHA: f32 = 0.16;
 /// whose window can't satisfy its min/max size (so it overflows its tile, or can't
 /// fill it). `buffers` is a caller-owned per-window cache so each tint keeps a STABLE
 /// render-element id across frames (correct damage tracking).
-pub fn constraint_elements<R: ImportMem>(
+pub fn constraint_elements(
     constrained: &[(WinId, Rectangle<i32, Logical>)],
     buffers: &mut HashMap<WinId, SolidColorBuffer>,
     scale: f64,
-) -> Vec<OverlayElement<R>> {
+) -> Vec<OverlayElement> {
     let live: std::collections::HashSet<WinId> = constrained.iter().map(|&(w, _)| w).collect();
     buffers.retain(|win, _| live.contains(win));
 
@@ -167,10 +257,14 @@ pub fn constraint_elements<R: ImportMem>(
     out
 }
 
-/// Tab-label text color (light, legible on both the active accent and inactive fill).
+/// Tab-label text color on the inactive fill and on a dark accent.
 const TAB_LABEL_RGB: [u8; 3] = [235, 235, 240];
 /// Dimmer color for the detach ("×") button glyph.
 const TAB_DETACH_RGB: [u8; 3] = [205, 205, 215];
+/// The label and glyph on a pale accent (yellow, light green), where the light
+/// ones would not read. Same rule as the-theme's `@theshell_accent_fg`.
+const TAB_LABEL_DARK_RGB: [u8; 3] = [20, 20, 24];
+const TAB_DETACH_DARK_RGB: [u8; 3] = [50, 50, 58];
 /// Left/right padding inside a tab segment before the label, and the label font size.
 const TAB_LABEL_PAD: i32 = 10;
 const TAB_LABEL_FONT_PX: f32 = 14.0;
@@ -182,10 +276,10 @@ const TAB_ICON_GAP: i32 = 6;
 const TAB_ICON_INSET: i32 = 8;
 const TAB_MIN_LABEL_W: i32 = 24;
 
-/// One cached rasterized label per window: the (title, label width) it was rendered
-/// for, plus the GPU-importable buffer. Re-rasterized only when the title or the
-/// available width changes (not every frame).
-pub type LabelCache = HashMap<WinId, (String, i32, MemoryRenderBuffer)>;
+/// One cached rasterized label per window: the (title, label width, text colour) it
+/// was rendered for, plus the GPU-importable buffer. Re-rasterized only when one of
+/// those changes (not every frame).
+pub type LabelCache = HashMap<WinId, (String, i32, [u8; 3], MemoryRenderBuffer)>;
 
 /// Caller-owned caches for stack tab chrome, so each piece is rasterized/decoded only
 /// when it changes — not every frame. Lives in [`crate::state::TheCore`].
@@ -193,8 +287,9 @@ pub type LabelCache = HashMap<WinId, (String, i32, MemoryRenderBuffer)>;
 pub struct TabChromeCache {
     /// Per-window title labels (keyed on title + width).
     labels: LabelCache,
-    /// The shared "×" detach glyph (same for every tab; built once).
-    detach_glyph: Option<MemoryRenderBuffer>,
+    /// The shared "×" detach glyph, light and dark (index 1: on a pale accent).
+    /// Each is built once.
+    detach_glyph: [Option<MemoryRenderBuffer>; 2],
     /// Each live tab's icon answer per buffer scale: the key it was for, and the
     /// buffer or `None` for "no icon". A tab with an unchanged key reads its
     /// answer here and never asks again, so the shared cache evicting it (more
@@ -220,27 +315,34 @@ pub struct TabChromeCache {
 impl TabChromeCache {
     /// Drop the icon slots of windows that are no longer tabs, and of buffer
     /// scales no output uses any more (an unplugged HiDPI screen).
-    fn forget_icons(&mut self, live: &std::collections::HashSet<WinId>, live_scales: &std::collections::HashSet<u8>) {
-        self.icons.retain(|(win, s), _| live.contains(win) && live_scales.contains(s));
+    fn forget_icons(
+        &mut self,
+        live: &std::collections::HashSet<WinId>,
+        live_scales: &std::collections::HashSet<u8>,
+    ) {
+        self.icons
+            .retain(|(win, s), _| live.contains(win) && live_scales.contains(s));
     }
 
     /// The instant a throttled icon request may be retried (see the field doc).
     pub fn icon_retry_at(&self) -> Option<std::time::Instant> {
         self.icon_retry_at
     }
+
+    /// Start a pass that draws icons outside the tab bars: forget the last
+    /// pass's throttle so a stale instant does not keep scheduling redraws.
+    pub(crate) fn begin_icon_pass(&mut self) {
+        self.icon_retry_at = None;
+    }
 }
 
 /// Wrap a cached buffer as a Memory overlay element at a logical location.
-fn mem_element<R>(
-    renderer: &mut R,
+fn mem_element(
+    renderer: &mut GlesRenderer,
     buffer: &MemoryRenderBuffer,
     loc: Point<i32, Logical>,
     sscale: Scale<f64>,
-) -> Option<OverlayElement<R>>
-where
-    R: ImportMem,
-    R::TextureId: Send + Clone + 'static,
-{
+) -> Option<OverlayElement> {
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         loc.to_physical_precise_round(sscale),
@@ -251,7 +353,7 @@ where
         Kind::Unspecified,
     )
     .ok()
-    .map(OverlayElement::Memory)
+    .map(|e| OverlayElement::Memory(e.into()))
 }
 
 /// Window `win`'s tab icon, or `None` while it is not ready or the app has no
@@ -259,7 +361,7 @@ where
 /// answers first; then the shared cache, whose answer the slot keeps; a miss is
 /// queued to the icon worker, within the request rate limit at `now`.
 #[allow(clippy::too_many_arguments)]
-fn tab_icon(
+pub(crate) fn tab_icon(
     win: WinId,
     app_id: &str,
     icon_size: i32,
@@ -295,7 +397,10 @@ fn tab_icon(
         return None;
     }
     let times = &mut cache.icon_request_times;
-    while times.front().is_some_and(|t| now.duration_since(*t) > ICON_REQUEST_WINDOW) {
+    while times
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > ICON_REQUEST_WINDOW)
+    {
         times.pop_front();
     }
     if times.len() >= ICON_REQUEST_BURST {
@@ -329,8 +434,8 @@ fn tab_icon(
 /// lands and redraws, so no theme walk, file read or SVG render happens here. Needs the `renderer` to import
 /// the textures, so unlike the solid elements this is built inside the render pass.
 #[allow(clippy::too_many_arguments)]
-pub fn tab_label_elements<R>(
-    renderer: &mut R,
+pub fn tab_label_elements(
+    renderer: &mut GlesRenderer,
     bars: &[TabBar],
     titles: &HashMap<WinId, String>,
     app_ids: &HashMap<WinId, String>,
@@ -340,11 +445,7 @@ pub fn tab_label_elements<R>(
     request: &mut dyn FnMut(&crate::iconload::IconKey) -> crate::iconload::Requested,
     live_scales: &std::collections::HashSet<u8>,
     scale: f64,
-) -> Vec<OverlayElement<R>>
-where
-    R: ImportMem,
-    R::TextureId: Send + Clone + 'static,
-{
+) -> Vec<OverlayElement> {
     // Drop cached chrome for windows that are no longer tabs.
     let live: std::collections::HashSet<WinId> = bars
         .iter()
@@ -355,11 +456,13 @@ where
     let now = std::time::Instant::now();
 
     let sscale = Scale::from(scale);
+    let dark_on_accent = crate::accent::wants_dark_text(crate::accent::rgb());
     let mut out = Vec::new();
     // Recomputed below: set iff a needed decode is throttled this pass.
     cache.icon_retry_at = None;
     for bar in bars {
         for tab in &bar.tabs {
+            let dark_text = tab.active && dark_on_accent;
             let seg_h = tab.rect.size.h;
             if seg_h <= 0 {
                 continue;
@@ -379,7 +482,9 @@ where
             let room_for_icon = label_right - label_left_with_icon >= TAB_MIN_LABEL_W;
             let app_id = app_ids.get(&tab.win).map(String::as_str).unwrap_or("");
             let icon = if room_for_icon && !app_id.is_empty() {
-                tab_icon(tab.win, app_id, icon_size, scale, icons, request, cache, now)
+                tab_icon(
+                    tab.win, app_id, icon_size, scale, icons, request, cache, now,
+                )
             } else {
                 None
             };
@@ -404,17 +509,16 @@ where
             // --- title label ---
             if label_w > 0 {
                 let title = titles.get(&tab.win).cloned().unwrap_or_default();
-                // (Re)rasterize only when the title or available width changed.
-                if !matches!(cache.labels.get(&tab.win), Some((t, w, _)) if t == &title && *w == label_w)
+                let ink = if dark_text {
+                    TAB_LABEL_DARK_RGB
+                } else {
+                    TAB_LABEL_RGB
+                };
+                // (Re)rasterize only when the title, available width or colour changed.
+                if !matches!(cache.labels.get(&tab.win), Some((t, w, c, _)) if t == &title && *w == label_w && *c == ink)
                 {
-                    let rgba = text.rasterize(
-                        &title,
-                        label_w,
-                        seg_h,
-                        TAB_LABEL_FONT_PX,
-                        TAB_LABEL_RGB,
-                        false,
-                    );
+                    let rgba =
+                        text.rasterize(&title, label_w, seg_h, TAB_LABEL_FONT_PX, ink, false);
                     let buffer = MemoryRenderBuffer::from_slice(
                         &rgba,
                         Fourcc::Abgr8888,
@@ -423,9 +527,9 @@ where
                         Transform::Normal,
                         None,
                     );
-                    cache.labels.insert(tab.win, (title, label_w, buffer));
+                    cache.labels.insert(tab.win, (title, label_w, ink, buffer));
                 }
-                if let Some((_, _, buffer)) = cache.labels.get(&tab.win) {
+                if let Some((_, _, _, buffer)) = cache.labels.get(&tab.win) {
                     let loc = Point::from((label_left, tab.rect.loc.y));
                     if let Some(e) = mem_element(renderer, buffer, loc, sscale) {
                         out.push(e);
@@ -435,16 +539,16 @@ where
 
             // --- detach "×" button (shared glyph, rasterized once) ---
             if let Some(brect) = button {
-                if cache.detach_glyph.is_none() {
-                    let rgba = text.rasterize(
-                        "×",
-                        TAB_DETACH_W,
-                        seg_h,
-                        TAB_LABEL_FONT_PX,
-                        TAB_DETACH_RGB,
-                        true,
-                    );
-                    cache.detach_glyph = Some(MemoryRenderBuffer::from_slice(
+                let slot = &mut cache.detach_glyph[usize::from(dark_text)];
+                if slot.is_none() {
+                    let ink = if dark_text {
+                        TAB_DETACH_DARK_RGB
+                    } else {
+                        TAB_DETACH_RGB
+                    };
+                    let rgba =
+                        text.rasterize("×", TAB_DETACH_W, seg_h, TAB_LABEL_FONT_PX, ink, true);
+                    *slot = Some(MemoryRenderBuffer::from_slice(
                         &rgba,
                         Fourcc::Abgr8888,
                         (TAB_DETACH_W, seg_h),
@@ -453,7 +557,7 @@ where
                         None,
                     ));
                 }
-                if let Some(glyph) = cache.detach_glyph.as_ref() {
+                if let Some(glyph) = cache.detach_glyph[usize::from(dark_text)].as_ref() {
                     if let Some(e) = mem_element(renderer, glyph, brect.loc, sscale) {
                         out.push(e);
                     }
@@ -468,12 +572,18 @@ where
 /// strips + labels/icons, and the size-constraint tints — front-to-back. Shared by the
 /// winit and udev render paths; needs the renderer for text/icon texture imports.
 /// (The overview recomposes the whole scene instead — see [`crate::overview`].)
+///
+/// `output` is the output whose picture this pass draws (for a mirror, its
+/// source), at scale `oscale`. `record` is true only for that output's live
+/// pass, not for a mirror or a capture: only that pass records the switcher's
+/// layout ([`crate::switcher::switcher_elements`]).
 pub fn chrome_elements(
     state: &mut crate::state::TheCore,
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    output: &smithay::output::Output,
     oscale: f64,
-) -> Vec<OverlayElement<smithay::backend::renderer::gles::GlesRenderer>> {
-    use smithay::backend::renderer::gles::GlesRenderer;
+    record: bool,
+) -> Vec<OverlayElement> {
     use std::time::Duration;
 
     // Animation progress for overlays (0..1 over ANIM_DURATION since the preview zone
@@ -486,19 +596,26 @@ pub fn chrome_elements(
                 return 1.0; // pill appears settled — no per-frame composite burst
             }
             let elapsed = state.start_time.elapsed().saturating_sub(since);
-            (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0)
+            (elapsed.as_secs_f32()
+                / ANIM_DURATION
+                    .mul_f64(crate::scene::curve().stretch())
+                    .as_secs_f32())
+            .min(1.0)
         })
         .unwrap_or(1.0);
 
     // Gather scene overlays (drag drop pill, stack tab strips, future extension
     // actors) BEFORE borrowing the space — building them mutates the buffers; the
     // returned elements own their data.
-    let mut overlays = drop_pill_elements::<GlesRenderer>(
+    // Alt+Tab window switcher, above rio and tiled chrome.
+    let mut overlays = crate::switcher::switcher_elements(state, renderer, output, record);
+    overlays.extend(drop_pill_elements(
         state.drag_preview,
         &mut state.drop_pill,
         oscale,
         progress,
-    );
+        state.polish.curve,
+    ));
     // Rio's menu or sweep rectangle, above everything else the scene draws.
     overlays.extend(crate::rio::rio_elements(state, renderer, oscale));
     let tab_bars = state.all_tab_bars();
@@ -610,14 +727,10 @@ pub fn chrome_elements(
             }
         }
     }
-    overlays.extend(tab_bar_elements::<GlesRenderer>(
-        &tab_bars,
-        &mut state.tab_buffers,
-        oscale,
-    ));
+    overlays.extend(tab_bar_elements(&tab_bars, &mut state.tab_buffers, oscale));
     // The constraint tint sits closest to the window (added last = bottom of the
     // overlay stack), so tabs/labels stay on top.
-    overlays.extend(constraint_elements::<GlesRenderer>(
+    overlays.extend(constraint_elements(
         &constrained,
         &mut state.constraint_buffers,
         oscale,
@@ -626,60 +739,71 @@ pub fn chrome_elements(
     // Perf HUD (front-most; shared with the overview composition), at this
     // output's scale.
     if let Some(e) = hud_render_element(state, renderer, oscale) {
-        overlays.insert(0, OverlayElement::Memory(e));
+        overlays.insert(0, OverlayElement::Memory(e.into()));
     }
 
-    // --- session chrome: boot splash + exit fade (front-most of the chrome) ---
-    // The splash: a "Workspace" wordmark centered on the first output while the
-    // desktop assembles (dismissed when the first layer surface arrives).
-    if let Some(alpha) = state.boot_splash_alpha() {
-        const SPLASH_W: i32 = 420;
-        const SPLASH_H: i32 = 64;
-        if state.boot_splash_buffer.is_none() {
-            let rgba = state.text_renderer.rasterize(
-                "Workspace",
-                SPLASH_W,
-                SPLASH_H,
-                34.0,
-                [214, 212, 224],
-                true,
-            );
-            state.boot_splash_buffer = Some((
-                MemoryRenderBuffer::from_slice(
-                    &rgba,
-                    Fourcc::Abgr8888,
-                    (SPLASH_W, SPLASH_H),
-                    1,
-                    Transform::Normal,
-                    None,
-                ),
-                (SPLASH_W, SPLASH_H),
-            ));
-        }
-        let geo = state
-            .space
-            .outputs()
-            .next()
-            .and_then(|o| state.space.output_geometry(o));
-        if let (Some(geo), Some((buffer, (w, h)))) = (geo, state.boot_splash_buffer.as_ref()) {
-            let loc = Point::from((
-                geo.loc.x + (geo.size.w - w) / 2,
-                geo.loc.y + (geo.size.h - h) / 2,
-            ));
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                loc.to_physical_precise_round(Scale::from(oscale)),
-                buffer,
-                Some(alpha),
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                overlays.insert(0, OverlayElement::Memory(e));
+    // --- session chrome: the intro + exit fade (front-most of the chrome) ---
+    // The intro covers every screen in the clear colour until it lifts, and
+    // plays the word on the primary screen (crate::intro).
+    state.intro_tick();
+    if state.intro.covers() {
+        let bbox = state
+            .outputs_bbox()
+            .unwrap_or_else(|| Rectangle::from_size((4096, 4096).into()));
+        state.intro_cover.resize(bbox.size);
+        let ms = state.intro.play_ms(std::time::Instant::now());
+        let primary = state
+            .primary_output()
+            .and_then(|o| state.space.output_geometry(&o).map(|g| (o, g)));
+        if let Some((output, geo)) = primary {
+            // Only while composing at the primary screen's scale: a screen at
+            // another scale would see the word at the wrong size, and it lies
+            // outside that screen anyway.
+            let pscale = output.current_scale().fractional_scale();
+            if (pscale - oscale).abs() < 1e-6 {
+                let w = (f64::from(geo.size.w) * oscale).round() as i32;
+                let h = (f64::from(geo.size.h) * oscale).round() as i32;
+                let name = output.name();
+                let style = state.intro.cfg.style;
+                // Built on the first covered frame, while the screen still
+                // wakes, so the word's first frame does not wait for it.
+                if !state
+                    .intro_gfx
+                    .as_ref()
+                    .is_some_and(|g| g.built_for(&name, w, h))
+                {
+                    state.intro_gfx =
+                        crate::intro::IntroGfx::build(&mut state.text_renderer, style, &name, w, h);
+                }
+                if let (Some(ms), Some(gfx)) = (ms, state.intro_gfx.as_mut()) {
+                    let at = (f64::from(geo.loc.x) * oscale, f64::from(geo.loc.y) * oscale);
+                    for (i, q) in gfx
+                        .elements(renderer, style, ms, at)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        overlays.insert(i, OverlayElement::Intro(q));
+                    }
+                }
             }
         }
+        // Behind the word, in front of the rest of the chrome.
+        let word = overlays
+            .iter()
+            .take_while(|e| matches!(e, OverlayElement::Intro(_)))
+            .count();
+        overlays.insert(
+            word,
+            OverlayElement::Solid(SolidColorRenderElement::from_buffer(
+                &state.intro_cover,
+                bbox.loc.to_physical_precise_round(Scale::from(oscale)),
+                Scale::from(oscale),
+                1.0,
+                Kind::Unspecified,
+            )),
+        );
     }
-    // The exit fade covers EVERYTHING chrome-level (windows, bars, splash).
+    // The exit fade covers EVERYTHING chrome-level (windows, bars, the intro).
     // The animated alpha is baked into the BUFFER color (update() bumps its
     // commit): every fade frame is guaranteed full-surface damage, so strict
     // dirty-rect scanouts (vmwgfx honors damage exactly) repaint the whole
@@ -803,21 +927,53 @@ mod tests {
                     Requested::Unavailable => Requested::Unavailable,
                 }
             };
-            tab_icon(1, id, 20, 2.0, icons, &mut request, cache, std::time::Instant::now())
+            tab_icon(
+                1,
+                id,
+                20,
+                2.0,
+                icons,
+                &mut request,
+                cache,
+                std::time::Instant::now(),
+            )
         }
 
-        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none(), "nothing until the reply");
+        assert!(
+            get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none(),
+            "nothing until the reply"
+        );
         assert_eq!(asked.len(), 1);
         let key = asked[0].clone();
-        assert_eq!((key.size, key.scale, key.fallback), (20, 2, false), "output scale, no fallback for tabs");
+        assert_eq!(
+            (key.size, key.scale, key.fallback),
+            (20, 2, false),
+            "output scale, no fallback for tabs"
+        );
         assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_none());
         assert_eq!(asked.len(), 1, "a pending key is not asked again");
 
         let px = key.px() as usize;
-        icons.insert(key.clone(), crate::iconload::buffer_for(&key, Some(vec![255; px * px * 4])));
-        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_some(), "the reply draws");
-        icons.insert(IconKey::new("org.example.None", 20, 2.0).without_fallback(), None);
-        assert!(get(&mut icons, &mut cache, &mut asked, &answer, "org.example.None").is_none());
+        icons.insert(
+            key.clone(),
+            crate::iconload::buffer_for(&key, Some(vec![255; px * px * 4])),
+        );
+        assert!(
+            get(&mut icons, &mut cache, &mut asked, &answer, "org.example.A").is_some(),
+            "the reply draws"
+        );
+        icons.insert(
+            IconKey::new("org.example.None", 20, 2.0).without_fallback(),
+            None,
+        );
+        assert!(get(
+            &mut icons,
+            &mut cache,
+            &mut asked,
+            &answer,
+            "org.example.None"
+        )
+        .is_none());
         assert_eq!(asked.len(), 1, "a known miss is not asked again");
 
         // A full queue is not marked pending: the next frame asks again.
@@ -830,10 +986,19 @@ mod tests {
         answer = Requested::Queued;
         let mut cache = TabChromeCache::default();
         for i in 0..20 {
-            get(&mut icons, &mut cache, &mut asked, &answer, &format!("org.example.Cycle{i}"));
+            get(
+                &mut icons,
+                &mut cache,
+                &mut asked,
+                &answer,
+                &format!("org.example.Cycle{i}"),
+            );
         }
         assert_eq!(asked.len(), 3 + 8, "a burst of eight, then throttled");
-        assert!(cache.icon_retry_at().is_some(), "the caller is told when to retry");
+        assert!(
+            cache.icon_retry_at().is_some(),
+            "the caller is told when to retry"
+        );
     }
 
     /// More live tab icons than the shared cache holds: 200 tabs, each drawn at
@@ -863,7 +1028,18 @@ mod tests {
                         Requested::Queued
                     };
                     let app_id = format!("org.example.App{win}");
-                    if tab_icon(win, &app_id, 20, scale, &mut icons, &mut request, &mut cache, now).is_some() {
+                    if tab_icon(
+                        win,
+                        &app_id,
+                        20,
+                        scale,
+                        &mut icons,
+                        &mut request,
+                        &mut cache,
+                        now,
+                    )
+                    .is_some()
+                    {
                         drawn += 1;
                     }
                 }
@@ -871,7 +1047,11 @@ mod tests {
             // The worker answers everything asked; each reply queues a redraw.
             let redraws = asked.len();
             for k in asked {
-                let n: u64 = k.name.trim_start_matches("org.example.App").parse().unwrap();
+                let n: u64 = k
+                    .name
+                    .trim_start_matches("org.example.App")
+                    .parse()
+                    .unwrap();
                 let px = k.px() as usize;
                 let pixels = n.is_multiple_of(2).then(|| vec![255; px * px * 4]);
                 let buf = buffer_for(&k, pixels);
@@ -879,14 +1059,22 @@ mod tests {
             }
             if redraws == 0 && cache.icon_retry_at.is_none() {
                 quiet_frames += 1;
-                assert_eq!(drawn, TABS / 2 * 2, "the half with an icon draws it at both scales");
+                assert_eq!(
+                    drawn,
+                    TABS / 2 * 2,
+                    "the half with an icon draws it at both scales"
+                );
             } else {
                 assert_eq!(quiet_frames, 0, "requests started again after settling");
             }
             now += std::time::Duration::from_millis(300);
         }
         assert!(icons.len() <= 128);
-        assert_eq!(cache.icons.len() as u64, 2 * TABS, "one slot per tab and scale");
+        assert_eq!(
+            cache.icons.len() as u64,
+            2 * TABS,
+            "one slot per tab and scale"
+        );
 
         // The scale-2 screen is unplugged and tab 0 closes: their slots go.
         let live: std::collections::HashSet<WinId> = (1..TABS).collect();
@@ -919,37 +1107,44 @@ mod tests {
                     Requested::Queued
                 };
                 let app_id = format!("org.example.App{win}");
-                assert!(tab_icon(win, &app_id, 20, 1.0, &mut icons, &mut request, &mut cache, now).is_none());
+                assert!(tab_icon(
+                    win,
+                    &app_id,
+                    20,
+                    1.0,
+                    &mut icons,
+                    &mut request,
+                    &mut cache,
+                    now
+                )
+                .is_none());
             }
             let quiet = asked.is_empty() && cache.icon_retry_at.is_none();
             for k in asked {
                 *asks.entry(k.clone()).or_default() += 1;
-                let _ = icons.answer(IconReply { key: k, pixels: None, transient: true }, now);
+                let _ = icons.answer(
+                    IconReply {
+                        key: k,
+                        pixels: None,
+                        app_name: None,
+                        transient: true,
+                    },
+                    now,
+                );
             }
             quiet_frames = if quiet { quiet_frames + 1 } else { 0 };
             now += std::time::Duration::from_millis(100);
         }
         assert_eq!(asks.len() as u64, TABS);
-        assert!(asks.values().all(|n| *n == 4), "four tries per key: {asks:?}");
-        assert_eq!(cache.icons.len() as u64, TABS, "every tab settled on its answer");
-    }
-
-    #[test]
-    fn ease_out_cubic_endpoints_and_monotonic() {
-        assert!(ease_out_cubic(0.0).abs() < 1e-6);
-        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
-        // clamps out-of-range
-        assert_eq!(ease_out_cubic(-1.0), 0.0);
-        assert_eq!(ease_out_cubic(2.0), 1.0);
-        // monotonic non-decreasing
-        let mut prev = 0.0;
-        for i in 0..=10 {
-            let v = ease_out_cubic(i as f32 / 10.0);
-            assert!(v >= prev - 1e-6, "not monotonic at {i}");
-            prev = v;
-        }
-        // ease-OUT: past the halfway value by t=0.5
-        assert!(ease_out_cubic(0.5) > 0.5);
+        assert!(
+            asks.values().all(|n| *n == 4),
+            "four tries per key: {asks:?}"
+        );
+        assert_eq!(
+            cache.icons.len() as u64,
+            TABS,
+            "every tab settled on its answer"
+        );
     }
 
     #[test]

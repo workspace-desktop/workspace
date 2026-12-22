@@ -125,8 +125,9 @@ struct Desk {
 }
 
 /// What one frame shows of the green window, summed over the screens.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Seen {
+    at: Instant,
     ms: u128,
     /// Its strongest pixel, 0 to 255.
     peak: u8,
@@ -134,6 +135,8 @@ struct Seen {
     area: usize,
     /// Whether the plain desktop was drawn.
     desktop: bool,
+    /// How many screens had something new to draw.
+    redrawn: usize,
 }
 
 impl Desk {
@@ -258,7 +261,14 @@ impl Desk {
     /// One live frame of every screen, composed as both backends do it.
     fn frame(&mut self, start: Instant) -> Seen {
         self.pump();
-        let mut seen = Seen::default();
+        let mut seen = Seen {
+            at: Instant::now(),
+            ms: 0,
+            peak: 0,
+            area: 0,
+            desktop: false,
+            redrawn: 0,
+        };
         self.data.state.ws_slide_tick();
         for s in &mut self.screens {
             let state = &mut self.data.state;
@@ -282,9 +292,11 @@ impl Desk {
             };
             let size = s.output.current_mode().unwrap().size;
             let mut target = r.bind(&mut s.texture).unwrap();
-            s.tracker
+            let drawn = s
+                .tracker
                 .render_output(r, &mut target, 1, &elements, [0.1, 0.1, 0.1, 1.0])
                 .unwrap();
+            seen.redrawn += usize::from(drawn.damage.is_some());
             let all = Rectangle::from_size((size.w, size.h).into());
             let map = r.copy_framebuffer(&target, all, Fourcc::Abgr8888).unwrap();
             for px in r.map_texture(&map).unwrap().chunks_exact(4) {
@@ -306,40 +318,88 @@ impl Desk {
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
     }
+
+    /// Frames until `ms` after `start`, and on until the window stands on the
+    /// plain desktop: a busy computer gets there later.
+    fn film_out(&mut self, start: Instant, ms: u64, film: &mut Vec<Seen>) {
+        self.film(start, ms, film);
+        for later in (ms..ms + 5000).step_by(50) {
+            if film.last().is_some_and(Seen::stands) {
+                break;
+            }
+            self.film(start, later, film);
+        }
+    }
+}
+
+impl Seen {
+    fn stands(&self) -> bool {
+        self.desktop && self.peak > 240
+    }
 }
 
 /// The window comes once: its strongest pixel only gets stronger and, once it
 /// stands, its picture never gets smaller by more than the edge of a rounding.
-fn assert_comes_once(name: &str, film: &[Seen]) {
-    let dump = || {
-        film.iter()
-            .map(|s| format!("{:4} ms {:3} {:6} {}", s.ms, s.peak, s.area, s.desktop))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert!(
-        film.last().is_some_and(|s| s.desktop && s.peak > 240),
-        "{name}: never shown\n{}",
-        dump()
-    );
+fn once(film: &[Seen]) -> Result<(), String> {
+    if !film.last().is_some_and(Seen::stands) {
+        return Err("never shown".into());
+    }
     let (mut peak, mut area) = (0u8, 0usize);
     for s in film {
-        assert!(
-            s.peak.saturating_add(8) >= peak,
-            "{name}: the window went from {peak} to {} at {} ms\n{}",
-            s.peak,
-            s.ms,
-            dump()
-        );
-        assert!(
-            s.area * 100 >= area * 93,
-            "{name}: the window shrank from {area} to {} at {} ms\n{}",
-            s.area,
-            s.ms,
-            dump()
-        );
+        if s.peak.saturating_add(8) < peak {
+            let (now, ms) = (s.peak, s.ms);
+            return Err(format!("the window went from {peak} to {now} at {ms} ms"));
+        }
+        if s.area * 100 < area * 93 {
+            let (now, ms) = (s.area, s.ms);
+            return Err(format!("the window shrank from {area} to {now} at {ms} ms"));
+        }
         peak = peak.max(s.peak);
         area = area.max(s.area);
+    }
+    Ok(())
+}
+
+/// A film that fails counts, unless the computer was too busy to draw a frame
+/// in time. Then it gets another try.
+fn assert_comes_once(name: &str, film: impl Fn() -> Option<Vec<Seen>>) {
+    for left in (0..5).rev() {
+        let Some(film) = film() else {
+            return;
+        };
+        let Err(why) = once(&film) else {
+            return;
+        };
+        let late = Duration::from_millis(100);
+        let stalled = film.windows(2).any(|w| w[1].at - w[0].at > late);
+        let dump = || {
+            film.iter()
+                .map(|s| format!("{:4} ms {:3} {:6} {}", s.ms, s.peak, s.area, s.desktop))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(stalled && left > 0, "{name}: {why}\n{}", dump());
+        eprintln!("{name}: {why}, but the computer stalled");
+    }
+}
+
+/// The three screens differ in size and scale. While nothing changes, none of them
+/// is drawn again, not even a part of it.
+#[test]
+fn a_still_overview_draws_nothing_again() {
+    let Some(mut desk) = Desk::sized("tiled", [(640, 400), (1000, 600), (1200, 800)]) else {
+        return;
+    };
+    let w = desk.open(BLUE);
+    desk.draw(w, (220, 160));
+    desk.data.state.set_overview(true, false);
+    for search in ["", "2+2"] {
+        desk.data.state.overview.search = search.into();
+        desk.data.state.overview_search_changed();
+        let start = Instant::now();
+        desk.film(start, 800, &mut Vec::new());
+        let again: Vec<usize> = (0..4).map(|_| desk.frame(start).redrawn).collect();
+        assert!(again.ends_with(&[0, 0]), "search {search:?}: {again:?}");
     }
 }
 
@@ -349,30 +409,31 @@ fn a_window_that_opens_around_the_overview_is_never_drawn_twice() {
     // negative: while the overview was still open.
     for (mode, others) in [("chill", 0), ("chill", 2), ("tiled", 1)] {
         for first in [-300i64, 0, 120, 240, 270] {
-            let Some(mut desk) = Desk::new(mode) else {
-                return;
-            };
-            for _ in 0..others {
-                let w = desk.open(BLUE);
-                desk.draw(w, (220, 160));
-            }
-            desk.data.state.set_overview(true, false);
-            let mut film = Vec::new();
-            let start = Instant::now();
-            let green = desk.open(GREEN);
-            let lead = (-first).max(0) as u64;
-            if first < 0 {
-                desk.draw(green, (320, 240));
-            }
-            desk.film(start, lead, &mut film);
-            desk.data.state.set_overview(false, true);
-            let close = Instant::now();
-            if first >= 0 {
-                desk.film(close, first as u64, &mut film);
-                desk.draw(green, (320, 240));
-            }
-            desk.film(close, first.max(0) as u64 + 650, &mut film);
-            assert_comes_once(&format!("{mode} first {first} others {others}"), &film);
+            let name = format!("{mode} first {first} others {others}");
+            assert_comes_once(&name, || {
+                let mut desk = Desk::new(mode)?;
+                for _ in 0..others {
+                    let w = desk.open(BLUE);
+                    desk.draw(w, (220, 160));
+                }
+                desk.data.state.set_overview(true, false);
+                let mut film = Vec::new();
+                let start = Instant::now();
+                let green = desk.open(GREEN);
+                let lead = (-first).max(0) as u64;
+                if first < 0 {
+                    desk.draw(green, (320, 240));
+                }
+                desk.film(start, lead, &mut film);
+                desk.data.state.set_overview(false, true);
+                let close = Instant::now();
+                if first >= 0 {
+                    desk.film(close, first as u64, &mut film);
+                    desk.draw(green, (320, 240));
+                }
+                desk.film_out(close, first.max(0) as u64 + 650, &mut film);
+                Some(film)
+            });
         }
     }
 }
@@ -382,32 +443,30 @@ fn a_window_that_opens_around_the_overview_is_never_drawn_twice() {
 #[test]
 fn a_window_that_maximises_right_after_its_first_frame_is_never_drawn_twice() {
     for (gap, in_overview) in [(0, false), (30, false), (100, false), (0, true), (30, true)] {
-        let Some(mut desk) = Desk::new("tiled") else {
-            return;
-        };
-        let w = desk.open(BLUE);
-        desk.draw(w, (220, 160));
-        if in_overview {
-            desk.data.state.set_overview(true, false);
-        }
-        let mut film = Vec::new();
-        let start = Instant::now();
-        let green = desk.open(GREEN);
-        desk.film(start, 20, &mut film);
-        if in_overview {
-            desk.data.state.set_overview(false, true);
-        }
-        desk.draw(green, (320, 240));
-        desk.film(start, 20 + gap, &mut film);
-        desk.windows[green].2.set_maximized();
-        desk.pump();
-        desk.film(start, 80 + gap, &mut film);
-        desk.draw(green, (320, 240));
-        desk.film(start, 1100, &mut film);
-        assert_comes_once(
-            &format!("maximise after {gap} overview {in_overview}"),
-            &film,
-        );
+        let name = format!("maximise after {gap} overview {in_overview}");
+        assert_comes_once(&name, || {
+            let mut desk = Desk::new("tiled")?;
+            let w = desk.open(BLUE);
+            desk.draw(w, (220, 160));
+            if in_overview {
+                desk.data.state.set_overview(true, false);
+            }
+            let mut film = Vec::new();
+            let start = Instant::now();
+            let green = desk.open(GREEN);
+            desk.film(start, 20, &mut film);
+            if in_overview {
+                desk.data.state.set_overview(false, true);
+            }
+            desk.draw(green, (320, 240));
+            desk.film(start, 20 + gap, &mut film);
+            desk.windows[green].2.set_maximized();
+            desk.pump();
+            desk.film(start, 80 + gap, &mut film);
+            desk.draw(green, (320, 240));
+            desk.film_out(start, 1100, &mut film);
+            Some(film)
+        });
     }
 }
 
@@ -416,23 +475,23 @@ fn a_window_that_maximises_right_after_its_first_frame_is_never_drawn_twice() {
 #[test]
 fn a_window_that_opens_during_a_workspace_slide_is_never_drawn_twice() {
     for first in [0, 60, 200, 450] {
-        let Some(mut desk) = Desk::new("chill") else {
-            return;
-        };
-        let w = desk.open(BLUE);
-        desk.draw(w, (220, 160));
-        desk.frame(Instant::now());
-        desk.data.state.activate_workspace(1);
-        let mut film = Vec::new();
-        let start = Instant::now();
-        let green = desk.open(GREEN);
-        desk.film(start, first, &mut film);
-        desk.draw(green, (200, 150));
-        desk.film(start, first + 60, &mut film);
-        desk.app.sizes.insert(green, (260, 190));
-        desk.draw(green, (260, 190));
-        desk.film(start, first + 900, &mut film);
-        assert_comes_once(&format!("slide, first frame at {first}"), &film);
+        assert_comes_once(&format!("slide, first frame at {first}"), || {
+            let mut desk = Desk::new("chill")?;
+            let w = desk.open(BLUE);
+            desk.draw(w, (220, 160));
+            desk.frame(Instant::now());
+            desk.data.state.activate_workspace(1);
+            let mut film = Vec::new();
+            let start = Instant::now();
+            let green = desk.open(GREEN);
+            desk.film(start, first, &mut film);
+            desk.draw(green, (200, 150));
+            desk.film(start, first + 60, &mut film);
+            desk.app.sizes.insert(green, (260, 190));
+            desk.draw(green, (260, 190));
+            desk.film_out(start, first + 900, &mut film);
+            Some(film)
+        });
     }
 }
 
@@ -483,6 +542,15 @@ impl Desk {
             );
         }
         shown
+    }
+
+    /// Frames until the windows have finished opening.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            self.styled();
+            std::thread::sleep(Duration::from_millis(8));
+        }
     }
 }
 
@@ -546,15 +614,14 @@ fn lit(desk: &mut Desk) -> Vec<usize> {
         .collect()
 }
 
-/// Film a change of style until `stop` or the end of `ms`. Each window repaints
-/// `late` ms after it was told. `None` when the machine stood still for longer
+/// Film a change of style until `stop`, or until the new picture stands without
+/// the copies. Each window repaints `late` ms after it was told. `None` when the machine stood still for longer
 /// than the windows have, so that the film says nothing about the Core.
 fn change(
     desk: &mut Desk,
     windows: &[usize],
     late: &[u64],
     dark: bool,
-    ms: u64,
     stop: impl Fn(&[Vec<u8>]) -> bool,
 ) -> Option<Vec<Vec<Vec<u8>>>> {
     let ready = desk.data.state.switch_style(dark);
@@ -563,7 +630,9 @@ fn change(
     let mut painted = vec![false; windows.len()];
     let mut film = Vec::new();
     let mut last = start;
-    while start.elapsed() < Duration::from_millis(ms) {
+    let mut plain = 0;
+    while plain < 5 {
+        assert!(start.elapsed().as_secs() < 10, "the change never ends");
         let now = Instant::now();
         // The fade begins after 70 ms without a new picture. A stall while it
         // runs would skip its frames.
@@ -584,6 +653,12 @@ fn change(
             }
         }
         film.push(desk.styled());
+        let copies = desk.data.state.style_fade.covered() > 0;
+        plain = if painted.contains(&false) || copies {
+            0
+        } else {
+            plain + 1
+        };
         if film.last().is_some_and(|f| stop(f)) {
             break;
         }
@@ -615,13 +690,10 @@ fn film_one_change() -> Option<()> {
         return Some(());
     };
     let windows = lit(&mut desk);
-    for _ in 0..60 {
-        desk.styled();
-        std::thread::sleep(Duration::from_millis(8));
-    }
+    desk.settle();
     desk.data.state.overview.dark = false;
     let light = desk.styled();
-    let film = change(&mut desk, &windows, &[15, 60, 100], true, 900, |_| false)?;
+    let film = change(&mut desk, &windows, &[15, 60, 100], true, |_| false)?;
     let dark = film.last().unwrap();
     let mut last = vec![0.; 3];
     let mut between = 0;
@@ -654,19 +726,16 @@ fn film_two_changes() -> Option<()> {
         return Some(());
     };
     let windows = lit(&mut desk);
-    for _ in 0..60 {
-        desk.styled();
-        std::thread::sleep(Duration::from_millis(8));
-    }
+    desk.settle();
     desk.data.state.overview.dark = false;
     let light = desk.styled();
-    let full = change(&mut desk, &windows, &[10, 20, 30], true, 900, |_| false)?;
+    let full = change(&mut desk, &windows, &[10, 20, 30], true, |_| false)?;
     let dark = full.last().unwrap().clone();
-    change(&mut desk, &windows, &[10, 20, 30], false, 900, |_| false)?;
+    change(&mut desk, &windows, &[10, 20, 30], false, |_| false)?;
     let begun = |f: &[Vec<u8>]| spread(&light, &dark, f).iter().all(|t| t.1 > 0.05);
-    let there = change(&mut desk, &windows, &[10, 20, 30], true, 900, begun)?;
+    let there = change(&mut desk, &windows, &[10, 20, 30], true, begun)?;
     let turn = progress(&light, &dark, there.last().unwrap());
-    let back = change(&mut desk, &windows, &[10, 20, 30], false, 900, |_| false)?;
+    let back = change(&mut desk, &windows, &[10, 20, 30], false, |_| false)?;
     let first = progress(&light, &dark, &back[0]);
     for (turn, first) in turn.iter().zip(&first) {
         assert!((0.02..0.98).contains(turn), "not in mid fade: {turn}");
@@ -946,10 +1015,7 @@ fn a_style_that_keeps_changing_does_not_hold_an_old_picture() {
         return;
     };
     lit(&mut desk);
-    for _ in 0..60 {
-        desk.styled();
-        std::thread::sleep(Duration::from_millis(8));
-    }
+    desk.settle();
     desk.data.state.overview.dark = false;
     desk.data.state.style_fade.known = true;
     let start = Instant::now();

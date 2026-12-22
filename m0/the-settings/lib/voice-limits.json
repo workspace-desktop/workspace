@@ -1,0 +1,48 @@
+{
+  "never": [
+    {
+      "name": "Password managers",
+      "fixed": true,
+      "apps": ["keepass", "1password", "bitwarden", "vaultwarden", "protonpass", "proton.pass", "kwallet", "enpass", "lastpass", "dashlane", "nordpass", "seahorse", "keyring", "passwordsafe", "gnome.secrets", "buttercup", "roboform"],
+      "sites": ["1password.com", "1password.eu", "bitwarden.com", "bitwarden.eu", "pass.proton.me", "passwords.google.com", "lastpass.com", "dashlane.com", "nordpass.com", "enpass.io", "keepersecurity.com", "roboform.com"]
+    },
+    {
+      "name": "Codes for signing in",
+      "fixed": true,
+      "apps": ["authenticator", "yubioath", "yubico", "authy", "ente.auth", "enteauth", "aegis", "otpclient", "numberstation", "keysmith", "ausweisapp"],
+      "sites": ["auth.ente.io", "authy.com", "accounts.google.com", "login.microsoftonline.com", "login.live.com", "appleid.apple.com", "account.apple.com", "id.atlassian.com"]
+    },
+    {
+      "name": "Wallets and crypto",
+      "apps": ["ledgerlive", "ledger.live", "trezor", "electrum", "exodus", "sparrow", "monero", "bitcoin", "wasabi", "metamask", "feather", "bisq"],
+      "sites": ["metamask.io", "coinbase.com", "kraken.com", "binance.com", "bitpanda.com", "bitvavo.com", "crypto.com", "ledger.com", "trezor.io", "blockchain.com", "phantom.app", "trustwallet.com"]
+    },
+    {
+      "name": "Banks and brokers",
+      "apps": ["gnucash", "homebank", "hibiscus", "moneyplex", "starmoney", "banking4", "skrooge", "kmymoney", "banking"],
+      "sites": ["*sparkasse", "*volksbank", "*raiffeisen", "*vr-bank", "*bank", "bankofamerica.com", "onlinebanking", "banking", "ebanking", "comdirect.de", "consorsbank.de", "ing.de", "ing.com", "dkb.de", "n26.com", "c24.de", "norisbank.de", "barclays", "hsbc", "natwest.com", "santander", "halifax-online.co.uk", "halifax.co.uk", "nationwide.co.uk", "monzo.com", "starlingbank.com", "revolut.com", "wise.com", "chase.com", "wellsfargo.com", "citi.com", "capitalone.com", "bunq.com", "abnamro.nl", "bnpparibas", "creditmutuel.fr", "ubs.com", "postfinance.ch", "traderepublic.com", "scalable.capital", "flatex.de", "etoro.com", "robinhood.com", "interactivebrokers.com", "interactivebrokers.ie", "schwab.com", "fidelity.com", "vanguard.com", "degiro.de", "trading212.com", "smartbroker.de", "justtrade.com"]
+    },
+    {
+      "name": "Payment",
+      "apps": ["paypal"],
+      "sites": ["paypal", "klarna", "stripe", "adyen", "giropay", "wero-wallet.eu", "pay.google.com", "wallet.google.com", "wallet.apple.com", "pay.amazon", "checkout", "payment", "payments", "pay", "kasse", "mollie.com", "skrill.com", "venmo.com", "cash.app", "paysafecard.com", "worldpay.com", "sumup.com"]
+    },
+    {
+      "name": "Remote desktops",
+      "apps": ["remmina", "anydesk", "teamviewer", "rustdesk", "parsec", "gnome.connections", "virt-viewer", "virt-manager", "virtualbox", "vmware", "gnome.boxes", "nomachine", "nxplayer", "tigervnc", "vncviewer", "krdc", "xfreerdp", "looking-glass", "citrix", "waypipe"],
+      "sites": ["remotedesktop.google.com", "anydesk.com", "web.teamviewer.com", "guacamole"]
+    },
+    {
+      "name": "Tools for AI agents",
+      "apps": ["t3code", "t3-code", "codex", "claude", "cursor", "windsurf", "opencode", "chatgpt", "lmstudio", "antigravity"],
+      "sites": ["claude.ai", "chatgpt.com", "t3.chat", "t3.codes", "cursor.com", "gemini.google.com", "platform.openai.com", "console.anthropic.com", "platform.claude.com", "openrouter.ai"]
+    }
+  ],
+  "ask": [
+    {
+      "name": "Mail and messengers",
+      "apps": ["thunderbird", "geary", "evolution", "kmail", "mailspring", "betterbird", "protonmail", "proton.mail", "tutanota", "signal", "telegram", "whatsapp", "discord", "vesktop", "slack", "element", "fractal", "nheko", "teams", "zapzap", "threema", "skype", "dino", "polari", "ferdium", "fluffychat", "pidgin", "srain", "ripcord", "equibop"],
+      "sites": ["mail", "email", "webmail", "outlook", "chat", "mail.google.com", "chat.google.com", "outlook.cloud.microsoft", "app.fastmail.com", "app.hey.com", "icloud.com", "twitter.com", "outlook.live.com", "outlook.office.com", "outlook.com", "gmx.net", "gmx.de", "web.de", "app.tuta.com", "web.whatsapp.com", "web.telegram.org", "discord.com", "slack.com", "teams.microsoft.com", "teams.live.com", "messages.google.com", "app.element.io", "messenger.com", "instagram.com", "facebook.com", "linkedin.com", "x.com", "bsky.app"]
+    }
+  ]
+}

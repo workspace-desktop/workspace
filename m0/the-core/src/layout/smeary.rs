@@ -113,18 +113,46 @@ pub enum LaneSize {
     Fixed(i32),
 }
 
-/// Gaps between lanes, between the windows of a lane, and around the strip:
-/// `layout.gap`, the same knob the tiled layouts use.
-static GAP_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+/// Gaps between lanes and between the windows of a lane: `layout.gap`, the
+/// same knob the tiled layouts use.
+static GAP_PX: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(super::tiled::DEFAULT_GAP);
+
+/// The margin between the strip and the screen edges: `layout.edgeMargin`,
+/// which falls back to `layout.gap`.
+static EDGE_PX: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(super::tiled::DEFAULT_GAP);
 
 /// Set the gap (px) from `layout.gap`; the next arrange uses it.
 pub fn set_gap(px: i32) {
     GAP_PX.store(px.clamp(0, 128), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Set the edge margin (px) from `layout.edgeMargin`, already resolved to the
+/// gap when unset; the next arrange uses it.
+pub fn set_edge_margin(px: i32) {
+    EDGE_PX.store(px.clamp(0, 128), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test edge margin, so a test can use another one without racing the
+    /// tests that read the global on other threads.
+    static TEST_EDGE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 fn gap() -> i32 {
     GAP_PX.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+fn edge() -> i32 {
+    #[cfg(test)]
+    if let Some(e) = TEST_EDGE.with(|s| s.get()) {
+        return e;
+    }
+    EDGE_PX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Windows of lanes that are entirely out of view are parked here, far below
 /// every screen, so they overlap no other output (which would render them there
 /// and hand them to that screen's layout). A lane with any part in view sits at
@@ -162,6 +190,16 @@ struct Glide {
     from: f64,
     to: f64,
     since: Instant,
+    /// The motion curve, as the config had it when the glide started.
+    curve: crate::easing::Curve,
+}
+
+impl Glide {
+    /// How much of the glide's time is over, in `[0, 1]`.
+    fn progress(&self) -> f64 {
+        (self.since.elapsed().as_secs_f64() * 1000.0 / (SCROLL_MS as f64 * self.curve.stretch()))
+            .min(1.0)
+    }
 }
 
 /// The pure geometry of one arrange: where every lane and tile sits, in the
@@ -230,10 +268,6 @@ impl Smeary {
         }
     }
 
-    pub fn axis(&self) -> Axis {
-        self.axis
-    }
-
     /// Re-absorb a snapshot: floating items float; tiled items are grouped into
     /// lanes by the node id they carry, in snapshot order. Items coming from a BSP
     /// tree carry distinct leaf ids, so each gets a lane of its own, which is the
@@ -255,7 +289,10 @@ impl Smeary {
         }
         s.lanes = by_node
             .into_iter()
-            .map(|(_, wins)| Lane { wins, size: DEFAULT_LANE })
+            .map(|(_, wins)| Lane {
+                wins,
+                size: DEFAULT_LANE,
+            })
             .collect();
         s
     }
@@ -284,28 +321,40 @@ impl Smeary {
     /// `rect` moved the shortest way to lie inside `area` (aligned to the area's
     /// origin when it does not fit). An empty area, before the first arrange, leaves
     /// the rect where it is.
-    fn inside(rect: Rectangle<i32, Logical>, area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    fn inside(
+        rect: Rectangle<i32, Logical>,
+        area: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
         if area.size.w <= 0 || area.size.h <= 0 {
             return rect;
         }
-        let x = rect.loc.x.clamp(area.loc.x, (area.loc.x + area.size.w - rect.size.w).max(area.loc.x));
-        let y = rect.loc.y.clamp(area.loc.y, (area.loc.y + area.size.h - rect.size.h).max(area.loc.y));
+        let x = rect.loc.x.clamp(
+            area.loc.x,
+            (area.loc.x + area.size.w - rect.size.w).max(area.loc.x),
+        );
+        let y = rect.loc.y.clamp(
+            area.loc.y,
+            (area.loc.y + area.size.h - rect.size.h).max(area.loc.y),
+        );
         Rectangle::new((x, y).into(), rect.size)
     }
 
-    /// The working area: the layout rect inset by one gap all round.
+    /// The working area: the layout rect inset by the edge margin all round.
     fn working(area: LayoutArea) -> Rectangle<i32, Logical> {
         let r = area.rect;
+        let e = edge();
         Rectangle::new(
-            (r.loc.x + gap(), r.loc.y + gap()).into(),
-            ((r.size.w - 2 * gap()).max(1), (r.size.h - 2 * gap()).max(1)).into(),
+            (r.loc.x + e, r.loc.y + e).into(),
+            ((r.size.w - 2 * e).max(1), (r.size.h - 2 * e).max(1)).into(),
         )
     }
 
     /// A lane's length on screen for a view of `view_len`.
     fn lane_len(size: LaneSize, view_len: i32) -> i32 {
         let len = match size {
-            LaneSize::Proportion(p) => ((view_len + gap()) as f64 * p.clamp(0.05, 1.0)).round() as i32 - gap(),
+            LaneSize::Proportion(p) => {
+                ((view_len + gap()) as f64 * p.clamp(0.05, 1.0)).round() as i32 - gap()
+            }
             LaneSize::Fixed(px) => px,
         };
         len.clamp(MIN_LANE.min(view_len.max(1)), view_len.max(1))
@@ -320,8 +369,7 @@ impl Smeary {
     fn current_off(&self) -> f64 {
         match self.glide {
             Some(g) => {
-                let t = (g.since.elapsed().as_millis() as f32 / SCROLL_MS as f32).clamp(0.0, 1.0);
-                let e = crate::overlay::ease_out_cubic(t) as f64;
+                let e = g.curve.ease(g.progress());
                 g.from + (g.to - g.from) * e
             }
             None => self.view_off,
@@ -337,7 +385,12 @@ impl Smeary {
             return;
         }
         self.view_off = to;
-        self.glide = Some(Glide { from, to, since: Instant::now() });
+        self.glide = Some(Glide {
+            from,
+            to,
+            since: Instant::now(),
+            curve: crate::scene::curve(),
+        });
     }
 
     /// Make lane `idx` the active one without moving the view: the offset is
@@ -383,7 +436,8 @@ impl Smeary {
                 continue;
             }
             let in_view = pos + len > view_pos && *pos < view_pos + view_len;
-            let avail = (cross_len - gap() * (n - 1)).max(n * MIN_TILE.min(cross_len.max(1) / n.max(1)).max(1));
+            let avail = (cross_len - gap() * (n - 1))
+                .max(n * MIN_TILE.min(cross_len.max(1) / n.max(1)).max(1));
             // Fixed windows take their size, each clamped against what is still free
             // after the fixed windows before it and a minimum for every window after
             // it; the rest share what is left. Two oversized fixed windows in one lane
@@ -407,7 +461,11 @@ impl Smeary {
             }
             let fixed_sum: i32 = extents.iter().flatten().sum();
             let auto_n = extents.iter().filter(|e| e.is_none()).count() as i32;
-            let auto_each = if auto_n > 0 { ((avail - fixed_sum).max(auto_n * MIN_TILE)) / auto_n } else { 0 };
+            let auto_each = if auto_n > 0 {
+                ((avail - fixed_sum).max(auto_n * MIN_TILE)) / auto_n
+            } else {
+                0
+            };
             let mut cross = cross0;
             for (j, win) in lane.wins.iter().enumerate() {
                 let mut extent = extents[j].unwrap_or(auto_each);
@@ -415,13 +473,20 @@ impl Smeary {
                     // The last window absorbs rounding so the lane ends on the edge.
                     extent = (cross0 + cross_len - cross).max(MIN_TILE);
                 }
-                let rect = self.axis.rect(main0 + pos - view_pos, cross, *len, extent.max(1));
+                let rect = self
+                    .axis
+                    .rect(main0 + pos - view_pos, cross, *len, extent.max(1));
                 tiles.push((*win, rect));
                 visible.push(in_view);
                 cross += extent + gap();
             }
         }
-        Geometry { lanes, tiles, visible, total }
+        Geometry {
+            lanes,
+            tiles,
+            visible,
+            total,
+        }
     }
 
     /// niri's fit rule: the offset (relative to lane `idx`) that shows the lane with
@@ -487,7 +552,12 @@ impl Smeary {
             let (pos, len) = geo.lanes[i];
             let gap_start = main0 + pos + len - view_pos;
             out.push(Gutter {
-                rect: self.axis.rect(gap_start - GUTTER_SLOP, cross0, gap() + 2 * GUTTER_SLOP, cross_len),
+                rect: self.axis.rect(
+                    gap_start - GUTTER_SLOP,
+                    cross0,
+                    gap() + 2 * GUTTER_SLOP,
+                    cross_len,
+                ),
                 axis: self.axis.main_orientation(),
                 node: i as NodeId,
                 boundary: 0,
@@ -499,11 +569,18 @@ impl Smeary {
         for (i, lane) in self.lanes.iter().enumerate() {
             let n = lane.wins.len();
             for j in 0..n.saturating_sub(1) {
-                let Some((_, r)) = geo.tiles.get(k + j) else { continue };
+                let Some((_, r)) = geo.tiles.get(k + j) else {
+                    continue;
+                };
                 let gap_start = self.axis.cross_pos(r.loc) + self.axis.cross_len(r.size);
                 let main = self.axis.main_pos(r.loc);
                 out.push(Gutter {
-                    rect: self.axis.rect(main, gap_start - GUTTER_SLOP, self.axis.main_len(r.size), gap() + 2 * GUTTER_SLOP),
+                    rect: self.axis.rect(
+                        main,
+                        gap_start - GUTTER_SLOP,
+                        self.axis.main_len(r.size),
+                        gap() + 2 * GUTTER_SLOP,
+                    ),
                     axis: self.axis.cross_orientation(),
                     node: i as NodeId,
                     boundary: j + 1,
@@ -551,7 +628,12 @@ impl Smeary {
         let pm = self.axis.main_f(pos);
         let pc = self.axis.cross_f(pos);
         let bar_between_lanes = |strip_pos: i32| {
-            self.axis.rect(main0 + strip_pos - view_pos - INSERT_BAR / 2, cross0, INSERT_BAR, cross_len)
+            self.axis.rect(
+                main0 + strip_pos - view_pos - INSERT_BAR / 2,
+                cross0,
+                INSERT_BAR,
+                cross_len,
+            )
         };
         if geo.lanes.is_empty() {
             return Some((DropZone::NewLane { index: 0 }, bar_between_lanes(0)));
@@ -573,14 +655,23 @@ impl Smeary {
                 return Some((DropZone::NewLane { index: i }, bar_between_lanes(at)));
             }
             if end - pm < edge {
-                return Some((DropZone::NewLane { index: i + 1 }, bar_between_lanes(lpos + llen + gap() / 2)));
+                return Some((
+                    DropZone::NewLane { index: i + 1 },
+                    bar_between_lanes(lpos + llen + gap() / 2),
+                ));
             }
             // Into this lane: before the tile whose midpoint the pointer is above.
-            let first = geo.tiles.iter().position(|(w, _)| self.lanes[i].wins.first() == Some(w)).unwrap_or(0);
+            let first = geo
+                .tiles
+                .iter()
+                .position(|(w, _)| self.lanes[i].wins.first() == Some(w))
+                .unwrap_or(0);
             let n = self.lanes[i].wins.len();
             let mut index = n;
             for j in 0..n {
-                let Some((_, r)) = geo.tiles.get(first + j) else { break };
+                let Some((_, r)) = geo.tiles.get(first + j) else {
+                    break;
+                };
                 let mid = (self.axis.cross_pos(r.loc) + self.axis.cross_len(r.size) / 2) as f64;
                 if pc < mid {
                     index = j;
@@ -595,12 +686,22 @@ impl Smeary {
                     .map(|(_, r)| self.axis.cross_pos(r.loc) - gap() / 2 - INSERT_BAR / 2)
                     .unwrap_or(cross0)
             };
-            let bar = self.axis.rect(main0 + lpos - view_pos, bar_cross.max(cross0), *llen, INSERT_BAR);
+            let bar = self.axis.rect(
+                main0 + lpos - view_pos,
+                bar_cross.max(cross0),
+                *llen,
+                INSERT_BAR,
+            );
             return Some((DropZone::InLane { lane: i, index }, bar));
         }
         // Past the last lane: append.
         let total = geo.total;
-        Some((DropZone::NewLane { index: geo.lanes.len() }, bar_between_lanes(total + gap() / 2)))
+        Some((
+            DropZone::NewLane {
+                index: geo.lanes.len(),
+            },
+            bar_between_lanes(total + gap() / 2),
+        ))
     }
 
     fn apply_drop(&mut self, dragged: WinId, zone: DropZone) {
@@ -622,7 +723,13 @@ impl Smeary {
                 }
                 self.remove_tile(dragged);
                 let index = index.min(self.lanes.len());
-                self.lanes.insert(index, Lane { wins: vec![dragged], size: DEFAULT_LANE });
+                self.lanes.insert(
+                    index,
+                    Lane {
+                        wins: vec![dragged],
+                        size: DEFAULT_LANE,
+                    },
+                );
                 self.active = index;
             }
             DropZone::InLane { lane, index } => {
@@ -642,7 +749,10 @@ impl Smeary {
                 }
                 self.remove_tile(dragged);
                 if lane >= self.lanes.len() {
-                    self.lanes.push(Lane { wins: vec![dragged], size: DEFAULT_LANE });
+                    self.lanes.push(Lane {
+                        wins: vec![dragged],
+                        size: DEFAULT_LANE,
+                    });
                     self.active = self.lanes.len() - 1;
                 } else {
                     let index = index.min(self.lanes[lane].wins.len());
@@ -656,13 +766,24 @@ impl Smeary {
 
     /// Insert `win` as a lane of its own after the active lane and bring it into view.
     fn insert_new_lane(&mut self, win: WinId, view_len: i32) {
-        let at = if self.lanes.is_empty() { 0 } else { (self.active + 1).min(self.lanes.len()) };
-        self.lanes.insert(at, Lane { wins: vec![win], size: DEFAULT_LANE });
+        let at = if self.lanes.is_empty() {
+            0
+        } else {
+            (self.active + 1).min(self.lanes.len())
+        };
+        self.lanes.insert(
+            at,
+            Lane {
+                wins: vec![win],
+                size: DEFAULT_LANE,
+            },
+        );
         self.show_lane(at, view_len);
     }
 }
 
 impl Layout for Smeary {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         match self.axis {
             Axis::Horizontal => "smeary",
@@ -683,17 +804,30 @@ impl Layout for Smeary {
         }
         let view_len = self.axis.main_len(Self::working(area).size);
         self.insert_new_lane(id, view_len);
-        // Map now so the window exists in the Space; arrange places it.
-        space.map_element(window, area.rect.loc, false);
+        // Map now so the window exists in the Space; arrange places it. A
+        // fullscreen window moved here stays where it is.
+        if !super::keeps_fullscreen_place(space, &window) {
+            space.map_element(window, area.rect.loc, false);
+        }
     }
 
-    fn adopt(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window, floating: bool) {
+    fn adopt(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: Window,
+        floating: bool,
+    ) {
         let Some(id) = window_state(&window).map(|s| s.id) else {
             return;
         };
         if floating {
             self.floating.insert(id);
             self.auto_handled.insert(id);
+            // Fullscreen: tracked here from now on, but not resized or moved.
+            if super::keeps_fullscreen_place(space, &window) {
+                return;
+            }
             let at = space.element_location(&window);
             Mixed::map_floating(space, area, window.clone());
             if let Some(loc) = at {
@@ -710,7 +844,9 @@ impl Layout for Smeary {
             self.auto_handled.insert(id);
             let view_len = self.axis.main_len(Self::working(area).size);
             self.insert_new_lane(id, view_len);
-            space.map_element(window, area.rect.loc, false);
+            if !super::keeps_fullscreen_place(space, &window) {
+                space.map_element(window, area.rect.loc, false);
+            }
         }
     }
 
@@ -730,7 +866,10 @@ impl Layout for Smeary {
         old: &Window,
         new: &Window,
     ) -> bool {
-        let (Some(o), Some(n)) = (window_state(old).map(|s| s.id), window_state(new).map(|s| s.id)) else {
+        let (Some(o), Some(n)) = (
+            window_state(old).map(|s| s.id),
+            window_state(new).map(|s| s.id),
+        ) else {
             return false;
         };
         // The placement travels with the slot, as in Mixed: a floating placeholder
@@ -774,7 +913,10 @@ impl Layout for Smeary {
 
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
         // Drop tiles whose window is gone, so a vanished window keeps no lane.
-        let live: HashSet<WinId> = space.elements().filter_map(|w| Some(window_state(w)?.id)).collect();
+        let live: HashSet<WinId> = space
+            .elements()
+            .filter_map(|w| Some(window_state(w)?.id))
+            .collect();
         let gone: Vec<WinId> = self
             .lanes
             .iter()
@@ -794,7 +936,7 @@ impl Layout for Smeary {
         }
         // A settled glide collapses to its target.
         if let Some(g) = self.glide {
-            if g.since.elapsed().as_millis() as u64 >= SCROLL_MS {
+            if g.progress() >= 1.0 {
                 self.view_off = g.to;
                 self.glide = None;
             }
@@ -805,13 +947,49 @@ impl Layout for Smeary {
         self.recompute_gutters(area, &geo);
         self.tiles = geo.tiles.clone();
 
-        let by_id: HashMap<WinId, Window> =
-            space.elements().filter_map(|w| Some((window_state(w)?.id, w.clone()))).collect();
+        let by_id: HashMap<WinId, Window> = space
+            .elements()
+            .filter_map(|w| Some((window_state(w)?.id, w.clone())))
+            .collect();
+
+        // A window of this layout (in a lane or floating) that is fullscreen in
+        // place covers the screen: no lane gutters while it lasts, and the stacking
+        // from before the arrange comes back after the re-maps below (see Tiled's
+        // arrange).
+        let covered_by_fullscreen = space
+            .elements()
+            .any(|w| super::is_fullscreen(w) && window_state(w).is_some_and(|s| self.tracks(s.id)));
+        if covered_by_fullscreen {
+            self.gutters.clear();
+        }
+        let order_before: Vec<Window> = if covered_by_fullscreen {
+            space.elements().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let mut remapped = false;
 
         for ((id, rect), in_view) in geo.tiles.iter().zip(&geo.visible) {
-            let Some(window) = by_id.get(id) else { continue };
-            set_placement(window, Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)));
-            let target = if *in_view { rect.loc } else { (rect.loc.x, PARK_Y).into() };
+            let Some(window) = by_id.get(id) else {
+                continue;
+            };
+            // A lone maximised window keeps its maximise rectangle when it
+            // leaves fullscreen. Forget the lane so unmaximising restores it.
+            if super::is_fullscreen(window)
+                || (geo.tiles.len() == 1 && super::premaximize_geometry(window).is_some())
+            {
+                self.configured.remove(id);
+                continue;
+            }
+            set_placement(
+                window,
+                Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)),
+            );
+            let target = if *in_view {
+                rect.loc
+            } else {
+                (rect.loc.x, PARK_Y).into()
+            };
             let unchanged = self.configured.get(id) == Some(rect);
             if unchanged && space.element_location(window) == Some(target) {
                 if let Some(toplevel) = window.toplevel() {
@@ -824,6 +1002,7 @@ impl Layout for Smeary {
             // size changed, so a scroll never storms the client with configures.
             let size_changed = self.configured.get(id).map(|r| r.size) != Some(rect.size);
             space.map_element(window.clone(), target, false);
+            remapped = true;
             if let Some(toplevel) = window.toplevel() {
                 toplevel.with_pending_state(|state| {
                     if size_changed {
@@ -846,18 +1025,29 @@ impl Layout for Smeary {
             set_placement(window, Placement::Floating);
             super::shed_tiled_states(window);
         }
-        for window in &floats {
-            space.raise_element(window, false);
+        // A window of this layout is fullscreen in place: the stacking from before
+        // the arrange (every screen's windows) comes back if a lane window was
+        // re-mapped, and the floats are not raised over the fullscreen app (its own
+        // dialogs were above it already). Otherwise the floats go back on top.
+        if !covered_by_fullscreen {
+            for window in &floats {
+                space.raise_element(window, false);
+            }
+        } else if remapped {
+            crate::layout::restore_stacking(space, &order_before, |w| {
+                window_state(w).is_some_and(|s| self.tracks(s.id))
+            });
         }
     }
 
     fn anim_active(&self) -> bool {
-        self.glide
-            .is_some_and(|g| (g.since.elapsed().as_millis() as u64) < SCROLL_MS)
+        self.glide.is_some_and(|g| g.progress() < 1.0)
     }
 
     fn focus(&mut self, win: WinId) -> bool {
-        let Some((i, _)) = self.lane_of(win) else { return false };
+        let Some((i, _)) = self.lane_of(win) else {
+            return false;
+        };
         if self.view_len <= 0 {
             self.active = i;
             return false;
@@ -880,18 +1070,19 @@ impl Layout for Smeary {
         (self.view_off - cur).abs() >= 0.5
     }
 
-    fn gutters(&self) -> &[Gutter] {
-        &self.gutters
-    }
-
     fn tiles(&self) -> Vec<(WinId, Rectangle<i32, Logical>)> {
         self.tiles.clone()
     }
 
-    fn pointer_action(&mut self, space: &Space<Window>, _area: LayoutArea, pos: Point<f64, Logical>) -> PointerAction {
+    fn pointer_action(
+        &mut self,
+        space: &Space<Window>,
+        _area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> PointerAction {
         if let Some((window, _)) = space.element_under(pos) {
             if window_state(window).is_some_and(|s| self.floating.contains(&s.id)) {
-                return PointerAction::Move { window: window.clone() };
+                return PointerAction::None;
             }
         }
         match self.gutter_under(pos, GRAB_SLOP) {
@@ -904,12 +1095,25 @@ impl Layout for Smeary {
         self.gutter_under(pos, slop).map(|g| g.axis)
     }
 
-    fn drop_target(&self, _space: &Space<Window>, area: LayoutArea, pos: Point<f64, Logical>) -> Option<(DropZone, Rectangle<i32, Logical>)> {
+    fn drop_target(
+        &self,
+        _space: &Space<Window>,
+        area: LayoutArea,
+        pos: Point<f64, Logical>,
+    ) -> Option<(DropZone, Rectangle<i32, Logical>)> {
         self.classify_drop(area, pos)
     }
 
-    fn drag_end(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window, pos: Point<f64, Logical>) {
-        let Some(dragged) = window_state(window).map(|s| s.id) else { return };
+    fn drag_end(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+        pos: Point<f64, Logical>,
+    ) {
+        let Some(dragged) = window_state(window).map(|s| s.id) else {
+            return;
+        };
         if let Some((zone, _)) = self.classify_drop(area, pos) {
             self.apply_drop(dragged, zone);
             for w in space.elements() {
@@ -932,12 +1136,16 @@ impl Layout for Smeary {
         }
         let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
         if gutter.axis == self.axis.main_orientation() {
+            // A view can be shorter than the shortest lane.
             let view_len = self.view_len.max(gutter.span);
             let cur = Self::lane_len(self.lanes[i].size, view_len);
-            self.lanes[i].size = LaneSize::Fixed((cur + delta).clamp(MIN_LANE, view_len));
+            let len = cur.saturating_add(delta);
+            self.lanes[i].size = LaneSize::Fixed(len.clamp(MIN_LANE.min(view_len), view_len));
         } else {
             let j = gutter.boundary.saturating_sub(1);
-            let Some(win) = self.lanes[i].wins.get(j).copied() else { return };
+            let Some(win) = self.lanes[i].wins.get(j).copied() else {
+                return;
+            };
             let cur = self
                 .tiles
                 .iter()
@@ -945,7 +1153,8 @@ impl Layout for Smeary {
                 .map(|(_, r)| self.axis.cross_len(r.size))
                 .unwrap_or(MIN_TILE);
             let max = (gutter.span - gap() * (self.lanes[i].wins.len() as i32 - 1)).max(MIN_TILE);
-            self.fixed_cross.insert(win, (cur + delta).clamp(MIN_TILE, max));
+            self.fixed_cross
+                .insert(win, (cur + delta).clamp(MIN_TILE, max));
         }
     }
 
@@ -970,7 +1179,9 @@ impl Layout for Smeary {
     }
 
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
-        let Some(id) = window_state(window).map(|s| s.id) else { return };
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return;
+        };
         self.auto_handled.insert(id);
         self.needs_recenter.remove(&id);
         if self.floating.remove(&id) {
@@ -985,9 +1196,19 @@ impl Layout for Smeary {
         }
     }
 
-    fn autofloat_dialog(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) -> bool {
-        let Some(id) = window_state(window).map(|s| s.id) else { return false };
-        if self.floating.contains(&id) || self.auto_handled.contains(&id) || !Mixed::should_float(window) {
+    fn autofloat_dialog(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        if self.floating.contains(&id)
+            || self.auto_handled.contains(&id)
+            || !Mixed::should_float(window)
+        {
             return false;
         }
         self.remove_tile(id);
@@ -1003,7 +1224,7 @@ impl Layout for Smeary {
             });
             toplevel.send_pending_configure();
         }
-        Mixed::center_over_parent(space, area, window);
+        Mixed::center_float(space, area, window);
         true
     }
 
@@ -1011,13 +1232,20 @@ impl Layout for Smeary {
         self.needs_recenter.remove(&id);
     }
 
-    fn settle_recenter(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) -> bool {
-        let Some(id) = window_state(window).map(|s| s.id) else { return false };
-        // Wait for the commit that gives the dialog a size (see Mixed::settle_recenter).
-        if !Mixed::has_size(window) || !self.needs_recenter.remove(&id) {
+    fn settle_recenter(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        // A window without its geometry yet keeps the flag for a later commit.
+        if !self.needs_recenter.contains(&id) || !Mixed::center_float(space, area, window) {
             return false;
         }
-        Mixed::center_over_parent(space, area, window);
+        self.needs_recenter.remove(&id);
         true
     }
 
@@ -1026,7 +1254,12 @@ impl Layout for Smeary {
             space
                 .elements()
                 .find(|w| window_state(w).is_some_and(|s| s.id == win))
-                .map(|w| Rectangle::new(space.element_location(w).unwrap_or_default(), w.geometry().size))
+                .map(|w| {
+                    Rectangle::new(
+                        space.element_location(w).unwrap_or_default(),
+                        w.geometry().size,
+                    )
+                })
                 .unwrap_or_default()
         };
         // A tile's rect is the one the strip chose for it, not where the Space has
@@ -1052,7 +1285,11 @@ impl Layout for Smeary {
             if let Some(s) = window_state(w) {
                 if self.floating.contains(&s.id) {
                     let loc = space.element_location(w).unwrap_or_default();
-                    items.push((s.id, Rectangle::new(loc, w.geometry().size), Placement::Floating));
+                    items.push((
+                        s.id,
+                        Rectangle::new(loc, w.geometry().size),
+                        Placement::Floating,
+                    ));
                 }
             }
         }
@@ -1065,16 +1302,16 @@ mod tests {
     use super::*;
 
     fn area(w: i32, h: i32) -> LayoutArea {
-        LayoutArea {
-            rect: Rectangle::new((0, 0).into(), (w, h).into()),
-            scroll: (0.0, 0.0).into(),
-        }
+        LayoutArea::new(Rectangle::new((0, 0).into(), (w, h).into()))
     }
 
     fn strip(axis: Axis, lanes: &[&[WinId]]) -> Smeary {
         let mut s = Smeary::new(axis);
         for wins in lanes {
-            s.lanes.push(Lane { wins: wins.to_vec(), size: DEFAULT_LANE });
+            s.lanes.push(Lane {
+                wins: wins.to_vec(),
+                size: DEFAULT_LANE,
+            });
         }
         s
     }
@@ -1083,15 +1320,59 @@ mod tests {
     fn lanes_never_shrink_to_make_room() {
         let a = area(1000, 600);
         let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3], &[4]]);
-        s.view_len = 1000 - 2 * gap();
+        s.view_len = 1000 - 2 * edge();
         let geo = s.geometry(a);
         let len = geo.lanes[0].1;
-        assert!(geo.lanes.iter().all(|(_, l)| *l == len), "every half-lane is the same length");
-        assert!(geo.total > 1000, "four half-lanes overflow the view: {}", geo.total);
+        assert!(
+            geo.lanes.iter().all(|(_, l)| *l == len),
+            "every half-lane is the same length"
+        );
+        assert!(
+            geo.total > 1000,
+            "four half-lanes overflow the view: {}",
+            geo.total
+        );
         // Windows keep the lane's full cross extent.
         for (_, r) in &geo.tiles {
-            assert_eq!(r.size.h, 600 - 2 * gap());
+            assert_eq!(r.size.h, 600 - 2 * edge());
         }
+    }
+
+    #[test]
+    fn the_edge_margin_insets_the_strip_and_the_gap_stays_between_windows() {
+        TEST_EDGE.with(|e| e.set(Some(24)));
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1, 2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        let geo = s.geometry(a);
+        TEST_EDGE.with(|e| e.set(None));
+        let tile = |w: WinId| geo.tiles.iter().find(|(id, _)| *id == w).unwrap().1;
+        let (one, two, three) = (tile(1), tile(2), tile(3));
+        assert_eq!(
+            (one.loc.x, one.loc.y),
+            (24, 24),
+            "the strip starts one edge margin in"
+        );
+        assert_eq!(
+            two.loc.y + two.size.h,
+            600 - 24,
+            "and ends one edge margin before the bottom"
+        );
+        assert_eq!(
+            two.loc.y - (one.loc.y + one.size.h),
+            gap(),
+            "windows of a lane are a gap apart"
+        );
+        assert_eq!(
+            three.loc.x - (one.loc.x + one.size.w),
+            gap(),
+            "lanes are a gap apart"
+        );
+        assert_eq!(
+            three.loc.x + three.size.w,
+            1000 - 24,
+            "two half lanes fill the view"
+        );
     }
 
     #[test]
@@ -1102,7 +1383,10 @@ mod tests {
         let gv = v.geometry(area(600, 1000));
         assert_eq!(gh.lanes, gv.lanes);
         for ((_, rh), (_, rv)) in gh.tiles.iter().zip(&gv.tiles) {
-            assert_eq!((rh.loc.x, rh.loc.y, rh.size.w, rh.size.h), (rv.loc.y, rv.loc.x, rv.size.h, rv.size.w));
+            assert_eq!(
+                (rh.loc.x, rh.loc.y, rh.size.w, rh.size.h),
+                (rv.loc.y, rv.loc.x, rv.size.h, rv.size.w)
+            );
         }
     }
 
@@ -1124,34 +1408,42 @@ mod tests {
         let a = area(1000, 600);
         let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
         s.active = 0;
-        s.view_len = a.rect.size.w - 2 * gap();
+        s.view_len = a.rect.size.w - 2 * edge();
         s.insert_new_lane(9, s.view_len);
-        assert_eq!(s.lanes.iter().map(|l| l.wins[0]).collect::<Vec<_>>(), vec![1, 9, 2, 3]);
+        assert_eq!(
+            s.lanes.iter().map(|l| l.wins[0]).collect::<Vec<_>>(),
+            vec![1, 9, 2, 3]
+        );
         assert_eq!(s.active, 1);
         // Force the glide to settle, then check it is on screen.
         s.view_off = s.glide.map(|g| g.to).unwrap_or(s.view_off);
         s.glide = None;
         let geo = s.geometry(a);
         let (_, r) = geo.tiles.iter().find(|(w, _)| *w == 9).unwrap();
-        assert!(r.loc.x >= 0 && r.loc.x + r.size.w <= 1000, "new lane visible: {r:?}");
+        assert!(
+            r.loc.x >= 0 && r.loc.x + r.size.w <= 1000,
+            "new lane visible: {r:?}"
+        );
     }
 
     #[test]
     fn drops_classify_edges_gaps_and_lane_interiors() {
         let a = area(1000, 600);
         let mut s = strip(Axis::Horizontal, &[&[1], &[2, 3]]);
-        s.view_len = 1000 - 2 * gap();
+        s.view_len = 1000 - 2 * edge();
         let geo = s.geometry(a);
         let (l0, l1) = (geo.lanes[0], geo.lanes[1]);
-        let x0 = (gap() + l0.0) as f64;
+        let x0 = (edge() + l0.0) as f64;
         // Near the start edge of lane 0: a new lane before it.
         let (z, _) = s.classify_drop(a, (x0 + 5.0, 300.0).into()).unwrap();
         assert_eq!(z, DropZone::NewLane { index: 0 });
         // Middle of lane 0 → into it, after its only window (pointer below the mid).
-        let (z, _) = s.classify_drop(a, (x0 + l0.1 as f64 / 2.0, 500.0).into()).unwrap();
+        let (z, _) = s
+            .classify_drop(a, (x0 + l0.1 as f64 / 2.0, 500.0).into())
+            .unwrap();
         assert_eq!(z, DropZone::InLane { lane: 0, index: 1 });
         // Middle of lane 1, upper half → before window 2.
-        let x1 = (gap() + l1.0) as f64 + l1.1 as f64 / 2.0;
+        let x1 = (edge() + l1.0) as f64 + l1.1 as f64 / 2.0;
         let (z, _) = s.classify_drop(a, (x1, 40.0).into()).unwrap();
         assert_eq!(z, DropZone::InLane { lane: 1, index: 0 });
         // Outside the area: nothing.
@@ -1163,83 +1455,155 @@ mod tests {
         // Dropping a lone lane next to itself changes nothing.
         let mut t = strip(Axis::Horizontal, &[&[1], &[2]]);
         t.apply_drop(1, DropZone::NewLane { index: 1 });
-        assert_eq!(t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![1], vec![2]]);
+        assert_eq!(
+            t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(),
+            vec![vec![1], vec![2]]
+        );
         t.apply_drop(1, DropZone::NewLane { index: 2 });
-        assert_eq!(t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![2], vec![1]]);
+        assert_eq!(
+            t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(),
+            vec![vec![2], vec![1]]
+        );
     }
 
     #[test]
     fn gutter_drags_fix_lane_and_tile_sizes() {
         let a = area(1000, 600);
         let mut s = strip(Axis::Horizontal, &[&[1, 2], &[3]]);
-        s.view_len = 1000 - 2 * gap();
+        s.view_len = 1000 - 2 * edge();
         let geo = s.geometry(a);
         s.recompute_gutters(a, &geo);
         assert_eq!(s.gutters.len(), 2, "one lane gutter and one tile gutter");
         s.tiles = geo.tiles.clone();
-        let lane_gutter = s.gutters.iter().find(|g| g.axis == Orientation::Horizontal).copied().unwrap();
+        let lane_gutter = s
+            .gutters
+            .iter()
+            .find(|g| g.axis == Orientation::Horizontal)
+            .copied()
+            .unwrap();
         let before = geo.lanes[0].1;
         s.resize_gutter(&lane_gutter, 0.1);
         let after = Smeary::lane_len(s.lanes[0].size, s.view_len);
-        assert_eq!(after, before + (0.1 * lane_gutter.span as f64).round() as i32);
-        let tile_gutter = s.gutters.iter().find(|g| g.axis == Orientation::Vertical).copied().unwrap();
+        assert_eq!(
+            after,
+            before + (0.1 * lane_gutter.span as f64).round() as i32
+        );
+        let tile_gutter = s
+            .gutters
+            .iter()
+            .find(|g| g.axis == Orientation::Vertical)
+            .copied()
+            .unwrap();
         s.resize_gutter(&tile_gutter, -0.5);
-        assert_eq!(s.fixed_cross.get(&1), Some(&MIN_TILE), "clamped at the minimum");
+        assert_eq!(
+            s.fixed_cross.get(&1),
+            Some(&MIN_TILE),
+            "clamped at the minimum"
+        );
         // A fixed window can never push the windows after it off the edge.
         s.resize_gutter(&tile_gutter, 5.0);
         let geo = s.geometry(a);
         let last = geo.tiles.iter().find(|(w, _)| *w == 2).unwrap().1;
-        assert!(last.loc.y + last.size.h <= 600 - gap(), "last tile stays inside: {last:?}");
+        assert!(
+            last.loc.y + last.size.h <= 600 - edge(),
+            "last tile stays inside: {last:?}"
+        );
         assert!(last.size.h >= MIN_TILE);
         // Two oversized fixed windows in a three-window lane shrink in order; the
-        // third still fits inside the lane (CodeRabbit).
+        // third still fits inside the lane.
         let mut t = strip(Axis::Horizontal, &[&[1, 2, 3]]);
-        t.view_len = 1000 - 2 * gap();
+        t.view_len = 1000 - 2 * edge();
         t.fixed_cross.insert(1, 100_000);
         t.fixed_cross.insert(2, 100_000);
         let geo = t.geometry(a);
-        let lane_end = 600 - gap();
+        let lane_end = 600 - edge();
         for (w, r) in &geo.tiles {
-            assert!(r.loc.y >= gap() && r.loc.y + r.size.h <= lane_end, "window {w} inside the lane: {r:?}");
+            assert!(
+                r.loc.y >= edge() && r.loc.y + r.size.h <= lane_end,
+                "window {w} inside the lane: {r:?}"
+            );
             assert!(r.size.h >= MIN_TILE, "window {w} keeps its minimum: {r:?}");
         }
         let (_, r2) = geo.tiles.iter().find(|(w, _)| *w == 2).unwrap();
         let (_, r3) = geo.tiles.iter().find(|(w, _)| *w == 3).unwrap();
-        assert!(r2.loc.y + r2.size.h + gap() <= r3.loc.y, "windows 2 and 3 do not overlap");
+        assert!(
+            r2.loc.y + r2.size.h + gap() <= r3.loc.y,
+            "windows 2 and 3 do not overlap"
+        );
         // A drag through the whole span cannot push a lane past the view.
         s.resize_gutter(&lane_gutter, 5.0);
         assert_eq!(Smeary::lane_len(s.lanes[0].size, s.view_len), s.view_len);
+        // A view shorter than the shortest lane has one length to offer.
+        s.view_len = MIN_LANE / 2;
+        let narrow = Gutter {
+            span: s.view_len,
+            ..lane_gutter
+        };
+        for way in [-0.5, 0.5] {
+            s.resize_gutter(&narrow, way);
+            assert_eq!(Smeary::lane_len(s.lanes[0].size, s.view_len), s.view_len);
+        }
     }
 
     #[test]
     fn scrolling_stays_within_the_strip() {
         let a = area(1000, 600);
         let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3], &[4]]);
-        s.view_len = 1000 - 2 * gap();
+        s.view_len = 1000 - 2 * edge();
         // At the start already: a scroll further back moves nothing and says so.
         assert!(!s.scroll(-10_000.0));
         let geo = s.geometry(a);
-        assert_eq!(geo.tiles[0].1.loc.x, gap(), "cannot scroll before the first lane");
+        assert_eq!(
+            geo.tiles[0].1.loc.x,
+            edge(),
+            "cannot scroll before the first lane"
+        );
         assert!(s.scroll(10_000.0));
         let geo = s.geometry(a);
         let last = geo.tiles.last().unwrap().1;
-        assert_eq!(last.loc.x + last.size.w, 1000 - gap(), "cannot scroll past the last lane");
+        assert_eq!(
+            last.loc.x + last.size.w,
+            1000 - edge(),
+            "cannot scroll past the last lane"
+        );
         // A strip shorter than the view never scrolls, and says so.
         let mut t = strip(Axis::Horizontal, &[&[1]]);
         t.view_len = s.view_len;
         assert!(!t.scroll(500.0));
-        assert_eq!(t.geometry(a).tiles[0].1.loc.x, gap());
+        assert_eq!(t.geometry(a).tiles[0].1.loc.x, edge());
         // Lanes wholly out of view are marked so `arrange` can park them; lanes
         // with any part in view are not.
         let geo = s.geometry(a);
         assert_eq!(geo.visible.len(), geo.tiles.len());
-        assert!(geo.visible.iter().any(|v| !*v), "some lane is out of view: {:?}", geo.visible);
+        assert!(
+            geo.visible.iter().any(|v| !*v),
+            "some lane is out of view: {:?}",
+            geo.visible
+        );
         assert!(geo.visible.iter().any(|v| *v));
-        assert!(*geo.visible.last().unwrap(), "the lane scrolled to is in view");
+        assert!(
+            *geo.visible.last().unwrap(),
+            "the lane scrolled to is in view"
+        );
         // Nothing to scroll: not consumed.
         let mut e = Smeary::new(Axis::Horizontal);
         e.view_len = 900;
         assert!(!e.scroll(10.0));
+    }
+
+    #[test]
+    fn each_retiled_window_gets_a_lane_of_its_own() {
+        // A Floating source: every item floats. 5 is a dialog, the rest tile again.
+        let items = (1..=5)
+            .map(|id| ((id, Rectangle::default(), Placement::Floating), true))
+            .collect();
+        let snap = crate::layout::redecide_snapshot(items, |id| id == 5);
+        let s = Smeary::from_snapshot(&LayoutSnapshot { items: snap }, Axis::Horizontal);
+        assert_eq!(
+            s.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(),
+            vec![vec![1], vec![2], vec![3], vec![4]]
+        );
+        assert!(s.floats(5));
     }
 
     #[test]
@@ -1252,7 +1616,13 @@ mod tests {
             (4, Rectangle::default(), Placement::Floating),
         ];
         let back = Smeary::from_snapshot(&LayoutSnapshot { items }, s.axis);
-        assert_eq!(back.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(), vec![vec![1, 2], vec![3]]);
+        assert_eq!(
+            back.lanes
+                .iter()
+                .map(|l| l.wins.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![1, 2], vec![3]]
+        );
         assert!(back.floats(4));
         assert!(back.tracks(3) && back.tracks(4) && !back.tracks(5));
     }
@@ -1269,7 +1639,10 @@ mod tests {
         let snap = s.snapshot(&Space::default());
         for (id, rect, _) in &snap.items {
             let centre = (rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2);
-            assert!(s.working.contains(centre), "window {id} snapshotted at {rect:?}");
+            assert!(
+                s.working.contains(centre),
+                "window {id} snapshotted at {rect:?}"
+            );
         }
         assert_eq!(snap.items[0].1.loc.x, 500);
         assert_eq!(snap.items[1].1.loc, (200, 0).into());
@@ -1280,7 +1653,10 @@ mod tests {
         let area = Rectangle::new((10, 20).into(), (100, 100).into());
         let big = Smeary::inside(Rectangle::new((-50, 500).into(), (300, 300).into()), area);
         assert_eq!(big.loc, (10, 20).into());
-        let untouched = Smeary::inside(Rectangle::new((5, 5).into(), (10, 10).into()), Rectangle::default());
+        let untouched = Smeary::inside(
+            Rectangle::new((5, 5).into(), (10, 10).into()),
+            Rectangle::default(),
+        );
         assert_eq!(untouched.loc, (5, 5).into());
     }
 

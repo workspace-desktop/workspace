@@ -26,40 +26,65 @@ use crate::state::TheCore;
 /// True when `window` is fullscreen and its centre lies in `out_geo`. The centre,
 /// not the whole rectangle: a client may commit a buffer smaller than the screen
 /// it was told to fill, and it is still the fullscreen window there.
-///
+fn fullscreen_on(
+    window: &Window,
+    rect: Rectangle<i32, Logical>,
+    out_geo: Rectangle<i32, Logical>,
+) -> bool {
+    let centre = rect.loc + Point::from((rect.size.w / 2, rect.size.h / 2));
+    out_geo.contains(centre) && is_fullscreen(window)
+}
+
 /// Fullscreen in both the committed and the pending state: the bars go once the
 /// client has drawn its fullscreen frame, and come back as soon as the compositor
-/// takes fullscreen away, without waiting for a slow client's next commit.
-fn fullscreen_on(window: &Window, rect: Rectangle<i32, Logical>, out_geo: Rectangle<i32, Logical>) -> bool {
-    let fullscreen = window.toplevel().is_some_and(|t| {
+/// takes fullscreen away, without waiting for a slow client's next commit. A window
+/// in the compositor's own full screen ([`crate::compositor_fullscreen`]) counts
+/// once the client has acknowledged the configure that gave it the screen's size.
+pub(crate) fn is_fullscreen(window: &Window) -> bool {
+    window.toplevel().is_some_and(|t| {
+        if crate::compositor_fullscreen::is_on(window) {
+            return t.current_state().size == t.with_pending_state(|s| s.size);
+        }
         t.current_state().states.contains(XdgState::Fullscreen)
             && t.with_pending_state(|s| s.states.contains(XdgState::Fullscreen))
-    });
-    let centre = rect.loc + Point::from((rect.size.w / 2, rect.size.h / 2));
-    fullscreen && out_geo.contains(centre)
+    })
 }
 
 /// Does workspace `id` have a fullscreen window on `output`? The active workspace
 /// is the live Space; any other is its stash.
-fn workspace_covers(state: &TheCore, id: u64, output: &Output, out_geo: Rectangle<i32, Logical>) -> bool {
-    let active = state.workspaces.get(state.active_workspace).map(|w| w.stable_id);
+fn workspace_covers(
+    state: &TheCore,
+    id: u64,
+    output: &Output,
+    out_geo: Rectangle<i32, Logical>,
+) -> bool {
+    let active = state
+        .workspaces
+        .get(state.active_workspace)
+        .map(|w| w.stable_id);
     if active == Some(id) {
         return live_covers(state, out_geo);
     }
     let name = output.name();
-    state.workspaces.iter().find(|w| w.stable_id == id).is_some_and(|ws| {
-        ws.stashed.iter().any(|(w, loc)| {
-            state.stash_belongs_to(w, *loc, &name)
-                && fullscreen_on(w, Rectangle::new(*loc, w.geometry().size), out_geo)
+    state
+        .workspaces
+        .iter()
+        .find(|w| w.stable_id == id)
+        .is_some_and(|ws| {
+            ws.stashed.iter().any(|(w, loc)| {
+                state.stash_belongs_to(w, *loc, &name)
+                    && fullscreen_on(w, Rectangle::new(*loc, w.geometry().size), out_geo)
+            })
         })
-    })
 }
 
 fn live_covers(state: &TheCore, out_geo: Rectangle<i32, Logical>) -> bool {
-    state
-        .space
-        .elements()
-        .any(|w| state.space.element_geometry(w).is_some_and(|r| fullscreen_on(w, r, out_geo)))
+    state.space.elements().any(|w| {
+        state
+            .space
+            .element_geometry(w)
+            .is_some_and(|r| fullscreen_on(w, r, out_geo))
+    })
 }
 
 /// How far `output`'s top-layer surfaces are pushed out of sight: 0 shows them,
@@ -87,7 +112,11 @@ fn cover(state: &TheCore, output: &Output) -> f64 {
     let Some(out_geo) = state.space.output_geometry(output) else {
         return 0.0;
     };
-    match state.ws_slide.as_ref().filter(|_| state.ws_slide_active_for(output)) {
+    match state
+        .ws_slide
+        .as_ref()
+        .filter(|_| state.ws_slide_active_for(output))
+    {
         // Mid-switch: as much as the fullscreen workspace fills of the screen.
         Some(slide) => slide
             .visible(Instant::now())
@@ -112,7 +141,12 @@ fn popup_grab_on_bar(state: &TheCore, outputs: &[Output]) -> bool {
     if outputs.is_empty() {
         return false;
     }
-    let Some(top) = state.popup_grab.as_ref().filter(|g| !g.has_ended()).and_then(|g| g.current_grab()) else {
+    let Some(top) = state
+        .popup_grab
+        .as_ref()
+        .filter(|g| !g.has_ended())
+        .and_then(|g| g.current_grab())
+    else {
         return false;
     };
     let Some(root) = state
@@ -130,22 +164,25 @@ fn popup_grab_on_bar(state: &TheCore, outputs: &[Output]) -> bool {
 }
 
 /// While the overview or a workspace slide moves the bars of a screen with a
-/// fullscreen window, and on the frame it settles, re-send the pointer position:
+/// fullscreen window, or the app grid moves the side and bottom bars, and on
+/// the frame it settles, re-send the pointer position:
 /// the moving bars put a different surface, or a different spot of the same bar,
 /// under a resting pointer. [`note_change`] acts only when a screen's bars become
 /// fully hidden or stop being so. Called once per output frame, before the scene
 /// is built.
 pub fn track_pointer(state: &mut TheCore) {
     note_change(state);
-    let moving = state.overview_anim_active() || state.ws_slide.is_some();
+    let moving = state.overview_moving() || state.ws_slide.is_some();
     let settled = !moving && state.bars_moving;
     state.bars_moving = moving;
     if !(moving || settled) {
         return;
     }
     // On the settling frame the fullscreen workspace may have just left the
-    // screen, so that one is checked whatever is on screen now.
-    if moving && !state.space.outputs().any(|o| cover(state, o) > 0.0) {
+    // screen, so that one is checked whatever is on screen now. The app grid
+    // moves the side and bottom bars on any screen.
+    let grid_moves = state.overview_weights()[crate::overview::APP_GRID] > 0.0;
+    if moving && !grid_moves && !state.space.outputs().any(|o| cover(state, o) > 0.0) {
         return;
     }
     // A motion every frame, not only when the surface under the pointer changes:
@@ -176,6 +213,7 @@ pub fn note_change(state: &mut TheCore) {
             .filter(|o| covered.contains(&o.name()) && !state.bars_covered.contains(&o.name()))
             .cloned()
             .collect();
+        state.shared.agents.covered(&covered);
         state.bars_covered = covered;
         if popup_grab_on_bar(state, &newly) {
             state.dismiss_popup_grab();
@@ -186,9 +224,66 @@ pub fn note_change(state: &mut TheCore) {
     }
 }
 
+/// How far the app grid has come in on `output`: 0 without it, 1 once it is
+/// open, between while it moves. Only the screen that shows the grid counts.
+/// Looks up the grid's screen, which locks every layer map in turn: call it
+/// before taking one.
+pub fn grid_weight(state: &TheCore, output: &Output) -> f64 {
+    if !state.overview_render_active() || state.overview_weights()[crate::overview::APP_GRID] <= 0.0
+    {
+        return 0.0;
+    }
+    f64::from(state.overview_weights_for(output)[crate::overview::APP_GRID]).clamp(0.0, 1.0)
+}
+
+/// Does the app grid push `layer` off its screen? The grid owns the screen, so
+/// the side and bottom bars, docks and dashes leave by their edge with its
+/// motion and come back as it closes. A bar on the top edge stays: the clock
+/// and the system menu are there, and the grid's search field sits under it.
+pub fn grid_pushes(layer: &LayerSurface) -> bool {
+    let ns = layer.namespace();
+    let edge = match crate::reveal::parse(ns) {
+        Some((_, edge, _)) => edge,
+        None if ns.starts_with("theshell-bar:") || ns.starts_with("theshell-dash:") => {
+            layer.cached_state().anchor
+        }
+        None => return false,
+    };
+    grid_pushes_anchor(edge)
+}
+
+/// The edge rule behind [`grid_pushes`]: anything with an edge to leave by but
+/// the top one.
+fn grid_pushes_anchor(anchor: Anchor) -> bool {
+    let top = anchor.contains(Anchor::TOP);
+    let bottom = anchor.contains(Anchor::BOTTOM);
+    let left = anchor.contains(Anchor::LEFT);
+    let right = anchor.contains(Anchor::RIGHT);
+    if top != bottom {
+        bottom
+    } else {
+        left != right
+    }
+}
+
+/// How hidden `layer` is drawn: the fullscreen weight of its screen (`hidden`),
+/// or the app grid's (`grid`) for a bar the grid pushes away, whichever is more.
+pub fn hidden_with_grid(layer: &LayerSurface, hidden: f64, grid: f64) -> f64 {
+    if grid > 0.0 && grid_pushes(layer) {
+        hidden.max(grid)
+    } else {
+        hidden
+    }
+}
+
 /// Where a top-layer surface at `geo` (output-local) is drawn when `hidden` of the
 /// way out, and how opaque.
-pub fn place(layer: &LayerSurface, geo: Rectangle<i32, Logical>, screen: Size<i32, Logical>, hidden: f64) -> (Point<i32, Logical>, f32) {
+pub fn place(
+    layer: &LayerSurface,
+    geo: Rectangle<i32, Logical>,
+    screen: Size<i32, Logical>,
+    hidden: f64,
+) -> (Point<i32, Logical>, f32) {
     if hidden <= 0.0 {
         return (geo.loc, 1.0);
     }
@@ -201,7 +296,12 @@ pub fn place(layer: &LayerSurface, geo: Rectangle<i32, Logical>, screen: Size<i3
 /// The move toward the one edge a surface is anchored to, far enough at `hidden`
 /// 1 to clear the screen. `None` for a surface anchored to both or neither edge of
 /// each pair: it has no edge to leave by and fades in place.
-fn offset(anchor: Anchor, geo: Rectangle<i32, Logical>, screen: Size<i32, Logical>, hidden: f64) -> Option<Point<i32, Logical>> {
+pub(crate) fn offset(
+    anchor: Anchor,
+    geo: Rectangle<i32, Logical>,
+    screen: Size<i32, Logical>,
+    hidden: f64,
+) -> Option<Point<i32, Logical>> {
     let top = anchor.contains(Anchor::TOP);
     let bottom = anchor.contains(Anchor::BOTTOM);
     let left = anchor.contains(Anchor::LEFT);
@@ -247,16 +347,29 @@ mod tests {
     fn side_and_bottom_bars_leave_by_their_own_edge() {
         let left = rect(0, 0, 48, 1080);
         assert_eq!(
-            offset(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, left, SCREEN.into(), 1.0),
+            offset(
+                Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+                left,
+                SCREEN.into(),
+                1.0
+            ),
             Some((-48, 0).into())
         );
         let bottom = rect(0, 1040, 1920, 40);
         assert_eq!(
-            offset(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, bottom, SCREEN.into(), 1.0),
+            offset(
+                Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                bottom,
+                SCREEN.into(),
+                1.0
+            ),
             Some((0, 40).into())
         );
         let right = rect(1872, 0, 48, 1080);
-        assert_eq!(offset(Anchor::RIGHT, right, SCREEN.into(), 1.0), Some((48, 0).into()));
+        assert_eq!(
+            offset(Anchor::RIGHT, right, SCREEN.into(), 1.0),
+            Some((48, 0).into())
+        );
     }
 
     #[test]
@@ -269,9 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn the_app_grid_pushes_side_and_bottom_bars_but_not_the_top_one() {
+        let side = Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM;
+        assert!(grid_pushes_anchor(side));
+        assert!(grid_pushes_anchor(Anchor::LEFT));
+        assert!(grid_pushes_anchor(Anchor::RIGHT));
+        assert!(grid_pushes_anchor(
+            Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
+        ));
+        assert!(grid_pushes_anchor(Anchor::BOTTOM));
+        assert!(!grid_pushes_anchor(
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        ));
+        assert!(!grid_pushes_anchor(Anchor::TOP));
+        assert!(!grid_pushes_anchor(Anchor::empty()));
+        assert!(!grid_pushes_anchor(Anchor::all()));
+    }
+
+    #[test]
     fn a_surface_with_no_single_edge_fades_instead() {
         let centred = rect(660, 340, 600, 400);
         assert_eq!(offset(Anchor::empty(), centred, SCREEN.into(), 1.0), None);
-        assert_eq!(offset(Anchor::all(), rect(0, 0, 1920, 1080), SCREEN.into(), 1.0), None);
+        assert_eq!(
+            offset(Anchor::all(), rect(0, 0, 1920, 1080), SCREEN.into(), 1.0),
+            None
+        );
     }
 }

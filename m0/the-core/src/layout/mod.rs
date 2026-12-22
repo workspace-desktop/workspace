@@ -17,6 +17,7 @@
 //! `resize_gutter`, …) exist here now so the trait is stable, but only Floating
 //! is wired in this milestone.
 
+pub mod chill;
 pub mod floating;
 pub mod mixed;
 pub mod smeary;
@@ -26,7 +27,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use smithay::desktop::{Space, Window};
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::with_states;
 
@@ -69,11 +69,138 @@ pub enum Orientation {
 /// night's 1274×1400 half tile (report). With the tiled states the size is fixed.
 pub fn set_tiled_states(state: &mut smithay::wayland::shell::xdg::ToplevelState, tiled: bool) {
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-    for s in [State::TiledLeft, State::TiledRight, State::TiledTop, State::TiledBottom] {
+    for s in [
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ] {
         if tiled {
             state.states.set(s);
         } else {
             state.states.unset(s);
+        }
+    }
+}
+
+/// Whether the compositor has `window` fullscreen: its pending state, which is the
+/// compositor's latest decision. The acked state lags: right after an unfullscreen
+/// it still says fullscreen, and the arrange that gives the tile back would skip
+/// the window. The tiling arranges leave a fullscreen window where it is: one that goes
+/// fullscreen without a workspace of its own (`layout.fullscreenToNewWorkspace` off,
+/// or a screen without workspaces) must not shrink back into its tile when a
+/// neighbour opens, and stays in front of the tiles. A window the compositor holds
+/// full screen without telling the app ([`crate::compositor_fullscreen`]) counts too.
+pub fn is_fullscreen(window: &Window) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+    let Some(t) = window.toplevel() else {
+        return false;
+    };
+    t.with_pending_state(|s| s.states.contains(XdgState::Fullscreen))
+        || crate::compositor_fullscreen::is_on(window)
+}
+
+/// Whether a layout taking `window` over must leave it where it is: it is
+/// fullscreen and already mapped. A fullscreen window handed to the layout of its
+/// screen (reconcile after a drag across screens, a workspace move) keeps its
+/// screen-sized buffer at the output origin. Fitting it into the work area would
+/// send it a smaller size, and mapping it at the work-area origin would put it
+/// under the bar, where the arranges leave it from then on.
+pub fn keeps_fullscreen_place(space: &Space<Window>, window: &Window) -> bool {
+    is_fullscreen(window) && space.element_location(window).is_some()
+}
+
+/// The most windows a stacking restore raises. Each `Space::raise_element` scans the
+/// whole stack, so the restore costs this many scans at most, however many windows
+/// a client opens.
+pub const RESTACK_CAP: usize = 64;
+
+/// Over the cap, the restore raises this many of the layout's fullscreen windows.
+pub(super) const RESTACK_FALLBACK_FULLSCREEN: usize = 4;
+
+/// What a stacking restore does, from the stack as it is (`now`) and as it should be
+/// (`want`), both bottom to top and holding the same windows.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restack {
+    /// The stack is right already.
+    Nothing,
+    /// Raise `want[i..]`, in order. Everything below `i` is in place already.
+    From(usize),
+    /// More than `cap` windows would move: use the cheap rule instead.
+    OverCap,
+}
+
+/// Plan a stacking restore. A re-mapped window goes to the top of the stack, so
+/// after the re-maps of an arrange the stack is `want` minus the re-mapped windows,
+/// followed by them. The windows below the first place where `now` and `want`
+/// differ are already right; raising the rest of `want` in order puts back the
+/// rest. One pass over the stack.
+pub fn plan_restack<T: PartialEq>(now: &[T], want: &[T], cap: usize) -> Restack {
+    let lo = now.iter().zip(want).take_while(|(a, b)| a == b).count();
+    match want.len().saturating_sub(lo) {
+        0 => Restack::Nothing,
+        n if n > cap => Restack::OverCap,
+        _ => Restack::From(lo),
+    }
+}
+
+/// Put the stacking order `want` (bottom to top, taken before an arrange's re-maps)
+/// back. `ours` names the windows of the layout that arranged, for the bounded rule
+/// over [`RESTACK_CAP`]: raise only its fullscreen windows (a few), then their own
+/// dialogs, so the fullscreen app stays in front of the tiles it covers.
+pub fn restore_stacking(
+    space: &mut Space<Window>,
+    want: &[Window],
+    ours: impl Fn(&Window) -> bool,
+) {
+    let now: Vec<Window> = space.elements().cloned().collect();
+    match plan_restack(&now, want, RESTACK_CAP) {
+        Restack::Nothing => {}
+        Restack::From(lo) => {
+            for window in &want[lo..] {
+                space.raise_element(window, false);
+            }
+        }
+        Restack::OverCap => {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!(
+                    windows = want.len(),
+                    cap = RESTACK_CAP,
+                    "stacking restore over its cap: raising the fullscreen windows only"
+                );
+            }
+            // The highest few, raised in their bottom-to-top order, so the
+            // frontmost fullscreen window ends on top.
+            let mut fullscreen: Vec<Window> = want
+                .iter()
+                .rev()
+                .filter(|w| is_fullscreen(w) && ours(w))
+                .take(RESTACK_FALLBACK_FULLSCREEN)
+                .cloned()
+                .collect();
+            fullscreen.reverse();
+            let parents: Vec<_> = fullscreen
+                .iter()
+                .filter_map(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+                .collect();
+            // The frontmost dialogs, raised in their bottom-to-top order.
+            let mut dialogs: Vec<Window> = want
+                .iter()
+                .rev()
+                .filter(|w| {
+                    w.toplevel()
+                        .and_then(|t| t.parent())
+                        .is_some_and(|p| parents.contains(&p))
+                })
+                .take(RESTACK_CAP - fullscreen.len())
+                .cloned()
+                .collect();
+            dialogs.reverse();
+            for window in fullscreen.iter().chain(&dialogs) {
+                space.raise_element(window, false);
+            }
         }
     }
 }
@@ -83,13 +210,26 @@ pub fn set_tiled_states(state: &mut smithay::wayland::shell::xdg::ToplevelState,
 /// floating layouts sweep their windows with this on every arrange: a window can
 /// become a float without passing a map path — Super+F, a workspace whose layout
 /// switched to floating, a stashed tile unstashed into a floating workspace, the
-/// maximise home — and a float that still wears Tiled* is size-fixed to GTK
-/// (review).
+/// maximise home — and a float that still wears Tiled* is size-fixed to GTK.
 pub fn shed_tiled_states(window: &Window) {
+    // A window full screen in this compositor's own mode wears them on purpose.
+    if crate::compositor_fullscreen::is_on(window) {
+        return;
+    }
     if let Some(toplevel) = window.toplevel() {
         toplevel.with_pending_state(|state| set_tiled_states(state, false));
         toplevel.send_pending_configure();
     }
+}
+
+/// How a user move or resize that just ended left a window, for
+/// [`Layout::make_room`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// A move ended: the window is where the user dropped it.
+    Dropped,
+    /// A resize ended. The rectangle is where the window was before it.
+    Resized(Rectangle<i32, Logical>),
 }
 
 /// How a window is currently placed by its workspace's layout.
@@ -109,30 +249,114 @@ pub enum Placement {
 pub struct WindowState {
     pub id: WinId,
     pub placement: Placement,
-    /// Last floating rect, so tiled<->floating toggles & drag-out don't jump.
-    pub floating_geo: Rectangle<i32, Logical>,
     /// The user pinned this window's app to always-float (per-app permanent float).
     /// Set by `TheCore` from its `always_float_apps` set; read by `Mixed::should_float`.
     pub force_float: bool,
+    /// What the user last chose for this window with Super+F: `Some(true)` floated it,
+    /// `Some(false)` tiled it, `None` never chose. A layout that floats every window
+    /// (Floating, Rio) keeps no per-window decisions, so this is what brings a window
+    /// back as a float or a tile when tiling is switched on again. Pinning or
+    /// unpinning the app (Super+Shift+F) resets it, so the pin decides.
+    pub user_float: Option<bool>,
+    /// The placement the window had on the workspace it left for its fullscreen or
+    /// maximise home, and whether that placement was a decision there (see
+    /// [`mark_is_decision`]), restored when it goes back. Whatever the home does with
+    /// the window meanwhile (a mode key there makes it a Mixed float, whose arrange
+    /// marks it floating), it returns as the tile or float it was; a floating mark it
+    /// only had because its workspace floated everything is decided again.
+    /// Read only on the return leg, which needs a fresh entry in `fullscreen_origins`,
+    /// so a stale value (the home ended by a drag) is never used: the next home
+    /// overwrites it.
+    pub home_placement: Option<(Placement, bool)>,
 }
 
-/// The bounded area a layout may use, with a baked-in scroll offset so niri Rows
-/// is "the same arrange minus a horizontal scroll". (graft: Design 3)
+/// The bounded area a layout may use.
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutArea {
     /// Output area minus exclusive layer-shell zones (the bar), global logical.
     pub rect: Rectangle<i32, Logical>,
-    /// `0,0` for static layouts; Rows pans this.
-    pub scroll: Point<f64, Logical>,
+    /// `rect` less the edge bands of the shell's bars that reserve no space, such
+    /// as a floating dock (see [`clear_of_bars`]). Chill keeps windows inside it;
+    /// the other layouts use `rect`.
+    pub clear: Rectangle<i32, Logical>,
+}
+
+impl LayoutArea {
+    /// An area with no bars that float over it: `clear` is `rect`.
+    pub fn new(rect: Rectangle<i32, Logical>) -> Self {
+        LayoutArea { rect, clear: rect }
+    }
+}
+
+/// The screen edge a bar sits on, read from its layer-shell anchor: anchored to
+/// the top and not the bottom is the top edge, and so on. A bar anchored to both
+/// or neither of a pair of opposite edges is on neither of them; one that names
+/// no single edge is on none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl BarEdge {
+    pub fn of_anchor(top: bool, bottom: bool, left: bool, right: bool) -> Option<Self> {
+        match (top, bottom, left, right) {
+            (true, false, _, _) => Some(BarEdge::Top),
+            (false, true, _, _) => Some(BarEdge::Bottom),
+            (_, _, true, false) => Some(BarEdge::Left),
+            (_, _, false, true) => Some(BarEdge::Right),
+            _ => None,
+        }
+    }
+}
+
+/// `work` less, for each bar in `bars` (its rectangle and the edge it sits on,
+/// global logical), the band from that screen edge to the bar's far side. A bar
+/// that reserves space is already outside `work` and changes nothing; a floating
+/// dock, which reserves none, takes its band, its margin to the edge included.
+///
+/// Bars are clients, so their rectangles are not trusted: an axis the bands
+/// would leave narrower than 320 by 200 px, or smaller than `work` allows, keeps
+/// `work`'s extent on that axis.
+pub fn clear_of_bars(
+    work: Rectangle<i32, Logical>,
+    bars: &[(Rectangle<i32, Logical>, BarEdge)],
+) -> Rectangle<i32, Logical> {
+    let e = i64::from;
+    let (mut top, mut bottom) = (e(work.loc.y), e(work.loc.y) + e(work.size.h));
+    let (mut left, mut right) = (e(work.loc.x), e(work.loc.x) + e(work.size.w));
+    for (r, edge) in bars {
+        let (rl, rt) = (e(r.loc.x), e(r.loc.y));
+        let (rr, rb) = (rl + e(r.size.w), rt + e(r.size.h));
+        // A bar beside the work area, not over it, takes nothing.
+        if rr <= left || right <= rl || rb <= top || bottom <= rt {
+            continue;
+        }
+        match edge {
+            BarEdge::Top => top = top.max(rb),
+            BarEdge::Bottom => bottom = bottom.min(rt),
+            BarEdge::Left => left = left.max(rr),
+            BarEdge::Right => right = right.min(rl),
+        }
+    }
+    let axis = |lo: i64, hi: i64, wlo: i32, wlen: i32, min: i64| {
+        if hi - lo >= min.min(e(wlen)) && hi > lo {
+            (lo, hi - lo)
+        } else {
+            (e(wlo), e(wlen))
+        }
+    };
+    let (x, w) = axis(left, right, work.loc.x, work.size.w, 320);
+    let (y, h) = axis(top, bottom, work.loc.y, work.size.h, 200);
+    let narrow = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    Rectangle::new((narrow(x), narrow(y)).into(), (narrow(w), narrow(h)).into())
 }
 
 /// What a non-client pointer press should start. A closed funnel: grabs never call
 /// `space.map_element` directly for tiled windows. (graft: Design 3 discipline)
 pub enum PointerAction {
-    /// Floating drag / tear-out.
-    Move { window: Window },
-    /// Floating edge resize.
-    ResizeWindow { window: Window, edges: ResizeEdge },
     /// Tiling split-ratio drag: the [`Gutter`] (split + boundary + span) the press
     /// landed on, enough for a grab to resize it without re-querying the layout.
     ResizeGutter { gutter: Gutter },
@@ -140,14 +364,13 @@ pub enum PointerAction {
     None,
 }
 
-/// Which side/quadrant of a tile a drag is over. (graft: Design 2 5-zone model)
+/// Which side of a tile a drag is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
     Top,
     Bottom,
-    Center,
 }
 
 /// Resolved drop intent for a live drag. (graft: Design 2)
@@ -157,23 +380,12 @@ pub enum DropZone {
     SplitLeaf { leaf: NodeId, side: Side },
     /// Center of a leaf: swap the two windows.
     Swap { leaf: NodeId },
-    /// Drag-out / floating drop.
-    Float,
     /// First tiled window into an empty tree.
     IntoEmpty,
     /// Smeary: a new lane at `index` (before the lane now at that index).
     NewLane { index: usize },
     /// Smeary: into lane `lane`, before its window at `index`.
     InLane { lane: usize, index: usize },
-}
-
-/// Where the layout wants a window to be this frame. The integration layer turns
-/// this into `space.map_element(loc)` + (for tiled) `with_pending_state(size)`.
-#[derive(Clone, Copy, Debug)]
-pub struct Placed {
-    pub id: WinId,
-    pub geo: Rectangle<i32, Logical>,
-    pub z: i32,
 }
 
 /// Chrome the layout wants drawn + hit-tested this frame (gutters, drop pill).
@@ -273,9 +485,116 @@ where
         if !outputs.contains(&name) {
             continue;
         }
-        per_output.entry(name).or_default().push((id, geo, placement));
+        per_output
+            .entry(name)
+            .or_default()
+            .push((id, geo, placement));
     }
     per_output
+}
+
+/// Re-decide the snapshot items that came from a layout which floats EVERY window.
+///
+/// `items` pairs each snapshot item with whether its source was such a layout
+/// (Floating, Rio). Those marks say nothing about the window: `Floating::snapshot`
+/// marks every window floating, and `arrange_all` stamps the mark on every window no
+/// tiled tree tracks. A Mixed or Smeary layout honours the mark, so rebuilding one
+/// from it floated every window, which is how switching tiling off and on again left
+/// nothing tiled (report). Each such item now floats only if `floats(id)` says so
+/// (see [`rule_floats`]); the rest come back as tiles. Items from a tiling source keep
+/// their marks, which are real decisions.
+///
+/// Every re-tiled item gets a node id of its own that no kept item uses: Smeary groups
+/// tiles into lanes by node id, so each re-tiled window gets a lane of its own, and
+/// Mixed and Tiled ignore the ids. Pure.
+pub fn redecide_snapshot(
+    items: Vec<(SnapshotItem, bool)>,
+    floats: impl Fn(WinId) -> bool,
+) -> Vec<SnapshotItem> {
+    let used: std::collections::HashSet<NodeId> = items
+        .iter()
+        .filter(|(_, from_floating)| !from_floating)
+        .filter_map(|((_, _, p), _)| match p {
+            Placement::Tiled(node) => Some(*node),
+            Placement::Floating => None,
+        })
+        .collect();
+    let mut next: NodeId = used.iter().copied().max().map_or(0, |m| m.wrapping_add(1));
+    items
+        .into_iter()
+        .map(|((id, geo, placement), from_floating)| {
+            if !from_floating {
+                return (id, geo, placement);
+            }
+            if floats(id) {
+                return (id, geo, Placement::Floating);
+            }
+            // Wraps only past u64::MAX node ids; the skip keeps it collision-free anyway.
+            while used.contains(&next) {
+                next = next.wrapping_add(1);
+            }
+            let node = next;
+            next = next.wrapping_add(1);
+            (id, geo, Placement::Tiled(node))
+        })
+        .collect()
+}
+
+/// Whether a window's placement mark is a decision a rebuild should keep, for a window
+/// moved into another workspace: `tracked` says a layout where it was tracks it. A
+/// tile mark always is one, since only tiling layouts set it, including the mark a
+/// window keeps while parked in its fullscreen or maximise home, which tracks
+/// nothing. A floating mark from a layout that floats every window is not. Pure.
+pub fn mark_is_decision(placement: Placement, tracked: bool) -> bool {
+    tracked || matches!(placement, Placement::Tiled(_))
+}
+
+/// Whether a window moved into another workspace keeps its placement mark as a
+/// decision. `recorded` is the answer saved when it left for its fullscreen or
+/// maximise home (the return leg); otherwise [`mark_is_decision`] decides from the
+/// mark and whether a layout where it was tracks it. Pure.
+pub fn move_keeps_mark(recorded: Option<bool>, placement: Placement, tracked: bool) -> bool {
+    recorded.unwrap_or_else(|| mark_is_decision(placement, tracked))
+}
+
+/// The placement marks the windows in `items` get from a layout of `kind` built from
+/// them: what that layout does with each one. Floating and Rio float every window;
+/// Mixed and Smeary follow the items; the other kinds tile every window, and an item
+/// marked floating gets a node id of its own (see [`redecide_snapshot`]). Used for
+/// windows rebuilt while their workspace is inactive, which no arrange re-marks until
+/// it is activated. Pure.
+pub fn marks_under(kind: LayoutKind, items: &[SnapshotItem]) -> Vec<SnapshotItem> {
+    if kind.floats_everything() {
+        return items
+            .iter()
+            .map(|(id, geo, _)| (*id, *geo, Placement::Floating))
+            .collect();
+    }
+    if matches!(kind, LayoutKind::Mixed(_) | LayoutKind::Smeary(_)) {
+        return items.to_vec();
+    }
+    redecide_snapshot(
+        items
+            .iter()
+            .map(|item| (*item, matches!(item.2, Placement::Floating)))
+            .collect(),
+        |_| false,
+    )
+}
+
+/// Whether window `id` floats, asked of the layout that TRACKS it; `None` when no
+/// layout does. A window's own layout is the authority: the screen under its centre
+/// can be a different one mid-hand-over (a float dropped on another screen), and its
+/// layout, not tracking the window, answered "tiled", so the next drag started a tile
+/// drag that snapped the window back. Pure.
+pub fn tracked_floats<'a>(
+    layouts: impl IntoIterator<Item = &'a dyn Layout>,
+    id: WinId,
+) -> Option<bool> {
+    layouts
+        .into_iter()
+        .find(|l| l.tracks(id))
+        .map(|l| l.floats(id))
 }
 
 /// Placement strategy for one workspace. Object-safe, so it lives behind a
@@ -286,6 +605,7 @@ pub const GUTTER_HOVER_SLOP: i32 = 6;
 
 pub trait Layout {
     /// Stable human-readable mode name (`"floating"`, `"tiled"`, …).
+    #[cfg(test)]
     fn name(&self) -> &'static str;
 
     /// A new toplevel appeared: decide its slot, record it, map it onto `space`.
@@ -324,12 +644,6 @@ pub trait Layout {
     /// changed vs the configure cache (graft: Design 3 diff). Tiled =
     /// engine-authoritative; floating = no-op.
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea);
-
-    /// Gutter hit-rects derived from the last `arrange` (for `ResizeGutter` and the
-    /// cursor shape). Empty for layouts without gutters.
-    fn gutters(&self) -> &[Gutter] {
-        &[]
-    }
 
     /// Stack tab strips from the last `arrange` (drawn as chrome). Empty for layouts
     /// without stacks.
@@ -425,12 +739,29 @@ pub trait Layout {
 
     /// One-shot: if `window` is a freshly-floated dialog still awaiting its centre,
     /// centre it over its parent now that it has settled its natural size, and return
-    /// `true`. Cleared afterwards, so the dialog is then freely movable. Default: no-op.
+    /// `true`. Cleared afterwards, so the dialog is then freely movable. Chill also
+    /// places a new window here, and returns `true` when that placement mapped
+    /// anything, even if only the other windows moved. The caller redraws and
+    /// hit-tests the pointer on `true`. Default: no-op.
     fn settle_recenter(
         &mut self,
         _space: &mut Space<Window>,
         _area: LayoutArea,
         _window: &Window,
+    ) -> bool {
+        false
+    }
+
+    /// A user move or resize of `window` just ended, as `why` says: make room
+    /// around it. Returns whether any window moved. Chill fits the window back
+    /// into its group and centres the group again; every other layout leaves the
+    /// windows alone.
+    fn make_room(
+        &mut self,
+        _space: &mut Space<Window>,
+        _area: LayoutArea,
+        _window: &Window,
+        _why: Settled,
     ) -> bool {
         false
     }
@@ -468,6 +799,30 @@ pub trait Layout {
         false
     }
 
+    /// Whether `win` opened on this screen and waits for its first placement
+    /// there, so its first sized commit must come here even when its centre lies
+    /// on another screen. Defaults to false.
+    fn awaits_placement(&self, _win: WinId) -> bool {
+        false
+    }
+
+    /// `win` was moved into this workspace while it was not shown, and is
+    /// stashed at the place it had on its old workspace. A layout that places
+    /// windows on arrival (Chill) does so on the first arrange that finds it
+    /// mapped. Defaults to nothing.
+    fn note_incoming(&mut self, _win: WinId) {}
+
+    /// `win` was dragged onto another screen, whose layout now has it: stop
+    /// counting it as this screen's. Chill closes the gap it left; this
+    /// defaults to nothing.
+    fn release(&mut self, _win: WinId) {}
+
+    /// The windows [`Self::note_incoming`] named that are not placed yet, so a
+    /// rebuild of the layout can name them again.
+    fn incoming(&self) -> Vec<WinId> {
+        Vec::new()
+    }
+
     /// `new` takes `old`'s place: its tile, its stack slot, or its floating rect.
     /// The caller has already made every layout forget `new`, and closes `old`
     /// afterwards. Returns false when `old` is not this layout's to give away.
@@ -499,7 +854,6 @@ pub trait Layout {
     fn scroll(&mut self, _delta: f64) -> bool {
         false
     }
-
 
     fn is_user_decided(&self, _id: WinId) -> bool {
         false
@@ -538,6 +892,13 @@ pub struct Workspace {
     /// A workspace created solely to host one macOS-style fullscreen window.
     /// Collapsed when the window unfullscreens or dies (whatever the policy).
     pub fullscreen_home: bool,
+    /// The workspace was created as a fullscreen or maximise home. Unlike
+    /// `fullscreen_home` this stays set when dragging the maximised window turns the
+    /// home into an ordinary workspace: that workspace is still Floating only because
+    /// it was a home, so the side screens keep their kind on it (see
+    /// [`screen_kind`]). Cleared once the user gives that workspace a mode
+    /// (`TheCore::set_workspace_layout_by_user`).
+    pub opened_as_home: bool,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
     /// boxed layout.
@@ -553,6 +914,7 @@ impl Workspace {
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
+            opened_as_home: false,
             kind: LayoutKind::Floating,
         }
     }
@@ -567,12 +929,14 @@ impl Workspace {
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
+            opened_as_home: false,
             kind,
         }
     }
 
     /// A fresh Mixed workspace (the end-goal default): new windows tile, dialogs and
     /// fixed-size apps auto-float, and any window can be toggled with Super+F.
+    #[cfg(test)]
     pub fn new_mixed() -> Self {
         Self {
             layouts: BTreeMap::new(),
@@ -580,6 +944,7 @@ impl Workspace {
             stashed: Vec::new(),
             stable_id: next_workspace_id(),
             fullscreen_home: false,
+            opened_as_home: false,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
@@ -590,10 +955,7 @@ impl Workspace {
     /// known. Every caller passes the real rect to `arrange` immediately after, and
     /// `build` only uses the area to seed geometry it then recomputes.
     fn seed_area() -> LayoutArea {
-        LayoutArea {
-            rect: smithay::utils::Rectangle::from_size((800, 600).into()),
-            scroll: (0.0, 0.0).into(),
-        }
+        LayoutArea::new(smithay::utils::Rectangle::from_size((800, 600).into()))
     }
 
     /// This workspace's layout for `output`, created on demand in the workspace's
@@ -609,7 +971,11 @@ impl Workspace {
     pub fn layout_mut_with(&mut self, output: &str, kind: LayoutKind) -> &mut Box<dyn Layout> {
         self.kinds.entry(output.to_string()).or_insert(kind);
         self.layouts.entry(output.to_string()).or_insert_with(|| {
-            build(kind, LayoutSnapshot { items: Vec::new() }, Self::seed_area())
+            build(
+                kind,
+                LayoutSnapshot { items: Vec::new() },
+                Self::seed_area(),
+            )
         })
     }
 
@@ -658,6 +1024,84 @@ pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new
 }
 
 #[cfg(test)]
+mod restack_tests {
+    use super::{plan_restack, Restack, RESTACK_CAP};
+
+    /// What `Space::raise_element` and `map_element` do to the stack: move the
+    /// window to the top.
+    fn raise(stack: &mut Vec<u32>, id: u32) {
+        stack.retain(|x| *x != id);
+        stack.push(id);
+    }
+
+    /// Re-map `remapped` (to the top, in order), plan the restore, apply it, and
+    /// return the stack after it with the windows the restore raised.
+    fn remap_and_restore(
+        want: &[u32],
+        remapped: &[u32],
+        cap: usize,
+    ) -> (Vec<u32>, Vec<u32>, Restack) {
+        let mut stack = want.to_vec();
+        for id in remapped {
+            raise(&mut stack, *id);
+        }
+        let plan = plan_restack(&stack, want, cap);
+        let mut raised = Vec::new();
+        if let Restack::From(lo) = plan {
+            for id in &want[lo..] {
+                raise(&mut stack, *id);
+                raised.push(*id);
+            }
+        }
+        (stack, raised, plan)
+    }
+
+    #[test]
+    fn restore_raises_only_the_displaced_windows() {
+        // 1..=10 bottom to top; the fullscreen window is 7, tile 5 is re-mapped.
+        let want: Vec<u32> = (1..=10).collect();
+        let (stack, raised, _) = remap_and_restore(&want, &[5], RESTACK_CAP);
+        assert_eq!(stack, want, "the order from before comes back");
+        assert_eq!(
+            raised,
+            vec![5, 6, 7, 8, 9, 10],
+            "nothing below the lowest re-mapped window moves"
+        );
+        // Two re-mapped tiles: the lower one decides where the restore starts.
+        let (stack, raised, _) = remap_and_restore(&want, &[8, 3], RESTACK_CAP);
+        assert_eq!(stack, want);
+        assert_eq!(raised.first(), Some(&3));
+        assert_eq!(raised.len(), 8);
+    }
+
+    #[test]
+    fn restore_does_nothing_when_the_top_window_was_re_mapped() {
+        let want: Vec<u32> = (1..=6).collect();
+        let (stack, raised, plan) = remap_and_restore(&want, &[6], RESTACK_CAP);
+        assert_eq!(plan, Restack::Nothing);
+        assert!(raised.is_empty());
+        assert_eq!(stack, want);
+        assert_eq!(plan_restack::<u32>(&[], &[], RESTACK_CAP), Restack::Nothing);
+    }
+
+    #[test]
+    fn restore_over_the_cap_falls_back() {
+        // Thousands of windows over a re-mapped tile near the bottom: the full
+        // restore would raise them all, so the plan says to use the bounded rule.
+        let want: Vec<u32> = (1..=5000).collect();
+        let (_, raised, plan) = remap_and_restore(&want, &[2], RESTACK_CAP);
+        assert_eq!(plan, Restack::OverCap);
+        assert!(raised.is_empty());
+        // Right at the cap the full restore still runs.
+        let (stack, raised, plan) =
+            remap_and_restore(&want, &[5000 - RESTACK_CAP as u32 + 1], RESTACK_CAP);
+        assert_eq!(plan, Restack::From(5000 - RESTACK_CAP));
+        assert_eq!(raised.len(), RESTACK_CAP);
+        assert_eq!(stack, want);
+    }
+}
+
+#[cfg(test)]
 mod workspace_layout_tests {
     use super::*;
 
@@ -670,11 +1114,31 @@ mod workspace_layout_tests {
             ("DP-3".to_string(), LayoutKind::Tiled),
         ];
         let ws = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
-        assert_eq!(mode_for_output(ws, true, "DP-1", &modes), ws, "the main screen");
-        assert_eq!(mode_for_output(ws, true, "DP-3", &modes), ws, "the main screen, even if named");
-        assert_eq!(mode_for_output(ws, false, "DP-2", &modes), LayoutKind::Floating, "secondary");
-        assert_eq!(mode_for_output(ws, false, "DP-3", &modes), LayoutKind::Tiled, "its own entry");
-        assert_eq!(mode_for_output(ws, false, "DP-2", &[]), ws, "no entries: the workspace's kind");
+        assert_eq!(
+            mode_for_output(ws, true, "DP-1", &modes),
+            ws,
+            "the main screen"
+        );
+        assert_eq!(
+            mode_for_output(ws, true, "DP-3", &modes),
+            ws,
+            "the main screen, even if named"
+        );
+        assert_eq!(
+            mode_for_output(ws, false, "DP-2", &modes),
+            LayoutKind::Floating,
+            "secondary"
+        );
+        assert_eq!(
+            mode_for_output(ws, false, "DP-3", &modes),
+            LayoutKind::Tiled,
+            "its own entry"
+        );
+        assert_eq!(
+            mode_for_output(ws, false, "DP-2", &[]),
+            ws,
+            "no entries: the workspace's kind"
+        );
     }
 
     /// A screen's layout remembers the kind it was built in.
@@ -683,8 +1147,20 @@ mod workspace_layout_tests {
         let mut ws = Workspace::new_mixed();
         ws.layout_mut_with("DP-2", LayoutKind::Floating);
         assert_eq!(ws.kinds.get("DP-2"), Some(&LayoutKind::Floating));
-        assert_eq!(ws.layout_mut("DP-2").name(), "floating", "an existing layout keeps its kind");
-        ws.install_layout("DP-2", LayoutKind::Tiled, build(LayoutKind::Tiled, LayoutSnapshot { items: Vec::new() }, Workspace::seed_area()));
+        assert_eq!(
+            ws.layout_mut("DP-2").name(),
+            "floating",
+            "an existing layout keeps its kind"
+        );
+        ws.install_layout(
+            "DP-2",
+            LayoutKind::Tiled,
+            build(
+                LayoutKind::Tiled,
+                LayoutSnapshot { items: Vec::new() },
+                Workspace::seed_area(),
+            ),
+        );
         assert_eq!(ws.kinds.get("DP-2"), Some(&LayoutKind::Tiled));
         ws.clear_layouts();
         assert!(ws.kinds.is_empty() && ws.layouts.is_empty());
@@ -699,7 +1175,10 @@ mod workspace_layout_tests {
         assert_eq!(ws.layout_mut("DP-1").name(), "mixed");
         assert_eq!(ws.layout_mut("DP-3").name(), "mixed");
         assert_eq!(ws.layouts.len(), 2, "one layout per output");
-        assert!(ws.layout("DP-2").is_none(), "untouched output has no layout");
+        assert!(
+            ws.layout("DP-2").is_none(),
+            "untouched output has no layout"
+        );
     }
 
     /// A monitor that is unplugged must not leak its layout (and the per-window state
@@ -710,11 +1189,15 @@ mod workspace_layout_tests {
         ws.layout_mut("DP-1");
         ws.layout_mut("DP-2");
         ws.layout_mut("DP-3");
-        let live: std::collections::HashSet<String> =
-            ["DP-1".to_string(), "DP-3".to_string()].into_iter().collect();
+        let live: std::collections::HashSet<String> = ["DP-1".to_string(), "DP-3".to_string()]
+            .into_iter()
+            .collect();
         ws.retain_outputs(&live);
         assert_eq!(ws.layouts.len(), 2);
-        assert!(ws.layout("DP-2").is_none(), "unplugged monitor's layout was kept");
+        assert!(
+            ws.layout("DP-2").is_none(),
+            "unplugged monitor's layout was kept"
+        );
         assert!(ws.layout("DP-1").is_some());
     }
 
@@ -725,7 +1208,11 @@ mod workspace_layout_tests {
         let mut ws = Workspace::new_floating();
         assert_eq!(ws.layout_mut("DP-1").name(), "floating");
         ws.kind = LayoutKind::Tiled;
-        assert_eq!(ws.layout_mut("DP-9").name(), "tiled", "new screen uses the new mode");
+        assert_eq!(
+            ws.layout_mut("DP-9").name(),
+            "tiled",
+            "new screen uses the new mode"
+        );
     }
 }
 
@@ -759,6 +1246,9 @@ pub enum LayoutKind {
     /// Plan 9 rio: floating placement plus the Super + right-button menu that
     /// sweeps new windows into place (see [`crate::rio`]).
     Rio,
+    /// Windows that keep their size, kept centred on the screen as a group
+    /// (see [`chill`]).
+    Chill,
 }
 
 impl LayoutKind {
@@ -782,7 +1272,14 @@ impl LayoutKind {
             Self::Smeary(smeary::Axis::Horizontal) => "smeary",
             Self::Smeary(smeary::Axis::Vertical) => "smeary-vertical",
             Self::Rio => "rio",
+            Self::Chill => "chill",
         }
+    }
+
+    /// Whether this kind builds a layout that floats every window and keeps no
+    /// per-window decisions (`build` makes a `floating::Floating` for both).
+    pub fn floats_everything(&self) -> bool {
+        matches!(self, Self::Floating | Self::Rio)
     }
 
     pub fn from_mode(mode: &str) -> Option<Self> {
@@ -798,6 +1295,7 @@ impl LayoutKind {
             "smeary" | "smeary-horizontal" => Some(Self::Smeary(smeary::Axis::Horizontal)),
             "smeary-vertical" => Some(Self::Smeary(smeary::Axis::Vertical)),
             "rio" => Some(Self::Rio),
+            "chill" => Some(Self::Chill),
             _ => None,
         }
     }
@@ -825,6 +1323,31 @@ pub fn mode_for_output(
     ws_kind
 }
 
+/// [`mode_for_output`], plus the rule for a fullscreen or maximise home.
+///
+/// A home is a workspace of its own for one window, and under
+/// `layout.workspacesOnlyOnPrimary` the side screens' layouts travel with the active
+/// workspace. A home is always built Floating, so the side screens used to be rebuilt
+/// as Floating each time a home opened and back when it closed, with every window
+/// floating (report). `in_home` is true while the workspace was opened as such a
+/// home (also after a drag made it an ordinary workspace) and that setting is on: a
+/// side screen then keeps `held()`, the kind its layout already has, unless
+/// `layout.outputs` names a kind for it. Pure.
+pub fn screen_kind(
+    ws_kind: LayoutKind,
+    is_primary: bool,
+    output: &str,
+    modes: &[(String, LayoutKind)],
+    in_home: bool,
+    held: impl FnOnce() -> LayoutKind,
+) -> LayoutKind {
+    let named = modes.iter().any(|(n, _)| n == output || n == "secondary");
+    if in_home && !is_primary && !named {
+        return held();
+    }
+    mode_for_output(ws_kind, is_primary, output, modes)
+}
+
 /// Build a boxed layout of `kind`, re-absorbing the windows described by `snap`
 /// into `area`. Floating and Tiled are implemented; Mixed/Rows fall back to
 /// Floating so a mis-set kind degrades to today's behaviour rather than
@@ -837,13 +1360,20 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     if let LayoutKind::Smeary(axis) = kind {
         return Box::new(smeary::Smeary::from_snapshot(&snap, axis));
     }
+    if kind == LayoutKind::Chill {
+        return Box::new(chill::Chill::default());
+    }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
         LayoutKind::Rows => Some(S::Rows),
         LayoutKind::Monocle => Some(S::Monocle),
         LayoutKind::Spiral => Some(S::Spiral),
         LayoutKind::Dwindle => Some(S::Dwindle),
-        LayoutKind::Floating | LayoutKind::Mixed(_) | LayoutKind::Rio | LayoutKind::Smeary(_) => None,
+        LayoutKind::Floating
+        | LayoutKind::Mixed(_)
+        | LayoutKind::Rio
+        | LayoutKind::Chill
+        | LayoutKind::Smeary(_) => None,
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
@@ -872,8 +1402,8 @@ impl WinIdAllocator {
 }
 
 /// Initialise the per-window [`WindowState`] on `window`'s toplevel surface if it
-/// has none yet, then return a copy. Mirrors `ResizeSurfaceState::with`.
-pub fn init_window_state(window: &Window, id: WinId, floating_geo: Rectangle<i32, Logical>) {
+/// has none yet. Mirrors `ResizeSurfaceState::with`.
+pub fn init_window_state(window: &Window, id: WinId) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
@@ -882,8 +1412,9 @@ pub fn init_window_state(window: &Window, id: WinId, floating_geo: Rectangle<i32
             RefCell::new(WindowState {
                 id,
                 placement: Placement::Floating,
-                floating_geo,
                 force_float: false,
+                user_float: None,
+                home_placement: None,
             })
         });
     });
@@ -914,32 +1445,136 @@ pub fn set_force_float(window: &Window, force: bool) {
     });
 }
 
-/// Pre-fullscreen placement memory (macOS-style fullscreen return leg): the
-/// window's location+size before `fullscreen_request`, cleared on the way
-/// back. Same `with_states`/`RefCell` userdata mechanism as [`WindowState`].
-struct PreFullscreen(RefCell<Option<Rectangle<i32, Logical>>>);
-
-pub fn set_prefullscreen_geometry(window: &Window, geo: Option<Rectangle<i32, Logical>>) {
+/// Record the user's own float/tile choice for a window (see
+/// [`WindowState::user_float`]). No-op if no [`WindowState`] has been minted yet.
+pub fn set_user_float(window: &Window, choice: Option<bool>) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
     with_states(toplevel.wl_surface(), |states| {
-        states
-            .data_map
-            .insert_if_missing(|| PreFullscreen(RefCell::new(None)));
-        if let Some(cell) = states.data_map.get::<PreFullscreen>() {
-            *cell.0.borrow_mut() = geo;
+        if let Some(cell) = states.data_map.get::<RefCell<WindowState>>() {
+            cell.borrow_mut().user_float = choice;
         }
     });
 }
 
-pub fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+/// Remember the placement a window leaves for its fullscreen or maximise home with
+/// (see [`WindowState::home_placement`]). No-op if no [`WindowState`] exists yet.
+pub fn set_home_placement(window: &Window, placement: Option<(Placement, bool)>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        if let Some(cell) = states.data_map.get::<RefCell<WindowState>>() {
+            cell.borrow_mut().home_placement = placement;
+        }
+    });
+}
+
+/// Take the placement remembered by [`set_home_placement`], clearing it.
+pub fn take_home_placement(window: &Window) -> Option<(Placement, bool)> {
     let toplevel = window.toplevel()?;
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
-            .get::<PreFullscreen>()
-            .and_then(|cell| *cell.0.borrow())
+            .get::<RefCell<WindowState>>()
+            .and_then(|cell| cell.borrow_mut().home_placement.take())
+    })
+}
+
+/// Which of the screens rebuilt together gets each window their snapshots list.
+///
+/// `screens` holds each rebuilt screen's name, geometry and snapshot. A window goes to
+/// the screen whose OLD layout tracks it (`tracks`), else to the screen its listed
+/// rectangle's centre lies on; a window a layout outside the rebuild tracks
+/// (`held_elsewhere`) goes to none, since it stays with that layout. Snapshots measure
+/// a window differently (a Smeary tile by its intended rectangle, a floating layout by
+/// the committed geometry), so deciding per screen put one window into two rebuilt
+/// layouts, or into none. Pure.
+pub fn assign_owners(
+    screens: &[(String, Rectangle<i32, Logical>, Vec<SnapshotItem>)],
+    tracks: impl Fn(&str, WinId) -> bool,
+    held_elsewhere: impl Fn(WinId) -> bool,
+) -> std::collections::HashMap<WinId, String> {
+    let mut owner = std::collections::HashMap::new();
+    for (name, _, items) in screens {
+        for (id, _, _) in items {
+            if !owner.contains_key(id) && tracks(name, *id) {
+                owner.insert(*id, name.clone());
+            }
+        }
+    }
+    for (name, geo, items) in screens {
+        for (id, r, _) in items {
+            if !owner.contains_key(id)
+                && geo.contains((r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2))
+            {
+                owner.insert(*id, name.clone());
+            }
+        }
+    }
+    owner.retain(|id, _| !held_elsewhere(*id));
+    owner
+}
+
+/// Whether a window with no placement decision of its own should float: the user's
+/// Super+F choice when there is one, else `should_float` (a dialog, a fixed-size
+/// window, or an app pinned to always float). Pure.
+pub fn rule_floats(user_float: Option<bool>, should_float: impl FnOnce() -> bool) -> bool {
+    match user_float {
+        Some(choice) => choice,
+        None => should_float(),
+    }
+}
+
+/// [`rule_floats`] for a live window. Asks `Mixed::should_float` only when the user
+/// never chose, since that check reads the client's cached state and logs.
+pub fn window_rule_floats(window: &Window) -> bool {
+    rule_floats(window_state(window).and_then(|s| s.user_float), || {
+        mixed::Mixed::should_float(window)
+    })
+}
+
+/// Whether a window whose placement a rebuild decides again floats (the `floats`
+/// argument of [`redecide_snapshot`]). A window parked in its fullscreen or maximise
+/// home floats there until it returns, as it did before rebuilds decided again: a
+/// mode key pressed on a live home must not pull it into a tiled tree. An
+/// unknown window floats. Otherwise [`window_rule_floats`].
+pub fn undecided_floats(parked: bool, window: Option<&Window>) -> bool {
+    parked || window.is_none_or(window_rule_floats)
+}
+
+/// Placement restored when the window leaves either fullscreen mode.
+pub(crate) struct PreFullscreen {
+    pub rect: Rectangle<i32, Logical>,
+    pub snap: Option<crate::snap::SnapRecord>,
+}
+
+type FullscreenCell = RefCell<Option<PreFullscreen>>;
+
+pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    let snap = crate::snap::record(window).filter(|r| r.placed.loc == loc);
+    let rect = Rectangle::new(loc, window.geometry().size);
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| FullscreenCell::new(None));
+        if let Some(cell) = states.data_map.get::<FullscreenCell>() {
+            // Repeated requests and a handover from compositor fullscreen
+            // keep the original placement.
+            cell.borrow_mut()
+                .get_or_insert(PreFullscreen { rect, snap });
+        }
+    });
+}
+
+pub(crate) fn take_prefullscreen(window: &Window) -> Option<PreFullscreen> {
+    let toplevel = window.toplevel()?;
+    with_states(toplevel.wl_surface(), |states| {
+        states.data_map.get::<FullscreenCell>()?.take()
     })
 }
 
@@ -981,7 +1616,7 @@ pub fn window_is_opaque(window: &Window) -> bool {
         return false;
     }
     // The geometry is the client's: computed wide, and a probe that does not fit
-    // an i32 is a geometry no real window has, so "not opaque" (review).
+    // an i32 is a geometry no real window has, so "not opaque".
     let (x, y, w, h) = (
         i64::from(geo.loc.x),
         i64::from(geo.loc.y),
@@ -1052,11 +1687,23 @@ pub fn set_premaximize_geometry(window: &Window, geo: Option<Rectangle<i32, Logi
 /// old screen, and screens differ. On this desk a terminal tiled to half of a 2560-wide
 /// monitor (1276px) landed on a 1080-wide portrait one and stayed 1276px: wider than
 /// the screen it was sitting on.
-pub fn fit_within(
-    size: Size<i32, Logical>,
-    area: Size<i32, Logical>,
-) -> Size<i32, Logical> {
+pub fn fit_within(size: Size<i32, Logical>, area: Size<i32, Logical>) -> Size<i32, Logical> {
     Size::from((size.w.min(area.w), size.h.min(area.h)))
+}
+
+/// `loc` moved the shortest way so that a window of `size` at it lies inside `area`
+/// (aligned to the area's origin on an axis where it does not fit). Pure.
+pub fn clamp_into(
+    loc: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    let max_x = area.loc.x + (area.size.w - size.w).max(0);
+    let max_y = area.loc.y + (area.size.h - size.h).max(0);
+    Point::from((
+        loc.x.clamp(area.loc.x, max_x),
+        loc.y.clamp(area.loc.y, max_y),
+    ))
 }
 
 pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
@@ -1071,8 +1718,15 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.
 pub fn window_state(window: &Window) -> Option<WindowState> {
-    let toplevel = window.toplevel()?;
-    with_states(toplevel.wl_surface(), |states| {
+    surface_state(window.toplevel()?.wl_surface())
+}
+
+/// [`window_state`] by the window's surface. It also answers once the surface is
+/// destroyed.
+pub fn surface_state(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> Option<WindowState> {
+    with_states(surface, |states| {
         states
             .data_map
             .get::<RefCell<WindowState>>()
@@ -1113,7 +1767,10 @@ mod partition_tests {
         let half_of_dp3 = Size::<i32, Logical>::from((1276, 1404));
         let fitted = fit_within(half_of_dp3, portrait);
         assert_eq!(fitted.w, 1080, "must not be wider than the screen it is on");
-        assert_eq!(fitted.h, 1404, "it already fits vertically; leave that alone");
+        assert_eq!(
+            fitted.h, 1404,
+            "it already fits vertically; leave that alone"
+        );
     }
 
     #[test]
@@ -1198,5 +1855,389 @@ mod partition_tests {
         let items = vec![item(5, 100, 900, 400, 300)];
         let per = partition_by_output(items, &["DP-3".to_string()], |c| owner_of(c.x, c.y));
         assert!(per.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod redecide_tests {
+    use super::*;
+
+    fn r() -> Rectangle<i32, Logical> {
+        Rectangle::new((0, 0).into(), (100, 100).into())
+    }
+
+    /// The user's own Super+F choice wins; without one, `should_float` decides.
+    #[test]
+    fn the_user_choice_wins_over_the_window_rule() {
+        assert!(
+            rule_floats(Some(true), || false),
+            "floated by hand, tiles by rule"
+        );
+        assert!(rule_floats(Some(true), || true));
+        assert!(
+            !rule_floats(Some(false), || true),
+            "tiled by hand, a dialog by rule"
+        );
+        assert!(!rule_floats(Some(false), || false));
+        assert!(rule_floats(None, || true), "never chosen: a dialog floats");
+        assert!(
+            !rule_floats(None, || false),
+            "never chosen: a normal window tiles"
+        );
+    }
+
+    /// Re-tiled items get node ids of their own, distinct from each other and from
+    /// every node id a kept tile carries; floats and kept items are left alone.
+    #[test]
+    fn retiled_items_get_fresh_distinct_node_ids() {
+        let items = vec![
+            ((1, r(), Placement::Tiled(4)), false),
+            ((2, r(), Placement::Floating), false),
+            ((3, r(), Placement::Floating), true),
+            ((4, r(), Placement::Floating), true),
+            ((5, r(), Placement::Floating), true),
+            ((6, r(), Placement::Tiled(5)), false),
+        ];
+        let out = redecide_snapshot(items, |id| id == 4);
+        assert_eq!(out[0].2, Placement::Tiled(4), "a kept tile keeps its node");
+        assert_eq!(out[1].2, Placement::Floating, "a kept float stays a float");
+        assert_eq!(out[3].2, Placement::Floating, "the rule floats window 4");
+        assert_eq!(out[5].2, Placement::Tiled(5));
+        let fresh: Vec<NodeId> = [&out[2], &out[4]]
+            .iter()
+            .map(|(_, _, p)| match p {
+                Placement::Tiled(n) => *n,
+                Placement::Floating => panic!("windows 3 and 5 tile again"),
+            })
+            .collect();
+        assert_ne!(fresh[0], fresh[1], "each re-tiled window gets its own node");
+        assert!(
+            fresh.iter().all(|n| *n != 4 && *n != 5),
+            "no collision with a real node"
+        );
+        assert_eq!(
+            out.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    /// Items from a tiling source keep their marks even when the rule disagrees.
+    #[test]
+    fn items_from_a_tiling_source_are_untouched() {
+        let items = vec![
+            ((1, r(), Placement::Floating), false),
+            ((2, r(), Placement::Tiled(0)), false),
+        ];
+        let out = redecide_snapshot(items, |id| id == 2);
+        assert_eq!(out[0].2, Placement::Floating);
+        assert_eq!(out[1].2, Placement::Tiled(0));
+    }
+
+    /// The reported case: Mixed rebuilt from a Floating layout's snapshot (every item
+    /// marked floating) floats exactly the windows the rule floats.
+    #[test]
+    fn mixed_from_a_floating_snapshot_floats_only_the_expected_windows() {
+        let items = (1..=4)
+            .map(|id| ((id, r(), Placement::Floating), true))
+            .collect();
+        // 2: floated with Super+F; 4: a dialog. 1 and 3 tile.
+        let out = redecide_snapshot(items, |id| id == 2 || id == 4);
+        let m =
+            mixed::Mixed::from_snapshot(&LayoutSnapshot { items: out }, tiled::TilingStrategy::Bsp);
+        assert!(!m.floats(1) && !m.floats(3), "plain windows tile again");
+        assert!(m.floats(2) && m.floats(4));
+        assert!((1..=4).all(|id| m.tracks(id)));
+    }
+
+    /// The layout that tracks a window answers for it, wherever its centre is; a
+    /// window nobody tracks gets no answer, so the caller falls back to the screen.
+    #[test]
+    fn the_owning_layout_answers_whether_a_window_floats() {
+        let floating: Box<dyn Layout> = Box::new(floating::Floating::default());
+        let mixed: Box<dyn Layout> = Box::new(mixed::Mixed::from_snapshot(
+            &LayoutSnapshot {
+                items: vec![(1, r(), Placement::Floating), (2, r(), Placement::Tiled(0))],
+            },
+            tiled::TilingStrategy::Bsp,
+        ));
+        let layouts = [floating, mixed];
+        let all = || layouts.iter().map(|l| l.as_ref());
+        assert_eq!(
+            tracked_floats(all(), 1),
+            Some(true),
+            "a float in the Mixed layout"
+        );
+        assert_eq!(
+            tracked_floats(all(), 2),
+            Some(false),
+            "a tile in the Mixed layout"
+        );
+        assert_eq!(tracked_floats(all(), 3), None, "tracked by nobody");
+    }
+
+    #[test]
+    fn floating_and_rio_float_everything() {
+        assert!(LayoutKind::Floating.floats_everything());
+        assert!(LayoutKind::Rio.floats_everything());
+        assert!(!LayoutKind::Tiled.floats_everything());
+        assert!(!LayoutKind::Mixed(tiled::TilingStrategy::Bsp).floats_everything());
+        assert!(!LayoutKind::Smeary(smeary::Axis::Horizontal).floats_everything());
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    /// A window back from its home (tracked by nothing there) keeps its tile mark; a
+    /// floating mark counts only when a layout tracked the window.
+    #[test]
+    fn a_tile_mark_is_a_decision_a_floating_layouts_mark_is_not() {
+        assert!(
+            mark_is_decision(Placement::Tiled(3), false),
+            "parked tile coming home"
+        );
+        assert!(mark_is_decision(Placement::Tiled(3), true));
+        assert!(mark_is_decision(Placement::Floating, true), "a Mixed float");
+        assert!(
+            !mark_is_decision(Placement::Floating, false),
+            "from a floating layout"
+        );
+    }
+
+    /// The return leg uses the answer recorded when the window left: a tile from a
+    /// Mixed workspace keeps its mark even if its home made it a float, and a floating
+    /// mark it had only because its workspace floated everything is decided again.
+    #[test]
+    fn the_return_leg_keeps_what_was_decided_when_the_window_left() {
+        let tile = Placement::Tiled(4);
+        assert!(
+            move_keeps_mark(Some(true), Placement::Floating, true),
+            "home made it a float"
+        );
+        assert!(move_keeps_mark(Some(true), tile, false));
+        assert!(
+            !move_keeps_mark(Some(false), Placement::Floating, false),
+            "left a floating workspace"
+        );
+        assert!(
+            !move_keeps_mark(Some(false), tile, false),
+            "the recorded answer wins"
+        );
+        // Without a record: the ordinary rule.
+        assert!(move_keeps_mark(None, tile, false));
+        assert!(!move_keeps_mark(None, Placement::Floating, false));
+        assert!(move_keeps_mark(None, Placement::Floating, true));
+    }
+
+    /// A window parked in its home floats in any rebuild until it returns; a window the
+    /// rebuild cannot find floats too (the same answer as before for both).
+    #[test]
+    fn parked_and_unknown_windows_float() {
+        assert!(undecided_floats(true, None), "parked");
+        assert!(undecided_floats(false, None), "unknown");
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn rect(x: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, 0).into(), (100, 100).into())
+    }
+    fn screen(x: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, 0).into(), (1000, 1000).into())
+    }
+
+    /// A Smeary screen S tracks window 1 (its intended tile on S) while its committed
+    /// geometry lies on the floating screen F: one owner, the tracking screen.
+    #[test]
+    fn the_tracking_screen_wins_over_another_screens_listing() {
+        let screens = vec![
+            (
+                "F".to_string(),
+                screen(1000),
+                vec![(1, rect(1400), Placement::Floating)],
+            ),
+            (
+                "S".to_string(),
+                screen(0),
+                vec![(1, rect(400), Placement::Tiled(0))],
+            ),
+        ];
+        let owners = assign_owners(&screens, |n, id| n == "S" && id == 1, |_| false);
+        assert_eq!(owners.get(&1).map(String::as_str), Some("S"));
+        assert_eq!(owners.len(), 1);
+    }
+
+    /// Screen B tracks window 1 while it sits on screen A, both rebuilt: it stays with
+    /// B instead of falling out of both.
+    #[test]
+    fn a_misfiled_window_is_not_lost_when_both_screens_rebuild() {
+        let screens = vec![
+            (
+                "A".to_string(),
+                screen(0),
+                vec![(1, rect(400), Placement::Floating)],
+            ),
+            (
+                "B".to_string(),
+                screen(1000),
+                vec![(1, rect(400), Placement::Tiled(2))],
+            ),
+        ];
+        let owners = assign_owners(&screens, |n, id| n == "B" && id == 1, |_| false);
+        assert_eq!(owners.get(&1).map(String::as_str), Some("B"));
+    }
+
+    /// Untracked windows go by centre; one held by a layout outside the rebuild, or
+    /// centred on no rebuilt screen, goes to none.
+    #[test]
+    fn untracked_windows_go_by_centre_and_held_ones_stay_out() {
+        let screens = vec![(
+            "F".to_string(),
+            screen(1000),
+            vec![
+                (1, rect(1400), Placement::Floating),
+                (2, rect(3000), Placement::Floating),
+                (3, rect(1500), Placement::Floating),
+            ],
+        )];
+        let owners = assign_owners(&screens, |_, _| false, |id| id == 3);
+        assert_eq!(owners.get(&1).map(String::as_str), Some("F"));
+        assert!(!owners.contains_key(&2), "centred on no rebuilt screen");
+        assert!(
+            !owners.contains_key(&3),
+            "held by a layout outside the rebuild"
+        );
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    /// The reported case: an 1800 px window dropped at x=1100 onto a 1000 px Floating
+    /// screen at x=1920 is capped to 1000 px and must end up inside that screen, so its
+    /// centre stays there once the client has shrunk.
+    #[test]
+    fn a_capped_float_is_pulled_inside_its_new_screen() {
+        let area = Rectangle::new((1920, 0).into(), (1000, 1000).into());
+        let size = fit_within((1800, 600).into(), area.size);
+        assert_eq!(size, Size::from((1000, 600)));
+        let at = clamp_into((1100, 50).into(), size, area);
+        assert_eq!(at, Point::from((1920, 50)));
+        let centre_x = at.x + size.w / 2;
+        assert!(
+            (1920..2920).contains(&centre_x),
+            "the centre stays on the new screen"
+        );
+    }
+
+    /// A window that already fits keeps the place it was dropped at.
+    #[test]
+    fn a_window_that_fits_stays_where_it_was_dropped() {
+        let area = Rectangle::new((1920, 0).into(), (1000, 1000).into());
+        let at = clamp_into((2100, 300).into(), (400, 300).into(), area);
+        assert_eq!(at, Point::from((2100, 300)));
+        let past_edge = clamp_into((2800, 900).into(), (400, 300).into(), area);
+        assert_eq!(
+            past_edge,
+            Point::from((2520, 700)),
+            "moved just inside the edges"
+        );
+    }
+}
+
+#[cfg(test)]
+mod marks_tests {
+    use super::*;
+
+    fn r() -> Rectangle<i32, Logical> {
+        Rectangle::new((0, 0).into(), (100, 100).into())
+    }
+
+    /// The marks written back for an inactive rebuild say what the new layout does.
+    #[test]
+    fn marks_follow_what_the_new_layout_does() {
+        let items = vec![
+            (1, r(), Placement::Tiled(7)),
+            (2, r(), Placement::Floating),
+            (3, r(), Placement::Floating),
+        ];
+        let floating = marks_under(LayoutKind::Floating, &items);
+        assert!(
+            floating.iter().all(|(_, _, p)| *p == Placement::Floating),
+            "Floating floats all"
+        );
+        let rio = marks_under(LayoutKind::Rio, &items);
+        assert!(
+            rio.iter().all(|(_, _, p)| *p == Placement::Floating),
+            "Rio floats all"
+        );
+        let mixed = marks_under(LayoutKind::Mixed(tiled::TilingStrategy::Bsp), &items);
+        assert_eq!(mixed, items, "Mixed follows the items");
+        let smeary = marks_under(LayoutKind::Smeary(smeary::Axis::Horizontal), &items);
+        assert_eq!(smeary, items, "Smeary follows the items");
+        // Pure tiling tiles every window; the floating items get fresh, distinct nodes.
+        let tiled = marks_under(LayoutKind::Tiled, &items);
+        assert_eq!(tiled[0].2, Placement::Tiled(7), "a tile keeps its node");
+        let nodes: Vec<NodeId> = tiled[1..]
+            .iter()
+            .map(|(_, _, p)| match p {
+                Placement::Tiled(n) => *n,
+                Placement::Floating => panic!("pure tiling tiles every window"),
+            })
+            .collect();
+        assert_ne!(nodes[0], nodes[1]);
+        assert!(nodes.iter().all(|n| *n != 7));
+    }
+}
+
+#[cfg(test)]
+mod home_kind_tests {
+    use super::*;
+
+    /// During a home, a side screen keeps the kind it has unless `layout.outputs`
+    /// names one for it; the main screen always takes the workspace's kind.
+    #[test]
+    fn a_home_keeps_the_side_screens_kind() {
+        let mixed = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
+        let home = LayoutKind::Floating;
+        let held = || mixed;
+        assert_eq!(
+            screen_kind(home, false, "DP-1", &[], true, held),
+            mixed,
+            "kept"
+        );
+        assert_eq!(
+            screen_kind(home, true, "DP-3", &[], true, held),
+            home,
+            "the main screen"
+        );
+        let own = vec![("DP-1".to_string(), LayoutKind::Tiled)];
+        assert_eq!(
+            screen_kind(home, false, "DP-1", &own, true, held),
+            LayoutKind::Tiled,
+            "own entry"
+        );
+        assert_eq!(
+            screen_kind(home, false, "DP-2", &own, true, held),
+            mixed,
+            "another screen's entry"
+        );
+        let secondary = vec![("secondary".to_string(), LayoutKind::Rows)];
+        assert_eq!(
+            screen_kind(home, false, "DP-2", &secondary, true, held),
+            LayoutKind::Rows
+        );
+        // Not a home, or workspacesOnlyOnPrimary off (the caller passes false): the
+        // workspace's kind, as before.
+        assert_eq!(screen_kind(home, false, "DP-1", &[], false, held), home);
+        assert_eq!(
+            screen_kind(mixed, false, "DP-1", &[], false, || home),
+            mixed
+        );
     }
 }

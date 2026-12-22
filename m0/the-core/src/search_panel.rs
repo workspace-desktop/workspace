@@ -62,6 +62,39 @@ pub enum PanelEvent {
 /// The selection card's raster key: size, dark, scale and accent.
 pub type SelKey = (i32, i32, bool, i32, crate::accent::Key);
 
+/// Rasters by what they were drawn for, the last used at the end. As many stay as
+/// there are screens: screens of different scales or sizes would draw each other's
+/// away in every frame.
+pub struct Rasters<K>(Vec<(K, MemoryRenderBuffer)>);
+
+impl<K> Default for Rasters<K> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: PartialEq> Rasters<K> {
+    pub fn get(
+        &mut self,
+        key: K,
+        screens: usize,
+        draw: impl FnOnce() -> MemoryRenderBuffer,
+    ) -> &MemoryRenderBuffer {
+        let kept = match self.0.iter().position(|(k, _)| *k == key) {
+            Some(at) => self.0.remove(at),
+            None => (key, draw()),
+        };
+        let extra = (self.0.len() + 1).saturating_sub(screens.max(1));
+        self.0.drain(..extra);
+        self.0.push(kept);
+        &self.0[self.0.len() - 1].1
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// The results list and what it needs between frames.
 #[derive(Default)]
 pub struct Panel {
@@ -76,8 +109,8 @@ pub struct Panel {
     /// Text rasters by text, size, colour and width. Dropped with each search session.
     pub rasters: HashMap<String, MemoryRenderBuffer>,
     /// The card behind the list and the selected row's card, by (w, h, dark, buffer scale).
-    pub card: Option<((i32, i32, bool, i32), MemoryRenderBuffer)>,
-    pub sel: Option<(SelKey, MemoryRenderBuffer)>,
+    pub card: Rasters<(i32, i32, bool, i32)>,
+    pub sel: Rasters<SelKey>,
 }
 
 impl Panel {
@@ -768,6 +801,29 @@ impl TheCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screens_do_not_draw_each_others_card_away() {
+        let mut cards = Rasters::default();
+        let mut drawn = Vec::new();
+        let mut frame = |key: i32, screens: usize| {
+            cards.get(key, screens, || {
+                drawn.push(key);
+                MemoryRenderBuffer::default()
+            });
+        };
+        for _ in 0..3 {
+            frame(1, 2);
+            frame(2, 2);
+        }
+        // Another result list: the oldest goes. Then one screen is unplugged.
+        frame(3, 2);
+        frame(2, 1);
+        frame(2, 1);
+        frame(3, 1);
+        assert_eq!(drawn, [1, 2, 3, 3]);
+        assert_eq!(cards.0.len(), 1);
+    }
 
     #[test]
     fn large_paste_finishes_after_the_reader_starts() {

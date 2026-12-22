@@ -17,61 +17,119 @@
 //! - [`winit`]    — the nested winit backend and render loop.
 //! - [`bus`]      — the `zbus` <-> `calloop` Shell Bus bridge.
 
-pub mod appsearch;
-pub mod authz;
-pub mod backdrop;
-pub mod barhide;
-pub mod blur;
+pub mod accent;
+pub mod agent;
+mod agent_desk;
+mod agent_row;
+mod agent_watch;
+mod appmatch;
+mod appsearch;
+mod assistant;
+mod authz;
+mod backdrop;
+mod barhide;
+mod blur;
 pub mod bus;
-pub mod cfgwatch;
-pub mod control;
-pub mod cursor;
-pub mod displays;
-pub mod edid;
-pub mod gpureset;
-pub mod grabs;
-pub mod handlers;
-pub mod iconload;
+mod cfgwatch;
+mod compositor_fullscreen;
+mod constraints;
+mod control;
+mod cursor;
+mod displays;
+mod easing;
+mod edid;
+#[cfg(test)]
+mod flash_tests;
+mod forceclose;
+mod gamepad;
+mod gamma;
+mod gesture;
+mod gesture_bind;
+mod gesture_input;
+mod gpureset;
+mod grabs;
+mod handlers;
+mod home_move;
 pub mod iconhelper;
+mod iconload;
 pub mod icons;
-pub mod input;
-pub mod inputcfg;
-pub mod inputserial;
-pub mod layout;
-pub mod overlay;
-pub mod overview;
-pub mod perf;
-pub mod rio;
-pub mod scene;
-pub mod screencopy;
-pub mod screenshot;
+mod idle;
+mod imagecopy;
+mod memory;
+mod reveal;
+mod search;
+mod search_panel;
+mod session_lock;
+pub use session_lock::lock_recovery;
+mod input;
+mod inputcfg;
+mod inputserial;
+mod intro;
+mod launchfail;
+mod launchscreen;
+mod layout;
+mod live;
+mod login;
+mod magic;
+mod nightlight;
+mod overlay;
+mod overview;
+mod panels;
+mod perf;
+mod popupfocus;
+mod popuporder;
+mod recording;
+mod rio;
+pub mod runfile;
+mod scene;
+mod screencopy;
+mod screenfit;
+mod screenreturn;
+mod screenshot;
+mod searchfield;
 pub mod shellcfg;
-pub mod state;
+mod shmguard;
+mod shortcuts;
+mod snap;
+mod sounds;
+mod spread_motion;
+mod state;
+mod stylefade;
+mod switcher;
+mod switcher3d;
 pub mod text;
-pub mod udev;
-pub mod windows;
-pub mod winit;
-pub mod workspace;
-pub mod ws_slide;
+mod udev;
+mod usage;
+mod voice;
+mod windows;
+mod winit;
+mod workspace;
+mod ws_slide;
+
+/// Held by tests that measure this process's RSS and by tests that grow it on
+/// another thread (the app index build), so cargo's parallel tests don't make
+/// one fail the other's memory limit.
+#[cfg(test)]
+pub(crate) static RSS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use smithay::reexports::{
     calloop::EventLoop,
     wayland_server::{Display, DisplayHandle},
 };
 
-pub use state::{ClientState, TheCore};
+pub(crate) use state::{ClientState, TheCore};
 
 /// Data threaded through the calloop event loop. The compositor state and the
 /// `DisplayHandle` are kept side-by-side (as in smallvil) because the winit and
 /// socket event sources need the handle alongside `&mut state`.
-pub struct CalloopData {
+pub(crate) struct CalloopData {
     pub state: TheCore,
     pub display_handle: DisplayHandle,
 }
 
 /// Which backend the compositor drives the display + input through.
 #[derive(Clone, Copy)]
-pub enum Backend {
+enum Backend {
     /// Nested winit window inside an existing host compositor (development).
     Winit,
     /// DRM/KMS on a bare TTY under libseat — a real login session (in progress).
@@ -80,7 +138,7 @@ pub enum Backend {
 
 /// Parse the backend argument (anvil convention: first positional arg; no env
 /// auto-detect — see `m0-build-brief.md` pitfall #6).
-pub fn select_backend() -> Result<Backend, Box<dyn std::error::Error>> {
+fn select_backend() -> Result<Backend, Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
         None | Some("--winit") => Ok(Backend::Winit),
         Some("--tty") => Ok(Backend::Tty),
@@ -99,6 +157,10 @@ pub const SHUTDOWN_EXIT_CODE: i32 = 42;
 /// (`Core1.Quit`), `Ok(false)` on a normal loop end.
 pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let backend = select_backend()?;
+    session_lock::check_locker();
+    live::controls::bus::recover();
+    // TheCore::new consumes the systemd socket activation environment.
+    let start_locked = matches!(backend, Backend::Tty) && crate::login::start_locked();
 
     // Explicit `'static` so `TheCore::loop_handle: LoopHandle<'static, _>` (used to
     // arm the redraw Timer from commit()) type-checks. This is already the default
@@ -110,14 +172,21 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let state = TheCore::new(&mut event_loop, display);
     // Seed Workspaces1.Layouts BEFORE clients connect: without this the
     // property reads "[]" until the first mode/count mutation, so Quick
-    // Settings shows tiling off on a mixed workspace (Sol review).
+    // Settings shows tiling off on a mixed workspace.
     state.publish_layouts();
+    state.schedule_magic_cleanup();
 
     let mut data = CalloopData {
         state,
         display_handle,
     };
 
+    if matches!(backend, Backend::Tty) {
+        if start_locked {
+            data.state.request_lock();
+        }
+        crate::login::start(&data.state.loop_handle);
+    }
     match backend {
         Backend::Winit => crate::winit::init_winit(&mut event_loop, &mut data)?,
         Backend::Tty => crate::udev::init_udev(&mut event_loop, &mut data)?,
@@ -133,13 +202,10 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // no Wayland surface), so it runs on either backend.
     data.state.spawn_portal();
 
-    // Pre-warm the app launcher AND the app grid (both hidden) so the first Super+Space
-    // / double-Super open is instant — each just toggles its resident process rather
-    // than cold-starting gjs+GTK (+ the grid's app discovery, ~1s). Layer-shell clients
-    // composite via space.render_elements_for_output and the overview render path
-    // exists on both backends, so this runs on TTY too.
-    data.state.spawn_launcher(true);
-    data.state.spawn_grid(true);
+    // the-launcher and the-grid start on demand on Super+Space, double-Super,
+    // or Overview1 stage 2, so boot memory stays free of hidden GJS and GTK
+    // processes. The grid exits after idle; the launcher only does in low
+    // memory mode (the-theme/idle-exit.js).
 
     // Manual dispatch loop instead of `event_loop.run()`: `run()` propagates any
     // event-SOURCE error (a transient libinput/udev/drm dispatch failure) out of
@@ -151,7 +217,46 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     const MAX_CONSECUTIVE_ERRORS: u32 = 32;
     let mut consecutive_errors: u32 = 0;
     while !data.state.shutdown_requested && data.state.fatal.is_none() {
-        match event_loop.dispatch(None, &mut data) {
+        let dispatched = event_loop.dispatch(None, &mut data);
+        data.state.check_inhibitors();
+        data.state.update_lock();
+        data.state.check_gamepads();
+        // Windows mapped in one dispatch share one placement budget.
+        crate::layout::chill::burst_end();
+        // A Chill group whose recentre waited for a grab or a spent burst
+        // closes its gap now, once, and a window a grab kept from its place
+        // gets it. Not while the session is ending, and not while any pointer
+        // grab is alive: a popup grab carries no GrabHold.
+        if !data.state.shutdown_requested
+            && data.state.fatal.is_none()
+            && !data
+                .state
+                .seat
+                .get_pointer()
+                .is_some_and(|p| p.is_grabbed())
+            && crate::layout::chill::take_waiting_recentre()
+        {
+            data.state.arrange_all();
+            data.state.queue_redraw();
+            // Windows moved under a pointer that did not, and without commits
+            // of their own: hit-test again and publish where they are.
+            data.state.refresh_pointer_focus();
+            data.state.refresh_windows_snapshot();
+            // This arrange's search work is not the next dispatch's.
+            crate::layout::chill::burst_end();
+        }
+        // Room a resize asked for while another window was being dragged.
+        if !data.state.shutdown_requested
+            && data.state.fatal.is_none()
+            && data.state.make_room_parked
+            && !crate::grabs::interactive_grab_held()
+        {
+            data.state.make_room_parked = false;
+            data.state.drain_make_room();
+            crate::layout::chill::burst_end();
+        }
+        data.state.update_bars();
+        match dispatched {
             Ok(()) => consecutive_errors = 0,
             Err(e) => {
                 consecutive_errors += 1;
@@ -174,6 +279,8 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 }
             }
         }
+        data.state.check_voice();
+        data.state.check_live();
         // Flush queued protocol events (layer-surface / xdg configures) to
         // clients after every dispatch cycle. Under on-demand redraw a frame may
         // not render for a while (or ever, if the nested window is occluded), so
@@ -186,6 +293,7 @@ pub fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // script reads a zero exit as "the user asked to log out" and ends the session,
     // where what we want is for it to relaunch us. A requested shutdown still wins —
     // the user asking to log out is never a crash.
+    data.state.flush_usage(false);
     if data.state.shutdown_requested {
         return Ok(true);
     }

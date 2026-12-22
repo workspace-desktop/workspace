@@ -268,7 +268,11 @@ mod tests {
         assert!(r.permits_grab(10, &"app", now));
         assert!(r.permits_grab(11, &"app", now));
         // The age bound still applies.
-        assert!(!r.permits_grab(10, &"app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)));
+        assert!(!r.permits_grab(
+            10,
+            &"app",
+            t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)
+        ));
     }
 
     #[test]
@@ -289,7 +293,11 @@ mod tests {
         let mut r = RecentInputs::default();
         // Expired serials go first.
         r.record(0, "app", t0);
-        r.record(1, "app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1));
+        r.record(
+            1,
+            "app",
+            t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1),
+        );
         assert_eq!(r.serials.len(), 1);
         // Within the age window the cap holds, and the oldest serial gives way.
         let t1 = t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(2);

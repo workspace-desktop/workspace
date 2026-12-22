@@ -119,6 +119,7 @@ impl ButtonAction {
         })
     }
     /// Every name the settings app can offer, in display order.
+    #[cfg(test)]
     pub const NAMES: &'static [&'static str] = &[
         "none",
         "overview",
@@ -225,6 +226,7 @@ pub fn read() -> Option<InputCfg> {
 }
 
 /// [`read`] against an explicit file (the seam the tests use).
+#[cfg(test)]
 pub fn read_from(path: &str) -> Option<InputCfg> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -246,7 +248,10 @@ fn parse(path: &str, text: &str) -> Option<InputCfg> {
     let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(v) if v.is_object() => v,
         Ok(_) => {
-            tracing::warn!(path, "input: config is not a JSON object; leaving input untouched");
+            tracing::warn!(
+                path,
+                "input: config is not a JSON object; leaving input untouched"
+            );
             return None;
         }
         Err(e) => {
@@ -295,7 +300,9 @@ pub fn apply_to_device(device: &mut input::Device, cfg: &InputCfg) {
         // `unwrap_or(default)` — NOT `if let Some` — is what makes an unset key
         // actively restore the device's default instead of leaving the last
         // value we wrote in place. Same shape for every setting below.
-        let speed = d.speed.unwrap_or_else(|| device.config_accel_default_speed());
+        let speed = d
+            .speed
+            .unwrap_or_else(|| device.config_accel_default_speed());
         let _ = device.config_accel_set_speed(speed.clamp(-1.0, 1.0));
 
         let profile = match d.accel {
@@ -315,7 +322,9 @@ pub fn apply_to_device(device: &mut input::Device, cfg: &InputCfg) {
         let _ = device.config_scroll_set_natural_scroll_enabled(natural);
     }
     if device.config_left_handed_is_available() {
-        let left = d.left_handed.unwrap_or_else(|| device.config_left_handed_default());
+        let left = d
+            .left_handed
+            .unwrap_or_else(|| device.config_left_handed_default());
         let _ = device.config_left_handed_set(left);
     }
     if device.config_middle_emulation_is_available() {
@@ -329,7 +338,9 @@ pub fn apply_to_device(device: &mut input::Device, cfg: &InputCfg) {
         return;
     }
     if device.config_tap_finger_count() > 0 {
-        let tap = d.tap_to_click.unwrap_or_else(|| device.config_tap_default_enabled());
+        let tap = d
+            .tap_to_click
+            .unwrap_or_else(|| device.config_tap_default_enabled());
         let _ = device.config_tap_set_enabled(tap);
     }
     let scroll = match d.two_finger_scroll {
@@ -397,7 +408,9 @@ fn state_of(device: &input::Device) -> DeviceState {
     let touchpad = is_touchpad(device);
     DeviceState {
         present: true,
-        speed: device.config_accel_is_available().then(|| device.config_accel_speed()),
+        speed: device
+            .config_accel_is_available()
+            .then(|| device.config_accel_speed()),
         accel: device
             .config_accel_profile()
             .map(|p| p != AccelProfile::Flat),
@@ -460,10 +473,8 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str, body: &str) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "theshell-input-{name}-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("theshell-input-{name}-{}.json", std::process::id()));
         std::fs::write(&path, body).unwrap();
         path.to_str().unwrap().to_string()
     }
@@ -554,7 +565,10 @@ mod tests {
     /// look like it applied.
     #[test]
     fn unknown_top_level_keys_are_still_ignored() {
-        let path = tmp("extra", r#"{"gamepad":{"rumble":true},"input":{"mouse":{"speed":0.5}}}"#);
+        let path = tmp(
+            "extra",
+            r#"{"gamepad":{"rumble":true},"input":{"mouse":{"speed":0.5}}}"#,
+        );
         assert_eq!(read_from(&path).unwrap().mouse.speed, Some(0.5));
         let _ = std::fs::remove_file(&path);
     }
@@ -643,7 +657,10 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains(r#""naturalScroll":false"#), "{json}");
         assert!(json.contains(r#""repeatDelay":300"#), "{json}");
-        assert!(json.contains(r#""present":false"#), "touchpad absent: {json}");
+        assert!(
+            json.contains(r#""present":false"#),
+            "touchpad absent: {json}"
+        );
         assert!(json.contains(r#""scrollSpeed":"#), "{json}");
         assert!(json.contains(r#""buttons":{}"#), "{json}");
     }

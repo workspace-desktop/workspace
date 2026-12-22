@@ -624,10 +624,15 @@ mod tests {
         assert!(events.read(&mut [0; 64]).is_err(), "a look wakes nobody");
         app.kill().unwrap();
         app.wait().unwrap();
-        assert!(
-            tidy(&dir, Duration::from_secs(60)) && big.exists(),
-            "kept for the report"
-        );
+        // A process that another test starts right now has a copy of the file
+        // until it runs its own program.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut free = false;
+        while !free && std::time::Instant::now() < end {
+            free = tidy(&dir, Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(free && big.exists(), "kept for the report");
         assert!(!tidy(&dir, Duration::ZERO) && !big.exists());
         std::fs::remove_dir(&dir).unwrap();
     }

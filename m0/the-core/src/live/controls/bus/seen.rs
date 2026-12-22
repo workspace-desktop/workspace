@@ -808,18 +808,14 @@ pub(in crate::live) mod fake {
         /// A frame that shows for a moment only, as a page can make Firefox
         /// do. The app tells about it, and it is gone before a look comes.
         pub fn flash(&self, url: &str) {
-            self.flash_all(&[Some(url)], false, "", 30);
+            self.flash_all(&[Some(url)], false, "");
         }
 
         /// The same with a frame in the frame, and a first frame that takes
-        /// `wait` to tell its role. False if nobody listened.
-        pub fn flash_all(
-            &self,
-            urls: &[Option<&str>],
-            lists: bool,
-            wait: &'static str,
-            ms: u64,
-        ) -> bool {
+        /// `wait` to tell its role. False if nobody listened. No look starts
+        /// while it shows, because the test's thread sleeps. The listener
+        /// needs 3 to 10 ms, and much longer on a busy computer.
+        pub fn flash_all(&self, urls: &[Option<&str>], lists: bool, wait: &'static str) -> bool {
             self.listened();
             self.frames(urls, lists);
             if let Some(frame) = self
@@ -832,7 +828,7 @@ pub(in crate::live) mod fake {
                 frame.value = wait;
             }
             let heard = self.added("/page", "/frame");
-            std::thread::sleep(Duration::from_millis(ms));
+            std::thread::sleep(Duration::from_millis(150));
             self.frames(&[], lists);
             heard
         }

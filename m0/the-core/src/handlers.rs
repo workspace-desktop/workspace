@@ -6,7 +6,7 @@
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_layer_shell,
-    delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_output, delegate_seat, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKeyboardGrab, PopupKind,
         PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
@@ -110,6 +110,7 @@ impl CompositorHandler for TheCore {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.dead_layer_surfaces.remove(&surface.id());
+        self.mark_inhibitors_dirty();
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
@@ -118,22 +119,33 @@ impl CompositorHandler for TheCore {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        if self.lock.owns_surface(surface) {
+            self.queue_redraw();
+            return;
+        }
+        self.note_style_commit();
         // GTK changes its cursor image (arrow to hand, say) with wl_surface.offset
         // instead of a new set_cursor. The protocol moves the hotspot by that offset;
         // without it the picture sits beside the point that takes the click.
         with_states(surface, |states| {
             use smithay::input::pointer::CursorImageSurfaceData;
             if let Some(cursor) = states.data_map.get::<CursorImageSurfaceData>() {
-                let delta = states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take();
+                let delta = states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer_delta
+                    .take();
                 if let (Some(delta), Ok(mut attrs)) = (delta, cursor.lock()) {
                     attrs.hotspot -= delta;
                 }
             }
         });
         // A client cursor (an animated one, say) changed what a cursor capture
-        // shows. Only checked while a screencopy is held.
-        if !self.screencopy_held.is_empty() {
-            if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor_status {
+        // shows. Only checked while a screencopy is held or a capture shape is warm.
+        if !self.screencopy_held.is_empty() || !self.screencopy_shapes.is_empty() {
+            if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &self.cursor_status
+            {
                 let mut root = surface.clone();
                 while let Some(parent) = get_parent(&root) {
                     root = parent;
@@ -155,6 +167,10 @@ impl CompositorHandler for TheCore {
         // child would find no window and refresh every frame.
         let mut toplevel_root: Option<WlSurface> = None;
         let mut newly_mapped: Option<Window> = None;
+        // Capture pre-commit bounds before `window.on_commit()` replaces them,
+        // so shrinking or detaching a subsurface still redraws every output it
+        // previously touched.
+        let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
@@ -167,14 +183,17 @@ impl CompositorHandler for TheCore {
                 .elements()
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
+                prev_bbox = window_space_bbox(&self.space, window);
                 window.on_commit();
                 // The drop's reconcile exemption ends once the client has shed the
                 // pre-drop size: from here its centre is the truth again.
-                if let Some((id, size)) = self.reconcile_exempt {
-                    if crate::layout::window_state(window).is_some_and(|s| s.id == id)
-                        && window.geometry().size != size
+                if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+                    if self
+                        .reconcile_exempt
+                        .get(&id)
+                        .is_some_and(|size| window.geometry().size != *size)
                     {
-                        self.reconcile_exempt = None;
+                        self.reconcile_exempt.remove(&id);
                     }
                 }
                 toplevel_committed = true;
@@ -205,7 +224,7 @@ impl CompositorHandler for TheCore {
                 // Its FIRST BUFFER may arrive here too — the user switched away between
                 // new_toplevel and the client's first frame. The startup marker is
                 // consumed all the same, so a later maximise there is the user's, not
-                // the app restoring its state (review). Focus is not touched: the
+                // the app restoring its state. Focus is not touched: the
                 // window is off-screen.
                 if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
                     if f.0.get()
@@ -216,6 +235,7 @@ impl CompositorHandler for TheCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
+                        crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }
             } else if self
@@ -231,7 +251,16 @@ impl CompositorHandler for TheCore {
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
-        resize_grab::handle_commit(&mut self.space, surface);
+        let finished = resize_grab::handle_commit(&mut self.space, surface);
+        // A Chill snap resized from an inner edge follows the window.
+        self.snap_follow_resize(surface, finished.is_some());
+        if let Some((resized, before)) = finished {
+            // The last commit of a user resize: Chill centres the group again
+            // around the new size, once. Outside the commit dispatch, like the focus
+            // below: moving windows refreshes the pointer focus, which sends
+            // enter and leave to other clients.
+            self.queue_make_room(&resized, crate::layout::Settled::Resized(before));
+        }
         self.handle_layer_commit(surface);
         // A dialog may set its parent AFTER the initial map; in Mixed mode, re-check
         // on commit and float it if it now qualifies (no-op for other layouts). Only
@@ -246,14 +275,14 @@ impl CompositorHandler for TheCore {
         // snapshot, but only when THIS window's record changed, and at a limited
         // rate. Building it walks every window and every surface tree (preferred
         // scales), and each publish makes every bar re-read the window list.
+        let mut geometry_changed = newly_mapped.is_some();
         if toplevel_committed {
             if let Some(change) = toplevel_root
                 .as_ref()
                 .and_then(|root| self.toplevel_snapshot_change(root))
             {
-                // A window that moved may now sit on a screen with another scale.
-                // That must not wait for the rate-limited publish below.
                 if change != crate::windows::WindowsChange::Focus {
+                    geometry_changed = true;
                     let moved = toplevel_root.as_ref().and_then(|root| {
                         self.space
                             .elements()
@@ -269,6 +298,7 @@ impl CompositorHandler for TheCore {
         }
 
         if let Some(win) = newly_mapped {
+            crate::launchfail::window_opened(self.client_pid_of(&win));
             if let Some(f) = win.user_data().get::<FocusOnMap>() {
                 f.0.set(false); // one shot — later commits are ordinary
             }
@@ -276,11 +306,17 @@ impl CompositorHandler for TheCore {
             // or a rio sweep for this placeholder. Outside the commit dispatch,
             // like the focus below: the swap sends configures and a close to
             // other clients.
-            if !self.placeholders.is_empty() || !self.rio.pending_sweeps.is_empty() {
+            if !self.placeholders.is_empty()
+                || !self.rio.pending_sweeps.is_empty()
+                || self.snap.has_pending_placeholder()
+                || self.has_pending_taken()
+            {
                 let handle = self.loop_handle.clone();
                 let w = win.clone();
                 handle.insert_idle(move |data| {
                     data.state.try_place_swept(&w);
+                    data.state.try_place_snap_placeholder(&w);
+                    data.state.try_place_taken(&w);
                     data.state.try_replace_placeholder(&w);
                 });
             }
@@ -304,9 +340,199 @@ impl CompositorHandler for TheCore {
             }
         }
 
-        // A client committed new content => damage to paint. On-demand redraw:
-        // no commit, no frame (the damage tracker may still find nothing and skip
-        // the swap, e.g. a sync-subsurface-only commit).
+        // A client committed new content => damage to paint. Route single-screen
+        // commits to the affected output(s) so idle monitors skip compositing,
+        // and skip redraws for offscreen stashed or minimized windows while the
+        // overview and workspace slide are closed.
+        if geometry_changed {
+            self.reveal.windows_changed = true;
+            self.queue_redraw();
+        } else {
+            self.queue_redraw_for_commit(surface, prev_bbox);
+        }
+    }
+}
+
+fn window_space_bbox(
+    space: &smithay::desktop::Space<Window>,
+    window: &Window,
+) -> Option<Rectangle<i32, Logical>> {
+    let actual = space.element_geometry(window)?;
+    let mut bbox = window.bbox_with_popups();
+    bbox.loc += actual.loc - window.geometry().loc;
+    Some(bbox)
+}
+
+fn outputs_overlapping_window_bounds<'a>(
+    outputs: impl IntoIterator<Item = (&'a str, Rectangle<i32, Logical>)>,
+    current: Rectangle<i32, Logical>,
+    previous: Option<Rectangle<i32, Logical>>,
+    gliding: Option<Rectangle<i32, Logical>>,
+) -> Vec<String> {
+    outputs
+        .into_iter()
+        .filter(|(_, geo)| {
+            geo.overlaps(current)
+                || previous.is_some_and(|prev| geo.overlaps(prev))
+                || gliding.is_some_and(|glide| geo.overlaps(glide))
+        })
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// The screens to repaint for a window's commit while the overview is open.
+/// `owners` are the screens whose overview draws the window (its home screen
+/// for a window on the current workspace, the screens whose strip shows it for
+/// a window of another workspace), or `None` when the commit is not a window's.
+/// `None` back means every screen: the picture moves by itself (a stage motion,
+/// a glide, a drag) or the surface could be anywhere. An empty list means no
+/// screen draws it.
+fn overview_commit_targets(moving: bool, owners: Option<Vec<String>>) -> Option<Vec<String>> {
+    if moving {
+        return None;
+    }
+    owners
+}
+
+impl TheCore {
+    /// [`overview_commit_targets`] for `surface`'s commit: which screens show
+    /// the window it belongs to while the overview is open.
+    fn overview_commit_outputs(&self, surface: &WlSurface) -> Option<Vec<String>> {
+        let moving = self.overview_moving()
+            || self.overview_spread_gliding()
+            || self.overview.drag.as_ref().is_some_and(|d| d.started);
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let is_root = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == &root);
+        let owners = if let Some(window) = self.space.elements().find(|w| is_root(w)) {
+            Some(vec![self.output_name_for_window(window)])
+        } else if let Some((window, loc)) = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.stashed.iter())
+            .find(|(w, _)| is_root(w))
+        {
+            Some(
+                self.space
+                    .outputs()
+                    .map(|o| o.name())
+                    .filter(|name| self.stash_belongs_to(window, *loc, name))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        overview_commit_targets(moving, owners)
+    }
+
+    /// Queue a redraw narrowed to the output(s) touched by `surface`'s commit.
+    /// Falls back to a global redraw when the surface spans unknown outputs or
+    /// a multi-output transition is active.
+    fn queue_redraw_for_commit(
+        &mut self,
+        surface: &WlSurface,
+        prev_bbox: Option<Rectangle<i32, Logical>>,
+    ) {
+        if self.locked() || self.idle.blanked() {
+            return;
+        }
+        if self.dirty_all
+            || self.ws_slide.is_some()
+            || self.modal.as_ref().is_some_and(|m| m == surface)
+        {
+            self.queue_redraw();
+            return;
+        }
+        if self.overview_render_active() {
+            match self.overview_commit_outputs(surface) {
+                Some(names) => self.queue_redraw_output_names(names),
+                None => self.queue_redraw(),
+            }
+            return;
+        }
+
+        // Cursor surface commits only affect the output(s) near the pointer.
+        if let smithay::input::pointer::CursorImageStatus::Surface(cs) = &self.cursor_status {
+            if cs == surface {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    let loc = pointer.current_location();
+                    self.queue_redraw_cursor_move(loc, loc);
+                    return;
+                }
+            }
+        }
+
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+
+        // Mapped toplevel window: redraw only the outputs overlapping its
+        // current bounds, pre-commit bounds, or active glide rectangle.
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            .cloned();
+        if let Some(window) = window {
+            if let (Some(actual), Some(bbox)) = (
+                self.space.element_geometry(&window),
+                window_space_bbox(&self.space, &window),
+            ) {
+                let now = std::time::Instant::now();
+                let gliding = crate::layout::window_state(&window)
+                    .map(|s| self.polish.peek_rect(s.id, actual, now));
+                let out_rects: Vec<(String, Rectangle<i32, Logical>)> = self
+                    .space
+                    .outputs()
+                    .filter_map(|o| self.space.output_geometry(o).map(|g| (o.name(), g)))
+                    .collect();
+                let hit = outputs_overlapping_window_bounds(
+                    out_rects.iter().map(|(n, g)| (n.as_str(), *g)),
+                    bbox,
+                    prev_bbox,
+                    gliding,
+                );
+                if !hit.is_empty() {
+                    self.queue_redraw_output_names(hit);
+                    return;
+                }
+            }
+            self.queue_redraw();
+            return;
+        }
+
+        // Layer surface (bar, wallpaper, toast): redraw only its own output.
+        // Skip hidden reveal bars that are not drawn in the scene.
+        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            let suppressed = layer_map_for_output(&output)
+                .layer_for_surface(&root, WindowSurfaceType::ALL)
+                .map(|l| self.reveal.suppress_frame(l));
+            if let Some(skip) = suppressed {
+                if !skip {
+                    self.queue_redraw_output(&output);
+                }
+                return;
+            }
+        }
+
+        // Offscreen stashed or minimized toplevels draw nothing while overview
+        // and workspace slide are closed, so skip waking any CRTC.
+        let hidden_toplevel = self
+            .minimized
+            .iter()
+            .any(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            || self.workspaces.iter().any(|ws| {
+                ws.stashed
+                    .iter()
+                    .any(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            });
+        if hidden_toplevel {
+            return;
+        }
+
         self.queue_redraw();
     }
 }
@@ -346,7 +572,11 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
             return;
         }
         let importable = match &self.winit_backend {
-            Some(b) => b.borrow_mut().renderer().import_dmabuf(&dmabuf, None).is_ok(),
+            Some(b) => b
+                .borrow_mut()
+                .renderer()
+                .import_dmabuf(&dmabuf, None)
+                .is_ok(),
             None => false,
         };
         if importable {
@@ -358,7 +588,7 @@ impl smithay::wayland::dmabuf::DmabufHandler for TheCore {
 }
 
 delegate_compositor!(TheCore);
-delegate_shm!(TheCore);
+crate::delegate_guarded_shm!(TheCore);
 delegate_dmabuf!(TheCore);
 
 //
@@ -370,6 +600,15 @@ delegate_dmabuf!(TheCore);
 pub struct FocusOnMap(pub std::cell::Cell<bool>);
 
 impl XdgShellHandler for TheCore {
+    fn title_changed(&mut self, _: ToplevelSurface) {
+        self.live.metadata_changed();
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.note_agent_window(&surface);
+        self.live.metadata_changed();
+    }
+
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
     }
@@ -391,20 +630,63 @@ impl XdgShellHandler for TheCore {
         // Mint the stable WinId + per-window state on the toplevel surface's
         // UserDataMap (same with_states/RefCell mechanism as resize_grab.rs).
         let id = self.win_ids.mint();
-        crate::layout::init_window_state(&window, id, geo);
+        crate::layout::init_window_state(&window, id);
         tracing::info!(
             at = ?geo.loc,
             size = ?geo.size,
             win = id,
             "placing window in the non-exclusive zone"
         );
-        let (out, at) = self.new_window_layout_target();
-        self.with_layout_in(&out, at, |layout, space, area| layout.map_new(space, area, window));
+        // The placeholder the snap assist's search tile opened goes to that
+        // tile's screen; every other window to the usual new-window screen.
+        let chosen = self
+            .snap_placeholder_output(&window)
+            .or_else(|| self.taken_window_output(&window));
+        let (out, at) = match chosen {
+            Some(name) => self.layout_target_named(name),
+            None => self.new_window_layout_target(&window),
+        };
+        self.with_layout_in(&out, at, |layout, space, area| {
+            layout.map_new(space, area, window)
+        });
         let animate = self.window_animations();
         self.polish.note_opened(id, animate);
         // The neighbours a tiled map just reflowed glide to their new tiles.
         self.note_windows_placed();
         self.refresh_windows_snapshot(); // a window appeared (Windows1)
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        // A client names a dialog's parent after creating the toplevel, so
+        // `new_toplevel` placed the window before the parent was known. Until its
+        // first buffer nobody has seen it: move it to its parent's screen then.
+        // A parent set later leaves the window where it is.
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
+            return;
+        };
+        let unseen = window
+            .user_data()
+            .get::<FocusOnMap>()
+            .is_some_and(|f| f.0.get());
+        if !unseen {
+            return;
+        }
+        let Some(target) = self.parent_screen(&window) else {
+            return;
+        };
+        if self.layout_output_for_window(&window) == target {
+            return;
+        }
+        tracing::debug!(output = %target, "new dialog: moved to its parent's screen");
+        let names: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
+        for name in &names {
+            self.with_layout_on(name, |layout, _space, _area| layout.forget(&window));
+        }
+        let (out, at) = self.layout_target_named(target);
+        self.with_layout_in(&out, at, |layout, space, area| {
+            layout.map_new(space, area, window)
+        });
+        self.arrange_all();
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -417,87 +699,40 @@ impl XdgShellHandler for TheCore {
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
-        let Some(window) = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-        else {
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             // Not in the Space: on an inactive workspace (stashed), or already
-            // minimised. A stashed window's request is honoured in place (review).
-            let stashed = self.workspaces.iter().find_map(|ws| {
-                ws.stashed
-                    .iter()
-                    .map(|(w, _)| w)
-                    .find(|w| {
-                        w.toplevel()
-                            .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-                    })
-                    .cloned()
-            });
-            if let Some(w) = stashed {
+            // minimised. A stashed window's request is honoured in place.
+            if let Some((w, _)) = self.stashed_entry(surface.wl_surface()) {
                 self.minimize_stashed(&w);
             }
             return;
         };
         self.minimize_window(&window);
     }
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.reveal.popups_changed = true;
+        self.reveal.input_changed = true;
+        // The last menu of a grab going away ends the grab; the keyboard goes back
+        // to where it was before the menu opened, not to the menu's root.
+        self.popup_closed();
+    }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        // A minimised window that closes must not stay restorable as a ghost —
-        // nor keep pinning the workspace it went fullscreen from (review): the
-        // origin cleanup below only looks in the Space and the stashes.
-        let dead_minimised: Vec<crate::layout::WinId> = self
-            .minimized
-            .iter()
-            .filter(|m| {
-                m.window
-                    .toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .filter_map(|m| crate::layout::window_state(&m.window).map(|s| s.id))
-            .collect();
-        for id in &dead_minimised {
-            self.fullscreen_origins.remove(id);
-            self.maximize_homes.remove(id);
+        self.forget_agent_window(&surface);
+        // Whatever is kept by window ID goes, above all the workspace a fullscreen
+        // window pins. Asked from the surface: a client can destroy the wl_surface
+        // before its xdg_toplevel, and by then the space has dropped the window.
+        if let Some(st) = crate::layout::surface_state(surface.wl_surface()) {
+            self.fullscreen_origins.remove(&st.id);
+            self.maximize_homes.remove(&st.id);
+            self.note_window_removed(st.id);
+            self.reconcile_exempt.remove(&st.id);
         }
+        // A minimised window that closes must not stay restorable as a ghost.
         self.minimized.retain(|m| {
             m.window
                 .toplevel()
                 .is_some_and(|t| t.wl_surface() != surface.wl_surface())
         });
-        // A window that dies while macOS-fullscreened must not leak its origin
-        // record; its dedicated workspace collapses via the invariant.
-        let dead = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-            .or_else(|| {
-                // A fullscreen window can die while STASHED (session logic
-                // moved on) — its origin record must not leak either way.
-                self.workspaces.iter().find_map(|ws| {
-                    ws.stashed
-                        .iter()
-                        .map(|(w, _)| w)
-                        .find(|w| {
-                            w.toplevel()
-                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-                        })
-                        .cloned()
-                })
-            });
-        if let Some(w) = dead.as_ref() {
-            if let Some(st) = crate::layout::window_state(w) {
-                self.fullscreen_origins.remove(&st.id);
-                self.maximize_homes.remove(&st.id);
-            }
-        }
         // Reap the window from the active space AND every inactive-workspace
         // stash. Space::refresh() only reaps the active space, so without this a
         // window closed while on another workspace would linger (and be re-mapped
@@ -513,15 +748,7 @@ impl XdgShellHandler for TheCore {
         _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
-        let Some(window) = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-        else {
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             // Stashed on an inactive workspace (or not mapped yet): fullscreen
             // in place — state + the size of the screen it is stashed ON (not
             // the first output's: a window parked on a portrait side screen was
@@ -534,10 +761,10 @@ impl XdgShellHandler for TheCore {
                 .map(|g| g.size);
             // As for maximise: remember the parked geometry for the return leg.
             if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
-                if crate::layout::prefullscreen_geometry(&w).is_none() {
-                    let rect = Rectangle::new(loc, w.geometry().size);
-                    crate::layout::set_prefullscreen_geometry(&w, Some(rect));
-                }
+                // Full screen in the compositor's own mode already: the app takes
+                // over with real fullscreen, in the home it has.
+                crate::compositor_fullscreen::hand_over_to_real_fullscreen(&w);
+                self.remember_fullscreen_placement(&w, loc);
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
@@ -548,16 +775,12 @@ impl XdgShellHandler for TheCore {
             surface.send_configure();
             return;
         };
-        // Remember the pre-fullscreen placement for the return leg — only the
-        // FIRST time (a re-request while fullscreen must not overwrite the
-        // original placement with the fullscreen geometry).
-        let prev = Rectangle::new(
-            self.space.element_location(&window).unwrap_or_default(),
-            window.geometry().size,
-        );
-        if crate::layout::prefullscreen_geometry(&window).is_none() {
-            crate::layout::set_prefullscreen_geometry(&window, Some(prev));
-        }
+        // Full screen in the compositor's own mode: the app takes over with real
+        // fullscreen in place. Its remembered placement and its home stay; no
+        // second home.
+        let handed_over = crate::compositor_fullscreen::hand_over_to_real_fullscreen(&window);
+        let loc = self.space.element_location(&window).unwrap_or_default();
+        self.remember_fullscreen_placement(&window, loc);
 
         // The screen it is ON, by its centre (`home_output_for`) — resolved ONCE,
         // before the move below remaps the window with its old size. With no
@@ -566,29 +789,68 @@ impl XdgShellHandler for TheCore {
         let out_geo = home
             .as_ref()
             .and_then(|o| self.space.output_geometry(o))
-            .unwrap_or(prev);
+            .unwrap_or_else(|| Rectangle::new(loc, window.geometry().size));
 
-        // macOS behavior under the dynamic policy: the window gets a workspace
-        // of its own (no-op under Fixed or when it is already alone).
+        // Even a lone window can get its own workspace.
+        let own_workspace = crate::workspace::fullscreen_gets_own_workspace(
+            crate::state::layout_config().fullscreen_own_workspace,
+            self.screen_has_workspaces(&window),
+        );
+        // Activating a new workspace arranges it immediately. Set fullscreen
+        // first so screenfit leaves the window at the output origin even when
+        // it was maximised with an edge margin, and defer the configure until
+        // after the move or arrange so tiled-state shedding coalesces into one.
+        let before_serial = crate::compositor_fullscreen::last_sent_configure_serial(&surface);
+        resize_grab::cancel(&window);
+        let unchanged_fullscreen = surface.with_pending_state(|st| {
+            let unchanged = st.states.contains(XdgState::Fullscreen)
+                && !st.states.contains(XdgState::Resizing)
+                && st.size == Some(out_geo.size);
+            st.states.set(XdgState::Fullscreen);
+            // A resize of this window ends on its next motion (see below); the
+            // fullscreen configure does not tell the client it is still resizing.
+            st.states.unset(XdgState::Resizing);
+            st.size = Some(out_geo.size);
+            unchanged
+        });
+        let on_own_home = self.workspaces[self.active_workspace].fullscreen_home
+            && crate::layout::window_state(&window)
+                .is_some_and(|st| self.fullscreen_origins.contains_key(&st.id));
+        let would_move = home.is_some() && !handed_over && own_workspace && !on_own_home;
+        if unchanged_fullscreen && !handed_over && !would_move && loc == out_geo.loc {
+            surface.send_configure();
+            return;
+        }
+        // A move, tile drag or resize of THIS window ends on its next motion now
+        // that the window is fullscreen (see the grabs), so it stays on the output
+        // origin. A drag of another window keeps going.
         let moved = match &home {
-            Some(home) => self.fullscreen_to_new_workspace(&window, home),
+            Some(_) if handed_over => false,
+            Some(home) if own_workspace => self.fullscreen_to_new_workspace(&window, home, out_geo),
+            Some(_) => false,
             None => {
                 tracing::warn!("fullscreen: no output to build a home on; staying in place");
                 false
             }
         };
-        surface.with_pending_state(|st| {
-            st.states.set(XdgState::Fullscreen);
-            st.size = Some(out_geo.size);
-        });
-        surface.send_configure();
         // Pin it to the output origin so the fullscreen buffer covers the
         // output (its stash location already is the origin when it moved).
         if !moved {
-            self.space.map_element(window.clone(), out_geo.loc, true);
+            self.pin_fullscreen_in_place(&window, home.as_ref(), out_geo);
         }
-        self.queue_redraw();
-        self.refresh_windows_snapshot();
+        if crate::compositor_fullscreen::last_sent_configure_serial(&surface) == before_serial {
+            surface.send_configure();
+        } else {
+            surface.send_pending_configure();
+        }
+        if !moved {
+            if let Some(output) = home.as_ref() {
+                self.queue_redraw_output(output);
+            } else {
+                self.queue_redraw();
+            }
+            self.refresh_windows_snapshot();
+        }
     }
 
     /// The maximise button. Two behaviours, because a tiling desktop and a floating
@@ -606,26 +868,26 @@ impl XdgShellHandler for TheCore {
     /// which is what a maximise button means, and what the client asked for.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
-        let Some(window) = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-        else {
+        // Full screen in the compositor's own mode wears the maximised state already;
+        // the app cannot change it from inside (as on macOS).
+        if crate::compositor_fullscreen::surface_is_on(surface.wl_surface()) {
+            return;
+        }
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             // Stashed on an inactive workspace: record the state in place and let it
             // take effect when that workspace is next activated, rather than yanking
             // the user across (mirrors fullscreen_request). Sized for the work area
             // of the screen it is stashed on, not the primary's.
             let size = match self.stashed_output(surface.wl_surface()) {
-                Some(out) => self.work_area_for(&out.name()).rect.size,
-                None => self.non_exclusive_geometry().size,
+                Some(out) => self.maximize_area_for(&out.name()).size,
+                None => crate::state::maximize_area(self.non_exclusive_geometry()).size,
             };
             // Remember where it was parked, as the mapped branch does below: a genuine
-            // unmaximise later needs a size to give back (review).
+            // unmaximise later needs a size to give back.
             if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
+                // A maximised window is not snapped; this configure clears the
+                // snap's tiled states.
+                self.snap_forget(&w);
                 if crate::layout::premaximize_geometry(&w).is_none() {
                     let rect = Rectangle::new(loc, w.geometry().size);
                     crate::layout::set_premaximize_geometry(&w, Some(rect));
@@ -638,6 +900,9 @@ impl XdgShellHandler for TheCore {
             surface.send_configure();
             return;
         };
+        // A maximised window is no longer its snap rectangle, even when maximise
+        // keeps its origin: drop the record and close the assist it owns.
+        self.snap_forget(&window);
         // Remember where it was, but only the FIRST time — a re-request while
         // maximised must not overwrite the original with the maximised geometry.
         if crate::layout::premaximize_geometry(&window).is_none() {
@@ -679,22 +944,32 @@ impl XdgShellHandler for TheCore {
                 crate::state::MaximizeMode::InPlace => false,
                 crate::state::MaximizeMode::Auto => self.tiled_with_neighbours(&window),
             };
-        if let (true, Some(home)) = (own_workspace, &home) {
-            // Records the origin workspace and collapses the home on the way back.
-            if self.fullscreen_to_new_workspace(&window, home) {
-                if let Some(st) = crate::layout::window_state(&window) {
-                    self.maximize_homes.insert(st.id);
-                }
-            }
-        }
-
+        // A finished resize no longer moves it: it fills the screen now.
+        resize_grab::cancel(&window);
         // The work area of the screen it is ON — maximise fills the screen minus the
-        // bar; the home workspace (if any) was built on that same screen.
-        let area = self.work_area_for(&home_name).rect;
+        // bar; the home workspace (if any) was built on that same screen. With
+        // `layout.maximizeGap` on it keeps the screen edge margin.
+        let area = self.maximize_area_for(&home_name);
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);
         });
+        // Activation arranges and configures the destination. Give it the
+        // final state and location before that pass, as fullscreen does.
+        if let (true, Some(home)) = (own_workspace, &home) {
+            let before = crate::compositor_fullscreen::last_sent_configure_serial(&surface);
+            if self.fullscreen_to_new_workspace(&window, home, area) {
+                if let Some(st) = crate::layout::window_state(&window) {
+                    self.maximize_homes.insert(st.id);
+                }
+                if crate::compositor_fullscreen::last_sent_configure_serial(&surface) == before {
+                    surface.send_configure();
+                } else {
+                    surface.send_pending_configure();
+                }
+                return;
+            }
+        }
         surface.send_configure();
         if self.space.elements().any(|w| w == &window) {
             self.space.map_element(window.clone(), area.loc, true);
@@ -709,27 +984,17 @@ impl XdgShellHandler for TheCore {
     /// collapses, exactly as an unfullscreen does).
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+        // See maximize_request: a double-click on the title bar does not end full
+        // screen; the shortcut or the window menu does.
+        if crate::compositor_fullscreen::surface_is_on(surface.wl_surface()) {
+            return;
+        }
         let window = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-            .or_else(|| {
-                self.workspaces.iter().find_map(|ws| {
-                    ws.stashed
-                        .iter()
-                        .map(|(w, _)| w)
-                        .find(|w| {
-                            w.toplevel()
-                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-                        })
-                        .cloned()
-                })
-            });
-        let prev = window.as_ref().and_then(crate::layout::premaximize_geometry);
+            .window_for_surface(surface.wl_surface())
+            .or_else(|| self.stashed_entry(surface.wl_surface()).map(|(w, _)| w));
+        let prev = window
+            .as_ref()
+            .and_then(crate::layout::premaximize_geometry);
         // Nothing to unmaximise: a client restoring its remembered "not maximised"
         // state at startup (Nautilus, and every GNOME app that saves its window)
         // sends this for a window that never was. Answering with a size-less
@@ -747,7 +1012,7 @@ impl XdgShellHandler for TheCore {
             st.states.unset(XdgState::Maximized);
             // The remembered size — or, with none recorded, 0×0: "choose your own
             // size", the xdg meaning, right for a float; a tile is re-laid by the
-            // arrange that follows (review).
+            // arrange that follows.
             st.size = prev.map(|r| r.size);
             st.states.contains(XdgState::Fullscreen)
         });
@@ -759,8 +1024,12 @@ impl XdgShellHandler for TheCore {
             if let Some(st) = crate::layout::window_state(&window) {
                 self.maximize_homes.remove(&st.id);
             }
-            if crate::workspace::unmaximize_leaves_home(still_fullscreen) {
-                self.return_from_fullscreen_workspace(&window);
+            // Its old screen may be gone.
+            let prev = prev.map(|r| self.place_in_view(&window, r));
+            if crate::workspace::unmaximize_leaves_home(still_fullscreen)
+                && self.return_from_fullscreen_workspace_with(&window, prev.map(|r| (r, None)))
+            {
+                return;
             }
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
@@ -776,59 +1045,43 @@ impl XdgShellHandler for TheCore {
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         let window = self
-            .space
-            .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-            })
-            .cloned()
-            .or_else(|| {
-                self.workspaces.iter().find_map(|ws| {
-                    ws.stashed
-                        .iter()
-                        .map(|(w, _)| w)
-                        .find(|w| {
-                            w.toplevel()
-                                .is_some_and(|t| t.wl_surface() == surface.wl_surface())
-                        })
-                        .cloned()
-                })
-            });
-        let prev = window
-            .as_ref()
-            .and_then(crate::layout::prefullscreen_geometry);
-        // Same rule as unmaximize_request: no size-less configure for a window that
-        // is not fullscreen, and no size change without a remembered geometry.
+            .window_for_surface(surface.wl_surface())
+            .or_else(|| self.stashed_entry(surface.wl_surface()).map(|(w, _)| w));
         let fullscreen = surface.with_pending_state(|st| st.states.contains(XdgState::Fullscreen));
+        // Full screen in the compositor's own mode is not the app's to end: it was
+        // never told it is fullscreen, and an unset_fullscreen from it (a stale F11
+        // toggle) would shrink the window while the mode holds the screen.
+        if !fullscreen
+            && window
+                .as_ref()
+                .is_some_and(crate::compositor_fullscreen::is_on)
+        {
+            return;
+        }
+        let prev = window.as_ref().and_then(crate::layout::take_prefullscreen);
         if prev.is_none() && !fullscreen {
             return;
         }
+        let before_serial = crate::compositor_fullscreen::last_sent_configure_serial(&surface);
         let still_maximized = surface.with_pending_state(|st| {
             st.states.unset(XdgState::Fullscreen);
-            st.size = prev.map(|r| r.size); // none recorded: the client chooses
+            st.size = prev.as_ref().map(|p| p.rect.size); // none recorded: the client chooses
             st.states.contains(XdgState::Maximized)
         });
-        surface.send_configure();
         if let Some(window) = window {
-            crate::layout::set_prefullscreen_geometry(&window, None);
-            // Return leg (no-op if it never moved). A window still maximised on a
-            // home its maximise made keeps it.
-            let maximize_owns = crate::layout::window_state(&window)
-                .is_some_and(|st| self.maximize_homes.contains(&st.id));
-            if crate::workspace::unfullscreen_leaves_home(still_maximized, maximize_owns) {
-                self.return_from_fullscreen_workspace(&window);
+            self.finish_unfullscreen(&window, prev, still_maximized);
+            if crate::compositor_fullscreen::last_sent_configure_serial(&surface) == before_serial {
+                surface.send_configure();
+            } else {
+                surface.send_pending_configure();
             }
-            if let Some(prev) = prev {
-                if self.space.elements().any(|w| w == &window) {
-                    self.space.map_element(window.clone(), prev.loc, true);
-                }
-            }
+        } else {
+            surface.send_configure();
+            // The bars come back now, not at the client's next commit (`crate::barhide`).
+            crate::barhide::note_change(self);
+            self.queue_redraw();
+            self.refresh_windows_snapshot();
         }
-        // The bars come back now, not at the client's next commit (`crate::barhide`).
-        crate::barhide::note_change(self);
-        self.queue_redraw();
-        self.refresh_windows_snapshot();
     }
 
     fn reposition_request(
@@ -853,12 +1106,7 @@ impl XdgShellHandler for TheCore {
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let Some(window) = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-                .cloned()
-            else {
+            let Some(window) = self.window_for_surface(wl_surface) else {
                 return;
             };
             self.start_window_move(window, start_data, serial);
@@ -880,12 +1128,7 @@ impl XdgShellHandler for TheCore {
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
             let pointer = seat.get_pointer().unwrap();
-            let Some(window) = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
-                .cloned()
-            else {
+            let Some(window) = self.window_for_surface(wl_surface) else {
                 return;
             };
             // Tiled windows resize via GUTTERS, not an xdg edge-drag: the grab's
@@ -896,10 +1139,24 @@ impl XdgShellHandler for TheCore {
             if !self.window_floats(&window) {
                 return;
             }
+            // A fullscreen window keeps the size of its screen.
+            if crate::layout::is_fullscreen(&window) {
+                return;
+            }
             let Some(initial_window_location) = self.space.element_location(&window) else {
                 return;
             };
             self.cancel_pending_centre(&window);
+            // The user sizes it now: it stays when its old screen returns.
+            self.forget_away(&window);
+            // A fresh resize supersedes a drop's reconcile exemption, as a drag does.
+            if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+                self.reconcile_exempt.remove(&id);
+            }
+            self.snap_resize_start(
+                &window,
+                crate::snap::Edges::from(resize_grab::ResizeEdge::from(edges)),
+            );
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -932,6 +1189,9 @@ impl XdgShellHandler for TheCore {
             return;
         };
 
+        if self.locked() {
+            return;
+        }
         // A live system modal holds the keyboard exclusively (S2): a popup keyboard
         // grab from ANY other client would take input out from under the prompt.
         // Only the modal's OWN popups (rooted at the modal surface) may grab.
@@ -949,20 +1209,20 @@ impl XdgShellHandler for TheCore {
         let Some(client) = kind.wl_surface().client() else {
             return;
         };
-        let serial_is_recent_input = self.recent_inputs.permits_grab(
-            serial.into(),
-            &client.id(),
-            std::time::Instant::now(),
-        );
+        let serial_is_recent_input =
+            self.recent_inputs
+                .permits_grab(serial.into(), &client.id(), std::time::Instant::now());
         let client_holds_live_grab = self.popup_grab.as_ref().is_some_and(|g| {
             !g.has_ended()
-                && g
-                    .current_grab()
+                && g.current_grab()
                     .and_then(|s| s.client())
                     .is_some_and(|c| c.id() == client.id())
         });
         if !crate::inputserial::popup_grab_allowed(serial_is_recent_input, client_holds_live_grab) {
-            tracing::debug!(serial = u32::from(serial), "popup grab refused: serial names no recent input to this client");
+            tracing::debug!(
+                serial = u32::from(serial),
+                "popup grab refused: serial names no recent input to this client"
+            );
             if let PopupKind::Xdg(popup) = &kind {
                 popup.send_popup_done();
             }
@@ -977,6 +1237,9 @@ impl XdgShellHandler for TheCore {
         // still hold is ours to unwind; unwinding it also sends popup_done, which is the
         // correct outcome anyway: opening a menu closes the previous one.
         // `PopupKind::parent()` is private in smithay 0.7; the xdg surface knows it.
+        // A menu replacing or nested in a live one keeps the first menu's record of
+        // where the keyboard was (see `note_popup_opened`).
+        let chain_live = self.popup_grab.as_ref().is_some_and(|g| !g.has_ended());
         let parent_of_new = match &kind {
             PopupKind::Xdg(x) => x.get_parent_surface(),
             _ => None,
@@ -994,6 +1257,7 @@ impl XdgShellHandler for TheCore {
             self.dismiss_popup_grab();
         }
 
+        let root_weak = root.downgrade();
         let grab = match self.popups.grab_popup(root, kind, &seat, serial) {
             Ok(grab) => grab,
             Err(_) => return,
@@ -1009,10 +1273,18 @@ impl XdgShellHandler for TheCore {
                 || k.has_grab(serial)
                 || k.has_grab(grab.previous_serial().unwrap_or(serial))
         });
+        // A menu may take over only a click's grab or another menu's. Replacing a
+        // running move or resize would end it and let a client restart the
+        // make-room work over and over without any input.
+        let prev = grab.previous_serial().unwrap_or_else(|| grab.serial());
         let ptr_ok = pointer.as_ref().is_none_or(|p| {
             !p.is_grabbed()
-                || p.has_grab(serial)
-                || p.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial()))
+                || p.with_grab(|s, g| {
+                    (s == serial || s == prev)
+                        && (g.is::<smithay::input::pointer::ClickGrab<TheCore>>()
+                            || g.is::<PopupPointerGrab<TheCore>>())
+                })
+                .unwrap_or(false)
         });
         if !kbd_ok || !ptr_ok {
             // `grab_popup` ALREADY pushed this popup onto the seat's grab stack, so a
@@ -1024,6 +1296,7 @@ impl XdgShellHandler for TheCore {
             return;
         }
 
+        self.note_popup_opened(root_weak, chain_live);
         if let Some(keyboard) = keyboard {
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
@@ -1068,7 +1341,8 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         _token: smithay::wayland::xdg_activation::XdgActivationToken,
         data: smithay::wayland::xdg_activation::XdgActivationTokenData,
     ) -> bool {
-        self.xdg_activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
+        self.xdg_activation_state
+            .retain_tokens(|_, data| data.timestamp.elapsed() < TOKEN_TTL);
         let held_by_client = self
             .xdg_activation_state
             .tokens()
@@ -1099,12 +1373,7 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         }
         // Already mapped (the token arrived after the first buffer): replace now,
         // outside this dispatch.
-        let mapped = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| *t.wl_surface() == surface))
-            .cloned();
-        if let Some(window) = mapped {
+        if let Some(window) = self.window_for_surface(&surface) {
             let handle = self.loop_handle.clone();
             handle.insert_idle(move |data| data.state.try_replace_placeholder(&window));
         }
@@ -1120,7 +1389,16 @@ fn check_grab(
     serial: Serial,
 ) -> Option<PointerGrabStartData<TheCore>> {
     let pointer = seat.get_pointer()?;
-    if !pointer.has_grab(serial) {
+    // Only the click's own grab may become a move or resize. The click's serial
+    // stays valid while a move or resize grab holds it, so without this a client
+    // could replace the grab over and over, across all its windows, and every
+    // replaced grab would leave work for Chill. A menu's grab is refused too: it
+    // keeps the serial of the click that opened the menu, with no button held
+    // and a start position of (0, 0).
+    let from_click = pointer
+        .with_grab(|s, g| s == serial && g.is::<smithay::input::pointer::ClickGrab<TheCore>>())
+        .unwrap_or(false);
+    if !from_click {
         return None;
     }
     let start_data = pointer.grab_start_data()?;
@@ -1129,6 +1407,214 @@ fn check_grab(
         return None;
     }
     Some(start_data)
+}
+
+/// Logical-pixel gap kept between a layer-rooted popup (bar menus, quick
+/// settings, notification center) and every edge of its output. Matches the
+/// 12 px outer margin used by floating bars and notification toasts, and maps
+/// to whole physical pixels at 100%, 125%, 150%, and 200% scale.
+const LAYER_POPUP_EDGE_GAP: i32 = 12;
+
+/// Shrink `rect` inward by `gap` on all four sides, keeping at least a 1x1
+/// target when the output is small.
+fn inset_popup_bounds(rect: Rectangle<i32, Logical>, gap: i32) -> Rectangle<i32, Logical> {
+    let gap = gap.max(0);
+    let gx = gap.min(rect.size.w.saturating_sub(1).max(0) / 2);
+    let gy = gap.min(rect.size.h.saturating_sub(1).max(0) / 2);
+    Rectangle::new(
+        (rect.loc.x.saturating_add(gx), rect.loc.y.saturating_add(gy)).into(),
+        (rect.size.w - 2 * gx, rect.size.h - 2 * gy).into(),
+    )
+}
+
+/// Resolve the constraining bounds for a layer-rooted popup in global logical
+/// coordinates. Background and Bottom layer popups (desktop icons, stacks,
+/// wallpaper menus) stay inside the output's non-exclusive zone so bars and
+/// docks never cover them. Top and Overlay popups (bars, docks, quick
+/// settings) keep the full output. Falls back to `output_geo` if `zone` is
+/// empty, smaller than the work-area floor, or outside the output (such as a
+/// hostile exclusive zone).
+fn layer_popup_bounds(
+    output_geo: Rectangle<i32, Logical>,
+    layer: Layer,
+    zone: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    if !matches!(layer, Layer::Background | Layer::Bottom) {
+        return output_geo;
+    }
+    const MIN_W: i32 = 320;
+    const MIN_H: i32 = 200;
+    let min_w = MIN_W.min(output_geo.size.w);
+    let min_h = MIN_H.min(output_geo.size.h);
+    let valid = zone.size.w > 0
+        && zone.size.h > 0
+        && zone.size.w >= min_w
+        && zone.size.h >= min_h
+        && zone.loc.x >= 0
+        && zone.loc.y >= 0
+        && zone
+            .loc
+            .x
+            .checked_add(zone.size.w)
+            .is_some_and(|r| r <= output_geo.size.w)
+        && zone
+            .loc
+            .y
+            .checked_add(zone.size.h)
+            .is_some_and(|b| b <= output_geo.size.h);
+    if valid {
+        Rectangle::new(output_geo.loc + zone.loc, zone.size)
+    } else {
+        output_geo
+    }
+}
+
+/// Place a popup inside `bounds`, expressed relative to `origin`
+/// (`root_loc + toplevel_coords`), returning `(placed, effective_target)`.
+///
+/// Layer-rooted popups try `bounds` inset by 12 px first so menus sit off every
+/// edge. Smithay applies flip, slide, and resize independently on X and Y, so
+/// each axis picks inset or full `bounds` on its own: an axis falls back to
+/// full `bounds` if the inset result reaches outside `bounds` on that axis, or
+/// if full `bounds` flips on that axis while the inset does not (which would
+/// otherwise drop the flip and slide over the anchor or shrink the popup).
+fn place_popup_geometry(
+    positioner: PositionerState,
+    bounds: Rectangle<i32, Logical>,
+    origin: Point<i32, Logical>,
+    on_layer: bool,
+) -> (Rectangle<i32, Logical>, Rectangle<i32, Logical>) {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::ConstraintAdjustment;
+
+    let mut full = bounds;
+    full.loc -= origin;
+    if !on_layer {
+        return (positioner.get_unconstrained_geometry(full), full);
+    }
+
+    let mut inset = inset_popup_bounds(bounds, LAYER_POPUP_EDGE_GAP);
+    inset.loc -= origin;
+
+    let placed_inset = positioner.get_unconstrained_geometry(inset);
+    let placed_full = positioner.get_unconstrained_geometry(full);
+
+    let base = positioner.get_geometry();
+    let flip_only = PositionerState {
+        constraint_adjustment: positioner.constraint_adjustment
+            & (ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY),
+        ..positioner
+    };
+    let flip_inset = flip_only.get_unconstrained_geometry(inset);
+    let flip_full = flip_only.get_unconstrained_geometry(full);
+
+    let inset_x_fits = placed_inset.loc.x >= full.loc.x
+        && placed_inset.loc.x.saturating_add(placed_inset.size.w)
+            <= full.loc.x.saturating_add(full.size.w);
+    let inset_y_fits = placed_inset.loc.y >= full.loc.y
+        && placed_inset.loc.y.saturating_add(placed_inset.size.h)
+            <= full.loc.y.saturating_add(full.size.h);
+
+    let full_flipped_x = flip_full.loc.x != base.loc.x;
+    let inset_flipped_x = flip_inset.loc.x != base.loc.x;
+    let use_full_x = !inset_x_fits || (full_flipped_x && !inset_flipped_x);
+
+    let full_flipped_y = flip_full.loc.y != base.loc.y;
+    let inset_flipped_y = flip_inset.loc.y != base.loc.y;
+    let use_full_y = !inset_y_fits || (full_flipped_y && !inset_flipped_y);
+
+    let (x, w, tx, tw) = if use_full_x {
+        (
+            placed_full.loc.x,
+            placed_full.size.w,
+            full.loc.x,
+            full.size.w,
+        )
+    } else {
+        (
+            placed_inset.loc.x,
+            placed_inset.size.w,
+            inset.loc.x,
+            inset.size.w,
+        )
+    };
+    let (y, h, ty, th) = if use_full_y {
+        (
+            placed_full.loc.y,
+            placed_full.size.h,
+            full.loc.y,
+            full.size.h,
+        )
+    } else {
+        (
+            placed_inset.loc.y,
+            placed_inset.size.h,
+            inset.loc.y,
+            inset.size.h,
+        )
+    };
+
+    (
+        Rectangle::new((x, y).into(), (w, h).into()),
+        Rectangle::new((tx, ty).into(), (tw, th).into()),
+    )
+}
+
+/// Place a popup inside `bounds` and keep it on its output.
+///
+/// `bounds` is the non-exclusive zone for Background and Bottom layer popups
+/// and the full output for everything else. The zone can be too small for a
+/// popup to fit (a short screen, an 8 px strip of wallpaper under a floating
+/// bar, a large exclusive zone from a hostile client), and then flip and slide
+/// leave the popup off screen. Each axis whose zone result reaches outside
+/// `output_geo` is placed again against the full output. An axis that already
+/// fits on the output keeps the zone result.
+fn place_popup_on_output(
+    positioner: PositionerState,
+    output_geo: Rectangle<i32, Logical>,
+    bounds: Rectangle<i32, Logical>,
+    origin: Point<i32, Logical>,
+    on_layer: bool,
+) -> (Rectangle<i32, Logical>, Rectangle<i32, Logical>) {
+    let (placed, target) = place_popup_geometry(positioner, bounds, origin, on_layer);
+    if bounds == output_geo {
+        return (placed, target);
+    }
+
+    let mut out = output_geo;
+    out.loc -= origin;
+    let x_fits = placed.loc.x >= out.loc.x
+        && placed.loc.x.saturating_add(placed.size.w) <= out.loc.x.saturating_add(out.size.w);
+    let y_fits = placed.loc.y >= out.loc.y
+        && placed.loc.y.saturating_add(placed.size.h) <= out.loc.y.saturating_add(out.size.h);
+    if x_fits && y_fits {
+        return (placed, target);
+    }
+
+    let (placed_out, target_out) = place_popup_geometry(positioner, output_geo, origin, true);
+    let (x, w, tx, tw) = if x_fits {
+        (placed.loc.x, placed.size.w, target.loc.x, target.size.w)
+    } else {
+        (
+            placed_out.loc.x,
+            placed_out.size.w,
+            target_out.loc.x,
+            target_out.size.w,
+        )
+    };
+    let (y, h, ty, th) = if y_fits {
+        (placed.loc.y, placed.size.h, target.loc.y, target.size.h)
+    } else {
+        (
+            placed_out.loc.y,
+            placed_out.size.h,
+            target_out.loc.y,
+            target_out.size.h,
+        )
+    };
+    (
+        Rectangle::new((x, y).into(), (w, h).into()),
+        Rectangle::new((tx, ty).into(), (tw, th).into()),
+    )
 }
 
 impl TheCore {
@@ -1148,7 +1634,7 @@ impl TheCore {
         // against the output whose layer map holds it): without the layer case a bar
         // popover — the settings gear menu — was never constrained and overflowed off
         // the screen edge.
-        let (root_loc, output_geo, on_layer) = if let Some(window) = self
+        let (root_loc, output_geo, bounds, on_layer) = if let Some(window) = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
@@ -1181,36 +1667,39 @@ impl TheCore {
             let Some(og) = self.space.output_geometry(&output) else {
                 return;
             };
-            (g.loc, og, false)
+            (g.loc, og, og, false)
         } else {
-            let Some((output, layer_loc)) = self.space.outputs().find_map(|o| {
+            // Read geometry, layer kind, and non-exclusive zone under one
+            // layer_map_for_output guard and drop it before doing anything else.
+            let Some((output, layer_loc, layer_kind, zone)) = self.space.outputs().find_map(|o| {
                 let map = layer_map_for_output(o);
                 let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
                 let g = map.layer_geometry(layer)?;
-                Some((o.clone(), g.loc))
+                Some((o.clone(), g.loc, layer.layer(), map.non_exclusive_zone()))
             }) else {
                 return;
             };
             let Some(og) = self.space.output_geometry(&output) else {
                 return;
             };
-            (og.loc + layer_loc, og, true)
+            let bounds = layer_popup_bounds(og, layer_kind, zone);
+            (og.loc + layer_loc, og, bounds, true)
         };
 
         let toplevel_coords = get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        let mut target = output_geo;
-        target.loc -= toplevel_coords;
-        target.loc -= root_loc;
-
-        let geo = popup.with_pending_state(|state| {
-            state.geometry = state.positioner.get_unconstrained_geometry(target);
-            state.geometry
+        let origin = root_loc + toplevel_coords;
+        let (geo, target) = popup.with_pending_state(|state| {
+            let (geo, target) =
+                place_popup_on_output(state.positioner, output_geo, bounds, origin, on_layer);
+            state.geometry = geo;
+            (geo, target)
         });
         // Kept from the off-screen-popover hunt (resolved: the layer-shell new_popup hook
         // below was missing) — still handy at debug level, LAYER-rooted popups only.
         if on_layer {
             tracing::debug!(
                 ?output_geo,
+                ?bounds,
                 ?root_loc,
                 ?toplevel_coords,
                 ?target,
@@ -1243,27 +1732,66 @@ impl TheCore {
         &self,
         output: &smithay::output::Output,
     ) -> Option<Rectangle<i32, Logical>> {
-        Some(output)
-            .and_then(|o| {
-                let geo = self.space.output_geometry(o)?;
-                let zone = layer_map_for_output(o).non_exclusive_zone();
-                // A hostile layer client can declare an exclusive zone/margin of
-                // billions, driving the non-exclusive zone to a huge NEGATIVE
-                // rect that collapses every app window to 1x1 (release) or panics
-                // (debug). The work area is the compositor's to decide — clamp
-                // the client-influenced zone to a sane floor and the output size.
-                const MIN_W: i32 = 320;
-                const MIN_H: i32 = 200;
-                let w = zone.size.w.clamp(MIN_W.min(geo.size.w), geo.size.w.max(1));
-                let h = zone.size.h.clamp(MIN_H.min(geo.size.h), geo.size.h.max(1));
-                // The zone loc can likewise be pushed off-screen; keep it within
-                // the output.
-                let lx = zone.loc.x.clamp(0, (geo.size.w - w).max(0));
-                let ly = zone.loc.y.clamp(0, (geo.size.h - h).max(0));
-                let loc = smithay::utils::Point::<i32, Logical>::from((lx, ly));
-                let size = smithay::utils::Size::<i32, Logical>::from((w, h));
-                Some(Rectangle::new(geo.loc + loc, size))
-            })
+        Some(output).and_then(|o| {
+            let geo = self.space.output_geometry(o)?;
+            let zone = layer_map_for_output(o).non_exclusive_zone();
+            // A hostile layer client can declare an exclusive zone/margin of
+            // billions, driving the non-exclusive zone to a huge NEGATIVE
+            // rect that collapses every app window to 1x1 (release) or panics
+            // (debug). The work area is the compositor's to decide — clamp
+            // the client-influenced zone to a sane floor and the output size.
+            const MIN_W: i32 = 320;
+            const MIN_H: i32 = 200;
+            let w = zone.size.w.clamp(MIN_W.min(geo.size.w), geo.size.w.max(1));
+            let h = zone.size.h.clamp(MIN_H.min(geo.size.h), geo.size.h.max(1));
+            // The zone loc can likewise be pushed off-screen; keep it within
+            // the output.
+            let lx = zone.loc.x.clamp(0, (geo.size.w - w).max(0));
+            let ly = zone.loc.y.clamp(0, (geo.size.h - h).max(0));
+            let loc = smithay::utils::Point::<i32, Logical>::from((lx, ly));
+            let size = smithay::utils::Size::<i32, Logical>::from((w, h));
+            Some(Rectangle::new(geo.loc + loc, size))
+        })
+    }
+
+    /// `output`'s [`LayoutArea`]: its work area ([`Self::work_area_of`]) and,
+    /// inside that, the part no shell bar covers ([`crate::layout::clear_of_bars`]).
+    /// Takes the output's layer map: call it with no layer map held.
+    pub(crate) fn layout_area_of(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<crate::layout::LayoutArea> {
+        use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
+        let work = self.work_area_of(output)?;
+        let geo = self.space.output_geometry(output)?;
+        let bars: Vec<_> = {
+            let map = layer_map_for_output(output);
+            map.layers()
+                .filter(|l| l.namespace().starts_with("theshell-bar:"))
+                .filter_map(|l| {
+                    let g = map.layer_geometry(l)?;
+                    let anchor =
+                        smithay::wayland::compositor::with_states(l.wl_surface(), |states| {
+                            states
+                                .cached_state
+                                .get::<LayerSurfaceCachedState>()
+                                .current()
+                                .anchor
+                        });
+                    let edge = crate::layout::BarEdge::of_anchor(
+                        anchor.contains(Anchor::TOP),
+                        anchor.contains(Anchor::BOTTOM),
+                        anchor.contains(Anchor::LEFT),
+                        anchor.contains(Anchor::RIGHT),
+                    )?;
+                    Some((Rectangle::new(geo.loc + g.loc, g.size), edge))
+                })
+                .collect()
+        };
+        Some(crate::layout::LayoutArea {
+            rect: work,
+            clear: crate::layout::clear_of_bars(work, &bars),
+        })
     }
 
     /// The layout's work area (see [`Self::layout_output`]). Falls back to a default
@@ -1284,16 +1812,20 @@ impl TheCore {
     /// layout output by the next `arrange` — tiling is single-output until per-output
     /// layouts land, and placing it elsewhere would only make it jump.
     pub(crate) fn pointer_work_area(&self) -> Rectangle<i32, Logical> {
-        let under = self.seat.get_pointer().map(|p| p.current_location()).and_then(|loc| {
-            let p = smithay::utils::Point::<i32, Logical>::from((loc.x as i32, loc.y as i32));
-            self.space
-                .outputs()
-                .find(|o| {
-                    !self.displays.mirrors.contains_key(&o.name())
-                        && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
-                })
-                .cloned()
-        });
+        let under = self
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .and_then(|loc| {
+                let p = smithay::utils::Point::<i32, Logical>::from((loc.x as i32, loc.y as i32));
+                self.space
+                    .outputs()
+                    .find(|o| {
+                        !self.displays.mirrors.contains_key(&o.name())
+                            && self.space.output_geometry(o).is_some_and(|g| g.contains(p))
+                    })
+                    .cloned()
+            });
         under
             .and_then(|o| self.work_area_of(&o))
             .unwrap_or_else(|| self.non_exclusive_geometry())
@@ -1318,6 +1850,7 @@ impl WlrLayerShellHandler for TheCore {
     // later reposition_request would get constrained, and a popover whose content never
     // changes would sit half off-screen forever.
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.reveal.popups_changed = true;
         self.unconstrain_popup(&popup);
         // PROMOTE it, do not track it again. `XdgShellHandler::new_popup` already
         // called track_popup for this surface; a layer popup has no parent yet at that
@@ -1360,12 +1893,10 @@ impl WlrLayerShellHandler for TheCore {
             ?_layer,
             "mapping layer surface"
         );
+        self.reveal.panels_changed = true;
         // A remap on the same wl_surface (a fresh role after an earlier destroy)
         // is live again — stop legalizing its commits.
         self.dead_layer_surfaces.remove(&surface.wl_surface().id());
-        // The first shell surface (bar/wallpaper) means the desktop is
-        // assembling: fade the boot splash out under it.
-        self.dismiss_boot_splash();
         let mut map = layer_map_for_output(&output);
         if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace.clone())) {
             tracing::warn!(?err, "failed to map layer surface");
@@ -1389,10 +1920,14 @@ impl WlrLayerShellHandler for TheCore {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        self.reveal.panels_changed = true;
+        self.reveal.layers_changed = true;
         // From here on this wl_surface's commits must dodge smithay's stale
         // layer validation (see `new_surface` for the full story).
         self.dead_layer_surfaces.insert(surface.wl_surface().id());
         let mut was_grid = false;
+        let mut zones_changed = false;
+        let mut free_changed = false;
         if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
             let map = layer_map_for_output(o);
             let layer = map
@@ -1401,15 +1936,51 @@ impl WlrLayerShellHandler for TheCore {
                 .cloned();
             layer.map(|layer| (map, layer))
         }) {
+            let before = map.non_exclusive_zone();
             map.unmap_layer(&layer);
+            map.arrange();
+            free_changed = map.non_exclusive_zone() != before;
+            // A shell bar's band counts in the clear area Chill and the snaps use,
+            // even when it reserves no space (a floating dock).
+            zones_changed = map.non_exclusive_zone() != before
+                || layer.namespace().starts_with("theshell-bar:");
             was_grid = layer.namespace() == crate::overview::GRID_NAMESPACE;
         }
-        // The app grid client went away (it crashed, or was killed) while the
-        // overview showed the app grid: a grid stage with no grid would hold the
-        // keyboard for nothing. Back to the window picker.
+        // Whether the grid surface was on screen. A hidden grid keeps its surface
+        // with no buffer until it exits.
+        let grid_was_showing = was_grid && self.grid_buffer_attached;
+        if was_grid {
+            self.grid_buffer_attached = false;
+        }
+        // A bar that went away (a profile switch, a crash) gives its space back:
+        // reflow the windows (and refit the snapped ones), as a bar that maps does.
+        if zones_changed {
+            self.arrange_all();
+        }
+        if free_changed {
+            self.publish_free_areas();
+        }
         if was_grid && self.overview.app_grid {
-            tracing::warn!("the app grid's surface went away during the app grid; back to the window picker");
-            self.set_overview_stage(1, true);
+            if grid_was_showing {
+                // The grid crashed or was killed while it drew stage 2: a grid
+                // stage with no grid would hold the keyboard for nothing. Back to
+                // the window picker.
+                tracing::warn!("the app grid's surface went away during the app grid; back to the window picker");
+                self.set_overview_stage(1, true);
+            } else if self.grid_retries < crate::state::GRID_RETRY_LIMIT {
+                // A hidden grid went away, most likely on its idle exit, and the
+                // StateChanged(2) it got on the way out is lost. Start a grid for
+                // stage 2. A grid child that crashed before its first buffer
+                // still falls back to the picker when it is reaped. The respawn
+                // counts against the same budget as the reaper's, so a grid that
+                // dies before its first buffer cannot respawn forever when its
+                // reap is handled before its disconnect.
+                self.grid_retries += 1;
+                self.ensure_grid_for_overview();
+            } else {
+                tracing::warn!("the hidden app grid kept going away during the app grid; back to the window picker");
+                self.set_overview_stage(1, true);
+            }
         }
         // A GNOME-dash we'd stashed (unmapped because the overview was closed) can be
         // destroyed while stashed — drop it so we never try to re-map a dead surface.
@@ -1421,6 +1992,7 @@ impl WlrLayerShellHandler for TheCore {
         if self.modal.as_ref() == Some(surface.wl_surface()) {
             self.modal = None;
             self.modal_ns = None;
+            self.ensure_workspace_invariant();
             // The seat still holds the dead surface as pointer focus until the next motion;
             // re-resolve it now so the first click after the modal goes to the real target.
             self.refresh_pointer_focus();
@@ -1437,17 +2009,46 @@ impl WlrLayerShellHandler for TheCore {
 delegate_layer_shell!(TheCore);
 
 impl TheCore {
-    /// Whether `window` floats in the active layout (per-window in Mixed).
-    fn window_floats(&self, window: &Window) -> bool {
-        // The layout of the screen the window is ON — each output has its own.
-        let output = self.output_name_for_window(window);
+    /// The screen whose layout answers for `window` on the active workspace: the one
+    /// that tracks it, else the one under its centre. Right after a hand-over (a
+    /// float dropped on another screen) the centre can still lie on the screen it
+    /// came from until the client commits the size its new screen gave it, and that
+    /// screen's layout no longer holds it (see `layout::tracked_floats`).
+    pub(crate) fn layout_output_for_window(&self, window: &Window) -> String {
+        let under = self.output_name_for_window(window);
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return under;
+        };
         let ws = &self.workspaces[self.active_workspace];
+        if ws.layout(&under).is_none_or(|l| l.tracks(id)) {
+            return under;
+        }
+        ws.layouts
+            .iter()
+            .find(|(_, l)| l.tracks(id))
+            .map_or(under, |(name, _)| name.clone())
+    }
+
+    /// Whether `window` floats in the active layout (per-window in Mixed).
+    pub(crate) fn window_floats(&self, window: &Window) -> bool {
+        let ws = &self.workspaces[self.active_workspace];
+        // The layout that tracks the window decides; see `layout::tracked_floats`.
+        if let Some(floats) = crate::layout::window_state(window).and_then(|s| {
+            crate::layout::tracked_floats(ws.layouts.values().map(|l| l.as_ref()), s.id)
+        }) {
+            return floats;
+        }
+        // Tracked by none: the layout of the screen the window is ON.
+        let output = self.output_name_for_window(window);
         match ws.layout(&output) {
             Some(layout) => crate::layout::window_state(window)
                 .map(|s| layout.floats(s.id))
                 .unwrap_or_else(|| layout.allows_floating()),
-            // Nothing laid out on that screen yet: the workspace's MODE decides.
-            None => matches!(ws.kind, crate::layout::LayoutKind::Floating),
+            // Nothing laid out on that screen yet: the mode it would get decides.
+            None => {
+                let kind = self.kind_for_output(self.active_workspace, ws.kind, &output);
+                kind.floats_everything() || kind == crate::layout::LayoutKind::Chill
+            }
         }
     }
 
@@ -1461,21 +2062,106 @@ impl TheCore {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
-        let out = self.output_name_for_window(window);
+        let out = self.layout_output_for_window(window);
         self.with_layout_on(&out, |layout, _space, _area| layout.cancel_recenter(id));
+    }
+
+    /// Queue `make_room_around` for a window whose move or resize ended, as `why`
+    /// says. Only the first window in an empty queue inserts the idle, and a
+    /// window already queued is not added again: it keeps its place in the queue
+    /// and takes the newer `why`.
+    pub(crate) fn queue_make_room(&mut self, window: &Window, why: crate::layout::Settled) {
+        if let Some(queued) = self.make_room_queue.iter_mut().find(|(w, _)| w == window) {
+            queued.1 = why;
+            return;
+        }
+        let first = self.make_room_queue.is_empty();
+        self.make_room_queue.push((window.clone(), why));
+        if first {
+            let _ = self.loop_handle.insert_idle(|d| d.state.drain_make_room());
+        }
+    }
+
+    /// Run `make_room_around` for up to `MAKE_ROOM_PER_IDLE` queued windows, and
+    /// queue another idle for the rest. calloop runs an idle inserted during a
+    /// dispatch on the next dispatch, so a frame can render in between. The loop
+    /// blocks in poll until an event arrives, so the re-arm also wakes it.
+    pub(crate) fn drain_make_room(&mut self) {
+        const MAKE_ROOM_PER_IDLE: usize = 4;
+        // A push now could move the window the user is dragging or resizing, and
+        // its grab would put it back where it started on the next motion. The
+        // queue waits, and the event loop drains it once the grab is over.
+        if crate::grabs::interactive_grab_held() {
+            self.make_room_parked = true;
+            return;
+        }
+        let n = self.make_room_queue.len().min(MAKE_ROOM_PER_IDLE);
+        let batch: Vec<(Window, crate::layout::Settled)> =
+            self.make_room_queue.drain(..n).collect();
+        if !self.make_room_queue.is_empty() {
+            let _ = self.loop_handle.insert_idle(|d| d.state.drain_make_room());
+            self.loop_signal.wakeup();
+        }
+        for (window, why) in batch {
+            self.make_room_around(&window, why);
+        }
+    }
+
+    /// A user move or resize of `window` ended: let the layout of the screen it is
+    /// on make room around it (Chill fits it back into its group and centres the
+    /// group again). Runs
+    /// from an idle after the grab is gone, never inside a grab callback, so the
+    /// windows it moves glide and the pointer can be re-focused.
+    pub(crate) fn make_room_around(&mut self, window: &Window, why: crate::layout::Settled) {
+        if !window.alive() || self.space.element_location(window).is_none() {
+            return; // closed, or stashed by a workspace switch that ended the grab
+        }
+        let out = self.output_name_for_window(window);
+        // A drag across screens leaves the source screen's layout counting it as
+        // its own; a later close there would close a gap it no longer leaves.
+        // Chill closes that gap now instead, on the arrange the event loop runs
+        // after this dispatch.
+        if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+            let ws = &mut self.workspaces[self.active_workspace];
+            for (_, layout) in ws.layouts.iter_mut().filter(|(name, _)| **name != out) {
+                layout.release(id);
+            }
+        }
+        let moved = self.with_layout_on(&out, |layout, space, area| {
+            layout.make_room(space, area, window, why)
+        });
+        if moved {
+            self.queue_redraw();
+            self.refresh_pointer_focus();
+            // The moved windows moved without a commit of their own: the
+            // workspace switcher's miniatures read this snapshot.
+            self.refresh_windows_snapshot();
+        }
     }
 
     pub(crate) fn start_window_move(
         &mut self,
         window: Window,
-        start_data: PointerGrabStartData<Self>,
+        mut start_data: PointerGrabStartData<Self>,
         serial: Serial,
     ) -> bool {
+        // A fullscreen window stays where it is: the drag would restore a
+        // maximised one's old size below, with the Fullscreen state still set.
+        // The grabs still end on their own if a window goes fullscreen mid-drag.
+        if crate::layout::is_fullscreen(&window) {
+            return false;
+        }
         self.cancel_pending_centre(&window);
+        // The user places it now: it stays when its old screen returns.
+        self.forget_away(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(mut initial_window_location) = self.space.element_location(&window) else {
             return false;
         };
+        let moved = window.clone();
+        // The size the move asks the window for when it gives back a size
+        // (an unmaximise or an unsnap); see `snap_grab_end`.
+        let mut restore_size = None;
         // GNOME: dragging a MAXIMISED window restores it first, at its pre-maximise
         // size under the pointer. Dragged at the maximised size, its centre could
         // never cross into a screen narrower than the window — a 2560-wide browser
@@ -1486,11 +2172,8 @@ impl TheCore {
         // origin workspace pinned for its return would otherwise keep an empty
         // workspace alive.
         // A fresh drag of the window supersedes a drop's reconcile exemption for it.
-        if self
-            .reconcile_exempt
-            .is_some_and(|(id, _)| crate::layout::window_state(&window).is_some_and(|s| s.id == id))
-        {
-            self.reconcile_exempt = None;
+        if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+            self.reconcile_exempt.remove(&id);
         }
         if let Some(prev) = crate::layout::premaximize_geometry(&window) {
             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
@@ -1519,9 +2202,12 @@ impl TheCore {
                 // is dragging it — returning it (return_from_fullscreen_workspace)
                 // would switch workspaces under the drag — so the pin goes, and the
                 // home stops being a temporary one: it is an ordinary workspace now,
-                // collapsing when it empties like any other.
+                // collapsing when it empties like any other. A fixed number of
+                // workspaces has no room for another, so there it stays temporary.
                 self.maximize_homes.remove(&id);
-                if self.fullscreen_origins.remove(&id).is_some() {
+                if self.fullscreen_origins.remove(&id).is_some()
+                    && self.workspace_policy == crate::workspace::WorkspacePolicy::Dynamic
+                {
                     let idx = self.active_workspace;
                     self.workspaces[idx].fullscreen_home = false;
                 }
@@ -1535,17 +2221,42 @@ impl TheCore {
             }
             self.space.map_element(window.clone(), loc, true);
             initial_window_location = loc;
+            restore_size = Some(prev.size);
+            // The restored window is anchored at the pointer as it is now, which a
+            // client's late move request can put past the press: measure the
+            // grab's motion from there too, as the unsnap below does.
+            start_data.location = p;
         }
-        if self.window_floats(&window) {
+        // Pick the grab while the window still sits where the snap put it. The
+        // unsnap below moves it but its old size stays committed until the client
+        // answers, so its centre can land on another screen whose layout tiles.
+        // A window whose snap still holds floats on the screen it is
+        // snapped on, whatever size the client still has committed.
+        let floats = self.snap_holds_now(&window) || self.window_floats(&window);
+        // Dragging an edge-snapped window away gives back its size from before
+        // the snap, the same way (`crate::snap`).
+        if let Some((loc, size)) = self.snap_unsnap_for_drag(&window, pointer.current_location()) {
+            initial_window_location = loc;
+            restore_size = Some(size);
+            // The restored window is anchored at the pointer as it is now, which
+            // a client's late move request can put past the press: the grab
+            // measures its motion from there too.
+            start_data.location = pointer.current_location();
+        }
+        if floats {
             let grab = MoveSurfaceGrab {
                 start_data,
                 window,
                 initial_window_location,
+                restore_size,
+                released: false,
+                hold: crate::grabs::GrabHold::new(),
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
         } else {
             let grab = DragTileGrab {
                 start_data,
+                output: self.layout_output_for_window(&window),
                 window,
                 initial_window_location,
                 last_location: pointer.current_location(),
@@ -1554,6 +2265,9 @@ impl TheCore {
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
         }
+        // The user moves it now: a late commit of an earlier resize must not pull
+        // it back. After set_grab, whose teardown of a live resize starts a wait.
+        resize_grab::cancel(&moved);
         true
     }
 
@@ -1567,14 +2281,19 @@ impl TheCore {
         serial: Serial,
         cursor: Point<f64, Logical>,
     ) -> bool {
-        if !self.window_floats(&window) {
+        if !self.window_floats(&window) || crate::layout::is_fullscreen(&window) {
             return false;
         }
         self.cancel_pending_centre(&window);
+        self.forget_away(&window);
         let pointer = self.seat.get_pointer().unwrap();
         let Some(loc) = self.space.element_location(&window) else {
             return false;
         };
+        // A fresh resize supersedes a drop's reconcile exemption, as a drag does.
+        if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+            self.reconcile_exempt.remove(&id);
+        }
         let size = window.geometry().size;
         // Pick the corner nearest the cursor (split the window at its mid-lines).
         let mut edges = resize_grab::ResizeEdge::empty();
@@ -1584,6 +2303,7 @@ impl TheCore {
         edges.set(resize_grab::ResizeEdge::LEFT, cursor.x < midx);
         edges.set(resize_grab::ResizeEdge::BOTTOM, cursor.y >= midy);
         edges.set(resize_grab::ResizeEdge::TOP, cursor.y < midy);
+        self.snap_resize_start(&window, crate::snap::Edges::from(edges));
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Resizing);
@@ -1620,7 +2340,10 @@ impl TheCore {
         // set (app_id may only arrive a commit or two after mapping), so the autofloat
         // check below sees it — but NOT once the window's placement was already decided
         // (auto or a manual Super+F), or the re-sync would fight that decision.
-        let output = self.output_name_for_window(&window);
+        // Asked of the layout that holds the window: one just handed to a narrower
+        // screen can still have its centre on the old one, whose layout forgot it and
+        // would float it again as a new dialog.
+        let output = self.layout_output_for_window(&window);
         let decided = crate::layout::window_state(&window).is_some_and(|s| {
             self.workspaces[self.active_workspace]
                 .layout(&output)
@@ -1631,7 +2354,7 @@ impl TheCore {
                 .is_some_and(|id| self.always_float_apps.contains(&id));
             crate::layout::set_force_float(&window, force);
         }
-        let out = self.output_name_for_window(&window);
+        let out = output;
         let floated = self.with_layout_on(&out, |layout, space, area| {
             layout.autofloat_dialog(space, area, &window)
         });
@@ -1651,14 +2374,37 @@ impl TheCore {
         // the flag survives, so the next post-grab commit retries it (the gate above
         // lets that commit through).
         if !grabbed {
-            let recentered = self
-                .with_layout_on(&out, |layout, space, area| {
-                    layout.settle_recenter(space, area, &window)
-                });
+            // A new window waits for its first placement on the screen it opened
+            // on. A first buffer more than twice as wide as that screen puts its
+            // centre on the next one, which knows nothing of it.
+            let id = crate::layout::window_state(&window).map(|s| s.id);
+            let ws = &self.workspaces[self.active_workspace];
+            let settle_out = id
+                .and_then(|id| {
+                    self.layout_outputs()
+                        .into_iter()
+                        .map(|o| o.name())
+                        .find(|name| ws.layout(name).is_some_and(|l| l.awaits_placement(id)))
+                })
+                .unwrap_or(out);
+            let recentered = self.with_layout_on(&settle_out, |layout, space, area| {
+                layout.settle_recenter(space, area, &window)
+            });
             if recentered {
+                self.reveal.windows_changed = true;
                 self.queue_redraw();
                 // The centre can move the dialog out from under the cursor.
                 self.refresh_pointer_focus();
+            }
+        } else if let Some(id) = crate::layout::window_state(&window).map(|s| s.id) {
+            // Held back by the grab. A Chill window waiting for its place gets it
+            // when the grab ends, also if its client never commits again. The
+            // event loop arranges only once no pointer grab is left, so a client
+            // holding its own popup grab gets one arrange when that ends, not one
+            // per dispatch.
+            let ws = &self.workspaces[self.active_workspace];
+            if ws.layouts.values().any(|l| l.awaits_placement(id)) {
+                crate::layout::chill::place_after_grab();
             }
         }
     }
@@ -1720,7 +2466,13 @@ impl TheCore {
         // respected and the exclusive zone is accounted for. `arrange()` returns true
         // when the layer layout (and thus the exclusive/non-exclusive zones) actually
         // changed — e.g. a bar mapped, resized, or moved to another edge.
+        let free = map.non_exclusive_zone();
         let zones_changed = map.arrange();
+        let free_changed = map.non_exclusive_zone() != free;
+        self.reveal.layers_changed |= zones_changed
+            || map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .is_some_and(|l| self.reveal.changed(l, &map, &output));
 
         let initial_configure_sent = with_states(surface, |states| {
             states
@@ -1742,6 +2494,9 @@ impl TheCore {
         let mapped_dash_committed = map
             .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
             .is_some_and(|l| crate::state::is_dash_namespace(l.namespace()));
+        let mapped_grid_committed = map
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .is_some_and(|l| l.namespace() == crate::overview::GRID_NAMESPACE);
         drop(map);
         if mapped_dash_committed {
             self.reconcile_dash_layers();
@@ -1756,6 +2511,9 @@ impl TheCore {
             self.arrange_all();
             self.queue_redraw();
         }
+        if free_changed {
+            self.publish_free_areas();
+        }
 
         // If a modal role was requested before its surface reached the layer map, this
         // commit may have just mapped it — apply the pending grant now (before the focus
@@ -1766,6 +2524,28 @@ impl TheCore {
         // layer surface like the launcher, or unmapped one (null buffer). Re-derive
         // keyboard focus from the current layer stack either way.
         self.refresh_layer_keyboard_focus();
+
+        // When an on-demand app grid maps after the stage-2 entry animation has
+        // already settled, hand pointer focus to it so a stationary cursor can
+        // click immediately without moving first. Only on the commit that first
+        // attaches a buffer: the grid commits on every hover and page change, and
+        // a pointer walk per commit is work for nothing.
+        if mapped_grid_committed {
+            let has_buffer =
+                with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
+            let first_buffer = has_buffer && !self.grid_buffer_attached;
+            self.grid_buffer_attached = has_buffer;
+            if first_buffer
+                && self.overview.app_grid
+                && !self.overview_anim_active()
+                && self
+                    .seat
+                    .get_pointer()
+                    .is_some_and(|p| !p.is_grabbed() && p.current_focus().as_ref() != Some(surface))
+            {
+                self.refresh_pointer_focus();
+            }
+        }
     }
 
     /// Is `surface` a window stashed on a workspace that is not showing?
@@ -1780,13 +2560,17 @@ impl TheCore {
 
     /// The toplevel surface of the topmost window on the active workspace, on the
     /// pointer's screen when that has one, else anywhere.
-    fn top_window_surface(&self) -> Option<WlSurface> {
-        let pointer_output = self.seat.get_pointer().map(|p| self.output_name_at(p.current_location()));
-        let on_pointer = self
-            .space
-            .elements()
-            .rev()
-            .find(|w| w.alive() && pointer_output.as_ref().is_some_and(|o| self.output_name_for_window(w) == *o));
+    pub(crate) fn top_window_surface(&self) -> Option<WlSurface> {
+        let pointer_output = self
+            .seat
+            .get_pointer()
+            .map(|p| self.output_name_at(p.current_location()));
+        let on_pointer = self.space.elements().rev().find(|w| {
+            w.alive()
+                && pointer_output
+                    .as_ref()
+                    .is_some_and(|o| self.output_name_for_window(w) == *o)
+        });
         on_pointer
             .or_else(|| self.space.elements().rev().find(|w| w.alive()))
             .and_then(|w| w.toplevel())
@@ -1809,6 +2593,9 @@ impl TheCore {
     ///   (or already cleared). If the user had moved focus to another window, we
     ///   respect that and just drop the saved state.
     pub(crate) fn refresh_layer_keyboard_focus(&mut self) {
+        if self.locked() {
+            return;
+        }
         // A system modal holds the keyboard exclusively (set_modal grabbed it); no
         // layer/window focus change may take it while the modal is up.
         if self.modal.as_ref().is_some_and(|s| s.alive()) {
@@ -1836,7 +2623,10 @@ impl TheCore {
             let map = layer_map_for_output(output);
             // `layers()` is bottom-to-top; walk it top-down.
             for l in map.layers().rev() {
-                if bars_hidden && l.layer() == smithay::wayland::shell::wlr_layer::Layer::Top {
+                if self.reveal.hidden(l)
+                    || self.magic.takes_no_input(l.namespace())
+                    || (bars_hidden && l.layer() == smithay::wayland::shell::wlr_layer::Layer::Top)
+                {
                     continue;
                 }
                 let has_buffer =
@@ -1847,13 +2637,16 @@ impl TheCore {
                 }
                 // The app grid client keeps the keyboard only while the overview
                 // shows the app grid: it stays mapped through its fade-out.
-                let grid_away = !self.overview.app_grid && l.namespace() == crate::overview::GRID_NAMESPACE;
+                let grid_away =
+                    !self.overview.app_grid && l.namespace() == crate::overview::GRID_NAMESPACE;
                 match layer_keyboard_interactivity(l) {
                     KeyboardInteractivity::Exclusive if grid_away => {}
                     KeyboardInteractivity::Exclusive => {
                         target.get_or_insert_with(|| l.wl_surface().clone());
                     }
-                    KeyboardInteractivity::OnDemand => on_demand_mapped.push(l.wl_surface().clone()),
+                    KeyboardInteractivity::OnDemand => {
+                        on_demand_mapped.push(l.wl_surface().clone())
+                    }
                     KeyboardInteractivity::None => {}
                 }
             }
@@ -1904,6 +2697,10 @@ impl TheCore {
 
         match target {
             Some(layer) => {
+                // An exclusive keyboard layer (launcher, app grid, screenshot)
+                // preempts any open Alt+Tab switcher so keys go to the layer
+                // and releasing Alt cannot pull focus back underneath it.
+                self.cancel_switcher();
                 if prev.is_none() {
                     // window -> layer: remember the window to return to. A live
                     // on-demand grant hands over the window IT took the keyboard
@@ -1923,6 +2720,14 @@ impl TheCore {
                 // stayed mapped (set_focus alone doesn't touch xdg_toplevel.activated).
                 self.set_window_activation(None);
                 keyboard.set_focus(self, Some(layer), SERIAL_COUNTER.next_serial());
+                // A shake ends with a stationary pointer. Route the first
+                // wheel notch to the sheet, even before the next motion.
+                if self.magic.sheet_open()
+                    && self.focused_layer_namespace().as_deref() == Some("theshell-magic")
+                    && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed())
+                {
+                    self.refresh_pointer_focus();
+                }
             }
             None => {
                 // The owning layer went away. Restore the saved window only if the
@@ -1942,6 +2747,14 @@ impl TheCore {
                             self.focus_new_window(&win);
                             return;
                         }
+                    }
+                    // The layer is still up and only stopped asking for the keyboard
+                    // alone (exclusive to on-demand): it keeps the keyboard as if
+                    // it had been clicked, so Tab goes on working in it.
+                    if let Some(layer) = prev.filter(|l| on_demand_mapped.contains(l)) {
+                        self.focus_before_on_demand = self.focus_before_layer.take();
+                        self.on_demand_layer = Some(layer);
+                        return;
                     }
                     let saved = self.focus_before_layer.take();
                     let showing = |s: &WlSurface| {
@@ -1971,16 +2784,19 @@ impl TheCore {
         }
     }
 
+    /// The mapped window in `space` whose toplevel owns `surface`, if any.
+    pub(crate) fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned()
+    }
+
     /// The screen a window stashed on an inactive workspace sits on, from its saved
     /// location — by its toplevel surface. `None` when it is not stashed anywhere
     /// (or its location is on no live screen).
     fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
-        let (window, loc) = self
-            .workspaces
-            .iter()
-            .flat_map(|ws| ws.stashed.iter())
-            .find(|(w, _)| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
-            .map(|(w, loc)| (w.clone(), *loc))?;
+        let (window, loc) = self.stashed_entry(surface)?;
         // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
         // decide ownership — a window straddling two screens must resolve to the
         // same one everywhere.
@@ -1992,11 +2808,13 @@ impl TheCore {
 
     /// The topmost ON-DEMAND layer surface under `pos` on the Overlay or Top layer
     /// (where bars and HUDs live; windows sit above Bottom/Background), if any.
+    /// A desktop widget (Bottom) counts where no window covers it. While Super is
+    /// down every widget does: the keyboard tells it that the press moves it.
     pub(crate) fn on_demand_layer_under(&self, pos: Point<f64, Logical>) -> Option<WlSurface> {
         let output = self.space.outputs().find(|o| {
             self.space
                 .output_geometry(o)
-                .is_some_and(|geo| geo.contains(pos.to_i32_round()))
+                .is_some_and(|geo| geo.to_f64().contains(pos))
         })?;
         let local = pos - self.space.output_geometry(output)?.loc.to_f64();
         // A bar under a fullscreen window is not there to click, and one sliding
@@ -2010,7 +2828,10 @@ impl TheCore {
             }
             map.layers_on(Layer::Top).rev().find(|l| {
                 map.layer_geometry(l).is_some_and(|geo| {
-                    let at = crate::barhide::place(l, geo, screen, bars_hidden).0;
+                    if self.reveal.hidden(l) {
+                        return false;
+                    }
+                    let at = self.reveal.place(l, geo, screen, bars_hidden).0;
                     Rectangle::new(at, geo.size).to_f64().contains(local)
                 })
             })
@@ -2019,10 +2840,30 @@ impl TheCore {
             .layer_under(Layer::Overlay, local)
             .or_else(top_under)
             .filter(|l| {
-                matches!(layer_keyboard_interactivity(l), KeyboardInteractivity::OnDemand)
+                matches!(
+                    layer_keyboard_interactivity(l),
+                    KeyboardInteractivity::OnDemand
+                )
             })
             .map(|l| l.wl_surface().clone());
-        found
+        if found.is_some() || map.layer_under(Layer::Overlay, local).is_some() {
+            return found;
+        }
+        let logo = || {
+            self.seat
+                .get_keyboard()
+                .is_some_and(|k| k.modifier_state().logo)
+        };
+        let widget = map
+            .layer_under(Layer::Bottom, local)
+            .filter(|l| l.namespace().starts_with(crate::blur::WIDGET_NAMESPACE))
+            .filter(|l| {
+                logo() || layer_keyboard_interactivity(l) == KeyboardInteractivity::OnDemand
+            })
+            .map(|l| l.wl_surface().clone())?;
+        drop(map);
+        // Nothing may be in front of it: no bar, no window, no menu.
+        (self.surface_under(pos)?.0 == widget).then_some(widget)
     }
 
     /// A click on an ON-DEMAND layer hands it the keyboard — non-modally: the next
@@ -2045,7 +2886,7 @@ impl TheCore {
 
     /// Is `surface` the toplevel of a window mapped in the Space right now — a place
     /// keyboard focus can be handed back to?
-    fn is_mapped_toplevel(&self, surface: &WlSurface) -> bool {
+    pub(crate) fn is_mapped_toplevel(&self, surface: &WlSurface) -> bool {
         surface.alive()
             && self
                 .space
@@ -2115,8 +2956,10 @@ impl<K> GateMemory<K> {
 /// The inputs `maybe_autofloat` decides from: the app_id (per-app float pins),
 /// the parent (a dialog), the size limits (a fixed-size window), the arrange
 /// epoch (an arrange may move the window into a layout that has not placed it),
-/// and whether the window has a size yet (the settle centre waits for its first
-/// sized commit, which otherwise changes none of the other inputs).
+/// whether the window has a size yet (the settle centre waits for its first
+/// sized commit, which otherwise changes none of the other inputs), and whether
+/// it fills its screen (Chill places a window that opened fullscreen or
+/// maximised on the commit that leaves that state, review).
 #[derive(Debug)]
 struct AutofloatKey {
     app_id: Option<String>,
@@ -2125,6 +2968,7 @@ struct AutofloatKey {
     max_size: (i32, i32),
     epoch: u64,
     sized: bool,
+    filled: bool,
 }
 
 struct AutofloatSeen(std::cell::RefCell<GateMemory<AutofloatKey>>);
@@ -2152,6 +2996,10 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
             .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
             .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()));
         let app_id = data.as_ref().and_then(|g| g.app_id.as_deref());
+        let filled = data.as_ref().is_some_and(|g| {
+            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+            g.current.states.contains(XdgState::Fullscreen) || g.current.states.contains(XdgState::Maximized)
+        });
         states
             .data_map
             .insert_if_missing(|| AutofloatSeen(std::cell::RefCell::new(GateMemory::default())));
@@ -2167,6 +3015,7 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
                     && k.app_id.as_deref() == app_id
                     && k.parent == parent
                     && k.sized == sized
+                    && k.filled == filled
             },
             || AutofloatKey {
                 app_id: app_id.map(str::to_string),
@@ -2175,6 +3024,7 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
                 max_size,
                 epoch,
                 sized,
+                filled,
             },
             grabbed,
         )
@@ -2183,7 +3033,7 @@ fn autofloat_gate(window: &Window, epoch: u64, grabbed: bool) -> bool {
 
 /// How a layer surface asked for the keyboard: exclusive (a modal owner), on demand
 /// (keyboard on click, given back on a window click), or not at all.
-fn layer_keyboard_interactivity(layer: &LayerSurface) -> KeyboardInteractivity {
+pub(crate) fn layer_keyboard_interactivity(layer: &LayerSurface) -> KeyboardInteractivity {
     use smithay::wayland::shell::wlr_layer::LayerSurfaceCachedState;
     with_states(layer.wl_surface(), |states| {
         states
@@ -2250,19 +3100,40 @@ impl SeatHandler for TheCore {
         _seat: &Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
+        use smithay::input::pointer::CursorImageStatus;
+        if matches!(
+            (&self.cursor_status, &image),
+            (CursorImageStatus::Hidden, CursorImageStatus::Hidden)
+        ) || matches!(
+            (&self.cursor_status, &image),
+            (CursorImageStatus::Named(a), CursorImageStatus::Named(b)) if a == b
+        ) {
+            return;
+        }
+        let prev_pad = self.cursor_padding_logical();
         self.cursor_status = image;
+        self.cursors
+            .sync_animation_status(&self.loop_handle, &self.cursor_status);
         self.screencopy_cursor_image_changed();
         // Only the udev backend draws the cursor (nested, the host compositor owns it),
         // so only it needs a frame for the new image.
         if self.udev.is_some() {
-            self.queue_redraw();
+            self.queue_redraw_cursor_change(prev_pad);
         }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.live.fields.focus(focused);
+        self.usage_focus(focused);
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
-        set_data_device_focus(dh, seat, client);
+        self.shortcut_focus_changed(client.as_ref().map(|c| c.id()));
+        smithay::wayland::selection::primary_selection::set_primary_focus(
+            &self.display_handle,
+            seat,
+            client.clone(),
+        );
+        set_data_device_focus(&self.display_handle, seat, client);
         // A toplevel gaining focus may need bringing into view (a Smeary lane that
         // is scrolled off screen).
         let window = focused.and_then(|s| {
@@ -2272,8 +3143,17 @@ impl SeatHandler for TheCore {
                 .cloned()
         });
         if let Some(window) = window {
+            if let Some(st) = crate::layout::window_state(&window) {
+                self.note_mru_focus(st.id);
+            }
             self.layout_note_focus(&window);
         }
+        // Focus moving off the window that opened the snap assist dismisses it.
+        self.snap_focus_changed(focused);
+        self.voice_focus_changed();
+        // A pointer constraint needs its window to have the keyboard. This runs
+        // inside keyboard focus handling, so the check waits for the idle queue.
+        self.constraint_queue_refresh();
     }
 }
 
@@ -2328,7 +3208,40 @@ fn layer_arrange_rank(layer: &LayerSurface) -> u8 {
 //
 
 impl SelectionHandler for TheCore {
-    type SelectionUserData = ();
+    type SelectionUserData = u64;
+
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        // Smithay accepts primary selections only from the keyboard client.
+        // Remember the focused surface at that moment, even if focus later moves.
+        if ty == smithay::wayland::selection::SelectionTarget::Primary {
+            self.magic.primary_owner = source
+                .and_then(|_| seat.get_keyboard()?.current_focus())
+                .map(|s| s.id());
+        } else {
+            self.clipboard_id = self.clipboard_id.wrapping_add(1);
+            self.clipboard = None;
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        _ty: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        id: &Self::SelectionUserData,
+    ) {
+        if *id == self.clipboard_id {
+            if let Some(content) = &self.clipboard {
+                crate::search_panel::write_selection(fd, content.clone(), mime_type == "image/png");
+            }
+        }
+    }
 }
 
 impl DataDeviceHandler for TheCore {
@@ -2341,6 +3254,14 @@ impl ClientDndGrabHandler for TheCore {}
 impl ServerDndGrabHandler for TheCore {}
 
 delegate_data_device!(TheCore);
+impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for TheCore {
+    fn primary_selection_state(
+        &self,
+    ) -> &smithay::wayland::selection::primary_selection::PrimarySelectionState {
+        &self.primary
+    }
+}
+smithay::delegate_primary_selection!(TheCore);
 
 //
 // Output
@@ -2348,6 +3269,7 @@ delegate_data_device!(TheCore);
 
 impl OutputHandler for TheCore {}
 delegate_output!(TheCore);
+crate::imagecopy::delegate_image_copy!(TheCore);
 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for TheCore {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
@@ -2371,10 +3293,40 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for TheCore {
 }
 smithay::delegate_xdg_system_bell!(TheCore);
 smithay::delegate_viewporter!(TheCore);
+// Smithay checks the pointer focus and enter serial before calling cursor_image.
+// The shape manager also accepts tablet tools if we add a tablet seat later.
+impl smithay::wayland::tablet_manager::TabletSeatHandler for TheCore {}
+smithay::delegate_cursor_shape!(TheCore);
+smithay::delegate_pointer_gestures!(TheCore);
 
 #[cfg(test)]
 mod tests {
-    use super::{token_fits, TOKEN_MAX, TOKEN_MAX_PER_CLIENT};
+    use super::{
+        outputs_overlapping_window_bounds, overview_commit_targets, token_fits, TOKEN_MAX,
+        TOKEN_MAX_PER_CLIENT,
+    };
+    use smithay::utils::Rectangle;
+
+    #[test]
+    fn a_settled_overview_repaints_only_the_screen_showing_the_window() {
+        // A video in a miniature on DP-1 repaints DP-1, not every monitor.
+        assert_eq!(
+            overview_commit_targets(false, Some(vec!["DP-1".into()])),
+            Some(vec!["DP-1".to_string()])
+        );
+        // A window of another workspace owned by no screen's strip repaints nothing.
+        assert_eq!(
+            overview_commit_targets(false, Some(Vec::new())),
+            Some(Vec::new())
+        );
+        // A surface that is not a window (a popup) could be anywhere: every screen.
+        assert_eq!(overview_commit_targets(false, None), None);
+        // While the picture moves by itself, every screen paints anyway.
+        assert_eq!(
+            overview_commit_targets(true, Some(vec!["DP-1".into()])),
+            None
+        );
+    }
 
     #[test]
     fn one_client_cannot_take_every_activation_token() {
@@ -2386,6 +3338,27 @@ mod tests {
         // The global cap still holds.
         assert!(!token_fits(TOKEN_MAX, 0));
         assert!(token_fits(0, 0));
+    }
+
+    #[test]
+    fn shrinking_subsurface_commit_redraws_previously_overlapped_output() {
+        let outputs = [
+            ("DP-1", Rectangle::new((0, 0).into(), (1920, 1080).into())),
+            (
+                "DP-2",
+                Rectangle::new((1920, 0).into(), (1920, 1080).into()),
+            ),
+            (
+                "DP-3",
+                Rectangle::new((3840, 0).into(), (1920, 1080).into()),
+            ),
+        ];
+        // Pre-commit subsurface extended onto DP-2; after shrinking, the window
+        // sits strictly on DP-1. Both DP-1 and DP-2 must redraw while DP-3 stays idle.
+        let prev = Rectangle::new((1600, 100).into(), (500, 400).into());
+        let current = Rectangle::new((1600, 100).into(), (300, 400).into());
+        let hit = outputs_overlapping_window_bounds(outputs, current, Some(prev), None);
+        assert_eq!(hit, vec!["DP-1".to_string(), "DP-2".to_string()]);
     }
 }
 
@@ -2424,3 +3397,644 @@ mod autofloat_gate_tests {
         assert!(!m.step(|k| *k == 1, || 1, false));
     }
 }
+
+#[cfg(test)]
+mod layer_popup_bounds_tests {
+    use super::{
+        inset_popup_bounds, layer_popup_bounds, place_popup_geometry, place_popup_on_output,
+        LAYER_POPUP_EDGE_GAP,
+    };
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
+        Anchor, ConstraintAdjustment, Gravity,
+    };
+    use smithay::utils::{Logical, Point, Rectangle, Size};
+    use smithay::wayland::shell::wlr_layer::Layer;
+    use smithay::wayland::shell::xdg::PositionerState;
+
+    const ALL_ADJUSTMENTS: ConstraintAdjustment = ConstraintAdjustment::SlideX
+        .union(ConstraintAdjustment::SlideY)
+        .union(ConstraintAdjustment::FlipX)
+        .union(ConstraintAdjustment::FlipY)
+        .union(ConstraintAdjustment::ResizeX)
+        .union(ConstraintAdjustment::ResizeY);
+
+    // GTK 4.24 gtkpopover.c (create_popup_layout) sends FLIP_Y | SLIDE_X for
+    // TOP/BOTTOM popovers and FLIP_X | SLIDE_Y for LEFT/RIGHT popovers.
+    const GTK_VERTICAL_HINTS: ConstraintAdjustment =
+        ConstraintAdjustment::FlipY.union(ConstraintAdjustment::SlideX);
+    const GTK_HORIZONTAL_HINTS: ConstraintAdjustment =
+        ConstraintAdjustment::FlipX.union(ConstraintAdjustment::SlideY);
+
+    fn popover_positioner(
+        anchor_rect: Rectangle<i32, Logical>,
+        size: (i32, i32),
+        anchor: Anchor,
+        gravity: Gravity,
+        constraint_adjustment: ConstraintAdjustment,
+    ) -> PositionerState {
+        PositionerState {
+            rect_size: Size::from(size),
+            anchor_rect,
+            anchor_edges: anchor,
+            gravity,
+            constraint_adjustment,
+            ..PositionerState::default()
+        }
+    }
+
+    fn assert_bar_edges_keep_gap(
+        vertical_hints: ConstraintAdjustment,
+        horizontal_hints: ConstraintAdjustment,
+    ) {
+        let output = Rectangle::new((0, 0).into(), (1280, 800).into());
+
+        // Top bar, quick settings button near the right edge.
+        let top_root = Point::<i32, Logical>::from((0, 0));
+        let top_pos = popover_positioner(
+            Rectangle::new((1180, 0).into(), (92, 32).into()),
+            (410, 477),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            vertical_hints,
+        );
+        let (placed, _) = place_popup_geometry(top_pos, output, top_root, true);
+        assert_eq!(placed.loc.x + placed.size.w, 1280 - LAYER_POPUP_EDGE_GAP);
+        assert_eq!(placed.loc.y, 32);
+
+        // Bottom bar, quick settings button near the right edge.
+        let bottom_root = Point::<i32, Logical>::from((0, 768));
+        let bottom_pos = popover_positioner(
+            Rectangle::new((1180, 0).into(), (92, 32).into()),
+            (410, 477),
+            Anchor::Top,
+            Gravity::Top,
+            vertical_hints,
+        );
+        let (placed, _) = place_popup_geometry(bottom_pos, output, bottom_root, true);
+        assert_eq!(placed.loc.x + placed.size.w, 1280 - LAYER_POPUP_EDGE_GAP);
+        assert_eq!(bottom_root.y + placed.loc.y + placed.size.h, 768);
+
+        // Left vertical bar, quick settings button near the bottom edge.
+        let left_root = Point::<i32, Logical>::from((0, 0));
+        let left_pos = popover_positioner(
+            Rectangle::new((0, 764).into(), (64, 28).into()),
+            (422, 465),
+            Anchor::Right,
+            Gravity::Right,
+            horizontal_hints,
+        );
+        let (placed, _) = place_popup_geometry(left_pos, output, left_root, true);
+        assert_eq!(placed.loc.y + placed.size.h, 800 - LAYER_POPUP_EDGE_GAP);
+        assert_eq!(placed.loc.x, 64);
+
+        // Right vertical bar, quick settings button near the bottom edge.
+        let right_root = Point::<i32, Logical>::from((1216, 0));
+        let right_pos = popover_positioner(
+            Rectangle::new((0, 764).into(), (64, 28).into()),
+            (422, 465),
+            Anchor::Left,
+            Gravity::Left,
+            horizontal_hints,
+        );
+        let (placed, _) = place_popup_geometry(right_pos, output, right_root, true);
+        assert_eq!(placed.loc.y + placed.size.h, 800 - LAYER_POPUP_EDGE_GAP);
+        assert_eq!(right_root.x + placed.loc.x + placed.size.w, 1216);
+
+        // Floating top bar (12 px margin): popover aligns with the bar's right edge.
+        let float_root = Point::<i32, Logical>::from((12, 12));
+        let float_pos = popover_positioner(
+            Rectangle::new((1156, 0).into(), (92, 32).into()),
+            (410, 477),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            vertical_hints,
+        );
+        let (placed, _) = place_popup_geometry(float_pos, output, float_root, true);
+        assert_eq!(
+            float_root.x + placed.loc.x + placed.size.w,
+            1280 - LAYER_POPUP_EDGE_GAP
+        );
+    }
+
+    #[test]
+    fn inset_keeps_margin_and_clamps_small_outputs() {
+        let out = Rectangle::new((1920, 0).into(), (1280, 800).into());
+        assert_eq!(
+            inset_popup_bounds(out, LAYER_POPUP_EDGE_GAP),
+            Rectangle::new((1932, 12).into(), (1256, 776).into())
+        );
+
+        let tiny = Rectangle::new((0, 0).into(), (20, 10).into());
+        let shrunk = inset_popup_bounds(tiny, LAYER_POPUP_EDGE_GAP);
+        assert_eq!(shrunk, Rectangle::new((9, 4).into(), (2, 2).into()));
+
+        let unit = Rectangle::new((5, 7).into(), (1, 1).into());
+        assert_eq!(inset_popup_bounds(unit, LAYER_POPUP_EDGE_GAP), unit);
+    }
+
+    #[test]
+    fn layer_popovers_stop_short_of_screen_edges_on_all_bar_edges() {
+        assert_bar_edges_keep_gap(ALL_ADJUSTMENTS, ALL_ADJUSTMENTS);
+    }
+
+    #[test]
+    fn quick_settings_keeps_edge_gap_with_gtk_hints() {
+        assert_bar_edges_keep_gap(GTK_VERTICAL_HINTS, GTK_HORIZONTAL_HINTS);
+    }
+
+    #[test]
+    fn edge_anchored_gtk_menus_fall_back_to_full_output() {
+        let output = Rectangle::new((0, 0).into(), (1280, 800).into());
+        let root = Point::<i32, Logical>::from((0, 0));
+
+        // Desktop right-click at the bottom pixel (y = H - 1), BOTTOM popover
+        // with GTK's real FLIP_Y | SLIDE_X hints. Flipping above y = 799 lands
+        // inside the 12 px inset band, so Y falls back to the full output while
+        // X keeps the inset target.
+        let bottom_pixel = popover_positioner(
+            Rectangle::new((640, 799).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, target) = place_popup_geometry(bottom_pixel, output, root, true);
+        assert!(
+            output.contains_rect(placed),
+            "placed {placed:?} off output {output:?}"
+        );
+        assert_eq!(placed, Rectangle::new((530, 639).into(), (220, 160).into()));
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 800).into()));
+
+        // Bottom-right corner right-click (x = W - 1, y = H - 1): Y flips using
+        // the full output and X keeps the 12 px right-edge gap.
+        let bottom_right = popover_positioner(
+            Rectangle::new((1279, 799).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, target) = place_popup_geometry(bottom_right, output, root, true);
+        assert!(output.contains_rect(placed));
+        assert_eq!(
+            placed,
+            Rectangle::new((1048, 639).into(), (220, 160).into())
+        );
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 800).into()));
+
+        // Same BOTTOM popover anchored 10 px above the bottom edge (y = H - 10).
+        let near_bottom = popover_positioner(
+            Rectangle::new((640, 790).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_geometry(near_bottom, output, root, true);
+        assert!(
+            output.contains_rect(placed),
+            "placed {placed:?} off output {output:?}"
+        );
+        assert_eq!(placed, Rectangle::new((530, 630).into(), (220, 160).into()));
+
+        // RIGHT popover anchored 10 px inside the right edge (x = W - 10) with
+        // GTK's real FLIP_X | SLIDE_Y hints.
+        let near_right = popover_positioner(
+            Rectangle::new((1270, 400).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Right,
+            Gravity::Right,
+            GTK_HORIZONTAL_HINTS,
+        );
+        let (placed, target) = place_popup_geometry(near_right, output, root, true);
+        assert!(
+            output.contains_rect(placed),
+            "placed {placed:?} off output {output:?}"
+        );
+        assert_eq!(
+            placed,
+            Rectangle::new((1050, 320).into(), (220, 160).into())
+        );
+        assert_eq!(target, Rectangle::new((0, 12).into(), (1280, 776).into()));
+    }
+
+    #[test]
+    fn inset_rejected_flip_falls_back_per_axis_for_resize_and_slide() {
+        let root = Point::<i32, Logical>::from((0, 0));
+
+        // 1. Desktop Stacks popover (442 px tall) on row 4 (y = 448..536) of a
+        // 1280x720 output with FlipY | SlideX | ResizeY. Against the 12 px
+        // inset, flipping to y = 6 is rejected and ResizeY would shrink it to
+        // 172 px below the icon. Per-axis fallback flips on Y at full height
+        // and keeps the 12 px X gap.
+        let out_720 = Rectangle::new((0, 0).into(), (1280, 720).into());
+        let stacks_pos = popover_positioner(
+            Rectangle::new((116, 448).into(), (88, 88).into()),
+            (410, 442),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            ConstraintAdjustment::FlipY
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::ResizeY,
+        );
+        let (placed, target) = place_popup_geometry(stacks_pos, out_720, root, true);
+        assert_eq!(placed, Rectangle::new((12, 6).into(), (410, 442).into()));
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 720).into()));
+
+        // 2. 780 px tall resizable popover anchored at y = 786 on 1280x800:
+        // inset would reject the flip (y = 6 < 12) and shrink it to 1 px tall.
+        let out_800 = Rectangle::new((0, 0).into(), (1280, 800).into());
+        let tall_resizable = popover_positioner(
+            Rectangle::new((640, 786).into(), (1, 1).into()),
+            (220, 780),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            ConstraintAdjustment::FlipY
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::ResizeY,
+        );
+        let (placed, target) = place_popup_geometry(tall_resizable, out_800, root, true);
+        assert_eq!(placed, Rectangle::new((530, 6).into(), (220, 780).into()));
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 800).into()));
+
+        // 3. FlipY | SlideY near row 4: inset rejects flip (y = 8 < 12) and
+        // SlideY would drag the popup across its own anchor (y = 450..490).
+        // Per-axis fallback flips cleanly above the anchor instead.
+        let flip_slide_y = popover_positioner(
+            Rectangle::new((640, 450).into(), (88, 40).into()),
+            (220, 442),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            ConstraintAdjustment::FlipY | ConstraintAdjustment::SlideY,
+        );
+        let (placed, target) = place_popup_geometry(flip_slide_y, out_720, root, true);
+        assert_eq!(placed.loc.y, 8);
+        assert_eq!(placed.loc.y + placed.size.h, 450);
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 720).into()));
+
+        // 4. Tall non-resizable top-bar popover that overflows Y on 1280x720:
+        // Y falls back to full output while X keeps the 12 px right-edge gap.
+        let tall_fixed = popover_positioner(
+            Rectangle::new((1180, 0).into(), (92, 32).into()),
+            (410, 700),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, target) = place_popup_geometry(tall_fixed, out_720, root, true);
+        assert_eq!(placed.loc.x + placed.size.w, 1280 - LAYER_POPUP_EDGE_GAP);
+        assert_eq!(placed.loc.y, 32);
+        assert_eq!(placed.size.h, 700);
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 720).into()));
+    }
+
+    #[test]
+    fn offset_second_output_keeps_edge_gap_and_toplevel_popups_stay_full() {
+        let output = Rectangle::new((1920, 0).into(), (1280, 800).into());
+
+        // Top bar on a second output at (1920, 0).
+        let top_root = Point::<i32, Logical>::from((1920, 0));
+        let top_pos = popover_positioner(
+            Rectangle::new((1180, 0).into(), (92, 32).into()),
+            (410, 477),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_geometry(top_pos, output, top_root, true);
+        let global = Rectangle::new(placed.loc + top_root, placed.size);
+        assert!(output.contains_rect(global));
+        assert_eq!(
+            global.loc.x + global.size.w,
+            1920 + 1280 - LAYER_POPUP_EDGE_GAP
+        );
+        assert_eq!(global.loc.y, 32);
+
+        // Floating top bar (12 px margin) on the same second output.
+        let float_root = Point::<i32, Logical>::from((1932, 12));
+        let float_pos = popover_positioner(
+            Rectangle::new((1156, 0).into(), (92, 32).into()),
+            (410, 477),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_geometry(float_pos, output, float_root, true);
+        let global = Rectangle::new(placed.loc + float_root, placed.size);
+        assert!(output.contains_rect(global));
+        assert_eq!(
+            global.loc.x + global.size.w,
+            1920 + 1280 - LAYER_POPUP_EDGE_GAP
+        );
+
+        // Non-layer toplevel popups still constrain to the full output (no inset).
+        let (placed_toplevel, target_toplevel) =
+            place_popup_geometry(top_pos, output, top_root, false);
+        let global_toplevel = Rectangle::new(placed_toplevel.loc + top_root, placed_toplevel.size);
+        assert_eq!(global_toplevel.loc.x + global_toplevel.size.w, 1920 + 1280);
+        assert_eq!(
+            target_toplevel,
+            Rectangle::new((0, 0).into(), (1280, 800).into())
+        );
+    }
+
+    #[test]
+    fn wallpaper_popups_stay_by_the_click_on_rotated_offset_outputs() {
+        use smithay::desktop::{Space, Window};
+        use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+        use smithay::utils::Transform;
+
+        for (transform, origin) in [(Transform::_90, (-864, 80)), (Transform::_270, (2048, 80))] {
+            let output = Output::new(
+                "portrait".into(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "test".into(),
+                    model: "test".into(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: (1920, 1080).into(),
+                    refresh: 60_000,
+                }),
+                Some(transform),
+                Some(Scale::Fractional(1.25)),
+                None,
+            );
+            let mut space = Space::<Window>::default();
+            space.map_output(&output, origin);
+            let screen = space.output_geometry(&output).unwrap();
+            assert_eq!(screen.size, (864, 1536).into());
+
+            let click = (18, 560).into();
+            let positioner = popover_positioner(
+                Rectangle::new(click, (1, 1).into()),
+                (180, 340),
+                Anchor::Bottom,
+                Gravity::Bottom,
+                GTK_VERTICAL_HINTS,
+            );
+            let work_area = Rectangle::new((0, 32).into(), (864, 1472).into());
+            let bounds = layer_popup_bounds(screen, Layer::Background, work_area);
+            let (placed, _) = place_popup_on_output(positioner, screen, bounds, screen.loc, true);
+            assert!(screen.contains_rect(Rectangle::new(screen.loc + placed.loc, placed.size)));
+            assert_eq!(placed.loc.y, click.y + 1);
+            assert!(placed.loc.x <= click.x && click.x < placed.loc.x + placed.size.w);
+        }
+    }
+
+    #[test]
+    fn background_and_bottom_popups_stay_inside_non_exclusive_zone() {
+        let output = Rectangle::new((0, 0).into(), (1280, 720).into());
+        let root = Point::<i32, Logical>::from((0, 0));
+
+        // 1. Desktop Stacks under a 32 px top bar: zone is y = 32..720, inset
+        // is y = 44..708. A Stack that fits above row 4 inside the zone flips
+        // above the icon and never goes behind the top bar; one taller than the
+        // 416 px above row 4 stays below the icon and shrinks via ResizeY, also
+        // staying inside the non-exclusive zone.
+        let top_bar_zone = Rectangle::new((0, 32).into(), (1280, 688).into());
+        let bounds = layer_popup_bounds(output, Layer::Background, top_bar_zone);
+        assert_eq!(bounds, top_bar_zone);
+        let stack_hints = ConstraintAdjustment::SlideX
+            | ConstraintAdjustment::FlipY
+            | ConstraintAdjustment::ResizeX
+            | ConstraintAdjustment::ResizeY;
+
+        // 16-file Stack (390 px tall) at row 4: flips cleanly inside inset
+        // (y = 58, 26 px below the 32 px top bar) with 12 px left gap.
+        let stack_fits_inset = popover_positioner(
+            Rectangle::new((116, 448).into(), (88, 88).into()),
+            (410, 390),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            stack_hints,
+        );
+        let (placed, target) = place_popup_on_output(stack_fits_inset, output, bounds, root, true);
+        assert!(top_bar_zone.contains_rect(placed));
+        assert_eq!(placed, Rectangle::new((12, 58).into(), (410, 390).into()));
+        assert_eq!(target, Rectangle::new((12, 44).into(), (1256, 664).into()));
+
+        // 410 px Stack at row 4: flipping lands at y = 38 (inside the 12 px
+        // top inset band below the 32 px bar, still inside top_bar_zone), so Y
+        // falls back to top_bar_zone and keeps full height without touching the
+        // top bar, while X keeps the 12 px gap.
+        let stack_fits_zone = popover_positioner(
+            Rectangle::new((116, 448).into(), (88, 88).into()),
+            (410, 410),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            stack_hints,
+        );
+        let (placed, target) = place_popup_on_output(stack_fits_zone, output, bounds, root, true);
+        assert!(top_bar_zone.contains_rect(placed));
+        assert_eq!(placed, Rectangle::new((12, 38).into(), (410, 410).into()));
+        assert_eq!(target, Rectangle::new((12, 32).into(), (1256, 688).into()));
+
+        // 24-file Stack (454 px tall) at row 4: flipping above would cross the
+        // 32 px top bar (y = -6 < 32), so it stays below the icon and shrinks
+        // to 172 px inside inset, with nothing hidden behind the top bar.
+        let stack_too_tall = popover_positioner(
+            Rectangle::new((116, 448).into(), (88, 88).into()),
+            (410, 454),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            stack_hints,
+        );
+        let (placed, target) = place_popup_on_output(stack_too_tall, output, bounds, root, true);
+        assert!(top_bar_zone.contains_rect(placed));
+        assert_eq!(placed, Rectangle::new((12, 536).into(), (410, 172).into()));
+        assert_eq!(target, Rectangle::new((12, 44).into(), (1256, 664).into()));
+
+        // 24-file Stack (454 px tall) at row 5 (y = 548): flips above at full
+        // height (y = 94, 62 px below the 32 px top bar).
+        let stack_row5 = popover_positioner(
+            Rectangle::new((116, 548).into(), (88, 88).into()),
+            (410, 454),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            stack_hints,
+        );
+        let (placed, target) = place_popup_on_output(stack_row5, output, bounds, root, true);
+        assert!(top_bar_zone.contains_rect(placed));
+        assert_eq!(placed, Rectangle::new((12, 94).into(), (410, 454).into()));
+        assert_eq!(target, Rectangle::new((12, 44).into(), (1256, 664).into()));
+
+        // Same behavior on Layer::Bottom (used by desktop layers).
+        assert_eq!(
+            layer_popup_bounds(output, Layer::Bottom, top_bar_zone),
+            top_bar_zone
+        );
+
+        // 2. Desktop right-click near the bottom with a 48 px bottom bar
+        // (zone y = 0..672): opens above the bottom bar, and keeps the 12 px X
+        // gap near the right edge.
+        let bottom_bar_zone = Rectangle::new((0, 0).into(), (1280, 672).into());
+        let bounds = layer_popup_bounds(output, Layer::Background, bottom_bar_zone);
+        assert_eq!(bounds, bottom_bar_zone);
+        let menu_pos = popover_positioner(
+            Rectangle::new((1279, 670).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, target) = place_popup_on_output(menu_pos, output, bounds, root, true);
+        assert!(bottom_bar_zone.contains_rect(placed));
+        assert_eq!(
+            placed,
+            Rectangle::new((1048, 510).into(), (220, 160).into())
+        );
+        assert_eq!(target, Rectangle::new((12, 0).into(), (1256, 672).into()));
+
+        // 3. Degenerate or hostile exclusive zones fall back to the full output.
+        let mut negative_w = Rectangle::new((0, 0).into(), (100, 720).into());
+        negative_w.size.w = -5000;
+        for bad in [
+            Rectangle::new((0, 0).into(), (0, 0).into()),
+            negative_w,
+            Rectangle::new((0, 0).into(), (50, 50).into()),
+            Rectangle::new((-10, 0).into(), (1280, 720).into()),
+            Rectangle::new((100, 0).into(), (1280, 720).into()),
+        ] {
+            assert_eq!(layer_popup_bounds(output, Layer::Background, bad), output);
+        }
+
+        // 4. Top and Overlay layer popups ignore the non-exclusive zone and
+        // keep the full output target unchanged.
+        let dual_bar_zone = Rectangle::new((0, 32).into(), (1280, 640).into());
+        assert_eq!(
+            layer_popup_bounds(output, Layer::Top, dual_bar_zone),
+            output
+        );
+        assert_eq!(
+            layer_popup_bounds(output, Layer::Overlay, dual_bar_zone),
+            output
+        );
+        let qs_pos = popover_positioner(
+            Rectangle::new((1186, 0).into(), (86, 32).into()),
+            (410, 477),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let top_bounds = layer_popup_bounds(output, Layer::Top, dual_bar_zone);
+        let (placed, target) = place_popup_geometry(qs_pos, top_bounds, root, true);
+        assert_eq!(placed, Rectangle::new((858, 32).into(), (410, 477).into()));
+        assert_eq!(target, Rectangle::new((12, 12).into(), (1256, 696).into()));
+    }
+
+    #[test]
+    fn zone_popups_fall_back_to_the_output_per_axis_when_the_zone_cannot_hold_them() {
+        let root = Point::<i32, Logical>::from((0, 0));
+        let output = Rectangle::new((0, 0).into(), (1280, 720).into());
+        let on_output = |r: Rectangle<i32, Logical>, o: Rectangle<i32, Logical>| {
+            r.loc.x >= o.loc.x
+                && r.loc.y >= o.loc.y
+                && r.loc.x + r.size.w <= o.loc.x + o.size.w
+                && r.loc.y + r.size.h <= o.loc.y + o.size.h
+        };
+
+        // 1. Asthma preset: 46 px bottom bar with an 8 px bottom margin, so the
+        // zone is y = 0..666 while the strip under the bar is still wallpaper.
+        // A right-click there cannot fit the desktop menu inside the zone, so Y
+        // falls back to the output and the menu flips above the click.
+        let asthma_zone = Rectangle::new((0, 0).into(), (1280, 666).into());
+        let bounds = layer_popup_bounds(output, Layer::Background, asthma_zone);
+        assert_eq!(bounds, asthma_zone);
+        let under_bar = popover_positioner(
+            Rectangle::new((640, 716).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_on_output(under_bar, output, bounds, root, true);
+        assert!(on_output(placed, output), "{placed:?}");
+        assert_eq!(placed, Rectangle::new((530, 556).into(), (220, 160).into()));
+
+        // Bottom-left corner beside the bar: X keeps the zone's 12 px gap, Y
+        // falls back to the output.
+        let corner = popover_positioner(
+            Rectangle::new((5, 690).into(), (1, 1).into()),
+            (220, 160),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, target) = place_popup_on_output(corner, output, bounds, root, true);
+        assert!(on_output(placed, output), "{placed:?}");
+        assert_eq!(placed, Rectangle::new((12, 530).into(), (220, 160).into()));
+        assert_eq!(target.loc.x, 12);
+        assert_eq!(target.size.w, 1256);
+
+        // 2. Hostile zone at the 200 px height floor: a client reserving 520 px
+        // at the top leaves y = 520..720. A 300 px menu at y = 650 flips above
+        // the click on the output instead of running off the bottom.
+        let short_zone = Rectangle::new((0, 520).into(), (1280, 200).into());
+        let bounds = layer_popup_bounds(output, Layer::Background, short_zone);
+        assert_eq!(bounds, short_zone);
+        let tall_menu = popover_positioner(
+            Rectangle::new((640, 650).into(), (1, 1).into()),
+            (220, 300),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_on_output(tall_menu, output, bounds, root, true);
+        assert!(on_output(placed, output), "{placed:?}");
+        assert_eq!(placed, Rectangle::new((530, 350).into(), (220, 300).into()));
+
+        // Hostile zone at the 320 px width floor: x = 960..1280. A 410 px
+        // SlideX popover cannot fit, so X slides on the output and Y keeps the
+        // zone result.
+        let narrow_zone = Rectangle::new((960, 0).into(), (320, 720).into());
+        let bounds = layer_popup_bounds(output, Layer::Background, narrow_zone);
+        assert_eq!(bounds, narrow_zone);
+        let wide_menu = popover_positioner(
+            Rectangle::new((1100, 300).into(), (1, 1).into()),
+            (410, 200),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_on_output(wide_menu, output, bounds, root, true);
+        assert!(on_output(placed, output), "{placed:?}");
+        assert_eq!(placed, Rectangle::new((858, 301).into(), (410, 200).into()));
+
+        // 3. Short screen: 1024x640 with a 32 px top bar. A 340 px menu at
+        // y = 350 overflows the bottom, and the flip to y = 10 would cross the
+        // bar, so the zone rejects both. The output accepts the flip.
+        let small = Rectangle::new((0, 0).into(), (1024, 640).into());
+        let small_zone = Rectangle::new((0, 32).into(), (1024, 608).into());
+        let bounds = layer_popup_bounds(small, Layer::Background, small_zone);
+        assert_eq!(bounds, small_zone);
+        let menu = popover_positioner(
+            Rectangle::new((500, 350).into(), (1, 1).into()),
+            (220, 340),
+            Anchor::Bottom,
+            Gravity::Bottom,
+            GTK_VERTICAL_HINTS,
+        );
+        let (placed, _) = place_popup_on_output(menu, small, bounds, root, true);
+        assert!(on_output(placed, small), "{placed:?}");
+        assert_eq!(placed, Rectangle::new((390, 10).into(), (220, 340).into()));
+
+        // 4. Zones are output-local, bounds are global: an output at x = 1920
+        // with a 32 px top bar.
+        let second = Rectangle::new((1920, 0).into(), (1280, 720).into());
+        let zone = Rectangle::new((0, 32).into(), (1280, 688).into());
+        assert_eq!(
+            layer_popup_bounds(second, Layer::Background, zone),
+            Rectangle::new((1920, 32).into(), (1280, 688).into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests;
+#[cfg(test)]
+mod interrupted_tests;

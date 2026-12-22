@@ -48,6 +48,16 @@ pub fn config_path() -> Option<PathBuf> {
     )
 }
 
+/// The user's `theshell` folder, next to its `config.json`.
+pub fn user_dir() -> Option<PathBuf> {
+    let file = resolve(
+        None,
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )?;
+    file.parent().map(PathBuf::from)
+}
+
 /// What reading `config.json` gave.
 #[derive(Debug)]
 pub enum ConfigDoc {
@@ -67,9 +77,10 @@ pub const SYSTEM_CONFIG: &str = "/etc/xdg/theshell/config.json";
 
 /// Every config the Core may read, first one that exists wins (CONFIG.md, "Where
 /// it lives"): `$THESHELL_CONFIG` when set, the user config, the system one.
-/// The in-tree default the bar falls back to last sets none of the Core's keys
-/// (only bars and wallpaper, with no per-bar blur), so the Core stops at the
-/// system config and uses its built-in defaults after it.
+/// The Core stops at the system config and uses its built-in defaults after it.
+/// It does not read the in-tree default the bar falls back to last. That file
+/// sets one Core key, `layout.workspaceStrip`, and the session copies it to the
+/// user config at the first login (session/workspace-systemd-session.sh).
 pub fn config_chain() -> Vec<PathBuf> {
     chain_of(
         std::env::var_os("THESHELL_CONFIG"),
@@ -78,10 +89,18 @@ pub fn config_chain() -> Vec<PathBuf> {
     )
 }
 
-fn chain_of(theshell: Option<OsString>, xdg: Option<OsString>, home: Option<OsString>) -> Vec<PathBuf> {
+fn chain_of(
+    theshell: Option<OsString>,
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+) -> Vec<PathBuf> {
     let explicit = theshell.filter(|s| !s.is_empty()).map(PathBuf::from);
     let user = resolve(None, xdg, home);
-    explicit.into_iter().chain(user).chain([PathBuf::from(SYSTEM_CONFIG)]).collect()
+    explicit
+        .into_iter()
+        .chain(user)
+        .chain([PathBuf::from(SYSTEM_CONFIG)])
+        .collect()
 }
 
 /// Read and parse the first config of [`config_chain`] that exists.
@@ -129,13 +148,28 @@ mod tests {
     #[test]
     fn only_a_missing_file_means_defaults() {
         use std::io::{Error, ErrorKind};
-        assert!(matches!(parse_doc(Err(Error::from(ErrorKind::NotFound))), ConfigDoc::Missing));
-        assert!(matches!(parse_doc(Err(Error::other("EIO"))), ConfigDoc::Failed));
-        assert!(matches!(parse_doc(Ok(String::new())), ConfigDoc::Failed), "an empty file is a write in progress");
-        assert!(matches!(parse_doc(Ok("{\"layout\":".into())), ConfigDoc::Failed));
+        assert!(matches!(
+            parse_doc(Err(Error::from(ErrorKind::NotFound))),
+            ConfigDoc::Missing
+        ));
+        assert!(matches!(
+            parse_doc(Err(Error::other("EIO"))),
+            ConfigDoc::Failed
+        ));
+        assert!(
+            matches!(parse_doc(Ok(String::new())), ConfigDoc::Failed),
+            "an empty file is a write in progress"
+        );
+        assert!(matches!(
+            parse_doc(Ok("{\"layout\":".into())),
+            ConfigDoc::Failed
+        ));
         assert!(matches!(parse_doc(Ok("{}".into())), ConfigDoc::Parsed(_)));
         for not_an_object in ["[]", "3", "null", "\"config\"", "true"] {
-            assert!(matches!(parse_doc(Ok(not_an_object.into())), ConfigDoc::Failed), "{not_an_object}");
+            assert!(
+                matches!(parse_doc(Ok(not_an_object.into())), ConfigDoc::Failed),
+                "{not_an_object}"
+            );
         }
     }
 
@@ -144,10 +178,20 @@ mod tests {
         use std::io::{Error, ErrorKind};
         let missing = || Err(Error::from(ErrorKind::NotFound));
         let system = || Ok(r#"{"shell":{"blur":false}}"#.to_string());
-        assert!(matches!(read_first([missing(), missing(), system()]), ConfigDoc::Parsed(d) if d["shell"]["blur"] == false));
-        assert!(matches!(read_first([missing(), Ok("{}".into()), system()]), ConfigDoc::Parsed(d) if d.get("shell").is_none()));
-        assert!(matches!(read_first([Ok("{".into()), system()]), ConfigDoc::Failed), "a broken file is not skipped");
-        assert!(matches!(read_first([missing(), missing()]), ConfigDoc::Missing));
+        assert!(
+            matches!(read_first([missing(), missing(), system()]), ConfigDoc::Parsed(d) if d["shell"]["blur"] == false)
+        );
+        assert!(
+            matches!(read_first([missing(), Ok("{}".into()), system()]), ConfigDoc::Parsed(d) if d.get("shell").is_none())
+        );
+        assert!(
+            matches!(read_first([Ok("{".into()), system()]), ConfigDoc::Failed),
+            "a broken file is not skipped"
+        );
+        assert!(matches!(
+            read_first([missing(), missing()]),
+            ConfigDoc::Missing
+        ));
     }
 
     #[test]
@@ -155,12 +199,19 @@ mod tests {
         let o = |s: &str| Some(OsString::from(s));
         assert_eq!(
             chain_of(o("/tmp/x.json"), o("/custom"), o("/home/u")),
-            [PathBuf::from("/tmp/x.json"), PathBuf::from("/custom/theshell/config.json"), PathBuf::from(SYSTEM_CONFIG)]
+            [
+                PathBuf::from("/tmp/x.json"),
+                PathBuf::from("/custom/theshell/config.json"),
+                PathBuf::from(SYSTEM_CONFIG)
+            ]
         );
         // A missing override still leaves the user config next, not the system one.
         assert_eq!(
             chain_of(None, None, o("/home/u")),
-            [PathBuf::from("/home/u/.config/theshell/config.json"), PathBuf::from(SYSTEM_CONFIG)]
+            [
+                PathBuf::from("/home/u/.config/theshell/config.json"),
+                PathBuf::from(SYSTEM_CONFIG)
+            ]
         );
         assert_eq!(chain_of(o(""), None, None), [PathBuf::from(SYSTEM_CONFIG)]);
     }

@@ -9,7 +9,7 @@
 #   workspace-update --no-restart   # install only; leave the running session alone
 #
 # What it does, in order:
-#   1. release builds of the-core and the-resolver (niced: the shell's own watchdogs run on this box)
+#   1. release builds of the Core and its helpers (niced: the shell's own watchdogs run on this box)
 #   2. the user-level install (payload under ~/.local/lib/workspace, systemd units)
 #   3. the root-owned files, but ONLY when they actually changed — otherwise no
 #      sudo prompt at all; if a prompt is impossible (no terminal) it leaves a
@@ -128,11 +128,12 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$M0/the-core/target}"
 case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$M0/the-core/$TARGET_DIR" ;; esac
 CORE_BIN="$TARGET_DIR/release/the-core"
 if [ "$BUILD" = 1 ]; then
-    say "Building the-core and the-resolver (release, niced)"
+    say "Building the Core and its helpers (release, niced)"
     t0=$(date +%s)
     # nice: a full-core build on the machine running the shell starves the shell's
     # own callbacks, and its watchdogs used to blame extensions for that.
-    for crate in the-core the-resolver; do
+    for crate in the-core the-resolver the-voice; do
+        if [ "$crate" = the-voice ] && [ ! -f "$M0/$crate/Cargo.toml" ]; then continue; fi
         ( cd "$M0/$crate" && nice -n 19 cargo build --release --locked )
     done
     echo "    built in $(( $(date +%s) - t0 ))s"
