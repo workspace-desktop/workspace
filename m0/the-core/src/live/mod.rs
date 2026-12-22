@@ -1200,7 +1200,9 @@ impl Session {
         }
     }
 
-    /// This task has asked for a place, or Voice has not ended it.
+    /// This task has asked for a place, or Voice still lists it. Its state
+    /// there says nothing here: `leave` writes "stopped" for the display. When
+    /// Voice itself ends the task, `control` takes it out of `moving`.
     fn waits(&self, task: TaskId) -> bool {
         let asks =
             |m: &ToCore| matches!(m, ToCore::Watch { task: t, per_second: 1.., .. } if *t == task);
@@ -1211,15 +1213,10 @@ impl Session {
                 .look
                 .as_ref()
                 .is_some_and(|l| matches!(&l.why, look::Why::Watch(m) if asks(m)))
-            || self.status.as_ref().is_some_and(|s| {
-                s.tasks.iter().any(|l| {
-                    l.task == task
-                        && !matches!(
-                            l.state,
-                            TaskState::Done | TaskState::Stopped | TaskState::Failed
-                        )
-                })
-            })
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.tasks.iter().any(|l| l.task == task))
     }
 
     /// This task goes on at another place, if the user agrees.

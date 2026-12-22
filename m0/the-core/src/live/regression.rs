@@ -1343,6 +1343,31 @@ fn closed_windows_stay_closed_until_the_last_moving_task_ends() {
     w.data.state.live.session.as_mut().unwrap().later.clear();
     w.data.state.voice.record(false);
     w.handle(watch(3), true);
+    assert_eq!(result(&mut h), Outcome::Done);
+    assert!(!closed(&w));
+    ends(&mut w, 3);
+
+    // The question of task 1 is gone, but Voice still works on it.
+    let says = |w: &mut World, one, two| {
+        let line = |task, state| TaskLine {
+            task: TaskId(task),
+            title: "A task".into(),
+            state,
+            place: None,
+        };
+        let status = Status {
+            heard: String::new(),
+            read: 0,
+            tasks: vec![line(1, one), line(2, two)],
+        };
+        w.handle(ToCore::Status(status), false);
+    };
+    says(&mut w, TaskState::Working, TaskState::Working);
+    start(&mut w, &mut h);
+    w.data.state.live.session.as_mut().unwrap().later.clear();
+    says(&mut w, TaskState::Working, TaskState::Stopped);
+    assert!(closed(&w));
+    says(&mut w, TaskState::Stopped, TaskState::Stopped);
     assert!(!closed(&w));
 }
 
