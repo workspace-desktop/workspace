@@ -78,7 +78,6 @@ pub fn address(text: &str) -> Option<String> {
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
     });
     let text = &text[scheme.map_or(0, |s| s.len())..];
-    let text = text.trim_end_matches(['.', '?', '!', ',']);
     let joined = text
         .split_ascii_whitespace()
         .map(|w| match w.to_ascii_lowercase().as_str() {
@@ -92,7 +91,9 @@ pub fn address(text: &str) -> Option<String> {
         return None;
     }
     let joined = joined.concat();
-    let (host, path) = joined.split_once('/').unwrap_or((&joined, ""));
+    // Also a "dot" that was spoken.
+    let joined = joined.trim_end_matches(['.', '?', '!', ',']);
+    let (host, path) = joined.split_once('/').unwrap_or((joined, ""));
     // Only the host is the same in upper case.
     let host = host.to_ascii_lowercase();
     let labels: Vec<_> = host.split('.').collect();
@@ -126,10 +127,26 @@ pub fn address(text: &str) -> Option<String> {
 /// `address` with the capitals that its path has in `text`. A request is
 /// compared in lower case, and a server may tell `/Docs` from `/docs`.
 pub fn as_written(text: &str, lower: String) -> String {
-    text.to_ascii_lowercase()
+    let written = text
+        .to_ascii_lowercase()
         .find(&lower)
-        .and_then(|at| address(&text[at..at + lower.len()]))
-        .unwrap_or(lower)
+        .and_then(|at| address(&text[at..at + lower.len()]));
+    written.or_else(|| spoken(text, &lower)).unwrap_or(lower)
+}
+
+/// The same for "example dot com slash Docs".
+fn spoken(text: &str, lower: &str) -> Option<String> {
+    let words: Vec<_> = text.split_ascii_whitespace().collect();
+    let starts = |word: &str| {
+        let word = word.to_ascii_lowercase();
+        lower.starts_with(word.split_once("://").map_or(&*word, |(_, host)| host))
+    };
+    (0..words.len())
+        .filter(|from| starts(words[*from]))
+        .flat_map(|from| (from + 1..=words.len().min(from + 60)).map(move |to| (from, to)))
+        .find_map(|(from, to)| {
+            address(&words[from..to].join(" ")).filter(|a| a.eq_ignore_ascii_case(lower))
+        })
 }
 
 /// Search words as the value of a query field.
@@ -161,6 +178,7 @@ mod tests {
             ("wiki.archlinux.org", "wiki.archlinux.org"),
             ("bbc dot co dot uk", "bbc.co.uk"),
             ("github dot com slash rust", "github.com/rust"),
+            ("github dot com slash Report dot", "github.com/Report"),
             (
                 "https://GitHub.com/Smithay/smithay/",
                 "github.com/Smithay/smithay/",
@@ -198,6 +216,29 @@ mod tests {
             search_url(" a&b=ü c "),
             "https://duckduckgo.com/?q=a%26b%3D%C3%BC+c"
         );
+        for (text, want) in [
+            ("Open example.com/Docs", "example.com/Docs"),
+            ("Open example dot com slash Docs", "example.com/Docs"),
+            (
+                "Please open Example dot com slash My-Docs slash API.",
+                "example.com/My-Docs/API",
+            ),
+            (
+                "example dot com is not example dot com slash Docs",
+                "example.com/Docs",
+            ),
+            ("Open it", "example.com/docs"),
+            (
+                "Open https://example dot com slash Docs, please",
+                "example.com/Docs",
+            ),
+        ] {
+            assert_eq!(
+                as_written(text, want.to_ascii_lowercase()).as_str(),
+                want,
+                "{text}"
+            );
+        }
         assert_eq!(site("The GitHub"), Some("github.com"));
         assert_eq!(site("my bank"), None);
     }

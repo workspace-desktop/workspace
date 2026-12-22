@@ -23,6 +23,9 @@ impl Store for Memory {
         Ok(self.0.borrow().get(id).cloned().map(Zeroizing::new))
     }
     fn save(&self, id: &str, data: &[u8]) -> Result<()> {
+        // Nobody could sign out of an account that the list does not have.
+        let listed = |list: &Vec<u8>| String::from_utf8_lossy(list).contains(id);
+        assert!(id == INDEX || self.0.borrow().get(INDEX).is_some_and(listed));
         self.0.borrow_mut().insert(id.into(), data.into());
         Ok(())
     }

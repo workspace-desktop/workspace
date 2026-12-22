@@ -1445,11 +1445,13 @@ fn extra_permits(tool: &Tool, words: &[&str]) -> Option<bool> {
             only(name, &["new", "another"]) && has(&["open", "launch", "start", "window"])
         }
         Tool::OpenWebsite { address } => {
+            // The words are in lower case, and a path keeps its capitals.
+            let address = address.to_ascii_lowercase();
             let host = address
                 .split(['/', '.'])
                 .find(|p| *p != "www")
                 .unwrap_or("");
-            (only(address, &["open", "visit", "go", "load", "browse"])
+            (only(&address, &["open", "visit", "go", "load", "browse"])
                 || web::site(host).is_some_and(|a| a == address))
                 && has(&["open", "visit", "go", "load", "browse", "website", "site"])
                 && has(&[host, address.as_str()])
@@ -2056,7 +2058,8 @@ fn fits(tool: &Tool, transcript: &str) -> bool {
         }
     }
 
-    with_request(transcript, |words| fits_words(tool, words))
+    !crate::meaning::takes_back(transcript)
+        && with_request(transcript, |words| fits_words(tool, words))
 }
 
 fn fits_words(tool: &Tool, words: &[&str]) -> bool {
@@ -2081,6 +2084,8 @@ fn fits_words(tool: &Tool, words: &[&str]) -> bool {
     let leaving = has(&["leave", "exit", "off", "out", "disable", "stop", "quit"]);
     let left = has(&["left"]);
     let right = has(&["right"]);
+    // "Move the left icon" is about something else.
+    let window = has(&["window", "app", "it", "this", "that", "side", "half"]);
     match tool {
         Tool::FocusWindow { name } => {
             named(name)
@@ -2112,6 +2117,7 @@ fn fits_words(tool: &Tool, words: &[&str]) -> bool {
         Tool::SwitchWorkspace { number: n } | Tool::MoveFocused { number: n } => {
             workspace
                 && moving == matches!(tool, Tool::MoveFocused { .. })
+                && (!moving || window)
                 && words.iter().filter_map(|word| number(word)).eq([*n])
         }
         Tool::SetLayout { mode } => {
@@ -2131,12 +2137,13 @@ fn fits_words(tool: &Tool, words: &[&str]) -> bool {
                     && leaving == (*action == WindowAction::ExitFullscreen)
             }
             WindowAction::Maximize | WindowAction::Unmaximize => {
-                let max = has(&["maximize", "maximise", "biggest", "largest"]);
+                let max = has(&["maximize", "maximise"]) || window && has(&["biggest", "largest"]);
                 let restore = has(&["unmaximize", "unmaximise", "restore"]);
                 !leaving && max != restore && max == (*action == WindowAction::Maximize)
             }
             WindowAction::LeftHalf | WindowAction::RightHalf => {
-                left != right
+                window
+                    && left != right
                     && left == (*action == WindowAction::LeftHalf)
                     && !has(&["monitor", "display"])
                     && !words

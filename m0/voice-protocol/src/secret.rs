@@ -344,13 +344,15 @@ fn amount(after: &[Said]) -> bool {
     const ENDS: &str =
         " and but or so for on in at to from if when because please is now again as \
         by thanks remember don't i you it that und aber oder für auf ist wenn weil bitte merk the \
-        expires security code number pin with mit der die das not nicht double triple ";
+        expires security code number pin with mit der die das not nicht double triple \
+        today tonight tomorrow yesterday here there too right okay ok heute morgen gestern hier ";
     let count = after
         .iter()
         .take_while(|w| digits(&w.low).is_some())
         .count();
     let pause = count > 0 && after[count - 1].pause;
-    count > 0 && !pause && after.get(count).is_some_and(|w| !has(ENDS, &w.low))
+    let unit = |w: &Said| !has(ENDS, &w.low) && !has(FILLER, &w.low);
+    count > 0 && !pause && after.get(count).is_some_and(unit)
 }
 
 /// Every card number passes this, and one other number in ten.
@@ -435,6 +437,9 @@ fn given(text: &str, all: &[Said]) -> bool {
         }
     }
     let question = crate::commands::asks(text);
+    let mark = text.trim_end().ends_with('?');
+    // "The password manager"
+    let part = |all: &[Said], at: usize| all.get(at + 1).is_some_and(|w| has(THINGS, &w.low));
     let total: usize = all.iter().filter_map(|w| digits(&w.low)).sum();
     // "It's four seven one one", with nothing that says what it is.
     let filler = " it it's its is that's es ist das the double triple ";
@@ -451,42 +456,118 @@ fn given(text: &str, all: &[Said]) -> bool {
     }
     (0..all.len()).any(|at| match name(all, at) {
         Some(_) if !question && value_before(&all[..at]) => true,
+        Some(_) if question && asked_before(&all[..at]) && !part(all, at) => true,
         // "Is my password hunter2?"
         Some(Name::Word) if question => {
-            let after = &all[at + 1..];
-            !after.first().is_some_and(|w| has(THINGS, &w.low))
-                && (after.iter().take(3).any(|w| mixed(&w.low) && !w.product) || asked(all, after))
+            let value = |w: &Said| mixed(&w.low) && !w.product;
+            !part(all, at) && (all[at + 1..].iter().take(3).any(value) || asked(all, at))
         }
-        Some(Name::Word) => word_after(all, at),
-        Some(Name::Digits) => digits_after(all, at) >= if question { 4 } else { 3 },
+        // "Will my password sunflower work?"
+        Some(Name::Word) => word_after(all, at) || mark && asked(all, at),
+        Some(Name::Digits) if question => {
+            digits_after(all, at) >= 4 || is(&all[0].low) && ends_in_code(&all[at + 1..])
+        }
+        Some(Name::Digits) => digits_after(all, at) >= 3,
         None => false,
     })
 }
 
-/// "Is my password sunflower?" says it, "Is my password safe?" does not.
-fn asked(all: &[Said], after: &[Said]) -> bool {
+/// "Is my password sunflower?" and "Does my password sunflower still work?" say it,
+/// "Is my password safe?" and "Does my password still work?" do not. So this looks
+/// for a word that people do not use to ask about a password.
+fn asked(all: &[Said], at: usize) -> bool {
+    const WHOSE: &str = " my our your his her their the this that mein meine unser unsere dein \
+        deine das dieses ";
     const STATE: &str = " gut schlecht bad fine ok okay unique einzigartig valid gültig public \
-        öffentlich enough due active aktiv ready free true ";
-    let skip = after.iter().take_while(|w| has(FILLER, &w.low)).count();
-    let [value, rest @ ..] = &after[skip..] else {
+        öffentlich enough due active aktiv ready free true private secret longer shorter stronger \
+        safer unsafe unclear unknown identical yet online offline right older newer weaker \
+        expiring leaking anywhere somewhere elsewhere everywhere twice once often never down aloud back instead tonight shown given used kept \
+        sent set found known without via using through during while \
+        after since until inside outside under behind ";
+    // "Does my password expire?"
+    const DOES: &str = " work works working fit fits count counts match matches expire expires \
+        meet meets pass passes need needs contain contains include have look looks sound seem open \
+        opens unlock unlocks stay stays remain change changes matter matters apply applies sync \
+        leak fail fails last lasts go get become differ protect require allow help make let log come \
+        funktionieren funktioniert passen passt gehen geht stimmen stimmt reichen reicht gelten \
+        gilt ablaufen bleiben öffnen öffnet ";
+    const PART: &str = " hint hints input window screen icon button form text entry database book \
+        store checker test tester hash encryption reuse sharing export import problem issue ";
+    let skips = |w: &&Said| {
+        has(FILLER, &w.low)
+            || has(HOW, &w.low)
+            || has(" not maybe perhaps nicht vielleicht ", &w.low)
+            || w.low.ends_with("ly")
+    };
+    let skip = |words| <[Said]>::iter(words).take_while(skips).count();
+    let to = |w: &Said| matches!(&*w.low, "to" | "auf" | "zu") || is(&w.low);
+    let after = &all[at + 1..];
+    let after = match &after[skip(after)..] {
+        // "Did I change my password from sunflower to bluehorse?"
+        [from, _, next, rest @ ..] if matches!(&*from.low, "from" | "von") && to(next) => rest,
+        [next, rest @ ..] if to(next) => rest,
+        after => after,
+    };
+    let after = &after[skip(after)..];
+    let [value, rest @ ..] = after else {
         return false;
     };
+    if digits(&value.low).is_some() {
+        // "Is my password 47 11?", but not "Is my password 12 characters long?"
+        return run(after) >= 3 && !amount(after);
+    }
+    let rest = &rest[skip(rest)..];
+    let asks = |word: &str| {
+        has(ABOUT, word)
+            || has(STATE, word)
+            || has(DOES, word)
+            || happened(word)
+            || crate::memory::common(word)
+    };
     let word = value.low.as_str();
-    let state = has(ABOUT, word)
-        || has(STATE, word)
-        || crate::memory::common(word)
-        || happened(word)
-        || ["ly", "able", "ible", "bar"]
+    let known = asks(word)
+        || has(PART, word)
+        || has(THINGS, word)
+        || ["able", "ible", "bar"]
             .iter()
             .any(|end| word.ends_with(end));
     let ends = value.pause
         || rest.first().is_none_or(|w| {
-            has(
-                " or oder and und right correct richtig again nochmal ",
-                &w.low,
-            ) || digits(&w.low).is_some()
+            has(" right richtig again nochmal ", &w.low) || asks(&w.low) || digits(&w.low).is_some()
         });
-    all.first().is_some_and(|w| is(&w.low)) && !state && ends
+    let whose = all[at.saturating_sub(3)..at]
+        .iter()
+        .any(|w| has(WHOSE, &w.low) || w.low.ends_with("'s"));
+    let first = all.first().is_some_and(|w| is(&w.low));
+    (first || whose) && !known && ends
+}
+
+/// "Is sunflower my password?" and "Is 4711 still my pin?"
+fn asked_before(before: &[Said]) -> bool {
+    let [verb, value @ .., whose] = before else {
+        return false;
+    };
+    let value: Vec<_> = value.iter().filter(|w| !has(FILLER, &w.low)).collect();
+    is(&verb.low)
+        && has(" my our the mein meine unser unsere das die ", &whose.low)
+        && match value[..] {
+            [one] if digits(&one.low).is_none() => {
+                !crate::memory::common(&one.low) && !has(ABOUT, &one.low)
+            }
+            _ => {
+                let count = value.iter().map(|w| digits(&w.low));
+                count.sum::<Option<usize>>().is_some_and(|n| n >= 3)
+            }
+        }
+}
+
+/// "Is the pin for the door still 4711?"
+fn ends_in_code(after: &[Said]) -> bool {
+    let words = after.iter().rev();
+    let count = words.take_while(|w| digits(&w.low).is_some()).count();
+    let code = &after[after.len() - count..];
+    let year = |w: &Said| w.low.len() == 4 && (w.low.starts_with("19") || w.low.starts_with("20"));
+    run(code) >= 4 && !matches!(code, [one] if year(one))
 }
 
 /// Groups of digits that together are as long as a card number.
@@ -562,18 +643,26 @@ fn value_before(before: &[Said]) -> bool {
 }
 
 /// "Is still 4711"
-const FILLER: &str = " still now currently just simply actually jetzt noch einfach aktuell bitte ";
+const FILLER: &str =
+    " still now currently just simply actually ever even always jetzt noch einfach aktuell \
+    bitte ";
 
 /// "Password is sunflower", "password to hunter2", "password bluehorse".
 fn word_after(all: &[Said], at: usize) -> bool {
     let after = &all[at + 1..];
-    if after.iter().take(12).any(|w| mixed(&w.low)) || run(after) >= 3 {
+    let to = |w: &Said| matches!(&*w.low, "to" | "auf" | "zu" | "equal");
+    // "My password for Windows11 is saved"
+    let value = |w: &Said| mixed(&w.low) && !w.product;
+    if after.first().is_some_and(|w| has(THINGS, &w.low)) {
+        // "Password reset to hunter2", and not "My password manager uses argon2"
+        return after
+            .windows(2)
+            .take(12)
+            .any(|w| (is(&w[0].low) || to(&w[0])) && value(&w[1]));
+    }
+    if after.iter().take(12).any(value) || run(after) >= 3 {
         return true;
     }
-    if after.first().is_some_and(|w| has(THINGS, &w.low)) {
-        return false;
-    }
-    let to = |w: &Said| matches!(&*w.low, "to" | "auf" | "zu" | "equal");
     let from = match after.iter().take(7).position(|w| is(&w.low)) {
         Some(i) => i + 1,
         None if after.first().is_some_and(to) => 1,
@@ -621,10 +710,12 @@ fn digits_after(all: &[Said], at: usize) -> usize {
         return direct;
     }
     let to = || after.iter().position(|w| w.low == "to");
-    let Some(is) = after.iter().position(|w| is(&w.low)).or_else(to) else {
-        return 0;
+    let value = match after.iter().position(|w| is(&w.low)).or_else(to) {
+        Some(is) => &after[is + 1..],
+        // "The access code: K7X9"
+        None if all[at].colon => after,
+        None => return 0,
     };
-    let value = &after[is + 1..];
     // "K7X9"
     let code = |w: &Said| {
         let numbers = w.low.chars().filter(char::is_ascii_digit).count();
@@ -745,19 +836,63 @@ mod tests {
             "The door code's 4821",
             "PIN:4711",
             "password=hunter2",
+            "My PIN is 4711 today",
+            "Mein Pin ist 4711 heute",
+            "The access code: K7X9",
+            "Password reset to hunter2",
+            "My password is Windows11",
             "Is my password hunter2?",
             "Is my password Hunter2?",
+            "Is my password 47 11?",
+            "Is my password still 4 7 1 1?",
             "Is my password sunflower?",
             "Is my password sunflower or bluehorse?",
             "Is my Wi-Fi password still sunflower 22?",
             "Ist mein Passwort Sonnenblume?",
+            "Is my password really sunflower?",
+            "Is my password actually sunflower strong enough?",
+            "Is my password sunflower for Netflix?",
+            "Does my password sunflower still work?",
+            "Does Anna's password sunflower work?",
+            "Did the Wi-Fi password sunflower ever expire?",
+            "Has anybody seen my password sunflower?",
+            "Did I tell you my password, sunflower?",
+            "Will my password sunflower open it?",
+            "Can my password sunflower stay?",
+            "Funktioniert mein Passwort Sonnenblume noch?",
+            "Kann mein Passwort Sonnenblume bleiben?",
+            "Is my password maybe sunflower?",
+            "Isn't my password sunflower?",
+            "Did I set my password to sunflower?",
+            "Did I change my password from sunflower to bluehorse?",
+            "Have I used the password sunflower before?",
+            "What if my password is sunflower?",
+            "Why does my password sunflower not work?",
+            "How safe is my password sunflower?",
+            "Who knows my password sunflower?",
+            "Warum geht mein Passwort Sonnenblume nicht?",
+            "Is sunflower my password?",
+            "Is sunflower still my password?",
+            "Ist Sonnenblume mein Passwort?",
+            "Is 4711 still my pin?",
+            "Is the pin for the door still 4711?",
         ] {
             assert_eq!(secret(text), Some(Secret::Given), "{text}");
         }
         for text in [
             "How do I change my password?",
             "My password is wrong",
+            "My password manager uses argon2",
+            "My password for Windows11 is saved",
+            "The access code is 1200 lines long",
             "Is my password safe?",
+            "Is my password right?",
+            "Is my password expiring?",
+            "Is my password leaking?",
+            "Is my password encryption good?",
+            "Is my password older than a year?",
+            "Is my password 12 characters long?",
+            "Is my password 365 days old?",
             "Is my password manager using argon2?",
             "Is my password compromised?",
             "Is my password guessable?",
@@ -767,6 +902,32 @@ mod tests {
             "Is my password for Windows11 saved?",
             "Is my password for Fritzbox7590 saved?",
             "Ist mein Passwort gut?",
+            "Is my password really safe?",
+            "Is my password really that bad?",
+            "Does my password still work?",
+            "Does my password really expire?",
+            "Does my password need a number?",
+            "Does a password sunflower seed mean anything?",
+            "Does the password hint help?",
+            "Did my password change?",
+            "Did you see my password anywhere?",
+            "Does he know my password yet?",
+            "Is there a way to change my password without the old one?",
+            "Is the pin for the door from 2019?",
+            "Has my password leaked?",
+            "Can my password contain umlauts?",
+            "Will the password prompt come back?",
+            "Funktioniert mein Passwort noch?",
+            "Kann mein Passwort Umlaute enthalten?",
+            "How do I reset my password online?",
+            "How do I change my password to something better?",
+            "Why does my password not work?",
+            "What if my password is wrong?",
+            "Who can see my password there?",
+            "Where is the password shown on the router?",
+            "Is this my password?",
+            "Is it still my password?",
+            "Is Bitwarden my password manager?",
             "What is my password hint?",
             "What is an IBAN?",
             "Which credit card is the best for travel?",

@@ -231,6 +231,12 @@ fn forgetting_names_what_is_gone() {
     let gone = |text: &str| Last::Recent(text.into());
     assert_eq!(m.forget_last(NOW + 9, false), gone("I like trains"));
     assert_eq!(m.forget_last(NOW + 9, false), gone("How high is it?"));
+    // Said again, so it is the last thing.
+    m.remember(NOW, "I like trains", By::Local);
+    m.add(NOW, "How high is it?", "330 metres.", Some(By::Chatgpt));
+    assert_eq!(m.remember(NOW + 5, "I like trains", By::Local), Kept::Known);
+    assert_eq!(m.forget_last(NOW + 9, false), gone("I like trains"));
+    assert_eq!(m.forget_last(NOW + 9, false), gone("How high is it?"));
     let mut empty = m.clone();
     assert_eq!(
         empty.forget_last(NOW, true),
@@ -296,6 +302,10 @@ fn the_file_is_private_and_survives_a_restart() {
     fs::create_dir_all(&d.0.dir).unwrap();
     fs::write(d.0.path(), "{").unwrap();
     assert!(d.0.change(broken).is_err() && d.0.path().exists());
+    // The new file cannot be written here. The damaged one is back in its place.
+    fs::create_dir_all(d.0.dir.join("new.json/full")).unwrap();
+    assert!(d.0.change(|m| *m = filled()).is_err());
+    assert_eq!(fs::read_to_string(d.0.path()).unwrap(), "{");
     // The file has no field for any kind of permission.
     let text = s.disk().to_lowercase();
     for word in ["consent", "approved", "confirm", "task"] {

@@ -1350,6 +1350,12 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
         ("unmute", "Unmute my sound"),
         ("exit full screen", "Please get me out of full screen"),
         ("restore", "Restore the original window size."),
+        ("maximize", "Make this window the biggest"),
+        ("tile left", "Put it on the left side"),
+        (
+            "move this window to workspace 2",
+            "Send this app over to desktop 2",
+        ),
     ] {
         assert_eq!(
             check(phrase, speech),
@@ -1389,6 +1395,17 @@ fn actions_must_match_the_direction_and_target_of_the_request() {
         ("dark mode on", "Turn on night light"),
         ("tile this workspace", "Use floating layout"),
         ("screenshot", "Hide the screenshot picker"),
+        ("screenshot", "Take a screenshot but I changed my mind"),
+        (
+            "move this window to workspace 2",
+            "Move this window to workspace 2 but I changed my mind",
+        ),
+        (
+            "move this window to workspace 2",
+            "Move the icon to workspace 2",
+        ),
+        ("tile left", "Move the left icon"),
+        ("maximize", "Make the font the biggest"),
     ] {
         assert_eq!(check(phrase, speech), Tool::Unavailable {}, "{speech}");
     }
@@ -1568,6 +1585,19 @@ fn everyday_wording_reaches_the_action_and_text_requests_stay_answers() {
     ] {
         assert!(commands::question(text), "{text}");
     }
+}
+
+#[test]
+fn a_model_may_keep_the_capitals_of_an_address() {
+    let call = Tool::OpenWebsite {
+        address: "example.com/Docs".into(),
+    };
+    // Not one of the exact sentences, so the words decide.
+    let asked = "Browse up to example.com/Docs for me";
+    assert_eq!(crate::commands::command(asked), None);
+    assert_eq!(call.clone().for_desktop(Format::Tools, asked), call);
+    let other = "Browse up to example.com/API for me";
+    assert_ne!(call.clone().for_desktop(Format::Tools, other), call);
 }
 
 #[test]

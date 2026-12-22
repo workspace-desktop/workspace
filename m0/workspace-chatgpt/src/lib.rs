@@ -237,6 +237,8 @@ impl Registry {
                     disabled: false,
                     welcomed: false,
                 });
+                // First, so that no sign-in is ever stored that the list does not have.
+                save(store, INDEX, self)?;
                 self.accounts.len() - 1
             }
         };

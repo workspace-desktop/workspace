@@ -284,7 +284,8 @@ pub fn field(s: &str, search: bool) -> bool {
         || s.split(' ').any(|w| is(w, PLACES))
         || s.contains("check in")
         || s.contains("check out")
-        || s.contains("ing to")
+        // "Flying to", and not "billing total"
+        || s.split(' ').zip(s.split(' ').skip(1)).any(|(a, b)| a.ends_with("ing") && b == "to")
 }
 
 /// Names of fields that Voice never fills in.
@@ -303,7 +304,7 @@ pub fn secret(s: &str) -> bool {
              passphrase prüfziffer prüfnummer kartenprüfnummer geheimzahl seed mnemonic cvv cvc otp \
              apikey",
         ) || ends.iter().any(|e| w.ends_with(e))
-    }) || codes().any(|(before, w)| code(w) && !plain(before))
+    }) || codes().any(|(before, w)| code(w) && (w != "code" || !plain(before)))
         || [
             "api key",
             "secret key",
@@ -887,8 +888,14 @@ mod tests {
         B\u{200b}uy|PAY NOW|Pay\u{a0}now|Delete…|🛒 Buy";
 
     #[test]
+    fn a_total_is_no_destination() {
+        assert!(field(&plain("Flying to"), false));
+        assert!(!field(&plain("Billing total"), false));
+    }
+
+    #[test]
     fn a_password_field_is_secret() {
-        for name in "password|new password|passwort|passcode|pin|API key|Secret key|Private key|\
+        for name in "password|new password|passwort|passcode|zip passcode|pin|API key|Secret key|Private key|\
             Masterpasswort|adminpassword|Security code or zip code|Promo code or door code"
             .split('|')
         {

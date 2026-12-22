@@ -236,7 +236,11 @@ impl Memory {
 
     pub fn remember(&mut self, now: u64, text: &str, by: By) -> Kept {
         let same = |f: &Fact| recall::words(&f.text) == recall::words(text);
-        if let Some(fact) = self.facts.iter_mut().find(|f| same(f)) {
+        if let Some(at) = self.facts.iter().position(same) {
+            // "Forget that" is about what the user said last.
+            let id = self.id();
+            let fact = &mut self.facts[at];
+            (fact.id, fact.when) = (id, now);
             // Said to this service now, so it may know. The fact has room for
             // one of them, and that is the last one.
             if by != By::Local {
@@ -849,7 +853,12 @@ impl Store {
             fs::set_permissions(self.damaged(), fs::Permissions::from_mode(0o600))?;
         }
         if new != old {
-            self.write(&mut new)?;
+            if let Err(e) = self.write(&mut new) {
+                if state == State::Damaged {
+                    fs::rename(self.damaged(), self.path())?;
+                }
+                return Err(e);
+            }
         }
         Ok((new, result, state))
     }
