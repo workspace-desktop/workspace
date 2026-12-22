@@ -99,6 +99,8 @@ struct Pad {
     wds: Vec<i32>,
     /// How many times others opened it since the last close.
     opens: u32,
+    /// How many of those may be over, because our own close hid theirs.
+    unsure: u32,
     /// Our own opens and closes that the watch is yet to report. They are
     /// forgotten with the next settled look, so a lost one hides nothing.
     own: (u32, u32),
@@ -304,6 +306,7 @@ impl TheCore {
             by: Vec::new(),
             wds: Vec::new(),
             opens: 0,
+            unsure: 0,
             own: (0, 0),
             change: 0,
             source: None,
@@ -365,7 +368,7 @@ impl TheCore {
                 self.gamepad_unwatch(i);
                 let pad = &mut self.gamepads.pads[i];
                 pad.status = Status::Off;
-                pad.opens = 0;
+                (pad.opens, pad.unsure) = (0, 0);
                 pad.own = (0, 0);
                 pad.change += 1;
                 pad.by.clear();
@@ -423,8 +426,11 @@ impl TheCore {
 
     fn gamepad_unwatch(&mut self, i: usize) {
         let wds = std::mem::take(&mut self.gamepads.pads[i].wds);
+        // Two controllers on one adapter share its HID node, and with it the watch.
+        let shared = |wd: &i32| self.gamepads.pads.iter().any(|p| p.wds.contains(wd));
         if let Some(opens) = &self.gamepads.opens {
-            wds.into_iter().for_each(|wd| opens.unwatch(wd));
+            let alone = wds.into_iter().filter(|wd| !shared(wd));
+            alone.for_each(|wd| opens.unwatch(wd));
         }
     }
 
@@ -437,56 +443,57 @@ impl TheCore {
     fn gamepad_opens(&mut self, seen: &[Seen]) {
         let mut others = false;
         for event in seen {
-            let at = |wd: i32| self.gamepads.pads.iter().position(|p| p.wds.contains(&wd));
-            match *event {
-                Seen::Opened(wd) => {
-                    let Some(i) = at(wd) else { continue };
-                    let own = &mut self.gamepads.pads[i].own.0;
-                    if *own > 0 {
-                        *own -= 1;
-                        continue;
-                    }
-                    // Let go first, ask who it was afterwards. Many apps only take a
-                    // look. Ours stays open until then: the kernel can report the
-                    // close of such an app and ours as one.
-                    self.gamepad_let_go(i);
-                    let pad = &mut self.gamepads.pads[i];
-                    pad.opens = pad.opens.saturating_add(1);
-                    pad.change += 1;
-                    others = true;
-                    if pad.status == Status::Ready {
-                        pad.status = Status::Checking;
-                    }
-                }
-                Seen::Closed(wd) => {
-                    let Some(i) = at(wd) else { continue };
-                    let pad = &mut self.gamepads.pads[i];
-                    if pad.own.1 > 0 {
-                        pad.own.1 -= 1;
-                        if pad.opens > 0 {
-                            pad.change += 1;
-                            others = true;
-                        }
-                        continue;
-                    }
-                    // The kernel reports two closes in a row as one, so a count
-                    // of them would stay too high. Look who is left instead.
-                    pad.opens = 0;
-                    pad.change += 1;
-                    others = true;
-                }
-                Seen::Lost => {
-                    for pad in &mut self.gamepads.pads {
-                        pad.opens = 0;
-                        pad.change += 1;
-                    }
-                    others = true;
-                }
+            for i in 0..self.gamepads.pads.len() {
+                others |= self.gamepad_seen(i, *event);
             }
         }
         if others && self.gamepads.cfg.enabled && self.gamepads.active {
             self.gamepad_check_soon();
         }
+    }
+
+    /// Whether what happened on a node says that somebody else came or went.
+    fn gamepad_seen(&mut self, i: usize, event: Seen) -> bool {
+        let pad = &mut self.gamepads.pads[i];
+        match event {
+            Seen::Opened(wd) if pad.wds.contains(&wd) => {
+                if pad.own.0 > 0 {
+                    pad.own.0 -= 1;
+                    return false;
+                }
+                // Let go first, ask who it was afterwards. Many apps only take a
+                // look. Ours stays open until then: the kernel can report the
+                // close of such an app and ours as one.
+                self.gamepad_let_go(i);
+                let pad = &mut self.gamepads.pads[i];
+                pad.opens = pad.opens.saturating_add(1);
+                pad.change += 1;
+                if pad.status == Status::Ready {
+                    pad.status = Status::Checking;
+                }
+            }
+            Seen::Closed(wd) if pad.wds.contains(&wd) => {
+                if pad.own.1 > 0 {
+                    pad.own.1 -= 1;
+                    if pad.opens == 0 {
+                        return false;
+                    }
+                    pad.unsure = pad.opens;
+                    pad.change += 1;
+                    return true;
+                }
+                // The kernel reports two closes in a row as one, so a count
+                // of them would stay too high. Look who is left instead.
+                (pad.opens, pad.unsure) = (0, 0);
+                pad.change += 1;
+            }
+            Seen::Lost => {
+                (pad.opens, pad.unsure) = (0, 0);
+                pad.change += 1;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Look who has the controllers open once things are quiet for a moment.
@@ -561,9 +568,10 @@ impl TheCore {
             return;
         }
         pad.own = (0, 0);
-        // Those we could name have left, whatever became of their close.
+        // Those we could name have left. Whoever came later is one we cannot name.
+        let hidden = std::mem::take(&mut pad.unsure);
         if names.is_empty() && !pad.by.is_empty() {
-            pad.opens = 0;
+            pad.opens = pad.opens.saturating_sub(hidden);
         }
         let taken = !names.is_empty() || pad.opens > 0;
         pad.by = names;

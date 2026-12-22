@@ -488,6 +488,8 @@ pub struct Accumulator {
     scale: f64,
     /// libinput's own scale at the last update, which is relative to the begin.
     raw_scale: f64,
+    /// The part of it that was left out.
+    unseen: f64,
     /// Summed rotation, degrees clockwise.
     rotation: f64,
     begin_us: u64,
@@ -502,6 +504,7 @@ impl Accumulator {
             dy: 0.0,
             scale: 1.0,
             raw_scale: 1.0,
+            unseen: 1.0,
             rotation: 0.0,
             begin_us,
         }
@@ -519,7 +522,7 @@ impl Accumulator {
     /// since the last update.
     pub fn pinch(&mut self, scale: f64, rotation: f64) {
         if scale.is_finite() && scale > 0.0 {
-            self.scale *= scale / self.raw_scale;
+            self.scale = scale / self.unseen;
             self.raw_scale = scale;
         }
         if rotation.is_finite() {
@@ -530,6 +533,7 @@ impl Accumulator {
     /// A pinch update while the screen was frozen, which must not count.
     pub fn pinch_unseen(&mut self, scale: f64) {
         if scale.is_finite() && scale > 0.0 {
+            self.unseen *= scale / self.raw_scale;
             self.raw_scale = scale;
         }
     }
@@ -918,6 +922,15 @@ mod tests {
             p.finish(1, false),
             Some(shape(Kind::Pinch, 5, Some(Direction::In)))
         );
+
+        // One that ends exactly where it begins to count.
+        for (before, end, direction) in [(0.77, 0.8, Direction::In), (1.22, 1.25, Direction::Out)] {
+            let mut p = Accumulator::new(Kind::Pinch, 5, 0);
+            p.pinch(before, 0.0);
+            p.pinch(end, 0.0);
+            let read = p.finish(1, false);
+            assert_eq!(read, Some(shape(Kind::Pinch, 5, Some(direction))));
+        }
 
         // The fingers closed while the screen was frozen, and hardly after it.
         let mut p = Accumulator::new(Kind::Pinch, 5, 0);

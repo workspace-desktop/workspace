@@ -832,6 +832,24 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
     let _ = game.wait();
     wait(events, data, Status::Ready);
     assert!(w.types());
+
+    // One that nobody can name comes right after it. The test itself is one.
+    let mut game = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(File::open(&node).unwrap())
+        .spawn()
+        .unwrap();
+    wait(&mut w.events, &mut w.data, Status::Taken);
+    turn(&mut w, 600);
+    let _ = game.kill();
+    let _ = game.wait();
+    let hidden = File::open(&node).unwrap();
+    turn(&mut w, 600);
+    let pad = &w.core().gamepads.pads[0];
+    assert!(pad.status == Status::Taken && pad.by.is_empty());
+    drop(hidden);
+    wait(&mut w.events, &mut w.data, Status::Ready);
+    assert!(w.types());
 }
 
 #[test]
@@ -997,6 +1015,36 @@ fn unplugging_lets_go_and_steam_taking_over_is_not_unplugging() {
     w.core().gamepad_removed(&hid);
     assert!(w.core().gamepads.pads.is_empty());
     assert_eq!(w.core().shared.gamepads_json(), r#"{"pads":[]}"#);
+}
+
+/// An app that opens the HID node of an adapter reads all of its controllers.
+#[test]
+fn controllers_on_one_adapter_are_let_go_together() {
+    let (mut w, _top) = World::new("adapter", "org.example.App");
+    let hid = PathBuf::from("/sys/pad");
+    let first = &mut w.core().gamepads.pads[0];
+    (first.found.syspath, first.found.hid) = ("/sys/pad/event9".into(), Some(hid));
+    let (mut two, stream) = (first.found.clone(), first.stream.clone());
+    (two.syspath, two.node) = ("/sys/pad/event13".into(), "/dev/input/event13".into());
+    w.core().gamepad_found(two, stream);
+    let states = |w: &mut World| -> Vec<Status> {
+        w.pump();
+        w.core().gamepads.pads.iter().map(|p| p.status).collect()
+    };
+    turn(&mut w, 600);
+    assert_eq!(states(&mut w), [Status::Ready, Status::Ready]);
+    let node = w.pad.dir.join("node");
+    let app = File::open(&node).unwrap();
+    assert_eq!(states(&mut w), [Status::Checking, Status::Checking]);
+    drop(app);
+    turn(&mut w, 600);
+    assert_eq!(states(&mut w), [Status::Ready, Status::Ready]);
+
+    // One of them leaves. The other is still let go when an app comes.
+    w.core().gamepad_removed(Path::new("/sys/pad/event13"));
+    assert_eq!(states(&mut w), [Status::Ready, Status::Taken]);
+    let _app = File::open(&node).unwrap();
+    assert_eq!(states(&mut w), [Status::Checking, Status::Taken]);
 }
 
 /// The kernel reports two closes nobody read yet as one.
