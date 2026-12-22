@@ -911,6 +911,7 @@ impl TheCore {
         if self.socket_name.is_empty() {
             return None;
         }
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
         let (parent, child) = UnixStream::pair().ok()?;
         let writer = parent.try_clone().ok()?;
         let mut command = Command::new(crate::state::component_script(
@@ -929,6 +930,7 @@ impl TheCore {
             .spawn(move || {
                 run_sheet(
                     command,
+                    &runtime,
                     writer,
                     payload_rx,
                     copy_tx,
@@ -1254,21 +1256,19 @@ fn clean_abandoned(runtime: &std::path::Path) {
 
 fn run_sheet(
     mut command: Command,
+    runtime: &std::path::Path,
     mut socket: UnixStream,
     payload: std::sync::mpsc::Receiver<SheetPayload>,
     copies: calloop::channel::SyncSender<Reply>,
     ready_limit: Duration,
     exit_limit: Duration,
 ) {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        return;
-    };
     // The path of the file names nothing after an update replaces it.
     let core = format!("/proc/{}/exe", std::process::id());
     let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") else {
         return;
     };
-    let dir = PathBuf::from(runtime).join(format!("workspace-magic-{}", uuid.trim()));
+    let dir = runtime.join(format!("workspace-magic-{}", uuid.trim()));
     if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
         return;
     }
@@ -2233,6 +2233,7 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 run_sheet(
                     command,
+                    &std::env::temp_dir(),
                     socket,
                     rx,
                     copies,
