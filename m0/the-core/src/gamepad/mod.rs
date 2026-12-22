@@ -965,7 +965,22 @@ impl TheCore {
         let Some(i) = pad.chords.iter().position(|(c, _)| *c == chord) else {
             return;
         };
-        for code in pad.chords.remove(i).1.into_iter().rev() {
+        let mut down = pad.chords.remove(i).1;
+        // A button still held may count on a modifier of this one, and takes it over.
+        down.retain(|code| {
+            let needs = |c: &Chord| match *code {
+                KEY_LEFTMETA => c.logo,
+                KEY_LEFTCTRL => c.ctrl,
+                KEY_LEFTALT => c.alt,
+                KEY_LEFTSHIFT => c.shift,
+                _ => false,
+            };
+            let other = pad.chords.iter_mut().find(|(c, _)| needs(c));
+            // In front of its key, which comes last.
+            let hand = |keys: &mut Vec<u32>| keys.insert(keys.len().saturating_sub(1), *code);
+            other.map(|(_, keys)| hand(keys)).is_none()
+        });
+        for code in down.into_iter().rev() {
             self.gamepad_do(id, &[Out::Key(code, false)], usec);
         }
     }

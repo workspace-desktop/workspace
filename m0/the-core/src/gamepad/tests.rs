@@ -24,6 +24,7 @@ use crate::shellcfg::ConfigDoc;
 use crate::CalloopData;
 
 const ENTER: u16 = 0x130;
+const EAST: u16 = 0x131;
 const BUMPER: u16 = 0x137;
 const STEAM: u16 = 0x13c;
 const TRIGGER: u16 = 0x14;
@@ -487,7 +488,7 @@ fn a_recorded_shortcut_is_pressed_like_on_a_keyboard() {
     let (mut w, _top) = World::new("chord", "org.example.App");
     assert!(w.types());
     let cfg = json!({ "buttons": {
-        "a": "key:Ctrl+Shift+C", "rb": "key:Super+Ctrl+F", "steam": "key:Super+Right",
+        "a": "key:Ctrl+Shift+C", "b": "key:Ctrl+Shift+V", "rb": "key:Super+Ctrl+F", "steam": "key:Super+Right",
     }});
     configure(w.core(), true, cfg);
     let quiet = |w: &mut World| {
@@ -507,6 +508,22 @@ fn a_recorded_shortcut_is_pressed_like_on_a_keyboard() {
     w.pad.key(ENTER, false);
     w.pump();
     assert_eq!(w.app.keys, [(46, false), (42, false), (29, false)]);
+    assert!(quiet(&mut w));
+
+    // Another button that is still held keeps the modifiers it needs.
+    w.app.keys.clear();
+    w.pad.key(ENTER, true);
+    w.pump();
+    w.pad.key(EAST, true);
+    w.pump();
+    w.pad.key(ENTER, false);
+    w.pump();
+    assert_eq!(w.app.keys.last(), Some(&(46, false)));
+    let mods = w.core().seat.get_keyboard().unwrap().modifier_state();
+    assert!(mods.ctrl && mods.shift);
+    w.pad.key(EAST, false);
+    w.pump();
+    assert_eq!(w.app.keys[5..], [(47, false), (42, false), (29, false)]);
     assert!(quiet(&mut w));
 
     // Workspace's own shortcuts work, and Super is no press of its own.

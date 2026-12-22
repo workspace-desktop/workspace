@@ -123,10 +123,10 @@ pub struct GestureState {
     pub unaccel: Option<(f64, f64)>,
     /// The custom gesture or recording in progress ([`Route::Custom`]).
     custom: Option<Accumulator>,
-    /// Whether that gesture began for the recording. If the recording ends
-    /// before the fingers lift, the gesture does nothing: it must not run a
-    /// binding the user was not asking for.
-    custom_for_record: bool,
+    /// The recording that waited when that gesture began. If another one or none
+    /// waits when the fingers lift, the gesture does nothing: it must not answer
+    /// a later request or run a binding the user was not asking for.
+    custom_for_record: Option<u64>,
     /// `Core1.RecordGesture`'s request, answered with the next gesture's shape
     /// as JSON, or "" when cancelled or out of time.
     pub record: bind::Recorder<async_channel::Sender<String>>,
@@ -168,6 +168,12 @@ impl TheCore {
     /// Whether `Core1.RecordGesture` waits and its caller still listens.
     fn recording(&mut self) -> bool {
         self.gesture.record.waiting(|r| !r.is_closed())
+    }
+
+    /// Which request that is.
+    fn recording_id(&mut self) -> Option<u64> {
+        self.recording();
+        self.gesture.record.id()
     }
 
     /// Whether the shell may take a gesture that begins now, for its own swipes
@@ -285,7 +291,7 @@ impl TheCore {
         };
         self.gesture.route = Some(Route::Custom(kind));
         self.gesture.custom = Some(Accumulator::new(k, fingers, t_us));
-        self.gesture.custom_for_record = self.recording();
+        self.gesture.custom_for_record = self.recording_id();
         tracing::debug!(?kind, fingers, "gesture: custom");
     }
 
@@ -596,7 +602,7 @@ impl TheCore {
         }
         self.gesture.swipe = None;
         self.gesture.custom = None;
-        self.gesture.custom_for_record = false;
+        self.gesture.custom_for_record = None;
         self.gesture.device = None;
     }
 
@@ -805,7 +811,9 @@ impl TheCore {
                 live,
             } => self.end_overview_drive(track, base, expect, live, cancelled, t_us),
             Drive::Custom(dir) => {
-                if !cancelled && bind::travelled(dir, sw.travel.0, sw.travel.1) {
+                // A recording that waits now began after this gesture.
+                if !cancelled && !self.recording() && bind::travelled(dir, sw.travel.0, sw.travel.1)
+                {
                     let shape = Shape {
                         kind: Kind::Swipe,
                         fingers: sw.fingers,
@@ -823,8 +831,8 @@ impl TheCore {
         let Some(acc) = self.gesture.custom.take() else {
             return;
         };
-        if std::mem::take(&mut self.gesture.custom_for_record) && !self.recording() {
-            tracing::debug!("gesture: the recording ended before the gesture did");
+        if self.gesture.custom_for_record.take() != self.recording_id() {
+            tracing::debug!("gesture: the recording changed before the gesture ended");
             return;
         }
         if let Some(shape) = acc.finish(t_us, cancelled || self.modal_up()) {
@@ -1161,6 +1169,34 @@ mod tests {
         assert!(!layer_allows_shell_swipe(Some(""), true));
         // The grid's layer outside the overview owns its input.
         assert!(!layer_allows_shell_swipe(Some(grid), false));
+    }
+
+    #[test]
+    fn a_gesture_answers_only_the_recording_it_began_in() {
+        let mut state = crate::screenfit::desk::desk();
+        let record = |state: &mut TheCore| {
+            let (asks, answer) = async_channel::bounded(1);
+            state.start_gesture_recording(asks, Duration::from_secs(9));
+            answer
+        };
+        let hold = |state: &mut TheCore| {
+            state.gesture_abort();
+            state.begin_custom(ClientKind::Hold, 4, 0);
+        };
+        let first = record(&mut state);
+        hold(&mut state);
+        let second = record(&mut state);
+        assert_eq!(first.try_recv().as_deref(), Ok(""));
+        state.end_custom(false, 5_000_000);
+        assert!(second.is_empty() && state.recording());
+        hold(&mut state);
+        state.end_custom(false, 5_000_000);
+        assert!(second.try_recv().unwrap().contains("hold"));
+        // It began before anyone asked.
+        hold(&mut state);
+        let third = record(&mut state);
+        state.end_custom(false, 5_000_000);
+        assert!(third.is_empty() && state.recording());
     }
 
     #[test]

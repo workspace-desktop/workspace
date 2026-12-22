@@ -641,6 +641,11 @@ impl<R> Recorder<R> {
         self.waiting.is_some()
     }
 
+    /// The id of the request that waits.
+    pub fn id(&self) -> Option<u64> {
+        self.waiting.as_ref().map(|(id, _)| *id)
+    }
+
     /// A gesture with a shape finished: the reply to send it to.
     pub fn finish(&mut self) -> Option<R> {
         self.waiting.take().map(|(_, r)| r)
