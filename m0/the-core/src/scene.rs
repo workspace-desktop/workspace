@@ -1052,6 +1052,7 @@ pub fn scene_elements(
         !(crate::overview::is_live_modal(state, s.wl_surface())
             || state.reveal.hidden(s)
             || crate::overview::grid_put_away(state, s.namespace())
+            || (pass == ScenePass::Capture && state.is_prompt_surface(s.wl_surface()))
             || (state.capture_hides_shot && state.is_shot_surface(s.wl_surface()))
             // A picture without the marks leaves the whole Magic Cursor sheet
             // out, not just its glow.

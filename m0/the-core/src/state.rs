@@ -1624,7 +1624,9 @@ impl TheCore {
         let insert_client = move |stream: std::os::unix::net::UnixStream,
                                   data: &mut CalloopData| {
             // Resolve the permission BEFORE the stream moves into insert_client.
-            let client_state = Arc::new(ClientState::for_stream(&stream));
+            let prompts = data.state.prompt_child.iter();
+            let prompts = prompts.chain(&data.state.dying_prompts).map(|c| c.id());
+            let client_state = Arc::new(ClientState::for_stream(&stream, prompts));
             if let Err(err) = data.display_handle.insert_client(stream, client_state) {
                 tracing::warn!(?err, "failed to insert a new wayland client");
             }
@@ -4698,6 +4700,14 @@ impl TheCore {
         client_pid_in(&self.display_handle, &client, &pids)
     }
 
+    /// Does `surface` belong to the-prompt? No capture may show its window, also in the
+    /// moments before it has the modal role and after it gave the role back, when it is
+    /// an ordinary layer. Known by the process, like [`Self::is_shot_surface`].
+    pub fn is_prompt_surface(&self, surface: &WlSurface) -> bool {
+        smithay::reexports::wayland_server::Resource::client(surface)
+            .is_some_and(|c| c.get_data::<ClientState>().is_some_and(|d| d.prompt))
+    }
+
     /// `Core1.ScreenshotWindow`: crop to the window's current geometry. Only windows
     /// on the ACTIVE workspace are on screen to capture; stashed ones are rejected
     /// with a log (the caller sees no file appear — the documented failure mode).
@@ -5907,14 +5917,23 @@ pub struct ClientState {
     /// with it the clipboard. Decided once at accept time, like `screencast_allowed`.
     /// See [`crate::authz::peer_sandbox`].
     pub layer_shell_allowed: bool,
+    /// Is this the-prompt? Decided once at accept time from the pid, like the fields
+    /// above. See [`TheCore::is_prompt_surface`].
+    pub(crate) prompt: bool,
 }
 
 impl ClientState {
     /// Build the per-client state for a freshly accepted connection, resolving the
     /// screencast and layer-shell permissions from the socket's peer credentials while
     /// they are still unambiguous (the peer is alive and has done nothing yet).
-    fn for_stream(stream: &std::os::unix::net::UnixStream) -> Self {
+    /// `prompts` are the processes of the-prompt that the Core started and has not reaped.
+    fn for_stream(
+        stream: &std::os::unix::net::UnixStream,
+        mut prompts: impl Iterator<Item = u32>,
+    ) -> Self {
         use std::os::fd::AsFd;
+        let pid = smithay::reexports::rustix::net::sockopt::socket_peercred(stream)
+            .map(|c| c.pid.as_raw_nonzero().get().unsigned_abs());
         let screencast_allowed = crate::authz::peer_is_screencast_portal(stream.as_fd());
         let mut flatpak_scope = None;
         let sandbox = crate::authz::peer_sandbox(stream.as_fd(), &mut flatpak_scope);
@@ -5930,6 +5949,7 @@ impl ClientState {
             wayland_peer: Some(crate::live::controls::PeerSocket::new(stream)),
             screencast_allowed,
             layer_shell_allowed: sandbox.is_none(),
+            prompt: pid.is_ok_and(|pid| prompts.any(|p| p == pid)),
             flatpak_scope,
         }
     }
@@ -6200,6 +6220,17 @@ mod tests {
         let (sandboxed, _s) = client_with(&mut dh, false);
         assert!(super::layer_shell_visible(&native));
         assert!(!super::layer_shell_visible(&sandboxed));
+    }
+
+    #[test]
+    fn the_prompt_is_known_by_the_process_that_connected() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let me = std::process::id();
+        let prompt =
+            |pids: &[u32]| super::ClientState::for_stream(&ours, pids.iter().copied()).prompt;
+        assert!(prompt(&[1, me]));
+        assert!(!prompt(&[1]));
+        assert!(!prompt(&[]));
     }
 
     /// the-shot's overlay is recognised by the pid that opened its Wayland
@@ -7699,7 +7730,7 @@ mod dirty_output_tests {
                 .unwrap();
             let mut white = |state: &mut TheCore| {
                 #[derive(Default)]
-                struct White(usize);
+                struct White(usize, usize);
                 impl crate::screenshot::CaptureSink for White {
                     fn damage(
                         &mut self,
@@ -7714,6 +7745,7 @@ mod dirty_output_tests {
                         _: smithay::utils::Size<i32, smithay::utils::Buffer>,
                     ) {
                         self.0 = px.chunks(4).filter(|p| p[..3] == [0xff; 3]).count();
+                        self.1 = px.chunks(4).filter(|p| p[..3] == [0xff, 0, 0]).count();
                     }
                 }
                 let on_screen =
@@ -7733,7 +7765,7 @@ mod dirty_output_tests {
                     None,
                     &mut sink
                 ));
-                (on_screen, sink.0)
+                (on_screen, sink.0, sink.1)
             };
             let layer = smithay::desktop::layer_map_for_output(&output)
                 .layers()
@@ -7744,11 +7776,84 @@ mod dirty_output_tests {
             // Without the login animation, which covers everything at first.
             data.state.intro.lift(std::time::Instant::now());
             let reduced = std::mem::replace(&mut data.state.reduced_animations, true);
-            let (elements, seen) = white(&mut data.state);
+            let (elements, seen, _) = white(&mut data.state);
             assert!(elements == 0 && seen > 10_000, "{elements} {seen}");
             data.state.apply_modal(Some(layer));
-            assert_eq!(white(&mut data.state), (1, 0));
+            assert_eq!(white(&mut data.state), (1, 0, 0));
             data.state.apply_modal(None);
+
+            // Nor before the-prompt has the modal role, or after it gave it back. A
+            // window of another program in the same place shows that it would be seen.
+            for prompt in [false, true] {
+                let (server_sock, client_sock) = UnixStream::pair().unwrap();
+                let cstate = super::ClientState {
+                    layer_shell_allowed: true,
+                    prompt,
+                    ..Default::default()
+                };
+                data.display_handle
+                    .insert_client(server_sock, Arc::new(cstate))
+                    .unwrap();
+                let conn = Connection::from_socket(client_sock).unwrap();
+                let mut eq = conn.new_event_queue::<App>();
+                let qh = eq.handle();
+                let mut app = App::default();
+                let _reg = conn.display().get_registry(&qh, ());
+                pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+                let surf = app.compositor.clone().unwrap().create_surface(&qh, ());
+                let role = app.layer_shell.clone().unwrap().get_layer_surface(
+                    &surf,
+                    app.output.as_ref(),
+                    ClientLayer::Overlay,
+                    "red".into(),
+                    &qh,
+                    (),
+                );
+                role.set_size(200, 200);
+                surf.commit();
+                pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+                for (ls, serial) in app.layer_acks.drain(..) {
+                    ls.ack_configure(serial);
+                }
+                let buf = make_buf(app.shm.as_ref().unwrap(), &qh, 200, 200);
+                buf.0
+                    .write_all_at(&[0, 0, 0xff, 0xff].repeat(200 * 200), 0)
+                    .unwrap();
+                surf.attach(Some(&buf.2), 0, 0);
+                surf.commit();
+                pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+
+                let mut red = [0; 3];
+                red[0] = white(&mut data.state).2;
+                data.state.set_overview(true, false);
+                assert!(data.state.overview_render_active());
+                red[1] = white(&mut data.state).2;
+                data.state.set_overview(false, false);
+                data.state.reduced_animations = false;
+                data.state.ws_slide = Some(crate::ws_slide::WsSlide::picker(
+                    None,
+                    data.state.workspaces.iter().map(|w| w.stable_id).collect(),
+                    0,
+                    1,
+                    std::time::Instant::now(),
+                    None,
+                    crate::easing::Curve::default(),
+                ));
+                assert!(
+                    data.state.scene_recomposed(&output) && !data.state.overview_render_active()
+                );
+                red[2] = white(&mut data.state).2;
+                data.state.ws_slide = None;
+                data.state.reduced_animations = true;
+                assert!(
+                    red.iter().all(|n| (*n > 10_000) != prompt),
+                    "{prompt} {red:?}"
+                );
+                assert!(!prompt || red == [0; 3], "{red:?}");
+                role.destroy();
+                surf.destroy();
+                pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+            }
             data.state.reduced_animations = reduced;
         }
 

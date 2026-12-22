@@ -219,16 +219,24 @@ unsafe extern "C" fn converse(
     0
 }
 
+/// Where Linux-PAM looks for a service. openSUSE keeps `login` and `vlock` in /usr.
+const PAM_DIRS: [&str; 3] = ["/etc/pam.d", "/usr/lib/pam.d", "/usr/etc/pam.d"];
+
+/// The first service one of `dirs` has. PAM would use its `other` rules, which refuse
+/// every password, for a service that does not exist.
+fn service(dirs: &[&str]) -> Option<&'static CStr> {
+    [c"the-lock", c"vlock", c"system-local-login", c"login"]
+        .into_iter()
+        .find(|s| {
+            let name = s.to_string_lossy();
+            dirs.iter()
+                .any(|dir| Path::new(dir).join(name.as_ref()).is_file())
+        })
+}
+
 impl Authenticator for Pam {
     fn check(&self, user: &CStr, password: &str) -> Outcome {
-        let Some(service) = [c"the-lock", c"vlock", c"system-local-login", c"login"]
-            .into_iter()
-            .find(|s| {
-                Path::new("/etc/pam.d")
-                    .join(s.to_string_lossy().as_ref())
-                    .is_file()
-            })
-        else {
+        let Some(service) = service(&PAM_DIRS) else {
             return Outcome::Unavailable;
         };
         authenticate(user, password, |conv, handle| {
@@ -323,6 +331,21 @@ mod tests {
         }
         std::fs::remove_file(service).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn a_service_is_found_in_every_folder_pam_reads() {
+        let dir = std::env::temp_dir().join(format!("workspace-pam-dirs-{}", std::process::id()));
+        let (etc, usr) = (dir.join("etc"), dir.join("usr"));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&usr).unwrap();
+        let dirs = [etc.to_str().unwrap(), usr.to_str().unwrap()];
+        assert_eq!(service(&dirs), None);
+        std::fs::write(usr.join("login"), "").unwrap();
+        assert_eq!(service(&dirs), Some(c"login"));
+        std::fs::write(etc.join("vlock"), "").unwrap();
+        assert_eq!(service(&dirs), Some(c"vlock"));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(PAM_DIRS.contains(&"/usr/lib/pam.d"));
     }
     struct Fake;
     impl Authenticator for Fake {

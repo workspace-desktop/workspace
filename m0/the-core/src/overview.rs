@@ -5095,6 +5095,7 @@ pub fn slide_elements(
         let buckets = crate::popuporder::LayerBuckets::from_map_rev(&map, |l| {
             !(is_live_modal(state, l.wl_surface())
                 || grid_put_away(state, l.namespace())
+                || (for_capture && state.is_prompt_surface(l.wl_surface()))
                 || (state.capture_hides_shot && state.is_shot_surface(l.wl_surface())))
         });
         for kind in crate::popuporder::CHROME_LAYERS_FRONT_FIRST {
@@ -5431,7 +5432,9 @@ pub fn overview_elements(
         // The modal is drawn on top by the frame builder (`modal_elements`).
         let buckets = crate::popuporder::LayerBuckets::from_map_rev(&map, |l| {
             !(is_live_modal(state, l.wl_surface())
-                || (for_capture && state.is_shot_surface(l.wl_surface())))
+                || (for_capture
+                    && (state.is_shot_surface(l.wl_surface())
+                        || state.is_prompt_surface(l.wl_surface()))))
         });
         // The grid goes under the rest of the chrome, as it does for input.
         let passes = crate::popuporder::CHROME_LAYERS_FRONT_FIRST
