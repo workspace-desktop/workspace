@@ -338,6 +338,41 @@ fn forgetting_tells_what_went_from_here_and_from_the_file() {
 }
 
 #[test]
+fn undo_tells_which_part_came_back() {
+    let s = Scratch::new("part");
+    let mut c = s.start(ON);
+    told(&mut c, "Where is Uppsala?", "In Sweden.", None);
+    told(&mut c, "Which hotels are in Lund?", "Two.", None);
+    settle(&c);
+    c.configure(Some(OFF));
+    c.open();
+    settle(&c);
+    let now = "Which hotels are in Uppsala?";
+    let forget = |c: &mut Conversation| {
+        told(c, now, "Three.", Some(By::Chatgpt));
+        ask(c, "Forget what I said about hotels", By::Chatgpt)
+    };
+    // The conversation is over, so nothing may come back to it.
+    let all = forget(&mut c);
+    c.close();
+    let text = undo(&mut c, all);
+    assert!(text.starts_with("Only a part of it is back."), "{text}");
+    assert!(text.contains("That conversation is over."), "{text}");
+    assert!(c.shared().memory.requests.is_empty());
+    assert!(s.disk().contains("Lund"));
+
+    // The disk does not take it, but the other part is back.
+    c.open();
+    let all = forget(&mut c);
+    // A folder with the name of the file that a change writes first.
+    std::fs::create_dir_all(s.0.join("voice-memory/new.json/x")).unwrap();
+    let text = undo(&mut c, all);
+    assert!(text.starts_with("Only a part of it is back."), "{text}");
+    assert!(text.contains("nothing in it changed"), "{text}");
+    assert_eq!(sent(&c, "And hostels?", By::Chatgpt).1, [now]);
+}
+
+#[test]
 fn a_model_that_knows_nothing_of_it_does_not_go_on() {
     let s = Scratch::new("reader");
     let mut c = s.start(ON);
@@ -389,7 +424,7 @@ fn a_broken_disk_is_an_honest_answer() {
     std::fs::create_dir_all(&s.0).unwrap();
     std::fs::write(s.0.join("voice-memory"), "a file, not a folder").unwrap();
     let mut c = s.start(ON);
-    let failed = "I could not use the memory file, so nothing changed.";
+    let failed = "I could not use the memory file, so nothing in it changed.";
     assert_eq!(say(&mut c, "Remember that I ski", By::Chatgpt), failed);
     assert_eq!(say(&mut c, "Forget everything", By::Chatgpt), failed);
     assert_eq!(reply(&mut c, Conversation::wipe).text, failed);

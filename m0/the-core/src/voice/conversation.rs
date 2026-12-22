@@ -269,11 +269,18 @@ impl Conversation {
     /// Bring back what the user just deleted.
     pub fn undo(&mut self, undo: Undo, answer: Answer) {
         let mut shared = self.shared();
-        let here = undo.here.map(Change::Undo);
-        let text = here.map(|change| apply(&change, &mut shared.memory, now()));
+        let here = undo.here.map(|taken| match shared.open {
+            true => apply(&Change::Undo(taken), &mut shared.memory, now()),
+            // Nobody talks, so nothing may stay here.
+            false => OVER.into(),
+        });
         let Some(taken) = undo.disk else {
             drop(shared);
-            return answer(text.unwrap_or_default().into());
+            return answer(here.unwrap_or_default().into());
+        };
+        let answer = match here {
+            Some(here) => Box::new(move |file: Reply| answer(both(here, file.text).into())),
+            None => answer,
         };
         let change = Change::Undo(taken);
         // With the memory off, nothing from the file comes in here.
@@ -414,6 +421,12 @@ impl Conversation {
         }
     }
 
+    #[cfg(test)]
+    pub fn holds(&self, answer: &str) -> bool {
+        let shared = self.shared();
+        shared.memory.requests.iter().any(|r| r.answer == answer)
+    }
+
     /// What "do that again" means.
     pub fn last_request(&self) -> Last {
         let shared = self.shared();
@@ -514,6 +527,18 @@ fn forgot(text: impl Into<String>, here: Option<Taken>, disk: Option<Taken>) -> 
     Reply {
         text: text.into(),
         next: Next::Forgot(undo),
+    }
+}
+
+/// Whether what was only here and what was in the file came back.
+fn both(here: String, file: String) -> String {
+    let part = "Only a part of it is back.";
+    match (here == BACK, file == BACK) {
+        (true, true) => file,
+        (true, false) => format!("{part}\u{2029}{file}"),
+        (false, true) => format!("{part}\u{2029}{here}"),
+        (false, false) if here == file => file,
+        (false, false) => format!("{here}\u{2029}{file}"),
     }
 }
 
@@ -623,7 +648,7 @@ fn apply(change: &Change, memory: &mut Memory, now: u64) -> String {
         }
         Change::Undo(taken) => {
             return if memory.give_back(taken, clock()) {
-                "It is back."
+                BACK
             } else {
                 "I could not bring it back. The memory has changed since then, or it is full."
             }
@@ -690,7 +715,10 @@ fn apply(change: &Change, memory: &mut Memory, now: u64) -> String {
 
 const NO_PLACE: &str = "I have no place to keep a memory here.";
 const NOTHING_ABOUT: &str = "I found nothing about that, so I deleted nothing.";
-const BROKEN: &str = "I could not use the memory file, so nothing changed.";
+const BROKEN: &str = "I could not use the memory file, so nothing in it changed.";
+const BACK: &str = "It is back.";
+const OVER: &str =
+    "I could not bring back what was not in the memory file. That conversation is over.";
 pub(super) const EMPTY: &str = "The memory is empty.";
 /// The end of an answer by a model that could be about the memory.
 pub(super) const NOTHING: &str = "\u{2029}Nothing was deleted, and no new fact was saved. You can delete things in Settings > Voice memory.";

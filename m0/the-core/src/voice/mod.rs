@@ -1447,7 +1447,9 @@ impl TheCore {
             let by = (card.reading() && card.model_replied && !live).then(|| self.voice.reader());
             // A model that says "I forgot it" must not be quoted later.
             let claim = text.ends_with(conversation::NOTHING);
-            let answer = if live || claim { "" } else { &text };
+            // Nobody knows yet how the setting went.
+            let waits = text == tools::WAITING;
+            let answer = if live || claim || waits { "" } else { &text };
             if !stay::steers(&card.transcript) {
                 self.voice
                     .conversation

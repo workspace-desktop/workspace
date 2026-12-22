@@ -746,6 +746,10 @@ fn change(d: &mut Desk, program: &str) {
     card.answer = Some(card::Answer::Local);
     d.core().voice_done(Some(text), None);
     assert_eq!(d.words(), tools::WAITING);
+    // The memory gets the request, but not this as its answer.
+    let conversation = &d.core().voice.conversation;
+    assert!(matches!(conversation.last_request(), Last::Recent(_)));
+    assert!(!conversation.holds(tools::WAITING));
     // A monitor can take 15 seconds.
     let left = d.core().voice.deadline.unwrap() - Instant::now();
     assert!(left > Duration::from_secs(15), "{left:?}");
