@@ -1079,9 +1079,18 @@ fn the_label_stays_until_the_microphone_is_closed() {
         d
     };
     // The user closes everything. One process answers, the other one hangs.
-    for model in ["late-mute", "deaf"] {
+    // The last time the pill of a screen task shows the answer.
+    for (model, pill) in [("late-mute", false), ("deaf", false), ("deaf", true)] {
         let mut d = crossed(model);
+        let _helper = pill.then(|| {
+            let (live, helper) = std::os::unix::net::UnixStream::pair().unwrap();
+            d.core().connect_live(live);
+            d.core().voice.pill_result = Some("A second folder.".into());
+            helper
+        });
         d.core().end_stay(stay::QUIETLY);
+        assert_eq!(d.core().voice_card_hidden(), pill);
+        assert!(d.core().voice_label_shown());
         let v = &d.core().voice;
         assert!(v.microphone() && v.card.is_some() && v.phase == Phase::Cancelling);
         let since = Instant::now();
@@ -1097,6 +1106,15 @@ fn the_label_stays_until_the_microphone_is_closed() {
     assert_eq!(d.core().voice.phase, Phase::Muted);
     d.core().voice.close();
     d.core().voice_closed();
+    d.listening();
+    // It ends while a dialog is open: the conversation waits for the dialog.
+    let mut d = crossed("deaf");
+    d.core().mute_stay(false, 8);
+    d.core().voice.close();
+    d.core().modal_ns = Some("dialog".into());
+    d.core().voice_closed();
+    assert!(d.core().voice.phase == Phase::Idle && d.core().voice.staying());
+    d.core().modal_ns = None;
     d.listening();
     // It ends while muted: nothing changes, and it can still be turned on.
     let mut d = crossed("deaf");
@@ -1140,11 +1158,90 @@ fn a_mute_or_a_dialog_can_come_while_core_still_works() {
     assert_eq!(d.words(), "Here it is.");
     d.core().mute_stay(false, 8);
     d.listening();
+    // On again before the microphone was closed. No new turn starts until the
+    // answer is there.
+    let id = works(&mut d);
+    d.core().mute_stay(true, 0);
+    d.core().mute_stay(false, 8);
+    d.until("closed", |v| !v.microphone());
+    for _ in 0..5 {
+        d.turn();
+    }
+    assert!(d.core().core_answers() && d.core().awaits(id));
+    d.core().voice_done(Some("Here it is.".into()), None);
+    d.listening();
+    assert_eq!(d.words(), "Here it is.");
     let id = works(&mut d);
     d.core().interrupt_voice();
     d.until("closed", |v| !v.microphone());
     assert!(d.core().voice.staying() && !d.core().awaits(id));
     d.listening();
+}
+
+#[test]
+fn a_microphone_that_sends_nothing_ends_the_conversation() {
+    if !isolated("a_microphone_that_sends_nothing_ends_the_conversation") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().start_stay();
+    d.listening();
+    let turn = d.core().voice.number;
+    d.say(Body::MicrophoneError {
+        reason: voice_protocol::MicrophoneProblem::Silence,
+        device: "Test mic".into(),
+    });
+    d.until("ended", |v| v.phase == Phase::Done && !v.microphone());
+    for _ in 0..5 {
+        d.turn();
+    }
+    let v = &d.core().voice;
+    assert!(!v.staying() && v.number == turn);
+    assert!(d.words().contains("\"Test mic\" is muted"));
+}
+
+#[test]
+fn a_failed_start_leaves_the_answer_before_alone() {
+    if !isolated("a_failed_start_leaves_the_answer_before_alone") {
+        return;
+    }
+    for (code, held) in [
+        (ErrorCode::Timeout, false),
+        (ErrorCode::Timeout, true),
+        (ErrorCode::EmptyOutput, false),
+    ] {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().start_stay();
+        d.listening();
+        d.hear("What is a worktree?");
+        d.asked();
+        // The microphone has to open again, with the answer on the screen.
+        d.core().mute_stay(true, 0);
+        d.core().mute_stay(false, 8);
+        d.say(Body::Result(Tool::Reply {
+            text: "A second folder.".into(),
+            mark: None,
+        }));
+        d.until("ready", |v| v.phase == Phase::Ready);
+        assert_eq!(d.words(), "A second folder.");
+        let card = d.core().voice.card.as_mut().unwrap();
+        assert!(card.answer == Some(card::Answer::Question));
+        if held {
+            card.held = "A second".into();
+        }
+        if code == ErrorCode::EmptyOutput {
+            card.answer = Some(card::Answer::Local);
+            card.transcript = "Buy a pizza.".into();
+            assert!(!card.answerable());
+        }
+        d.say(Body::Error { code });
+        assert!(!d.core().voice.staying());
+        d.until("ended", |v| v.phase == Phase::Done && !v.microphone());
+        let words = d.words();
+        assert!(!words.contains("cut short") && !words.contains("A second"));
+    }
 }
 
 #[test]

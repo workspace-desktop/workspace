@@ -557,10 +557,18 @@ impl TheCore {
                         .is_none_or(|c| c.folded || c.answer.is_none()))
     }
 
+    /// The label of a conversation stays next to the pill, because it has the
+    /// microphone's own controls. After the end it stays until the microphone
+    /// is closed.
+    fn voice_label_stays(&self) -> bool {
+        self.voice.staying()
+            || self.voice.microphone() && self.voice.card.as_ref().is_some_and(|c| c.stay)
+    }
+
     /// Whether Voice's own label or card is on a screen now. Then only it says
     /// that Voice listens.
     pub(crate) fn voice_label_shown(&self) -> bool {
-        self.voice.card.is_some() && (self.voice.staying() || !self.voice_card_hidden())
+        self.voice.card.is_some() && (self.voice_label_stays() || !self.voice_card_hidden())
     }
 
     /// No key, no label and no answer. Only a task can still be there.
@@ -1322,7 +1330,7 @@ impl TheCore {
     /// The model or the account failed. In a conversation the microphone is
     /// fine, so the next request can still work.
     fn voice_error(&mut self, error: impl Into<String>) {
-        if !self.voice.staying() || !matches!(self.voice.phase, Phase::Submitted | Phase::Loading) {
+        if !self.voice.staying() || !self.awaits_model() {
             self.voice_failed(error);
             return;
         }
@@ -1372,11 +1380,16 @@ impl TheCore {
         }
     }
 
+    /// The words are on their way to a model. At any other time the card can
+    /// still show the answer before.
+    fn awaits_model(&self) -> bool {
+        matches!(self.voice.phase, Phase::Submitted | Phase::Loading)
+    }
+
     /// The voice process is done with this request. The answer comes from the
     /// memory or from T3 Code.
     fn core_answers(&self) -> bool {
-        matches!(self.voice.phase, Phase::Submitted | Phase::Loading)
-            && self.voice.card.as_ref().is_some_and(|c| c.recalling)
+        self.awaits_model() && self.voice.card.as_ref().is_some_and(|c| c.recalling)
     }
 
     fn voice_closed(&mut self) {
@@ -2160,7 +2173,9 @@ impl TheCore {
             }
             Body::MicrophoneError { reason, device } => {
                 let text = microphone_error(reason, &device);
-                if reason == voice_protocol::MicrophoneProblem::Silence {
+                // The voice process has closed it. In a conversation it would
+                // only open it again to hear nothing.
+                if reason == voice_protocol::MicrophoneProblem::Silence && !self.voice.staying() {
                     self.voice_done(Some(text), None);
                 } else {
                     self.voice_failed(text);
@@ -2178,7 +2193,7 @@ impl TheCore {
                     _ => "The model could not answer. Try again, or choose another one in Settings > Voice and doodle.",
                 }.into()));
             }
-            Body::Error { code: ErrorCode::TruncatedOutput | ErrorCode::Timeout | ErrorCode::MalformedOutput } if self.voice.card.as_ref().is_some_and(|c| c.reading() || !c.held.is_empty()) => {
+            Body::Error { code: ErrorCode::TruncatedOutput | ErrorCode::Timeout | ErrorCode::MalformedOutput } if self.awaits_model() && self.voice.card.as_ref().is_some_and(|c| c.reading() || !c.held.is_empty()) => {
                 let dark = self.overview.dark;
                 let off = self.screen_off();
                 let text = self.voice.card.as_mut().map(|c| {
@@ -2198,7 +2213,7 @@ impl TheCore {
                 self.voice_done(text, None);
             }
             Body::Error { code: ErrorCode::MalformedOutput | ErrorCode::EmptyOutput | ErrorCode::TruncatedOutput }
-                if self.voice.card.as_ref().is_some_and(|c| !c.transcript.is_empty() && !c.answerable()) =>
+                if self.awaits_model() && self.voice.card.as_ref().is_some_and(|c| !c.transcript.is_empty() && !c.answerable()) =>
             {
                 let off = self.screen_off();
                 let text = self.voice.card.as_mut().map(|card| card.name_error.take().unwrap_or_else(|| plan::cannot(&card.transcript, off)));

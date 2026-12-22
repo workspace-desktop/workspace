@@ -975,14 +975,12 @@ impl TheCore {
     }
 
     /// Listen for the next request, once this turn is over and no Mute is
-    /// still on its way.
+    /// still on its way. Core's own answer can take longer than the turn.
     pub(super) fn stay_next(&mut self) {
-        let finished = match self.voice.protocol.as_ref() {
-            Some(turn) => turn.is_finished() && !turn.is_muting(),
-            // The voice process hung and is gone. A new one can start.
-            None => self.voice.phase == Phase::Staying,
-        };
-        if !finished || self.voice.muted() {
+        // Without a turn the voice process hung and is gone. A new one can start.
+        let turn = self.voice.protocol.as_ref();
+        let finished = turn.is_none_or(|t| t.is_finished() && !t.is_muting());
+        if !finished || self.voice.phase != Phase::Staying || self.voice.muted() {
             return;
         }
         if !self.voice.microphone {

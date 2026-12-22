@@ -1284,10 +1284,9 @@ impl TheCore {
         output: &Output,
         scene: &[E],
     ) -> Vec<Element> {
-        // The pill of a screen task shows the words. The label of a
-        // conversation stays, because it has the microphone's own controls.
+        // The pill of a screen task shows the words.
         let hidden = self.voice_card_hidden();
-        if hidden && !self.voice.staying() {
+        if hidden && !self.voice_label_stays() {
             return vec![];
         }
         let Some(card) = self.voice.card.as_ref() else {
