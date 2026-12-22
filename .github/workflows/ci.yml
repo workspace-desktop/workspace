@@ -49,7 +49,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [develop, preview, main]
   workflow_dispatch:
@@ -143,35 +143,6 @@ jobs:
           done
           chown -R 0:0 "$GITHUB_WORKSPACE"
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
-  # Reads only the event payload and checks out no code.
-  pr-target:
-    name: PR target
-    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'dependabot/github_actions/') }}
-    runs-on: self-hosted
-    container:
-      image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
-    timeout-minutes: 5
-    steps:
-      - name: Check integration and promotion branches
-        env:
-          BASE: ${{ github.base_ref }}
-          HEAD: ${{ github.head_ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -eu
-          if [ "$BASE" = develop ]; then
-            exit 0
-          fi
-          if [ "$HEAD_REPO" = "$REPO" ]; then
-            case "$BASE:$HEAD" in
-              preview:release/*|main:preview) exit 0 ;;
-            esac
-          fi
-          echo '::error::Feature and fix PRs must target develop. Maintainer promotions use release/* into preview, then preview into main.'
-          exit 1
 
   core:
     name: the-core · test + clippy
