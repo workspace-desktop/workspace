@@ -1766,7 +1766,7 @@ fn a_listener_that_hears_nothing_is_unsure() {
         let found = move |heard| tell.send(heard).is_ok();
         let socket = Box::new(move || Some(socket));
         let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
-        let mut next = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        let next = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
         if refused {
             assert!(matches!(next(), Heard::Unsure));
             assert!(matches!(next(), Heard::Gone));
