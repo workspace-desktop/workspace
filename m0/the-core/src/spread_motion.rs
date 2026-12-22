@@ -8,7 +8,7 @@
 //! back to front) decides which miniature is drawn over which. The two only
 //! differ in what they are for: drawing in slot order put a window that sits
 //! behind another in front of it while the overview zoomed in or out (user
-//! report: Discord flashed over T3 Code on every Super tap).
+//! report: a chat window flashed over the editor on every Super tap).
 //!
 //! Everything here is pure and generic over the window key, so the rules are
 //! unit tested without a compositor.
@@ -384,27 +384,27 @@ mod tests {
 
     #[test]
     fn miniatures_keep_the_desktop_stacking_order() {
-        // The report: T3 Code (front) sits left of Discord (behind). Reading
-        // order puts T3 Code first; the old code drew in reading order and so
-        // put Discord in front during the zoom. Back to front must stay
-        // Discord, T3 Code.
+        // The report: the editor (front) sits left of the chat (behind). Reading
+        // order puts the editor first; the old code drew in reading order and so
+        // put the chat in front during the zoom. Back to front must stay chat,
+        // editor.
         let stacking = [
-            ("discord", r(500, 100, 1000, 800)),
-            ("t3", r(0, 60, 900, 760)),
+            ("chat", r(500, 100, 1000, 800)),
+            ("editor", r(0, 60, 900, 760)),
         ];
         let placed = place(&stacking, &[], picker());
         let keys: Vec<&str> = placed.iter().map(|p| p.key).collect();
         assert_eq!(
             keys,
-            ["discord", "t3"],
+            ["chat", "editor"],
             "drawn back to front in stacking order"
         );
-        // The cells still follow reading order: T3 Code, on the left, takes the
+        // The cells still follow reading order: the editor, on the left, takes the
         // first slot and the left cell.
-        let t3 = placed.iter().find(|p| p.key == "t3").unwrap();
-        let discord = placed.iter().find(|p| p.key == "discord").unwrap();
-        assert_eq!((t3.slot, discord.slot), (0, 1));
-        assert!(t3.cell.loc.x < discord.cell.loc.x);
+        let editor = placed.iter().find(|p| p.key == "editor").unwrap();
+        let chat = placed.iter().find(|p| p.key == "chat").unwrap();
+        assert_eq!((editor.slot, chat.slot), (0, 1));
+        assert!(editor.cell.loc.x < chat.cell.loc.x);
     }
 
     #[test]
