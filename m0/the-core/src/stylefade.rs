@@ -104,6 +104,8 @@ pub(crate) struct StyleFade {
     timer: Option<calloop::RegistrationToken>,
     /// Changes in a row that began while the last one was still on the screen.
     chained: u8,
+    /// Counts the changes, so a late call for one does not end the next.
+    round: u32,
     /// The style was read from the desktop's settings at least once.
     pub(crate) known: bool,
 }
@@ -223,6 +225,7 @@ impl TheCore {
 
     fn take_style_copies(&mut self, dark: bool) {
         self.style_fade.next = Some(dark);
+        self.style_fade.round = self.style_fade.round.wrapping_add(1);
         self.style_fade.chained = if self.style_fade.idle() {
             0
         } else {
@@ -256,6 +259,17 @@ impl TheCore {
         }
         self.style_timer(COPY_LIMIT);
         self.queue_redraw();
+    }
+
+    /// The same as soon as the event loop is back, but not for another change
+    /// that began in the meantime.
+    fn style_copied_soon(&mut self) {
+        let round = self.style_fade.round;
+        self.loop_handle.insert_idle(move |data| {
+            if data.state.style_fade.round == round {
+                data.state.style_copied();
+            }
+        });
     }
 
     /// Every copy is there, or late. The new style starts below them.
@@ -320,8 +334,7 @@ impl TheCore {
     fn style_step(&mut self, now: Instant) -> Option<Duration> {
         if self.style_fade.next.is_some() {
             // `style_copied` arms its own timer and takes this one out.
-            self.loop_handle
-                .insert_idle(|data| data.state.style_copied());
+            self.style_copied_soon();
             return Some(HOLD_MAX);
         }
         if let Some(hold) = &self.style_fade.hold {
@@ -446,12 +459,7 @@ impl TheCore {
             }
         }
         if self.style_fade.waiting.is_empty() {
-            self.loop_handle.insert_idle(|data| {
-                // Not for another change that began in the meantime.
-                if data.state.style_fade.waiting.is_empty() {
-                    data.state.style_copied();
-                }
-            });
+            self.style_copied_soon();
         }
     }
 }

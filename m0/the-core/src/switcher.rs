@@ -742,8 +742,14 @@ impl TheCore {
         }
     }
 
-    fn focused_window_id(&self) -> Option<WinId> {
+    pub(crate) fn focused_window_id(&self) -> Option<WinId> {
         let focus = self.seat.get_keyboard()?.current_focus()?;
+        // An open menu has the focus of its window.
+        let focus = self
+            .popups
+            .find_popup(&focus)
+            .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+            .unwrap_or(focus);
         let win = self
             .space
             .elements()

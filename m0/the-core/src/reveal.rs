@@ -459,7 +459,14 @@ impl TheCore {
                     .position(|b| b.layer == *layer)
                     .map(|i| {
                         let prev = old.swap_remove(i);
-                        (prev.slide, prev.has_popup, prev.barrier)
+                        // Another edge starts afresh.
+                        let same = (prev.screen, prev.edge) == (screen, edge);
+                        let barrier = if same {
+                            prev.barrier
+                        } else {
+                            Barrier::default()
+                        };
+                        (prev.slide, prev.has_popup, barrier)
                     })
                     .unwrap_or_default();
                 self.reveal.moving |= slide.motion.is_some();

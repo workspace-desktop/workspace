@@ -583,7 +583,6 @@ pub fn plan(
     offset: &dyn Fn(i64) -> i64,
 ) -> Plan {
     let today = local_day(now, offset);
-    let midnight = local_midnight(today, offset);
     let (sunrise, sunset, polar) = match (cfg.schedule, coords) {
         (Schedule::Sunset, Some((lat, lon))) => match sun_day(civil_from_days(today), lat, lon) {
             SunDay::Normal {
@@ -593,7 +592,8 @@ pub fn plan(
                 let utc0 = today * 86_400;
                 let local_min = |m: f64| {
                     let at = utc0 + (m * 60.0).round() as i64;
-                    (((at - midnight).rem_euclid(86_400)) / 60) as u32
+                    // What the clock shows then, also on the day it changes.
+                    ((at + offset(at)).rem_euclid(86_400) / 60) as u32
                 };
                 (
                     Some(local_min(rise_utc_min)),
@@ -1138,6 +1138,20 @@ mod tests {
         assert!(plan(&c, None, utc(2026, 3, 29, 4, 59), &off).warm);
         // 07:00 CEST is 05:00 UTC.
         assert!(!plan(&c, None, utc(2026, 3, 29, 5, 0), &off).warm);
+    }
+
+    #[test]
+    fn sun_times_follow_dst() {
+        // Berlin on the same day: sunrise 06:50 and sunset 19:33, both summer time.
+        let change = utc(2026, 3, 29, 1, 0);
+        let off = move |t: i64| if t >= change { 7200 } else { 3600 };
+        let berlin = (52.5, 13.0 + 22.0 / 60.0);
+        for now in [utc(2026, 3, 29, 0, 30), utc(2026, 3, 29, 12, 0)] {
+            let p = plan(&cfg(Schedule::Sunset), Some(berlin), now, &off);
+            let (rise, set) = (p.sunrise.unwrap(), p.sunset.unwrap());
+            assert!(rise.abs_diff(6 * 60 + 50) <= 4, "{}", fmt_hhmm(rise));
+            assert!(set.abs_diff(19 * 60 + 33) <= 4, "{}", fmt_hhmm(set));
+        }
     }
 
     #[test]

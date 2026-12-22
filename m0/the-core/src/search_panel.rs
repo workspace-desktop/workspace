@@ -408,7 +408,7 @@ impl TheCore {
                 }
                 return;
             }
-            PanelEvent::RatesFetched => {}
+            PanelEvent::RatesFetched => search::rates::fetched(),
         }
         if self.overview_showing() && !self.overview.search.is_empty() {
             self.refresh_search_panel();

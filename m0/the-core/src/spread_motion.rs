@@ -289,7 +289,7 @@ impl<K: Clone + Eq + Hash> ScreenSpread<K> {
         for p in placed {
             let to = Frac::of(p.cell, picker);
             match self.glides.get_mut(&p.key) {
-                Some(g) if g.to == to => {}
+                Some(g) if g.to == to && !dur.is_zero() => {}
                 Some(g) => {
                     *g = if dur.is_zero() {
                         Glide::settled(to)
@@ -638,6 +638,20 @@ mod tests {
             s.shown(&"a", 10 * MS).unwrap().rect(picker()),
             r(900, 80, 400, 300)
         );
+
+        // Also a glide that is under way when animations are switched off.
+        let home = one(r(100, 80, 400, 300));
+        s.update(&home, picker(), 20 * MS, 200 * MS, Curve::Smooth, None);
+        assert!(s.running(30 * MS));
+        s.update(
+            &home,
+            picker(),
+            30 * MS,
+            Duration::ZERO,
+            Curve::Smooth,
+            None,
+        );
+        assert!(!s.running(30 * MS));
     }
 
     #[test]

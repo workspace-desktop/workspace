@@ -62,6 +62,8 @@ pub fn color_lut(kelvin: u32, size: usize) -> Vec<[u16; 4]> {
 #[derive(Debug)]
 pub struct GammaSlot {
     pub caps: GammaCaps,
+    /// This screen takes no warm ramp. It may still have one to clear.
+    refused: bool,
     applied: Option<u32>,
     failures: u8,
     busy: u8,
@@ -73,6 +75,7 @@ impl GammaSlot {
     pub fn new(caps: GammaCaps) -> Self {
         Self {
             caps,
+            refused: false,
             applied: Some(crate::nightlight::NEUTRAL_K),
             failures: 0,
             busy: 0,
@@ -91,14 +94,20 @@ impl GammaSlot {
 
     pub fn invalidate(&mut self) {
         let neutral = self.applied == Some(crate::nightlight::NEUTRAL_K);
-        *self = Self::new(self.caps);
+        *self = Self {
+            refused: self.refused,
+            ..Self::new(self.caps)
+        };
         if !neutral {
             self.applied = None;
         }
     }
 
     pub fn needs_update(&self, want: u32) -> bool {
-        self.caps != GammaCaps::None && self.applied != Some(want) && self.deferred != Some(want)
+        self.caps != GammaCaps::None
+            && (!self.refused || want >= crate::nightlight::NEUTRAL_K)
+            && self.applied != Some(want)
+            && self.deferred != Some(want)
     }
 
     fn record(&mut self, crtc: u32, want: u32, result: &io::Result<()>, outcome: &mut Outcome) {
@@ -127,9 +136,15 @@ impl GammaSlot {
             _ => self.failures += 1,
         }
         if self.failures >= 3 {
-            tracing::warn!(crtc, %error, "night light: this screen refuses gamma ramps");
-            self.caps = GammaCaps::None;
-            outcome.support_changed = true;
+            self.failures = 0;
+            if want >= crate::nightlight::NEUTRAL_K {
+                // Not even the normal colors. A modeset tries once more.
+                self.deferred = Some(want);
+            }
+            if !std::mem::replace(&mut self.refused, true) {
+                tracing::warn!(crtc, %error, "night light: this screen refuses gamma ramps");
+                outcome.support_changed = true;
+            }
         } else {
             outcome.retry = true;
         }
@@ -148,7 +163,7 @@ pub struct Outcome {
 /// The bus reports null until a screen exists and false if all refuse gamma.
 pub fn supported<'a>(screens: impl Iterator<Item = &'a GammaSlot>) -> Option<bool> {
     screens
-        .map(|s| s.caps != GammaCaps::None)
+        .map(|s| s.caps != GammaCaps::None && !s.refused)
         .reduce(|a, b| a || b)
 }
 
@@ -515,7 +530,7 @@ mod tests {
             }
             send(&dev, &mut slots, 4000);
             assert_eq!(dev.commits.borrow().len(), count);
-            assert_eq!(slots[0].caps != GammaCaps::None, errno == libc::EBUSY);
+            assert_eq!(supported(slots.iter()), Some(errno == libc::EBUSY));
         }
     }
 
@@ -530,10 +545,37 @@ mod tests {
         assert_eq!(dev.commits.borrow().len(), 2);
         assert!(send(&dev, &mut slots, 4000).committed);
         assert_eq!(dev.commits.borrow().len(), 3);
-        assert_eq!(slots[0].caps, GammaCaps::None);
+        assert!(slots[0].refused);
         assert_eq!(slots[1].applied, Some(4000));
         assert_eq!(supported(slots.iter()), Some(true));
         assert_eq!(*dev.destroyed.borrow(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_screen_that_refuses_a_new_ramp_still_clears_the_last_one() {
+        use crate::nightlight::NEUTRAL_K;
+        let dev = Fake::default();
+        let mut slots = [GammaSlot::new(A)];
+        assert!(send(&dev, &mut slots, 4000).committed);
+        dev.errors.borrow_mut().extend([libc::ENOMEM; 3]);
+        for _ in 0..3 {
+            send(&dev, &mut slots, 4100);
+        }
+        assert_eq!(supported(slots.iter()), Some(false));
+        assert!(!slots[0].needs_update(4200));
+        assert!(send(&dev, &mut slots, NEUTRAL_K).committed);
+        assert_eq!(dev.commits.borrow().last().unwrap(), &[(1, 50, 0)]);
+        assert!(!slots[0].needs_update(NEUTRAL_K) && !slots[0].needs_update(4000));
+
+        // If that fails as well it stops, until the next modeset.
+        slots[0].applied = Some(4000);
+        dev.errors.borrow_mut().extend([libc::EINVAL; 3]);
+        for i in 1..=3 {
+            assert_eq!(send(&dev, &mut slots, NEUTRAL_K).retry, i < 3);
+        }
+        assert!(!slots[0].needs_update(NEUTRAL_K));
+        slots[0].invalidate();
+        assert!(send(&dev, &mut slots, NEUTRAL_K).committed);
     }
 
     #[test]

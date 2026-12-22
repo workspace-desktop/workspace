@@ -185,34 +185,59 @@ struct Cache {
     rates: Option<Rates>,
 }
 
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    checked: None,
+    modified: None,
+    rates: None,
+});
+
 /// The cached rates, read from disk at most once a minute and only again
 /// when the file changed. A missing or malformed file gives `None`.
 pub fn current() -> Option<Rates> {
-    static CACHE: Mutex<Cache> = Mutex::new(Cache {
-        checked: None,
-        modified: None,
-        rates: None,
-    });
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if c.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
-        c.checked = Some(Instant::now());
-        let path = cache_path()?;
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if modified.is_none() {
-            c.modified = None;
-            c.rates = None;
-        } else if modified != c.modified {
-            match read_capped(&path) {
-                Some((text, m)) => {
-                    c.modified = Some(m);
-                    c.rates = parse_cache(&text);
-                }
-                None => {
-                    c.modified = None;
-                    c.rates = None;
-                }
+    c.read(&cache_path()?)
+}
+
+/// Look at the file again the next time, because a download just ended.
+pub fn fetched() {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).checked = None;
+}
+
+impl Cache {
+    fn read(&mut self, path: &std::path::Path) -> Option<Rates> {
+        if self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
+            self.checked = Some(Instant::now());
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            if modified.is_none() || modified != self.modified {
+                let file = modified.and_then(|_| read_capped(path));
+                self.modified = file.as_ref().map(|(_, m)| *m);
+                self.rates = file.and_then(|(text, _)| parse_cache(&text));
             }
         }
+        self.rates.clone()
     }
-    c.rates.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_download_is_read_at_once() {
+        let path = std::env::temp_dir().join(format!("rates-{}", std::process::id()));
+        let mut cache = Cache {
+            checked: None,
+            modified: None,
+            rates: None,
+        };
+        assert!(cache.read(&path).is_none());
+        std::fs::write(&path, format!("{HEADER}\ndate 2026-12-21\nUSD 1.0912\n")).unwrap();
+        assert!(cache.read(&path).is_none(), "asked once a minute");
+        cache.checked = None;
+        assert_eq!(cache.read(&path).unwrap().date, "2026-12-21");
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.read(&path).is_some());
+        cache.checked = None;
+        assert!(cache.read(&path).is_none());
+    }
 }
