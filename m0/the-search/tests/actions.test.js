@@ -216,9 +216,10 @@ check('every action is runnable somewhere', actions.every((a) => coreOwns(a.id) 
     };
     check('a screen that refuses does not stop the next one',
         await setBrightness(two, '50') === true && two.sent.join() === 'backlight intel 50', two.sent);
-    const blind = screens([], 'Display 1\n', 'VCP 10 C 80 100\n');
+    const blind = screens([], 'Display 1\n');
     blind.backlights = async () => { throw new Error('no list'); };
-    check('screens with their own controls do not need the list of panels', await setBrightness(blind, 'down') === true);
+    check('screens with their own controls do not need the list of panels', await setBrightness(blind, 'down') === true
+        && blind.sent.join() === 'setvcp 10 32 --display 1', blind.sent);
     const desk = screens([], 'Display 1\n   Monitor: A\nDisplay 2\n   Monitor: B\n');
     await setBrightness(desk, 'down');
     check('brightness reaches every external screen',
