@@ -211,9 +211,9 @@ struct Session {
     waiting: VecDeque<eyes::Waiting>,
     /// The first of these can't go on yet, and nothing may tell when it can.
     blocked: bool,
-    /// The grant of this task ended for one at another place. What Core
-    /// learned about the windows stays for it.
-    moving: Option<TaskId>,
+    /// The grants of these tasks ended for one at another place. What Core
+    /// learned about the windows stays for them.
+    moving: std::collections::HashSet<TaskId>,
     checking: Option<eyes::Check>,
     hidden_input: Option<eyes::PendingInput>,
 }
@@ -450,7 +450,7 @@ fn screen_consent(
     if !hands {
         return format!("{title:?}\n\nVoice can look at apps on {screen}.{site} It can answer, circle things and write notes. It can't click or type there. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site.");
     }
-    format!("{title:?}\n\nVoice can see, click and type in apps on {screen}.{site} It can open apps and links. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site. Voice waits while you use the mouse or keyboard.")
+    format!("{title:?}\n\nVoice can see, click and type in apps on {screen}.{site} It can open apps and links. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site. While you use the mouse or keyboard, Voice does not click or type.")
 }
 
 // The user has answered a question about this step. Say that it changed, so
@@ -713,7 +713,7 @@ impl TheCore {
             searched: None,
             waiting: VecDeque::new(),
             blocked: false,
-            moving: None,
+            moving: Default::default(),
             checking: None,
             hidden_input: None,
         }));
@@ -1179,31 +1179,55 @@ impl Session {
     fn control(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
         let done = self.change(core, task, action)?;
         if action == Control::Stop {
-            let moved = self.moving.take_if(|t| *t == task).is_some();
-            // A task that is paused or on its way to another place comes back,
-            // and so must what it may not see.
-            if (done || moved) && self.grants.is_empty() && self.moving.is_none() {
-                self.tasks_over(core);
+            let moved = self.moving.remove(&task);
+            if done || moved {
+                self.forget_windows(core, None);
             }
         }
         Ok(done)
     }
 
-    /// This task goes on at another place, if the user agrees.
-    fn leave(&mut self, core: &mut TheCore, task: TaskId) -> Result<(), ()> {
-        if self.grants.is_empty() && self.moving.is_some_and(|t| t != task) {
-            self.tasks_over(core);
+    /// What Core learned about the windows covers the tasks at the time. One
+    /// that is paused or on its way to another place comes back, and so must
+    /// what it may not see. `asks` is a task whose request is being handled.
+    fn forget_windows(&mut self, core: &mut TheCore, asks: Option<TaskId>) {
+        let mut moving = std::mem::take(&mut self.moving);
+        moving.retain(|t| Some(*t) == asks || self.waits(*t));
+        self.moving = moving;
+        if self.grants.is_empty() && self.moving.is_empty() {
+            core.live.sites.tasks_over();
+            self.watches.clear();
         }
-        if self.change(core, task, Control::Stop)? {
-            self.moving = Some(task);
-        }
-        Ok(())
     }
 
-    fn tasks_over(&mut self, core: &mut TheCore) {
-        core.live.sites.tasks_over();
-        self.watches.clear();
-        self.moving = None;
+    /// This task has asked for a place, or Voice has not ended it.
+    fn waits(&self, task: TaskId) -> bool {
+        let asks =
+            |m: &ToCore| matches!(m, ToCore::Watch { task: t, per_second: 1.., .. } if *t == task);
+        self.later.iter().chain(&self.queue).any(asks)
+            || self.starting.as_ref().is_some_and(|s| s.task == task)
+            || self.prompt.as_ref().is_some_and(|p| asks(&p.request))
+            || self
+                .look
+                .as_ref()
+                .is_some_and(|l| matches!(&l.why, look::Why::Watch(m) if asks(m)))
+            || self.status.as_ref().is_some_and(|s| {
+                s.tasks.iter().any(|l| {
+                    l.task == task
+                        && !matches!(
+                            l.state,
+                            TaskState::Done | TaskState::Stopped | TaskState::Failed
+                        )
+                })
+            })
+    }
+
+    /// This task goes on at another place, if the user agrees.
+    fn leave(&mut self, core: &mut TheCore, task: TaskId) -> Result<(), ()> {
+        if self.change(core, task, Control::Stop)? {
+            self.moving.insert(task);
+        }
+        Ok(())
     }
 
     fn change(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
@@ -1450,6 +1474,10 @@ impl Session {
                 }
                 if self.taken_over && !matches!(place, Place::Hidden { .. }) {
                     return self.answer(msg, Outcome::Paused);
+                }
+                if !self.moving.is_empty() {
+                    // One of them may have ended without a new place.
+                    self.forget_windows(core, Some(task));
                 }
                 self.expecting = None;
                 if self.refused && !approved && self.grants.get(&task).is_none_or(|g| g.paused) {

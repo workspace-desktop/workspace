@@ -1284,6 +1284,69 @@ fn a_window_on_another_screen_needs_a_yes_for_that_screen() {
 }
 
 #[test]
+fn closed_windows_stay_closed_until_the_last_moving_task_ends() {
+    let closed = |w: &World| {
+        let gate = w.data.state.live.sites.gate("7", "Page", "firefox", 0);
+        gate == sites::Gate::Never
+    };
+    let ends = |w: &mut World, task| {
+        let core = &mut w.data.state;
+        let mut s = core.live.session.take().unwrap();
+        s.control(core, TaskId(task), Control::Stop).unwrap();
+        core.live.session = Some(s);
+    };
+    let mut w = World::new();
+    plug(
+        &mut w.data.state,
+        "DP-2",
+        crate::screenfit::desk::DP2_ID,
+        (1920, 1080),
+        Transform::Normal,
+        Scale::Integer(1),
+        (1600, 0),
+    );
+    w.settle();
+    let mut h = w.live();
+    let there = |task| ToCore::Watch {
+        task: TaskId(task),
+        place: Place::Screen {
+            output: "DP-2".into(),
+        },
+        per_second: 10,
+        longest_edge: 800,
+    };
+    let start = |w: &mut World, h: &mut Helper| {
+        for task in [1, 2] {
+            w.handle(watch(task), true);
+            assert_eq!(result(h), Outcome::Done);
+        }
+        w.data.state.live.sites.close("7");
+        // Both questions wait for the end of the sentence.
+        w.data.state.voice.record(true);
+        for task in [1, 2] {
+            w.handle(there(task), false);
+        }
+        assert_eq!(w.session().later.len(), 2);
+        assert!(w.session().grants.is_empty());
+        assert!(closed(w));
+    };
+    start(&mut w, &mut h);
+    ends(&mut w, 2);
+    assert!(closed(&w));
+    ends(&mut w, 1);
+    assert!(!closed(&w));
+
+    // The user says no to both. A later task starts with nothing of theirs.
+    w.data.state.live.session.as_mut().unwrap().later.clear();
+    w.data.state.voice.record(false);
+    start(&mut w, &mut h);
+    w.data.state.live.session.as_mut().unwrap().later.clear();
+    w.data.state.voice.record(false);
+    w.handle(watch(3), true);
+    assert!(!closed(&w));
+}
+
+#[test]
 fn missing_renderer_waits_for_the_capture_interval() {
     let mut w = World::new();
     w.settle();
