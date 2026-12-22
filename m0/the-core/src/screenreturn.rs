@@ -45,6 +45,8 @@ pub struct Away<W = Window> {
     pub compositor_fullscreen: bool,
     /// Its edge snap, with the rectangles relative to the screen's corner.
     pub snap: Option<SnapRecord>,
+    /// Whether it floated, if a layout kept track of that.
+    pub floats: Option<bool>,
 }
 
 /// The identity a returning screen is matched by: the EDID identity, else the
@@ -92,6 +94,7 @@ pub fn entry<W>(
         fill,
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
+        floats: None,
     }
 }
 
@@ -125,7 +128,8 @@ pub fn due<W>(
 /// asked for. `max_area` is that screen's maximise area. A fullscreen window
 /// covers the screen, a maximised one its maximise area, a snapped one its snap
 /// cell (the snap refit fits that to the area on the next arrange), and any other
-/// its old place and size.
+/// its old place and size. A screen can come back smaller, so a window that
+/// would sit outside it moves in.
 pub fn return_rect<W>(
     away: &Away<W>,
     screen: Rectangle<i32, Logical>,
@@ -134,8 +138,23 @@ pub fn return_rect<W>(
     match (away.fill, &away.snap) {
         (Some(Fill::Fullscreen), _) => screen,
         (Some(Fill::Maximized), _) => max_area,
-        (None, Some(rec)) => Rectangle::new(screen.loc + rec.placed.loc, rec.placed.size),
-        (None, None) => Rectangle::new(screen.loc + away.rect.loc, away.rect.size),
+        (None, Some(rec)) => inside(rec.placed, screen, max_area),
+        (None, None) => inside(away.rect, screen, max_area),
+    }
+}
+
+/// `rect` counts from the screen's corner. If its centre is off the screen, it
+/// moves into `area`.
+fn inside(
+    rect: Rectangle<i32, Logical>,
+    screen: Rectangle<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let rect = Rectangle::new(screen.loc + rect.loc, rect.size);
+    if screen.contains(centre(rect)) {
+        rect
+    } else {
+        crate::screenfit::moved_inside(rect, area)
     }
 }
 
@@ -159,7 +178,7 @@ pub fn remember_away(
     dead: Rectangle<i32, Logical>,
 ) {
     book.retain(|_, a| a.window.alive());
-    let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: u64| {
+    let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
@@ -167,10 +186,10 @@ pub fn remember_away(
             .map(|(f, _)| (Some(f), crate::compositor_fullscreen::is_on(window)))
             .unwrap_or((None, false));
         let snap = crate::snap::record(window);
-        let away = entry(
+        let mut away = entry(
             window.clone(),
             identity,
-            workspace,
+            workspace.stable_id,
             dead,
             loc,
             window.geometry().size,
@@ -178,25 +197,26 @@ pub fn remember_away(
             compositor,
             snap.as_ref(),
         );
+        away.floats =
+            crate::layout::tracked_floats(workspace.layouts.values().map(|l| l.as_ref()), id);
         note(book, id, away);
     };
-    let active_id = workspaces
-        .get(active)
-        .map(|w| w.stable_id)
-        .unwrap_or_default();
+    let Some(shown) = workspaces.get(active) else {
+        return;
+    };
     for window in space.elements() {
         let on_dead = space
             .element_bbox(window)
             .is_some_and(|b| dead.contains(centre(b)));
         if let (true, Some(loc)) = (on_dead, space.element_location(window)) {
-            remember(window, loc, active_id);
+            remember(window, loc, shown);
         }
     }
     for ws in workspaces {
         for (window, loc) in &ws.stashed {
             let b = window.bbox();
             if dead.contains(centre(Rectangle::new(*loc + b.loc, b.size))) {
-                remember(window, *loc, ws.stable_id);
+                remember(window, *loc, ws);
             }
         }
     }
@@ -289,8 +309,17 @@ impl TheCore {
             }
         }
         let target = return_rect(away, screen, self.maximize_area_for(name));
-        let floats = crate::layout::window_state(window)
-            .is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating));
+        let state = crate::layout::window_state(window);
+        // A layout that floats every window marks a tile as floating too. While
+        // one of those has the window, what it was before counts.
+        let tracked = state.as_ref().is_some_and(|s| {
+            self.workspaces
+                .iter()
+                .any(|ws| ws.layouts.values().any(|l| l.tracks(s.id)))
+        });
+        let floats = away.floats.filter(|_| !tracked).unwrap_or_else(|| {
+            state.is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating))
+        });
         // A tile takes its size from the layout of its screen; everything else
         // gets its old size back.
         let tile = !floats && fill.is_none() && away.snap.is_none();
@@ -325,9 +354,14 @@ impl TheCore {
             self.reconcile_exempt.remove(&id);
             // Reconcile goes by the centre. A window that is still as large as the
             // other screen can have it there, and would be taken back.
-            let on = self.output_under_window(window);
-            if on.is_some_and(|o| o != name)
-                && self.hand_window_to_output_as(window, name, None)
+            let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
+            // It only moves windows some layout holds. The one that floated this
+            // window until now holds none, and the layout here starts out empty.
+            let unheld = !tracked
+                && self.space.elements().any(|w| w == window)
+                && !self.screen_kind(name).floats_everything();
+            if (elsewhere || unheld)
+                && self.hand_window_to_output_as(window, name, away.floats)
                 && !tile
             {
                 // The layout chose a place and size for a newcomer.
@@ -336,6 +370,9 @@ impl TheCore {
                     t.send_pending_configure();
                 }
                 self.space.map_element(window.clone(), target.loc, false);
+                if window.geometry().size == target.size {
+                    self.reconcile_exempt.remove(&id);
+                }
             }
         }
         tracing::info!(output = %name, ?target, "window returned to its screen");
@@ -587,6 +624,26 @@ mod tests {
             return_rect(&book[&3], elsewhere, max),
             rect(302, 2850, 1310, 747)
         );
+    }
+
+    /// The screen came back smaller: a window that would sit outside it moves
+    /// in, and one that is still mostly on it stays where it was.
+    #[test]
+    fn a_float_stays_on_a_screen_that_got_smaller() {
+        let state = desk();
+        let mut away = noted(&state).remove(&3).unwrap();
+        let screen = rect(1080, 1080, 1280, 720);
+        let area = rect(1080, 1112, 1280, 688);
+        away.rect = rect(1500, 900, 400, 300);
+        assert_eq!(return_rect(&away, screen, area), rect(1960, 1500, 400, 300));
+        // Larger than the screen: the title bar has to be there.
+        away.rect = rect(1000, 700, 1900, 1000);
+        assert_eq!(
+            return_rect(&away, screen, area),
+            rect(1080, 1112, 1900, 1000)
+        );
+        away.rect = rect(-60, 100, 400, 300);
+        assert_eq!(return_rect(&away, screen, area), rect(1020, 1180, 400, 300));
     }
 
     #[test]

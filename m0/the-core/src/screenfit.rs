@@ -140,6 +140,17 @@ pub fn dropped_float_rect(
     Rectangle::new(Point::from((x, y)), size)
 }
 
+/// `rect` moved into `area`, with the title bar in view if it is larger.
+pub(crate) fn moved_inside(
+    mut rect: Rectangle<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let last = area.loc + Point::from((area.size.w - rect.size.w, area.size.h - rect.size.h));
+    rect.loc.x = rect.loc.x.min(last.x).max(area.loc.x);
+    rect.loc.y = rect.loc.y.min(last.y).max(area.loc.y);
+    rect
+}
+
 /// How `window` fills its screen, read from the state it was last asked for, or
 /// `None` when it does not.
 pub(crate) fn fill_of(window: &Window) -> Option<(Fill, Option<Size<i32, Logical>>)> {
@@ -158,6 +169,31 @@ pub(crate) fn fill_of(window: &Window) -> Option<(Fill, Option<Size<i32, Logical
 }
 
 impl TheCore {
+    /// `rect` is where `window` was before it filled its screen. If no screen shows
+    /// enough of that place any more, it moves to the screen the window is on.
+    pub(crate) fn place_in_view(
+        &self,
+        window: &Window,
+        rect: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let in_view = self.layout_outputs().iter().any(|o| {
+            self.space
+                .output_geometry(o)
+                .and_then(|screen| screen.intersection(rect))
+                .is_some_and(|seen| {
+                    seen.size.w >= REACHABLE.min(rect.size.w)
+                        && seen.size.h >= REACHABLE.min(rect.size.h)
+                })
+        });
+        if in_view {
+            return rect;
+        }
+        moved_inside(
+            rect,
+            self.maximize_area_for(&self.output_name_for_window(window)),
+        )
+    }
+
     /// Fit every fullscreen and maximised window of the active workspace to the
     /// screen it sits on (see the module notes). Waits while a move or resize grab
     /// is alive: the grab owns its window until the drop, and the arrange after the

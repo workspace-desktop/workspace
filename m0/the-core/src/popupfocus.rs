@@ -133,18 +133,17 @@ impl TheCore {
         &self,
         pointer: &smithay::input::pointer::PointerHandle<TheCore>,
     ) -> bool {
-        let Some(grab) = self.popup_grab.as_ref() else {
-            return false;
-        };
         let popup_pointer_grab = pointer
             .with_grab(|_, g| g.is::<smithay::desktop::PopupPointerGrab<TheCore>>())
             .unwrap_or(false);
         if !popup_pointer_grab {
             return false;
         }
-        if grab.has_ended() {
+        // The app closed its menu and the pointer has not moved since. What is left
+        // of the grab would keep the click from the window under the pointer.
+        let Some(grab) = self.popup_grab.as_ref().filter(|g| !g.has_ended()) else {
             return true;
-        }
+        };
         let bh = self.display_handle.backend_handle();
         let menu_client = grab.current_grab().and_then(|s| bh.get_client(s.id()).ok());
         let under_client = menu_client.as_ref().and_then(|_| {
@@ -895,9 +894,15 @@ mod tests {
                 &mut data,
                 &mut [&mut bar, &mut app1, &mut app2],
             );
-            // Unsetting the leftover pointer grab must not hand focus back to bar root.
+            // A click with the pointer where it was ends the leftover pointer grab,
+            // and that must not hand focus back to bar root.
+            assert!(data.state.popup_grab.is_none() && pointer.is_grabbed());
+            assert!(data.state.press_leaves_popup(&pointer));
             let unset_serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            pointer.unset_grab(&mut data.state, unset_serial, 200);
+            data.state
+                .end_popup_grab_for_press(&pointer, unset_serial, 200);
+            data.state.hand_back_after_press(unset_serial);
+            assert!(!pointer.is_grabbed() && !data.state.press_leaves_popup(&pointer));
             pump(
                 &mut event_loop,
                 &mut data,

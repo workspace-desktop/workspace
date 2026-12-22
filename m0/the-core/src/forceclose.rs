@@ -17,8 +17,10 @@ use smithay::backend::renderer::element::memory::{
 };
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::desktop::Window;
 use smithay::input::pointer::{Focus, GrabStartData};
 use smithay::reexports::calloop;
+use smithay::reexports::rustix::process::{pidfd_open, Pid, PidfdFlags};
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, SERIAL_COUNTER};
@@ -26,7 +28,7 @@ use smithay::utils::{IsAlive, Logical, Point, Rectangle, Scale, SERIAL_COUNTER};
 use crate::bus::{DbusCmd, WinRecord};
 use crate::memory::Target;
 use crate::rio::{RioAction, RioPhase};
-use crate::snap::{filled_round, fit_label, label_buffer, title_of, Slot, SnapElement};
+use crate::snap::{filled_round, fit_label, label_buffer, Slot, SnapElement};
 use crate::state::TheCore;
 
 const RED: [f32; 3] = [0.88, 0.14, 0.18];
@@ -48,6 +50,9 @@ pub struct Found {
     detail: String,
     allowed: bool,
 }
+
+/// See `TheCore::force_close_record`.
+type Clicked = (WinRecord, Vec<WinRecord>, Option<OwnedFd>);
 
 #[derive(Default)]
 pub(crate) struct ForceClose {
@@ -137,7 +142,7 @@ impl TheCore {
         if self.force_close.found.contains_key(&id) {
             return;
         }
-        let Some((win, open)) = self.force_close_record(id) else {
+        let Some((win, open, owner)) = self.force_close_record(id) else {
             return;
         };
         let Some(tx) = self.dbus_cmd_tx.clone() else {
@@ -147,20 +152,22 @@ impl TheCore {
         let _ = std::thread::Builder::new()
             .name("force-close".into())
             .spawn(move || {
-                let found = describe(Target::of(&win, &open));
+                let found = describe(owner.and_then(|o| Target::of(&win, &open, &o)));
                 let _ = tx.send(DbusCmd::ForceCloseFound(id, found));
             });
     }
 
-    /// The window's record with its current title, and those of all windows.
-    fn force_close_record(&self, id: u32) -> Option<(WinRecord, Vec<WinRecord>)> {
+    /// The window's record with its current title, those of all windows, and a
+    /// hold on the process the window belongs to, if that still runs.
+    fn force_close_record(&self, id: u32) -> Option<Clicked> {
         let (window, _) = self.window_by_id(id)?;
         let open = self.shared.windows_snapshot();
         let mut win = open.iter().find(|w| w.id == id)?.clone();
         win.pid = self.client_pid_of(&window);
-        win.title = title_of(&window);
-        win.app_id = crate::layout::app_id_of(&window).unwrap_or_default();
-        (win.pid != 0).then_some((win, open))
+        // In full: an X11 window is found by its title.
+        (win.title, win.app_id) = crate::overview::window_metadata(&window);
+        let owner = owner(&window, win.pid);
+        (win.pid != 0).then_some((win, open, owner))
     }
 
     pub(crate) fn force_close_found(&mut self, id: u32, found: Found) {
@@ -180,7 +187,7 @@ impl TheCore {
             .force_close_window_at(pos)
             .filter(|_| left)
             .and_then(|id| self.force_close_record(id));
-        let Some(((win, open), tx)) = target.zip(self.dbus_cmd_tx.clone()) else {
+        let Some(((win, open, owner), tx)) = target.zip(self.dbus_cmd_tx.clone()) else {
             return false;
         };
         let reply = self.force_close.reply.take();
@@ -189,7 +196,7 @@ impl TheCore {
             .name("force-close".into())
             .spawn(move || {
                 // Looked up again: the app may have changed since the pointer came.
-                let target = Target::of(&win, &open);
+                let target = owner.and_then(|o| Target::of(&win, &open, &o));
                 let sent = target.as_ref().and_then(Target::kill);
                 if let Some(reply) = reply {
                     let name = target.as_ref().filter(|_| sent.is_some());
@@ -239,6 +246,26 @@ impl TheCore {
     }
 }
 
+/// A hold on process `pid`, which opened the connection of `window`. It never
+/// changes over to a later process that gets the same number.
+fn owner(window: &Window, pid: u32) -> Option<OwnedFd> {
+    let client = window.toplevel()?.wl_surface().client()?;
+    let peer = client
+        .get_data::<crate::state::ClientState>()
+        .and_then(|c| c.wayland_peer.as_ref())
+        // The window of an agent's app comes over the connection of its screen.
+        .filter(|_| crate::agent_desk::origin(window).is_none());
+    if let Some(peer) = peer {
+        let held = peer.pin();
+        // Only Linux before 6.5 does not know who connected.
+        let old = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);
+        if held.is_some() || !old {
+            return held;
+        }
+    }
+    pidfd_open(Pid::from_raw(pid.try_into().ok()?)?, PidfdFlags::empty()).ok()
+}
+
 fn describe(target: Option<Target>) -> Found {
     let Some(t) = target else {
         return Found {
@@ -279,8 +306,9 @@ fn follow(target: &Target, sent: Vec<(u32, Arc<OwnedFd>)>, tx: &calloop::channel
     if !alive() {
         return;
     }
-    if let Some(pid) = target.x11 {
-        crate::memory::disconnect_x11(pid);
+    let x11 = |(pid, _): &&(u32, _)| Some(*pid) == target.x11;
+    if let Some((pid, app)) = sent.iter().find(x11) {
+        crate::memory::disconnect_x11(*pid, app);
     }
     let _ = tx.send(DbusCmd::ForceCloseDrop(sent.clone()));
     std::thread::sleep(Duration::from_secs(5));

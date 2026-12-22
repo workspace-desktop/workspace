@@ -316,6 +316,92 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         assert_eq!(data.state.output_name_for_window(&window), "DP-1");
         return;
     }
+    if let "screen gone" | "floating between" | "wide" = start {
+        let state = &mut data.state;
+        if start != "floating between" && !state.window_floats(&window) {
+            state.toggle_focused_window_float();
+        }
+        let float = state.window_floats(&window);
+        let side = plug(
+            state,
+            "DP-2",
+            crate::screenfit::desk::DP2_ID,
+            (1920, 1080),
+            Transform::Normal,
+            Scale::Integer(1),
+            (screen.loc.x + screen.size.w, screen.loc.y),
+        );
+        let there = state.space.output_geometry(&side).unwrap();
+        let id = crate::layout::window_state(&window).unwrap().id;
+        if start == "wide" {
+            // Dragged to the top edge while it is more than twice as wide as its
+            // screen: from there on its centre is on the next one.
+            draw(1700, 300);
+            pump(&mut data, &mut app);
+            let state = &mut data.state;
+            let at = screen.loc - Point::from((100, 0));
+            state.space.map_element(window.clone(), at, false);
+            state.arrange_all();
+            assert_eq!(state.output_name_for_window(&window), "DP-1");
+            assert!(state.snap_to_zone(&window, crate::snap::SnapZone::Maximize));
+            assert!(state.workspaces[0].layout("DP-1").unwrap().tracks(id));
+            assert!(!state.held_elsewhere(&window, "DP-1"));
+            pump(&mut data, &mut app);
+            assert_eq!(app.size.unwrap(), data.state.maximize_area_for("DP-1").size);
+            return;
+        }
+        if start == "screen gone" {
+            draw(480, 360);
+        }
+        pump(&mut data, &mut app);
+        let state = &mut data.state;
+        let old = state.space.element_geometry(&window).unwrap();
+        if start == "screen gone" {
+            top.set_fullscreen(None);
+            pump(&mut data, &mut app);
+            let state = &mut data.state;
+            state.space.map_element(window.clone(), there.loc, false);
+            state.space.unmap_output(&output);
+            state.arrange_all();
+            top.unset_fullscreen();
+            pump(&mut data, &mut app);
+            let state = &mut data.state;
+            assert_eq!(app.size, Some(old.size));
+            let now = state.space.element_location(&window).unwrap();
+            assert!(
+                there.contains_rect(Rectangle::new(now, old.size)),
+                "{now:?}"
+            );
+            assert_eq!(state.output_name_for_window(&window), "DP-2");
+            return;
+        }
+        // The screen goes away, one that floats every window has it for a while,
+        // and the screen comes back.
+        let snap = crate::snap::record(&window);
+        crate::screenreturn::remember_away(
+            &mut state.away,
+            &state.space,
+            &state.workspaces,
+            0,
+            &crate::screenreturn::output_identity(&output),
+            screen,
+        );
+        state.forget_window_everywhere(&window);
+        crate::layout::set_placement(&window, crate::layout::Placement::Floating);
+        state.workspaces[0].retain_outputs(&["DP-2".to_string()].into());
+        let at = there.loc + Point::from((50, 50));
+        state.space.map_element(window.clone(), at, false);
+        assert!(state.return_away());
+        for _ in 0..2 {
+            state.arrange_all();
+            let layout = state.workspaces[0].layout("DP-1").unwrap();
+            assert!(layout.tracks(id));
+            assert_eq!(layout.floats(id), float);
+            assert_eq!(state.space.element_location(&window), Some(old.loc));
+            assert_eq!(crate::snap::record(&window), snap);
+        }
+        return;
+    }
     let before = data.state.space.element_geometry(&window).unwrap();
     let snap = crate::snap::record(&window);
     assert_eq!(snap.is_some(), start == "half");
@@ -674,6 +760,22 @@ fn a_window_goes_back_to_a_smaller_screen() {
         ("floating", "float returns"),
         ("mixed", "float returns"),
         ("mixed", "tile returns"),
+    ] {
+        round_trip(mode, start, WorkspacePolicy::Dynamic, &pixels);
+    }
+}
+
+#[test]
+fn a_window_stays_in_view_when_screens_change() {
+    let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
+    pixels.set_len(800 * 1280 * 4).unwrap();
+    for (mode, start) in [
+        ("floating", "screen gone"),
+        ("mixed", "screen gone"),
+        ("mixed", "floating between"),
+        ("tiled", "floating between"),
+        ("smeary", "floating between"),
+        ("mixed", "wide"),
     ] {
         round_trip(mode, start, WorkspacePolicy::Dynamic, &pixels);
     }

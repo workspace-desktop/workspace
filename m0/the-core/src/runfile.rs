@@ -12,8 +12,8 @@
 //!
 //! So the file never goes to any of those. The Core starts its own executable
 //! with [`RUN_FILE_ARG`] and the path, and that process ([`run_file_main`])
-//! checks the file again and calls execv ([`ExecWithoutShell`]), which has no PATH search and no
-//! shell retry: ENOEXEC is the end of it. Whatever starts that process (the
+//! checks the file again and runs the very file it checked ([`ExecWithoutShell`]), with no PATH
+//! search and no shell retry: ENOEXEC is the end of it. Whatever starts that process (the
 //! Core directly, or systemd-run for app.slice) starts a real program, the
 //! Core's own binary.
 //!
@@ -23,6 +23,8 @@
 //! non-programs from getting as far as an exec at all.
 
 use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -122,15 +124,15 @@ pub fn elf_kind(head: &[u8], file_len: u64) -> Option<ElfKind> {
 pub fn host_elf() -> Option<ElfKind> {
     static HOST: std::sync::OnceLock<Option<ElfKind>> = std::sync::OnceLock::new();
     *HOST.get_or_init(|| {
-        let (head, len) = read_start(Path::new("/proc/self/exe")).ok()?;
+        let (_, head, len) = read_start(Path::new("/proc/self/exe")).ok()?;
         elf_kind(&head, len)
     })
 }
 
-/// Up to [`ELF_READ_BYTES`] from the start of the regular file at `path`, and
-/// its length. Opened O_NONBLOCK, so a FIFO that took its place can't block the
+/// The regular file at `path`, up to [`ELF_READ_BYTES`] from its start, and its
+/// length. Opened O_NONBLOCK, so a FIFO that took its place can't block the
 /// open, and only a regular file is read.
-fn read_start(path: &Path) -> Result<(Vec<u8>, u64), &'static str> {
+fn read_start(path: &Path) -> Result<(File, Vec<u8>, u64), &'static str> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -143,22 +145,24 @@ fn read_start(path: &Path) -> Result<(Vec<u8>, u64), &'static str> {
         return Err("it is not a regular file");
     }
     let mut head = Vec::with_capacity(ELF_READ_BYTES);
-    f.take(ELF_READ_BYTES as u64)
+    (&f).take(ELF_READ_BYTES as u64)
         .read_to_end(&mut head)
         .map_err(|_| "it can't be read")?;
-    Ok((head, meta.len()))
+    Ok((f, head, meta.len()))
 }
 
 /// Whether the file at `path` may be run: a regular file this user may execute
 /// (access(X_OK), which also sees ACLs and noexec mounts) that is an ELF
-/// program for this machine (see [`elf_kind`], [`host_elf`]).
-pub fn runnable_elf(path: &Path) -> Result<(), &'static str> {
+/// program for this machine (see [`elf_kind`], [`host_elf`]). Returns the open
+/// file: another one can take its place at `path` at any time.
+pub fn runnable_elf(path: &Path) -> Result<File, &'static str> {
     runnable_elf_for(path, host_elf())
 }
 
-pub(crate) fn runnable_elf_for(path: &Path, host: Option<ElfKind>) -> Result<(), &'static str> {
-    let (head, len) = read_start(path)?;
-    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| "it can't be opened")?;
+pub(crate) fn runnable_elf_for(path: &Path, host: Option<ElfKind>) -> Result<File, &'static str> {
+    let (file, head, len) = read_start(path)?;
+    let c = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| "it can't be opened")?;
     // SAFETY: plain libc call on an owned, NUL-terminated path buffer.
     if unsafe { libc::access(c.as_ptr(), libc::X_OK) } != 0 {
         return Err("it is not marked as executable");
@@ -169,22 +173,21 @@ pub(crate) fn runnable_elf_for(path: &Path, host: Option<ElfKind>) -> Result<(),
     if host != Some(kind) {
         return Err("it is built for another kind of machine");
     }
-    Ok(())
+    Ok(file)
 }
 
-/// An execv call, prepared so that making it allocates nothing (a forked
-/// child may call it).
+/// An exec of an open file, prepared so that making it allocates nothing (a
+/// forked child may call it).
 pub struct ExecWithoutShell {
-    path: CString,
+    file: File,
     _args: Vec<CString>,
     ptrs: Vec<*const libc::c_char>,
 }
 
 impl ExecWithoutShell {
-    /// The call that runs the program at `path` with `argv`; `None` when a
+    /// The call that runs the program in `file` with `argv`; `None` when a
     /// string holds a NUL byte.
-    pub fn new(path: &Path, argv: &[OsString]) -> Option<Self> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    pub fn new(file: File, argv: &[OsString]) -> Option<Self> {
         let args = argv
             .iter()
             .map(|a| CString::new(a.as_bytes()).ok())
@@ -192,19 +195,24 @@ impl ExecWithoutShell {
         let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         Some(Self {
-            path,
+            file,
             _args: args,
             ptrs,
         })
     }
 
-    /// Replace this process with the program, through execv: no PATH search,
-    /// and no /bin/sh retry when the kernel answers ENOEXEC. Returns only on
-    /// failure, with the error.
+    /// Replace this process with the program: no PATH search, no /bin/sh retry
+    /// when the kernel answers ENOEXEC, and no second look at its path. The file
+    /// closes on exec, so a script fails here too: its interpreter could not
+    /// open it. Returns only on failure, with the error.
     pub fn exec(&self) -> std::io::Error {
-        // SAFETY: both arrays are NUL-terminated and owned by self, which
-        // outlives the call; execv only returns on failure.
-        unsafe { libc::execv(self.path.as_ptr(), self.ptrs.as_ptr()) };
+        extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        // SAFETY: argv is NUL-terminated and owned by self, which outlives the
+        // call, as does the file. libc keeps `environ` NUL-terminated, and
+        // nothing changes it here. fexecve only returns on failure.
+        unsafe { libc::fexecve(self.file.as_raw_fd(), self.ptrs.as_ptr(), environ) };
         std::io::Error::last_os_error()
     }
 }
@@ -230,11 +238,14 @@ pub fn run_file_main() -> i32 {
         eprintln!("the-core: {RUN_FILE_ARG} takes one absolute path");
         return 126;
     }
-    if let Err(why) = runnable_elf(path) {
-        eprintln!("the-core: not starting {}: {why}", path.display());
-        return 126;
-    }
-    let Some(call) = ExecWithoutShell::new(path, &[path.as_os_str().to_os_string()]) else {
+    let file = match runnable_elf(path) {
+        Ok(file) => file,
+        Err(why) => {
+            eprintln!("the-core: not starting {}: {why}", path.display());
+            return 126;
+        }
+    };
+    let Some(call) = ExecWithoutShell::new(file, &[path.as_os_str().to_os_string()]) else {
         eprintln!("the-core: {RUN_FILE_ARG} takes one absolute path");
         return 126;
     };
@@ -514,7 +525,9 @@ mod tests {
             0o755,
         );
         let c_script = CString::new(script.to_str().unwrap()).unwrap();
-        let call = ExecWithoutShell::new(&script, &[script.as_os_str().to_os_string()]).unwrap();
+        let open = |p: &Path| File::open(p).unwrap();
+        let args = [script.as_os_str().to_os_string()];
+        let call = ExecWithoutShell::new(open(&script), &args).unwrap();
 
         // Control: execvp hands the file to /bin/sh, which creates the marker.
         let ptrs = [c_script.as_ptr(), std::ptr::null()];
@@ -529,7 +542,7 @@ mod tests {
         );
         std::fs::remove_file(&marker).unwrap();
 
-        // The exec step's execv: ENOEXEC, and nothing runs.
+        // The exec step: ENOEXEC, and nothing runs.
         let code = in_child(|| {
             if call.exec().raw_os_error() == Some(libc::ENOEXEC) {
                 99
@@ -537,8 +550,33 @@ mod tests {
                 98
             }
         });
-        assert_eq!(code, 99, "execv answers ENOEXEC");
+        assert_eq!(code, 99, "the exec step answers ENOEXEC");
         assert!(!marker.exists(), "the exec step ran the file with a shell");
+
+        // A script that takes the place of a checked program does not run. The
+        // program does, although its path names the script now.
+        let program = put(
+            &root,
+            "program",
+            &std::fs::read("/usr/bin/true").unwrap(),
+            0o755,
+        );
+        let checked = runnable_elf(&program).unwrap();
+        let text = format!("#!/bin/sh\ntouch {}\n", marker.display());
+        let other = put(&root, "other", text.as_bytes(), 0o755);
+        std::fs::rename(&other, &program).unwrap();
+        let args = [program.as_os_str().to_os_string()];
+        let call = ExecWithoutShell::new(checked, &args).unwrap();
+        assert_eq!(
+            in_child(|| (call.exec(), 98).1),
+            0,
+            "the checked program runs"
+        );
+        assert!(!marker.exists(), "the script in its place ran");
+        // Nor does one with an interpreter that is opened itself.
+        let call = ExecWithoutShell::new(open(&program), &args).unwrap();
+        assert_ne!(in_child(|| (call.exec(), 98).1), 0);
+        assert!(!marker.exists(), "a script ran");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

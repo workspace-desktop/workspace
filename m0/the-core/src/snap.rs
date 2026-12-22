@@ -121,6 +121,8 @@ const MAX_CARD_W: i32 = 340;
 const MIN_CARD_W: i32 = 120;
 /// At most this many windows are considered for cards (bounds the grid search).
 const MAX_OFFERED: usize = 64;
+/// Windows at the top of the stack that the assist looks at for them.
+const LOOKED_AT: usize = 256;
 /// What the search tile says, and the glyph above it.
 const SEARCH_LABEL: &str = "Search apps";
 const SEARCH_GLYPH: &str = "+";
@@ -1111,7 +1113,7 @@ impl TheCore {
     }
 
     /// The layout kind screen `output` runs in the active workspace.
-    fn screen_kind(&self, output: &str) -> LayoutKind {
+    pub(crate) fn screen_kind(&self, output: &str) -> LayoutKind {
         let ws = &self.workspaces[self.active_workspace];
         ws.kinds
             .get(output)
@@ -1817,9 +1819,21 @@ impl TheCore {
         }
         self.space.map_element(window.clone(), area.loc, true);
         self.update_preferred_scale_of(window);
+        self.hold_on_screen(window, area.size);
         self.arrange_all();
         self.queue_redraw();
         self.refresh_windows_snapshot();
+    }
+
+    /// Until the client commits `size` its old one may put its centre on
+    /// another screen; the snap decided where it lives.
+    fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
+        let before = window.geometry().size;
+        if before != size {
+            if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+                self.reconcile_exempt.insert(id, before);
+            }
+        }
     }
 
     /// Put `window` into `rect` (a half or quarter of `area`), less the snap
@@ -1865,7 +1879,6 @@ impl TheCore {
         );
         crate::layout::set_premaximize_geometry(window, None);
         self.cancel_pending_centre(window);
-        let before = window.geometry().size;
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|st| {
                 st.states.unset(XdgState::Maximized);
@@ -1877,13 +1890,7 @@ impl TheCore {
         }
         self.space.map_element(window.clone(), placed.loc, raise);
         self.update_preferred_scale_of(window);
-        // Until the client commits the new size its old one may put its centre
-        // on another screen; the snap decided where it lives.
-        if before != placed.size {
-            if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
-                self.reconcile_exempt.insert(id, before);
-            }
-        }
+        self.hold_on_screen(window, placed.size);
         self.queue_redraw();
     }
 
@@ -2172,7 +2179,7 @@ impl TheCore {
         });
     }
 
-    /// The windows the assist offers, top of the stack first: the other
+    /// The windows the assist offers, from the top [`LOOKED_AT`] of the stack: the other
     /// floating toplevels on its screen that are not dialogs, not snapped, and
     /// not maximised or fullscreen.
     fn assist_windows(&self) -> Vec<Window> {
@@ -2183,6 +2190,9 @@ impl TheCore {
         self.space
             .elements()
             .rev()
+            // This runs for each frame and motion, and finding a window's place
+            // goes through the whole stack.
+            .take(LOOKED_AT)
             .filter(|w| *w != &a.owner && w.alive())
             .filter(|w| w.toplevel().is_some_and(|t| t.parent().is_none()))
             .filter(|w| self.output_name_for_window(w) == a.output)
