@@ -97,7 +97,7 @@ pub(super) struct Stay {
     /// The user turned the microphone off and wants to go on later.
     muted: bool,
     /// The voice process has to close the microphone by then.
-    closing: Option<Instant>,
+    pub(super) closing: Option<Instant>,
 }
 
 /// Words about the conversation itself. "Do that again" never means them.
@@ -439,6 +439,7 @@ impl TheCore {
             // It hangs. Without its process nothing can listen.
             self.voice.close();
             match self.voice.phase {
+                _ if self.core_answers() => {}
                 Phase::Submitted | Phase::Loading => self.voice_error(FAILED),
                 Phase::Muted | Phase::Staying => self.stay_muted(),
                 _ => {}
@@ -966,7 +967,7 @@ impl TheCore {
 
     /// Listen for the next request, once this turn is over and no Mute is
     /// still on its way.
-    fn stay_next(&mut self) {
+    pub(super) fn stay_next(&mut self) {
         let finished = match self.voice.protocol.as_ref() {
             Some(turn) => turn.is_finished() && !turn.is_muting(),
             // The voice process hung and is gone. A new one can start.
@@ -1009,7 +1010,6 @@ impl TheCore {
         self.stay_next();
     }
 
-    /// The user turned to Workspace with a key or a click.
     /// The key is up again, or its keyboard is gone.
     pub(super) fn settle_stay(&mut self) {
         self.end_stroke();
@@ -1018,6 +1018,7 @@ impl TheCore {
         self.refresh_pointer_focus();
     }
 
+    /// The user turned to Workspace with a key or a click.
     pub(super) fn stay_attend(&mut self, seconds: u8) {
         if self.voice.staying() && self.voice.microphone {
             let _ = self.voice.send(Body::Attend { seconds });

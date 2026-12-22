@@ -81,7 +81,7 @@ pub(super) fn raster(
     let clipped = text.offset == usize::MAX && buf.layout_runs().count() > text.lines;
     let inset = if clipped { line } else { 0 };
     if clipped {
-        buf.set_size(Some((width - inset) as f32), None);
+        buf.set_size(Some((width - inset).max(1) as f32), None);
         buf.shape_until_scroll(true);
     }
     let total = buf.layout_runs().count().max(1);

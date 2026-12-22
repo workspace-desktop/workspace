@@ -1339,6 +1339,8 @@ impl TheCore {
     fn drop_question(&mut self) {
         self.voice.choices = None;
         if let Some(card) = self.voice.card.as_mut() {
+            // An answer that still comes would take the place of the error.
+            card.recalling = false;
             card.rows.clear();
             card.title = None;
         }
@@ -1370,7 +1372,18 @@ impl TheCore {
         }
     }
 
+    /// The voice process is done with this request. The answer comes from the
+    /// memory or from T3 Code.
+    fn core_answers(&self) -> bool {
+        matches!(self.voice.phase, Phase::Submitted | Phase::Loading)
+            && self.voice.card.as_ref().is_some_and(|c| c.recalling)
+    }
+
     fn voice_closed(&mut self) {
+        // Its limit is not for the next process.
+        if let Some(stay) = self.voice.stay.as_mut() {
+            stay.closing = None;
+        }
         self.voice.peer = None;
         self.voice.warm = None;
         self.voice.protocol = None;
@@ -1384,6 +1397,7 @@ impl TheCore {
                 }
                 error => self.voice_done(error, None),
             },
+            _ if self.core_answers() => {}
             phase if phase.active() && phase != Phase::Setup => self.voice_failed(FAILED),
             _ => {}
         }
@@ -2018,7 +2032,7 @@ impl TheCore {
                     Some(plan::Settled::Memory)
                 } else if room || room_yes {
                     Some(plan::Settled::Say(address::NAME_FIRST.into()))
-                } else if secret && !command {
+                } else if secret {
                     Some(plan::Settled::Say(SECRET.into()))
                 } else if anyone && address::goes_on(&text) && !self.live.unfinished(true).is_empty() {
                     Some(plan::Settled::Say(address::NAME_FIRST.into()))
@@ -2051,10 +2065,6 @@ impl TheCore {
                     {
                         let why = if asked_ns.is_some() { stay::HANDS_FIRST } else { address::NAME_FIRST };
                         plan::Plan::Settled(plan::Settled::Say(why.into()))
-                    }
-                    // Only a model can tell which app these words mean.
-                    plan::Plan::Ask(Schema::ResolveName) | plan::Plan::Answer if secret => {
-                        plan::Plan::Settled(plan::Settled::Say(SECRET.into()))
                     }
                     plan => plan,
                 };
@@ -2500,12 +2510,11 @@ impl TheCore {
                     if button != 0x110 {
                         return true;
                     }
-                    if let Some(row) = card.row_at(pos).filter(|_| {
-                        matches!(
-                            self.voice.phase,
-                            Phase::Done | Phase::Staying | Phase::Muted
-                        )
-                    }) {
+                    let answered = matches!(
+                        self.voice.phase,
+                        Phase::Done | Phase::Staying | Phase::Muted
+                    );
+                    if let Some(row) = card.row_at(pos).filter(|_| answered) {
                         if self.voice.choices.as_ref().is_some_and(|c| !c.seen()) {
                             return true;
                         }
@@ -2542,6 +2551,11 @@ impl TheCore {
                     let x = card.bounds.loc.x + card.bounds.size.w - pos.x;
                     let header = pos.y < card.bounds.loc.y + 46;
                     let button = card.reading() && header && card.copy_at(x);
+                    // The microphone is about to open. An answer now would
+                    // end that.
+                    if button && card.undo.is_some() && !answered {
+                        return true;
+                    }
                     if let Some(undo) = card.undo.take_if(|_| button) {
                         self.memory_clicked();
                         self.ask_memory(|memory, _, answer| memory.undo(undo, answer));

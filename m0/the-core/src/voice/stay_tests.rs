@@ -807,6 +807,72 @@ fn a_setting_tells_how_it_went() {
     assert_ne!(d.words(), "It is on.");
 }
 
+/// With nothing to keep it warm, the voice process ends right after a request
+/// that Core answers itself, and T3 Code can take nine seconds.
+#[test]
+fn an_answer_of_core_outlives_the_voice_process() {
+    if !isolated("an_answer_of_core_outlives_the_voice_process") {
+        return;
+    }
+    let works = |d: &mut Desk| {
+        d.settled();
+        let card = d.core().voice.card.as_mut().unwrap();
+        card.recalling = true;
+        card.id
+    };
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.key(true);
+    d.ready();
+    d.until("hold", |v| v.phase == Phase::Listening);
+    std::thread::sleep(stay::TAP);
+    d.key(false);
+    d.until("words", |v| v.phase == Phase::Submitted);
+    let id = works(&mut d);
+    d.core().voice_closed();
+    assert_eq!(d.core().voice.phase, Phase::Submitted);
+    assert!(d.core().awaits(id));
+    d.core().voice_spoken(Ok("Here it is.".into()));
+    assert_eq!(d.core().voice.phase, Phase::Done);
+    assert_eq!(d.words(), "Here it is.");
+    pause();
+    // A conversation goes on after the answer, with a new process.
+    d.core().start_stay();
+    d.listening();
+    d.hear("What is a worktree?");
+    d.asked();
+    let id = works(&mut d);
+    d.core().voice_closed();
+    assert!(d.core().voice.staying() && d.core().awaits(id));
+    d.core().voice_spoken(Ok("Here it is.".into()));
+    d.listening();
+    assert_eq!(d.words(), "Here it is.");
+    // One that hangs is stopped, and the answer still comes.
+    d.core().voice.config.model = "deaf".into();
+    d.core().voice.close();
+    d.core().stay_next();
+    d.listening();
+    d.hear("What is a worktree?");
+    d.asked();
+    let id = works(&mut d);
+    d.core().mute_stay(true, 0);
+    d.core().mute_stay(false, 8);
+    d.until("closed", |v| !v.microphone());
+    assert_ne!(d.words(), FAILED);
+    assert!(d.core().voice.staying() && d.core().awaits(id));
+    d.core().voice_spoken(Ok("Here it is.".into()));
+    d.listening();
+    // Without an answer to wait for it is an error, and none comes later.
+    d.hear("What is a worktree?");
+    d.asked();
+    let id = d.core().voice.card.as_ref().unwrap().id;
+    d.core().voice_closed();
+    assert_eq!(d.words(), FAILED);
+    d.core().voice.card.as_mut().unwrap().recalling = true;
+    d.core().drop_question();
+    assert!(!d.core().awaits(id));
+}
+
 #[test]
 fn a_stopped_request_waits_for_no_answer() {
     if !isolated("a_stopped_request_waits_for_no_answer") {
@@ -1375,8 +1441,13 @@ fn a_new_session_knows_what_the_old_one_was_told() {
         "{words}"
     );
     // A secret does not go to the tasks either.
-    let words = settled(&mut d, "Type my password bluehorse.");
-    assert_eq!(words, SECRET);
+    for said in [
+        "Type my password bluehorse.",
+        "Search for my password bluehorse.",
+        "Look up my PIN 4711.",
+    ] {
+        assert_eq!(settled(&mut d, said), SECRET, "{said}");
+    }
     let words = settled(&mut d, "Forget about the tulips.");
     assert!(words.starts_with("I deleted nothing"), "{words}");
     // That can be about the screen, so the tasks get it.
