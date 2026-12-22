@@ -63,6 +63,14 @@ export function childEnv() {
     return sanitizeChildEnv(GLib.get_environ());
 }
 
+// Start a program whose output the shell reads, without the shell's own
+// environment. `flags` are Gio.SubprocessFlags.
+export function pipedProcess(argv, flags) {
+    const launcher = new Gio.SubprocessLauncher({ flags });
+    launcher.set_environ(childEnv());
+    return launcher.spawnv(argv);
+}
+
 // Reap a spawned child (DO_NOT_REAP_CHILD) so it can't linger as a zombie in a
 // long-lived resident process.
 export function reap(pid) {

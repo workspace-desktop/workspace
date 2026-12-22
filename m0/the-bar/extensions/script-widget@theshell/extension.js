@@ -1,3 +1,5 @@
+import { pipedProcess } from '../../../the-launcher/apps.js';
+
 // Script Widget — the ecosystem escape hatch, modeled on GNOME's Argos
 // (BitBar dialect) and Plasma's Command Output: every EXECUTABLE file in
 // <dataDir>/scripts becomes a bar item.
@@ -93,7 +95,7 @@ export function enable(ctx) {
         }
         ui.running = true;
         try {
-            const proc = Gio.Subprocess.new([path],
+            const proc = pipedProcess([path],
                 Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
             ctx.timeoutAddSeconds(60, () => {
                 if (ui.running) {
