@@ -1391,6 +1391,8 @@ impl TheCore {
         match self.voice.phase {
             Phase::Cancelling => self.voice_farewell_card(),
             Phase::Staying => self.voice_failed(FAILED),
+            // It ended while it closed the microphone.
+            Phase::Muted if self.voice.staying() => self.stay_muted(),
             Phase::Reaping => match self.voice.error.take() {
                 None if self.voice.staying() || self.voice.farewell.is_some() => {
                     self.voice_farewell_card()
@@ -1775,6 +1777,9 @@ impl TheCore {
                 let id = card.id;
                 if self.open_thread(id, thread) {
                     return;
+                }
+                if let Some(card) = self.voice.card.as_mut() {
+                    card.recalling = false;
                 }
                 Err(thread::FAILED)
             }

@@ -355,15 +355,20 @@ impl TheCore {
         self.voice.conversation.close();
         self.voice.choices = None;
         self.voice.farewell = Some(why.into());
-        if self.voice.phase == Phase::Muted {
+        if self.voice.phase == Phase::Muted && !self.voice.microphone {
             self.voice_farewell_card();
-        } else if self.voice.phase == Phase::Idle {
-            // It was paused for a dialog, so there is nothing to close.
-            self.voice.farewell = None;
-            self.rest_live();
-            self.voice.close();
         } else {
-            self.stop_turn();
+            // Also when it is muted and the microphone still closes: the label
+            // stays until then.
+            if self.voice.phase != Phase::Idle {
+                self.stop_turn();
+            }
+            if self.voice.phase == Phase::Idle {
+                // Paused for a dialog, or not open yet: nothing says goodbye.
+                self.voice.farewell = None;
+                self.rest_live();
+                self.voice.close();
+            }
         }
         self.check_voice();
     }
@@ -874,7 +879,11 @@ impl TheCore {
         }
         if self.voice.phase == Phase::Muted && !self.voice.muted() {
             // The user turned it on again in the meantime.
-            self.open_stay();
+            if self.stay_allowed() {
+                self.open_stay();
+            } else {
+                self.clear_voice();
+            }
             return;
         }
         self.stay_label();

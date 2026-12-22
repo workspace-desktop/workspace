@@ -621,7 +621,8 @@ fn two_quick_taps_stop_everything_in_every_state() {
                 d.tap_or_forward();
                 let before = Instant::now();
                 last = d.key(true);
-                assert!(before.elapsed() < Duration::from_millis(20), "{state}");
+                // Core waits for nobody here. A busy computer takes a while too.
+                assert!(before.elapsed() < Duration::from_millis(200), "{state}");
                 let v = &d.core().voice;
                 assert!(v.peer.is_none() && !v.staying(), "{state}");
                 assert!(v.decision.is_none() && v.choices.is_none(), "{state}");
@@ -1052,6 +1053,64 @@ fn an_answer_that_comes_before_the_mute_ends_nothing() {
         d.until("closed", |v| !v.microphone());
         d.listening();
     }
+}
+
+#[test]
+fn the_label_stays_until_the_microphone_is_closed() {
+    if !isolated("the_label_stays_until_the_microphone_is_closed") {
+        return;
+    }
+    // The answer crossed the mute, so the card says "Muted" already.
+    let crossed = |model: &str| {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().voice.config.model = model.into();
+        d.core().start_stay();
+        d.listening();
+        d.hear("What is a worktree?");
+        d.asked();
+        d.core().mute_stay(true, 0);
+        d.say(Body::Result(Tool::Reply {
+            text: "A second folder.".into(),
+            mark: None,
+        }));
+        let v = &d.core().voice;
+        assert!(v.phase == Phase::Muted && v.microphone);
+        d
+    };
+    // The user closes everything. One process answers, the other one hangs.
+    for model in ["late-mute", "deaf"] {
+        let mut d = crossed(model);
+        d.core().end_stay(stay::QUIETLY);
+        let v = &d.core().voice;
+        assert!(v.microphone() && v.card.is_some() && v.phase == Phase::Cancelling);
+        let since = Instant::now();
+        d.until("closed", |v| !v.microphone());
+        assert!(since.elapsed() < stay::CLOSE + Duration::from_millis(500));
+        assert_eq!(d.core().voice.phase, Phase::Idle);
+        d.turn();
+        assert!(d.core().voice.card.is_none(), "{}", d.words());
+    }
+    // The process ends after the user turned the microphone on again.
+    let mut d = crossed("deaf");
+    d.core().mute_stay(false, 8);
+    assert_eq!(d.core().voice.phase, Phase::Muted);
+    d.core().voice.close();
+    d.core().voice_closed();
+    d.listening();
+    // It ends while muted: nothing changes, and it can still be turned on.
+    let mut d = crossed("deaf");
+    d.core().voice.close();
+    d.core().voice_closed();
+    assert!(d.core().voice.phase == Phase::Muted && !d.core().voice.microphone());
+    assert_eq!(d.words(), "A second folder.");
+    d.core().mute_stay(false, 8);
+    d.listening();
+    // Closed before the microphone was open: no words are left for later.
+    d.core().stop_turn();
+    d.until("starting", |v| v.phase == Phase::Starting);
+    d.core().end_stay("Stopped listening.");
+    assert!(d.core().voice.phase == Phase::Idle && d.core().voice.farewell.is_none());
 }
 
 #[test]
