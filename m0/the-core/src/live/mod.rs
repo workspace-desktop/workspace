@@ -1178,11 +1178,26 @@ impl Session {
 
     fn control(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
         let done = self.change(core, task, action)?;
-        // A paused task comes back, and so must what it may not see.
-        if done && action == Control::Stop && self.grants.is_empty() {
-            self.tasks_over(core);
+        if action == Control::Stop {
+            let moved = self.moving.take_if(|t| *t == task).is_some();
+            // A task that is paused or on its way to another place comes back,
+            // and so must what it may not see.
+            if (done || moved) && self.grants.is_empty() && self.moving.is_none() {
+                self.tasks_over(core);
+            }
         }
         Ok(done)
+    }
+
+    /// This task goes on at another place, if the user agrees.
+    fn leave(&mut self, core: &mut TheCore, task: TaskId) -> Result<(), ()> {
+        if self.grants.is_empty() && self.moving.is_some_and(|t| t != task) {
+            self.tasks_over(core);
+        }
+        if self.change(core, task, Control::Stop)? {
+            self.moving = Some(task);
+        }
+        Ok(())
     }
 
     fn tasks_over(&mut self, core: &mut TheCore) {
@@ -1457,7 +1472,7 @@ impl Session {
                                 false,
                             );
                         }
-                        self.control(core, task, Control::Stop)?;
+                        self.leave(core, task)?;
                         if self.owned.len() >= 4 || self.grants.len() >= LIMIT {
                             return self.answer(msg, Outcome::NotAllowed);
                         }
@@ -1523,12 +1538,7 @@ impl Session {
                         return self.answer(msg, Outcome::Done);
                     }
                 }
-                if self.grants.is_empty() && self.moving.is_some_and(|t| t != task) {
-                    self.tasks_over(core);
-                }
-                if self.change(core, task, Control::Stop)? {
-                    self.moving = Some(task);
-                }
+                self.leave(core, task)?;
                 if self.grants.len() >= LIMIT {
                     return self.answer(msg, Outcome::NotAllowed);
                 }

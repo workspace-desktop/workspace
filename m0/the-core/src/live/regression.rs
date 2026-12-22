@@ -1256,12 +1256,31 @@ fn a_window_on_another_screen_needs_a_yes_for_that_screen() {
         assert_eq!(result(&mut h), Outcome::Done);
         assert!(!w.data.state.live.deciding());
     }
+    w.handle(self::watch(2), true);
+    assert_eq!(result(&mut h), Outcome::Done);
     w.data.state.space.map_element(win, (2000, 100), false);
     w.handle(watch, false);
     assert!(w.data.state.live.deciding());
     let question = &w.session().prompt.as_ref().unwrap().body;
     assert!(question.contains("DP-2"), "{question}");
+    // The other task ends. This one still waits for the answer, so a window
+    // that is closed to it stays closed.
+    let closed = |w: &World| {
+        let gate = w.data.state.live.sites.gate("7", "Page", "firefox", 0);
+        gate == sites::Gate::Never
+    };
+    let ends = |w: &mut World, task| {
+        let core = &mut w.data.state;
+        let mut s = core.live.session.take().unwrap();
+        s.control(core, TaskId(task), Control::Stop).unwrap();
+        core.live.session = Some(s);
+    };
+    w.data.state.live.sites.close("7");
+    ends(&mut w, 2);
     assert!(w.session().grants.is_empty());
+    assert!(closed(&w));
+    ends(&mut w, 1);
+    assert!(!closed(&w));
 }
 
 #[test]
@@ -2763,6 +2782,16 @@ impl World {
         self.data.state.live.session.as_ref().unwrap()
     }
 
+    /// Turn until Voice is in the middle of a text.
+    #[track_caller]
+    fn until_typing(&mut self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.session().typing.is_none() {
+            assert!(Instant::now() < end, "no text");
+            self.turn();
+        }
+    }
+
     // What Voice sends after a spoken stop. Core reads it from its socket
     // while the step is running.
     fn spoken_stop(&mut self, p: &mut Peer, h: &mut Helper, task: u32) {
@@ -2828,9 +2857,7 @@ fn a_spoken_stop_ends_the_running_step_at_once() {
                     ),
                     false,
                 );
-                while w.session().typing.is_none() {
-                    w.turn();
-                }
+                w.until_typing();
             }
             "hold" => {
                 let core = &mut w.data.state;
@@ -3038,9 +3065,7 @@ fn text_stops_when_the_cursor_goes_to_another_field() {
             ),
             false,
         );
-        while w.session().typing.is_none() {
-            w.turn();
-        }
+        w.until_typing();
         let mut n = 0;
         let start = Instant::now();
         let result = w.animate(&mut p, &mut h, |_| {
@@ -3086,9 +3111,7 @@ fn text_stops_when_the_user_types_too() {
             replace: false,
         };
         w.handle(act(id as u64, &picture, step), false);
-        while w.session().typing.is_none() {
-            w.turn();
-        }
+        w.until_typing();
         hand(&mut w.data.state);
         assert_eq!(w.session().typing.is_some(), ends_well, "{name}");
         let expected = if ends_well {
