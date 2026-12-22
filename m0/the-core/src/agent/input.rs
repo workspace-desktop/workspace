@@ -136,6 +136,7 @@ impl Request {
                 slot.epoch == self.epoch
                     && self.epoch.is_multiple_of(2)
                     && !slot.holds(&self.run)
+                    && slot.runs.get(&self.run).is_some_and(|r| !r.desk.kept)
                     && slot.user.as_deref() != Some(&*self.run)
             })
     }

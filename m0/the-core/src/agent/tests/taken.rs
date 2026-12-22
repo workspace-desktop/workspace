@@ -6,7 +6,9 @@ use smithay::{
     backend::input::KeyState::{Pressed, Released},
     desktop::Window,
     input::pointer::{ButtonEvent, MotionEvent},
+    reexports::wayland_server::{backend::DisconnectReason, Resource},
     utils::{IsAlive, SERIAL_COUNTER},
+    wayland::selection::data_device::request_data_device_client_selection,
 };
 
 struct Desktop {
@@ -455,6 +457,18 @@ fn follows() {
         assert_eq!(open(&mut desk, c), 2, "the user pressed a key");
     }
 
+    // The window keeps the keyboard while the user works in Watch.
+    desk.data.state.agent_open(&id, "DP-3").unwrap();
+    desk.data.state.agent_take();
+    desk.key(38);
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the user works in the hidden screen");
+    }
+    desk.data.state.agent_cancel();
+    for c in [&mut client, &mut hidden] {
+        assert_eq!(open(&mut desk, c), 1, "the user only closed Watch");
+    }
+
     // An app that runs already opens a window for what the agent starts.
     Manager::act(&mut manager.slot.lock().unwrap(), &id, &Act::Launch).unwrap();
     desk.key(38);
@@ -547,6 +561,67 @@ fn clipboard() {
     call(&manager, "stop", &id, "").unwrap();
 }
 
+/// What the user copies in a window on the desktop is for the desktop. What the
+/// agent copies is not.
+#[test]
+fn copies() {
+    if !isolated("taken::copies") {
+        return;
+    }
+    let mut desk = Desktop::new();
+    let manager = desk.manager.clone();
+    let (id, path) = start(&manager);
+    let mut hidden = Client::map(&path, (200, 100), 0xffff0000);
+    let mut client = Client::map(&path, (400, 300), 0xff3366ff);
+    let window = desk.take(&mut client, &id, "DP-3", 0);
+    let focus = |desk: &mut Desktop, client: &mut Client, on: bool| {
+        let state = &mut desk.data.state;
+        let target = on.then(|| window.toplevel().unwrap().wl_surface().clone());
+        let keyboard = state.seat.get_keyboard().unwrap();
+        keyboard.set_focus(state, target, SERIAL_COUNTER.next_serial());
+        desk.settle(client);
+    };
+    let copy = |desk: &mut Desktop, client: &mut Client, text: &str| {
+        let q = client.queue.handle();
+        let (devices, seat) = (&client.app.devices, &client.app.seat);
+        let devices = devices.as_ref().unwrap();
+        let device = devices.get_data_device(seat.as_ref().unwrap(), &q, ());
+        let source = devices.create_data_source(&q, text.to_owned());
+        source.offer("text/plain".into());
+        device.set_selection(Some(&source), client.app.enter.unwrap());
+        desk.settle(client);
+    };
+    // Another app on the desktop pastes.
+    let paste = |desk: &mut Desktop, client: &mut Client| {
+        let (mut from, to) = UnixStream::pair().unwrap();
+        from.set_nonblocking(true).unwrap();
+        let seat = &desk.data.state.seat;
+        let _ = request_data_device_client_selection(seat, "text/plain".into(), to.into());
+        let mut text = String::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match from.read_to_string(&mut text) {
+                Ok(_) => return text,
+                Err(_) => assert!(Instant::now() < end, "the paste never ended"),
+            }
+            desk.turn(client);
+        }
+    };
+    focus(&mut desk, &mut client, true);
+    copy(&mut desk, &mut client, "mine");
+    assert_eq!(paste(&mut desk, &mut client), "mine");
+    focus(&mut desk, &mut client, false);
+    assert_eq!(paste(&mut desk, &mut client), "mine");
+    desk.settle(&mut hidden);
+    copy(&mut desk, &mut hidden, "the agent's");
+    assert_eq!(paste(&mut desk, &mut hidden), "");
+    // The next copy works again.
+    focus(&mut desk, &mut client, true);
+    copy(&mut desk, &mut client, "more");
+    assert_eq!(paste(&mut desk, &mut client), "more");
+    call(&manager, "stop", &id, "").unwrap();
+}
+
 /// The user and the agent share one pointer.
 #[test]
 fn points() {
@@ -563,11 +638,11 @@ fn points() {
     let keyboard = state.seat.get_keyboard().unwrap();
     keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
     desk.settle(&mut client);
-    // The hidden window, as the agent sees it now.
+    // The newest window of the hidden screen, as the agent sees it now.
     let input = |action| {
         let all = list(&manager, &id);
         let mut all = all.as_array().unwrap().iter();
-        let other = all.find(|w| w["taken"].is_null()).unwrap();
+        let other = all.rfind(|w| w["taken"].is_null()).unwrap();
         input::Input {
             control_frame: None,
             window: other["handle"].as_str().unwrap().into(),
@@ -619,6 +694,71 @@ fn points() {
     desk.pointer((f64::from(at.x) - 60.0, f64::from(at.y) - 45.0));
     desk.settle(&mut client);
     assert_eq!(click(), Ok(()));
+
+    // The desktop goes away while the user holds a button in the window.
+    desk.pointer((f64::from(at.x) + 50.0, f64::from(at.y) + 40.0));
+    desk.button(true);
+    desk.until(&mut client, "the press", |_, c| c.app.buttons.len() >= 3);
+    assert_eq!(click(), Err("UserInControl"));
+    let worker = window.toplevel().unwrap().wl_surface().client().unwrap();
+    let backend = desk.data.display_handle.backend_handle();
+    backend.kill_client(worker.id(), DisconnectReason::ConnectionClosed);
+    desk.until(&mut client, "the window to leave", |d, _| {
+        d.windows().is_empty()
+    });
+    desk.settle(&mut client);
+    assert_eq!(click(), Ok(()));
+    call(&manager, "stop", &id, "").unwrap();
+}
+
+/// A window on the desktop keeps the keyboard while Watch is open. What the user
+/// types there is for the hidden screen, and after it for the window again.
+#[test]
+fn watch_and_a_window() {
+    if !isolated("taken::watch_and_a_window") {
+        return;
+    }
+    let mut desk = Desktop::new();
+    let manager = desk.manager.clone();
+    let (id, path) = start(&manager);
+    let mut hidden = Client::map(&path, (300, 200), 0xff00ff00);
+    let mut client = Client::map(&path, (400, 300), 0xff3366ff);
+    desk.take(&mut client, &id, "DP-3", 0);
+    desk.settle(&mut client);
+    desk.settle(&mut hidden);
+    client.app.keys.clear();
+    hidden.app.keys.clear();
+    // Shift is down when Watch opens.
+    let shift = |desk: &mut Desktop, state| {
+        let key = ("kbd".to_string(), 50);
+        desk.data.state.route_keyboard_key(key, state, 0);
+    };
+    shift(&mut desk, Pressed);
+    desk.until(&mut client, "Shift", |_, c| !c.app.keys.is_empty());
+    desk.data.state.agent_open(&id, "DP-3").unwrap();
+    desk.data.state.agent_take();
+    desk.key(38);
+    desk.until(&mut hidden, "the key", |_, c| c.app.keys.len() >= 2);
+    desk.settle(&mut client);
+    assert_eq!(client.app.keys, [(42, true), (42, false)]);
+    assert_eq!(hidden.app.keys, [(30, true), (30, false)]);
+
+    shift(&mut desk, Released);
+    // Super gives it back, and then Watch closes.
+    desk.key(133);
+    assert!(!desk.data.state.agent_controlled());
+    desk.data.state.agent_cancel();
+    desk.settle(&mut client);
+    client.app.keys.clear();
+    desk.key(38);
+    desk.until(&mut client, "the next key", |_, c| c.app.keys.len() >= 2);
+    desk.settle(&mut hidden);
+    assert_eq!(client.app.keys, [(30, true), (30, false)]);
+    assert_eq!(hidden.app.keys.len(), 2);
+    let all = list(&manager, &id);
+    let mut all = all.as_array().unwrap().iter();
+    let other = all.find(|w| w["taken"].is_null()).unwrap();
+    assert_eq!(typed(&manager, &id, other), Err("UserInControl"));
     call(&manager, "stop", &id, "").unwrap();
 }
 

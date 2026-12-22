@@ -275,7 +275,8 @@ impl TheCore {
         };
         // The same window even if another came up in front of it.
         let inside = |v: f64, from: i32, length: i32| {
-            v.clamp(f64::from(from), f64::from(from + length.max(1)) - 0.5)
+            let from = f64::from(from);
+            v.clamp(from, from + f64::from(length.max(1)) - 0.5)
         };
         let at = (
             inside(pick.at.0, window.x, window.w),

@@ -1019,7 +1019,10 @@ impl Manager {
                     _ => "UserInControl",
                 });
             }
-            let run = slot.runs.get_mut(&generation).filter(|r| r.phase.active());
+            let run = slot
+                .runs
+                .get_mut(&generation)
+                .filter(|r| r.phase.active() && !r.desk.kept);
             if !suspended && (run.is_some() || result.is_err()) {
                 return result;
             }

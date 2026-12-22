@@ -32,11 +32,12 @@ pub(super) struct User {
     buttons: Vec<u32>,
     /// Installed on the seat now, if it is not the agent's.
     keymap: Option<String>,
-    /// The last time the user pressed something.
+    /// The last time the user did something in a window on the desktop.
     pub last: Option<std::time::Instant>,
     /// The last time the agent started an app.
     pub launched: Option<std::time::Instant>,
-    /// The last time the agent pressed or typed something.
+    /// The last time somebody did something in the hidden screen: the agent, or
+    /// the user in Watch.
     pub acted: Option<std::time::Instant>,
     /// The desktop's clipboard was offered this many times.
     pub offers: u64,
@@ -85,6 +86,12 @@ impl Scene {
             }
             Act::Give if on_screen => {
                 self.release();
+                // A window on the desktop can have kept the keyboard meanwhile.
+                if let Some(key) = self.desk.as_ref().and_then(|d| d.focus) {
+                    self.focus_pane(key);
+                    // What the user just opened here stays here.
+                    self.user.acted = self.user.last;
+                }
                 self.dirty = true;
             }
             Act::Move { x, y, dx, dy } if on_screen => self.move_on_screen((x, y), (dx, dy)),
@@ -147,11 +154,12 @@ impl Scene {
 
     pub(super) fn take(&mut self, hand: Hand, keys: &Keys) {
         self.release_live();
-        if hand == Hand::Screen {
-            self.forget_clipboard();
+        if self.user.hand.is_some_and(|h| h != hand) {
+            // Keys and the clipboard stay with the window they were meant for.
+            self.release();
         }
         self.user.hand = Some(hand);
-        self.user.last = Some(std::time::Instant::now());
+        self.user_acted();
         self.user_keymap(&keys.keymap);
         if let Some(keyboard) = self.seat.get_keyboard() {
             if keys.repeat.0 >= 0 && keys.repeat.1 > 0 {
@@ -159,6 +167,14 @@ impl Scene {
             }
         }
         self.locks(keys.layout, keys.caps, keys.num);
+    }
+
+    fn user_acted(&mut self) {
+        let now = Some(std::time::Instant::now());
+        match self.user.hand {
+            Some(Hand::Screen) => self.user.acted = now,
+            _ => self.user.last = now,
+        }
     }
 
     /// Lets go of everything the user holds down. The agent may go on.
@@ -224,7 +240,7 @@ impl Scene {
                 return;
             }
             self.user.keys.push(code);
-            self.user.last = Some(std::time::Instant::now());
+            self.user_acted();
         } else {
             // Held from before the user came here, so the app never saw it.
             let Some(i) = self.user.keys.iter().position(|k| *k == code) else {
@@ -260,7 +276,7 @@ impl Scene {
                 return;
             }
             self.user.buttons.push(button);
-            self.user.last = Some(std::time::Instant::now());
+            self.user_acted();
             let under = self.seat.get_pointer().and_then(|p| p.current_focus());
             self.leave_menus(under.as_ref());
         } else {

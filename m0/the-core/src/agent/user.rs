@@ -349,6 +349,10 @@ impl Run {
                 Err(_) => return false,
             }
             self.desk.kept = true;
+            // The agent's part is over, also what still waits.
+            for job in self.pending.drain(..) {
+                let _ = job.reply.try_send(Err("UnknownRun"));
+            }
             self.feed.reset();
             self.feed.number = 0;
         }

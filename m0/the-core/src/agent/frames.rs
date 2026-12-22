@@ -481,7 +481,7 @@ impl Stream {
         feed.notify(visible);
         let active = feed.readers.iter().any(visible);
         // Core itself shows pictures in Watch and in the overview's row.
-        let drawn = watch.is_some() || *overview && !kept;
+        let drawn = (watch.is_some() || *overview) && !kept;
         let credit =
             feed.live.is_some() || drawn || feed.readers.iter().any(|r| r.ready && visible(r));
         let locks = lock.changes;

@@ -204,7 +204,7 @@ pub(super) struct Desk {
     next: Key,
     /// Graphics buffers work. Otherwise the pictures go through memory.
     direct: bool,
-    focus: Option<Key>,
+    pub focus: Option<Key>,
     pub over: Option<Key>,
     cursor: Option<Cursor>,
     lock: Option<(WlSurface, ZwpLockedPointerV1)>,
@@ -622,6 +622,8 @@ impl Scene {
     /// The desktop went away or refused something. The apps keep running.
     fn close_desk(&mut self) {
         self.desk = None;
+        // Nobody tells us about the release of a button now.
+        self.away();
         self.check_focus();
         let homeless: Vec<Window> = self
             .entries
@@ -910,7 +912,7 @@ impl Scene {
         }
     }
 
-    fn focus_pane(&mut self, key: Key) {
+    pub(super) fn focus_pane(&mut self, key: Key) {
         let Some(desk) = &mut self.desk else { return };
         if desk.pane(key).is_none() {
             return;
@@ -959,6 +961,11 @@ impl Scene {
     /// An app in a pulled-out window copied something.
     pub(super) fn copied(&mut self, mimes: Vec<String>) {
         if self.user.hand != Some(Hand::Window) {
+            // What the user copied here is gone, and the desktop must not get
+            // the agent's text in its place.
+            if let Some(source) = self.desk.as_mut().and_then(|d| d.source.take()) {
+                source.destroy();
+            }
             return;
         }
         // As much as the other way takes.

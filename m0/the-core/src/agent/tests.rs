@@ -1812,8 +1812,27 @@ fn streamed_png_seals_and_checks_boundaries() {
     });
 }
 
-use wayland_client::protocol::{wl_data_source::WlDataSource, wl_keyboard};
+use wayland_client::protocol::{
+    wl_data_source::{self, WlDataSource},
+    wl_keyboard,
+};
 wayland_client::delegate_noop!(App: ignore WlDataSource);
+
+/// Copied text.
+impl Dispatch<WlDataSource, String> for App {
+    fn event(
+        _: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        text: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_source::Event::Send { fd, .. } = event {
+            File::from(fd).write_all(text.as_bytes()).unwrap();
+        }
+    }
+}
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(
@@ -2780,6 +2799,55 @@ fn deliver(
             reply.into_bytes().map_err(|_| "Unavailable")
         }),
     )
+}
+
+/// The user's window stays, so the worker goes on after a stop.
+#[test]
+fn stop_ends_what_the_agent_waits_for() {
+    let manager = Arc::new(single_run());
+    let id = "a".repeat(32);
+    manager.test_live_run(&id, 1);
+    let (ours, _worker) = UnixDatagram::pair().unwrap();
+    let mut slot = manager.slot.lock().unwrap();
+    let desk = &mut slot.runs.get_mut(&id).unwrap().desk;
+    (desk.socket, desk.out) = (Some(ours), 1);
+    drop(slot);
+    let ask = || {
+        let (manager, id) = (manager.clone(), id.clone());
+        std::thread::spawn(move || call(&manager, "windows", &id, ""))
+    };
+    let next = || {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            let mut slot = manager.slot.lock().unwrap();
+            let run = slot.runs.get_mut(&id).unwrap();
+            if let Some(job) = run.pending.pop_front() {
+                return job;
+            }
+            drop(slot);
+            assert!(Instant::now() < end, "nobody asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let text = input::Gesture::Type("text".into());
+    let (_caller, input) =
+        input_request(&manager, &id, &format!("{id}-1"), 1, text, false).unwrap();
+    assert!(input.authorized());
+    // The worker has the first one already.
+    let first = ask();
+    let started = next();
+    let second = ask();
+    let waiting = next();
+    let mut slot = manager.slot.lock().unwrap();
+    let run = slot.runs.get_mut(&id).unwrap();
+    run.pending.push_back(waiting);
+    assert!(run.keep());
+    drop(slot);
+    assert_eq!(second.join().unwrap(), Err("UnknownRun"));
+    let _ = started.reply.try_send(Ok(Payload::Bytes(vec![1])));
+    assert_eq!(first.join().unwrap(), Err("UnknownRun"));
+    // It asks before each part of a long text.
+    assert!(!input.authorized());
 }
 
 #[test]
