@@ -565,9 +565,10 @@ fn change(
     let mut last = start;
     while start.elapsed() < Duration::from_millis(ms) {
         let now = Instant::now();
-        // The fade begins after 70 ms without a new picture.
+        // The fade begins after 70 ms without a new picture. A stall while it
+        // runs would skip its frames.
         let stalled = now.duration_since(last) > Duration::from_millis(65);
-        if stalled && painted.contains(&false) {
+        if stalled && (painted.contains(&false) || desk.data.state.style_fade.covered() > 0) {
             eprintln!("stalled");
             return None;
         }
