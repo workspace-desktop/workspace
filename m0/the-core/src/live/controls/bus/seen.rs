@@ -722,6 +722,12 @@ pub(in crate::live) mod fake {
             }
         }
 
+        /// Nobody takes the wish for events.
+        pub fn drop_registry(&self) {
+            let app = self._app.as_ref().unwrap();
+            assert!(app.release_name("org.a11y.atspi.Registry").unwrap());
+        }
+
         /// A browser with a page at this address, and controls on the page.
         pub fn browse(&self, url: &str, controls: &[Control]) {
             *self.address.lock().unwrap() = HashMap::from([("/page", url.into())]);

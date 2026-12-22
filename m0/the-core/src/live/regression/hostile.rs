@@ -536,22 +536,24 @@ fn no_picture_shows_a_step_half_done() {
             a.w.pump(&mut a.p);
             a.w.data.state.live.metadata_changed();
             for _ in 0..10 {
+                // The step ended in this turn, if its outcome is there after it.
+                let turn = crate::voice::monotonic_ns().unwrap();
                 a.w.turn();
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            while let Some(msg) = a.h.next() {
-                match msg {
-                    ToHelper::Outcome { result, .. } => {
-                        assert_eq!(result, Outcome::Done);
-                        done = crate::voice::monotonic_ns().ok();
-                    }
-                    ToHelper::Frame { at_ns, .. } => {
-                        if let Some(done) = done {
-                            assert!(at_ns > done, "{at_ns} {done}");
-                            seen += 1;
+                while let Some(msg) = a.h.next() {
+                    match msg {
+                        ToHelper::Outcome { result, .. } => {
+                            assert_eq!(result, Outcome::Done);
+                            done = Some(turn);
                         }
+                        ToHelper::Frame { at_ns, .. } => {
+                            if let Some(done) = done {
+                                assert!(at_ns > done, "{at_ns} {done}");
+                                seen += 1;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -1728,7 +1730,7 @@ fn a_task_that_voice_ends_gives_no_closed_window_back() {
         over(&mut a);
         a.watch_again();
         a.w.asked();
-        assert_eq!(a.stream(500), 0, "{state:?}");
+        assert_eq!(a.w.frames(&mut a.h, 500), 0, "{state:?}");
     }
 }
 
@@ -1749,6 +1751,30 @@ fn a_listener_counts_as_behind_until_it_listens() {
     drop(go);
     assert_eq!(ended.recv(), Ok(true));
     assert_eq!(stop.behind(), Duration::ZERO);
+}
+
+#[test]
+fn a_listener_that_hears_nothing_is_unsure() {
+    use controls::bus::page::Heard;
+    for refused in [false, true] {
+        let app = fake::App::start((500, 400));
+        if refused {
+            app.drop_registry();
+        }
+        let socket = app.socket.clone();
+        let (tell, heard) = std::sync::mpsc::channel();
+        let found = move |heard| tell.send(heard).is_ok();
+        let socket = Box::new(move || Some(socket));
+        let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
+        let mut next = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        if refused {
+            assert!(matches!(next(), Heard::Unsure));
+            assert!(matches!(next(), Heard::Gone));
+        } else {
+            assert!(matches!(next(), Heard::Ready));
+        }
+        drop(stop);
+    }
 }
 
 // A closed frame inside a frame from an open site, as a frame with srcdoc

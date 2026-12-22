@@ -479,9 +479,11 @@ async fn listen(
         while let Some(m) = inbox.next(&ears.0).await? {
             let h = m.header();
             if h.message_type() != Type::Signal {
-                let waits = !replies.is_empty();
+                let waits = replies.len();
                 replies.retain(|r| h.reply_serial() != Some(*r));
-                if waits && replies.is_empty() {
+                // After a no it would never hear of a new page.
+                over |= replies.len() < waits && h.message_type() == Type::Error;
+                if waits > 0 && replies.is_empty() && !over {
                     held.lock().map_err(|_| "lock")?.starts = false;
                     if !found(Heard::Ready) {
                         return Ok(());
