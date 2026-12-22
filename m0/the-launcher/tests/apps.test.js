@@ -11,7 +11,7 @@ import system from 'system';
 import {
     appImageDirs, appImageDisplayName, appImageFullName, appImageTargetsOf, canExecute, classify, dedupeApps,
     discoverApps, isAppImageName, isElf, launchAppImage, launchingFrom, reportLaunchScreens, resolveLinks,
-    scanAppImageDirs, scanAppImages, whyNotRunnable,
+    scanAppImageDirs, scanAppImages, spawnArgvOnCore, whyNotRunnable,
 } from '../apps.js';
 
 // HOME and the XDG dirs have to be set before GJS starts: GLib may read and
@@ -299,7 +299,7 @@ const putBytes = (name, data) => {
 const realElf = putBytes('Real.AppImage', trueBin);
 const textFile = putBytes('Text.AppImage', payload);
 const magicOnly = putBytes('Magic.AppImage', `\x7fELF${payload}`);
-// DeepSeek's file: a valid-looking 64-bit header with e_phnum 0, then shell lines.
+// A valid-looking 64-bit header with e_phnum 0, then shell lines.
 const noPhdr = putBytes('NoPhdr.AppImage',
     new Uint8Array([...setU16(trueHead, 56, 0).slice(0, 64), ...new TextEncoder().encode(payload)]));
 
@@ -309,6 +309,14 @@ check('with no Core to ask, nothing runs', () => {
     }
     eq(GLib.file_test(marker, GLib.FileTest.EXISTS), false, 'a payload ran');
 });
+
+// Run the main loop until `list` holds something, for at most `ms`.
+function waitFor(list, ms = 5000) {
+    let late = false;
+    const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { late = true; return GLib.SOURCE_REMOVE; });
+    while (!list.length && !late) GLib.MainContext.default().iteration(true);
+    if (!late) GLib.source_remove(timer);
+}
 
 // A stand-in Core on this test's private bus, recording what RunFile is asked.
 // Only when nothing owns org.theshell.Core yet: on a bus with a real Core this
@@ -323,13 +331,16 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
     }
     const calls = [];
     const notes = [];
+    const failures = [];
     const iface = Gio.DBusExportedObject.wrapJSObject(`<node><interface name="org.theshell.Core1">
         <method name="RunFile"><arg type="s" direction="in"/><arg type="as" direction="in"/>
         <arg type="u" direction="out"/></method>
         <method name="NoteLaunch"><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
+        <method name="LaunchFailed"><arg type="s" direction="in"/></method>
         </interface></node>`, {
         RunFile(path, env) { calls.push([path, env]); return 4242; },
         NoteLaunch(pid, output) { notes.push([pid, output]); },
+        LaunchFailed(json) { failures.push(JSON.parse(json)); },
     });
     iface.export(Gio.DBus.session, '/org/theshell/Core');
     const [reply] = Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
@@ -350,15 +361,22 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
             const surface = { get_display: () => ({ get_monitor_at_surface: () => monitor }) };
             const widget = { get_native: () => ({ get_surface: () => surface }) };
             eq(settle(launchingFrom(widget, () => launchAppImage(realElf, 'Real'))), 4242, 'the second pid');
-            const ctx = GLib.MainContext.default();
-            let late = 0;
-            const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => { late = 1; return GLib.SOURCE_REMOVE; });
-            while (!notes.length && !late) ctx.iteration(true);
-            if (!late) GLib.source_remove(timer);
+            waitFor(notes);
             eq(notes, [[4242, 'DP-7']], 'NoteLaunch calls');
         } finally {
             reportLaunchScreens(false);
         }
+        // What an app prints before it fails is in the file the Core is told about.
+        const script = putBytes('fails.sh', '#!/bin/sh\necho one\necho two >&2\nexit 3\n');
+        spawnArgvOnCore(['sh', '-c', 'exit 1'], 'a widget');
+        spawnArgvOnCore([script], 'fails', null, [], 'Fails');
+        waitFor(failures);
+        waitFor([], 300);
+        eq(failures.length, 1, 'a command of a widget is not reported');
+        eq([failures[0]?.name, failures[0]?.code], ['Fails', 3], 'the report');
+        const log = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace-launch', failures[0].log]);
+        eq(new TextDecoder().decode(GLib.file_get_contents(log)[1]), 'one\ntwo\n', 'what the app printed');
+        GLib.unlink(log);
     } finally {
         Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
             'org.freedesktop.DBus', 'ReleaseName', new GLib.Variant('(s)', ['org.theshell.Core']),

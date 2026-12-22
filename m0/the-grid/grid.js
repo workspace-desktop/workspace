@@ -509,6 +509,8 @@ function show(echo = true) {
 function prewarm() {
     ensureWindow();
     if (!win) return;
+    // The open can come a minute later, when the screens or the style have changed.
+    layoutFresh = false;
     if (appsFresh === 0) prepareApps();
     if (!gridBuilt) rebuild();
     if (!shownOnce && !warmPainted && !visible && !warmPaintPending) {

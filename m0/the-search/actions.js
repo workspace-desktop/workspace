@@ -251,7 +251,9 @@ export async function setBrightness(backend, to) {
     };
     if (to !== 'up' && to !== 'down' && !/^(\d{1,2}|100)$/.test(`${to}`)) return false;
     const done = [];
-    for (const { name, now, max } of await backend.backlights()) {
+    // Without this list the screens with their own controls still get their turn.
+    const panels = await backend.backlights().catch(() => []);
+    for (const { name, now, max } of panels) {
         const raw = Math.max(1, Math.round((target(now * 100 / max) * max) / 100));
         try {
             await backend.call('system', LOGIND[0], '/org/freedesktop/login1/session/auto',

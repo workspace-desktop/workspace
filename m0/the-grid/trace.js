@@ -20,7 +20,8 @@ mark('gjs-ready');
 // heap numbers to $XDG_CACHE_HOME/theshell/grid-meminfo-<pid>.txt, for
 // splitting the process's memory into JS heap and the rest.
 // GLib 2.84 and older have this function only in GLib.
-const onSignal = on ? (await import('gi://GLibUnix')).default.signal_add ?? GLib.unix_signal_add : null;
+const onSignal = on ? await import('gi://GLibUnix').then((m) => m.default.signal_add).catch(() => null)
+    ?? GLib.unix_signal_add : null;
 if (on) {
     const SIGUSR1 = 10;
     onSignal(GLib.PRIORITY_DEFAULT, SIGUSR1, () => {

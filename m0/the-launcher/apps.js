@@ -342,6 +342,9 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // our stdout/stderr logs into it for its whole life — and under app.slice that
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
+    // A command of the user, such as a widget's `playerctl next`, is no app: when
+    // it ends with an error, that does not mean that something did not start.
+    const command = !name && argv[1] === '-c';
     const failure = { name: name || GLib.path_get_basename(argv[0] || '?'), argv, dir: workDir ?? '', pid: 0 };
     const out = newLog();
     let pid = 0;
@@ -360,7 +363,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
         out?.close();
     }
     if (!Number.isInteger(pid) || pid <= 0) return 0;
-    watchLaunch(pid, (how, seconds) => tellFailure({ ...failure, ...how, pid, log: out?.name ?? '' }, seconds));
+    watchLaunch(pid, (how, seconds) => command || tellFailure({ ...failure, ...how, pid, log: out?.name ?? '' }, seconds));
     if (!usesAppSlice()) recordLaunchedApp(pid);
     noteLaunch(pid);
     return pid;

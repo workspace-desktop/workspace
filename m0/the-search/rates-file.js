@@ -64,7 +64,9 @@ export function startRatesFetch({ GLib, Gio }, root, onDone = null) {
     if (!gjs) return false;
     try {
         const script = GLib.build_filenamev([root, 'the-search', 'fetch-rates.js']);
-        const proc = Gio.Subprocess.new([gjs, '-m', script], Gio.SubprocessFlags.STDOUT_SILENCE);
+        const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDOUT_SILENCE });
+        launcher.unsetenv('LD_PRELOAD'); // the layer shell library, which loads GTK
+        const proc = launcher.spawnv([gjs, '-m', script]);
         proc.wait_async(null, () => {
             try { onDone?.(); } catch (e) { logError(e, 'the-search: rates callback'); }
         });
