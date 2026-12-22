@@ -2274,8 +2274,8 @@ impl TheCore {
     }
 
     pub(crate) fn check_voice(&mut self) {
-        self.check_thread();
         self.check_turn();
+        self.check_thread();
         self.publish_stay();
     }
 

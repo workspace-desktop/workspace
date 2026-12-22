@@ -980,10 +980,10 @@ impl Card {
         let moves = self.tick.into_iter().chain(self.moves);
         self.text_deadline().into_iter().chain(moves).min()
     }
-    /// How many lines the drawn words take.
+    /// How many lines the card shows, and how many more it hides.
     #[cfg(test)]
-    pub fn lines(&self) -> Option<i32> {
-        self.body.as_ref().map(|b| b.height / b.line)
+    pub fn lines(&self) -> Option<(i32, usize)> {
+        self.body.as_ref().map(|b| (b.height / b.line, b.last))
     }
     #[cfg(test)]
     pub fn timers(&self) -> [bool; 4] {

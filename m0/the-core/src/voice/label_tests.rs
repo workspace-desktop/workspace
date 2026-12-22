@@ -494,7 +494,7 @@ fn every_answer_to_a_question_has_one_line() {
         let text = s.card().question_text("Forget everything?");
         s.card().text_now(text);
         s.settle();
-        assert_eq!(s.card().lines(), Some(3), "{scale}");
+        assert_eq!(s.card().lines(), Some((3, 0)), "{scale}");
     }
 }
 

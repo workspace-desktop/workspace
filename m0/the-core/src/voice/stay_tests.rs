@@ -1302,7 +1302,12 @@ fn stopping_a_request_to_t3_code_stops_its_program() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
     std::env::set_var("THESHELL_THREADS", &program);
-    for (how, goes_on) in [("mute", true), ("stop", false), ("newer", false)] {
+    for (how, goes_on) in [
+        ("mute", true),
+        ("stop", false),
+        ("newer", false),
+        ("screen", false),
+    ] {
         let mut d = Desk::new();
         d.core().socket_name = "wayland-none".into();
         d.core().say_yes();
@@ -1321,7 +1326,14 @@ fn stopping_a_request_to_t3_code_stops_its_program() {
         match how {
             "mute" => d.core().mute_stay(true, 0),
             "stop" => d.core().end_stay(stay::QUIETLY),
-            _ => d.core().stay_superseded(),
+            "newer" => d.core().stay_superseded(),
+            // `check_voice` itself ends this one.
+            _ => {
+                let gone = d.core().voice.card.as_ref().unwrap().output();
+                let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
+                d.core().space.unmap_output(&gone);
+                d.core().space.map_output(&left, (0, 0));
+            }
         }
         d.turn();
         assert_eq!(d.core().voice.thread.is_some(), goes_on, "{how}");
