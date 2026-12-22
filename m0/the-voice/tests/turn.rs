@@ -919,8 +919,13 @@ async fn local_hold_replaces_early_words_and_never_submits_them() {
     })
     .await;
     assert_eq!(s.receive().await, Body::Live {});
+    // On a busy computer the volume can come before the words.
+    let mut first = s.frame().await;
+    while matches!(first, Body::Level { .. }) {
+        first = s.frame().await;
+    }
     assert_eq!(
-        s.frame().await,
+        first,
         Body::Partial {
             revision: 1,
             text: "switch to workspace two".into(),

@@ -78,12 +78,8 @@ impl Client {
         {
             return Err(Invalid);
         }
-        // Ollama's names for a model on its own servers, as Settings knows them.
         // `local_vision` asks the server itself before anything is sent.
-        let name = model.to_ascii_lowercase();
-        if matches!(provider, Provider::Ollama { .. })
-            && (name.ends_with(":cloud") || name.ends_with("-cloud"))
-        {
+        if matches!(provider, Provider::Ollama { .. }) && voice_protocol::cloud_model(&model) {
             return Err(Invalid);
         }
         let http = ureq::Agent::new_with_config(

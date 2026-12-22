@@ -618,6 +618,32 @@ fn claude_sees_the_screen_only_after_its_own_switch() {
     assert!(!update.valid);
 }
 
+/// "On this computer" never sends words to Ollama's own servers.
+#[test]
+fn a_cloud_model_is_not_a_local_one() {
+    let read = |model: &str, enabled: bool, old: Option<&VoiceConfig>| {
+        let voice = json!({"source":"local","model":model,"enabled":enabled});
+        VoiceConfig::read(Some(&json!({"voice":voice})), old)
+    };
+    let good = read("cloudy:7b", true, None);
+    assert!(good.valid && good.config.is_valid());
+    for model in ["test:cloud", "test:120b-cloud", "Test:Cloud"] {
+        let first = read(model, true, None);
+        assert!(!first.valid && !first.config.enabled);
+        // The settings from before stay on show, and nothing starts.
+        let edited = read(model, true, Some(&good.config));
+        assert!(!edited.valid && edited.config == good.config);
+        // Voice was off with this name, and someone turns it on.
+        let off = read(model, false, None);
+        assert!(off.valid);
+        assert!(!read(model, true, Some(&off.config)).config.enabled);
+
+        let mut sent = good.config.clone();
+        sent.model = model.into();
+        assert!(!sent.is_valid());
+    }
+}
+
 #[test]
 fn destination_change_keeps_the_saved_format() {
     let old = configured();
