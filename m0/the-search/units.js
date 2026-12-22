@@ -126,11 +126,14 @@ export function convert(query, units, { dec = '.', rates = null } = {}) {
     if (from.category === 'currency') {
         const rate = (c) => (c === 'EUR' ? 1 : rates.rates.get(c));
         value = (q.value / rate(from.id)) * rate(to.id);
+    } else if (from.factor === to.factor && from.offset === to.offset) {
+        value = q.value;
     } else {
-        const above = q.value * from.factor + from.offset - to.offset;
-        // 32 °F is 0 °C, not the 6e-14 that the numbers in between leave over.
-        const noise = 1e-12 * Math.max(Math.abs(from.offset), Math.abs(to.offset));
-        value = Math.abs(above) < noise ? 0 : above / to.factor;
+        const base = q.value * from.factor;
+        const above = base + from.offset - to.offset;
+        // 32 °F is 0 °C, not the 6e-14 that rounding the numbers in between leaves over.
+        const rounding = 4 * Number.EPSILON * Math.max(Math.abs(base), Math.abs(from.offset), Math.abs(to.offset));
+        value = Math.abs(above) < rounding ? 0 : above / to.factor;
     }
     if (!Number.isFinite(value) || Math.abs(value) > 1e300) return null;
     return { value, unit: to, fromValue: q.value, fromUnit: from, category: from.category };

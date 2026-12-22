@@ -477,6 +477,24 @@
    "dec": ".",
    "currency": true,
    "result": null
+  },
+  {
+   "input": "1e-10 c in c",
+   "dec": ".",
+   "currency": false,
+   "result": "1e-10 °C = 1e-10 °C"
+  },
+  {
+   "input": "-273.1499999999 c in k",
+   "dec": ".",
+   "currency": false,
+   "result": "-273.15 °C = 9.999e-11 K"
+  },
+  {
+   "input": "0 f in c",
+   "dec": ".",
+   "currency": false,
+   "result": "0 °F = -17.78 °C"
   }
  ]
 }

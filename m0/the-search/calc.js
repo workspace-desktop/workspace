@@ -71,7 +71,12 @@ const isLetter = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
  * twice or more: thousands groups.
  */
 export function parseNumberLiteral(raw, dec = '.') {
-    const s = `${raw}`;
+    const v = Number(plainLiteral(`${raw}`, dec) ?? NaN);
+    return Number.isFinite(v) ? v : null;
+}
+
+/** The same number without groups and with '.' as the decimal point, or null. */
+function plainLiteral(s, dec) {
     if (!s || s.length > MAX_LITERAL) return null;
     if (!/^[0-9.,]+$/.test(s)) return null;
     const dots = s.split('.').length - 1;
@@ -115,8 +120,7 @@ export function parseNumberLiteral(raw, dec = '.') {
     }
     if (!/^[0-9]*$/.test(intPart)) return null;
     if (intPart === '' && fracPart === '') return null;
-    const v = Number(`${intPart || '0'}${fracPart ? `.${fracPart}` : ''}`);
-    return Number.isFinite(v) ? v : null;
+    return `${intPart || '0'}${fracPart ? `.${fracPart}` : ''}`;
 }
 
 /**
@@ -127,8 +131,8 @@ export function readNumber(s, dec = '.') {
     let i = 0;
     while (i < s.length && (isDigit(s[i]) || s[i] === '.' || s[i] === ',')) i++;
     if (i === 0) return null;
-    let value = parseNumberLiteral(s.slice(0, i), dec);
-    if (value === null) return null;
+    let text = plainLiteral(s.slice(0, i), dec);
+    if (text === null) return null;
     // An exponent: e or E, an optional sign, then digits. "2e" alone is 2 times e.
     if (i < s.length && (s[i] === 'e' || s[i] === 'E')) {
         let j = i + 1;
@@ -137,13 +141,13 @@ export function readNumber(s, dec = '.') {
         while (j < s.length && isDigit(s[j])) j++;
         if (j > start) {
             if (j - start > 4) return null;
-            const exp = Number(s.slice(start, j)) * (s[i + 1] === '-' ? -1 : 1);
-            value *= 10 ** exp;
-            if (!Number.isFinite(value)) return null;
+            // Read as one number: 10 ** -324 alone is 0, 1000e-324 is not.
+            text += `e${s[i + 1] === '-' ? '-' : ''}${s.slice(start, j)}`;
             i = j;
         }
     }
-    return { value, length: i };
+    const value = Number(text);
+    return Number.isFinite(value) ? { value, length: i } : null;
 }
 
 // Characters typed for an operator, and the operator they mean.
