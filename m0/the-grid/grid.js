@@ -17,9 +17,17 @@
 //     file it, drag before a cell to reorder. Right-click for the same actions.
 //     Arrangement persists in ~/.local/state/theshell/grid/layout.json.
 //
-// Process model: a UNIQUE GApplication (org.theshell.Grid). The first spawn shows the
-// grid; every later spawn (the bar's app-grid button) lands as an `activate` on the
-// resident instance, which TOGGLES visibility — reload-safe with zero pid tracking.
+// Process model: a UNIQUE GApplication (org.theshell.Grid), started on demand by the
+// bar's app-grid button or by the Core (`--show`) when Overview1 enters stage 2. The
+// first spawn shows the grid; a later spawn while it runs lands on that instance,
+// where a bare one TOGGLES visibility and `--show` only shows. The dock button
+// calls the `toggle` action over D-Bus instead while a grid runs. `--prewarm` (the
+// Core when the overview opens, the dock button on hover) starts it hidden and
+// ready: window, first page and one frame nobody sees (see prewarm). After its
+// idle timeout closed (5 minutes, 60 s in low memory mode or when it was never
+// shown, never with shell.keepGridLoaded; lifecycle.js) the process exits, and
+// the next open starts a new one. A cold start reads the app list from a cache
+// (cache-io.js) and scans after its first frame.
 // The overview coordinates through org.theshell.Overview1: showing the grid asks the
 // Core for the APP_GRID stage (blurred backdrop and the workspace row behind us),
 // hiding returns to HIDDEN; a StateChanged from elsewhere (double-Super) shows/hides
@@ -29,13 +37,18 @@
 //
 // Run inside the Core's session:  ./run-grid.sh   (or spawn org.theshell.Grid twice)
 
+import { mark, onTraceSignal, shotWidget, tracing } from './trace.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../the-theme/theme.js';
+import { resolveConfigPath } from '../the-theme/config-path.js';
+import { readSearchField, searchFieldCss } from '../the-theme/search-field.js';
+import { GRID_CSS, SORT_BAR_TOP } from './style.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
+
 import GObject from 'gi://GObject';
 import system from 'system';
 
@@ -44,9 +57,18 @@ import Graphene from 'gi://Graphene';
 // the cairo module is in.
 import 'cairo';
 
-import { discoverApps } from '../the-launcher/apps.js';
+import { discoverApps, launchingFrom, reportLaunchScreens } from '../the-launcher/apps.js';
+import { rankApps } from '../the-launcher/app-search.js';
+import {
+    canIdleExit, gridIdleExitMs, keepGridLoaded, resolveInvocation,
+} from './lifecycle.js';
+import { lowMemoryMode } from '../the-theme/idle-exit.js';
+import { sameEntries } from './app-cache.js';
+import { appOf, currentFingerprint, entryOf, readCache, writeCache } from './cache-io.js';
+import * as IconCache from './icon-cache.js';
 import { cellSize, gridShape, SPACING } from './shape.js';
 
+mark('modules-loaded');
 const LayerShell = await import('gi://Gtk4LayerShell')
     .then((m) => m.default)
     .catch(() => null);
@@ -110,6 +132,7 @@ const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(`
 const OverviewProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node><interface name="org.theshell.Overview1">
   <method name="SetState"><arg type="u" direction="in"/><arg type="b" direction="in"/></method>
+  <property name="State" type="u" access="read"/>
   <signal name="StateChanged"><arg type="u"/><arg type="d"/></signal>
 </interface></node>`);
 
@@ -130,18 +153,48 @@ const folderMini = () => Math.round(ICON * 0.41); // 2x2 folder preview icons, i
 // stand in, with no cards known.
 const SCALARS = [
     'searchX', 'searchY', 'searchH', 'searchW', 'rowY', 'rowH', 'bodyY',
-    'left', 'right', 'bottom', 'width', 'height', 'animMs',
+    'left', 'right', 'bottom', 'width', 'height', 'animMs', 'dark',
 ];
+// `dark` is the overview's mode as the Core draws it (1 dark, 0 light), so the
+// search field here matches the window picker's. An older Core sends none and
+// the field stays dark, as that Core draws it.
 let grid = {
     searchX: -1, searchY: 56, searchH: 36, searchW: 360, rowY: 110, rowH: 160, bodyY: 300,
-    left: 0, right: 0, bottom: 0, width: 1920, height: 1080, animMs: 250, cards: null,
+    left: 0, right: 0, bottom: 0, width: 1920, height: 1080, animMs: 250, dark: 1, cards: null,
 };
 let applyLayout = () => {}; // set once the widgets exist
+let applySearchMode = () => {}; // set once the search field's style exists
 // What the sort bar and the page dots take, for the page area left between them.
 const SORT_BAR_H = 32;
 const DOTS_H = 12;
 
 const okInt = (v) => Number.isInteger(v) && v >= 0 && v < 100000;
+
+// Take a GridLayout answer (its a{si}) as the layout.
+function takeLayout(m) {
+    const next = { ...grid };
+    for (const k of SCALARS) {
+        if (okInt(m[k])) next[k] = m[k];
+    }
+    // The row's cards. An answer without them (an older Core) keeps
+    // `null`: drops then launch as they would anywhere else.
+    // One malformed card drops them all: a half-known row would switch
+    // and launch on some workspaces and silently not on the rest.
+    next.cards = null;
+    if (okInt(m.cards) && m.cards <= 64) {
+        const cards = [];
+        for (let i = 0; i < m.cards; i++) {
+            const c = { x: m[`cardX${i}`], y: m[`cardY${i}`], w: m[`cardW${i}`], h: m[`cardH${i}`] };
+            if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) {
+                cards.length = 0;
+                break;
+            }
+            cards.push(c);
+        }
+        if (cards.length === m.cards) next.cards = cards;
+    }
+    grid = next;
+}
 
 function fetchLayout() {
     Gio.DBus.session.call(
@@ -156,35 +209,31 @@ function fetchLayout() {
         null,
         (conn, res) => {
             try {
-                const [m] = conn.call_finish(res).deepUnpack();
-                const next = { ...grid };
-                for (const k of SCALARS) {
-                    if (okInt(m[k])) next[k] = m[k];
-                }
-                // The row's cards. An answer without them (an older Core) keeps
-                // `null`: drops then launch as they would anywhere else.
-                // One malformed card drops them all: a half-known row would switch
-                // and launch on some workspaces and silently not on the rest.
-                next.cards = null;
-                if (okInt(m.cards) && m.cards <= 64) {
-                    const cards = [];
-                    for (let i = 0; i < m.cards; i++) {
-                        const c = { x: m[`cardX${i}`], y: m[`cardY${i}`], w: m[`cardW${i}`], h: m[`cardH${i}`] };
-                        if (![c.x, c.y, c.w, c.h].every(Number.isInteger)) {
-                            cards.length = 0;
-                            break;
-                        }
-                        cards.push(c);
-                    }
-                    if (cards.length === m.cards) next.cards = cards;
-                }
-                grid = next;
+                takeLayout(conn.call_finish(res).deepUnpack()[0]);
+                applySearchMode();
                 applyLayout();
             } catch (e) {
                 // Older Core or bus trouble: keep the last layout.
             }
         }
     );
+}
+
+// The first build waits for the layout (one round trip to the Core, a
+// millisecond or two): built with the defaults, the pages would be cut again
+// for the real screen right after the first frame, and the icons would jump.
+// True when the answer came.
+const LAYOUT_WAIT_MS = 250;
+function fetchLayoutNow() {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core', '/org/theshell/Overview', 'org.theshell.Overview1', 'GridLayout',
+            null, new GLib.VariantType('(a{si})'), Gio.DBusCallFlags.NONE, LAYOUT_WAIT_MS, null);
+        takeLayout(r.deepUnpack()[0]);
+        return true;
+    } catch (e) {
+        return false; // Older Core or bus trouble: the defaults, fixed by the next answer.
+    }
 }
 
 // The workspace whose card in the Core's row is under (x, y) in our window: its
@@ -194,22 +243,72 @@ function cardAt(x, y) {
     return grid.cards.findIndex((c) => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h);
 }
 
-const app = new Gtk.Application({ application_id: 'org.theshell.Grid' });
+// The Core opens an app on the grid's screen, not the pointer's (see apps.js).
+reportLaunchScreens();
+const app = new Gtk.Application({
+    application_id: 'org.theshell.Grid',
+    flags: Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+});
+app.add_main_option(
+    'show',
+    0,
+    GLib.OptionFlags.NONE,
+    GLib.OptionArg.NONE,
+    'Show the app grid if Overview1 is in the app grid stage',
+    null
+);
+app.add_main_option(
+    'prewarm',
+    0,
+    GLib.OptionFlags.NONE,
+    GLib.OptionArg.NONE,
+    'Get ready to show the app grid soon, without showing it',
+    null
+);
 
+let initialized = false;
 let win = null;
 let visible = false;
-let layout = loadLayout();
+let layout = null;
 let apps = []; // discovery result
 let byId = new Map();
 let appsFresh = 0; // monotonic µs of the last discovery (cache window below)
 let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0; // the current workspace, followed through ActiveChanged
+let overviewState = null; // last observed Overview1 stage
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
-let resetSearch = () => {}; // empties the search field and its results (set in activate)
-let gridBuilt = false; // pages exist (prewarm or a previous open) — show() resets, not rebuilds
+let resetSearch = () => {}; // empties the search field and its results (set in ensureWindow)
+let gridBuilt = false; // pages exist from a previous open; show() resets instead of rebuilding
 let weSetOverview = false;
+let pendingLaunches = 0;
+let shownOnce = false; // the grid was on screen at least once
+let layoutFresh = false; // the layout was just fetched for the first build
+let warmPaintPending = false; // the pre-warm frame is mapped (see prewarm)
+let warmPainted = false; // the pre-warm frame was painted
+
+// Read the live Overview1.State property directly because State sets
+// EmitsChangedSignal=false and a cached proxy value can lag a remote --show.
+function readOverviewState() {
+    try {
+        const r = Gio.DBus.session.call_sync(
+            'org.theshell.Core',
+            '/org/theshell/Overview',
+            'org.freedesktop.DBus.Properties',
+            'Get',
+            new GLib.Variant('(ss)', ['org.theshell.Overview1', 'State']),
+            new GLib.VariantType('(v)'),
+            Gio.DBusCallFlags.NONE,
+            250,
+            null
+        );
+        const v = r.deep_unpack()[0].deep_unpack();
+        return Number.isInteger(v) ? v : null;
+    } catch (e) {
+        return null;
+    }
+}
 
 // `echo` = also drive the Core's Overview1 stage (false when we're FOLLOWING a
 // StateChanged that already happened — echoing it back would loop).
@@ -217,9 +316,84 @@ let weSetOverview = false;
 // callers keep it OFF the show path when a cached list exists — a stale cache
 // refreshes in an idle after the grid is already on screen.
 function refreshApps() {
+    mark('discover-start');
     apps = discoverApps();
     byId = new Map(apps.map((a) => [a.id, a]));
     appsFresh = GLib.get_monotonic_time();
+    mark('discover-end');
+}
+
+// The app list for a first frame: the cache when it matches the app folders
+// (one stat per folder), else a scan. Either way the list is checked and the
+// cache written after the first frame (rescan).
+function loadApps() {
+    const fingerprint = currentFingerprint();
+    const cached = readCache(fingerprint);
+    if (cached) {
+        apps = cached.map(appOf);
+        byId = new Map(apps.map((a) => [a.id, a]));
+        appsFresh = GLib.get_monotonic_time();
+        mark('apps-from-cache');
+        afterFirstPaint(() => rescan(cached));
+    } else {
+        refreshApps();
+        afterFirstPaint(() => writeCache(apps.map(entryOf), fingerprint));
+    }
+}
+
+// Scan again; rebuild the pages and rewrite the cache only when the list
+// changed (an entry edited in place leaves the folder stamps alone). `known`
+// is the list as cached, when the current one came from the cache.
+function rescan(known = null) {
+    const fingerprint = currentFingerprint();
+    const before = known ?? apps.map(entryOf);
+    refreshApps();
+    const after = apps.map(entryOf);
+    const changed = !sameEntries(before, after);
+    if (changed || known === null) writeCache(after, fingerprint);
+    if (changed && gridBuilt) rebuild();
+}
+
+// Run `fn` from an idle after the window's next frame is painted. Work that
+// the first frame does not need waits for this.
+function afterFirstPaint(fn) {
+    const hook = () => {
+        const clock = win?.get_frame_clock();
+        if (!clock) return false;
+        const id = clock.connect('after-paint', () => {
+            clock.disconnect(id);
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                fn();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        return true;
+    };
+    if (win && hook()) return;
+    // Not realized yet: after the map, which comes with the first present.
+    if (!win) {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            fn();
+            return GLib.SOURCE_REMOVE;
+        });
+        return;
+    }
+    const mapId = win.connect('map', () => {
+        win.disconnect(mapId);
+        if (!hook()) fn();
+    });
+}
+
+// The app list for an open: loaded on the first, checked again after the first
+// frame when it is older than half a minute.
+function prepareApps() {
+    if (appsFresh === 0) {
+        loadApps();
+    } else if (GLib.get_monotonic_time() - appsFresh > 30e6) {
+        // Show the list we have at once; new installs appear a beat later
+        // instead of freezing the click.
+        afterFirstPaint(() => rescan());
+    }
 }
 
 // After a hide the window stays mapped while the Core fades it out: the stage
@@ -234,44 +408,90 @@ function cancelUnmap() {
     }
 }
 
+// Release GTK, icon, and Mesa GL memory once the app grid stays closed and
+// unmapped for its idle timeout. Quick reopens within the window stay instant.
+// `lowMemory` follows config.json `shell.lowMemory` through the theme watch.
+let idleExitTimer = 0;
+let lowMemory = false;
+let keepLoaded = false;
+function setShellConfig(shell) {
+    const low = lowMemoryMode(shell);
+    const keep = keepGridLoaded(shell);
+    if (low === lowMemory && keep === keepLoaded) return;
+    lowMemory = low;
+    keepLoaded = keep;
+    // An armed timer starts again with the new timeout. Turning "keep
+    // loaded" off arms one when nothing else would.
+    if (idleExitTimer || !keep) scheduleIdleExit();
+}
+const idleState = () => ({
+    visible,
+    unmapPending: unmapTimer !== 0 || warmPaintPending,
+    pendingLaunches,
+    overviewOpen: overviewState === 1 || overviewState === 2,
+});
+function cancelIdleExit() {
+    if (idleExitTimer) {
+        GLib.source_remove(idleExitTimer);
+        idleExitTimer = 0;
+    }
+}
+function scheduleIdleExit() {
+    cancelIdleExit();
+    if (!canIdleExit(idleState())) return;
+    // A grid that was never on screen (a pre-warm nobody used, a --show that
+    // came after stage 2 ended) has the short timeout.
+    const ms = gridIdleExitMs({ keepLoaded, lowMemory, shown: shownOnce });
+    if (ms === null) return;
+    idleExitTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        idleExitTimer = 0;
+        if (!canIdleExit(idleState())) {
+            return GLib.SOURCE_REMOVE;
+        }
+        // Stage 2 may have begun while the timer ran, its StateChanged still in
+        // flight. Quitting now would leave the Core showing an app grid nobody
+        // draws, so ask the Core directly and stay to show it.
+        if (readOverviewState() === 2) {
+            show(false);
+            weSetOverview = true;
+            return GLib.SOURCE_REMOVE;
+        }
+        try {
+            Gio.DBus.session.flush_sync(null);
+        } catch (e) { /* best-effort */ }
+        app.quit();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
 function show(echo = true) {
+    ensureWindow();
     if (!win) return;
+    cancelIdleExit();
     // Every open starts unfiltered, also one that comes back within the unmap
     // delay while the window is still mapped with the last query.
     resetSearch();
-    fetchLayout();
-    if (appsFresh === 0) {
-        refreshApps(); // first open: nothing to show without it (even a legit empty
-        // result counts as done — zero-app sessions must not rescan every open)
-    } else if (GLib.get_monotonic_time() - appsFresh > 30e6) {
-        // Show the cached list INSTANTLY; refresh + re-render right after first paint
-        // (new installs appear a beat later instead of freezing the click).
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            if (visible) {
-                refreshApps();
-                rebuild();
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-    }
-    // The pre-warm (and every earlier open) already built the pages: hundreds of
-    // icon cells. Rebuilding them on every open threw that work away and held the
-    // click for seconds with the overview sitting blank behind (report: "took
-    // really long, hung the system a second"). Reset the VIEW (folder closed,
-    // first page) and keep the cells. `gridBuilt`, not the
-    // page list: that lives inside activate's scope, and reaching for it from here
-    // threw at open time and no grid appeared at all (report).
+    // The first build fetched it already.
+    if (!layoutFresh) fetchLayout();
+    layoutFresh = false;
+    prepareApps();
+    // Keep previously built pages across reopens within the idle window.
+    // Close any open folder and return to page 0 instead of rebuilding cells.
     if (gridBuilt) {
         resetView();
     } else {
         rebuild();
     }
     visible = true;
+    shownOnce = true;
+    afterFirstPaint(checkIcons);
     cancelUnmap();
     // Opaque and in place: the Core fades and slides us in with its stage motion.
     win.set_opacity(1);
     win.set_visible(true);
+    mark('present');
     win.present();
+    tracePaints();
     if (echo) {
         // Ask the Core for the APP_GRID stage (backdrop and workspace row behind us).
         // Fire-and-forget; an older Core rejects state 2 and the grid still works.
@@ -279,15 +499,83 @@ function show(echo = true) {
         overview?.SetStateRemote(2, true, () => {});
     }
 }
+// Get ready for an open that is likely soon (the overview opened, the pointer
+// is on the dock's app grid button): build the window and its first page, and
+// paint one frame. The Core neither draws a grid surface nor gives it input
+// outside the app grid stage (grid_put_away), so that frame is never seen; it
+// sets up the GL renderer, the shaders, the fonts and the icon textures, which
+// is most of a cold open. The window then unmaps and the grid waits for its
+// idle exit.
+function prewarm() {
+    ensureWindow();
+    if (!win) return;
+    if (appsFresh === 0) prepareApps();
+    if (!gridBuilt) rebuild();
+    if (!shownOnce && !warmPainted && !visible && !warmPaintPending) {
+        warmPaintPending = true;
+        mark('warm-paint');
+        win.set_visible(true);
+        afterFirstPaint(checkIcons);
+        afterFirstPaint(() => {
+            warmPaintPending = false;
+            warmPainted = true;
+            // A show() during the frame keeps the window mapped.
+            if (!visible) win.set_visible(false);
+            mark('warm-done');
+            scheduleIdleExit();
+        });
+    }
+    scheduleIdleExit();
+}
+
+// With THESHELL_GRID_TRACE: a mark for each frame painted in the next two
+// seconds, to see when the first frame and the last one of an open land.
+let tracePaintSub = 0;
+let traceOpens = 0;
+function tracePaints(noShots = false) {
+    if (!tracing || tracePaintSub) return;
+    const clock = win.get_frame_clock();
+    if (!clock) {
+        const id = win.connect('map', () => {
+            win.disconnect(id);
+            tracePaints();
+        });
+        return;
+    }
+    let n = 0;
+    const open = ++traceOpens;
+    tracePaintSub = clock.connect('after-paint', () => {
+        mark(`paint-${++n}`);
+        if (n !== 1 || noShots) return;
+        // Before any idle work queued for after the first frame.
+        GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
+            shotWidget(Gtk, win.get_child(), `open${open}-first`);
+            return GLib.SOURCE_REMOVE;
+        });
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            if (visible) shotWidget(Gtk, win.get_child(), `open${open}-later`);
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+        clock.disconnect(tracePaintSub);
+        tracePaintSub = 0;
+        return GLib.SOURCE_REMOVE;
+    });
+}
 function hide(echo = true) {
     if (!win) return;
     visible = false;
     resetSearch();
     // The Core fades us out; unmap once that is over, unless a show() came first.
     cancelUnmap();
+    cancelIdleExit();
     unmapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, grid.animMs + UNMAP_SLACK_MS, () => {
         unmapTimer = 0;
-        if (!visible) win.set_visible(false);
+        if (!visible) {
+            win.set_visible(false);
+            scheduleIdleExit();
+        }
         return GLib.SOURCE_REMOVE;
     });
     if (echo && weSetOverview) {
@@ -311,15 +599,23 @@ function launchOnWorkspace(i, launch) {
         launch();
         return;
     }
+    pendingLaunches += 1;
     let done = false;
     let timer = 0;
     let sub = 0;
     const finish = () => {
         if (done) return;
         done = true;
+        pendingLaunches = Math.max(0, pendingLaunches - 1);
         if (sub) ws.disconnectSignal(sub);
         if (timer) GLib.source_remove(timer);
-        launch();
+        try {
+            launch();
+        } finally {
+            if (!idleExitTimer && canIdleExit(idleState())) {
+                scheduleIdleExit();
+            }
+        }
     };
     sub = ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
         if (id === i) finish();
@@ -334,14 +630,39 @@ function launchOnWorkspace(i, launch) {
 
 // ---- UI building ----------------------------------------------------------------------
 
+// The screen scale the icons are cached for (icon-cache.js iconScale).
+let iconScale = 1;
+// Icons on built cells that the icon cache has not checked yet in this process.
+let iconsToCheck = [];
+const iconsChecked = new Set();
+
 function appIcon(a, size) {
-    // Icon-less entries (AppImages carry no icon without unpacking) share one
-    // generic-executable placeholder.
-    const img = a.icon
-        ? Gtk.Image.new_from_gicon(a.icon)
-        : Gtk.Image.new_from_icon_name('application-x-executable');
+    // The pre-scaled copy from the icon cache when there is one (always at
+    // the page icon size; a folder's small preview shows it downscaled), else
+    // the theme's icon. Icon-less entries (AppImages carry no icon without
+    // unpacking) share one generic-executable placeholder.
+    const texture = a.icon ? IconCache.cachedTexture(a.icon, ICON, iconScale) : null;
+    let img;
+    if (texture) img = Gtk.Image.new_from_paintable(texture);
+    else if (a.icon) img = Gtk.Image.new_from_gicon(a.icon);
+    else img = Gtk.Image.new_from_icon_name('application-x-executable');
     img.set_pixel_size(size);
+    if (a.icon) {
+        const key = a.icon.to_string();
+        if (key && !iconsChecked.has(key)) {
+            iconsChecked.add(key);
+            iconsToCheck.push(a.icon);
+        }
+    }
     return img;
+}
+
+// Hand the icons of newly built cells to the icon cache, after the frame
+// that shows them. A new page size starts the checks over.
+function checkIcons() {
+    if (!iconsToCheck.length || !win?.get_realized()) return;
+    IconCache.refresh(iconsToCheck, ICON, iconScale, win.get_renderer());
+    iconsToCheck = [];
 }
 
 // The grid's display entries for the CURRENT sort: folder tokens first (creation
@@ -398,17 +719,15 @@ function makeFolder(seedIds, name = null) {
     saveLayout(layout);
 }
 
-app.connect('activate', () => {
-    // Later spawns of the unique app land here on the RESIDENT instance: toggle.
-    if (win) {
-        toggle();
-        return;
-    }
+function ensureInitialized() {
+    if (initialized) return false;
+    initialized = true;
     app.hold();
 
     ws = WorkspacesProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Workspaces');
     overview = OverviewProxy(Gio.DBus.session, 'org.theshell.Core', '/org/theshell/Overview');
     activeWs = ws.ActiveWorkspace ?? 0;
+    overviewState = Number.isInteger(overview.State) ? overview.State : null;
     // The cards are drawn smaller for the workspaces that are not current, and
     // the row changes with the count: ask for the layout again.
     ws.connectSignal('ActiveChanged', (_p, _s, [id]) => {
@@ -434,8 +753,15 @@ app.connect('activate', () => {
     );
     // Double-Super (TTY sessions) / other clients drive the stage remotely: FOLLOW
     // every transition without echoing it back (the stage is already where it
-    // should be — an echo would ping-pong).
+    // should be; an echo would ping-pong).
     overview.connectSignal('StateChanged', (_p, _s, [state]) => {
+        overviewState = state;
+        // An open overview may lead to the app grid: no idle exit meanwhile,
+        // and a fresh countdown once it closes.
+        if (!visible) {
+            if (state === 0) scheduleIdleExit();
+            else cancelIdleExit();
+        }
         if (state === 2 && !visible) {
             show(false);
             weSetOverview = true; // OUR Esc/hide must still return the stage to HIDDEN
@@ -447,6 +773,19 @@ app.connect('activate', () => {
             hide(false);
         }
     });
+    return true;
+}
+
+// Build the layer-shell window, CSS, theme watch, and widget tree lazily on
+// first show, so a --show that arrives after stage 2 ended never allocates a
+// GL context, icon theme caches, or widgets.
+function ensureWindow() {
+    if (win) return;
+    mark('window-start');
+    if (!layout) layout = loadLayout();
+    layoutFresh = fetchLayoutNow();
+    iconScale = IconCache.iconScale();
+    mark('layout-fetched');
 
     win = new Gtk.ApplicationWindow({ application: app, title: 'Applications' });
     if (LayerShell && LayerShell.is_supported()) {
@@ -466,46 +805,26 @@ app.connect('activate', () => {
     }
 
     const css = new Gtk.CssProvider();
-    css.load_from_string(`
-        /* The shared backdrop color at the configured transparency (the-theme). */
-        /* See-through: the Core draws the blurred, dimmed backdrop and the
-           workspace row behind the window. A theme can tint the icon area
-           below the row through .theshell-grid. */
-        window.theshell-grid-window { background: transparent; }
-        .grid-cell { border-radius: 16px; padding: 12px; }
-        /* The row outlines only the card under a dragged app, in its CSS color,
-           not itself: no stock drop-target highlight around the whole band. */
-        .row-zone { color: rgba(64, 217, 115, 0.95); }
-        .row-zone:drop(active) { box-shadow: none; outline: none; border: none; background: none; }
-        .grid-cell:hover { background: rgba(255, 255, 255, 0.08); }
-        .grid-cell.drop-hover { background: rgba(80, 110, 255, 0.25); }
-        .page-dot { min-width: 10px; min-height: 10px; border-radius: 6px; padding: 0;
-                    background: rgba(255, 255, 255, 0.25); }
-        .page-dot.current { background: rgba(255, 255, 255, 0.85); }
-        .grid-label { color: #e4e4e8; font-size: 12px; }
-        entry.grid-search { background: rgba(255, 255, 255, 0.10); border: none;
-                            border-radius: 999px; min-height: 32px; color: #e6e8ee;
-                            padding: 2px 14px; box-shadow: none; }
-        entry.grid-search image { color: #aab0bb; }
-        entry.grid-search placeholder { color: #9aa0ab; }
-        /* The grid floats over a dark overlay, so its chrome must read dark too, not
-           stock light theme buttons. Translucent pills, accent for the active sort. */
-        .sort-bar button { min-height: 24px; padding: 2px 16px; border-radius: 999px;
-                           border: none; box-shadow: none; background: rgba(255, 255, 255, 0.08);
-                           color: #e6e8ee; }
-        .sort-bar button:hover { background: rgba(255, 255, 255, 0.16); }
-        .sort-bar button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }
-        .theshell-grid .folder-head button { border: none; box-shadow: none;
-                           border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: #e6e8ee; }
-        .theshell-grid .folder-head button:hover { background: rgba(255, 255, 255, 0.16); }
-        .theshell-grid .folder-head label { color: #e6e8ee; }
-    `);
+    css.load_from_string(GRID_CSS);
+    // The search field in the overview's mode, as the Core reports it in each
+    // layout answer. Reloaded only when the mode changes.
+    const searchCss = new Gtk.CssProvider();
+    let searchDark = grid.dark !== 0;
+    searchCss.load_from_string(searchFieldCss(readSearchField(GLib, searchDark), 'grid-search'));
+    applySearchMode = () => {
+        const dark = grid.dark !== 0;
+        if (dark === searchDark) return;
+        searchDark = dark;
+        searchCss.load_from_string(searchFieldCss(readSearchField(GLib, dark), 'grid-search'));
+    };
     const display = Gdk.Display.get_default();
     if (display) {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
+        Gtk.StyleContext.add_provider_for_display(display, searchCss, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+        _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true, onShell: setShellConfig });
     }
     win.add_css_class('theshell-grid-window');
+    mark('css-theme-done');
 
     // The grid surface fills the whole output (exclusive_zone -1); the Core draws
     // the bars over it and gives them their clicks. Everything is placed from Overview1.GridLayout (applyLayout below) so the
@@ -631,7 +950,7 @@ app.connect('activate', () => {
         if (i === -1) return false;
         const launch = () => {
             try {
-                a.launch();
+                launchingFrom(win, () => a.launch());
             } catch (e) {
                 logError(e, `the-grid: failed to launch ${a.name}`);
             }
@@ -680,6 +999,8 @@ app.connect('activate', () => {
             w.set_margin_start(side);
             w.set_margin_end(side);
         }
+        // The sort bar keeps clear of the sheet's top edge.
+        sortBar.set_margin_top(SORT_BAR_TOP);
         stack.set_margin_top(18);
         dots.set_margin_top(18);
         dots.set_margin_bottom(24 + grid.bottom);
@@ -687,13 +1008,14 @@ app.connect('activate', () => {
         // margins, the height under the sort bar and above the dots.
         const room = gridShape(
             grid.width - 2 * side,
-            grid.height - grid.bodyY - SORT_BAR_H - 18 - 18 - DOTS_H - 24 - grid.bottom
+            grid.height - grid.bodyY - SORT_BAR_TOP - SORT_BAR_H - 18 - 18 - DOTS_H - 24 - grid.bottom
         );
         if (room.cols !== COLS || room.rows !== ROWS || room.icon !== ICON) {
             COLS = room.cols;
             ROWS = room.rows;
             PER_PAGE = COLS * ROWS;
             ICON = room.icon;
+            iconsChecked.clear();
             if (gridBuilt) rebuild();
         }
     };
@@ -711,6 +1033,7 @@ app.connect('activate', () => {
         if (build) {
             pageBuilders.delete(name);
             build();
+            if (gridBuilt) afterFirstPaint(checkIcons);
         }
         stack.set_visible_child_name(name);
     };
@@ -735,8 +1058,10 @@ app.connect('activate', () => {
     });
     stack.add_named(searchGrid, 'search');
     let searchMatches = [];
+    let searched = '';
     const applySearch = () => {
-        const q = search.get_text().trim().toLowerCase();
+        const q = search.get_text().trim();
+        searched = q;
         const searching = q.length > 0;
         sortBar.set_visible(!searching);
         dots.set_visible(!searching);
@@ -744,13 +1069,14 @@ app.connect('activate', () => {
             searchGrid.remove(c);
         }
         if (!searching) {
+            searchMatches = []; // Enter in an empty field starts nothing
             if (pageNames.length) showPage(pageNames[0]);
             syncDots();
             return;
         }
-        searchMatches = apps
-            .filter((a) => (a.name || '').toLowerCase().includes(q))
-            .slice(0, PER_PAGE);
+        // Names, GenericName, Keywords, the program, Categories and Comment,
+        // best first (the-launcher/app-search.js, the overview's rules too).
+        searchMatches = rankApps(apps, q, { limit: PER_PAGE });
         searchMatches.forEach((a, i) => {
             const cell = makeCell(a.id, false);
             if (cell) searchGrid.attach(cell, i % COLS, Math.floor(i / COLS), 1, 1);
@@ -758,6 +1084,12 @@ app.connect('activate', () => {
         stack.set_visible_child_name('search');
     };
     search.connect('search-changed', applySearch);
+    // The accent ring, as the Core draws it around a field with a query. On
+    // every edit, not after search-changed's delay, so it shows with the text.
+    search.connect('changed', () => {
+        if (search.get_text()) search.add_css_class('has-query');
+        else search.remove_css_class('has-query');
+    });
     resetSearch = () => {
         // search-changed comes after a delay; drop the results now so Enter
         // cannot launch one from before.
@@ -766,10 +1098,12 @@ app.connect('activate', () => {
         applySearch();
     };
     search.connect('activate', () => {
+        // search-changed comes after a delay. Enter runs what the field says now.
+        if (search.get_text().trim() !== searched) applySearch();
         const a = searchMatches[0];
         if (!a || !visible) return;
         try {
-            a.launch();
+            launchingFrom(win, () => a.launch());
             hide();
         } catch (e) {
             logError(e, `the-grid: failed to launch ${a.name}`);
@@ -780,6 +1114,12 @@ app.connect('activate', () => {
     // A fresh open starts unfiltered.
     win.connect('notify::visible', () => {
         if (!win.get_visible()) search.set_text('');
+    });
+
+    onTraceSignal(() => {
+        mark('flip');
+        flipPage(1);
+        tracePaints(true);
     });
 
     const scroll = new Gtk.EventControllerScroll({
@@ -845,7 +1185,7 @@ app.connect('activate', () => {
                 return;
             }
             try {
-                a.launch();
+                launchingFrom(win, () => a.launch());
                 hide();
             } catch (e) {
                 logError(e, `the-grid: failed to launch ${a.name}`);
@@ -1077,6 +1417,7 @@ app.connect('activate', () => {
             dots.append(dot);
         }
         showPage(pageNames[0]);
+        mark('rebuild-done');
         gridBuilt = true;
         stack.set_visible(true);
         dots.set_visible(true);
@@ -1129,18 +1470,81 @@ app.connect('activate', () => {
         hide();
         return true;
     });
+    mark('widgets-built');
+}
 
-    // First activation of the resident instance: show unless pre-warming.
-    if (!ARGV.includes('--start-hidden')) {
-        show();
-    } else {
-        // Pre-warm: pay the app discovery + first render NOW, while hidden, so the
-        // first real open is instant instead of blocking the click on a cold
-        // discoverApps() (~400-700ms). show() then finds the cache warm.
-        refreshApps();
-        rebuild();
-        fetchLayout();
+function handleInvocation({ showFlag = false, prewarmFlag = false } = {}) {
+    mark('invocation');
+    const firstRun = ensureInitialized();
+    const state = (showFlag || prewarmFlag) && !visible ? readOverviewState() : overviewState;
+    if (state !== null) overviewState = state;
+    const action = resolveInvocation({
+        showFlag,
+        prewarmFlag,
+        firstRun,
+        visible,
+        overviewState: state,
+    });
+    if (action === 'show') {
+        show(true);
+    } else if (action === 'show-follow') {
+        show(false);
+        weSetOverview = true;
+    } else if (action === 'toggle') {
+        toggle();
+    } else if (action === 'idle-cancel') {
+        scheduleIdleExit();
+    } else if (action === 'prewarm') {
+        // Low memory mode keeps the grid out of memory until it is opened. A
+        // grid that runs anyway (it was opened lately) just waits.
+        if (!win && lowMemoryNow()) {
+            if (firstRun) {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    if (!win) app.quit(); // nobody opened it meanwhile
+                    return GLib.SOURCE_REMOVE;
+                });
+            } else {
+                scheduleIdleExit();
+            }
+            return;
+        }
+        prewarm();
     }
+}
+
+// `shell.lowMemory` read now, for a grid that has not loaded its theme (and
+// with it the config watch) yet.
+function lowMemoryNow() {
+    try {
+        const path = resolveConfigPath();
+        if (!path) return false;
+        const [, bytes] = GLib.file_get_contents(path);
+        return lowMemoryMode(JSON.parse(new TextDecoder().decode(bytes)).shell);
+    } catch (e) {
+        return false;
+    }
+}
+
+// The dock's button calls these over D-Bus (org.gtk.Actions) when the grid
+// runs, instead of starting a process that only hands its arguments over:
+// `toggle` is a click, `prewarm` the pointer coming onto the button.
+for (const [name, opts] of [['toggle', {}], ['prewarm', { prewarmFlag: true }]]) {
+    const action = new Gio.SimpleAction({ name });
+    action.connect('activate', () => handleInvocation(opts));
+    app.add_action(action);
+}
+
+app.connect('startup', () => mark('gtk-startup'));
+app.connect('activate', () => handleInvocation());
+app.connect('command-line', (_app, cmdline) => {
+    const opts = cmdline.get_options_dict();
+    handleInvocation({ showFlag: opts.contains('show'), prewarmFlag: opts.contains('prewarm') });
+    // Release the remote that sent this now. Without it the remote waits for
+    // the object to be collected, about 10 s at 48 MB RSS. done() is GLib 2.80+.
+    cmdline.done?.();
+    return 0;
 });
 
-app.run([system.programInvocationName]);
+// runAsync, not run: this module has top-level awaits, and under a blocking run()
+// no promise would ever settle. An AppImage starts after a check with promises.
+await app.runAsync([system.programInvocationName, ...ARGV]);

@@ -11,17 +11,21 @@ set -euo pipefail
 # and send the app grid to the host instead of the Core.
 export WAYLAND_DISPLAY="${CORE_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
-# The same defaults, and the same markers for apps.js, as session/lib/run-gjs.sh.
+# The marker tells apps.js that this value is ours, so apps do not inherit it.
 if [ -z "${GSK_RENDERER:-}" ]; then
     export GSK_RENDERER=gl
     export THESHELL_DEFAULT_GSK_RENDERER=gl
 fi
+# The dock starts the grid too, not only the-core, so set the same allocator
+# default here: DEFAULT_GJS_GLIBC_TUNABLES in the-core's state.rs, where a test
+# keeps the two equal. A value the caller set wins. The marker tells apps.js
+# the value is ours, so launched apps do not inherit it.
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
     export GLIBC_TUNABLES="glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2"
     export THESHELL_DEFAULT_GLIBC_TUNABLES=1
 fi
-# PREPEND the layer-shell lib (soname only — the dynamic linker resolves it from the
-# standard paths, which differ by distro), preserving any existing LD_PRELOAD.
+# Prepend the layer-shell soname so the dynamic linker resolves it from the
+# distro's standard paths while preserving any existing LD_PRELOAD.
 export LD_PRELOAD="libgtk4-layer-shell.so.0${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 exec gjs -m "$(dirname "$(readlink -f "$0")")/grid.js" "$@"

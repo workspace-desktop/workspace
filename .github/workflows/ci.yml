@@ -399,6 +399,10 @@ jobs:
           $AS_RUNNER node m0/the-theme/tests/search-field.test.js
           $AS_RUNNER node m0/the-theme/tests/tooltip.test.js
           $AS_RUNNER node m0/the-theme/tests/translucency.test.js
+          $AS_RUNNER node m0/the-grid/tests/lifecycle.test.js
+          $AS_RUNNER node m0/the-grid/tests/app-cache.test.js
+          $AS_RUNNER node m0/the-search/tests/actions.test.js
+          $AS_RUNNER node m0/the-settings/tests/labs.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -424,6 +428,21 @@ jobs:
           $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m m0/the-theme/tests/app-styles-io.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/search-field.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/style-switch.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/apps.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/app-search-gio.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-search/tests/session.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-grid/tests/cache-io.test.js
+          $AS_RUNNER env XDG_CACHE_HOME=/tmp/grid-icon-test dbus-run-session -- gjs -m m0/the-grid/tests/icon-cache.test.js
+          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-bar/tests/bluetooth.test.gjs'
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/network.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-grid/tests/shape.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
+          $AS_RUNNER dbus-run-session -- bash m0/the-notifications/tests/authz.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
+          $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/profile-apply.test.sh
+          $AS_RUNNER dbus-run-session -- bash m0/tools/workspace-ext/tests/cli.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -499,6 +518,10 @@ jobs:
           $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-shot.test.sh
+          $AS_RUNNER bash m0/session/tests/dev-app-pids.test.sh
+          $AS_RUNNER bash m0/session/tests/dev-supervisor-log.test.sh
+          $AS_RUNNER bash m0/the-launcher/tests/run-launcher.test.sh
+          $AS_RUNNER bash m0/the-grid/tests/run-grid.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
