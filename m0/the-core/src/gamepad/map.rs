@@ -614,7 +614,7 @@ pub struct Mapper {
     /// whole state.
     dropped: bool,
     /// When Menu went down. `None` when it is up or its press did not count.
-    menu: Option<u64>,
+    menu: Option<(u64, bool)>,
     pointer: Thumb,
     scroller: Thumb,
     /// px/s.
@@ -772,12 +772,12 @@ impl Mapper {
         // Menu acts when it comes up, because holding it switches modes.
         if self.mode_switch && now[menu] != self.was[menu] {
             if now[menu] {
-                self.menu = (!switched && !quiet).then_some(usec);
+                self.menu = (!switched).then_some((usec, !quiet));
             } else {
                 let held = self.menu.take();
                 match held {
-                    Some(at) if usec.saturating_sub(at) < MODE_HOLD_US => {
-                        if !quiet {
+                    Some((at, acts)) if usec.saturating_sub(at) < MODE_HOLD_US => {
+                        if acts && !quiet {
                             self.begin(Control::Menu, cfg, out);
                             self.end(Control::Menu, out);
                         }
@@ -856,7 +856,10 @@ impl Mapper {
         self.scroller = Thumb::default();
         self.glide = None;
         self.ticked = None;
-        self.menu = None;
+        // It can still be held to switch modes.
+        if let Some((_, acts)) = &mut self.menu {
+            *acts = false;
+        }
     }
 
     /// Where a thumb is, in mm from the middle of the pad, y down.

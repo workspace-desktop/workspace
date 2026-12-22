@@ -374,13 +374,12 @@ impl Table {
                 if let Some(action) = Action::custom(row) {
                     // A shortcut saved before these defaults existed keeps its key.
                     let newer = match table.keys.get(&key) {
-                        Some(Action::Builtin(Builtin::AgentWatch)) => {
-                            cfg.get("agentWatch").is_none()
-                        }
-                        Some(Action::Builtin(Builtin::MagicCursor | Builtin::ForceClose)) => true,
-                        _ => false,
+                        Some(Action::Builtin(Builtin::AgentWatch)) => Some("agentWatch"),
+                        Some(Action::Builtin(Builtin::MagicCursor)) => Some("magicCursor"),
+                        Some(Action::Builtin(Builtin::ForceClose)) => Some("forceClose"),
+                        _ => None,
                     };
-                    if newer {
+                    if newer.is_some_and(|name| cfg.get(name).is_none()) {
                         table.keys.remove(&key);
                     }
                     if let std::collections::hash_map::Entry::Vacant(slot) = table.keys.entry(key) {
@@ -935,6 +934,15 @@ mod tests {
             table.lookup(&chord, keysyms::KEY_A, keysyms::KEY_a, 38),
             Some(Action::Launch(_))
         ));
+        // One that the user has set comes first.
+        let user = serde_json::json!({"shortcuts": {
+            "magicCursor": "Super+Shift+A",
+            "custom": [{"key": "Super+Shift+A", "command": ["editor"]}]
+        }});
+        assert_eq!(
+            Table::parse(Some(&user)).lookup(&chord, keysyms::KEY_A, keysyms::KEY_a, 38),
+            Some(&Action::Builtin(Builtin::MagicCursor))
+        );
         assert_eq!(
             t.tap_action(false, false),
             Some(Action::Builtin(Builtin::Overview))

@@ -524,6 +524,29 @@ fn holding_menu_changes_modes_and_does_nothing_else() {
     assert_eq!(out, [Out::Button(BTN_LEFT, false)]);
     assert_eq!(pad.mapper.mode(), Mode::Mouse);
     assert!(!pad.mapper.moving());
+
+    // The controller changes modes while it is quiet as well, also when that
+    // began after Menu went down.
+    for before in [true, false] {
+        pad.key(0x13b, true);
+        pad.key(0x13b, false);
+        assert_eq!(pad.mapper.mode(), Mode::Full);
+        pad.quiet = before;
+        assert!(pad.key(0x13b, true).is_empty());
+        pad.mapper.let_go(&mut Vec::new());
+        pad.quiet = true;
+        pad.after(446);
+        assert!(pad.key(0x13b, false).is_empty());
+        assert_eq!(pad.mapper.mode(), Mode::Mouse);
+        pad.quiet = false;
+    }
+    // A press that began while it was quiet does nothing.
+    pad.key(0x13b, true);
+    pad.key(0x13b, false);
+    pad.quiet = true;
+    pad.key(0x13b, true);
+    pad.quiet = false;
+    assert!(pad.key(0x13b, false).is_empty());
 }
 
 #[test]

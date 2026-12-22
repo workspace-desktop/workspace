@@ -373,6 +373,9 @@ impl TheCore {
                 self.gesture.swipe = Some(sw);
             }
             Some(Route::Custom(ClientKind::Swipe)) => {
+                if crate::udev::display_frozen(self, event.time()) {
+                    return;
+                }
                 let (dx, dy) = unaccel.unwrap_or((event.delta_x(), event.delta_y()));
                 if let Some(acc) = self.gesture.custom.as_mut() {
                     acc.swipe(dx, dy);
@@ -444,7 +447,8 @@ impl TheCore {
 
     pub(crate) fn on_pinch_update<I: InputBackend>(&mut self, event: I::GesturePinchUpdateEvent) {
         if self.gesture.route == Some(Route::Custom(ClientKind::Pinch)) {
-            if self.owns_update::<I, _>(&event) {
+            if self.owns_update::<I, _>(&event) && !crate::udev::display_frozen(self, event.time())
+            {
                 if let Some(acc) = self.gesture.custom.as_mut() {
                     acc.pinch(event.scale(), event.rotation());
                 }

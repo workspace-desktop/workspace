@@ -452,11 +452,15 @@ impl TheCore {
                 && local.x < size.w as f64
                 && local.y < size.h as f64;
             let local = local.to_i32_floor();
-            let region =
-                with_pointer_constraint(surface, pointer, |c| c.and_then(|c| c.region().cloned()));
+            // Runs for every motion, so the regions are not copied.
             inside
-                && region_allows(region.as_ref(), local)
-                && region_allows(input_region(surface).as_ref(), local)
+                && with_pointer_constraint(surface, pointer, |c| {
+                    region_allows(c.as_ref().and_then(|c| c.region()), local)
+                })
+                && with_states(surface, |states| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    region_allows(attrs.current().input_region.as_ref(), local)
+                })
         });
         Gate {
             pointer_focus,

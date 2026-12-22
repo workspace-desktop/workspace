@@ -16,9 +16,9 @@
 //! So exactly one of them talks at any time and the Core writes nothing to the
 //! controller.
 //!
-//! **Games come first.** The Core closes the controller the moment any other
-//! app opens it (inotify on its nodes, so nothing polls) and takes it back when
-//! no app has it open. Steam takes a Steam Controller over through hidraw, and
+//! **Games come first.** The Core lets go of the controller the moment any other
+//! app opens it (inotify on its nodes, so nothing polls), closes it if that app
+//! stays, and takes it back when no app has it open. Steam takes a Steam Controller over through hidraw, and
 //! then the kernel removes the gamepad device itself. While a full screen or
 //! Steam window has the focus, events are followed but do nothing. The device
 //! is never grabbed.
@@ -445,8 +445,10 @@ impl TheCore {
                         *own -= 1;
                         continue;
                     }
-                    // Let go first, ask who it was afterwards.
-                    self.gamepad_close(i);
+                    // Let go first, ask who it was afterwards. Many apps only take a
+                    // look. Ours stays open until then: the kernel can report the
+                    // close of such an app and ours as one.
+                    self.gamepad_let_go(i);
                     let pad = &mut self.gamepads.pads[i];
                     pad.opens = pad.opens.saturating_add(1);
                     pad.change += 1;
@@ -460,6 +462,10 @@ impl TheCore {
                     let pad = &mut self.gamepads.pads[i];
                     if pad.own.1 > 0 {
                         pad.own.1 -= 1;
+                        if pad.opens > 0 {
+                            pad.change += 1;
+                            others = true;
+                        }
                         continue;
                     }
                     // The kernel reports two closes in a row as one, so a count
@@ -551,6 +557,10 @@ impl TheCore {
             return;
         }
         pad.own = (0, 0);
+        // Those we could name have left, whatever became of their close.
+        if names.is_empty() && !pad.by.is_empty() {
+            pad.opens = 0;
+        }
         let taken = !names.is_empty() || pad.opens > 0;
         pad.by = names;
         if taken {
@@ -561,6 +571,8 @@ impl TheCore {
             self.gamepad_close(i);
         } else if pad.source.is_none() {
             self.gamepad_open(i);
+        } else {
+            pad.status = Status::Ready;
         }
     }
 
@@ -732,10 +744,10 @@ impl TheCore {
         if events.is_empty() {
             return;
         }
-        let quiet = self.gamepad_quiet();
         let Some(i) = self.gamepads.pads.iter().position(|p| p.id == *id) else {
             return;
         };
+        let quiet = self.gamepads.pads[i].status != Status::Ready || self.gamepad_quiet();
         if quiet && !self.gamepads.pads[i].quiet {
             self.gamepad_let_go(i);
         }

@@ -648,10 +648,11 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
         .unwrap();
     w.pump();
     // Before anyone has looked who it was.
-    assert!(w.core().gamepads.pads[0].source.is_none());
     assert_eq!(w.app.keys, [(28, true), (28, false)]);
+    assert!(!w.types());
     let (events, data) = (&mut w.events, &mut w.data);
     wait(events, data, Status::Taken);
+    assert!(data.state.gamepads.pads[0].source.is_none());
     assert_eq!(data.state.gamepads.pads[0].by, ["sleep"]);
     assert!(data.state.shared.gamepads_json().contains("sleep"));
 
@@ -660,6 +661,30 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
     wait(events, data, Status::Ready);
     // What was sent meanwhile went to the pipe, not to a closed device.
     w.pump();
+    assert!(w.types());
+
+    // An app that only takes a look.
+    let source = w.core().gamepads.pads[0].source;
+    drop(File::open(&node).unwrap());
+    w.pump();
+    assert!(!w.types());
+    let (events, data) = (&mut w.events, &mut w.data);
+    wait(events, data, Status::Ready);
+    assert_eq!(data.state.gamepads.pads[0].source, source, "never closed");
+    assert!(w.types());
+
+    // Its close came together with ours, which hid it.
+    let mut game = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(File::open(&node).unwrap())
+        .spawn()
+        .unwrap();
+    let (events, data) = (&mut w.events, &mut w.data);
+    wait(events, data, Status::Taken);
+    data.state.gamepads.pads[0].own.1 = 1;
+    let _ = game.kill();
+    let _ = game.wait();
+    wait(events, data, Status::Ready);
     assert!(w.types());
 }
 
