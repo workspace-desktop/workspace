@@ -92,6 +92,12 @@ impl GammaSlot {
         slot
     }
 
+    /// The screen may still show the warm ramp of an earlier session.
+    fn from_ramp(size: u32, red: &[u16], blue: &[u16]) -> Self {
+        let warm = blue.last() < red.last();
+        Self::from_lut(GammaCaps::Legacy { size }, u64::from(warm))
+    }
+
     pub fn invalidate(&mut self) {
         let neutral = self.applied == Some(crate::nightlight::NEUTRAL_K);
         *self = Self {
@@ -293,12 +299,14 @@ pub fn probe(fd: &DrmDeviceFd, crtc: crtc::Handle, atomic: bool) -> GammaSlot {
             }
         }
     }
-    GammaSlot::new(match fd.get_crtc(crtc) {
-        Ok(info) if info.gamma_length() >= 2 => GammaCaps::Legacy {
-            size: info.gamma_length(),
-        },
-        _ => GammaCaps::None,
-    })
+    let size = fd.get_crtc(crtc).map_or(0, |info| info.gamma_length());
+    if size < 2 {
+        return GammaSlot::new(GammaCaps::None);
+    }
+    let [mut r, mut g, mut b] = [(); 3].map(|()| vec![0; size as usize]);
+    // Without an answer the ramp counts as neutral.
+    let _ = fd.get_gamma(crtc, &mut r, &mut g, &mut b);
+    GammaSlot::from_ramp(size, &r, &b)
 }
 
 /// [`GammaDevice`] over a DRM device file.
@@ -443,6 +451,18 @@ mod tests {
         assert_eq!(dev.commits.borrow().len(), 1);
         assert!(dev.blobs.borrow().is_empty());
         assert_eq!(dev.commits.borrow()[0], vec![(1, 50, 0)]);
+    }
+
+    #[test]
+    fn a_legacy_ramp_of_an_earlier_session_is_cleared() {
+        use crate::nightlight::{ramp, NEUTRAL_K};
+        for (left, sets) in [(4000, 1), (NEUTRAL_K, 0)] {
+            let dev = Fake::default();
+            let [r, _, b] = ramp(left, 256);
+            let mut slots = [GammaSlot::from_ramp(256, &r, &b)];
+            send(&dev, &mut slots, NEUTRAL_K);
+            assert_eq!(dev.legacy.borrow().len(), sets);
+        }
     }
 
     #[test]

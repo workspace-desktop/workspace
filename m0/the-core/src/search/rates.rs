@@ -207,7 +207,9 @@ impl Cache {
     fn read(&mut self, path: &std::path::Path) -> Option<Rates> {
         if self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
             self.checked = Some(Instant::now());
-            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            // A link could lead to a network drive that does not answer.
+            let file = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file());
+            let modified = file.and_then(|m| m.modified().ok());
             if modified.is_none() || modified != self.modified {
                 let file = modified.and_then(|_| read_capped(path));
                 self.modified = file.as_ref().map(|(_, m)| *m);
@@ -239,5 +241,17 @@ mod tests {
         assert!(cache.read(&path).is_some());
         cache.checked = None;
         assert!(cache.read(&path).is_none());
+
+        // A link counts as no file, also with the same time.
+        std::fs::write(&path, format!("{HEADER}\ndate 2026-12-21\nUSD 1.0912\n")).unwrap();
+        cache.checked = None;
+        assert!(cache.read(&path).is_some());
+        let other = path.with_extension("other");
+        std::fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        cache.checked = None;
+        assert!(cache.read(&path).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&other).unwrap();
     }
 }

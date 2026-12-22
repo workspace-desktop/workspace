@@ -136,6 +136,11 @@ impl StyleFade {
     }
 
     #[cfg(test)]
+    pub(crate) fn waits_for_a_timer(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn holds(&self) -> bool {
         self.hold.is_some()
     }
@@ -251,7 +256,7 @@ impl TheCore {
         } else {
             Vec::new()
         };
-        self.style_fade.covers.retain(|o, _| screens.contains(o));
+        self.keep_style_covers(|o| screens.contains(o));
         self.style_fade.waiting = screens;
         if self.style_fade.waiting.is_empty() {
             self.style_copied();
@@ -259,6 +264,16 @@ impl TheCore {
         }
         self.style_timer(COPY_LIMIT);
         self.queue_redraw();
+    }
+
+    /// Take the other copies away. What is below them shows again, so it has to
+    /// be drawn.
+    fn keep_style_covers(&mut self, keep: impl Fn(&Output) -> bool) {
+        let before = self.style_fade.covers.len();
+        self.style_fade.covers.retain(|o, _| keep(o));
+        if self.style_fade.covers.len() < before {
+            self.queue_redraw();
+        }
     }
 
     /// The same as soon as the event loop is back, but not for another change
@@ -284,11 +299,13 @@ impl TheCore {
         let Some(dark) = fade.next.take() else {
             return;
         };
-        // An older copy in mid fade must not come back in full.
-        fade.covers.retain(|o, _| !late.contains(o));
         fade.answer();
+        // An older copy in mid fade must not come back in full.
+        self.keep_style_covers(|o| !late.contains(o));
+        let fade = &mut self.style_fade;
         if fade.covers.is_empty() {
             self.drop_style_covers();
+            self.stop_style_timer();
         } else {
             for cover in fade.covers.values_mut() {
                 cover.fading = None;
@@ -307,10 +324,14 @@ impl TheCore {
         }
     }
 
-    fn style_timer(&mut self, after: Duration) {
+    fn stop_style_timer(&mut self) {
         if let Some(old) = self.style_fade.timer.take() {
             self.loop_handle.remove(old);
         }
+    }
+
+    fn style_timer(&mut self, after: Duration) {
+        self.stop_style_timer();
         let armed = self
             .loop_handle
             .insert_source(Timer::from_duration(after), |_, _, data| {
@@ -359,21 +380,16 @@ impl TheCore {
     /// told, and an idle desktop has no next frame to do it.
     fn drop_style_covers(&mut self) {
         self.style_fade.hold = None;
-        if self.style_fade.covers.is_empty() {
-            return;
-        }
-        self.style_fade.covers.clear();
+        self.keep_style_covers(|_| false);
+        // Also those that a frame or a new change took away before.
         crate::blur::clean_dropped(self, None);
-        self.queue_redraw();
     }
 
     /// Stop at once, for the lock screen. Nobody is left waiting.
     pub(crate) fn end_style_fade(&mut self) {
         self.drop_style_covers();
         self.style_copied();
-        if let Some(timer) = self.style_fade.timer.take() {
-            self.loop_handle.remove(timer);
-        }
+        self.stop_style_timer();
     }
 
     /// A client drew something new.

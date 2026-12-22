@@ -307,7 +307,7 @@ pub fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
         if !digits.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let (deg, min, sec) = match digits.len() - deg_digits {
+        let (deg, min, sec) = match digits.len().checked_sub(deg_digits)? {
             2 => (&digits[..deg_digits], &digits[deg_digits..], "0"),
             4 => (
                 &digits[..deg_digits],
@@ -540,8 +540,10 @@ fn edges(
                         warm: true,
                     });
                 }
+                // In the far north the sun can set after midnight on the day
+                // before. The night light is not to stay on after that.
                 SunDay::PolarDay => out.push(Edge {
-                    at: midnight,
+                    at: out.last().map_or(midnight, |e| e.at.max(midnight)),
                     warm: false,
                 }),
                 SunDay::PolarNight => out.push(Edge {
@@ -993,6 +995,7 @@ mod tests {
         assert!(parse_iso6709("5230+01322").is_none());
         assert!(parse_iso6709("+52x0+01322").is_none());
         assert!(parse_iso6709("+9530+01322").is_none());
+        assert!(parse_iso6709("+5-0740023").is_none());
     }
 
     const TAB: &str = "# comment\n\
@@ -1067,6 +1070,12 @@ mod tests {
         assert_eq!((p.warm, p.polar), (false, Some("day")));
         assert_eq!(sun_day((2026, 6, 21), -78.0, 16.0), SunDay::PolarNight);
         assert_eq!(sun_day((2026, 12, 21), -78.0, 16.0), SunDay::PolarDay);
+        // Tromsø in May: the last sunset before it is after midnight.
+        for day in 10..=25 {
+            let now = utc(2026, 5, day, 10, 0);
+            let p = plan(&c, Some((69.65, 18.96)), now, &fixed(7200));
+            assert!(!p.warm, "noon on {day} May");
+        }
         // Tromsø in late January: the first sunrise after the polar night is
         // the next change.
         let tromso = (69.65, 18.96);

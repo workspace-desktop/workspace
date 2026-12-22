@@ -720,6 +720,24 @@ fn a_change_of_style_is_plain_without_motion_and_behind_the_lock() {
     assert!(!desk.data.state.style_fade.holds());
     assert_eq!(desk.data.state.style_fade.covered(), 0);
     desk.data.state.overview.dark = false;
+    // A change that can't fade takes the copies of the one before away, also
+    // when the style stays. The screens are drawn again.
+    let ready = desk.data.state.switch_style(true);
+    desk.styled();
+    while ready.try_recv().is_err() {
+        desk.pump();
+    }
+    assert_eq!(desk.data.state.style_fade.covered(), 3);
+    desk.data.state.reduced_animations = true;
+    desk.data.state.dirty_all = false;
+    let (reply, ready) = async_channel::bounded(1);
+    desk.data.state.fade_look_for(reply);
+    assert!(ready.try_recv().is_ok());
+    assert_eq!(desk.data.state.style_fade.covered(), 0);
+    assert!(desk.data.state.dirty_all);
+    assert!(!desk.data.state.style_fade.waits_for_a_timer());
+    desk.data.state.reduced_animations = false;
+    desk.data.state.overview.dark = false;
     // Screens that paint nothing do not hold the change up for long.
     let ready = desk.data.state.switch_style(true);
     let start = Instant::now();
