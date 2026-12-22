@@ -999,6 +999,65 @@ fn a_voice_process_that_hangs_does_not_keep_the_microphone() {
         assert!(d.core().voice.staying());
         assert_eq!(d.words(), answer.unwrap_or(FAILED));
     }
+    // Its connection is gone, but it can still listen until its process has
+    // ended. So the label stays, and no second process starts.
+    for end in ["key", "dialog", "error", "wait"] {
+        d.hear("What is a worktree?");
+        d.asked();
+        d.core().mute_stay(true, 0);
+        d.core().mute_stay(false, 8);
+        d.until("dropped", |v| v.peer.is_none());
+        let number = d.core().voice.number;
+        match end {
+            "key" => d.core().end_stay(stay::QUIETLY),
+            "dialog" => d.core().interrupt_voice(),
+            "error" => d.core().voice_failed("Broken."),
+            _ => {}
+        }
+        let c = d.core();
+        assert!(c.voice.microphone() && c.voice_label_shown(), "{end}");
+        assert!(c.voice.peer.is_none() && c.voice.number == number, "{end}");
+        d.until("closed", |v| !v.microphone());
+        if end == "error" {
+            assert!(d.core().voice.phase == Phase::Done && d.words() == "Broken.");
+            assert!(d.escape());
+        }
+        if matches!(end, "key" | "error") {
+            assert!(d.core().voice.card.is_none() && !d.core().voice.staying());
+            d.core().start_stay();
+        }
+        d.listening();
+    }
+}
+
+// Voice gives up on a slow microphone before Core does. Then its process ends
+// by itself while the microphone still closes.
+#[test]
+fn a_process_that_ends_during_a_mute_ends_no_conversation() {
+    if !isolated("a_process_that_ends_during_a_mute_ends_no_conversation") {
+        return;
+    }
+    let mut d = Desk::new();
+    d.core().say_yes();
+    d.core().voice.config.model = "deaf".into();
+    d.core().start_stay();
+    d.listening();
+    for answer in [Some("A second folder."), None] {
+        d.hear("What is a worktree?");
+        d.asked();
+        d.core().mute_stay(true, 0);
+        d.core().mute_stay(false, 8);
+        if let Some(text) = answer {
+            let text = text.into();
+            d.say(Body::Result(Tool::Reply { text, mark: None }));
+            assert_eq!(d.core().voice.phase, Phase::Staying);
+        }
+        d.core().voice_closed();
+        assert!(d.core().voice.staying());
+        assert_eq!(d.words(), answer.unwrap_or(FAILED));
+        d.listening();
+        assert_eq!(d.words(), answer.unwrap_or(FAILED));
+    }
 }
 
 #[test]
@@ -1052,6 +1111,35 @@ fn an_answer_that_comes_before_the_mute_ends_nothing() {
         assert_eq!(d.core().voice.phase, Phase::Muted);
         d.until("closed", |v| !v.microphone());
         d.listening();
+    }
+}
+
+// The screen with the label is unplugged while Voice listens. One process
+// closes the microphone at once, the other one hangs.
+#[test]
+fn the_label_moves_when_its_screen_goes() {
+    if !isolated("the_label_moves_when_its_screen_goes") {
+        return;
+    }
+    for model in ["talk", "deaf"] {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().voice.config.model = model.into();
+        d.core().start_stay();
+        d.listening();
+        let gone = d.core().voice.card.as_ref().unwrap().output();
+        let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
+        d.core().space.unmap_output(&gone);
+        d.core().space.map_output(&left, (0, 0));
+        assert!(!d.core().voice_label_shown());
+        d.core().check_voice();
+        let c = d.core();
+        assert!(c.voice.phase == Phase::Cancelling && c.voice.microphone());
+        assert!(c.voice.card.as_ref().unwrap().output() == left && c.voice_label_shown());
+        d.until("closed", |v| !v.microphone());
+        // The conversation goes on there.
+        d.until("ready", |v| v.phase == Phase::Ready);
+        assert!(d.core().voice.card.as_ref().unwrap().output() == left);
     }
 }
 
@@ -1199,6 +1287,57 @@ fn a_microphone_that_sends_nothing_ends_the_conversation() {
     let v = &d.core().voice;
     assert!(!v.staying() && v.number == turn);
     assert!(d.words().contains("\"Test mic\" is muted"));
+}
+
+// While Voice waits only its small label shows, and that has no room for a
+// reason. The answer of ChatGPT before is not about this error either.
+#[test]
+fn the_reason_shows_when_a_conversation_ends_by_itself() {
+    if !isolated("the_reason_shows_when_a_conversation_ends_by_itself") {
+        return;
+    }
+    for (folded, process) in [(true, false), (true, true), (false, false)] {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().start_stay();
+        d.listening();
+        d.hear("What is a worktree?");
+        d.asked();
+        d.core().voice.card.as_mut().unwrap().model_replied = true;
+        d.say(Body::Result(Tool::Reply {
+            text: "A second folder.".into(),
+            mark: None,
+        }));
+        d.next();
+        if folded {
+            d.core().fold_stay();
+            d.core().stay_overheard("Shall we eat?".into());
+        }
+        if process {
+            d.core().voice_closed();
+        } else {
+            d.say(Body::MicrophoneError {
+                reason: voice_protocol::MicrophoneProblem::Silence,
+                device: "Test mic".into(),
+            });
+            // The label stays until the microphone is closed.
+            let c = d.core();
+            assert!(c.voice.phase == Phase::Reaping && c.voice_label_shown());
+            assert!(c.voice.card.as_ref().unwrap().stay);
+        }
+        d.until("ended", |v| v.phase == Phase::Done && !v.microphone());
+        let card = d.core().voice.card.as_ref().unwrap();
+        assert!(!card.folded && !card.stay && !card.model_replied);
+        assert!(card.room.is_empty());
+        d.until("text", |v| v.card.as_ref().unwrap().shows_text());
+        if process {
+            assert_eq!(d.words(), FAILED);
+        } else {
+            assert!(d.words().contains("\"Test mic\" is muted"));
+        }
+        // Escape closes it, as every answer.
+        assert!(d.escape() && d.core().voice.card.is_none());
+    }
 }
 
 #[test]

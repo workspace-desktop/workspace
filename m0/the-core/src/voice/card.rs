@@ -764,6 +764,11 @@ impl Card {
     }
 
     #[cfg(test)]
+    pub fn shows_text(&self) -> bool {
+        !self.folded && self.body.is_some()
+    }
+
+    #[cfg(test)]
     pub fn outlines(&self) -> usize {
         self.outlines.len()
     }

@@ -441,14 +441,10 @@ impl TheCore {
             return;
         };
         if stay.closing.take_if(|t| now >= *t).is_some() && self.voice.microphone {
-            // It hangs. Without its process nothing can listen.
-            self.voice.close();
-            match self.voice.phase {
-                _ if self.core_answers() => {}
-                Phase::Submitted | Phase::Loading => self.voice_error(FAILED),
-                Phase::Muted | Phase::Staying => self.stay_muted(),
-                _ => {}
-            }
+            // It hangs. Without its connection the process ends, and until then
+            // the microphone counts as open. `voice_closed` goes on from there.
+            self.voice.warm = None;
+            self.voice.peer = None;
             return;
         }
         let hint = stay.hint.take_if(|t| now >= *t);
@@ -495,6 +491,15 @@ impl TheCore {
             .as_ref()
             .is_some_and(|c| c.same_screens(self));
         if !busy && (!allowed || !screens) {
+            // The microphone needs a moment to close, and the screen with the
+            // label may be gone. So the label shows on one that is there.
+            if !screens && self.voice.microphone() {
+                if let Some(card) = Card::new(self) {
+                    let mut card = card.after(self.voice.card.take());
+                    card.folded = true;
+                    self.voice.card = Some(card);
+                }
+            }
             // The conversation goes on after the dialog, and only once the
             // label is back.
             self.stop_turn();

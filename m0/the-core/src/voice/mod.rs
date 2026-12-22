@@ -568,7 +568,9 @@ impl TheCore {
     /// Whether Voice's own label or card is on a screen now. Then only it says
     /// that Voice listens.
     pub(crate) fn voice_label_shown(&self) -> bool {
-        self.voice.card.is_some() && (self.voice_label_stays() || !self.voice_card_hidden())
+        let card = self.voice.card.as_ref();
+        card.is_some_and(|c| self.space.outputs().any(|o| c.must_show(o)))
+            && (self.voice_label_stays() || !self.voice_card_hidden())
     }
 
     /// No key, no label and no answer. Only a task can still be there.
@@ -1315,7 +1317,10 @@ impl TheCore {
             if restore {
                 self.refresh_pointer_focus();
             }
-            if self.voice.send(Body::Cancel {}).is_err() {
+            if self.voice.peer.is_none() && self.voice.microphone {
+                // It hung, and its process is about to end.
+                self.set_voice_phase(Phase::Reaping, None);
+            } else if self.voice.send(Body::Cancel {}).is_err() {
                 self.voice_failed(FAILED);
             }
         } else {
@@ -1358,12 +1363,17 @@ impl TheCore {
         self.drop_question();
         self.voice.stay = None;
         self.voice.farewell = None;
-        let wait = self.voice.microphone() && self.voice.peer.is_some();
+        // A process that hangs has no connection anymore, but it still runs.
+        let wait = self.voice.microphone || self.voice.microphone() && self.voice.peer.is_some();
         let restore = self.voice.held();
+        let about_request = self.awaits_model();
         self.voice.close();
         if let Some(card) = self.voice.card.as_mut() {
             card.clear_preview();
+            card.forget_room();
             card.answer = Some(card::Answer::Failure);
+            // The answer before says nothing about this error.
+            card.model_replied &= about_request;
         }
         if wait {
             self.voice.error = Some(error.into());
@@ -1397,14 +1407,18 @@ impl TheCore {
         if let Some(stay) = self.voice.stay.as_mut() {
             stay.closing = None;
         }
+        // It ended while it closed the microphone, or because it took too long
+        // for that. The conversation goes on with a new process.
+        let muting =
+            self.voice.staying() && self.voice.protocol.as_ref().is_some_and(Turn::is_muting);
         self.voice.peer = None;
         self.voice.warm = None;
         self.voice.protocol = None;
         self.voice.microphone = false;
         match self.voice.phase {
             Phase::Cancelling => self.voice_farewell_card(),
+            Phase::Staying if muting => self.stay_muted(),
             Phase::Staying => self.voice_failed(FAILED),
-            // It ended while it closed the microphone.
             Phase::Muted if self.voice.staying() => self.stay_muted(),
             Phase::Reaping => match self.voice.error.take() {
                 None if self.voice.staying() || self.voice.farewell.is_some() => {
@@ -1413,6 +1427,7 @@ impl TheCore {
                 error => self.voice_done(error, None),
             },
             _ if self.core_answers() => {}
+            Phase::Submitted | Phase::Loading if muting => self.voice_error(FAILED),
             phase if phase.active() && phase != Phase::Setup => self.voice_failed(FAILED),
             _ => {}
         }
@@ -1495,7 +1510,12 @@ impl TheCore {
             });
         self.voice.pill_result = fits.then(|| text.clone());
         let restore = self.voice.held();
+        let over = !self.voice.staying();
         if let Some(card) = self.voice.card.as_mut().filter(|c| !c.noted()) {
+            if over && card.stay {
+                // The conversation is over. Its label would hide the reason.
+                (card.stay, card.folded) = (false, false);
+            }
             if !card.reading() {
                 card.clear_preview();
             }
