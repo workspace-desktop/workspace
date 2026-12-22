@@ -9,6 +9,7 @@ use crate::{
 };
 use smithay::{
     desktop::Window,
+    reexports::rustix::process::{pidfd_open, Pid, PidfdFlags},
     utils::{Logical, Point, Rectangle, Size},
     wayland::{
         compositor::with_states,
@@ -17,6 +18,8 @@ use smithay::{
 };
 use std::{
     cell::OnceCell,
+    os::fd::OwnedFd,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,11 +27,13 @@ use std::{
 const WAIT: Duration = Duration::from_secs(5);
 
 /// What is behind a window of a run's worker.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Origin {
     pub run: String,
     pub handle: u64,
     pub pid: u32,
+    /// Holds that process, so that a later one with its number is not taken for it.
+    pub process: Option<Arc<OwnedFd>>,
 }
 
 struct Mark(OnceCell<Origin>);
@@ -37,13 +42,23 @@ pub(crate) fn origin(window: &Window) -> Option<&Origin> {
     window.user_data().get::<Mark>()?.0.get()
 }
 
-/// Reads `org.theshell.agent-window:<handle>:<pid>`.
-fn parse(app_id: &str) -> Option<(u64, u32)> {
+/// Hold process `pid`, if it is the one that started at `start`.
+fn hold(pid: u32, start: u64) -> Option<Arc<OwnedFd>> {
+    let held = pidfd_open(Pid::from_raw(pid.try_into().ok()?)?, PidfdFlags::empty()).ok()?;
+    (crate::windows::proc_start_time(pid)? == start).then(|| Arc::new(held))
+}
+
+/// Reads `org.theshell.agent-window:<handle>:<pid>:<start>`.
+fn parse(app_id: &str) -> Option<(u64, u32, u64)> {
     let mut parts = app_id.strip_prefix(crate::agent::TAG)?.split(':');
     if parts.next() != Some("") {
         return None;
     }
-    let found = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let found = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
     parts.next().is_none().then_some(found)
 }
 
@@ -108,7 +123,7 @@ fn choose(windows: &[Shown], (x, y): (f64, f64)) -> Option<Shown> {
 impl TheCore {
     /// A window's app ID may say that a run's worker opened it.
     pub(crate) fn note_agent_window(&mut self, top: &ToplevelSurface) {
-        let Some((handle, pid)) = with_states(top.wl_surface(), |states| {
+        let Some((handle, pid, start)) = with_states(top.wl_surface(), |states| {
             let data = states.data_map.get::<XdgToplevelSurfaceData>()?;
             parse(data.lock().ok()?.app_id.as_deref()?)
         }) else {
@@ -134,6 +149,7 @@ impl TheCore {
             run: run.clone(),
             handle,
             pid,
+            process: hold(pid, start),
         };
         if mark.is_some_and(|m| m.0.set(new).is_ok()) {
             self.taken.open.push((top.clone(), run.clone()));
@@ -292,11 +308,23 @@ mod tests {
     #[test]
     fn only_a_complete_tag_names_a_window() {
         let tag = crate::agent::TAG;
-        assert_eq!(parse(&format!("{tag}:7:4242")), Some((7, 4242)));
-        for bad in ["", ":7", ":7:", ":7:1:2", "x:7:1", ":-1:1", ":7:-3"] {
+        assert_eq!(parse(&format!("{tag}:7:4242:9")), Some((7, 4242, 9)));
+        for bad in ["", ":7", ":7:1", ":7:1:", ":7:1:2:3", "x:7:1:2", ":-1:1:2"] {
             assert_eq!(parse(&format!("{tag}{bad}")), None, "{bad}");
         }
         assert_eq!(parse("org.gnome.TextEditor"), None);
+    }
+
+    #[test]
+    fn only_the_same_process_is_held() {
+        let pid = std::process::id();
+        let start = crate::windows::proc_start_time(pid).unwrap();
+        assert!(hold(pid, start).is_some());
+        assert!(
+            hold(pid, start - 1).is_none(),
+            "a later one with its number"
+        );
+        assert!(hold(pid, 0).is_none());
     }
 
     #[test]

@@ -344,10 +344,19 @@ impl Scene {
         let top = window.toplevel().ok_or("Not a window")?.clone();
         self.connect()?;
         let inner = top.wl_surface().clone();
-        let pid = inner
-            .client()
+        let client = inner.client();
+        let pid = client
+            .as_ref()
             .and_then(|c| c.get_credentials(&self.display).ok())
             .map_or(0, |c| c.pid);
+        // Zero if the process that connected has ended: another can have its number.
+        let start = client
+            .and_then(|c| {
+                let peer = c.get_data::<crate::agent::worker::Peer>()?.socket.pin()?;
+                let start = crate::windows::proc_start_time(pid.try_into().ok()?)?;
+                crate::authz::pidfd_alive(&peer).then_some(start)
+            })
+            .unwrap_or(0);
         for (menu, _) in PopupManager::popups_for_surface(&inner).collect::<Vec<_>>() {
             if let PopupKind::Xdg(menu) = menu {
                 menu.send_popup_done();
@@ -367,7 +376,7 @@ impl Scene {
         let outer = desk.link.surface(key);
         let xdg = desk.link.shell.get_xdg_surface(&outer, &desk.link.qh, key);
         let role = xdg.get_toplevel(&desk.link.qh, key);
-        role.set_app_id(format!("{TAG}:{handle}:{pid}"));
+        role.set_app_id(format!("{TAG}:{handle}:{pid}:{start}"));
         if let Some(parent) = top.parent().and_then(|p| desk.of(&p)) {
             if let Role::Window { top: parent, .. } = &parent.role {
                 role.set_parent(Some(parent));
