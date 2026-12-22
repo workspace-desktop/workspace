@@ -479,12 +479,8 @@ pub fn capture_offscreen(
             }));
         }
     }
-    // The system modal under the cursor and above everything else, as on screen.
-    elements.extend(
-        crate::overview::modal_elements(state, renderer, output)
-            .into_iter()
-            .map(|e| CaptureElements::Scene(crate::scene::SceneElement::Surface(e))),
-    );
+    // The system modal is on the screen but never in a picture: it asks for passwords,
+    // and its eye button shows them. A capture has what is behind it.
     if let Some(dim) = state.memory_dim(output) {
         elements.push(crate::overview::OverviewElement::Chrome(dim).into());
     }

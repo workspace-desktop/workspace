@@ -7690,6 +7690,68 @@ mod dirty_output_tests {
         assert_eq!(data.state.magic_window(probe), Some(&mapped_win));
         assert!(crate::overview::wallpaper_shown(&output));
 
+        // A system modal is on the screen, but not in a screenshot or a recording.
+        if let Some(mut renderer) = crate::switcher::tests::headless_renderer() {
+            use std::os::unix::fs::FileExt;
+            _wp_buf
+                .0
+                .write_all_at(&vec![0xff; 256 * 256 * 4], 0)
+                .unwrap();
+            let mut white = |state: &mut TheCore| {
+                #[derive(Default)]
+                struct White(usize);
+                impl crate::screenshot::CaptureSink for White {
+                    fn damage(
+                        &mut self,
+                        _: &[smithay::utils::Rectangle<i32, smithay::utils::Buffer>],
+                        _: smithay::utils::Size<i32, smithay::utils::Buffer>,
+                    ) -> bool {
+                        true
+                    }
+                    fn pixels(
+                        &mut self,
+                        px: &[u8],
+                        _: smithay::utils::Size<i32, smithay::utils::Buffer>,
+                    ) {
+                        self.0 = px.chunks(4).filter(|p| p[..3] == [0xff; 3]).count();
+                    }
+                }
+                let on_screen =
+                    crate::overview::modal_elements(state, &mut renderer, &output).len();
+                let scene = crate::screenshot::CaptureScene {
+                    cursor: false,
+                    upright: true,
+                    marks: true,
+                };
+                let mut sink = White::default();
+                assert!(crate::screenshot::capture_offscreen(
+                    state,
+                    &mut renderer,
+                    &output,
+                    None,
+                    scene,
+                    None,
+                    &mut sink
+                ));
+                (on_screen, sink.0)
+            };
+            let layer = smithay::desktop::layer_map_for_output(&output)
+                .layers()
+                .next()
+                .unwrap()
+                .wl_surface()
+                .clone();
+            // Without the login animation, which covers everything at first.
+            data.state.intro.lift(std::time::Instant::now());
+            let reduced = std::mem::replace(&mut data.state.reduced_animations, true);
+            let (elements, seen) = white(&mut data.state);
+            assert!(elements == 0 && seen > 10_000, "{elements} {seen}");
+            data.state.apply_modal(Some(layer));
+            assert_eq!(white(&mut data.state), (1, 0));
+            data.state.apply_modal(None);
+            data.state.reduced_animations = reduced;
+        }
+
         // Escape for a prompt or another layer on top leaves the sheet alone.
         {
             use std::io::Read;
