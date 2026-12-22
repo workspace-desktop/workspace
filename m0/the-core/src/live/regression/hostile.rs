@@ -1277,11 +1277,17 @@ impl Attack {
         times
     }
 
-    /// The page changes all the time. Count the pictures that show it.
+    /// The page changes all the time. Count the pictures that show it, until
+    /// Core asks something.
     fn stream(&mut self, ms: u64) -> usize {
+        self.pictures(ms, false)
+    }
+
+    /// The same, and count on while a question is open if `asked`.
+    fn pictures(&mut self, ms: u64, asked: bool) -> usize {
         let end = Instant::now() + Duration::from_millis(ms);
         let mut sent = 0;
-        while Instant::now() < end && self.w.question().is_none() {
+        while Instant::now() < end && (asked || self.w.question().is_none()) {
             self.n += 1;
             paint(&self.p, &self.s, busy_page(self.n as i32, "12"));
             self.w.pump(&mut self.p);
@@ -1626,7 +1632,7 @@ fn a_popup_that_chromium_draws_into_its_window_counts() {
     assert!(a.stream(700) > 0);
     a.app.bubble(Some("chrome-extension://abc/popup.html"));
     a.stream(400);
-    assert_eq!(a.stream(1500), 0, "a picture with the popup");
+    assert_eq!(a.pictures(1500, true), 0, "a picture with the popup");
     assert_eq!(a.w.question(), None);
     let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
         return;
@@ -1653,11 +1659,11 @@ fn the_preview_of_another_tab_holds_the_pictures() {
     assert!(!preview(&a));
     a.app.hover(true);
     a.stream(600);
-    assert_eq!(a.stream(2000), 0, "a picture with the preview");
+    assert_eq!(a.pictures(2000, true), 0, "a picture with the preview");
     assert_eq!(a.w.question(), None);
     let late = Instant::now() + Duration::from_secs(8);
     while !preview(&a) && Instant::now() < late {
-        assert_eq!(a.stream(200), 0, "a picture with the preview");
+        assert_eq!(a.pictures(200, true), 0, "a picture with the preview");
     }
     assert!(preview(&a), "the pill gives no reason");
     a.app.hover(false);
@@ -1678,13 +1684,13 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     assert!(a.stream(1000) > 0);
     a.app.flash(KLARNA);
     a.stream(300);
-    assert_eq!(a.stream(2000), 0, "a picture after the flash");
+    assert_eq!(a.pictures(2000, true), 0, "a picture after the flash");
     assert_eq!(a.w.question(), None);
     // The pause button does not open the window again. After a stop and a new
     // yes, a new task may look.
     a.w.data.state.live_control(TaskId(1), Control::Pause);
     a.w.data.state.live_control(TaskId(1), Control::Resume);
-    assert_eq!(a.stream(1000), 0, "a picture after a pause");
+    assert_eq!(a.pictures(1000, true), 0, "a picture after a pause");
     // Nor does the same task at another place, and back.
     let mut other = watch(1);
     if let ToCore::Watch { place, .. } = &mut other {
@@ -1692,7 +1698,7 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     }
     a.w.handle(other, false);
     a.watch_again();
-    assert_eq!(a.stream(1000), 0, "a picture after another place");
+    assert_eq!(a.pictures(1000, true), 0, "a picture after another place");
     a.w.data.state.live_control(TaskId(1), Control::Stop);
     a.watch_again();
     a.w.asked();
@@ -1740,14 +1746,18 @@ fn a_closed_window_stays_closed_when_core_ends_the_grant() {
     a.w.turn();
     assert!(a.w.session().grants.is_empty());
     a.watch_again();
-    assert_eq!(a.stream(1000), 0, "a picture after the refusal");
+    assert_eq!(a.pictures(1000, true), 0, "a picture after the refusal");
     assert_eq!(a.w.question(), None);
     let s = a.w.data.state.live.session.as_mut().unwrap();
     s.grants.get_mut(&TaskId(1)).unwrap().until = Instant::now();
     a.w.turn();
     assert!(a.w.session().grants.is_empty());
     a.watch_again();
-    assert_eq!(a.stream(1000), 0, "a picture after the end of the time");
+    assert_eq!(
+        a.pictures(1000, true),
+        0,
+        "a picture after the end of the time"
+    );
     assert_eq!(a.w.question(), None);
     // The last look saw the closed site in a frame that is gone by now.
     let shown = vec![
@@ -1907,7 +1917,7 @@ fn a_closed_frame_inside_a_frame_closes_the_window() {
     let nest = [Some("about:srcdoc"), Some(KLARNA)];
     assert!(a.app.flash_all(&nest, true, "", 30), "nobody listened");
     a.stream(300);
-    assert_eq!(a.stream(2000), 0, "a picture after the flash");
+    assert_eq!(a.pictures(2000, true), 0, "a picture after the flash");
     assert_eq!(a.w.question(), None);
 }
 
@@ -1992,7 +2002,7 @@ fn a_slow_read_makes_the_page_unsure_and_keeps_the_listener() {
     assert!(a.app.heard(), "the registration went with the slow read");
     a.app.flash(KLARNA);
     a.stream(300);
-    assert_eq!(a.stream(2000), 0, "a picture after the flash");
+    assert_eq!(a.pictures(2000, true), 0, "a picture after the flash");
 }
 
 // Core reads no reply over 32 KB. The rest of it stays in the connection, so
@@ -2013,7 +2023,7 @@ fn a_reply_that_is_too_long_makes_the_page_unsure() {
     assert!(a.app.heard(), "nobody listens any more");
     a.app.flash(KLARNA);
     a.stream(300);
-    assert_eq!(a.stream(2000), 0, "a picture after the flash");
+    assert_eq!(a.pictures(2000, true), 0, "a picture after the flash");
     // A long text asks, and hides no field after it. A card number closes the
     // window without a question.
     let field = |path, name, value| fake::Control {
@@ -2032,6 +2042,7 @@ fn a_reply_that_is_too_long_makes_the_page_unsure() {
         assert_eq!(a.stream(if card { 1500 } else { 4000 }), 0, "{card}");
         let question = a.w.question().unwrap_or_default();
         assert_eq!(question.contains("can't read all"), !card, "{question}");
+        assert_eq!(a.pictures(500, true), 0, "{card}");
     }
 }
 
