@@ -683,7 +683,7 @@ class PackagingTests(unittest.TestCase):
     def test_nightly_archive_without_arch_environment(self):
         with tempfile.TemporaryDirectory(prefix='workspace-package-test-') as directory:
             root = Path(directory)
-            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md', 'docs/development.md', 'docs/archive/old.md', 'm0/README.md']:
+            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md', 'docs/development.md', 'docs/archive/old.md', 'm0/README.md', 'm0/the-voice/Cargo.toml']:
                 p = root / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('fixture\n')
@@ -695,6 +695,7 @@ class PackagingTests(unittest.TestCase):
             for crate, binary in [('the-core', 'the-core'), ('the-core', 'workspace-xsettings'),
                                   ('the-core', 'the-lock'),
                                   ('the-core', 'workspace-agent'),
+                                  ('the-voice', 'the-voice'),
                                   ('the-resolver', 'the-resolver'),
                                   ('the-resolver', 'the-resolver-ctl')]:
                 p = root / 'm0' / crate / 'target/release' / binary
@@ -722,6 +723,7 @@ class PackagingTests(unittest.TestCase):
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-agent', members)
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-xsettings', members)
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/the-lock', members)
+                    self.assertIn('workspace-test-fixture/m0/the-voice/target/release/the-voice', members)
                     self.assertNotIn('workspace-test-fixture/docs/archive/old.md', members)
                     self.assertNotIn('workspace-test-fixture/private-untracked.log', members)
                     subprocess.run(['sha256sum', '-c', archive.name + '.sha256'],
