@@ -31,7 +31,7 @@ pub(super) fn window_of(title: &'static str, app_id: &str) -> Option<Browser> {
 
 impl World {
     #[track_caller]
-    fn until(&mut self, what: &str, mut done: impl FnMut(&mut World) -> bool) {
+    pub(super) fn until(&mut self, what: &str, mut done: impl FnMut(&mut World) -> bool) {
         let end = Instant::now() + Duration::from_secs(6);
         while !done(self) {
             self.turn();
@@ -52,17 +52,28 @@ impl World {
     }
 
     pub(super) fn reply(&mut self, yes: bool) {
+        self.press(yes);
+        self.settle();
+    }
+
+    /// Answer and go on at once.
+    pub(super) fn press(&mut self, yes: bool) {
         let core = &mut self.data.state;
         let mut s = core.live.session.take().unwrap();
         let p = s.prompt.as_mut().unwrap();
         core.cancel_prompt(&p.owner);
         p.answer = Some(yes);
         core.live.session = Some(s);
-        self.until("the dialog stays", |w| {
-            w.data.state.reap_launchers();
-            w.question().is_none()
-        });
-        self.settle();
+        let end = Instant::now() + Duration::from_secs(6);
+        loop {
+            self.data.state.reap_launchers();
+            let Some(asks) = self.question().map(String::from) else {
+                break;
+            };
+            assert!(Instant::now() < end, "it still asks {asks:?}");
+            self.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub(super) fn frames(&mut self, h: &mut Helper, time: u64) -> usize {

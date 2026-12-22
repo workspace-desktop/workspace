@@ -390,8 +390,12 @@ pub(in crate::live) fn watch(
     std::thread::Builder::new()
         .name("live-watch".into())
         .spawn(move || {
-            if let Some(path) = socket() {
-                let _ = async_io::block_on(listen(&path, pid, &held, &found));
+            let heard = socket().map(|path| async_io::block_on(listen(&path, pid, &held, &found)));
+            // Neither the app nor Core ended it, so the app goes on and
+            // nobody listens.
+            let stopped = held.lock().is_ok_and(|held| held.stopped);
+            if !stopped && !matches!(heard, Some(Ok(()))) {
+                found(Heard::Unsure);
             }
             // Close the connection that listened. Open but unread, it
             // would make the bus daemon keep every event the page sends.
@@ -423,7 +427,19 @@ async fn listen(
         }
         held.socket = Some(ears.0.clone());
     }
-    let peer = bus.peer(pid).await?.ok_or("not there")?;
+    // An app can join the bus a moment after its window opened, and be there
+    // twice for a moment.
+    let begun = Instant::now();
+    let peer = loop {
+        let found = bus.peer(pid).await;
+        if let Ok(Some(peer)) = found {
+            break peer;
+        }
+        if begun.elapsed() > START || held.lock().map_err(|_| "lock")?.stopped {
+            return Err(found.err().unwrap_or("not there".into()));
+        }
+        Timer::after(Duration::from_millis(80)).await;
+    };
     // An app sends only the events that someone asked the registry for. The
     // registry forgets them when the connection that asked goes, so the one
     // that lives as long as the watch asks. The replies come between the

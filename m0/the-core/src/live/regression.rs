@@ -967,6 +967,14 @@ fn escape_twice_revokes_permission_even_after_idle() {
     assert_eq!(core.live.approved.len(), 1);
     core.live_key_event(true, true);
     assert!(core.live.approved.is_empty());
+    // An answer for a site or a game goes too, even if it is the only one.
+    assert!(!core.live.has_permission());
+    core.live.sites.answered("game pong".into(), true);
+    assert!(core.live.has_permission());
+    for pressed in [true, false, true] {
+        core.live_key_event(pressed, true);
+    }
+    assert!(!core.live.has_permission());
     let mut h = w.live();
     w.handle(watch(2), false);
     assert!(h.next().is_none());
@@ -1932,7 +1940,16 @@ impl World {
                 let p = s.grants[&task].pictures.back().unwrap();
                 return last.unwrap_or((task, p.frame, p.place.clone()));
             }
-            assert!(Instant::now() < end, "no picture");
+            assert!(
+                Instant::now() < end,
+                "no picture: changed {:?}, a look {}, {} wait, a readback {}, a copy {}, asks {:?}",
+                s.grants.values().map(|g| g.dirty).collect::<Vec<_>>(),
+                s.look.is_some(),
+                s.waiting.len(),
+                s.readback.is_some(),
+                s.copy.is_some(),
+                s.prompt.as_ref().map(|p| &p.body)
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }

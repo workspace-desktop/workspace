@@ -319,7 +319,9 @@ impl Session {
         }
         // A browser that closed frees its place. One that Core could not
         // keep up with keeps it, so that nobody listens to it again.
-        self.watches.retain(|_, w| !w.gone || w.unsure);
+        let runs = |pid: &u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+        self.watches
+            .retain(|pid, w| !w.gone || w.unsure && runs(pid));
     }
 
     #[cfg(test)]
@@ -327,10 +329,20 @@ impl Session {
         self.watches.values().for_each(|w| w.stop.late(since));
     }
 
+    /// The only watch is one of this process, and Core could not keep up.
+    #[cfg(test)]
+    pub(super) fn lose(&mut self, pid: u32) {
+        let (_, mut w) = self.watches.drain().next().unwrap();
+        (w.unsure, w.gone) = (true, true);
+        self.watches.insert(pid, w);
+    }
+
     /// Events of a browser in this picture wait to be read.
     pub(super) fn behind(&self, place: &Place, windows: &[WindowInfo]) -> bool {
         self.watches.values().any(|w| {
-            w.stop.behind() > BEHIND
+            // The listener tells first and is up to date after that, so ask
+            // in the other order.
+            (w.stop.behind() > BEHIND || !w.hits.is_empty())
                 && windows
                     .iter()
                     .any(|i| w.windows.contains(&key(place, i.window)))

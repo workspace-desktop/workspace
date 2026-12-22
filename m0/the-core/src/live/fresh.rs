@@ -425,7 +425,9 @@ impl Sample {
                 let differ = s.pixels.iter().zip(now);
                 differ.filter(|(a, b)| !close(**a, *b, TOLERANCE)).count() >= 4
             });
-            let since = old.map_or(at, |s| s.since);
+            // Two looks far apart don't tell a symbol from a new price.
+            let seen = old.filter(|s| at.duration_since(s.last) < RESTING);
+            let since = seen.map_or(at, |s| s.since);
             let reach = old.map_or(area, |s| s.reach.join(&area));
             if moved {
                 let pixels = self.cut(now, &area).collect();
@@ -436,7 +438,7 @@ impl Sample {
                     since,
                     last: at,
                 });
-            } else if let Some(s) = old.filter(|s| at.duration_since(s.last) < RESTING) {
+            } else if let Some(s) = seen {
                 spots.push(Spot {
                     area: s.area,
                     reach,
@@ -572,5 +574,48 @@ impl Sample {
             }
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // On a busy computer Core can look at a page as rarely as this.
+    #[test]
+    fn a_change_counts_as_a_symbol_only_if_core_saw_it_move() {
+        let page = |turn: usize| -> Vec<Pixel> {
+            let bar = |x: usize, y: usize| {
+                (40..56).contains(&y) && (40..56).contains(&x) && (x + turn) % 6 < 2
+            };
+            let dot = |i: usize| if bar(i % 96, i / 96) { 16u8 } else { 250 };
+            (0..96 * 96)
+                .map(|i| [dot(i), dot(i), dot(i), 255])
+                .collect()
+        };
+        let sample = Sample {
+            at: (0, 0),
+            size: (96, 96),
+            caret: None,
+            line: false,
+            exact: [0; 4],
+            pixels: page(0),
+        };
+        let start = Instant::now();
+        let looks = |every: u64| {
+            let mut spots = vec![];
+            for n in 0..=480 / every {
+                let at = start + Duration::from_millis(n * every);
+                let seen = sample.compare(&page(1 + n as usize % 5), &spots, at)?;
+                if seen.is_empty() {
+                    return Some(n * every);
+                }
+                spots = seen;
+            }
+            None
+        };
+        assert_eq!(looks(40), Some(400));
+        assert_eq!(looks(240), None);
+        assert_eq!(looks(480), None);
     }
 }

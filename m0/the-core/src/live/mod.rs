@@ -200,6 +200,8 @@ struct Session {
     references: fresh::Cache,
     /// What the user said yes to, for the step that repeats now.
     yes: Option<look::Yes>,
+    /// The step that may paste, and the number of the clipboard it was for.
+    paste: Option<(u64, u64)>,
     look: Option<look::Look>,
     watches: HashMap<u32, look::Watch>,
     /// What Core read for the step that repeats now.
@@ -363,7 +365,7 @@ impl Live {
         self.swallowed.is_some()
     }
     pub(crate) fn has_permission(&self) -> bool {
-        !self.approved.is_empty()
+        !self.approved.is_empty() || self.sites.has_answers()
     }
 
     /// The user drags the W, so the pointer is ours.
@@ -694,6 +696,7 @@ impl TheCore {
             expecting: None,
             hand: None,
             can_show: false,
+            paste: None,
             motion_grace: None,
             idle: Instant::now() + LEASE,
             next_frame: 0,
@@ -1872,7 +1875,10 @@ impl Session {
         // yes the hand is still on it.
         // A menu can open in that time too.
         let hand = !approved && self.hand_rests(task).is_some();
-        let result = if hand || self.covered(core, task, frame, step, menu) {
+        // So can the clipboard that the user agreed to paste.
+        let paste = self.paste.take_if(|(step, _)| *step == id);
+        let other = paste.is_some_and(|(_, clip)| clip != core.clipboard_id);
+        let result = if hand || other || self.covered(core, task, frame, step, menu) {
             Err(Outcome::Stale)
         } else {
             self.act(core, id, task, frame, step)
@@ -2024,7 +2030,10 @@ impl Session {
                             }
                         }
                         if let Some(clip) = p.paste {
-                            let ToCore::Act { task, frame, .. } = &p.request else {
+                            let ToCore::Act {
+                                id, task, frame, ..
+                            } = &p.request
+                            else {
                                 return Err(());
                             };
                             if clip.serial != core.clipboard_id
@@ -2038,6 +2047,7 @@ impl Session {
                             if core.clipboard.is_none() {
                                 core.copy_to_clipboard(clip.text);
                             }
+                            self.paste = Some((*id, core.clipboard_id));
                         }
                         self.handle(core, p.request, p.approved)?;
                         self.yes = None;

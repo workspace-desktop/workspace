@@ -470,7 +470,8 @@ const HIDDEN: u64 = 5_000_000_000;
 /// The longest time until Core looks again at an app that is no browser.
 const LOOK_AGAIN: u64 = 3_000_000_000;
 
-/// So many windows can be closed or unsure. With more, all of them are.
+/// So many windows can be closed or unsure, and so many apps can have shown a
+/// page. With more, all of them count.
 const MOST: usize = 256;
 
 #[derive(Debug, PartialEq)]
@@ -584,7 +585,7 @@ impl Sites {
         answered: bool,
         times: (u64, u64),
     ) {
-        if web {
+        if web && self.web.len() < MOST {
             self.web.insert(app.into());
         }
         if self.looked.len() >= 256 {
@@ -654,7 +655,7 @@ impl Sites {
     }
 
     pub(super) fn web(&self, app: &str) -> bool {
-        browser(app) || self.web.contains(app)
+        browser(app) || self.web.contains(app) || self.web.len() >= MOST
     }
 
     pub(super) fn make_private(&mut self, run: &str) {
@@ -715,6 +716,10 @@ impl Sites {
         } else {
             self.refused.insert(key);
         }
+    }
+
+    pub(super) fn has_answers(&self) -> bool {
+        !self.agreed.is_empty() || !self.refused.is_empty()
     }
 
     pub(super) fn forget_answers(&mut self) {
@@ -1191,6 +1196,13 @@ mod tests {
             s.gate("1", "PayPal: Wallet", "MyShop", 0),
             Gate::Ask(_)
         ));
+        // An app can take new names without end.
+        let mut many = Sites::default();
+        for n in 0..MOST + 9 {
+            assert_eq!(many.web("Other"), n >= MOST);
+            many.learn_app("1", ("Hi", &format!("App{n}")), true, true, (1, 2));
+        }
+        assert_eq!(many.web.len(), MOST);
         s.learn_app("1", ("Hi", "MyShop"), true, true, (1, 2));
         s.learn("1", "Hi", Some(vec![site("https://www.paypal.com/")]), 1);
         assert_eq!(s.gate("1", "Hi", "MyShop", 0), Gate::Never);

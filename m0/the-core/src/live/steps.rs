@@ -141,12 +141,20 @@ fn enter(key: &str) -> bool {
 
 /// Words that a browser searches for. Anything else can be an address.
 fn searches(text: &str) -> bool {
-    let text = text.trim();
-    // Browsers read each of these as a dot in an address.
-    let dots = ['.', '。', '．', '｡'];
-    !text.contains([':', '/', '\\'])
+    // Browsers read these like the letters and signs of ASCII.
+    let ascii = |c| match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '。' | '｡' => '.',
+        _ => c,
+    };
+    let text: String = text.trim().chars().map(ascii).collect();
+    // What follows these belongs to the address of the first word, spaces
+    // too: "evil.example?q=two words".
+    let first = text.split_whitespace().next().unwrap_or_default();
+    !text.contains([':', '/', '\\', '@'])
+        && !first.contains(['?', '#'])
         && !text.eq_ignore_ascii_case("localhost")
-        && (text.contains(' ') || !text.contains(dots))
+        && (text.contains(' ') || !text.contains('.'))
 }
 
 /// It leaves nothing in an address bar but words to search for. Next to what

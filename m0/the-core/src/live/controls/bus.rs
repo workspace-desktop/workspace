@@ -189,12 +189,13 @@ impl Bus {
             .filter(|n| n.starts_with(':') && *n != self.1)
             .filter(|n| OWN.lock().is_ok_and(|own| !own.contains(n)))
         {
-            if self
-                .daemon::<u32>("GetConnectionUnixProcessID", &name)
-                .await?
-                == pid
-                && found.replace(name).is_some()
-            {
+            let owner = match self.daemon("GetConnectionUnixProcessID", &name).await {
+                Ok(owner) => Some(owner),
+                // It can leave between the two questions.
+                Err(e) if self.daemon("NameHasOwner", &name).await? => return Err(e),
+                Err(_) => None,
+            };
+            if owner == Some(pid) && found.replace(name).is_some() {
                 return Err("ambiguous".into());
             }
         }
@@ -591,6 +592,40 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Programs come to the bus and leave it all the time. One that leaves
+    // while Core looks for the app does not end the look.
+    #[test]
+    fn a_program_that_leaves_the_bus_does_not_hide_the_app() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let app = fake::App::start((500, 400));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = timed(400, Bus::connect(&app.socket));
+                }
+            });
+            let looks = async {
+                let bus = Bus::connect(&app.socket).await?;
+                let mut lost = vec![];
+                for _ in 0..300 {
+                    match bus.peer(std::process::id()).await {
+                        Ok(Some(_)) => {}
+                        // The visitors are in the process of the app here, so
+                        // one that just came can count as a second app.
+                        Err(e) if e.to_string() == "ambiguous" => {}
+                        other => lost.push(format!("{other:?}")),
+                    }
+                }
+                Ok(lost)
+            };
+            let lost = timed(20_000, looks);
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(lost, Some(vec![]));
+        });
+    }
+
     #[test]
     fn bound_sizes_before_reading_any_payload() {
         let mut h = [0; 16];

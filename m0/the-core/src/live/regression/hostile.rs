@@ -821,6 +821,14 @@ fn the_address_bar_takes_words_and_no_addresses() {
         "evil。example",
         "evil．example",
         "evil｡example",
+        "localhost?secret=1",
+        "LocalHost#x",
+        "ｌｏｃａｌｈｏｓｔ",
+        "me@localhost",
+        "evil.example?q=two words",
+        "evil.example？q=two words",
+        "evil.example#two words",
+        "two words@evil.example",
     ] {
         a.must_ask(search(address), "Replace all the text there with this?");
     }
@@ -1744,19 +1752,20 @@ fn a_listener_counts_as_behind_until_it_listens() {
         None
     });
     let (over, ended) = std::sync::mpsc::channel();
-    let found = move |heard| over.send(matches!(heard, Heard::Gone)).is_ok();
+    let found = move |heard| over.send(heard).is_ok();
     let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
     // Also before a listener could be 250 ms late.
     assert!(stop.behind() > Duration::from_secs(1));
     drop(go);
-    assert_eq!(ended.recv(), Ok(true));
+    assert_eq!(ended.recv(), Ok(Heard::Unsure));
+    assert_eq!(ended.recv(), Ok(Heard::Gone));
     assert_eq!(stop.behind(), Duration::ZERO);
 }
 
 #[test]
 fn a_listener_that_hears_nothing_is_unsure() {
     use controls::bus::page::Heard;
-    for refused in [false, true] {
+    for (refused, shouts) in [(false, false), (true, false), (false, true)] {
         let app = fake::App::start((500, 400));
         if refused {
             app.drop_registry();
@@ -1767,13 +1776,62 @@ fn a_listener_that_hears_nothing_is_unsure() {
         let socket = Box::new(move || Some(socket));
         let stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
         let next = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
-        if refused {
-            assert!(matches!(next(), Heard::Unsure));
-            assert!(matches!(next(), Heard::Gone));
-        } else {
-            assert!(matches!(next(), Heard::Ready));
+        if !refused {
+            assert_eq!(next(), Heard::Ready);
+            assert!(!shouts || app.shout(), "nobody listened");
+        }
+        if refused || shouts {
+            assert_eq!(next(), Heard::Unsure);
+            assert_eq!(next(), Heard::Gone);
         }
         drop(stop);
+    }
+}
+
+#[test]
+fn a_listener_waits_for_an_app_that_joins_late() {
+    use controls::bus::page::Heard;
+    let mut app = fake::App::start((500, 400));
+    app.leave();
+    let socket = app.socket.clone();
+    let address = format!("unix:path={}", socket.display());
+    let (tell, heard) = std::sync::mpsc::channel();
+    let found = move |heard| tell.send(heard).is_ok();
+    let socket = Box::new(move || Some(socket));
+    let _stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
+    let early = heard.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "it gave up: {early:?}");
+    let builder = zbus::blocking::connection::Builder::address(address.as_str());
+    let _late = builder.unwrap().build().unwrap();
+    // It found the app: only then it asks the registry, which is gone.
+    let next = || heard.recv_timeout(Duration::from_millis(1500));
+    assert_eq!(next(), Ok(Heard::Unsure));
+    assert_eq!(next(), Ok(Heard::Gone));
+}
+
+/// The clipboard can change between the yes and the key, for example by a
+/// program in the terminal.
+#[test]
+fn a_yes_to_paste_is_for_one_clipboard() {
+    let Some(mut a) = Attack::on("Terminal", "org.gnome.Console", "", &[]) else {
+        return;
+    };
+    for swapped in [false, true] {
+        a.look();
+        a.w.data.state.copy_to_clipboard("ls".into());
+        a.send(key("ctrl+shift+v"), None);
+        let q = a.w.asked();
+        assert!(q.contains("Paste this") && q.contains("\"ls\""), "{q}");
+        a.w.press(true);
+        if swapped {
+            a.w.data.state.copy_to_clipboard("rm".into());
+        }
+        let done = if swapped {
+            Outcome::Changed
+        } else {
+            Outcome::Done
+        };
+        assert_eq!(a.w.outcome(&mut a.h), done);
     }
 }
 
@@ -1978,11 +2036,28 @@ fn a_browser_that_quits_ends_its_watch() {
     };
     a.app.frames(&[], true);
     assert!(a.stream(1000) > 0);
-    let watches = |a: &Attack| a.w.data.state.live.session.as_ref().unwrap().watches.len();
-    assert_eq!(watches(&a), 1);
+    assert_eq!(a.w.session().watches.len(), 1);
     a.app.leave();
-    a.stream(500);
-    assert_eq!(watches(&a), 0);
+    a.w.until("the watch stayed", |w| w.session().watches.is_empty());
+}
+
+// One that Core could not keep up with is watched no more, but only a browser
+// that still runs keeps its place.
+#[test]
+fn a_browser_that_core_lost_keeps_its_place_until_it_quits() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    let mut old = std::process::Command::new("true").spawn().unwrap();
+    old.wait().unwrap();
+    for (pid, left) in [(std::process::id(), 1), (old.id(), 0)] {
+        let s = a.w.data.state.live.session.as_mut().unwrap();
+        s.lose(pid);
+        a.w.turn();
+        assert_eq!(a.w.session().watches.len(), left);
+    }
 }
 
 // A card number in a field for a phone number, codes with a name, codes in

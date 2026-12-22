@@ -872,6 +872,21 @@ pub(in crate::live) mod fake {
             })
         }
 
+        /// One event that is longer than Core reads.
+        pub fn shout(&self) -> bool {
+            let Some(app) = self._app.as_ref().filter(|_| self.listened()) else {
+                return false;
+            };
+            let child = zbus::zvariant::ObjectPath::try_from("/button").unwrap();
+            let child = zbus::zvariant::Value::from((String::new(), child));
+            let long = "x".repeat(40_000);
+            let more = HashMap::from([("long", zbus::zvariant::Value::from(long))]);
+            let event = ("add:system", 0i32, 0i32, child, more);
+            let signal = "org.a11y.atspi.Event.Object";
+            app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event)
+                .is_ok()
+        }
+
         /// Wait until somebody listens. A busy computer takes a while.
         fn listened(&self) -> bool {
             (0..200).any(|_| {
