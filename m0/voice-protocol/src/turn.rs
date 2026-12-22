@@ -105,7 +105,9 @@ impl Turn {
                 self.stay = true;
                 return Ok(());
             }
-            (Stage::Transcribed(_) | Stage::Submitted { .. }, Body::Mute {})
+            // Core can still work on a request when the voice process is done
+            // with it, and in a conversation the microphone is open then.
+            (Stage::Transcribed(_) | Stage::Submitted { .. } | Stage::Done, Body::Mute {})
                 if self.stay && !self.muting =>
             {
                 self.muting = true;
@@ -140,6 +142,7 @@ impl Turn {
                 schema: *schema,
                 workspace_count: *workspace_count,
             },
+            (Stage::Done, Body::Cancel {}) if self.stay => Stage::Cancelling,
             (Stage::New | Stage::Done | Stage::Cancelling, _) => {
                 return Err(ProtocolError::InvalidTransition)
             }

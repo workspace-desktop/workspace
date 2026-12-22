@@ -966,6 +966,27 @@ fn muting_closes_the_microphone_and_keeps_the_answer() {
     for step in 0..=8 {
         assert!(advance(step).on_core(&message(Body::Mute {})).is_err());
     }
+    // Core still works on it, with the microphone open.
+    let done = || {
+        let mut turn = submitted();
+        turn.on_helper(&message(result())).unwrap();
+        turn
+    };
+    let mut turn = done();
+    turn.on_core(&message(Body::Mute {})).unwrap();
+    assert!(turn.is_muting() && turn.is_finished());
+    turn.on_helper(&muted).unwrap();
+    assert!(!turn.is_muting() && turn.is_finished());
+    let mut turn = done();
+    turn.on_core(&message(Body::Cancel {})).unwrap();
+    assert!(turn.is_cancelling());
+    turn.on_helper(&message(Body::Cancelled {})).unwrap();
+    assert!(turn.is_finished());
+    // Without a conversation nothing is open.
+    let mut turn = advance(8);
+    turn.on_helper(&message(result())).unwrap();
+    assert!(turn.on_core(&message(Body::Cancel {})).is_err());
+    assert!(turn.on_core(&message(Body::Mute {})).is_err());
 }
 
 #[test]
