@@ -615,7 +615,7 @@ pub(in crate::live) mod fake {
         address: Address,
         _app: Option<zbus::blocking::Connection>,
         listeners: Listeners,
-        peer: String,
+        pub peer: String,
         page: Page,
         pub title: &'static str,
         size: (i32, i32),
@@ -1032,6 +1032,35 @@ mod tests {
                 h: 200.,
             },
         }
+    }
+
+    // Core keeps the start of a long title, the app has all of it.
+    #[test]
+    fn a_window_with_a_long_title_is_found() {
+        const LONG: &str = concat!(
+            "A page with a very long title that goes on and on, about cats, ",
+            "dogs, birds, fish, horses, cows, sheep, goats and pigs, and who ",
+            "feeds them - Mozilla Firefox"
+        );
+        let mut app = App::start((500, 400));
+        app.title = LONG;
+        app.show(&[]);
+        let size = (500, 400);
+        let g = Geometry {
+            pid: std::process::id(),
+            serial: 0,
+            xdg: size,
+            surface: size,
+            inset: (0, 0),
+        };
+        let find = |title: &str| {
+            async_io::block_on(async {
+                let bus = Bus::connect(&app.socket).await.unwrap();
+                bus.root(&app.peer, &g, title).await.is_ok()
+            })
+        };
+        assert!(LONG.len() > 128 && find(&LONG[..128]));
+        assert!(!find(&LONG[..100]));
     }
 
     #[test]

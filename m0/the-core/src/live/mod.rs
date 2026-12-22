@@ -42,6 +42,8 @@ const FADES: Duration = Duration::from_millis(300);
 
 /// How long the user's hand must rest before Voice clicks or types again.
 const HAND_REST: Duration = Duration::from_secs(1);
+/// How often Core looks again whether a waiting picture may go on.
+const RETRY: Duration = Duration::from_millis(20);
 
 pub(in crate::live) fn state_file(name: &str) -> Option<std::path::PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
@@ -207,6 +209,11 @@ struct Session {
     /// The field that Voice typed plain words into just now.
     searched: Option<(String, String)>,
     waiting: VecDeque<eyes::Waiting>,
+    /// The first of these can't go on yet, and nothing may tell when it can.
+    blocked: bool,
+    /// The grant of this task ended for one at another place. What Core
+    /// learned about the windows stays for it.
+    moving: Option<TaskId>,
     checking: Option<eyes::Check>,
     hidden_input: Option<eyes::PendingInput>,
 }
@@ -359,7 +366,7 @@ impl Live {
         !self.approved.is_empty()
     }
 
-    /// He is dragging the W, so the pointer is ours.
+    /// The user drags the W, so the pointer is ours.
     pub(crate) fn dragging(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.dragging_face())
     }
@@ -443,7 +450,7 @@ fn screen_consent(
     if !hands {
         return format!("{title:?}\n\nVoice can look at apps on {screen}.{site} It can answer, circle things and write notes. It can't click or type there. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site.");
     }
-    format!("{title:?}\n\nVoice can see, click and type in apps on {screen}.{site} It can open apps and links. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site. Move the mouse or type to pause.")
+    format!("{title:?}\n\nVoice can see, click and type in apps on {screen}.{site} It can open apps and links. Pictures go to {recipient}.\n\nThis covers later spoken tasks until you lock the screen, log out, press Stop or Escape twice, or turn off access. Voice asks again for each new site. Voice waits while you use the mouse or keyboard.")
 }
 
 // The user has answered a question about this step. Say that it changed, so
@@ -705,6 +712,8 @@ impl TheCore {
             field: None,
             searched: None,
             waiting: VecDeque::new(),
+            blocked: false,
+            moving: None,
             checking: None,
             hidden_input: None,
         }));
@@ -868,7 +877,7 @@ impl TheCore {
                 s.motion_grace = None;
             }
         }
-        self.live_physical(false);
+        self.live_hand();
     }
 
     pub(crate) fn live_key_event(&mut self, pressed: bool, escape: bool) {
@@ -896,13 +905,30 @@ impl TheCore {
             self.stop_live();
             return;
         }
+        // Two hands in one field would mix their letters. The mouse alone
+        // changes no text. Voice looks again and decides anew.
+        let ok = match &mut self.live.session {
+            Some(s) => match s.typing.take() {
+                Some(t) => s.reply(t.id, Outcome::Stale).is_ok(),
+                None => true,
+            },
+            None => return,
+        };
+        self.live_hand();
+        if !ok {
+            self.stop_live();
+        }
+    }
+
+    /// The user's hand moved something.
+    fn live_hand(&mut self) {
         let Some(mut s) = self.live.session.take() else {
             return;
         };
         // The user must be able to answer Core's own dialog. No actions run
         // while it owns input, and all holds end before the dialog opens.
         if s.prompt.is_none() {
-            // His hand on the mouse or keys pauses nothing. Voice still looks
+            // The user's hand on the mouse or keys pauses nothing. Voice still looks
             // and answers. Its own clicks and keys wait until the hand rests,
             // and a key or button it holds lets go now. Only "pause", "stop"
             // and Escape twice stop work.
@@ -1151,6 +1177,21 @@ impl Session {
     }
 
     fn control(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
+        let done = self.change(core, task, action)?;
+        // A paused task comes back, and so must what it may not see.
+        if done && action == Control::Stop && self.grants.is_empty() {
+            self.tasks_over(core);
+        }
+        Ok(done)
+    }
+
+    fn tasks_over(&mut self, core: &mut TheCore) {
+        core.live.sites.tasks_over();
+        self.watches.clear();
+        self.moving = None;
+    }
+
+    fn change(&mut self, core: &mut TheCore, task: TaskId, action: Control) -> Result<bool, ()> {
         let Some(grant) = self.grants.get(&task) else {
             return Ok(false);
         };
@@ -1201,8 +1242,6 @@ impl Session {
         let mut grant = self.grants.remove(&task).ok_or(())?;
         self.references.prune(&self.grants);
         if self.grants.is_empty() {
-            core.live.sites.tasks_over();
-            self.watches.clear();
             self.preview = false;
         }
         if action == Control::Stop {
@@ -1451,8 +1490,16 @@ impl Session {
                         return self.answer(msg, Outcome::Paused);
                     }
                 }
+                // The user moved the window to another screen. The yes for the
+                // old one does not cover that.
+                let elsewhere = self.grants.get(&task).is_some_and(|g| {
+                    g.output.is_some()
+                        && core
+                            .live_source(place)
+                            .is_some_and(|(_, output)| output != g.output)
+                });
                 if let Some(g) = self.grants.get_mut(&task) {
-                    if g.place == *place {
+                    if g.place == *place && !elsewhere {
                         g.dirty = true;
                         g.refresh = true;
                         if g.output.is_none() || (g.rate, g.edge) != (per_second, longest_edge) {
@@ -1476,7 +1523,12 @@ impl Session {
                         return self.answer(msg, Outcome::Done);
                     }
                 }
-                self.control(core, task, Control::Stop)?;
+                if self.grants.is_empty() && self.moving.is_some_and(|t| t != task) {
+                    self.tasks_over(core);
+                }
+                if self.change(core, task, Control::Stop)? {
+                    self.moving = Some(task);
+                }
                 if self.grants.len() >= LIMIT {
                     return self.answer(msg, Outcome::NotAllowed);
                 }
@@ -1988,7 +2040,11 @@ impl Session {
         if let Some(look) = &self.look {
             at = at.min(look.until);
         } else if !self.waiting.is_empty() && self.prompt.is_none() {
-            at = now;
+            at = if self.blocked {
+                at.min(now + RETRY)
+            } else {
+                now
+            };
         }
         if let Some(until) = self.memory_until {
             at = at.min(until);

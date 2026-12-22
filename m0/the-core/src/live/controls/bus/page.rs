@@ -708,8 +708,7 @@ impl Bus {
     async fn frames(&self, peer: &str, w: &Wanted) -> Result<Vec<String>> {
         let mut found = vec![];
         for path in self.children(peer, ROOT).await?.into_iter().take(32) {
-            // The compositor keeps the start of a long title.
-            let name: String = self.name(peer, &path).await?.chars().take(128).collect();
+            let name = eyes::title_of(&self.name(peer, &path).await?);
             if name == w.title && self.node(peer, &path).await?.visible() {
                 found.push(path);
             }

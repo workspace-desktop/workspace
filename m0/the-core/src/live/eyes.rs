@@ -459,12 +459,17 @@ impl Picture {
     }
 }
 
+/// The start of a title, as every picture and every question to the app has it.
+pub(super) fn title_of(title: &str) -> String {
+    title.chars().take(128).collect()
+}
+
 // The same shortened words in every picture and in what Core knows about it.
-fn described(window: u64, title: &str, app: &str) -> WindowInfo {
+pub(super) fn described(window: u64, title: &str, app: &str) -> WindowInfo {
     WindowInfo {
         window,
         app: app.chars().take(80).collect(),
-        title: title.chars().take(128).collect(),
+        title: title_of(title),
         area: Area {
             x: 0.,
             y: 0.,

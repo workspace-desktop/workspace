@@ -364,7 +364,9 @@ impl Session {
         if started.is_err() {
             let window = key(place, w.window);
             Self::learn(core, &window, (&w.title, &w.app), &Page::default(), now());
-            return self.look_first(core, msg);
+            // Core asks about the screen now, and reads the other windows
+            // before the first picture.
+            return false;
         }
         true
     }
@@ -437,6 +439,7 @@ impl Session {
     /// Pictures that wait until Core knows what they show. Only this sends a
     /// page to Voice for the first time.
     pub(super) fn check_waiting(&mut self, core: &mut TheCore) -> Result<(), ()> {
+        self.blocked = false;
         while self.look.is_none() && self.prompt.is_none() {
             let Some(mut w) = self.waiting.pop_front() else {
                 break;
@@ -478,13 +481,19 @@ impl Session {
                 }
                 let gap = now().saturating_sub(w.at_ns) / 1_000;
                 tracing::debug!(gap_us = gap, "Core reads the app for a picture");
-                if self
+                let failed = self
                     .start_look(core, &w.picture, i, &[], false, Why::Pictures)
-                    .is_err()
-                {
+                    .is_err();
+                if failed {
                     Self::learn(core, &window, (&i.title, &i.app), &Page::default(), now());
                 }
+                // Behind a tab preview the gate still wants a look for some
+                // seconds. Core has other work until then.
+                self.blocked = failed && core.live_gate_since(&place, i, w.at_ns) == Gate::Read;
                 self.waiting.push_front(w);
+                if self.blocked {
+                    break;
+                }
             } else if gates
                 .iter()
                 .any(|(i, _)| core.live_moved(&place, i, w.at_ns))
@@ -502,12 +511,14 @@ impl Session {
                 // listener wakes Core when it is done, or gives up within a
                 // second.
                 self.waiting.push_front(w);
+                self.blocked = true;
                 break;
             } else if let Some((_, ask)) = core.live_asks(&place, &w.picture.windows) {
                 let task = w.tasks[0];
                 self.waiting.push_front(w);
                 // A dialog may not cut off a sentence.
-                if !core.voice.recording() {
+                self.blocked = core.voice.recording();
+                if !self.blocked {
                     self.ask_site(core, task, ask)?;
                 }
                 break;

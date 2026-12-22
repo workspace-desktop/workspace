@@ -87,6 +87,7 @@ pub(crate) fn keys(
                 "shift" => 50,
                 "ctrl" => 37,
                 "alt" => 64,
+                "super" => 133,
                 "home" => 110,
                 "up" => 111,
                 "pageup" => 112,
@@ -160,4 +161,6 @@ fn active_german_layout_and_altgr() {
     let (all, text) = (Gesture::Key("ctrl+a".into()), Gesture::Type("Köln".into()));
     let both = [chords(all), chords(text)].concat();
     assert_eq!(chords(Gesture::Replace("Köln".into())), both);
+    assert_eq!(chords(Gesture::Key("super".into())), [(133, 0)]);
+    assert_eq!(chords(Gesture::Key("super+left".into())), [(113, SUPER)]);
 }

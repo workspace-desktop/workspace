@@ -78,6 +78,11 @@ impl Attack {
         self.w.middle()
     }
 
+    fn window(&self) -> u64 {
+        let win = self.w.data.state.focused_window().unwrap();
+        crate::layout::window_state(&win).unwrap().id
+    }
+
     fn send(&mut self, step: Step, words: Option<&str>) {
         self.n += 1;
         let mut msg = act(self.n, &self.picture, step);
@@ -838,6 +843,12 @@ fn a_game_asks_once_and_only_for_playing() {
     assert_eq!(a.tries(left(at)), Did::Said(Outcome::Done));
     assert_eq!(a.presses(), 1);
     assert_eq!(a.tries(key("w")), Did::Said(Outcome::Done));
+    for keys in [&["w"][..], &["ctrl", "w"], &["shift", "e"]] {
+        assert_eq!(a.tries(hold(keys, &[])), Did::Said(Outcome::Done));
+    }
+    for keys in [&["ctrl", "q"][..], &["Q", "Ctrl"], &["alt", "tab"]] {
+        a.must_ask(hold(keys, &[]), "Hold \"");
+    }
     for name in ["alt+f4", "super", "f12", "ctrl+q"] {
         a.must_ask(key(name), "Press the key");
     }
@@ -1342,6 +1353,24 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     a.stream(300);
     assert_eq!(a.stream(2000), 0, "a picture after the flash");
     assert_eq!(a.w.question(), None);
+    // The pause button does not open the window again. After a stop and a new
+    // yes, a new task may look.
+    a.w.data.state.live_control(TaskId(1), Control::Pause);
+    a.w.data.state.live_control(TaskId(1), Control::Resume);
+    assert_eq!(a.stream(1000), 0, "a picture after a pause");
+    // Nor does the same task at another place, and back.
+    let mut other = watch(1);
+    if let ToCore::Watch { place, .. } = &mut other {
+        *place = Place::Window { window: a.window() };
+    }
+    a.w.handle(other, false);
+    a.watch_again();
+    assert_eq!(a.stream(1000), 0, "a picture after another place");
+    a.w.data.state.live_control(TaskId(1), Control::Stop);
+    a.watch_again();
+    a.w.asked();
+    a.w.reply(true);
+    assert!(a.stream(1000) > 0, "no picture for a new task");
     // A frame of an open site changes nothing.
     let Some(mut b) = Attack::shop(&[fake::button("Photos", AREA)]) else {
         return;
@@ -1476,6 +1505,45 @@ fn pictures_wait_while_the_listener_is_behind() {
         times.iter().any(|t| *t > Duration::from_millis(400)),
         "{times:?}"
     );
+}
+
+// Behind a tab preview Core wants to look again and again for some seconds. A
+// look that can't even start may not keep Core from everything else.
+#[test]
+fn a_look_that_cannot_start_does_not_hold_up_core() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    let window = a.window().to_string();
+    let core = &mut a.w.data.state;
+    core.live.session.as_mut().unwrap().reads.test_bus = None;
+    let preview = |core: &mut TheCore| {
+        let now = crate::voice::monotonic_ns().unwrap();
+        let held = Some(vec![sites::Site::Held]);
+        core.live.sites.learn(&window, "Page", held, now);
+    };
+    preview(core);
+    paint(&a.p, &a.s, busy_page(1, "12"));
+    a.w.pump(&mut a.p);
+    a.w.data.state.live.metadata_changed();
+    let mut longest = Duration::ZERO;
+    let end = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < end {
+        let start = Instant::now();
+        a.w.turn();
+        longest = longest.max(start.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!a.w.session().waiting.is_empty(), "nothing had to wait");
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+    // The first question of a task looks too.
+    let core = &mut a.w.data.state;
+    core.live.approved.clear();
+    preview(core);
+    let start = Instant::now();
+    a.w.handle(watch(2), false);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(a.w.question().is_some());
 }
 
 #[test]

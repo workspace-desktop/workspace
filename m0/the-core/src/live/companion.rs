@@ -28,7 +28,7 @@ const MARGIN: i32 = 24;
 /// The gap between it and what it shows.
 const NEAR: i32 = 30;
 
-/// Where he put it: one place per screen, as a share of the free room, so a
+/// Where the user put it: one place per screen, as a share of the free room, so a
 /// place survives another resolution. `on` is the screen it lives on.
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -41,7 +41,7 @@ pub(super) struct Places {
 struct Place {
     x: f64,
     y: f64,
-    /// He dropped it on top of a window, so windows do not push it away.
+    /// The user dropped it on top of a window, so windows do not push it away.
     #[serde(default)]
     over: bool,
 }
@@ -60,12 +60,22 @@ impl Places {
 
     /// Off the compositor thread. Losing it only costs the remembered place.
     fn save(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static SAVED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         let (Some(path), Ok(text)) = (Self::path(), serde_json::to_string_pretty(self)) else {
             return;
         };
+        let number = ASKED.fetch_add(1, Relaxed) + 1;
         let _ = std::thread::Builder::new()
             .name("assistant-place".into())
             .spawn(move || {
+                // One at a time, and never an older place over a newer one.
+                let Ok(mut saved) = SAVED.lock() else { return };
+                if *saved > number {
+                    return;
+                }
+                *saved = number;
                 let next = path.with_extension("json.tmp");
                 if std::fs::write(&next, text + "\n").is_ok() {
                     let _ = std::fs::rename(next, path);
@@ -115,7 +125,7 @@ pub(super) struct Companion {
     face: Face,
     places: Places,
     drag: Option<Drag>,
-    /// The thing it is showing him, and until when.
+    /// The thing it is showing the user, and until when.
     visit: Option<(Rect, Instant)>,
     /// A note stands beside that thing.
     noted: bool,
@@ -198,8 +208,21 @@ impl Companion {
         if desk.hidden || work.size.w < 2 * side || work.size.h < 2 * side {
             return None;
         }
+        let mut never = desk.notes.to_vec();
+        never.push(desk.pill);
+        never.extend(desk.label);
+        if let Some(caret) = desk.caret {
+            // The line the user writes in, and the next one.
+            never.push(Rect::new(
+                caret.loc - Point::from((160, 40)),
+                (caret.size.w + 320, caret.size.h + 90).into(),
+            ));
+        } else if self.typed.is_some_and(|t| now < t + TYPING) {
+            never.extend(desk.focused);
+        }
         if let Some((spot, _)) = self.visit.filter(|(r, _)| work.contains(middle(*r))) {
-            // Stand beside it without covering it, its note or the pill.
+            // Stand beside it without covering it, its note or the pill. If
+            // no side is free it stays where it lives.
             let c = middle(spot) - Point::from((side / 2, side / 2));
             let end = spot.loc + spot.size;
             let right = Point::from((end.x + NEAR, c.y));
@@ -216,14 +239,11 @@ impl Companion {
             let places = places.map(|at| inside(work, side, at));
             let free = |at: &Location| {
                 let r = Rect::new(*at, (side, side).into());
-                let taken = [spot, desk.pill];
-                !taken
-                    .iter()
-                    .chain(&desk.label)
-                    .chain(desk.notes)
-                    .any(|t| t.overlaps(r))
+                !spot.overlaps(r) && !never.iter().any(|t| t.overlaps(r))
             };
-            return places.into_iter().find(free).or(Some(places[0]));
+            if let Some(at) = places.into_iter().find(free) {
+                return Some(at);
+            }
         }
         let mut home = self.places.home(desk.name, work, side);
         if let Some(label) = desk.label {
@@ -232,18 +252,6 @@ impl Companion {
                 home = inside(work, side, (home.x, label.loc.y - 8 - side).into());
             }
         }
-        let mut never = desk.notes.to_vec();
-        never.push(desk.pill);
-        never.extend(desk.label);
-        if let Some(caret) = desk.caret {
-            // The line he writes in, and the next one.
-            never.push(Rect::new(
-                caret.loc - Point::from((160, 40)),
-                (caret.size.w + 320, caret.size.h + 90).into(),
-            ));
-        } else if self.typed.is_some_and(|t| now < t + TYPING) {
-            never.extend(desk.focused);
-        }
         let over = self.places.screens.get(desk.name).is_some_and(|p| p.over);
         if !over {
             let taken: Vec<_> = never.iter().chain(desk.windows).copied().collect();
@@ -251,13 +259,13 @@ impl Companion {
                 return Some(at);
             }
         }
-        // Windows fill the screen. Stay on top of them, away from his typing.
+        // Windows fill the screen. Stay on top of them, away from the text.
         nearest(work, side, home, &never)
     }
 }
 
 impl Session {
-    /// The state worth showing: one that needs him, then work, then the rest.
+    /// The state worth showing: one that needs the user, then work, then the rest.
     pub(super) fn mood(&self) -> (Mood, u64) {
         let tasks = self.status.as_ref().map_or(&[][..], |s| &s.tasks);
         let has = |state| tasks.iter().any(|t| t.state == state);
@@ -352,7 +360,7 @@ impl Session {
 }
 
 impl TheCore {
-    /// He let go of the companion. A press without a drag opens the task list.
+    /// The user let go of the companion. A press without a drag opens the task list.
     pub(super) fn release_face(&mut self) -> bool {
         let Some(mut s) = self.live.session.take() else {
             return false;
@@ -404,7 +412,7 @@ impl TheCore {
         let Some(area) = self.space.output_geometry(output) else {
             return;
         };
-        // While he speaks, his voice leads. After that the tasks do.
+        // While the user speaks, the voice leads. After that the tasks do.
         let spoken = self
             .voice
             .assistant_state(now)
@@ -491,7 +499,7 @@ impl TheCore {
         let side = scene.options.size;
         let name = scene.output.name();
         if !self.space.outputs().any(|o| o.name() == c.places.on) {
-            // Start on the screen he is using.
+            // Start on the screen in use.
             let at = self.seat.get_pointer().map(|p| p.current_location());
             c.places.on = at.map_or_else(|| name.clone(), |p| self.output_name_at(p));
         }
@@ -563,7 +571,7 @@ impl TheCore {
         if !body.overlaps(area) && !c.face.bounds.overlaps(area) {
             return all;
         }
-        // It trails his hand a little, and travels in about half a second.
+        // It trails the hand a little, and travels in about half a second.
         let pull = if c.drag.is_some() { 60. } else { 9. };
         c.face.render(renderer, scene, body, pull, 1., now, out);
         all || c.face.gliding && !(area.contains_rect(body) && area.contains_rect(c.face.bounds))
@@ -632,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn it_never_covers_his_typing() {
+    fn it_never_covers_the_text_being_typed() {
         let now = Instant::now();
         let mut c = companion(now);
         let full = [rect(100, 32, 1920, 1048)];
@@ -646,6 +654,25 @@ mod tests {
         let at = c.plan(&d, SIDE, now).unwrap();
         assert!(!body(at).overlaps(rect(1740, 960, 322, 108)));
         assert!(!body(at).overlaps(d.pill));
+        // Showing something is no reason to cover it either.
+        c.visit(rect(1900, 940, 20, 20), false, now);
+        let at = c.plan(&d, SIDE, now).unwrap();
+        assert!(!body(at).overlaps(rect(1740, 960, 322, 108)), "{at:?}");
+        d.caret = None;
+        assert_eq!(c.plan(&d, SIDE, now), None);
+    }
+
+    #[test]
+    fn it_stays_home_if_no_side_of_a_thing_is_free() {
+        let now = Instant::now();
+        let mut c = companion(now);
+        let mut d = desk(&[]);
+        d.work = rect(0, 0, 800, 600);
+        d.pill = rect(250, 8, 300, 56);
+        let home = c.plan(&d, 80, now);
+        c.visit(rect(450, 10, 20, 20), false, now);
+        assert!(home.is_some());
+        assert_eq!(c.plan(&d, 80, now), home);
     }
 
     #[test]
@@ -715,7 +742,7 @@ mod tests {
             ..desk(&[])
         };
         assert_eq!(c.plan(&other, SIDE, now), Some((1940, 32).into()));
-        // He may put it on a window. It stays there.
+        // The user may put it on a window. It stays there.
         let windows = [rect(300, 200, 800, 600)];
         assert_ne!(c.plan(&desk(&windows), SIDE, now), Some((500, 300).into()));
         c.places.set("DP-1", work, SIDE, (500, 300).into(), true);

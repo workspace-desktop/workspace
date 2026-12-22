@@ -84,7 +84,8 @@ impl Geometry {
             return None;
         }
         let (title, app) = crate::overview::window_metadata(win);
-        if title != info.title || app != info.app || !eyes::allowed(&title, &app) {
+        let same = eyes::described(info.window, &title, &app);
+        if same.title != info.title || same.app != info.app || !eyes::allowed(&title, &app) {
             return None;
         }
         Self::size(win, dh)
@@ -234,9 +235,13 @@ use std::{
 // The session can shut down a guard even while a worker is still
 // waiting for the launcher's address. No worker owns the setting.
 struct Desktop {
+    since: Instant,
     parent: UnixStream,
     path: Arc<OnceLock<Option<PathBuf>>>,
 }
+/// After no address, Core starts no new process for this long.
+const ADDRESS_AGAIN: Duration = Duration::from_secs(10);
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         let _ = self.parent.shutdown(std::net::Shutdown::Both);
@@ -261,9 +266,15 @@ impl Desktop {
             })
             .ok()?;
         Some(Self {
+            since: Instant::now(),
             parent,
             path: Arc::default(),
         })
+    }
+
+    /// It gave no address, and that was a while ago. Another one may.
+    fn failed(&self) -> bool {
+        self.path.get() == Some(&None) && self.since.elapsed() > ADDRESS_AGAIN
     }
 
     fn address(parent: UnixStream) -> Option<PathBuf> {
@@ -324,7 +335,7 @@ impl Reads {
             };
             return Some((slot, Box::new(socket), wake));
         }
-        if self.desktop.is_none() {
+        if self.desktop.as_ref().is_none_or(Desktop::failed) {
             self.desktop = Some(Desktop::start()?);
         }
         let guard = self.desktop.as_ref()?;
@@ -582,6 +593,7 @@ mod tests {
         let (parent, child) = UnixStream::pair().unwrap();
         let pending = parent.try_clone().unwrap();
         let guard = Desktop {
+            since: Instant::now(),
             parent,
             path: Arc::default(),
         };
@@ -589,6 +601,25 @@ mod tests {
         drop(guard);
         assert!(!alive(&child));
         assert!(Desktop::address(pending).is_none());
+    }
+
+    #[test]
+    fn a_missing_address_is_asked_for_again_later() {
+        let ages = [Duration::ZERO, ADDRESS_AGAIN + Duration::from_secs(1)];
+        for (age, address, again) in [
+            (ages[0], None, false),
+            (ages[1], None, true),
+            (ages[1], Some("/run/bus".into()), false),
+        ] {
+            let guard = Desktop {
+                since: Instant::now().checked_sub(age).unwrap(),
+                parent: UnixStream::pair().unwrap().0,
+                path: Arc::default(),
+            };
+            assert!(!guard.failed(), "it is still being read");
+            guard.path.set(address.clone()).unwrap();
+            assert_eq!(guard.failed(), again, "{age:?} {address:?}");
+        }
     }
 
     #[test]

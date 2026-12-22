@@ -246,7 +246,7 @@ impl Bus {
         let name: zbus::zvariant::OwnedValue = self
             .call(peer, &selected.0, PROPS, "Get", &(ACCESS, "Name"))
             .await?;
-        if String::try_from(name)? != title {
+        if eyes::title_of(&String::try_from(name)?) != title {
             return Err("title".into());
         }
         Ok((selected.0, selected.1, selected.2, node))

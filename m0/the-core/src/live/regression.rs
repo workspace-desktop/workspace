@@ -1227,6 +1227,44 @@ fn unplug_replug_and_disable_preserve_only_the_same_monitor_consent() {
 }
 
 #[test]
+fn a_window_on_another_screen_needs_a_yes_for_that_screen() {
+    let mut w = World::new();
+    plug(
+        &mut w.data.state,
+        "DP-2",
+        crate::screenfit::desk::DP2_ID,
+        (1920, 1080),
+        Transform::Normal,
+        Scale::Integer(1),
+        (1600, 0),
+    );
+    let mut p = w.client();
+    let _win = w.window(&mut p, "Document", "org.example.Editor");
+    w.settle();
+    let mut h = w.live();
+    let win = w.data.state.focused_window().unwrap();
+    let watch = ToCore::Watch {
+        task: TaskId(1),
+        place: Place::Window {
+            window: crate::layout::window_state(&win).unwrap().id,
+        },
+        per_second: 10,
+        longest_edge: 800,
+    };
+    for approved in [true, false] {
+        w.handle(watch.clone(), approved);
+        assert_eq!(result(&mut h), Outcome::Done);
+        assert!(!w.data.state.live.deciding());
+    }
+    w.data.state.space.map_element(win, (2000, 100), false);
+    w.handle(watch, false);
+    assert!(w.data.state.live.deciding());
+    let question = &w.session().prompt.as_ref().unwrap().body;
+    assert!(question.contains("DP-2"), "{question}");
+    assert!(w.session().grants.is_empty());
+}
+
+#[test]
 fn missing_renderer_waits_for_the_capture_interval() {
     let mut w = World::new();
     w.settle();
@@ -1419,6 +1457,25 @@ fn terminal_paste_needs_plain_text_to_preview() {
     );
     assert!(!w.data.state.live.deciding());
     assert_eq!(result(&mut h), Outcome::NotAllowed);
+    // More keys make it no other step.
+    w.handle(
+        ToCore::Act {
+            words: None,
+            read: None,
+            task: TaskId(1),
+            frame: 1,
+            id: 22,
+            step: Step::Hold {
+                keys: ["ctrl", "shift", "v", "enter"].map(String::from).into(),
+                buttons: vec![],
+                look: None,
+                ms: 200,
+            },
+        },
+        false,
+    );
+    assert!(!w.data.state.live.deciding());
+    assert_eq!(result(&mut h), Outcome::NotAllowed);
     w.data.state.copy_to_clipboard("hello there".into());
     w.handle(request, false);
     assert!(w.data.state.live.deciding());
@@ -1481,6 +1538,18 @@ fn controls_follow_only_a_current_focused_window() {
     w.pump(&mut p);
     let pic = picture(&w.data.state);
     assert!(pic.controls(&w.data.state, window, true).is_some());
+    // A picture has only the start of a long title. Core looks at all of it.
+    let long = format!("Document {}", "about cats ".repeat(20));
+    top.set_title(long.clone());
+    w.pump(&mut p);
+    let cut = picture(&w.data.state);
+    assert!(cut.windows[0].title.len() < long.len());
+    assert!(cut.controls(&w.data.state, window, true).is_some());
+    top.set_title(format!("{long} enter password"));
+    w.pump(&mut p);
+    assert!(cut.controls(&w.data.state, window, true).is_none());
+    top.set_title("Document".into());
+    w.pump(&mut p);
     let _other = w.window(&mut p, "Document", "org.example.Editor");
     assert!(pic.controls(&w.data.state, window, true).is_none());
 }
@@ -2989,6 +3058,45 @@ fn text_stops_when_the_cursor_goes_to_another_field() {
             ends_well || start.elapsed() < Duration::from_millis(500),
             "{name}"
         );
+    }
+}
+
+// A key, a click or a turn of the wheel in the middle of a text ends it. The
+// mouse alone does not.
+#[test]
+fn text_stops_when_the_user_types_too() {
+    let Some((mut w, mut p, s, mut h, _app, _keep)) = one_page() else {
+        return;
+    };
+    let _field = field(&p, 60);
+    type Hand = fn(&mut TheCore);
+    let cases: [(&str, Hand, bool); 4] = [
+        ("the mouse moves", |c| c.live_pointer_distance(5.), true),
+        ("a key goes up", |c| c.live_key_event(false, false), true),
+        ("a key goes down", |c| c.live_key_event(true, false), false),
+        ("a click", |c| c.live_physical(false), false),
+    ];
+    for (id, (name, hand, ends_well)) in cases.into_iter().enumerate() {
+        w.data.state.live.session.as_mut().unwrap().hand = None;
+        paint(&p, &s, busy_page(0, "12"));
+        let picture = w.look(&mut p, &mut h);
+        let text = "a".repeat(if ends_well { 400 } else { 4000 });
+        let step = Step::Type {
+            text,
+            replace: false,
+        };
+        w.handle(act(id as u64, &picture, step), false);
+        while w.session().typing.is_none() {
+            w.turn();
+        }
+        hand(&mut w.data.state);
+        assert_eq!(w.session().typing.is_some(), ends_well, "{name}");
+        let expected = if ends_well {
+            Outcome::Done
+        } else {
+            Outcome::Stale
+        };
+        assert_eq!(w.outcome(&mut h), expected, "{name}");
     }
 }
 

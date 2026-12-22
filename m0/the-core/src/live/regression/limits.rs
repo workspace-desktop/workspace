@@ -107,6 +107,17 @@ fn no_picture_of_a_site_leaves_core_before_the_user_agrees() {
     w.data.state.live.metadata_changed();
     assert_eq!(w.frames(&mut h, 300), 0);
     assert!(w.question().is_none());
+    // Until then Core looks now and then, not all the time.
+    let core = &mut w.data.state;
+    let s = core.live.session.as_mut().unwrap();
+    assert!(!s.waiting.is_empty() && s.look.is_none());
+    if let Some((_, token)) = s.timer.take() {
+        core.loop_handle.remove(token);
+    }
+    let before = Instant::now();
+    w.turn();
+    let next = w.session().timer.as_ref().unwrap().0;
+    assert!(next >= before + RETRY, "{:?}", next - before);
     w.data.state.voice.record(false);
     let question = w.asked();
     assert!(

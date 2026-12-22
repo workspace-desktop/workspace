@@ -130,6 +130,13 @@ pub(super) fn searches(text: &str) -> bool {
     !text.contains([':', '/', '\\']) && (text.contains(' ') || !text.contains('.'))
 }
 
+fn walks(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "ctrl" | "shift" | "space" | "w" | "a" | "s" | "d" | "up" | "down" | "left" | "right"
+    )
+}
+
 fn plays(step: &Step) -> bool {
     let plain = |key: &String| {
         let key = key.to_ascii_lowercase();
@@ -144,7 +151,12 @@ fn plays(step: &Step) -> bool {
     match step {
         Step::Click { .. } | Step::Drag { .. } => true,
         Step::Press { key } => plain(key) && !key.contains('+'),
-        Step::Hold { keys, .. } => keys.iter().all(plain),
+        // Ctrl is for crouching. With a letter that moves nobody it is a
+        // shortcut, and Ctrl+Q quits many games.
+        Step::Hold { keys, .. } => {
+            let has_ctrl = keys.iter().any(|k| k.eq_ignore_ascii_case("ctrl"));
+            keys.iter().all(|k| plain(k) && (!has_ctrl || walks(k)))
+        }
         _ => false,
     }
 }

@@ -114,8 +114,7 @@ fn only_words_for_workspace_end_a_refusal() {
     }
 }
 
-// He keeps his hand on the mouse while he talks (2026-12-18, "Workspace, can
-// you see T3 Code?" came back "Paused").
+// A hand stays on the mouse while its owner talks. The answer was "Paused".
 #[test]
 fn a_hand_on_the_mouse_while_talking_stops_nothing() {
     let mut w = World::new();
