@@ -2130,12 +2130,11 @@ mod tests {
         let name = || known_window_app("org.example.Notes").map(|i| i.name);
         assert_eq!(name(), None, "the first question read the folders");
         let start = std::time::Instant::now();
-        while name().is_none() {
+        while name().is_none() || window_apps().building {
             assert!(start.elapsed() < std::time::Duration::from_secs(20));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(name().as_deref(), Some("Notes"));
-        assert!(!window_apps().building);
     }
 
     #[test]
