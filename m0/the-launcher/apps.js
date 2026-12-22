@@ -181,7 +181,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
 // A GIO launch context carrying the same environment the direct spawn uses: the
 // layer-shell preload stripped and `extraEnv` applied. `base` is a caller's own
 // context to prepare instead of a fresh one.
-function launchContext(extraEnv = [], base = null) {
+export function launchContext(extraEnv = [], base = null) {
     const ctx = base instanceof Gio.AppLaunchContext ? base : new Gio.AppLaunchContext();
     // GIO reports the pid of a process it forked itself; a DBus activation
     // reports none. The placeholder ties its app id fallback to this pid.
@@ -300,7 +300,7 @@ export function openUriOnCore(uri, { contentType = null } = {}) {
             return;
         }
     }
-    if (!Gio.AppInfo.launch_default_for_uri(uri, null)) throw new Error(`nothing opens ${uri}`);
+    if (!Gio.AppInfo.launch_default_for_uri(uri, launchContext())) throw new Error(`nothing opens ${uri}`);
 }
 
 // Prefix argv with `systemd-run --user --scope --slice=app.slice` when the

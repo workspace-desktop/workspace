@@ -8,8 +8,8 @@ import system from 'system';
 
 import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
 import {
-    appSliceArgv, procStartTime, recordLaunchedApp, sanitizeChildEnv, spawnArgvOnCore,
-    spawnOnCore,
+    appSliceArgv, openUriOnCore, procStartTime, recordLaunchedApp, sanitizeChildEnv,
+    spawnArgvOnCore, spawnOnCore,
 } from '../apps.js';
 
 // Launches below must not land in a record file from the environment.
@@ -514,6 +514,35 @@ check('sanitizeChildEnv strips only the defaults the shell marked', () => {
         [],
         'the marked GL default is stripped too'
     );
+});
+
+check('an app that GIO starts gets none of the settings of the shell', () => {
+    const shell = {
+        LD_PRELOAD: 'libgtk4-layer-shell.so.0',
+        GSK_RENDERER: 'gl',
+        THESHELL_DEFAULT_GSK_RENDERER: 'gl',
+        GLIBC_TUNABLES: 'glibc.malloc.arena_max=2',
+        THESHELL_DEFAULT_GLIBC_TUNABLES: '1',
+    };
+    const before = Object.keys(shell).map((name) => [name, GLib.getenv(name)]);
+    const open = Gio.AppInfo.launch_default_for_uri;
+    let env = null;
+    Gio.AppInfo.launch_default_for_uri = (_uri, ctx) => {
+        env = ctx?.get_environment() ?? null;
+        return true;
+    };
+    try {
+        for (const [name, value] of Object.entries(shell)) GLib.setenv(name, value, true);
+        openUriOnCore('theshell-no-handler://x');
+    } finally {
+        Gio.AppInfo.launch_default_for_uri = open;
+        for (const [name, value] of before) {
+            if (value === null) GLib.unsetenv(name);
+            else GLib.setenv(name, value, true);
+        }
+    }
+    if (env === null) throw new Error('no launch context');
+    eq(env.filter((e) => Object.hasOwn(shell, e.slice(0, e.indexOf('=')))), []);
 });
 
 if (failures) {

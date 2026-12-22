@@ -18,7 +18,7 @@ import Pango from 'gi://Pango';
 // LD_PRELOAD shim stripped, so opened apps land on the CORE's display instead
 // of being handed to the host session by DBus activation (and GTK2/3/Qt apps
 // don't crash under the GTK4 shim).
-import { spawnOnCore } from '../the-launcher/apps.js';
+import { launchContext, spawnOnCore } from '../the-launcher/apps.js';
 
 // Category → the kinds macOS groups by. Order = display order of the stacks.
 const STACK_ORDER = ['Folders', 'Images', 'Documents', 'Videos', 'Music', 'Archives', 'Apps', 'Other'];
@@ -126,7 +126,7 @@ function launchEntry(entry) {
             spawnOnCore(handler, [entry.path]);
         } else {
             // No registered handler — the GIO fallback beats refusing to open.
-            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(entry.path).get_uri(), null);
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(entry.path).get_uri(), launchContext());
         }
     } catch (e) {
         logError(e, `the-wallpaper: could not open ${entry.path}`);
