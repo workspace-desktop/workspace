@@ -501,7 +501,7 @@ fn no_picture_of_the_screen_has_the_words_of_the_room() {
     assert!(part(&label[0], rect, 0).iter().any(|p| *p != 0));
     assert!(take(&mut s, false) == before);
     assert!(take(&mut s, true) != before);
-    // The label is in his own pictures, but not the words from the room: they
+    // The label is in the user's own pictures, but not the words from the room: they
     // were for nobody. The state line takes their place.
     use smithay::backend::renderer::element::Element;
     let output = s.screens[0].output.clone();

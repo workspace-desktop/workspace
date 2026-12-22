@@ -713,7 +713,7 @@ impl Motion {
     }
 
     /// Reduced motion shows one still pose for each state. Only the light
-    /// answers the voice, because it tells him that the microphone hears him.
+    /// answers the voice, because it shows that the microphone hears something.
     fn rest(&mut self, sense: &Senses, dt: f32) {
         let mut pose = match sense.mood {
             Mood::Sleep => Clip::Fold.sample(1.),

@@ -1699,8 +1699,8 @@ fn turning_screen_tasks_on_asks_again() {
 #[path = "label_tests.rs"]
 mod label;
 
-/// What he does after one request: ask for the next thing, and later close the
-/// label. He must not learn a word for the first or close two things.
+/// What a user does after one request: ask for the next thing, and later close the
+/// label. Nobody should have to learn a word for the first or close two things.
 #[test]
 fn the_next_request_needs_no_name_and_the_label_closes_everything() {
     if !isolated("the_next_request_needs_no_name_and_the_label_closes_everything") {

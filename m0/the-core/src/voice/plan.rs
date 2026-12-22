@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn a_request_that_names_a_closed_app_is_told_so() {
         assert!(names_closed("open t3 code", &["t3code".to_string()]).is_some());
-        // His T3 Code calls itself "T3 Code (Beta)".
+        // T3 Code calls itself "T3 Code (Beta)".
         let his = closed_names(Some("T3 Code (Beta)"), "com.t3tools.T3Code");
         assert_eq!(names_closed("Can you see t3 code?", &his), Some("T3 Code"));
         let bare = closed_names(None, "com.t3tools.T3Code");
