@@ -210,8 +210,8 @@ const check = (v) => {
 export const roundHalfAway = (v) => Math.sign(v) * Math.round(Math.abs(v));
 
 // No double is exactly pi, so sin(pi) comes out as 1.2e-16. A result that small
-// next to its angle is 0.
-const wave = (v, x) => (Math.abs(v) <= Math.abs(x) * Number.EPSILON ? 0 : v);
+// next to its angle is 0. The limit keeps the results of huge angles.
+const wave = (v, x) => (Math.abs(v) <= Math.min(Math.abs(x) * Number.EPSILON, 1e-9) ? 0 : v);
 
 function applyFunction(name, x) {
     switch (name) {
