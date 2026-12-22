@@ -106,6 +106,7 @@ const SKIPPED: u64 = 1024 * 1024;
 struct Bus {
     socket: Socket,
     name: String,
+    path: PathBuf,
     /// A reply was not read to its end. Every later one would be read from
     /// the wrong place.
     broken: AtomicBool,
@@ -114,13 +115,13 @@ struct Bus {
 }
 
 /// Core's own connections. An app is never one of them, even when a test
-/// runs the app in Core's process.
-static OWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// runs the app in Core's process. Each bus counts its names from the start.
+static OWN: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
 impl Drop for Bus {
     fn drop(&mut self) {
         if let Ok(mut own) = OWN.lock() {
-            own.retain(|n| *n != self.name);
+            own.retain(|(path, n)| (path, n) != (&self.path, &self.name));
         }
     }
 }
@@ -154,13 +155,14 @@ impl Bus {
         let mut bus = Self {
             socket: s,
             name: String::new(),
+            path: path.into(),
             broken: AtomicBool::new(false),
             missed: AtomicBool::new(false),
         };
         bus.name = bus.daemon("Hello", &()).await?;
         if let Ok(mut own) = OWN.lock() {
             if own.len() < 64 {
-                own.push(bus.name.clone());
+                own.push((bus.path.clone(), bus.name.clone()));
             }
         }
         Ok(bus)
@@ -264,7 +266,13 @@ impl Bus {
         for name in names
             .into_iter()
             .filter(|n| n.starts_with(':') && *n != self.name)
-            .filter(|n| OWN.lock().is_ok_and(|own| !own.contains(n)))
+            .filter(|n| {
+                let own = OWN.lock();
+                own.is_ok_and(|own| {
+                    !own.iter()
+                        .any(|(path, name)| (path, name) == (&self.path, n))
+                })
+            })
         {
             let owner = match self.daemon("GetConnectionUnixProcessID", &name).await {
                 Ok(owner) => Some(owner),

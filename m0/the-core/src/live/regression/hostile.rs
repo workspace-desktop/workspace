@@ -795,8 +795,11 @@ fn a_long_rest(app: &str, web: bool) {
         tries.find(|did| !matches!(did, Did::Asked(q) if q.contains("without a name")))
     };
     // The host stands in front, so Core still knows where it leads.
-    for n in [8100, 8200, 30_000] {
-        show(&a.app, link(long(wallet, n, "")));
+    let wide = |n| -> &'static str { Box::leak(format!("{wallet}{}", "ä".repeat(n)).into()) };
+    let links = [8100, 8200, 30_000].map(|n| long(wallet, n, ""));
+    for to in links.into_iter().chain([5000, 15_000].map(wide)) {
+        show(&a.app, link(to));
+        let n = to.len();
         assert_eq!(known(&mut a), Some(Did::Said(Outcome::NotAllowed)), "{n}");
     }
     let late = long("https://", 9000, "@www.paypal.com/");

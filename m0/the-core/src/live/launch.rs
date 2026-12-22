@@ -142,6 +142,8 @@ fn sandbox(run: &str, root: &std::path::Path, browser: bool) -> Result<Command, 
         "/etc/ld.so.cache",
         "/etc/ssl/certs",
         "/etc/ca-certificates",
+        // The start script of openSUSE's Firefox reads it.
+        "/etc/os-release",
     ] {
         cmd.args(["--ro-bind-try", path, path]);
     }
@@ -164,19 +166,13 @@ fn sandbox(run: &str, root: &std::path::Path, browser: bool) -> Result<Command, 
                 .arg(dir.join(socket))
                 .arg(format!("/run/app/{socket}"));
         }
-        cmd.args([
-            "--size",
-            "1048576",
-            "--tmpfs",
-            "/usr/lib/firefox/distribution",
-            "--ro-bind",
-        ])
-        .arg(dir.join("browser.json"))
-        .args([
-            "/usr/lib/firefox/distribution/policies.json",
-            "--remount-ro",
-            "/usr/lib/firefox/distribution",
-        ]);
+        cmd.args(["--size", "1048576", "--tmpfs", "/etc/firefox", "--ro-bind"])
+            .arg(dir.join("browser.json"))
+            .args([
+                "/etc/firefox/policies/policies.json",
+                "--remount-ro",
+                "/etc/firefox",
+            ]);
     }
     cmd.arg("--");
     Ok(cmd)
@@ -443,7 +439,7 @@ fn private_launch_has_only_the_granted_sockets() {
     assert!(args.contains(&"--clearenv".into()));
     assert!(args.contains(&"--unshare-net".into()));
     assert!(args.contains(&"/run/app/web".into()));
-    assert!(args.contains(&"/usr/lib/firefox/distribution/policies.json".into()));
+    assert!(args.contains(&"/etc/firefox/policies/policies.json".into()));
     assert_eq!(
         args.iter().filter(|s| s.starts_with("/run/user")).count(),
         5
@@ -542,14 +538,7 @@ fn live_sandbox_caps_each_writable_mount() {
         .windows(3)
         .any(|a| a == ["--dev-bind", "/dev/null", "/dev/tty"]));
     assert!(!args.iter().any(|arg| arg == "--dev"));
-    for dest in [
-        "/",
-        "/dev",
-        "/dev/shm",
-        "/tmp",
-        "/home/app",
-        "/usr/lib/firefox/distribution",
-    ] {
+    for dest in ["/", "/dev", "/dev/shm", "/tmp", "/home/app", "/etc/firefox"] {
         assert!(
             args.windows(4).any(|a| a[0] == "--size"
                 && a[1].parse::<usize>().is_ok_and(|v| v > 0)

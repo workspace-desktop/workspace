@@ -1154,9 +1154,12 @@ impl Bus {
                 .maybe(peer, path, "org.a11y.atspi.Hyperlink", "GetURI", &0i32)
                 .await?;
             // Nobody knows where the rest of a long one leads.
-            link = uri.map(|uri| {
-                long |= uri.len() > crate::live::sites::ADDRESS;
-                self::cut(uri, crate::live::sites::ADDRESS).0
+            link = uri.map(|mut uri| {
+                while uri.len() > crate::live::sites::ADDRESS {
+                    long = true;
+                    uri.pop();
+                }
+                uri
             });
         }
         Ok(Spot {
