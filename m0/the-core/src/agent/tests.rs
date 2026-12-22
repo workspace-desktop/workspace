@@ -158,6 +158,9 @@ fn uid_and_idle_deadlines() {
     );
 }
 
+/// How often waking a run still fails.
+static STUCK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 struct MockManager {
     stopped: std::sync::mpsc::Sender<String>,
     manual: bool,
@@ -224,6 +227,13 @@ impl MockManager {
     }
 
     fn thaw_unit(&self, unit: &str) -> fdo::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if STUCK
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(fdo::Error::Failed("ThawUnit failed".into()));
+        }
         let mut frozen = self.frozen.lock().unwrap();
         let Some(i) = frozen.iter().position(|u| u == unit) else {
             return Err(fdo::Error::Failed("The unit is not frozen".into()));
@@ -449,6 +459,19 @@ fn lock_freezes_runs() {
         // The worker answers again.
         assert!(!call(&manager, "screenshot", &id, "").unwrap().is_empty());
     }
+    // Waking them fails at first. They must not stay frozen.
+    manager.set_lock(true);
+    assert_eq!(
+        calls.recv_timeout(DEADLINE).unwrap(),
+        format!("freeze {slice}")
+    );
+    STUCK.store(3, std::sync::atomic::Ordering::Relaxed);
+    manager.set_lock(false);
+    assert_eq!(
+        calls.recv_timeout(DEADLINE).unwrap(),
+        format!("thaw {slice}")
+    );
+    assert!(!call(&manager, "screenshot", &id, "").unwrap().is_empty());
     // Closing a frozen run wakes its apps, or they could not end.
     manager.set_lock(true);
     assert_eq!(

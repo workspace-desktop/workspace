@@ -43,7 +43,15 @@ pub(super) fn freeze(slice: &str) -> zbus::Result<()> {
 }
 
 pub(super) fn thaw(slice: &str) -> zbus::Result<()> {
-    bounded(async { manager().await?.call("ThawUnit", &(slice,)).await })
+    const GONE: [&str; 2] = [
+        "org.freedesktop.systemd1.NoSuchUnit",
+        "org.freedesktop.systemd1.UnitInactive",
+    ];
+    match bounded(async { manager().await?.call("ThawUnit", &(slice,)).await }) {
+        // All apps have ended, so nothing is frozen.
+        Err(zbus::Error::MethodError(name, _, _)) if GONE.contains(&name.as_str()) => Ok(()),
+        result => result,
+    }
 }
 
 pub(super) fn stop(slice: &str) -> zbus::Result<()> {

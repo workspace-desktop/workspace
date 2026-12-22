@@ -15,7 +15,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Fedora and Debian, openSUSE, Arch.
+const LAUNCHERS: [&str; 3] = [
+    "/usr/libexec/at-spi-bus-launcher",
+    "/usr/libexec/at-spi2/at-spi-bus-launcher",
+    "/usr/lib/at-spi-bus-launcher",
+];
+
 pub(super) fn start(id: &str, dir: &Path) -> io::Result<UnixStream> {
+    let launcher = LAUNCHERS
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or(io::ErrorKind::NotFound)?;
     let (parent, mut lifetime) = UnixStream::pair()?;
     let (mut owner, control) = UnixStream::pair()?;
     File::create_new(dir.join("access.conf"))?.write_all(include_bytes!("access.conf"))?;
@@ -52,7 +63,8 @@ pub(super) fn start(id: &str, dir: &Path) -> io::Result<UnixStream> {
             "usr/lib",
             "/lib",
             "--symlink",
-            "usr/lib",
+            // Arch has a link there, others have the loader in it.
+            "usr/lib64",
             "/lib64",
             "--size",
             "8388608",
@@ -100,7 +112,7 @@ pub(super) fn start(id: &str, dir: &Path) -> io::Result<UnixStream> {
             "--chdir",
             "/tmp",
             "--",
-            "/usr/lib/at-spi-bus-launcher",
+            launcher,
             "--launch-immediately",
         ])
         .stdin(Stdio::null())

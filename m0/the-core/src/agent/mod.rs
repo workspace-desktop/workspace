@@ -347,7 +347,8 @@ struct Lock {
     user: bool,
     /// The name of an open game.
     game: Option<String>,
-    /// The user unlocked during this game.
+    /// The user unlocked while a game was open. Holds until none is: a game
+    /// can change its window and its name while it starts.
     waived: bool,
     /// Counts the changes, so a picture from before is not waited for.
     changes: u64,
@@ -551,7 +552,6 @@ impl Manager {
     pub(crate) fn set_lock(&self, on: bool) {
         self.change_lock(|lock| {
             lock.user = on;
-            // Unlocking holds until this game closes.
             lock.waived = !on && lock.game.is_some();
         });
     }
@@ -909,6 +909,7 @@ impl Manager {
         if action == "list" && id.is_empty() {
             return self.list(finish);
         }
+        let picture = action == "screenshot" || input.as_ref().is_some_and(|i| i.picture);
         let generation;
         let (reply, rx) = async_channel::bounded(1);
         let epoch;
@@ -1006,6 +1007,13 @@ impl Manager {
         let teardown = {
             let mut slot = self.slot.lock().unwrap();
             let suspended = slot.epoch != epoch;
+            // It can show what the user does since they took control.
+            if picture && result.is_ok() && slot.user.as_ref() == Some(&generation) {
+                return Err(match action {
+                    "input" => "InputSentButUserInControl",
+                    _ => "UserInControl",
+                });
+            }
             let run = slot.runs.get_mut(&generation).filter(|r| r.phase.active());
             if !suspended && (run.is_some() || result.is_err()) {
                 return result;
@@ -1153,18 +1161,19 @@ impl Manager {
                 };
                 // What the user has on the desktop goes on.
                 let hold = held && !busy;
-                if !hold {
+                if !hold && tries > 0 {
                     // Wake the apps before the screen asks them for frames. A
                     // freeze that failed may still have taken effect.
-                    if tries > 0 {
-                        let woken = systemd::thaw(&app_slice(&id))
-                            .or_else(|_| systemd::thaw(&app_slice(&id)));
-                        if let Err(error) = woken {
-                            tracing::warn!(%error, "Could not wake the apps of an agent run");
-                        }
+                    let woken =
+                        systemd::thaw(&app_slice(&id)).or_else(|_| systemd::thaw(&app_slice(&id)));
+                    if let Err(error) = &woken {
+                        tracing::warn!(%error, "Could not wake the apps of an agent run");
                     }
-                    tries = 0;
-                    frozen = false;
+                    // Frozen apps need it, so ask again in a second.
+                    if woken.is_ok() || !frozen {
+                        tries = 0;
+                        frozen = false;
+                    }
                 }
                 if paused != (hold || epoch % 2 == 1 && !busy) {
                     paused = !paused;
@@ -1280,7 +1289,11 @@ impl Manager {
                 let rest = fds.len();
                 fds.push(PollFd::new(&frames, PollFlags::IN));
                 fds.extend(readers.iter().map(|s| PollFd::new(&**s, PollFlags::IN)));
-                let retry = hold && launched && !frozen && tries < 5;
+                let retry = if hold {
+                    launched && !frozen && tries < 5
+                } else {
+                    frozen
+                };
                 let wait = retry.then_some(Timespec {
                     tv_sec: 1,
                     tv_nsec: 0,

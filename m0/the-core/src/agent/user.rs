@@ -98,6 +98,15 @@ pub(super) fn send(socket: &UnixDatagram, message: &impl serde::Serialize) -> io
     socket.send(&bytes).map(|_| ())
 }
 
+/// Half of what fits already waits for the worker.
+fn crowded(socket: &UnixDatagram) -> bool {
+    use smithay::reexports::rustix::net::sockopt::socket_send_buffer_size;
+    let mut waiting: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes one int. The socket stays open.
+    let asked = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut waiting) } == 0;
+    asked && socket_send_buffer_size(socket).is_ok_and(|size| waiting as usize > size / 2)
+}
+
 /// The next waiting message, if there is one.
 pub(super) fn receive<T: serde::de::DeserializeOwned>(
     socket: &UnixDatagram,
@@ -145,6 +154,10 @@ impl Manager {
             return Err("UnknownRun");
         }
         let socket = run.desk.socket.as_ref().ok_or("Unavailable")?;
+        // A slow worker may miss motion, but no release and not that the user left.
+        if matches!(act, Act::Move { .. } | Act::Wheel(_)) && crowded(socket) {
+            return Err("Busy");
+        }
         send(socket, act).map_err(|e| {
             if e.kind() != io::ErrorKind::WouldBlock {
                 tracing::warn!(error = %e, "agent: the worker takes no input");
@@ -296,8 +309,11 @@ impl Run {
             let Some(socket) = &self.desk.socket else {
                 return false;
             };
-            if send(socket, &Act::Keep).is_err() {
-                return false;
+            match send(socket, &Act::Keep) {
+                Ok(()) => (),
+                // Ending the run now would close the user's windows, so it goes on.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
             }
             self.desk.kept = true;
             self.feed.reset();

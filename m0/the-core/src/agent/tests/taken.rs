@@ -529,6 +529,36 @@ fn inside() {
     let revision = list(&manager, &id);
     typed(&manager, &id, &revision[0]).unwrap();
 
+    // The user takes control while a picture is on its way to the agent.
+    let taken = |_| {
+        manager.take(&id, keys()).unwrap();
+        Ok(())
+    };
+    let ask = |action, window: &str, input| {
+        let reply = zbus::block_on(manager.request_inner(action, &id, window, input, taken));
+        assert_eq!(manager.taken(), Some(id.clone()));
+        manager.give();
+        reply
+    };
+    assert_eq!(ask("screenshot", "", None), Err("UserInControl"));
+    assert_eq!(ask("windows", "", None), Ok(()));
+    let press = |picture| {
+        let window = &list(&manager, &id)[0];
+        let (handle, revision) = (&window["handle"], &window["revision"]);
+        let (_caller, job) = input_request(
+            &manager,
+            &id,
+            handle.as_str().unwrap(),
+            revision.as_u64().unwrap(),
+            input::Gesture::Key("Enter".into()),
+            picture,
+        )
+        .unwrap();
+        ask("input", "", Some(job))
+    };
+    assert_eq!(press(true), Err("InputSentButUserInControl"));
+    assert_eq!(press(false), Ok(()));
+
     // The lock takes it away from the user as well, and so does a locked session.
     manager.take(&id, keys()).unwrap();
     manager.set_lock(true);
@@ -540,6 +570,55 @@ fn inside() {
     assert_eq!(manager.taken(), None);
     manager.suspend(Suspension::LOCK, false);
     call(&manager, "stop", &id, "").unwrap();
+}
+
+#[test]
+fn a_slow_worker_still_hears_that_the_user_left() {
+    let manager = Manager::default();
+    manager.test_live_run("one", 1);
+    let (ours, worker) = UnixDatagram::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    worker.set_nonblocking(true).unwrap();
+    // Room for about ten messages.
+    smithay::reexports::rustix::net::sockopt::set_socket_send_buffer_size(&ours, 4096).unwrap();
+    let mut slot = manager.slot.lock().unwrap();
+    slot.runs.get_mut("one").unwrap().desk.socket = Some(ours);
+    drop(slot);
+    manager.take("one", Keys::default()).unwrap();
+    let motion = Act::Move {
+        x: 1.0,
+        y: 1.0,
+        dx: 1.0,
+        dy: 1.0,
+    };
+    let sent = (0..1000).take_while(|_| manager.user_act(&motion)).count();
+    assert!((1..1000).contains(&sent), "{sent}");
+    let key = |down| Act::Key { code: 38, down };
+    assert!(manager.user_act(&key(true)));
+    assert!(manager.user_act(&key(false)));
+    manager.give();
+    let mut buffer = vec![];
+    let mut hear = || -> Vec<Act> {
+        std::iter::from_fn(|| user::receive(&worker, &mut buffer).unwrap()).collect()
+    };
+    let heard = hear();
+    assert_eq!(heard[heard.len() - 3..], [key(true), key(false), Act::Give]);
+
+    // Stop never ends a run with a window on the desktop because its queue is full.
+    let mut slot = manager.slot.lock().unwrap();
+    let run = slot.runs.get_mut("one").unwrap();
+    run.desk.out = 1;
+    while user::send(run.desk.socket.as_ref().unwrap(), &motion).is_ok() {}
+    assert!(run.keep());
+    assert!(!run.desk.kept);
+    hear();
+    assert!(run.keep());
+    assert!(run.desk.kept);
+    assert_eq!(hear(), [Act::Keep]);
+    // A worker that is gone keeps nothing.
+    run.desk.kept = false;
+    drop(worker);
+    assert!(!run.keep());
 }
 
 #[test]
@@ -557,6 +636,9 @@ fn from_watch() {
     desk.data.state.agent_take();
     assert!(desk.data.state.agent_controlled());
     assert_eq!(manager.taken(), Some(id.clone()));
+    // An agent asks to show a run and does not throw the user out.
+    assert_eq!(desk.data.state.agent_open(&id, "DP-3"), Err("Busy"));
+    assert!(desk.data.state.agent_controlled());
     // Escape belongs to the app now. Super is the way back.
     desk.key(9);
     desk.key(38);
@@ -570,6 +652,7 @@ fn from_watch() {
     assert!(!desk.data.state.agent_controlled());
     assert_eq!(manager.taken(), None);
     assert!(desk.data.state.agent_watch.is_some());
+    desk.data.state.agent_open(&id, "DP-3").unwrap();
     desk.key(38);
     desk.settle(&mut client);
     assert_eq!(client.app.keys.len(), 4);

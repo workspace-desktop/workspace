@@ -243,6 +243,8 @@ impl TheCore {
             || self.rio.phase.is_some()
             || self.magic.sheet_open()
             || self.voice.held()
+            // An agent can ask for this too, while the user types in a run.
+            || self.agent_controlled()
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
             || (self.agent_watch.is_none()
                 && self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()))
