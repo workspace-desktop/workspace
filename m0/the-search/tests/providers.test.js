@@ -48,8 +48,8 @@ check('tailscale rows need the program', !settings.some((s) => s.row === 'tailsc
     && prepareSettings(index, { hasProgram: () => true }).some((s) => s.row === 'tailscale'));
 check('toggle subtitles', toggleSubtitle(true) === 'On' && toggleSubtitle(false) === 'Off' && toggleSubtitle(undefined) === 'Switch');
 check('arrange: exact app beats exact action', arrange({
-    actions: [{ score: 0 }], apps: [{ score: 0 }],
-}).map((g) => g.kind).join() === 'apps,actions');
+    actions: [{ title: 'Files', score: 0 }], apps: [{ title: 'Files', score: 0 }],
+}, 'files').map((g) => g.kind).join() === 'apps,actions');
 
 // Speed: every keystroke of a few typical queries, all providers on.
 const actions = prepareActions(actionsData, { surface: 'launcher' });

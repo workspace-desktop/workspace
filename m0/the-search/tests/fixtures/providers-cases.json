@@ -22,7 +22,8 @@
    "name": "Firefox",
    "keywords": [
     "browser",
-    "web"
+    "web",
+    "internet"
    ],
    "id": "org.mozilla.firefox.desktop"
   },
@@ -58,6 +59,14 @@
     "wiki"
    ],
    "id": "com.rustdesk.RustDesk.desktop"
+  },
+  {
+   "name": "Sudoku",
+   "keywords": [
+    "game",
+    "numbers"
+   ],
+   "id": "org.gnome.Sudoku.desktop"
   }
  ],
  "cases": [
@@ -1020,6 +1029,198 @@
      ],
      "subtitles": [
       ""
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "overview",
+   "query": "su",
+   "groups": [
+    {
+     "kind": "apps",
+     "titles": [
+      "Sudoku"
+     ],
+     "subtitles": [
+      ""
+     ]
+    },
+    {
+     "kind": "actions",
+     "titles": [
+      "Suspend"
+     ],
+     "subtitles": [
+      "Put the computer to sleep"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Sunset and sunrise",
+      "A wallpaper for each mode",
+      "Keyboard"
+     ],
+     "subtitles": [
+      "Displays",
+      "Appearance",
+      "Settings page"
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "overview",
+   "query": "suspend",
+   "groups": [
+    {
+     "kind": "actions",
+     "titles": [
+      "Suspend"
+     ],
+     "subtitles": [
+      "Put the computer to sleep"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Power",
+      "When the screen locks or goes blank"
+     ],
+     "subtitles": [
+      "Settings page",
+      "Power"
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "overview",
+   "query": "internet",
+   "groups": [
+    {
+     "kind": "apps",
+     "titles": [
+      "Firefox"
+     ],
+     "subtitles": [
+      ""
+     ]
+    },
+    {
+     "kind": "actions",
+     "titles": [
+      "Wi-Fi"
+     ],
+     "subtitles": [
+      "Switch"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Network"
+     ],
+     "subtitles": [
+      "Settings page"
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "launcher",
+   "query": "su",
+   "groups": [
+    {
+     "kind": "apps",
+     "titles": [
+      "Sudoku"
+     ],
+     "subtitles": [
+      ""
+     ]
+    },
+    {
+     "kind": "actions",
+     "titles": [
+      "Suspend"
+     ],
+     "subtitles": [
+      "Put the computer to sleep"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Sunset and sunrise",
+      "A wallpaper for each mode",
+      "Keyboard"
+     ],
+     "subtitles": [
+      "Displays",
+      "Appearance",
+      "Settings page"
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "launcher",
+   "query": "suspend",
+   "groups": [
+    {
+     "kind": "actions",
+     "titles": [
+      "Suspend"
+     ],
+     "subtitles": [
+      "Put the computer to sleep"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Power",
+      "When the screen locks or goes blank"
+     ],
+     "subtitles": [
+      "Settings page",
+      "Power"
+     ]
+    }
+   ]
+  },
+  {
+   "surface": "launcher",
+   "query": "internet",
+   "groups": [
+    {
+     "kind": "apps",
+     "titles": [
+      "Firefox"
+     ],
+     "subtitles": [
+      ""
+     ]
+    },
+    {
+     "kind": "actions",
+     "titles": [
+      "Wi-Fi"
+     ],
+     "subtitles": [
+      "Switch"
+     ]
+    },
+    {
+     "kind": "settings",
+     "titles": [
+      "Network"
+     ],
+     "subtitles": [
+      "Settings page"
      ]
     }
    ]

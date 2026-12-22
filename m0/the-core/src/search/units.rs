@@ -141,7 +141,7 @@ fn resolve(text: &str, units: &Units, rates: Option<&Rates>) -> Option<Unit> {
     (code == "EUR" || rates.rates.contains_key(&code)).then(|| currency(&code))
 }
 
-/// The number and unit text of a quantity query: (value, from, to).
+/// The number of a quantity query and the words after it.
 pub fn parse_quantity_query(query: &str, dec: char) -> Option<(f64, Vec<String>)> {
     let mut s = query.trim();
     if s.is_empty() || s.chars().count() > MAX_QUERY {
