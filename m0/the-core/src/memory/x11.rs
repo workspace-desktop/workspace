@@ -2,6 +2,7 @@
 //! X client's PID via XRes. Never use an app's _NET_WM_PID or window title.
 use smithay::reexports::rustix::{net::sockopt::socket_peercred, process::geteuid};
 use std::collections::HashSet;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use x11rb::{
@@ -59,15 +60,23 @@ pub(super) fn shown() -> Option<Vec<Named>> {
 
 /// The process behind the X11 window that shows `title` and has the class
 /// `class`. None if there is no such window, or if it could be more than one app.
+/// The class alone is not enough: the window can be gone by now, and another
+/// one with its class still there.
 pub(super) fn owner_of(found: &[Named], title: &str, class: &str) -> Option<u32> {
-    only(found.iter().filter(|w| w.title == title && w.is(class)))
-        .or_else(|| only(found.iter().filter(|w| w.is(class))))
+    let mut found = found.iter().filter(|w| w.title == title && w.is(class));
+    let pid = found.next()?.pid;
+    found.all(|w| w.pid == pid).then_some(pid)
 }
 
-/// Cut the connection of the X11 app `pid`, for one that a signal cannot end yet.
-pub(super) fn disconnect(pid: u32) {
+/// Cut the connection of the X11 app `pid`, for one that a signal cannot end
+/// yet. `app` holds that process.
+pub(super) fn disconnect(pid: u32, app: &OwnedFd) {
     let _ = with(|conn| {
         let id = named(conn)?.into_iter().find(|w| w.pid == pid)?.id;
+        // Gone by now: the number can belong to another app.
+        if !crate::authz::pidfd_alive(app) {
+            return None;
+        }
         conn.kill_client(id).ok()?.check().ok()
     });
 }
@@ -83,11 +92,6 @@ impl Named {
     fn is(&self, class: &str) -> bool {
         !class.is_empty() && self.class.iter().any(|c| c == class)
     }
-}
-
-fn only<'a>(mut found: impl Iterator<Item = &'a Named>) -> Option<u32> {
-    let pid = found.next()?.pid;
-    found.all(|w| w.pid == pid).then_some(pid)
 }
 
 fn named(conn: &RustConnection) -> Option<Vec<Named>> {
@@ -108,7 +112,9 @@ fn named(conn: &RustConnection) -> Option<Vec<Named>> {
             .ok()?
             .reply()
             .ok()?;
-        Some(String::from_utf8_lossy(&reply.value).into_owned()).filter(|s| !s.is_empty())
+        // Some apps count the zero at the end as text. The bridge does not.
+        let text = String::from_utf8_lossy(&reply.value);
+        Some(text.trim_end_matches('\0').to_owned()).filter(|s| !s.is_empty())
     };
     let mask = res::ClientIdMask::LOCAL_CLIENT_PID;
     Some(
@@ -212,6 +218,30 @@ fn windows(conn: &impl Connection, allowed: Option<&dyn Fn(u32) -> bool>) -> Opt
         found.insert(owner);
     }
     Some(found)
+}
+
+#[test]
+fn only_the_window_with_that_title_has_the_owner() {
+    let window = |pid, title: &str, class: &str| Named {
+        id: pid,
+        pid,
+        title: title.into(),
+        class: vec!["instance".into(), class.into()],
+    };
+    let all = [
+        window(1, "One", "game"),
+        window(2, "Two", "game"),
+        window(3, "Same", "game"),
+        window(4, "Same", "game"),
+        window(5, "Mine", "editor"),
+        window(5, "Mine", "editor"),
+    ];
+    assert_eq!(owner_of(&all, "One", "game"), Some(1));
+    assert_eq!(owner_of(&all, "Mine", "editor"), Some(5));
+    assert_eq!(owner_of(&all, "Same", "game"), None, "two apps");
+    // Its window went, and the other one stays.
+    assert_eq!(owner_of(&all[1..2], "One", "game"), None);
+    assert_eq!(owner_of(&all, "One", ""), None);
 }
 
 #[test]

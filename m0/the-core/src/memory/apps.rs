@@ -54,9 +54,11 @@ impl Identity {
             .lines()
             .find_map(|s| s.strip_prefix("0::"))?
             .to_owned();
-        let binary = std::fs::read_link(format!("{path}/exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        let binary = std::fs::read_link(format!("{path}/exe")).ok().map(|p| {
+            let p = p.to_string_lossy();
+            // The kernel adds this once an update has replaced the file.
+            p.strip_suffix(" (deleted)").unwrap_or(&p).to_owned()
+        });
         static INSTALL: std::sync::OnceLock<Option<std::path::PathBuf>> =
             std::sync::OnceLock::new();
         let install = INSTALL.get_or_init(|| {
@@ -543,9 +545,19 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// Find the app of `win`. Reads every process once, so not for the main thread.
-    pub fn of(win: &crate::bus::WinRecord, open: &[crate::bus::WinRecord]) -> Option<Self> {
+    /// Find the app of `win`. Reads every process once, so not for the main
+    /// thread. `owner` holds the process that opened the window's connection.
+    pub fn of(
+        win: &crate::bus::WinRecord,
+        open: &[crate::bus::WinRecord],
+        owner: &OwnedFd,
+    ) -> Option<Self> {
         let all = processes();
+        // While it runs nothing else gets its number, so `all` has the owner
+        // under it and not a later process.
+        if !crate::authz::pidfd_alive(owner) {
+            return None;
+        }
         let bridged = |pid: u32| {
             all.get(&pid)
                 .is_some_and(|(p, _)| p.program() == "xwayland-satellite")
@@ -656,7 +668,12 @@ impl Target {
         let pinned: Vec<_> = self
             .members
             .iter()
-            .map(|p| (p.pid, if p.shell { p.pin_own() } else { p.pin() }))
+            .enumerate()
+            // Only the window's owner may be a program of the desktop, see `find`.
+            .map(|(i, p)| {
+                let own = i == 0 && p.shell;
+                (p.pid, if own { p.pin_own() } else { p.pin() })
+            })
             .collect();
         let mut sent = Vec::new();
         for (pid, fd) in pinned {
@@ -960,6 +977,8 @@ impl Session {
                 },
             );
             if windows {
+                // This notice is the only one, the prompt adds none when it ends.
+                w.fallback.store(true, Ordering::Release);
                 notify(
                     w.clone(),
                     tx.clone(),
@@ -1263,6 +1282,43 @@ mod tests {
         ] {
             assert!(!scope_is_of(unit, id), "{unit}");
         }
+    }
+
+    #[test]
+    fn a_program_keeps_its_name_when_an_update_replaces_it() {
+        let file = std::env::temp_dir().join(format!("the-lock-{}", std::process::id()));
+        std::fs::copy("/usr/bin/sleep", &file).unwrap();
+        let mut child = std::process::Command::new(&file).arg("20").spawn().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let exe = Identity::read(child.id()).map(|(p, _)| p.exe);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(exe.as_deref(), file.to_str());
+    }
+
+    #[test]
+    fn force_close_needs_the_owner_to_be_still_there() {
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let owner = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
+        // This process stands in for one that got the number of the owner.
+        let win = crate::bus::WinRecord {
+            id: 1,
+            title: "Sleep".into(),
+            app_id: "sleep".into(),
+            workspace: 1,
+            focused: true,
+            geometry: (0, 0, 100, 100),
+            pid: std::process::id(),
+            output: String::new(),
+            states: vec![],
+        };
+        assert!(Target::of(&win, &[], &owner).is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(Target::of(&win, &[], &owner).is_none());
     }
 
     #[test]

@@ -238,6 +238,8 @@ impl Monitor {
         if self.token.as_deref() == Some(token) {
             if let Some(w) = &self.current {
                 self.limits.keep(w, Instant::now());
+                // The user has answered: no notice after the prompt.
+                w.fallback.store(true, Ordering::Release);
             }
         }
     }
@@ -455,9 +457,10 @@ impl TheCore {
 
 // A notification click can only open a still-current prompt. It never
 // authorizes a stop. Critical banners are visible above fullscreen windows.
-/// Cut an X11 app off from its display. See [`crate::forceclose`].
-pub(crate) fn disconnect_x11(pid: u32) {
-    x11::disconnect(pid);
+/// Cut the X11 app `pid` off from its display, while `app` still holds that
+/// process. See [`crate::forceclose`].
+pub(crate) fn disconnect_x11(pid: u32, app: &std::os::fd::OwnedFd) {
+    x11::disconnect(pid, app);
 }
 
 fn notify(
@@ -651,7 +654,7 @@ mod tests {
             total: 100,
             used: 95,
         }));
-        let monitor = Monitor {
+        let mut monitor = Monitor {
             token: Some("one".into()),
             current: Some(w.clone()),
             ..Default::default()
@@ -660,6 +663,11 @@ mod tests {
         assert_eq!(w.remaining(w.born + SILENCE), Duration::ZERO);
         w.heartbeat.store(8500, Ordering::Release);
         assert_eq!(w.remaining(w.born + SILENCE), Duration::from_millis(8500));
+        // Neither does a notice follow the answer to it.
+        monitor.keep("other");
+        assert!(!w.fallback.load(Ordering::Acquire));
+        monitor.keep("one");
+        assert!(w.fallback.load(Ordering::Acquire));
     }
 
     #[test]
