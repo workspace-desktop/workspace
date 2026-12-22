@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Console
+Comment=Terminal Emulator
+Exec=kgx
+Keywords=command;prompt;cmd;commandline;run;shell;terminal;kgx;kings cross;
+Categories=System;TerminalEmulator;Utility;GTK;GNOME;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=kgx

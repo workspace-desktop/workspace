@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal Helper
+Keywords=terminal;
+Exec=terminal-helper
+NoDisplay=true

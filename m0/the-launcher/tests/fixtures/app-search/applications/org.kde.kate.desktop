@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Kate
+GenericName=Advanced Text Editor
+Exec=kate -b %U
+Categories=Qt;KDE;Utility;TextEditor;

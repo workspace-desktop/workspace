@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+Comment=View and edit text files
+Exec=gnome-text-editor %U
+Keywords=text;editor;plaintext;write;
+Categories=GNOME;GTK;Utility;TextEditor;

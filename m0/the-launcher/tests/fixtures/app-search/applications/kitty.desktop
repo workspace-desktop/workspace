@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=kitty
+GenericName=Terminal emulator
+Comment=Fast, feature-rich, GPU based terminal
+Exec=kitty
+Categories=System;TerminalEmulator;

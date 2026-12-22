@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Café Radio
+Name[de]=Café Funk
+Comment=Listen to internet radio
+Comment[de]=Internetradio hören
+Keywords=radio;stream;
+Keywords[de]=Rundfunk;Sender;
+Exec=cafe-radio
+Categories=AudioVideo;Audio;

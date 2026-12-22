@@ -193,6 +193,9 @@ fn base_name(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
+/// The options of env with a word of their own after them.
+const ENV_TAKES: [&str; 6] = ["-u", "--unset", "-C", "--chdir", "-a", "--argv0"];
+
 /// The program an Exec line starts, as a search word: `/usr/bin/ghostty --x`
 /// gives "ghostty", a Flatpak line its `--command`. "" when there is none
 /// worth matching.
@@ -201,8 +204,13 @@ pub fn exec_name(exec: &str) -> String {
     let mut i = 0;
     if words.first().is_some_and(|w| base_name(w) == "env") {
         i += 1;
-        while i < words.len() && words[i].contains('=') {
-            i += 1;
+        // Its options and variables. The program comes after them.
+        while i < words.len() && (words[i].starts_with('-') || words[i].contains('=')) {
+            i += if ENV_TAKES.contains(&words[i].as_str()) {
+                2
+            } else {
+                1
+            };
         }
     }
     let Some(first) = words.get(i) else {
@@ -583,6 +591,16 @@ mod tests {
             exec_name("env GDK_BACKEND=x11 /opt/app/bin/thing %U"),
             "thing"
         );
+        for options in [
+            "-u DISPLAY",
+            "-i A=1",
+            "--unset=DISPLAY",
+            "-C /opt B=2 --unset C",
+        ] {
+            let exec = format!("env {options} /usr/bin/xfreerdp /v:pc");
+            assert_eq!(exec_name(&exec), "xfreerdp", "{exec}");
+        }
+        assert_eq!(exec_name("env -u"), "");
         assert_eq!(exec_name("\"/opt/My App/my-app\" %F"), "my-app");
         assert_eq!(exec_name("\"/opt/a\\\"b/tool\""), "tool");
         assert_eq!(exec_name("sh -c \"x\""), "");

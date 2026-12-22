@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Konsole
+GenericName=Terminal
+Comment=Use the command line
+Exec=flatpak run --branch=stable --arch=x86_64 --command=konsole org.kde.konsole
+Categories=Qt;KDE;System;TerminalEmulator;
+Keywords=terminal;console;script;run;execute;command;command-line;commandline;cli;bash;sh;shell;zsh;cmd;command prompt;xterm;tty;pty;fish;konsole

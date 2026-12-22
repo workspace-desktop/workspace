@@ -386,6 +386,10 @@ jobs:
           $AS_RUNNER node m0/the-bar/tests/items.test.js
           $AS_RUNNER node m0/the-bar/tests/menuentry.test.js
           $AS_RUNNER node m0/the-bar/tests/surface.test.js
+          $AS_RUNNER node m0/the-launcher/tests/app-search.test.js
+          $AS_RUNNER node m0/the-search/tests/calc.test.js
+          $AS_RUNNER node m0/the-search/tests/rates.test.js
+          $AS_RUNNER node m0/the-search/tests/providers.test.js
           $AS_RUNNER node m0/the-theme/tests/accent.test.js
           $AS_RUNNER node m0/the-theme/tests/app-styles.test.js
           $AS_RUNNER node m0/the-theme/tests/bundled.test.js

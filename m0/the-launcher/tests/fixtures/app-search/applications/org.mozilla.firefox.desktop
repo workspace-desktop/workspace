@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Comment=Browse the World Wide Web
+Exec=firefox %u
+Keywords=Internet;WWW;Browser;Web;Explorer;
+Categories=Network;WebBrowser;
