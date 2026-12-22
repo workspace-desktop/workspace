@@ -292,7 +292,8 @@ fn isolated(test: &str) -> bool {
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .status()
         .unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
+    // The voice process can still write there for a moment.
+    let _ = std::fs::remove_dir_all(dir);
     assert!(status.success());
     false
 }
@@ -1185,6 +1186,46 @@ fn the_label_moves_when_its_screen_goes() {
             // Still muted, with the label there.
             assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
         }
+    }
+    // Muted while Core or the model still works on a request, or while the
+    // question to forget everything shows. Both were on the card that went.
+    for (model, question) in ["talk", "deaf"]
+        .iter()
+        .flat_map(|model| [(*model, false), (*model, true)])
+    {
+        let mut d = Desk::new();
+        d.core().say_yes();
+        d.core().voice.config.model = model.into();
+        d.core().start_stay();
+        d.listening();
+        d.hear("What is a worktree?");
+        d.asked();
+        let card = d.core().voice.card.as_mut().unwrap();
+        card.recalling = !question;
+        let id = card.id;
+        d.core().mute_stay(true, 0);
+        if question {
+            d.say(Body::Result(Tool::Reply {
+                text: "Forget everything?".into(),
+                mark: None,
+            }));
+            d.core().voice.choices = Some(plan::Choices::wipe());
+            assert_eq!(d.core().voice.phase, Phase::Muted);
+        }
+        assert!(d.core().voice.microphone(), "{model} {question}");
+        let gone = d.core().voice.card.as_ref().unwrap().output();
+        let left = d.outputs.iter().find(|o| **o != gone).unwrap().clone();
+        d.core().space.unmap_output(&gone);
+        d.core().space.map_output(&left, (0, 0));
+        d.core().check_voice();
+        let c = d.core();
+        assert!(c.voice.phase == Phase::Cancelling && c.voice_label_shown());
+        assert!(c.voice.choices.is_none() && !c.awaits(id) && !c.awaits_model());
+        d.until("closed", |v| !v.microphone());
+        assert!(d.core().voice.phase == Phase::Muted && d.core().voice_label_shown());
+        d.core().mute_stay(false, 8);
+        d.listening();
+        assert!(d.core().voice.choices.is_none());
     }
 }
 
