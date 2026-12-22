@@ -22,13 +22,33 @@ export function classify(commandline) {
     return 'native';
 }
 
-// A copy of our environment with the gtk4-layer-shell shim stripped from LD_PRELOAD:
-// launched apps must not inherit it (it drags GTK4 into GTK2/3 apps and crashes
-// them), while unrelated preloads and everything else (the Core's WAYLAND_DISPLAY!)
-// stay untouched.
-export function childEnv() {
-    return GLib.get_environ()
+// Markers a starter sets next to a default it chose, so the value can be told
+// apart from the user's own setting of the same variable:
+// - THESHELL_DEFAULT_GLIBC_TUNABLES=1: GLIBC_TUNABLES holds the shell default,
+//   whose arena_max=2 suits GJS daemons but would throttle multithreaded apps.
+// - THESHELL_DEFAULT_GSK_RENDERER=<name>: GSK_RENDERER=<name> is the shell's
+//   choice, not one to force onto launched apps.
+const DEFAULT_TUNABLES_MARKER = 'THESHELL_DEFAULT_GLIBC_TUNABLES';
+const DEFAULT_GSK_MARKER = 'THESHELL_DEFAULT_GSK_RENDERER';
+
+// The environment for a launched app: the gtk4-layer-shell shim stripped from
+// LD_PRELOAD (it drags GTK4 into GTK2/3 apps and crashes them), the markers
+// always removed, and a variable removed only when its marker says the shell
+// set it. Everything else (the Core's WAYLAND_DISPLAY!) stays untouched.
+export function sanitizeChildEnv(environ) {
+    const value = (name) => {
+        const e = environ.find((x) => x.startsWith(`${name}=`));
+        return e === undefined ? null : e.slice(name.length + 1);
+    };
+    const stripTunables = value(DEFAULT_TUNABLES_MARKER) === '1';
+    const defaultGsk = value(DEFAULT_GSK_MARKER);
+    return environ
         .map((e) => {
+            if (e.startsWith(`${DEFAULT_TUNABLES_MARKER}=`) || e.startsWith(`${DEFAULT_GSK_MARKER}=`)) {
+                return null;
+            }
+            if (stripTunables && e.startsWith('GLIBC_TUNABLES=')) return null;
+            if (defaultGsk && e === `GSK_RENDERER=${defaultGsk}`) return null;
             if (!e.startsWith('LD_PRELOAD=')) return e;
             const kept = e
                 .slice('LD_PRELOAD='.length)
@@ -37,6 +57,10 @@ export function childEnv() {
             return kept.length ? `LD_PRELOAD=${kept.join(':')}` : null;
         })
         .filter((e) => e !== null);
+}
+
+export function childEnv() {
+    return sanitizeChildEnv(GLib.get_environ());
 }
 
 // Reap a spawned child (DO_NOT_REAP_CHILD) so it can't linger as a zombie in a
@@ -170,9 +194,15 @@ function launchContext(extraEnv = [], base = null) {
             if (Number.isInteger(pid) && pid > 0) c._launchedPid = pid;
         } catch (e) { /* no pid in the launch data */ }
     });
-    const preload = childEnv().find((e) => e.startsWith('LD_PRELOAD='));
+    const env = childEnv();
+    const preload = env.find((e) => e.startsWith('LD_PRELOAD='));
     if (preload) ctx.setenv('LD_PRELOAD', preload.slice('LD_PRELOAD='.length));
     else ctx.unsetenv('LD_PRELOAD');
+    // The same rules as sanitizeChildEnv, applied to the context's own copy.
+    const kept = new Set(env.map((e) => e.slice(0, e.indexOf('='))));
+    for (const name of [DEFAULT_TUNABLES_MARKER, DEFAULT_GSK_MARKER, 'GLIBC_TUNABLES', 'GSK_RENDERER']) {
+        if (!kept.has(name)) ctx.unsetenv(name);
+    }
     for (const e of Array.isArray(extraEnv) ? extraEnv : []) {
         if (typeof e !== 'string' || !e.includes('=')) continue;
         const i = e.indexOf('=');

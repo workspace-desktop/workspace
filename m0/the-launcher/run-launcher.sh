@@ -11,7 +11,11 @@ set -euo pipefail
 # and send the launcher to the host instead of the Core.
 export WAYLAND_DISPLAY="${CORE_WAYLAND_DISPLAY:-wayland-1}"
 export GDK_BACKEND=wayland
-export GSK_RENDERER=gl
+# The marker tells apps.js that this value is ours, so apps do not inherit it.
+if [ -z "${GSK_RENDERER:-}" ]; then
+    export GSK_RENDERER=gl
+    export THESHELL_DEFAULT_GSK_RENDERER=gl
+fi
 # PREPEND the layer-shell lib (soname only — the dynamic linker resolves it from the
 # standard paths, which differ by distro), preserving any existing LD_PRELOAD.
 export LD_PRELOAD="libgtk4-layer-shell.so.0${LD_PRELOAD:+:${LD_PRELOAD}}"

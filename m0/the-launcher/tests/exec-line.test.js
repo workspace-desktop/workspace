@@ -8,7 +8,8 @@ import system from 'system';
 
 import { ExecError, execArgv, parseExec, unescapeStringValue } from '../exec-line.js';
 import {
-    appSliceArgv, procStartTime, recordLaunchedApp, spawnArgvOnCore, spawnOnCore,
+    appSliceArgv, procStartTime, recordLaunchedApp, sanitizeChildEnv, spawnArgvOnCore,
+    spawnOnCore,
 } from '../apps.js';
 
 // Launches below must not land in a record file from the environment.
@@ -469,6 +470,51 @@ function checkRecord(pid, file) {
     }
     eq(procStartTime(pid) === start, false, 'stopped by the supervisor helper');
 }
+
+check('sanitizeChildEnv strips only the defaults the shell marked', () => {
+    const tunables = 'glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2';
+    eq(
+        sanitizeChildEnv([
+            'WAYLAND_DISPLAY=wayland-0',
+            'LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0:/usr/lib/libother.so',
+            'GSK_RENDERER=cairo',
+            'THESHELL_DEFAULT_GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+            'THESHELL_DEFAULT_GLIBC_TUNABLES=1',
+        ]),
+        [
+            'WAYLAND_DISPLAY=wayland-0',
+            'LD_PRELOAD=/usr/lib/libother.so',
+        ],
+        'strip layer-shell, the marked renderer and tunables, and the markers'
+    );
+    eq(
+        sanitizeChildEnv([
+            'LD_PRELOAD=libgtk4-layer-shell.so.0',
+            'GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+        ]),
+        [
+            'GSK_RENDERER=cairo',
+            `GLIBC_TUNABLES=${tunables}`,
+        ],
+        'a user setting equal to the shell default stays without a marker'
+    );
+    eq(
+        sanitizeChildEnv([
+            'GSK_RENDERER=gl',
+            'THESHELL_DEFAULT_GSK_RENDERER=cairo',
+            'GLIBC_TUNABLES=glibc.malloc.tcache_count=0',
+        ]),
+        ['GSK_RENDERER=gl', 'GLIBC_TUNABLES=glibc.malloc.tcache_count=0'],
+        'a renderer that differs from the marked default stays'
+    );
+    eq(
+        sanitizeChildEnv(['GSK_RENDERER=gl', 'THESHELL_DEFAULT_GSK_RENDERER=gl']),
+        [],
+        'the marked GL default is stripped too'
+    );
+});
 
 if (failures) {
     printerr(`${failures} exec-line check(s) failed`);
