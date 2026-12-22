@@ -155,7 +155,7 @@ functions, `var()`, and the following color functions:
 | `mix(a, b, f)` | `a` moved toward `b` by `f`, from 0 to 1, alpha included |
 
 A theme may define its own custom properties in `:root` and read them with
-`var()`.
+`var()`. In a token this works everywhere, in any other rule it needs GTK 4.16.
 
 ## Transparency and the tokens
 
