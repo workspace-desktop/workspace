@@ -16,9 +16,12 @@ fi
 
 ROOT="$(mktemp -d)"
 trap 'kill $HARNESS 2>/dev/null || true; wait $HARNESS 2>/dev/null || true; rm -rf "$ROOT"' EXIT
-mkdir -p "$ROOT/the-bar" "$ROOT/other" "$ROOT/via-link"
+mkdir -p "$ROOT/the-bar" "$ROOT/the-launcher" "$ROOT/the-search" "$ROOT/other" "$ROOT/via-link"
 cp "$HERE/authz-caller.js" "$ROOT/the-bar/bar.js"
 cp "$HERE/authz-caller.js" "$ROOT/other/evil.js"
+cp "$HERE/authz-caller.js" "$ROOT/the-launcher/launcher.js"
+cp "$HERE/authz-caller.js" "$ROOT/the-search/run-action.js"
+cp "$HERE/authz-caller.js" "$ROOT/the-search/session.js"
 ln -s "$ROOT/the-bar" "$ROOT/via-link/the-bar"
 
 THESHELL_ROOT="$ROOT" gjs -m "$HERE/authz-harness.js" &
@@ -32,6 +35,9 @@ check() { # <label> <expected-prefix> <actual>
 check "shell script by absolute path"      allowed "$(gjs -m "$ROOT/the-bar/bar.js")"
 check "shell script by relative path"      allowed "$(cd "$ROOT/the-bar" && gjs -m bar.js)"
 check "shell script through a symlinked root" allowed "$(gjs -m "$ROOT/via-link/the-bar/bar.js")"
+check "the launcher"                       allowed "$(gjs -m "$ROOT/the-launcher/launcher.js")"
+check "the overview's search action"       allowed "$(gjs -m "$ROOT/the-search/run-action.js")"
+check "another file of the search"         denied  "$(gjs -m "$ROOT/the-search/session.js")"
 check "same script at another path"        denied  "$(gjs -m "$ROOT/other/evil.js")"
 check "allowlisted path smuggled after the real script" denied "$(gjs -m "$ROOT/other/evil.js" -m "$ROOT/the-bar/bar.js")"
 # busctl prints the error NAME's short form, not our message.

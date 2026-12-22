@@ -33,8 +33,44 @@ function launcher(answer) {
     return { s, called };
 }
 
+// Rates that arrive after the first search reach the front end. In a process of
+// its own, with its own folders and a download that only writes a file.
+async function rates(tmp) {
+    const s = new SearchSession({ GLib, Gio }, { root: `${tmp}/shell` });
+    const sums = () => s.query('100 eur in usd', []).filter((g) => g.kind === 'calculator').length;
+    let before;
+    const after = await new Promise((resolve) => {
+        s.onRates = () => resolve(sums());
+        s.refresh();
+        before = sums();
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20000, () => { resolve(null); return GLib.SOURCE_REMOVE; });
+    });
+    check('a search is asked again when the first rates arrive', before === 0 && after === 1, [before, after]);
+}
+function ratesInOwnFolders() {
+    const tmp = GLib.dir_make_tmp('theshell-session-XXXXXX');
+    const run = (argv, env = null) => GLib.spawn_sync(null, argv, env, GLib.SpawnFlags.SEARCH_PATH, null);
+    for (const d of ['cache/theshell', 'config', 'shell/the-search', 'shell/the-settings']) GLib.mkdir_with_parents(`${tmp}/${d}`, 0o700);
+    run(['cp', '-r', '--', `${here}/../data`, `${tmp}/shell/the-search/data`]);
+    GLib.file_set_contents(`${tmp}/shell/the-settings/search-index.json`, '{}');
+    GLib.file_set_contents(`${tmp}/config.json`, '{"search":{"currency":true}}');
+    GLib.file_set_contents(`${tmp}/shell/the-search/fetch-rates.js`, `import GLib from 'gi://GLib';
+GLib.file_set_contents('${tmp}/cache/theshell/ecb-rates.txt', ['theshell-ecb-rates 1', 'date 2026-12-22', 'USD 1.25', ''].join(String.fromCharCode(10)));
+`);
+    let env = GLib.get_environ();
+    for (const [k, v] of [['XDG_CACHE_HOME', `${tmp}/cache`], ['XDG_CONFIG_HOME', `${tmp}/config`], ['THESHELL_CONFIG', `${tmp}/config.json`]])
+        env = GLib.environ_setenv(env, k, v, true);
+    const [, out, err] = run(['gjs', '-m', GLib.filename_from_uri(import.meta.url)[0], 'rates', tmp], env);
+    run(['rm', '-rf', '--', tmp]);
+    const text = new TextDecoder().decode(out).trim();
+    check('the check of the rates ran', text.startsWith('ok - '), `${text}\n${new TextDecoder().decode(err)}`);
+}
+
 const loop = new GLib.MainLoop(null, false);
+const [mode, dir] = System.programArgs;
 (async () => {
+    if (mode === 'rates') return rates(dir);
+    ratesInOwnFolders();
     for (const [id, method] of [['logout', 'Quit'], ['restart', 'Reboot'], ['power-off', 'PowerOff']]) {
         const no = launcher('cancel');
         const r = await no.s.runAction({ action: id });

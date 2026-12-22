@@ -32,6 +32,7 @@ export class SearchSession {
         this._states = new Map();
         this._reading = new Map();
         this.onToggleState = null; // (id, state) => void
+        this.onRates = null; // () => void, a download brought rates: ask again
         this.dec = decimalSeparatorFor(numericLocale((k) => gi.GLib.getenv(k)));
     }
 
@@ -93,7 +94,10 @@ export class SearchSession {
         if (this._flags.currency) {
             this._rates = readRatesCache(this._gi);
             startRatesFetch(this._gi, this._root, () => {
+                // The user can turn the search off while the download runs.
+                if (!this._flags.currency) return;
                 this._rates = readRatesCache(this._gi);
+                if (this._rates) this.onRates?.();
             });
         }
     }

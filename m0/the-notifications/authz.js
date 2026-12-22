@@ -34,6 +34,10 @@ const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..
 const SHELL_SCRIPTS = [
     GLib.build_filenamev([ROOT, 'the-bar', 'bar.js']),
     GLib.build_filenamev([ROOT, 'the-settings', 'settings.js']),
+    // The search turns Do Not Disturb on and off: the launcher by itself, the
+    // overview through run-action.js.
+    GLib.build_filenamev([ROOT, 'the-launcher', 'launcher.js']),
+    GLib.build_filenamev([ROOT, 'the-search', 'run-action.js']),
 ];
 
 // How much of a caller's command line is worth reading. Real components use a

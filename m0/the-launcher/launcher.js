@@ -394,6 +394,14 @@ app.connect('activate', () => {
             applySearch();
             selectFirstVisible();
         });
+        // The first rates arrived while a sum in a currency is typed. Leave the
+        // list alone when the user already moved down in it.
+        session.onRates = () => {
+            if (!searching || lastQuery !== search.get_text().trim()) return;
+            if (visibleRows().indexOf(list.get_selected_row()) > 0) return;
+            applySearch();
+            selectFirstVisible();
+        };
         applySearchNow = applySearch;
         // Enter in the search entry runs the current selection.
         // search-changed comes after a delay: a query typed just before Enter
