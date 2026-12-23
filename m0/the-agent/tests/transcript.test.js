@@ -56,6 +56,9 @@ for (const sentence of ordinary) {
     assert.equal(draft.target, null, sentence);
     assert.equal(draft.message, sentence, sentence);
 }
+// Not an address either, so the search does not open over the message.
+for (const sentence of ['Thread safety is missing here', 'Bot answers come too late'])
+    assert.equal(resolveTranscript(sentence, all).explicit, false, sentence);
 assert.deepEqual(resolveTranscript('Sende das an Hal oder Mia', all).choices.map(t => t.title), ['Hal', 'Mia']);
 assert.equal(resolveTranscript('Max out the volume slider here', all).choices[0].title, 'Max');
 assert.equal(resolveTranscript('send this to my text thread', [{ kind: 'thread', title: 'Test' }]).target, null);
