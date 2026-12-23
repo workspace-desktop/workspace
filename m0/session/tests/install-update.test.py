@@ -289,6 +289,24 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('belongs to another user now', result.stderr)
         self.assertEqual(self.calls(), '')
 
+    def test_updater_refuses_a_link_in_place_of_the_recorded_tree(self):
+        self.run_script('install-systemd-session.sh')
+        record = self.home / '.local/share/workspace/source-tree'
+        # The checkout is gone, and somebody put a link there. /tmp belongs to root, and everyone can write in it.
+        link = self.root / 'gone'
+        record.write_text(f'{link}\n')
+        for target, message in [('/tmp', 'belongs to another user now'), ('/nonexistent', 'is not there any more')]:
+            link.symlink_to(target)
+            self.clear_calls()
+            result = self.run_script('workspace-update.sh', '--no-build', '--no-restart', ok=False)
+            self.assertIn(message, result.stderr)
+            self.assertEqual(self.calls(), '')
+            link.unlink()
+        # A link of our own to our own checkout stays fine.
+        link.symlink_to(self.tree)
+        result = self.run_script('workspace-update.sh', '--no-build', '--no-restart')
+        self.assertIn('Checkout:', result.stdout)
+
     def test_deferred_root_step_replaces_an_untrusted_file(self):
         data = self.home / '.local/share/workspace'
         data.mkdir(parents=True)

@@ -57,12 +57,17 @@ resolve_tree() {
 HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "$TREE" ] && [ -s "$SOURCE_RECORD" ]; then
     TREE="$(cat "$SOURCE_RECORD")"
-    # A folder under /tmp can be gone by now, and another user can have made a new one there.
-    case "$(stat -L -c %u -- "$TREE" 2>/dev/null || id -u)" in
-        0|"$(id -u)") ;;
-        *) echo "workspace-update: '$TREE' belongs to another user now. Pass your own checkout: workspace-update /path/to/Workspace" >&2
-           exit 1 ;;
-    esac
+    # A folder under /tmp can be gone by now, and another user can have made a new one there,
+    # or a link to any folder. So the folder behind it has to be ours, and only that one is used.
+    if ! real="$(cd -- "$TREE" 2>/dev/null && pwd -P)"; then
+        echo "workspace-update: '$TREE' is not there any more. Pass your checkout: workspace-update /path/to/Workspace" >&2
+        exit 1
+    fi
+    if [ "$(stat -c %u -- "$real" 2>/dev/null)" != "$(id -u)" ]; then
+        echo "workspace-update: '$TREE' belongs to another user now. Pass your own checkout: workspace-update /path/to/Workspace" >&2
+        exit 1
+    fi
+    TREE="$real"
 fi
 if [ -z "$TREE" ]; then
     TREE="$HERE/.."
