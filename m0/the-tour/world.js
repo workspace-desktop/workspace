@@ -208,7 +208,13 @@ export class World {
         case 'overview': return this.overview(a[0]);
         case 'focus': return this.focus(a[0]);
         case 'state': return this.setState(...a);
-        case 'layout': return this.setLayout(s.active, a[0]);
+        case 'layout': {
+            // Only where nothing but the practice windows is, wherever the person is now.
+            const at = s.windows.find((w) => w.sample && s.windows.every((o) => o.sample || o.workspace !== w.workspace));
+            if (!at) throw new Error('no workspace with only practice windows');
+            if (at.workspace !== s.active) await this.activate(at.workspace);
+            return this.setLayout(at.workspace, a[0]);
+        }
         case 'screenshot': return call('Core', 'OpenScreenshotUI');
         case 'nightLight': return this.change('nightLight', !s.nightLight.enabled);
         case 'other': return this.focus(s.windows.find((w) => w.sample && w.title !== s.lastSample)?.title);

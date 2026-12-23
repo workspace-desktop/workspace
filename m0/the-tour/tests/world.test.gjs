@@ -25,6 +25,23 @@ async function run() {
     check(JSON.stringify(heard.slice(2)) === JSON.stringify([['accent', '#222222', '#111111', '/* before */'],
         ['theme', '/* after */', '#222222', '/* before */']]), 'the note comes before the change');
     check(JSON.parse(read(config)).shell.other === 1, 'other keys stay');
+
+    // "Show me" arranges the practice windows and nobody's own.
+    let calls = [];
+    world.activate = async (ws) => { calls.push(['activate', ws]); };
+    world.setLayout = async (ws, mode) => { calls.push([ws, mode]); };
+    const show = async (active, windows) => {
+        calls = [];
+        world.state = { ...world.state, active, windows: windows.map(([workspace, sample]) => ({ workspace, sample })) };
+        await world.show(['layout', 'tiled']);
+        return JSON.stringify(calls);
+    };
+    check(await show(1, [[0, false], [1, true], [1, true]]) === '[[1,"tiled"]]', 'the practice workspace is showing');
+    check(await show(0, [[0, false], [1, true], [1, true]]) === '[["activate",1],[1,"tiled"]]', 'it goes back there first');
+    check(await show(0, [[0, false], [0, true], [1, true]]) === '[["activate",1],[1,"tiled"]]', 'a practice window among others does not count');
+    let refused = false;
+    try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
+    check(refused && !calls.length, 'without such a workspace nothing moves');
     print('Tour settings tests passed.');
 }
 if (GLib.getenv('FIXTURE')) await run();
