@@ -404,6 +404,36 @@ fn a_fixed_number_counts_the_workspace_outside_the_row() {
     }
 }
 
+/// The bar hears of the workspace that comes back, also when the one beside it
+/// stays because another window opened there.
+#[test]
+fn the_bar_hears_of_a_workspace_that_comes_back() {
+    let mut desk = Desk::new("chill");
+    let (tx, rx) = crate::bus::signal_queue();
+    let (first, _) = desk.open();
+    desk.windows[first].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(first);
+    desk.open();
+    desk.state().bus_signal_tx = Some(tx);
+    let before = desk.state().workspaces.len();
+    desk.windows[first].2.unset_fullscreen();
+    desk.pump();
+    desk.draw(first);
+    let state = desk.state();
+    assert_eq!(state.workspaces.len(), before + 1);
+    assert_eq!(state.shared.workspace_count(), before as u32 + 1);
+    assert_eq!(state.shared.active(), state.active_workspace as u32);
+    state.bus_signal_tx = None;
+    let mut heard = None;
+    while let Some(signal) = rx.recv() {
+        if let crate::bus::BusSignal::WorkspacesChanged(count) = signal {
+            heard = Some(count);
+        }
+    }
+    assert_eq!(heard, Some(before as u32 + 1));
+}
+
 /// A second window keeps the workspace in the row.
 #[test]
 fn a_workspace_with_another_window_stays_in_the_row() {

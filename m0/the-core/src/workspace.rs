@@ -1840,7 +1840,20 @@ impl TheCore {
         let origin = self.parked_origins.remove(at);
         let at = self.home_index(id).unwrap_or(self.active_workspace);
         self.workspaces.insert(at, origin);
-        self.active_workspace += usize::from(at <= self.active_workspace);
+        let shifts = at <= self.active_workspace;
+        self.active_workspace += usize::from(shifts);
+        // [`Self::ensure_workspace_invariant`] reports what it changes, and the row
+        // may be right already when it looks.
+        let (count, active) = (self.workspaces.len() as u32, self.active_workspace as u32);
+        self.shared.set_workspace_count(count);
+        self.shared.set_active(active);
+        if let Some(tx) = &self.bus_signal_tx {
+            let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(count));
+            if shifts {
+                let _ = tx.send(crate::bus::BusSignal::ActiveChanged(active));
+            }
+        }
+        self.publish_layouts();
     }
 
     /// Enforce the workspace-counting policy. Idempotent and cheap; called
