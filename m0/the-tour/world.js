@@ -212,8 +212,10 @@ export class World {
             // Only where nothing but the practice windows is, wherever the person is now.
             const at = s.windows.find((w) => w.sample && s.windows.every((o) => o.sample || o.workspace !== w.workspace));
             if (!at) throw new Error('no workspace with only practice windows');
+            // Leaving an empty workspace gives those after it new numbers, so arrange before going there.
+            const done = await this.setLayout(at.workspace, a[0]);
             if (at.workspace !== s.active) await this.activate(at.workspace);
-            return this.setLayout(at.workspace, a[0]);
+            return done;
         }
         case 'screenshot': return call('Core', 'OpenScreenshotUI');
         case 'nightLight': return this.change('nightLight', !s.nightLight.enabled);

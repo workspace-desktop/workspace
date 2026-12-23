@@ -37,8 +37,8 @@ async function run() {
         return JSON.stringify(calls);
     };
     check(await show(1, [[0, false], [1, true], [1, true]]) === '[[1,"tiled"]]', 'the practice workspace is showing');
-    check(await show(0, [[0, false], [1, true], [1, true]]) === '[["activate",1],[1,"tiled"]]', 'it goes back there first');
-    check(await show(0, [[0, false], [0, true], [1, true]]) === '[["activate",1],[1,"tiled"]]', 'a practice window among others does not count');
+    check(await show(0, [[0, false], [1, true], [1, true]]) === '[[1,"tiled"],["activate",1]]', 'it arranges them, then goes there: the switch can renumber');
+    check(await show(0, [[0, false], [0, true], [1, true]]) === '[[1,"tiled"],["activate",1]]', 'a practice window among others does not count');
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
