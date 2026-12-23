@@ -2550,6 +2550,21 @@ function buildAudioButton() {
     button.connect('clicked', () => menu.popup());
     const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
     menu.set_child(list);
+    // The arrows walk through the choices and leave the menu open. Enter and Space
+    // close it, also on the choice that is set already, and so does a click.
+    let walking = false;
+    const keys = new Gtk.EventControllerKey();
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+    keys.connect('key-pressed', (_c, keyval) => {
+        walking = keyAction(keyval, Gdk) !== 'capture';
+        if (walking) return false;
+        const focus = menu.get_root()?.get_focus();
+        if (focus instanceof Gtk.CheckButton && focus.is_ancestor(menu)) focus.set_active(true);
+        menu.popdown();
+        return true;
+    });
+    keys.connect('key-released', () => { walking = false; });
+    menu.add_controller(keys);
     const rows = new Map(); // choice id -> { check, why }
     let syncing = false; // show() sets the checks; that is not a pick
     let group = null;
@@ -2568,7 +2583,7 @@ function buildAudioButton() {
         check.connect('toggled', () => {
             if (syncing || !check.get_active()) return;
             setAudio(c.id);
-            menu.popdown();
+            if (!walking) menu.popdown();
         });
         list.append(check);
         rows.set(c.id, { check, why });

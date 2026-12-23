@@ -349,7 +349,8 @@ jobs:
             ca-certificates curl git gjs gir1.2-glib-2.0 gir1.2-gtk-4.0 gir1.2-soup-3.0 dbus libarchive-tools \
             python3 python3-gi libgtk-4-bin gsettings-desktop-schemas procps util-linux \
             libglib2.0-bin gir1.2-polkit-1.0 gir1.2-secret-1 gir1.2-rsvg-2.0 librsvg2-common \
-            bubblewrap systemd
+            bubblewrap systemd \
+            gir1.2-gstreamer-1.0 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -450,6 +451,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/save.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/indicator.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/audio.test.js
+          $AS_RUNNER bash m0/the-shot/tests/rec-pipeline.test.sh
           $AS_RUNNER python3 -B m0/the-portal/tests/polkit.test.py
 
       # Post-job steps run git as root in this directory. A build script or test can

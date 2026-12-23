@@ -166,7 +166,12 @@ export function show(win, input, send, close, ns) {
             selected = focused && selected === focused.button && target !== keep ? target : null;
             target.grab_focus();
             pointerAt = GLib.get_monotonic_time() + 750000;
-            pending = null;
+            // A press during this request still counts when the app offers the same thing.
+            const verb = (r) => `${r.force ? 'FORCE' : 'STOP'} ${r.id}`;
+            if (pending && !data.rows.some((r) => r.stop && verb(r) === pending)) {
+                pending = null;
+                hint.set_label('The list has changed. Try again.');
+            }
         }
         snapshot = data;
         rows.forEach((row, i) => row.value.set_label(size(data.rows[i].bytes)));

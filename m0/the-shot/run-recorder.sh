@@ -303,8 +303,18 @@ if ! mkdir -p -- "$dir"; then
 fi
 name="Screencast-$(date +%Y-%m-%d-%H%M%S)"
 out="$dir/$name.$EXT"
+# The .part file is made here, before the slower sound checks, and only when it does
+# not exist (noclobber): another recorder that starts in the same second sees it.
 n=1
-while [ -e "$out" ] || [ -e "$out.part" ]; do out="$dir/$name-$n.$EXT"; n=$((n + 1)); done
+until [ ! -e "$out" ] && (set -C && : >"$out.part") 2>/dev/null; do
+    if [ ! -e "$out" ] && [ ! -e "$out.part" ]; then
+        echo "run-recorder: cannot write to $dir" >&2
+        notify "Screen recording failed" "Nothing was recorded: no file could be made in ${dir/#$HOME/\~}." dialog-error-symbolic
+        exit 1
+    fi
+    out="$dir/$name-$n.$EXT"
+    n=$((n + 1))
+done
 part="$out.part"
 
 # Every frame is a block of several megabytes (8 MB at 1080p) that one thread

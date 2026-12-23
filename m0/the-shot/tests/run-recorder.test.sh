@@ -264,6 +264,27 @@ mkdir -p "$TMP/file/Videos"
 : >"$TMP/file/Videos/Screencasts"
 ends "no folder" HOME="$TMP/file"
 
+# Two recorders in the same second: each has a file of its own. The first one waits
+# for the sound server while the second one starts.
+mkdir -p "$TMP/two"
+rm "$TMP/bin/date"
+printf '#!/bin/sh\necho 2026-01-02-030405\n' >"$TMP/bin/date"
+sed -i 's/^case "${PACTL:-ok}" in down/sleep 1\n&/' "$TMP/bin/pactl"
+ln -s "$(command -v sleep)" "$TMP/bin/sleep"
+chmod +x "$TMP/bin/date"
+for i in 1 2; do
+    env -i PATH="$TMP/bin" HOME="$TMP/two" LOG="$TMP/log$i" NOTIFY="$TMP/notify$i" \
+        "$BASH_BIN" "$SCRIPT" --audio desktop --start-ns 5 </dev/null 2>/dev/null &
+done
+wait
+got="$(ls "$TMP/two/Videos/Screencasts" | tr '\n' ' ')"
+[ "$got" = "Screencast-2026-01-02-030405-1.mp4 Screencast-2026-01-02-030405.mp4 " ] ||
+    fail "two recorders in one second: $got"
+# A folder that takes no file (root can write anywhere, so not as root).
+mkdir -p "$TMP/shut/Videos/Screencasts"
+chmod 555 "$TMP/shut/Videos/Screencasts"
+[ -w "$TMP/shut/Videos/Screencasts" ] || ends "no file" HOME="$TMP/shut"
+
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS check(s) failed" >&2
     exit 1
