@@ -138,9 +138,7 @@ if (ARGV[0] !== '--child') {
 
     // An agent changes the file: the page follows. A mistake shows with its line.
     GLib.file_set_contents(`${dir}/widget.json`, '{\n  "name": "Test one",\n  "descr": "x"\n}');
-    await wait(300);
-    widget._openItem('test-one');
-    await wait(300);
+    await wait(700);
     check(shows('Line 3 of widget.json'), 'the mistake and its line');
 
     // A copy of a shipped widget belongs to the user.

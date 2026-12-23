@@ -81,9 +81,11 @@ export function buildWidgets(ctx, keyring = keyringCall) {
     function watch() {
         for (const m of monitors) m.cancel();
         const placed = store.placedIds().map((id) => GLib.build_filenamev([store.STATE_DIR, id]));
-        monitors = [store.DESKTOP_DIR, store.WIDGETS_DIR, ...placed].flatMap((path) => {
+        // A folder monitor does not look inside the folders in it. The user's widgets are not made here: one may just have gone.
+        const own = store.allWidgets().filter((w) => !w.builtin).map((w) => w.dir);
+        monitors = [store.DESKTOP_DIR, store.WIDGETS_DIR, ...placed, ...own].flatMap((path) => {
             try {
-                GLib.mkdir_with_parents(path, 0o700);
+                if (!own.includes(path)) GLib.mkdir_with_parents(path, 0o700);
                 const m = Gio.File.new_for_path(path).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
                 m.connect('changed', () => later('sync', 250, () => { if (!cancel.is_cancelled()) { watch(); view?.sync(); } }));
                 return [m];
