@@ -154,7 +154,10 @@ while true; do sleep .02; done`);
     await readPending;
     check(read(home + '/term')?.startsWith('term\n'), 'wrapper had time to clean up');
     // A command that ignores TERM ends too, even when Core kills the program that asked.
-    fake(`trap 'echo term > "$HOME/term"' TERM
+    // sh reports the end of its sleep. Into the pipe of a killed program that
+    // would end the sh itself, before its trap runs.
+    fake(`exec 2>/dev/null
+trap 'echo term > "$HOME/term"' TERM
 rm "$HOME/term"
 echo $$ > "$HOME/pid"
 while true; do sleep .02; done`);
