@@ -23,7 +23,7 @@ const WHAT = 'ClamAV compares files with a list of known viruses.';
 const when = (seconds) => GLib.DateTime.new_from_unix_local(seconds)?.format('%e %b, %H:%M').trim() || '';
 const files = (n) => (n === 1 ? '1 file' : `${n.toLocaleString('en-US')} files`);
 
-export function describeResult(r) {
+function describeResult(r) {
     if (!r) return 'No scan has run yet.';
     const at = when(r.finished);
     if (r.state === 'cancelled') return `You stopped the scan on ${at} after ${files(r.scanned)}.`;

@@ -7,9 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 
+import { confirmDialog } from '../lib/dialog.js';
 import {
     page, group, row, switchRow, comboRow, spinRow, dim,
-    activeConfig, writeConfigPatch, mutateConfig, addRow, debounce, shellConfig, snapToStep,
+    activeConfig, writeConfigPatch, mutateConfig, addRow, clearCard, debounce, shellConfig, snapToStep,
 } from '../lib/widgets.js';
 import { MAX_TRANSPARENCY, barTranslucency, mergeBarTranslucency, shellTranslucency } from '../../the-theme/translucency.js';
 
@@ -42,7 +43,7 @@ const EDGES = ['top', 'bottom', 'left', 'right'];
 const MODES = ['bar', 'dock', 'floating', 'free'];
 const MODE_LABELS = ['Bar, full edge', 'Dock, fits content', 'Floating bar', 'Free placement'];
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
-const REVEAL_LABELS = ['Always visible', 'Autohide (planned)', 'Dodge windows (planned)', 'Only in overview'];
+const REVEAL_LABELS = ['Always visible', 'Autohide', 'Dodge windows', 'Only in overview'];
 const BLURS = [null, true, false];
 const BLUR_LABELS = ['Use global', 'On', 'Off'];
 // The radius a bar gets from its mode when it sets none (the-bar/config.js MODES).
@@ -202,27 +203,22 @@ function build(ctx) {
         del.add_css_class('destructive-action');
         del.halign = Gtk.Align.END;
         del.connect('clicked', () => {
-            const dialog = new Gtk.AlertDialog({
+            confirmDialog(ctx.getWindow(), {
                 message: `Remove "${title}"?`,
                 detail: 'Removes this bar and its placed widgets from config.json.',
-                buttons: ['Cancel', 'Remove'],
-                cancel_button: 0,
-                default_button: 0,
-            });
-            dialog.choose(ctx.getWindow(), null, (d, res) => {
-                try {
-                    if (d.choose_finish(res) !== 1) return;
-                    flushPending();
-                    const removed = mutateConfig((cfg) => {
-                        const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
-                        const at = all2 ? locate(all2) : -1;
-                        if (at < 0) return false;
-                        all2.splice(at, 1);
-                        return true;
-                    });
-                    if (removed) rebuild();
-                    else ctx.oops('Could not remove the bar. It may already be gone, or config.json changed. Reopen this page and try again.');
-                } catch (e) { /* dismissed */ }
+                action: 'Remove',
+            }).then((yes) => {
+                if (!yes) return;
+                flushPending();
+                const removed = mutateConfig((cfg) => {
+                    const all2 = Array.isArray(cfg.bars) ? cfg.bars : null;
+                    const at = all2 ? locate(all2) : -1;
+                    if (at < 0) return false;
+                    all2.splice(at, 1);
+                    return true;
+                });
+                if (removed) rebuild();
+                else ctx.oops('Could not remove the bar. It may already be gone, or config.json changed. Reopen this page and try again.');
             });
         });
         const r = row('', null, del);
@@ -232,12 +228,7 @@ function build(ctx) {
 
     const rebuild = () => {
         flushPending();
-        let child = listBox.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            listBox.remove(child);
-            child = next;
-        }
+        clearCard(listBox);
         const all = bars();
         if (all === null) {
             listBox.append(dim('config.json is not valid JSON. Fix or remove it to manage bars.'));
@@ -297,11 +288,7 @@ function build(ctx) {
                         Math.max(0, screens.findIndex((c) => c.value === (bar.output || 'primary'))),
                         (i) => patchThis({ output: screens[i].value }));
                 })(),
-                row('Widgets', `${itemCount} placed. Right-click the bar to arrange them.`, (() => {
-                    const l = new Gtk.Label({ label: '' });
-                    l.add_css_class('dim-label');
-                    return l;
-                })()),
+                row('Widgets', `${itemCount} placed. Right-click the bar to arrange them.`),
             ]);
             if (!active) {
                 g._card.set_sensitive(false);
@@ -363,9 +350,9 @@ export default {
         { title: "Bar visibility", keywords: ["autohide", "reveal", "overview"] },
         { title: "Bar transparency", keywords: ["transparent", "translucent", "opacity", "glass"] },
         { title: "Bar blur", keywords: ["blur", "frosted", "glass"] },
-        { title: "Bar corners", keywords: ["radius", "rounded", "round"] },
-        { title: "Add a bar", keywords: ["new panel", "new dock"] },
-        { title: "Remove a bar", keywords: ["delete panel"] },
+        { title: "Bar corners", label: "Rounded corners", keywords: ["radius", "rounded", "round"] },
+        { title: "Add a bar", label: "Add bar", keywords: ["new panel", "new dock"] },
+        { title: "Remove a bar", label: "Remove bar", keywords: ["delete panel"] },
     ],
     build,
 };

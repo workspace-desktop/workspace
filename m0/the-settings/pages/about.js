@@ -6,7 +6,9 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, infoRow, dim, readFile, runCmd, ROOT } from '../lib/widgets.js';
+import { page, group, buttonRow, infoRow, setRowVisible, dim, readFile, runCmd, activeConfig, ROOT } from '../lib/widgets.js';
+import { labOn } from '../lib/labs.js';
+import { openSetup, openTour, tourScript } from '../lib/tour.js';
 
 const gb = (bytes) => `${(bytes / (1024 ** 3)).toFixed(1)} GB`;
 
@@ -39,7 +41,7 @@ export function buildInfoLabel(text) {
     return commit && !version.includes(commit) ? `${version} (${commit})` : version;
 }
 
-function build(_ctx) {
+function build(ctx) {
     const { widget, box } = page('About');
 
     // Hero: the shell identity.
@@ -49,6 +51,19 @@ function build(_ctx) {
     hero.append(name);
     hero.append(dim('A Wayland desktop shell with its own compositor. Each shell component runs in its own process.'));
     box.append(hero);
+
+    const setup = buttonRow('First setup', 'Choose a layout, colours and extras again. Skip keeps everything as it is.', 'Open',
+        () => openSetup().catch((e) => logError(e, 'settings: could not open the setup')));
+    const tour = buttonRow('Welcome tour', 'Open House: fifteen rooms, each with something to try', 'Take the tour',
+        () => openTour().catch((e) => logError(e, 'settings: could not open the tour')));
+    box.append(group('Getting around', [setup, tour]));
+    setRowVisible(tour, false);
+    if (tourScript()) {
+        // A Labs feature: Settings stays open while somebody switches it.
+        const show = () => setRowVisible(tour, labOn(activeConfig(), 'tour'));
+        show();
+        widget.connect('map', show);
+    }
 
     // An installed session has no git repository, and asking git there could answer
     // for a home directory kept in git. With a BUILD-INFO, git is never asked.
@@ -88,12 +103,16 @@ function build(_ctx) {
     } catch (e) { /* no disk row */ }
     box.append(group('System', rows));
 
+    box.append(group('Licence', [
+        buttonRow('Credits', 'Workspace is free software under the GPL 3.0. See whose work it uses.', 'Open',
+            () => ctx.openPage('credits')),
+    ]));
     box.append(group('Documentation', [
         infoRow('Configuration', 'CONFIG.md covers bars, wallpaper, and displays.json'),
         infoRow('Theming', 'THEMING.md covers custom CSS themes'),
         infoRow('Bar extensions', 'the-bar/EXTENSIONS.md covers bar extensions'),
     ]));
-    box.append(dim('Right-click any bar to edit it in place. Controls marked "Planned" are not wired up yet, including screen blanking, lock screen, per-app permissions, custom shortcuts, active screen edges, and password changes.'));
+    box.append(dim('Right-click any bar to edit it in place. Controls marked "Planned" are not wired up yet.'));
     return widget;
 }
 
@@ -104,12 +123,13 @@ export default {
     group: 'System',
     keywords: ['about', 'version', 'system', 'kernel', 'hardware', 'info'],
     sections: [
+        { title: "First setup", keywords: ["wizard", "welcome", "start over", "layout"] },
         { title: "Shell version", keywords: ["git", "build"] },
         { title: "Operating system", keywords: ["distro", "os"] },
         { title: "Kernel", keywords: [] },
         { title: "Processor", keywords: ["cpu"] },
         { title: "Memory", keywords: ["ram"] },
-        { title: "Disk", keywords: ["storage", "space"] },
+        { title: "Disk", label: "Disk (/)", keywords: ["storage", "space"] },
     ],
     build,
 };

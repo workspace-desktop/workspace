@@ -7,6 +7,7 @@ import { stillReported, uncertainName } from '../lib/security/scan.js';
 import { addRow, clearCard } from '../lib/widgets.js';
 import { deleteForGood, listQuarantine, putBack, quarantine } from '../lib/security/quarantine.js';
 import { confirm, fileRow, plain, section, workButton } from '../lib/security/rows.js';
+import { wrapTip } from '../../the-theme/tooltip.js';
 
 // A long list costs a widget per row, so it opens with this many.
 const SHOWN = 20;
@@ -31,7 +32,7 @@ export function findsSection(ctx, changed) {
     // The name comes first, because a long path would hide it.
     const named = ({ path, virus }, buttons) => {
         const r = fileRow(GLib.path_get_basename(path), `In ${plain(GLib.path_get_dirname(path))}. Reported as ${plain(virus)}.`, buttons);
-        r._title.set_tooltip_text(plain(path));
+        r._title.set_tooltip_text(wrapTip(plain(path)));
         return r;
     };
 

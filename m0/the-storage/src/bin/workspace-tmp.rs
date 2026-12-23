@@ -667,7 +667,11 @@ fn run(args: &[&str]) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args_os().skip(1).map(|arg| arg.into_string());
+    let Ok(args) = args.collect::<std::result::Result<Vec<String>, _>>() else {
+        eprintln!("workspace-tmp: an argument is not UTF-8");
+        return ExitCode::FAILURE;
+    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

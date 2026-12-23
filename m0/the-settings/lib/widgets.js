@@ -114,7 +114,7 @@ export const runCmdWithInput = (argv, input, opts = {}) => execCmd(argv, input ?
 
 // The widest a page's content gets. Every page fills up to this, so titles and
 // cards start at the same place on every page.
-export const PAGE_MAX_WIDTH = 680;
+const PAGE_MAX_WIDTH = 680;
 
 // Lays out a container's first child at most `max` px wide, centred in whatever
 // space the container gets. GTK 4 has no max-width; libadwaita's AdwClamp does this,
@@ -344,9 +344,14 @@ export function switchRow(title, subtitle, active, onToggle) {
 export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     const dd = Gtk.DropDown.new_from_strings(options);
     dd.set_selected(Math.max(0, selectedIdx));
-    let ready = false;
-    dd.connect('notify::selected', () => { if (ready) onPick(dd.get_selected(), dd); });
-    ready = true;
+    // GTK reports a choice that `onPick` puts back only after `onPick` is done.
+    let shown = dd.get_selected();
+    dd.connect('notify::selected', () => {
+        const picked = dd.get_selected();
+        if (picked === shown) return;
+        shown = picked;
+        try { onPick(picked, dd); } finally { shown = dd.get_selected(); }
+    });
     const r = row(title, subtitle, dd);
     r._dropdown = dd;
     return r;
@@ -934,29 +939,4 @@ export function setAppIcon(img, iconOrStr) {
     const gicon = resolveAppGIcon(iconOrStr, img);
     if (gicon) img.set_from_gicon(gicon);
     else img.set_from_icon_name(FALLBACK_APP_ICON);
-}
-
-// A "Planned" pill for controls that exist in the design but aren't wired yet.
-export function plannedBadge(text = 'Planned') {
-    const l = new Gtk.Label({ label: text });
-    l.add_css_class('settings-badge');
-    l.valign = Gtk.Align.CENTER;
-    return l;
-}
-
-// A disabled preview control row: shows the intended UI, wired to nothing.
-export function plannedRow(title, subtitle, control) {
-    control.sensitive = false;
-    // A preview switch stays off: an "on" switch for a feature that does not
-    // exist yet reads as a setting that is already active.
-    if (control instanceof Gtk.Switch) control.set_active(false);
-    control.add_css_class('settings-planned');
-    const h = row(title, subtitle, control);
-    const badge = plannedBadge();
-    // badge sits between the text and the disabled control
-    const kids = [];
-    let c = h.get_first_child();
-    while (c) { kids.push(c); c = c.get_next_sibling(); }
-    h.insert_child_after(badge, kids[0]);
-    return h;
 }

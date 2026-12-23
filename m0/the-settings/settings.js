@@ -1,63 +1,37 @@
-// the-settings — Workspace Settings: a GNOME-class settings app for the shell.
-//
-// Architecture:
-//   - settings.js (this file) is the SHELL: window, searchable icon sidebar,
-//     page stack. It knows nothing about any setting.
-//   - pages/*.js are self-contained page modules ({ id, title, icon, group,
-//     keywords, build(ctx) }). Pages are built LAZILY on first visit and each
-//     build is crash-isolated: a broken page renders an error card, the rest
-//     of the app keeps working (the shell's reliability doctrine).
-//   - lib/widgets.js is the shared design system (boxed row groups, control
-//     rows, placeholder banners) so every page reads as one app.
-//
-// Real settings talk to their real backends (the Core's bus interfaces, the
-// hot-reloaded config.json/theme.css, system services); controls whose shell
-// plumbing doesn't exist yet are shown honestly disabled with a "Planned"
-// badge — the design is the roadmap.
-//
-// Process model: a UNIQUE GApplication (org.theshell.Settings): the first
-// spawn opens the window, later spawns just present it.
+// Workspace Settings shell: unique GApplication (org.theshell.Settings),
+// searchable sidebar, and lazy, crash-isolated page modules from pages/index.js.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { AskDialog } from './lib/dialog.js';
 import { installUserTheme } from '../the-theme/theme.js';
+import { holdClicks } from '../the-theme/clicks.js';
 
-import displays from './pages/displays.js';
-import appearance from './pages/appearance.js';
-import bars from './pages/bars.js';
-import multitasking from './pages/multitasking.js';
-import notifications from './pages/notifications.js';
-import network from './pages/network.js';
-import bluetooth from './pages/bluetooth.js';
-import dns from './pages/dns.js';
-import sound from './pages/sound.js';
-import power from './pages/power.js';
-import keyboard from './pages/keyboard.js';
-import mouse from './pages/mouse.js';
-import apps from './pages/apps.js';
-import datetime from './pages/datetime.js';
-import users from './pages/users.js';
-import privacy from './pages/privacy.js';
-import about from './pages/about.js';
-import startup from './pages/startup.js';
-import profiles from './pages/profiles.js';
-import extensions from './pages/extensions.js';
-import fonts from './pages/fonts.js';
-import virusScanning from './pages/virus-scanning.js';
-import usbSecurity from './pages/usb-security.js';
-import systemSnapshots from './pages/system-snapshots.js';
+import { PAGES } from './pages/index.js';
+import { labOn } from './lib/labs.js';
+import { activeConfig, clearCard } from './lib/widgets.js';
+import { gamepadKnown, watchGamepads } from './lib/gamepads.js';
 
-// Sidebar order (groups appear in first-page order).
-const PAGES = [
-    network, dns, bluetooth,
-    displays, appearance, fonts, bars, extensions, profiles, multitasking, notifications,
-    sound, power, keyboard, mouse,
-    virusScanning, usbSecurity, systemSnapshots,
-    apps, startup, datetime, users, privacy, about,
-];
+const WIDGET_ID = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;
+function hasPlacedWidgets() {
+    try {
+        const dir = GLib.Dir.open(
+            GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'widgets', 'desktop']),
+            0
+        );
+        try {
+            for (let name; (name = dir.read_name());) {
+                if (name.endsWith('.json') && WIDGET_ID.test(name.slice(0, -5))) return true;
+            }
+        } finally {
+            dir.close();
+        }
+    } catch { /* no desktop widgets folder */ }
+    return false;
+}
 
 let _themeMonitor = null; // keeps the theme file watch alive
 
@@ -73,12 +47,42 @@ const app = new Gtk.Application({
 let win = null;
 let selectPageById = null; // set once the window exists
 
-function oops(message) {
+function oops(message, title = 'Could not save') {
     try {
-        new Gtk.AlertDialog({ message: 'Could not save', detail: message }).show(win);
+        new AskDialog({ message: title, detail: message }).show(win);
     } catch (e) {
         logError(e, 'the-settings: alert failed');
     }
+}
+
+/** The small "Labs" label of a feature that is not finished. */
+function labBadge() {
+    const badge = new Gtk.Label({ label: 'Labs', valign: Gtk.Align.CENTER, halign: Gtk.Align.START,
+        tooltip_text: 'Not finished. It can change, break or go away.' });
+    badge.add_css_class('settings-lab-badge');
+    return badge;
+}
+
+/** Put the label next to the title of a Labs page. */
+function markLab(widget) {
+    const find = (w) => {
+        for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+            if (c instanceof Gtk.Label && c.has_css_class('settings-page-title')) return c;
+            const hit = find(c);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const title = find(widget);
+    if (!title) return;
+    const header = title.get_parent();
+    const before = title.get_prev_sibling();
+    header.remove(title);
+    const line = new Gtk.Box({ spacing: 10, hexpand: title.hexpand });
+    title.hexpand = false;
+    line.append(title);
+    line.append(labBadge());
+    header.insert_child_after(line, before);
 }
 
 // Crash-isolated page construction: one broken page must never take the app.
@@ -106,11 +110,30 @@ function buildPage(pageMod, ctx) {
     }
 }
 
+// Rows the overview and the launcher searches can open, from search-index.json:
+// page id -> Map(row id -> { title, requires }). Read on the first request.
+let rowIndex = null;
+function knownRows() {
+    if (rowIndex) return rowIndex;
+    rowIndex = new Map();
+    try {
+        const [, bytes] = GLib.file_get_contents(GLib.build_filenamev([SELF_DIR, 'search-index.json']));
+        for (const p of JSON.parse(new TextDecoder().decode(bytes)).pages ?? []) {
+            rowIndex.set(p.id, new Map((p.rows ?? []).map((r) => [r.id, r])));
+        }
+    } catch (e) {
+        logError(e, 'the-settings: search-index.json is unreadable');
+    }
+    return rowIndex;
+}
+
 app.connect('command-line', (_a, commandLine) => {
-    // get_arguments() is the FULL argv — the page name is argv[1].
+    // get_arguments() is the FULL argv: the page id is argv[1], an optional
+    // row id argv[2] (`run-settings.sh bars bar-edge`). Only ids the pages and
+    // search-index.json list are acted on; anything else opens nothing.
     const args = commandLine.get_arguments().slice(1);
     app.activate();
-    if (args[0] && selectPageById) selectPageById(args[0]);
+    if (args[0] && selectPageById) selectPageById(args[0], args[1] ?? null);
     return 0;
 });
 
@@ -188,20 +211,74 @@ app.connect('activate', () => {
     });
     app.connect('shutdown', runTeardowns);
 
-    const ctx = { getWindow: () => win, oops, onTeardown: (fn) => teardowns.add(fn) };
+    const ctx = {
+        getWindow: () => win, oops, onTeardown: (fn) => teardowns.add(fn),
+        hasPage: id => PAGES.some(p => p.id === id),
+        hasRow: (id, row) => knownRows().get(id)?.has(row) === true,
+        openPage: (id, row) => selectPageById?.(id, row),
+    };
 
-    // --- content stack (pages lazily built on first visit) ---
+    // --- content stack (pages lazily imported and built on first visit) ---
     const stack = new Gtk.Stack({
         hexpand: true,
         vexpand: true,
         transition_type: Gtk.StackTransitionType.CROSSFADE,
         transition_duration: 120,
     });
+    let staged = false;
+    let stackClosed = false;
+    teardowns.add(() => { stackClosed = true; });
+    const loadPage = (pageMod) => {
+        if (pageMod._mod) return Promise.resolve(pageMod._mod);
+        if (pageMod.build) {
+            pageMod._mod = pageMod;
+            return Promise.resolve(pageMod);
+        }
+        return (pageMod._loading ??= pageMod.load().then((m) => {
+            pageMod._mod = m.default;
+            return m.default;
+        }));
+    };
     const ensurePage = (pageMod) => {
         if (!stack.get_child_by_name(pageMod.id)) {
-            stack.add_named(buildPage(pageMod, ctx), pageMod.id);
+            if (pageMod._mod || pageMod.build) {
+                const built = buildPage(pageMod._mod ?? pageMod, ctx);
+                if (pageMod.lab) markLab(built);
+                stack.add_named(built, pageMod.id);
+            } else {
+                const slot = new Gtk.Box({
+                    orientation: Gtk.Orientation.VERTICAL,
+                    hexpand: true,
+                    vexpand: true,
+                });
+                stack.add_named(slot, pageMod.id);
+                slot._loading = true;
+                const ready = loadPage(pageMod).then((mod) => {
+                    if (stackClosed || !win) return;
+                    const built = buildPage(mod, ctx);
+                    if (pageMod.lab) markLab(built);
+                    built.hexpand = true;
+                    built.vexpand = true;
+                    slot.append(built);
+                    return built;
+                }).catch((e) => {
+                    if (stackClosed || !win) return;
+                    logError(e, `the-settings: page '${pageMod.id}' failed to load`);
+                    const err = buildPage({ ...pageMod, build: () => { throw e; } }, ctx);
+                    err.hexpand = true;
+                    err.vexpand = true;
+                    slot.append(err);
+                }).finally(() => { slot._loading = false; });
+                // What others ask of the page waits until it is there.
+                for (const name of ['_openItem', 'offerModel'])
+                    slot[name] = (id) => { ready.then((built) => built?.[name]?.(id)).catch(logError); };
+            }
         }
-        stack.set_visible_child_name(pageMod.id);
+        // A staged page paints its own sections over several frames. A
+        // crossfade would hide its first frame and keep its work alive on exit.
+        const fade = !staged && !pageMod.staged;
+        stack.set_visible_child_full(pageMod.id, fade ? stack.transition_type : Gtk.StackTransitionType.NONE);
+        staged = pageMod.staged;
     };
 
     // --- sidebar: search + grouped nav ---
@@ -218,16 +295,65 @@ app.connect('activate', () => {
     const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE, visible: false });
     results.add_css_class('settings-search-results');
     sidebar.append(results);
+    holdClicks(Gtk, results);
+
+    // Game controller is in the sidebar once one is connected, was set up here
+    // before, or somebody opened the page by name.
+    let gamepadSeen = gamepadKnown();
+    let stopWatching = null;
+    const showGamepad = () => {
+        if (gamepadSeen) return;
+        gamepadSeen = true;
+        stopWatching?.();
+        stopWatching = null;
+        nav.invalidate_filter();
+        nav.invalidate_headers();
+    };
+    if (!gamepadSeen) {
+        stopWatching = watchGamepads((pads) => { if (pads?.length) showGamepad(); });
+        teardowns.add(() => stopWatching?.());
+    }
+
+    // A Labs page is in the sidebar while its feature is on, or once somebody
+    // opened it by name.
+    const opened = new Set();
+    let labs = {};
+    const readLabs = () => {
+        const doc = activeConfig();
+        const placed = hasPlacedWidgets();
+        labs = Object.fromEntries(PAGES.filter((p) => p.lab).map((p) => [p.lab, labOn(doc, p.lab, placed)]));
+    };
+    readLabs();
+    const shown = (p) => (!p.whenGamepad || gamepadSeen) && (!p.lab || labs[p.lab] || opened.has(p.lab));
+    ctx.labsChanged = () => {
+        const row = nav.get_selected_row();
+        const top = () => row?.compute_bounds(nav)[1]?.get_y() ?? 0;
+        const before = top();
+        opened.clear();
+        readLabs();
+        nav.invalidate_filter();
+        nav.invalidate_headers();
+        // Rows came or went above it. Keep the selected row where it is.
+        let frames = 0;
+        nav.add_tick_callback(() => {
+            const moved = top() - before;
+            if (moved === 0 && ++frames < 10) return true;
+            navScroll.vadjustment.value += moved;
+            return false;
+        });
+    };
 
     const nav = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
     nav.add_css_class('navigation-sidebar');
+    holdClicks(Gtk, nav);
     for (const pageMod of PAGES) {
         const row = new Gtk.ListBoxRow();
         const h = new Gtk.Box({ spacing: 0 });
         h.add_css_class('settings-nav-row');
         const icon = Gtk.Image.new_from_icon_name(pageMod.icon);
         h.append(icon);
-        h.append(new Gtk.Label({ label: pageMod.title, xalign: 0 }));
+        h.append(new Gtk.Label({ label: pageMod.title, xalign: 0, hexpand: true }));
+        if (pageMod.lab) h.append(labBadge());
         row.set_child(h);
         row._page = pageMod;
         nav.append(row);
@@ -247,19 +373,15 @@ app.connect('activate', () => {
     });
     nav.set_filter_func((row) => {
         const q = search.get_text().trim().toLowerCase();
-        if (!q) return true;
         const p = row._page;
+        if (!q) return shown(p);
+        if (p.lab && !shown(p)) return false;
         return p.title.toLowerCase().includes(q) ||
             p.group.toLowerCase().includes(q) ||
             (p.keywords || []).some((k) => k.includes(q));
     });
     const rebuildResults = () => {
-        let child = results.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            results.remove(child);
-            child = next;
-        }
+        clearCard(results);
         const q = search.get_text().trim().toLowerCase();
         if (!q) {
             results.set_visible(false);
@@ -267,7 +389,9 @@ app.connect('activate', () => {
         }
         const matches = [];
         for (const p of PAGES) {
+            if (p.lab && !shown(p)) continue;
             for (const s of (p.sections || [])) {
+                if (s.requires && !GLib.find_program_in_path(s.requires)) continue;
                 const hay = [s.title, ...(s.keywords || [])].join(' ').toLowerCase();
                 if (hay.includes(q)) matches.push({ page: p, setting: s.title });
                 if (matches.length >= 8) break;
@@ -313,6 +437,12 @@ app.connect('activate', () => {
     });
     nav.connect('row-selected', (_l, row) => {
         if (isNarrow) sidebarRevealer.set_reveal_child(false);
+        if (row?._page.whenGamepad) showGamepad();
+        if (row?._page.lab && !shown(row._page)) {
+            opened.add(row._page.lab);
+            nav.invalidate_filter();
+            nav.invalidate_headers();
+        }
         if (row) ensurePage(row._page);
     });
 
@@ -461,16 +591,103 @@ app.connect('activate', () => {
             return GLib.SOURCE_REMOVE;
         });
     };
-    selectPageById = (id) => {
-        const idx = PAGES.findIndex((p) => p.id === `${id}`.toLowerCase());
+    // Scroll a row of the visible page into view and flash it in the accent,
+    // for a row opened from a search. The row is the one whose title label
+    // matches; a group title stands for its whole group. The page may not be
+    // laid out yet, so this tries for about a second.
+    let highlightSource = 0;
+    let highlighted = null;
+    const stopHighlight = () => {
+        if (highlightSource) GLib.source_remove(highlightSource);
+        highlightSource = 0;
+        highlighted?.remove_css_class('settings-search-highlight');
+        highlighted = null;
+    };
+    teardowns.add(stopHighlight);
+    const findLabel = (w, want) => {
+        for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+            if (c instanceof Gtk.Label && c.get_label().trim().toLowerCase() === want) return c;
+            const hit = findLabel(c, want);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    // A page that fills part of itself in later (Displays waits for its screen
+    // list) moves the row after the first scroll, so the row stays in view for
+    // as long as it is lit, about 1.8 s. A scroll by the user ends that.
+    const HIGHLIGHT_TICKS = 30;
+    const highlightRow = (pageWidget, title) => {
+        stopHighlight();
+        let tries = 0;
+        let ticks = 0;
+        let setTo = null;
+        let userScrolled = false;
+        highlightSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+            if (closed) {
+                highlightSource = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            // The first visit loads the page. Its rows come after that.
+            if (pageWidget._loading) return GLib.SOURCE_CONTINUE;
+            if (!highlighted) {
+                const label = findLabel(pageWidget, title.toLowerCase());
+                let target = label;
+                for (let w = label; w && w !== pageWidget; w = w.get_parent()) {
+                    if (w.has_css_class('settings-row')) {
+                        target = w;
+                        break;
+                    }
+                    if (w.has_css_class('settings-group-title')) target = w.get_parent();
+                }
+                const h = target?.get_height() ?? 0;
+                if ((!target || h <= 0) && ++tries < 20) return GLib.SOURCE_CONTINUE;
+                if (!target || h <= 0) {
+                    highlightSource = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                target.add_css_class('settings-search-highlight');
+                highlighted = target;
+            }
+            const target = highlighted;
+            let scroller = target.get_parent();
+            while (scroller && !(scroller instanceof Gtk.ScrolledWindow)) scroller = scroller.get_parent();
+            if (scroller && !userScrolled) {
+                const adj = scroller.get_vadjustment();
+                if (setTo !== null && Math.abs(adj.get_value() - setTo) > 1) {
+                    userScrolled = true;
+                } else {
+                    const h = target.get_height();
+                    const [ok, , y] = target.translate_coordinates(scroller.get_child(), 0, 0);
+                    if (ok && h > 0) {
+                        adj.set_value(Math.max(0, y - (adj.get_page_size() - h) / 3));
+                        setTo = adj.get_value();
+                    }
+                }
+            }
+            if (++ticks < HIGHLIGHT_TICKS) return GLib.SOURCE_CONTINUE;
+            highlightSource = 0;
+            highlighted?.remove_css_class('settings-search-highlight');
+            highlighted = null;
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+    selectPageById = (id, rowId = null) => {
+        const pageId = `${id}`.toLowerCase();
+        const idx = PAGES.findIndex((p) => p.id === pageId);
         if (idx < 0) return;
         const row = nav.get_row_at_index(idx);
         nav.select_row(row);
         revealRow(row);
+        const target = rowId === null ? null : knownRows().get(pageId)?.get(`${rowId}`);
+        const pageWidget = stack.get_child_by_name(pageId);
+        if (target && pageWidget) highlightRow(pageWidget, target.label ?? target.title);
+        // A page of things (the widgets) can open one of them by its id.
+        else if (rowId !== null) pageWidget?._openItem?.(`${rowId}`);
+        return pageWidget;
     };
 
     // Open on Displays (the shell's flagship page) by default.
-    nav.select_row(nav.get_row_at_index(Math.max(0, PAGES.indexOf(displays))));
+    nav.select_row(nav.get_row_at_index(Math.max(0, PAGES.findIndex((p) => p.id === 'displays'))));
 
     win.present();
 });

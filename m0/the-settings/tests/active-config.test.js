@@ -46,6 +46,19 @@ if (GLib.file_test('/etc/xdg/theshell/config.json', GLib.FileTest.EXISTS)) {
     const written = JSON.parse(new TextDecoder().decode(bytes));
     check('the seeded copy keeps the fallback keys', written.shell.transparency === 0.5 && written.x === 1);
 
+    const { idleOptions, saveIdle } = await import('../lib/idle.js');
+    let errors = 0;
+    const ctx = { oops() { errors++; } };
+    check('blanking can be disabled', saveIdle(ctx, { blankMinutes: 0 }));
+    check('the lock delay is independent', saveIdle(ctx, { lockMinutes: 2 }));
+    check('automatic lock can be disabled', saveIdle(ctx, { automaticLock: false }));
+    const idle = idleOptions();
+    check('idle changes preserve other settings', idle.blankMinutes === 0 && idle.lockMinutes === 2
+        && idle.automaticLock === false && activeConfig().x === 1 && errors === 0);
+    GLib.file_set_contents(userPath, '{ "idle": [] }');
+    check('a malformed idle setting survives a refused write',
+        !saveIdle(ctx, { lockMinutes: 10 }) && errors === 1 && Array.isArray(activeConfig().idle));
+
     // A user config whose root is not a plain object is corrupt for reads and
     // writes alike: a property set on an array root vanishes in JSON.stringify.
     for (const root of ['[1, 2]', 'null', '7']) {

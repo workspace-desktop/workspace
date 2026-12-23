@@ -7,7 +7,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
-import { arrangementToApply } from '../pages/profiles.js';
+import { arrangementToApply } from '../../the-theme/profile-layout.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -28,7 +28,7 @@ const current = {
     shell: { accent: '#ed5b00' },
     layout: { workspacesOnlyOnPrimary: true, maximize: 'workspace' },
     input: { mouse: { speed: 0.4 } },
-    notifications: { dnd: true },
+    notifications: { sounds: false, apps: { 'name:Mail': { lockScreen: false } } },
 };
 // A shipped preset: bars + how the wallpaper is shown, nothing else.
 const preset = { version: 1, bars: [{ id: 'asthma-top' }], wallpaper: { mode: 'fill', theme: 'light' } };
@@ -39,7 +39,7 @@ const out = arrangementToApply(current, preset, 'Asthma');
 check('preset bars replace the current bars', JSON.stringify(out.bars) === JSON.stringify(preset.bars));
 check('accent survives a preset that carries no shell', out.shell?.accent === '#ed5b00');
 check('layout survives', out.layout?.workspacesOnlyOnPrimary === true && out.layout?.maximize === 'workspace');
-check('any other top-level setting survives', out.notifications?.dnd === true);
+check('notification preferences survive a preset', out.notifications?.sounds === false);
 check('input stays personal', out.input?.mouse?.speed === 0.4);
 check('user-owned wallpaper image kept', out.wallpaper?.default === '/home/me/pic.png');
 check('preset decides how the picture is shown', out.wallpaper?.mode === 'fill' && out.wallpaper?.theme === 'light');
@@ -54,12 +54,50 @@ const profile = {
     shell: { accent: '#3584e4' },
     layout: { maximize: 'plain' },
     input: { mouse: { speed: 0.9 } },
+    notifications: { sounds: true, apps: { 'name:Mail': { lockScreen: true } } },
 };
 const out2 = arrangementToApply(current, profile, 'Work');
 check('carried shell wins', out2.shell.accent === '#3584e4');
 check('carried layout wins whole, no deep merge',
     out2.layout.maximize === 'plain' && out2.layout.workspacesOnlyOnPrimary === undefined);
 check('input is never taken from a profile', out2.input.mouse.speed === 0.4);
+check('notification rules are never taken from a profile',
+    out2.notifications.sounds === false && out2.notifications.apps['name:Mail'].lockScreen === false);
+
+// The screenshots folder is the person's, like input.
+const withShots = { ...clone(current), screenshots: { folder: '/home/me/Shots' } };
+const out2s = arrangementToApply(withShots, { ...clone(preset), screenshots: { folder: '/home/them/x' } }, 'Work');
+check('screenshots are never taken from a profile', out2s.screenshots.folder === '/home/me/Shots');
+
+// Fewer days delete what Voice remembers, and undoing the profile does not bring it back.
+const withMemory = { ...clone(current), voiceMemory: { enabled: false, days: 365 } };
+const other = { ...clone(preset), voiceMemory: { enabled: true, days: 7 } };
+check('the Voice memory is never taken from a profile',
+    JSON.stringify(arrangementToApply(withMemory, other, 'Work').voiceMemory) === '{"enabled":false,"days":365}');
+check('a profile cannot turn on the Voice memory settings',
+    arrangementToApply(clone(current), other, 'Work').voiceMemory === undefined);
+
+const loud = { ...clone(preset), voiceAnswers: 'everything' };
+check('a profile cannot make Voice answer everybody',
+    arrangementToApply(clone(current), loud, 'Work').voiceAnswers === undefined);
+check('and cannot take that choice away',
+    arrangementToApply({ ...clone(current), voiceAnswers: 'everything' }, clone(preset), 'Work').voiceAnswers === 'everything');
+
+const bold = { ...clone(preset), agent: { live: { enabled: true, realScreen: 'use' } } };
+check('a profile cannot let Voice into the apps here',
+    arrangementToApply(clone(current), bold, 'Work').agent === undefined);
+const careful = { ...clone(current), agent: { live: { enabled: true, realScreen: 'see', never: ['shop.example'] } } };
+check('what Voice may do here stays as it is',
+    JSON.stringify(arrangementToApply(careful, bold, 'Work').agent) === JSON.stringify(careful.agent));
+
+// Whether AI agents may open hidden screens is this machine's choice.
+const outAgents = arrangementToApply(clone(current),
+    { ...clone(preset), agentWorkspaces: { enabled: true, count: 8 } }, 'Work');
+check('a profile cannot switch on AI workspaces', outAgents.agentWorkspaces === undefined);
+const ownAgents = { ...clone(current), agentWorkspaces: { enabled: true, count: 3 } };
+const outOwn = arrangementToApply(ownAgents, { ...clone(preset), agentWorkspaces: { enabled: false } }, 'Work');
+check('a profile cannot change the AI workspaces settings',
+    outOwn.agentWorkspaces.enabled === true && outOwn.agentWorkspaces.count === 3);
 
 // A preset that sets one `shell` key (Plan 9: transparency 0) keeps the accent.
 const opaque = { ...clone(preset), shell: { transparency: 0 } };
@@ -112,10 +150,69 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
 // Applying the shipped Workspace preset keeps user settings intact.
 {
     const here = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
-    const wsPath = GLib.build_filenamev([here, '..', '..', 'config', 'presets', 'workspace.json']);
-    const [, bytes] = GLib.file_get_contents(wsPath);
-    const ws = JSON.parse(new TextDecoder().decode(bytes));
+    const readPreset = (name) => {
+        const path = GLib.build_filenamev([here, '..', '..', 'config', 'presets', name + '.json']);
+        return JSON.parse(new TextDecoder().decode(GLib.file_get_contents(path)[1]));
+    };
+    const ws = readPreset('workspace');
     const applied = arrangementToApply(current, ws.config, ws.name);
+    const ws2 = readPreset('workspace-2');
+    const united = readPreset('united');
+    const expected = clone(ws);
+    // workspace.json is "Workspace Classic" now, and workspace-2.json is the
+    // default "Workspace" with the Workspace theme.
+    expected.name = 'Workspace';
+    expected.description = ws2.description;
+    expected.theme_css = ws2.theme_css;
+    const dock = expected.config.bars.find(b => b.edge === 'left');
+    // Workspace has a short dock that steps aside, and the Dash at its end.
+    Object.assign(dock.items.find(item => item.slot === 'end' && item.uuid === 'app-grid@theshell'),
+        { uuid: 'dash@theshell', settings: { separator: true } });
+    Object.assign(dock, { mode: 'dock', align: 'center', radius: 12, margin: { left: 6 },
+        exclusive: 'respect', reveal: 'dodge' });
+    const sorted = v => Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object'
+        ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sorted(v[k])])) : v;
+    check('Workspace only changes the name, the description, the theme and the dock of Workspace Classic',
+        JSON.stringify(sorted(expected)) === JSON.stringify(sorted(ws2)) && ws.description !== ws2.description
+        && ws.name === 'Workspace Classic' && ws2.theme_css.startsWith('/* Workspace.'));
+    // A new user starts with the Workspace preset: config.default.json carries its
+    // layout, bars and wallpaper.
+    const fallback = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(
+        GLib.build_filenamev([here, '..', '..', 'config', 'config.default.json']))[1]));
+    check('the default config is the Workspace preset',
+        ['layout', 'bars', 'wallpaper'].every(key => JSON.stringify(sorted(fallback[key])) === JSON.stringify(sorted(ws2.config[key]))));
+    const apply = (c, p) => arrangementToApply(c, p.config, p.name);
+    check('Workspace sets a horizontal strip and keeps unrelated workspace rules',
+        applied.layout.workspaceStrip === 'top' && applied.layout.workspacesOnlyOnPrimary
+        && applied.layout.maximize === 'workspace');
+    for (const other of [united, readPreset('deskbar')]) {
+        check(other.name + ' follows its bar after both Workspace presets',
+            apply(apply(applied, ws2), other).layout.workspaceStrip === undefined);
+    }
+    for (const workspaceStrip of ['left', 'right', 'top', 'auto']) {
+        const original = { layout: { ...current.layout, workspaceStrip } };
+        const first = apply(original, ws);
+        const second = apply(first, ws2);
+        const back = apply(second, ws);
+        const other = apply(back, united);
+        check('Workspace round trip restores ' + workspaceStrip,
+            first.layout.workspaceStrip === 'top' && second.layout.workspaceStrip === 'top'
+            && back.layout.workspaceStrip === 'top' && other.layout.workspaceStrip === workspaceStrip
+            && !('workspaceStripFromProfile' in other.layout) && apply(other, ws).layout.workspaceStrip === 'top');
+    }
+    const manual = clone(applied);
+    manual.layout.workspaceStrip = 'right';
+    check('a hand edit overrides a stale profile marker', apply(manual, united).layout.workspaceStrip === 'right');
+    const ownRules = { name: 'Own rules', config: { layout: { maximize: 'fill' } } };
+    check('a saved layout without a strip clears a hand-picked one',
+        apply(manual, ownRules).layout.workspaceStrip === undefined);
+    const fromRight = apply({ layout: { ...current.layout, workspaceStrip: 'right' } }, ws);
+    check('a saved layout without a strip restores the one a profile replaced',
+        apply(fromRight, ownRules).layout.workspaceStrip === 'right');
+    const saved = clone(applied);
+    saved.layout.workspaceStripFromProfile.previous = 'right';
+    check('a saved profile cannot import a previous strip from another account',
+        apply(arrangementToApply(current, saved, 'Copy'), united).layout.workspaceStrip === undefined);
     check('workspace preset applies two bars', Array.isArray(applied.bars) && applied.bars.length === 2);
     check('workspace preset keeps user accent, input, and wallpaper',
         applied.shell?.accent === '#ed5b00'

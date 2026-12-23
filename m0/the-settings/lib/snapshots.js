@@ -403,28 +403,3 @@ function pruneSnapshots(protect = []) {
         removeSnapshotDir(snap.dir);
     }
 }
-
-/**
- * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
- * in UTC, because that sorts, but nobody thinks in UTC stamps.
- */
-export function snapshotLabel(snap) {
-    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
-    let when = snap.name;
-    if (m) {
-        const utc = GLib.DateTime.new_utc(
-            Number(m[1]), Number(m[2]), Number(m[3]),
-            Number(m[4]), Number(m[5]), Number(m[6]));
-        const local = utc && utc.to_local();
-        if (local) when = local.format('%e %b, %H:%M').trim();
-    }
-    const why = {
-        good: 'after a session that stayed up',
-        manual: 'saved by hand',
-        'pre-restore': 'replaced by a restore',
-        'pre-profile': 'before a pre-made workspace',
-        'pre-theme': 'before a theme',
-        'pre-plan9': 'before the Plan 9 look',
-    }[snap.reason] || snap.reason || '';
-    return why ? `${when}, ${why}` : when;
-}
