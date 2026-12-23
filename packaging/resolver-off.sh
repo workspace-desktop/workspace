@@ -1,18 +1,20 @@
 #!/bin/sh
-# Packages run this before they are removed. If the machine still asks Workspace's
-# DNS resolver, it takes the resolver out of the NetworkManager profiles and then
-# stops it. Exit code 1 means a profile still needs it, so the package has to stay.
+# Packages run this before they are removed. It takes Workspace's DNS resolver out of
+# the NetworkManager profiles and then stops it. Exit code 1 means a profile still
+# needs the running resolver, so the package has to stay.
 ADDRESS=127.0.0.60
 UNIT=workspace-resolver.service
 
 command -v systemctl > /dev/null 2>&1 || exit 0
-systemctl -q is-enabled "$UNIT" 2> /dev/null || systemctl -q is-active "$UNIT" 2> /dev/null || exit 0
+# Switched off by hand, it can still be in a profile. Then there is nothing to keep.
+on=1
+systemctl -q is-enabled "$UNIT" 2> /dev/null || systemctl -q is-active "$UNIT" 2> /dev/null || on=
 
 get() { nmcli -g "$1" connection show uuid "$2"; }
 failed=
 changed=
 if command -v nmcli > /dev/null 2>&1; then
-    if profiles=$(nmcli -g UUID connection show); then
+    if profiles=$(nmcli -g UUID connection show 2> /dev/null); then
         for id in $profiles; do
             servers=$(get ipv4.dns "$id") || { failed="$failed $id"; continue; }
             case ",$(echo "$servers" | tr -d ' ')," in *",$ADDRESS,"*) ;; *) continue ;; esac
@@ -38,6 +40,7 @@ if command -v nmcli > /dev/null 2>&1; then
         failed=' NetworkManager'
     fi
 fi
+[ -n "$on" ] || exit 0
 if [ -n "$failed" ]; then
     echo "These could not leave the DNS resolver of Workspace:$failed" >&2
     echo 'Turn the resolver off in Settings, under DNS. Then remove the package again.' >&2

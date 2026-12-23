@@ -33,9 +33,10 @@ of the package and would send it to the removed files.
 
 ## Removal
 
-`resolver-off.sh` runs before a package is removed. If the DNS resolver of Workspace
-is on, it takes the resolver out of the network profiles and then turns it off. With
-an RPM or a .deb, the package stays if that fails. pacman removes it anyway.
+`resolver-off.sh` runs before a package is removed. It takes the DNS resolver of
+Workspace out of the network profiles and then turns it off. If a profile can't
+change while the resolver is on, an RPM or a .deb stays installed. pacman removes the
+package anyway.
 
 ## Build
 

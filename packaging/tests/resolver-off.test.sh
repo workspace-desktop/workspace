@@ -93,6 +93,14 @@ fresh off
 rm "$DB/on"
 profile ours 127.0.0.60 yes '' yes auto wlan0
 run
-is 'with the resolver off nothing happens' '0 127.0.0.60' "$code $(now ours ipv4.dns)"
-is 'without a word' '' "$OUT"
+is 'a profile left over from a resolver that is off is freed too' '0 ' "$code $(now ours ipv4.dns)"
+run
+is 'with nothing left to free there is no word' '0 ' "$code $OUT"
+profile stuck 127.0.0.60 yes '' yes auto ''
+touch "$DB/p/stuck/locked"
+run
+is 'a resolver that is off is no reason to keep the package' 0 "$code"
+touch "$DB/nm-down"
+run
+is 'nor is a stopped NetworkManager' '0 ' "$code $OUT"
 exit "$fails"
