@@ -1,5 +1,7 @@
 //! Two quick taps of the Voice key, through the same path as every real key.
 use super::*;
+use crate::gamepad::backend::{Button as Event, PadBackend, PadDevice, PadEvent};
+use smithay::backend::input::InputEvent;
 use smithay::backend::input::KeyState::{Pressed, Released};
 
 const F8: u32 = 74;
@@ -15,25 +17,46 @@ impl World {
     }
 }
 
+fn mouse() -> PadDevice {
+    PadDevice("mouse".into())
+}
+
+fn button(state: &mut crate::state::TheCore, pressed: bool) {
+    state.process_input_event::<PadBackend>(InputEvent::PointerButton {
+        event: PadEvent {
+            device: mouse(),
+            usec: 0,
+            what: Event {
+                code: 0x110,
+                pressed,
+            },
+        },
+    });
+}
+
+/// A window that is about to come forward for an app stays where it is.
+#[test]
+fn a_click_that_voice_keeps_drops_a_waiting_window() {
+    let mut w = World::new();
+    let _h = w.live();
+    let state = &mut w.data.state;
+    let mut session = state.live.session.take().unwrap();
+    // The pointer is at 0,0, the middle of the face.
+    session.put_face_for_test(smithay::utils::Rectangle::new(
+        (-40, -40).into(),
+        (80, 80).into(),
+    ));
+    state.live.session = Some(session);
+    state.pending_forward = Some((7, Instant::now()));
+    button(state, true);
+    assert!(state.live.button_pending());
+    assert!(state.pending_forward.is_none());
+}
+
 /// The screen locks, or the mouse is gone, while a button is down on Voice's label.
 /// A later click belongs to the window under it, press and release.
 #[test]
 fn a_button_held_on_voice_does_not_eat_a_later_release() {
-    use crate::gamepad::backend::{Button as Event, PadBackend, PadDevice, PadEvent};
-    use smithay::backend::input::InputEvent;
-    let device = || PadDevice("mouse".into());
-    let button = |state: &mut crate::state::TheCore, pressed| {
-        state.process_input_event::<PadBackend>(InputEvent::PointerButton {
-            event: PadEvent {
-                device: device(),
-                usec: 0,
-                what: Event {
-                    code: 0x110,
-                    pressed,
-                },
-            },
-        });
-    };
     let mut w = World::new();
     let state = &mut w.data.state;
     button(state, true);
@@ -43,7 +66,7 @@ fn a_button_held_on_voice_does_not_eat_a_later_release() {
     assert!(!state.live.button_pending());
 
     state.live.swallowed = Some("mouse".into());
-    state.process_input_event::<PadBackend>(InputEvent::DeviceRemoved { device: device() });
+    state.process_input_event::<PadBackend>(InputEvent::DeviceRemoved { device: mouse() });
     assert!(!state.live.button_pending());
 }
 

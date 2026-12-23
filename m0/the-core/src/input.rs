@@ -344,6 +344,15 @@ impl TheCore {
             }
             self.idle_activity();
         }
+        let press = match &event {
+            InputEvent::Keyboard { event, .. } => Some(event.state() == KeyState::Pressed),
+            InputEvent::PointerButton { event, .. } => Some(event.state() == ButtonState::Pressed),
+            _ => None,
+        };
+        // Before anything can keep the press: the user does something else now.
+        if press == Some(true) {
+            self.pending_forward = None;
+        }
         if let InputEvent::PointerButton { event, .. } = &event {
             let device = smithay::backend::input::Device::id(&event.device());
             if self.lock_button(device.clone(), event.button_code(), event.state()) {
@@ -424,16 +433,8 @@ impl TheCore {
         // nothing had focus, revokes every popup grab serial, and a release never moves
         // ownership (see [`crate::inputserial`]). The handler has many early returns,
         // so the check wraps it.
-        let press = match &event {
-            InputEvent::Keyboard { event, .. } => Some(event.state() == KeyState::Pressed),
-            InputEvent::PointerButton { event, .. } => Some(event.state() == ButtonState::Pressed),
-            _ => None,
-        };
         if let Some(pressed) = press {
             self.recent_inputs.begin_event(pressed);
-            if pressed {
-                self.pending_forward = None;
-            }
         }
         self.dispatch_input_event(event);
         if press.is_some() {
