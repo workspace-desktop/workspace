@@ -1,13 +1,28 @@
 // Builds every Settings page with a good config, one with wrong types and one that
-// does not parse. A page must open in all three: a missing import shows up here.
+// does not parse. A page must open in all three: a missing import shows up here,
+// also one that only code after the opening needs. GJS writes errors in callbacks to
+// stderr and goes on, so the test runs in a child and its parent reads them.
 //
 //   python3 -B m0/the-settings/tests/private-buses.py --broadway gjs -m m0/the-settings/tests/pages-build.test.gjs
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import System from 'system';
 import { privateBuses } from './private-buses.js';
 import { PAGES } from '../pages/index.js';
 
+const CHILD = 'WORKSPACE_PAGES_BUILD_CHILD';
+if (!GLib.getenv(CHILD)) {
+    const launcher = new Gio.SubprocessLauncher({ flags: Gio.SubprocessFlags.STDERR_PIPE });
+    launcher.setenv(CHILD, '1', true);
+    const child = launcher.spawnv(['gjs', '-m', GLib.filename_from_uri(import.meta.url)[0]]);
+    const err = child.communicate_utf8(null, null)[2] ?? '';
+    printerr(err);
+    // A missing service is expected here, a mistake in the code is not.
+    const bugs = err.match(/^.*(TypeError|ReferenceError|SyntaxError|RangeError|failed to load).*$/gm) ?? [];
+    if (bugs.length) printerr(`pages-build: ${bugs.length} errors after a page opened, the first: ${bugs[0]}`);
+    System.exit(child.get_if_exited() && child.get_exit_status() === 0 && !bugs.length ? 0 : 1);
+}
 privateBuses();
 const root = GLib.getenv('WORKSPACE_TEST_ROOT');
 if (GLib.get_user_config_dir() !== `${root}/xdg_config_home`) throw new Error('Expected the private Settings fixture');
@@ -24,6 +39,23 @@ const CONFIGS = {
 };
 const failures = [];
 const settle = () => { for (let i = 0; i < 40 && GLib.MainContext.default().iteration(false); i++); };
+const wait = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, ms, () => {
+    done();
+    return GLib.SOURCE_REMOVE;
+}));
+// Not with settle(): a page's own promises go on only while this one waits.
+const until = async (ready, ms) => {
+    const end = GLib.get_monotonic_time() + ms * 1000;
+    while (!ready() && GLib.get_monotonic_time() < end) await wait(5);
+    return ready();
+};
+// Appearance puts its groups in one by one once it shows. This one is its last.
+const LAST = { appearance: 'Intro' };
+const hasLabel = (w, text) => {
+    if (w instanceof Gtk.Label && w.label === text) return true;
+    for (let c = w.get_first_child(); c; c = c.get_next_sibling()) if (hasLabel(c, text)) return true;
+    return false;
+};
 
 for (const [name, text] of Object.entries(CONFIGS)) {
     GLib.file_set_contents(config, text);
@@ -39,7 +71,11 @@ for (const [name, text] of Object.entries(CONFIGS)) {
             const widget = page.build(ctx);
             if (!(widget instanceof Gtk.Widget)) throw new Error('build() gave no widget');
             win.set_child(widget);
-            settle();
+            win.present();
+            await until(() => widget.get_mapped(), 2000);
+            const last = LAST[meta.id];
+            if (last && !await until(() => hasLabel(widget, last), 10000)) throw new Error(`no "${last}" after it opened`);
+            await wait(40);
         } catch (e) {
             failures.push(`${meta.id}, ${name} config: ${e.message}\n${e.stack}`);
         }
