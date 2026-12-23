@@ -17,16 +17,14 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
+import { restorePlaces, savePlaces } from '../the-widgets/lib/places.js';
+import { userConfigPath } from '../the-theme/config-path.js';
 
 const RUNTIME_DIR = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell']);
 const FLAG = GLib.build_filenamev([RUNTIME_DIR, 'edit-mode']);
 const SNAPSHOT = GLib.build_filenamev([RUNTIME_DIR, 'edit-snapshot.json']);
+const WIDGETS = GLib.build_filenamev([RUNTIME_DIR, 'edit-widgets.json']);
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
-
-function configPath() {
-    return GLib.getenv('THESHELL_CONFIG')
-        || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-}
 
 function readFile(path) {
     try {
@@ -37,7 +35,7 @@ function readFile(path) {
     }
 }
 
-export function editModeActive() {
+function editModeActive() {
     return GLib.file_test(FLAG, GLib.FileTest.EXISTS);
 }
 
@@ -49,7 +47,7 @@ function slugify(name) {
 // Mirrors the-settings/pages/profiles.js saveProfile (kept intentionally tiny —
 // same file format, same directory, so both UIs see one profile list).
 function saveProfile(name) {
-    const cfg = readFile(configPath());
+    const cfg = readFile(userConfigPath());
     if (cfg === null) {
         return 'Could not read config.json, so the profile was not saved.';
     }
@@ -108,9 +106,11 @@ function clearState() {
             return;
         }
     }
-    try {
-        Gio.File.new_for_path(SNAPSHOT).delete(null);
-    } catch (e) { /* absent is fine */ }
+    for (const path of [SNAPSHOT, WIDGETS]) {
+        try {
+            Gio.File.new_for_path(path).delete(null);
+        } catch (e) { /* absent is fine */ }
+    }
     closeHud();
 }
 
@@ -121,9 +121,17 @@ function cancelEdit() {
     if (snap !== null) {
         try {
             JSON.parse(snap); // never restore a corrupt snapshot over a good config
-            GLib.file_set_contents(configPath(), snap);
+            GLib.file_set_contents(userConfigPath(), snap);
         } catch (e) {
             logError(e, 'edit-mode: snapshot corrupt; keeping the current config');
+        }
+    }
+    const widgets = readFile(WIDGETS);
+    if (widgets !== null) {
+        try {
+            restorePlaces(JSON.parse(widgets));
+        } catch (e) {
+            logError(e, 'edit-mode: could not put the widgets back');
         }
     }
     clearState();
@@ -156,7 +164,7 @@ function buildHud(app) {
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Right-click a bar to add, move, or remove items.',
+        label: 'Right-click a bar to add, move, or remove items. Drag a widget to move it.',
     });
     hint.add_css_class('dim-label');
     box.append(hint);
@@ -218,12 +226,13 @@ export function enterEditMode(app = null) {
         // a FRESH entry — re-entering while active must keep the ORIGINAL
         // entry-time snapshot, or Cancel restores mid-edit state (bot review).
         if (!editModeActive()) {
-            const cfg = readFile(configPath());
+            const cfg = readFile(userConfigPath());
             if (cfg === null) {
                 logError(new Error('config unreadable'), 'edit-mode: refusing to enter without a restorable snapshot');
                 return;
             }
             GLib.file_set_contents(SNAPSHOT, cfg);
+            GLib.file_set_contents(WIDGETS, JSON.stringify(savePlaces()));
         }
         GLib.file_set_contents(FLAG, '1\n');
     } catch (e) {

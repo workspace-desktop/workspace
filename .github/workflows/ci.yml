@@ -410,6 +410,8 @@ jobs:
           $AS_RUNNER node m0/the-agent/tests/magic.test.js
           $AS_RUNNER node m0/the-agent/tests/menu.test.js
           $AS_RUNNER node m0/the-agent/tests/transcript.test.js
+          $AS_RUNNER node m0/the-wallpaper/tests/texture-cache.test.js
+          $AS_RUNNER node m0/the-widgets/tests/parts.mjs
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -466,6 +468,9 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/t3.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/threads.test.gjs
           $AS_RUNNER dbus-run-session -- bash m0/the-notifications/tests/daemon.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/pins.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-wallpaper/tests/desktop-menu.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-widgets/tests/time.mjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

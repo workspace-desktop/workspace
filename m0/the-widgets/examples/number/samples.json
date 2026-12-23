@@ -1,0 +1,5 @@
+{
+  "settings": { "title": "Visitors today", "address": "https://example.com/stats.json", "path": "today.visitors" },
+  "state": { "source": "https://example.com/stats.json today.visitors", "history": [812, 840, 838, 902, 951, 940, 1012, 1103, 1090, 1204] },
+  "web": { "https://example.com/stats.json": { "today": { "visitors": 1284 } } }
+}

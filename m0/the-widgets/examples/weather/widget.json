@@ -1,0 +1,13 @@
+{
+  "name": "Weather",
+  "description": "The weather now, and the temperature for the next 24 hours.",
+  "icon": "weather-few-clouds-symbolic",
+  "size": { "default": [4, 2], "min": [3, 2], "max": [7, 4] },
+  "refreshMinutes": 30,
+  "settings": [
+    { "key": "place", "type": "text", "label": "Town or city", "default": "Copenhagen" },
+    { "key": "unit", "type": "choice", "label": "Temperature in", "default": "celsius",
+      "choices": [{ "value": "celsius", "label": "Celsius" }, { "value": "fahrenheit", "label": "Fahrenheit" }] }
+  ],
+  "permissions": { "web": ["api.open-meteo.com", "geocoding-api.open-meteo.com"] }
+}

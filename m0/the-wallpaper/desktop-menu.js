@@ -8,17 +8,43 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 
 import { spawnArgvOnCore } from '../the-launcher/apps.js';
+import { labOn } from '../the-settings/lib/labs.js';
+import { resolveConfigPath } from '../the-theme/config-path.js';
+import { desktopEmpty } from '../the-widgets/lib/store.js';
 
 // How close to a screen edge (px) a right-click must land for the menu to offer
 // creating a bar on that edge.
 const EDGE_ZONE = 64;
+
+// Room (logical px) the fit test keeps free at the top and bottom of the screen.
+// The wallpaper spans the whole output and cannot see the bars' exclusive zones,
+// so this covers a typical bar or dock plus the gap the-core keeps between a
+// popup and the bars. Guessing high only means the menu opens beside the cursor
+// a little more often.
+export const BAR_ROOM = 96;
+
+// Where the menu opens for a click at height `y` on a surface `areaHeight` px
+// tall, given the menu's height. BOTTOM is the usual case: below the click, and
+// the compositor flips it above when only that fits. When it fits neither way,
+// it opens to the RIGHT of the cursor with its top at the click. GTK then lets
+// the compositor slide it up or down into the free area (SLIDE_Y) and flip it to
+// the left near the right edge (FLIP_X). The menu never covers the pointer, so
+// the press-drag-release below cannot pick an item without a real move.
+export function menuPosition(y, menuHeight, areaHeight) {
+    if (!(menuHeight > 0) || !(areaHeight > 0)) return Gtk.PositionType.BOTTOM;
+    const fitsBelow = y + menuHeight + BAR_ROOM <= areaHeight;
+    const fitsAbove = y - menuHeight - BAR_ROOM >= 0;
+    return fitsBelow || fitsAbove ? Gtk.PositionType.BOTTOM : Gtk.PositionType.RIGHT;
+}
 
 // Attach a right-click menu to a wallpaper surface widget. `settingsPath` is the absolute
 // path to settings.js (launched detached for "Edit Wallpaper…"); null disables that item.
 // `onNewBar(edge)` (optional) appends a new bar to the shell config — the menu offers it
 // when the click lands within EDGE_ZONE of a screen edge ("New bar here").
 export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditMode = null) {
-    const popover = new Gtk.Popover({ has_arrow: false });
+    // valign START only matters for the side placement (menuPosition): it puts
+    // the menu's top level with the click instead of centring it there.
+    const popover = new Gtk.Popover({ has_arrow: false, valign: Gtk.Align.START });
     popover.set_parent(widget);
 
     const box = new Gtk.Box({
@@ -109,28 +135,32 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
         }));
         box.append(sep());
     }
-    box.append(
-        item('Change wallpaper…', {
-            onClick: () => {
-                try {
-                    // The REAL settings app, Appearance page — not the legacy
-                    // mini-editor (live finding). Started outside our cgroup, so
-                    // it isn't tied to the wallpaper's lifecycle (the wallpaper
-                    // respawns on config reload).
-                    const root = GLib.getenv('THESHELL_ROOT');
-                    const script = root
-                        ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
-                        : GLib.build_filenamev([
-                            GLib.path_get_dirname(settingsPath || ''),
-                            '..', 'the-settings', 'run-settings.sh',
-                        ]);
-                    spawnArgvOnCore([script, 'appearance'], 'desktop menu: Change Wallpaper');
-                } catch (e) {
-                    logError(e, 'the-wallpaper: could not launch Settings');
-                }
-            },
-        })
-    );
+    // The REAL settings app, not the legacy mini-editor (live finding). Started
+    // outside our cgroup, so it isn't tied to the wallpaper's lifecycle (the
+    // wallpaper respawns on config reload).
+    const openSettings = (page, label) => {
+        try {
+            const root = GLib.getenv('THESHELL_ROOT');
+            const script = root
+                ? GLib.build_filenamev([root, 'the-settings', 'run-settings.sh'])
+                : GLib.build_filenamev([
+                    GLib.path_get_dirname(settingsPath || ''),
+                    '..', 'the-settings', 'run-settings.sh',
+                ]);
+            spawnArgvOnCore([script, page], `desktop menu: ${label}`);
+        } catch (e) {
+            logError(e, 'the-wallpaper: could not launch Settings');
+        }
+    };
+    const addWidget = item('Add widget…', { onClick: () => openSettings('widgets', 'Add widget') });
+    box.append(addWidget);
+    // Widgets are in Settings > Labs, so the menu looks again each time it opens.
+    const showAddWidget = () => {
+        let doc = null;
+        try { doc = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(resolveConfigPath())[1])); } catch (e) { /* none */ }
+        addWidget.visible = labOn(doc ?? {}, 'widgets', !desktopEmpty());
+    };
+    box.append(item('Change wallpaper…', { onClick: () => openSettings('appearance', 'Change wallpaper') }));
 
     // "New bar on <edge>" — present only when the click lands near an edge; rebuilt
     // per open (the label names the edge under the cursor). The wallpaper fills the
@@ -185,6 +215,12 @@ export function attachDesktopMenu(widget, settingsPath, onNewBar = null, onEditM
             newBarBtn.set_visible(!!clickEdge);
             if (clickEdge) newBarBtn.set_label(`New bar on the ${clickEdge}`);
         }
+        showAddWidget();
+        // The box, not the popover: GTK measures a hidden widget as 0 px. Measured
+        // after the items that come and go, so it is the height this open shows.
+        // The popover's own padding and border add a few px that BAR_ROOM covers.
+        const [, menuHeight] = box.measure(Gtk.Orientation.VERTICAL, -1);
+        popover.set_position(menuPosition(y, menuHeight, widget.get_height()));
         popover.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
         popover.popup();
     });

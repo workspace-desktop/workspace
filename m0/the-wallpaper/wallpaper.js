@@ -13,10 +13,8 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import GObject from 'gi://GObject';
-import Graphene from 'gi://Graphene';
-import { installUserTheme } from '../the-theme/theme.js';
-import { resolveConfigPath as resolveSharedConfigPath, watchConfig as watchSharedConfig } from '../the-theme/config-path.js';
+import { installUserTheme, readReducedAnimations } from '../the-theme/theme.js';
+import { resolveConfigPath, userConfigPath, watchConfig } from '../the-theme/config-path.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 let _colorScheme = null; // GSettings handle for the system light/dark preference
@@ -29,16 +27,10 @@ import { attachDesktopMenu } from './desktop-menu.js';
 import { enterEditMode, resumeEditModeIfActive } from './edit-mode.js';
 import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
 import { fileMtime } from './mtime.js';
+import { devicePixels, staleTextureKeys } from './texture-cache.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
-
-// ---- Config (self-contained: only the wallpaper section, never throws) -----------------
-
-// First existing of: $THESHELL_CONFIG, XDG user config, system config, in-tree default.
-function resolveConfigPath() {
-    return resolveSharedConfigPath(GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']));
-}
 
 // Returns the `wallpaper` object (or {} if absent/unreadable). Never throws.
 function loadWallpaper() {
@@ -158,6 +150,7 @@ const CONTENT_FIT = {
  * decides the pixels, so a changed wallpaper decodes and an unchanged one is reused.
  */
 let _textures = new Map();
+let _activeBuildKeys = null;
 /**
  * How many decoded wallpapers to keep.
  *
@@ -171,11 +164,8 @@ let _textures = new Map();
  * session — in the component whose entire purpose here was to stop doing that.
  */
 const MAX_TEXTURES = 6;
-/** Only for a deliberate reset; a rebuild no longer clears (see rebuildAll). */
-function clearTextureCache() {
-    _textures = new Map();
-}
 function rememberTexture(key, texture) {
+    if (_activeBuildKeys) _activeBuildKeys.add(key);
     // Re-inserting moves a key to the end, so Map iteration order is least-recent-first
     // and the oldest entry is the one to drop.
     _textures.delete(key);
@@ -187,6 +177,18 @@ function rememberTexture(key, texture) {
     }
 }
 
+// The mtime field of a texture key. 0 when the file cannot be read: the decode
+// falls through and the loader reports the error.
+function textureMtime(path) {
+    try {
+        return Gio.File.new_for_path(path)
+            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64('time::modified');
+    } catch (e) {
+        return 0;
+    }
+}
+
 function decodeForScreen(path, mode, target) {
     if (!target || !(target.w > 0) || !(target.h > 0)) return null;
     const { w, h } = target;
@@ -195,15 +197,7 @@ function decodeForScreen(path, mode, target) {
     // that arithmetic noise does not split a shape in two.
     // The mtime is part of the key so the cache can OUTLIVE a rebuild. Everything that
     // changes the pixels is in here: the file, its contents, the mode, and the shape.
-    let mtime = 0;
-    try {
-        mtime = Gio.File.new_for_path(path)
-            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
-            .get_attribute_uint64('time::modified');
-    } catch (e) {
-        mtime = 0;   // unreadable: fall through and decode, the loader will complain
-    }
-    const key = `${path}|${mode}|${(w / h).toFixed(4)}|${mtime}`;
+    const key = `${path}|${mode}|${(w / h).toFixed(4)}|${textureMtime(path)}`;
     const hit = _textures.get(key);
     if (hit) rememberTexture(key, hit);   // a hit is a use: keep it, drop something older
     // A cached texture is reusable when it is at least as big as this screen needs;
@@ -320,15 +314,7 @@ function decodeTile(path, target) {
     // screen. The caller falls back to the solid colour, and the rebuild that
     // follows the first monitor decodes at that monitor's size.
     if (!(w > 0 && h > 0)) return null;
-    let mtime = 0;
-    try {
-        mtime = Gio.File.new_for_path(path)
-            .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
-            .get_attribute_uint64('time::modified');
-    } catch (e) {
-        mtime = 0;
-    }
-    const key = `${path}|tile|${w}x${h}|${mtime}`;
+    const key = `${path}|tile|${w}x${h}|${textureMtime(path)}`;
     const hit = _textures.get(key);
     if (hit) {
         rememberTexture(key, hit);
@@ -482,7 +468,7 @@ function makeSlideshow(images, mode, interval, fade, target) {
     const start = firstDecodable(images, Math.floor(Math.random() * images.length), mode, target);
     if (!start) return null;
     const stack = new Gtk.Stack({ hexpand: true, vexpand: true });
-    if (fade) {
+    if (fade && !STILL_WALLPAPER) {
         stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE);
         stack.set_transition_duration(1200);
     }
@@ -526,6 +512,26 @@ function contentKey(wp, theme, connector, ws) {
     return `img:${imageFor(wp, connector, theme) || ''}`;
 }
 
+// The image makeContent last showed for a folder scanned from its first file:
+// the folder's file list and the first of them that decoded.
+let _staticFolderPick = null;
+
+// The folder image a workspace without an override will show, when that is
+// known before the switch: the first file for the static rotation or a folder
+// of one, or the first that decoded when makeContent skipped a broken file.
+// Random and slideshow pick a new start on every build, so no texture is worth
+// keeping for them.
+function globalFolderPick(wp, theme) {
+    if (resolveSource(wp) !== 'folder') return null;
+    let images = listImages(resolveFolder(wp, theme));
+    if (images.length === 0 && theme === 'dark') images = listImages(resolveFolder(wp, 'light'));
+    if (images.length === 1 || (images.length > 1 && resolveRotation(wp) === 'static')) {
+        const memo = _staticFolderPick;
+        return memo && memo.list === images.join('\0') ? memo.path : images[0];
+    }
+    return null;
+}
+
 // The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
 // set, else the global folder slideshow/random/static or single image. Returns null when
 // nothing is available (caller shows the solid color).
@@ -557,6 +563,7 @@ function makeContent(wp, theme, mode, connector, ws, target) {
         // the first that decodes, so one corrupt file doesn't blank the output.
         const start = rotation === 'random' ? Math.floor(Math.random() * images.length) : 0;
         const pick = firstDecodable(images, start, mode, target);
+        if (pick && start === 0) _staticFolderPick = { list: images.join('\0'), path: images[pick.idx] };
         return pick ? pick.widget : null;
     }
     const path = imageFor(wp, connector, theme);
@@ -572,8 +579,10 @@ function installFallbackCss() {
     const css = new Gtk.CssProvider();
     css.load_from_data(
         '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }' +
-        // The edit-mode HUD: a floating dark card matching the shell's menus.
-        '.theshell-edit-hud { background: rgba(28, 28, 32, 0.96); color: #eceaf0;' +
+        // The edit-mode HUD: a floating dark card matching the shell's menus. The
+        // panel colours follow shell.transparency, and the-core blurs behind the
+        // HUD's namespace like the other shell surfaces (blur.rs).
+        '.theshell-edit-hud { background: @theshell_panel_bg; color: @theshell_panel_fg;' +
         ' border-radius: 16px; border: 1px solid rgba(255, 255, 255, 0.08); }' +
         '.theshell-edit-hud .heading { font-weight: 700; }' +
         '.theshell-edit-hud button { border-radius: 10px; }',
@@ -587,7 +596,9 @@ function installFallbackCss() {
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         );
     }
-    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib });
+    // Translucent: the desktop Stack popover uses the shell's panel colours,
+    // which follow shell.transparency and Core1.BlurActive.
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
 }
 
 const app = new Gtk.Application({ application_id: 'org.theshell.Wallpaper' });
@@ -634,9 +645,9 @@ app.connect('activate', () => {
                 // Only when the choice is actually ours to make. An explicit
                 // theme: "light" / "dark" is the user overriding the system, and
                 // following the system anyway would ignore what they asked for.
-                if (resolveTheme(loadWallpaper()) !== _lastTheme) {
-                    scheduleRebuild('system colour scheme changed');
-                }
+                const wp = loadWallpaper();
+                const theme = resolveTheme(wp);
+                if (theme !== _lastTheme) restyle(wp, theme);
             });
         }
     } catch (e) {
@@ -644,7 +655,7 @@ app.connect('activate', () => {
     }
 
     let wpSig = JSON.stringify(loadWallpaper());
-    watchConfig(() => {
+    _configMonitor = watchConfig(() => {
         const sig = JSON.stringify(loadWallpaper());
         if (sig === wpSig) return;
         wpSig = sig;
@@ -713,6 +724,26 @@ function scheduleRebuild(reason) {
     });
 }
 
+// The other of the two pictures, in place and at once: the Core holds every
+// screen still for a quarter of a second while the desktop changes its style.
+function restyle(wp, theme) {
+    // A rebuild is due anyway and reads the style itself.
+    if (_rebuildPending) return;
+    const used = new Set();
+    _activeBuildKeys = used;
+    try {
+        for (const w of _windows) w.restyle(wp, theme);
+    } catch (e) {
+        logError(e, 'the-wallpaper: could not change the style in place');
+        scheduleRebuild('system colour scheme changed');
+        return;
+    } finally {
+        _activeBuildKeys = null;
+    }
+    dropStaleTextures(wp, theme, normalizeMode(wp.mode), _windows, used);
+    _lastTheme = theme;
+}
+
 function buildAll() {
     const wp = loadWallpaper();
     const theme = resolveTheme(wp);
@@ -731,7 +762,7 @@ function buildAll() {
     // track it — falling back to the first monitor when unset/unreachable.
     // (A primary change alone doesn't touch the wallpaper config, so it lands
     // on the next wallpaper restart — acceptable for a rare operation.)
-    const primary = primaryConnector();
+    const { primary, sizes: outputSizes } = readOutputsMeta();
     let primaryIdx = 0;
     if (primary) {
         for (let i = 0; i < count; i++) {
@@ -741,32 +772,77 @@ function buildAll() {
             }
         }
     }
-    // BIGGEST FIRST, so screens of the same shape share a texture instead of each
-    // decoding their own. The cache reuses a texture that is at least as large as the
-    // screen asking, so whichever of a pair is decoded first decides: reach the 2560
-    // one first and the 1920 one reuses it; the other way round and both are held.
-    // Only the decode order changes — every monitor still gets its own surface.
-    const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => {
-        const area = (i) => {
-            const g = monitors.get_item(i).get_geometry?.();
-            const sc = monitors.get_item(i).get_scale_factor?.() || 1;
-            return g ? g.width * sc * (g.height * sc) : 0;
-        };
-        return area(b) - area(a);
-    });
-    for (const i of order) {
+    const monitorTargets = Array.from({ length: count }, (_, i) => {
         const monitor = monitors.get_item(i);
         const connector = monitor.get_connector() || `monitor-${i}`;
-        safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx);
+        return { monitor, connector, target: targetForMonitor(monitor, connector, outputSizes) };
+    });
+    // Biggest physical screen first so matching aspects share one texture.
+    const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => {
+        const ta = monitorTargets[a].target;
+        const tb = monitorTargets[b].target;
+        const areaA = ta ? ta.w * ta.h : 0;
+        const areaB = tb ? tb.w * tb.h : 0;
+        return areaB - areaA;
+    });
+    const usedTextureKeys = new Set();
+    _activeBuildKeys = usedTextureKeys;
+    try {
+        for (const i of order) {
+            const { monitor, connector, target } = monitorTargets[i];
+            safeBuildOne(wp, theme, mode, monitor, connector, activeWs, i === primaryIdx, target);
+        }
+    } finally {
+        _activeBuildKeys = null;
     }
+    dropStaleTextures(wp, theme, mode, monitorTargets, usedTextureKeys);
     _lastTheme = theme;
     log(`the-wallpaper: ${count} monitor(s), theme=${theme}, mode=${mode}, workspace=${activeWs}`);
 }
 
-// The Core's configured primary output connector (Outputs1.GetState →
-// outputs[].primary), or null (no primary set / old core / nested test bus) —
-// the caller falls back to the first monitor. One synchronous read per build.
-function primaryConnector() {
+// Forget the decoded pictures that neither `used` nor another workspace needs.
+function dropStaleTextures(wp, theme, mode, screens, used) {
+    // Paths other workspaces resolve to on these monitors, mapped to the file's
+    // current mtime. Every workspace without an override shows the global image,
+    // so it is always in here, even while the active workspace has its own file.
+    const retain = new Map();
+    const keep = (p) => {
+        if (typeof p === 'string' && p !== '' && !retain.has(p)) retain.set(p, textureMtime(p));
+    };
+    const folderPick = globalFolderPick(wp, theme);
+    const wss = wp.workspaces && typeof wp.workspaces === 'object' ? wp.workspaces : {};
+    for (const { connector } of screens) {
+        for (const wsKey of Object.keys(wss)) keep(imageForWorkspace(wp, connector, theme, wsKey));
+        if (resolveSource(wp) === 'folder') keep(folderPick);
+        else keep(imageFor(wp, connector, theme));
+    }
+    const activeShapes = new Set(
+        screens
+            .filter(({ target }) => target && target.w > 0 && target.h > 0)
+            .map(({ target }) => (mode === 'tile'
+                ? `${target.w}x${target.h}`
+                : (target.w / target.h).toFixed(4)))
+    );
+    // Drop textures from replaced wallpapers, older copies of a file saved in
+    // place, and departed monitor shapes.
+    for (const k of staleTextureKeys([..._textures.keys()], {
+        used, retain, mode, shapes: activeShapes,
+    })) {
+        _textures.delete(k);
+    }
+    GLib.idle_add(GLib.PRIORITY_LOW, () => {
+        system.gc();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+// Read the Core's output metadata once per build, including the configured
+// primary connector and each output's post-transform physical pixel size. GDK
+// rounds fractional scales such as 1.25 up to an integer scale_factor of 2,
+// which decodes a 2.56x oversized wallpaper texture unless we use Outputs1.
+function readOutputsMeta() {
+    const sizes = new Map();
+    let primary = null;
     try {
         const r = Gio.DBus.session.call_sync(
             'org.theshell.Core', '/org/theshell/Outputs',
@@ -774,109 +850,50 @@ function primaryConnector() {
             Gio.DBusCallFlags.NONE, 1000, null);
         const st = JSON.parse(r.deep_unpack()[0]);
         const outs = Array.isArray(st.outputs) ? st.outputs : [];
-        const p = outs.find((o) => o && o.primary === true);
-        return p && typeof p.name === 'string' ? p.name : null;
+        for (const o of outs) {
+            if (!o || typeof o.name !== 'string') continue;
+            if (o.primary === true) primary = o.name;
+            if (o.enabled === false) continue;
+            const size = devicePixels(o);
+            if (size) sizes.set(o.name, size);
+        }
     } catch (e) {
-        return null;
+        return { primary: null, sizes };
     }
+    return { primary, sizes };
+}
+
+function targetForMonitor(monitor, connector, outputSizes) {
+    const exact = connector ? outputSizes?.get(connector) : null;
+    if (exact && exact.w > 0 && exact.h > 0) return exact;
+    if (!monitor) return null;
+    const geo = monitor.get_geometry?.();
+    const scale = monitor.get_scale_factor?.() || 1;
+    if (geo && geo.width > 0 && geo.height > 0) {
+        return { w: geo.width * scale, h: geo.height * scale };
+    }
+    return null;
 }
 
 // Build one output, isolating failures so a single bad monitor/config can't abort the rest.
-function safeBuildOne(wp, theme, mode, monitor, connector, ws, primary) {
+function safeBuildOne(wp, theme, mode, monitor, connector, ws, primary, target) {
     try {
-        buildOne(wp, theme, mode, monitor, connector, ws, primary);
+        buildOne(wp, theme, mode, monitor, connector, ws, primary, target);
     } catch (e) {
         logError(e, `the-wallpaper: failed to build surface for '${connector}'`);
     }
 }
 
-// A one-child bin that can render its child scaled about the center — the
-// login entry animation (a tasteful zoom-settle) without any compositor
-// support: we scale the child in our own snapshot. Scale 1.0 = passthrough.
-const ZoomBin = GObject.registerClass(
-    class ZoomBin extends Gtk.Widget {
-        _init(child) {
-            super._init({ hexpand: true, vexpand: true, overflow: Gtk.Overflow.HIDDEN });
-            this.set_layout_manager(new Gtk.BinLayout());
-            this._scale = 1.0;
-            if (child) child.set_parent(this);
-        }
+const REDUCED_ANIMS = readReducedAnimations({ Gio, GLib });
 
-        setScale(s) {
-            if (this._scale === s) return;
-            this._scale = s;
-            this.queue_draw();
-        }
+// Skip the slideshow crossfade when animations are reduced or GTK draws with
+// Cairo (the session starter's default for this component), which paints every
+// frame of a full-screen fade on the CPU. The login fade and zoom are not ours:
+// the-core plays them on the wallpaper surface once the session intro lifts
+// (scene.rs, wallpaper entry).
+const STILL_WALLPAPER = REDUCED_ANIMS || GLib.getenv('GSK_RENDERER') === 'cairo';
 
-        vfunc_snapshot(snapshot) {
-            const s = this._scale;
-            if (s === 1.0) {
-                super.vfunc_snapshot(snapshot);
-                return;
-            }
-            const w = this.get_width();
-            const h = this.get_height();
-            snapshot.save();
-            snapshot.translate(new Graphene.Point({ x: (w * (1 - s)) / 2, y: (h * (1 - s)) / 2 }));
-            snapshot.scale(s, s);
-            super.vfunc_snapshot(snapshot);
-            snapshot.restore();
-        }
-
-        vfunc_dispose() {
-            let child = this.get_first_child();
-            while (child) {
-                const next = child.get_next_sibling();
-                child.unparent();
-                child = next;
-            }
-            super.vfunc_dispose();
-        }
-    });
-
-// GNOME-style reduced animations (Core1.ReducedAnimations — true on virtual/
-// software GPUs where every animation frame is a full software composite).
-// One synchronous read at startup: the supervisor starts us after the Core's
-// bus is up, and a missing/old Core just keeps animations on.
-const REDUCED_ANIMS = (() => {
-    try {
-        const r = Gio.DBus.session.call_sync(
-            'org.theshell.Core', '/org/theshell/Core',
-            'org.freedesktop.DBus.Properties', 'Get',
-            new GLib.Variant('(ss)', ['org.theshell.Core1', 'ReducedAnimations']),
-            null, Gio.DBusCallFlags.NONE, 1000, null);
-        return r.deep_unpack()[0].deep_unpack() === true;
-    } catch (e) {
-        return false;
-    }
-})();
-
-// The login entry: the wallpaper appears with a gentle zoom-settle (1.05 → 1)
-// and fade (0 → 1) over ~750ms, eased. Driven by the frame clock (a tick
-// callback), so it's smooth and stops costing anything once settled.
-const ENTRY_MS = 750;
-const ENTRY_ZOOM = 1.05;
-function animateEntry(zoomBin) {
-    if (REDUCED_ANIMS) {
-        zoomBin.set_opacity(1);
-        zoomBin.setScale(1);
-        return;
-    }
-    zoomBin.set_opacity(0);
-    zoomBin.setScale(ENTRY_ZOOM);
-    let start = null;
-    zoomBin.add_tick_callback((_w, clock) => {
-        const now = clock.get_frame_time() / 1000; // ms
-        if (start === null) start = now;
-        const t = Math.min(1, (now - start) / ENTRY_MS);
-        const ease = 1 - (1 - t) ** 3; // ease-out cubic
-        zoomBin.set_opacity(ease);
-        zoomBin.setScale(ENTRY_ZOOM - (ENTRY_ZOOM - 1) * ease);
-        return t < 1 ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
-    });
-}
-
-function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
+function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = null) {
     const win = new Gtk.ApplicationWindow({ application: app });
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, `theshell-wallpaper:${connector}`);
@@ -887,17 +904,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
     LayerShell.set_exclusive_zone(win, -1); // fill the whole output, reserve nothing
     if (monitor) LayerShell.set_monitor(win, monitor);
 
-    // The size this screen actually draws, in device pixels: the wallpaper is decoded to
-    // THIS, not to whatever the file happens to be. Without a monitor (a compositor that
-    // did not report one) `target` stays null and the decode falls back to full size.
-    let target = null;
-    if (monitor) {
-        const geo = monitor.get_geometry?.();
-        const scale = monitor.get_scale_factor?.() || 1;
-        if (geo && geo.width > 0 && geo.height > 0) {
-            target = { w: geo.width * scale, h: geo.height * scale };
-        }
-    }
+    if (!target && monitor) target = targetForMonitor(monitor, null, null);
 
     // A colored box always backs the surface, so letterbox margins (center/contain) and an
     // undecodable image fall back to the theme color instead of the compositor's black clear.
@@ -911,7 +918,6 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
 
     let curContent = null;
     let curKey = null;
-    let firstBuild = true;
     let iconsWidget = null; // set below; must stay ABOVE every content swap
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
@@ -919,16 +925,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
         const key = contentKey(wp, theme, connector, wsIdx);
         if (key === curKey) return;
         curKey = key;
-        let next = makeContent(wp, theme, mode, connector, wsIdx, target);
-        // Login entry: the FIRST wallpaper zoom-settles + fades in. Workspace
-        // swaps keep the plain overlay crossfade (a zoom per switch would tire).
-        if (next && firstBuild) {
-            const bin = new ZoomBin(next);
-            if (next._slideTimer) bin._slideTimer = next._slideTimer; // teardown path reads it here
-            animateEntry(bin);
-            next = bin;
-        }
-        firstBuild = false;
+        const next = makeContent(wp, theme, mode, connector, wsIdx, target);
         if (next) overlay.add_overlay(next); // on top, BEFORE removing the old → no flash
         if (curContent) {
             if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
@@ -975,7 +972,13 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
         curContent = null;
         win.destroy();
     };
-    _windows.push({ win, applyWorkspace, teardown });
+    const restyle = (nextWp, nextTheme) => {
+        wp = nextWp;
+        theme = nextTheme;
+        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light'];
+        applyWorkspace(activeWs);
+    };
+    _windows.push({ win, connector, target, applyWorkspace, restyle, teardown });
 }
 
 // Append a new (empty, opt-in) bar on `edge` to the USER config — the-bar's watcher
@@ -983,9 +986,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary) {
 // gaps). Writes the same target as the bar's editor: $THESHELL_CONFIG or the XDG user
 // config, seeded from the resolved config on first write. Never throws.
 function appendBar(edge) {
-    const target =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const target = userConfigPath();
     try {
         if (!GLib.file_test(target, GLib.FileTest.EXISTS)) {
             GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);
@@ -1025,16 +1026,6 @@ function appendBar(edge) {
     } catch (e) {
         logError(e, 'the-wallpaper: could not add a new bar');
     }
-}
-
-// Watch the config file (debounced; handles atomic temp+rename saves). Module-level ref so
-// the monitor isn't GC'd.
-function watchConfig(onChange) {
-    // Every config candidate, the target of a symlinked config, and the
-    // writable user file, through the shared watcher (the-theme/config-path.js).
-    _configMonitor = watchSharedConfig(onChange, {
-        inTree: GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
-    });
 }
 
 app.run([system.programInvocationName, ...system.programArgs]);
