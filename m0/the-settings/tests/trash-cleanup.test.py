@@ -1,0 +1,137 @@
+"""Exercise the local Trash cleaner with directories created by the test."""
+
+from datetime import datetime
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SPEC = importlib.util.spec_from_file_location(
+    "trash_cleanup", Path(__file__).resolve().parents[1] / "lib/trash-cleanup.py"
+)
+CLEANER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CLEANER)
+NOW = datetime(2026, 12, 13)
+OLD = "2026-10-01T10:00:00"
+
+
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name) / "data"
+        self.trash = self.data / "Trash"
+        self.files = self.trash / "files"
+        self.info = self.trash / "info"
+        self.files.mkdir(parents=True)
+        self.info.mkdir()
+        self.outside = Path(tmp.name) / "outside"
+        self.outside.mkdir()
+        self.sentinel = self.outside / "keep"
+        self.sentinel.write_text("outside Trash")
+
+    def metadata(self, name, date=OLD):
+        path = self.info / f"{name}.trashinfo"
+        path.write_text(f"[Trash Info]\nPath={self.sentinel}\nDeletionDate={date}\n")
+        return path
+
+    def cleanup(self, days=30):
+        return CLEANER.cleanup(self.data, days, NOW)
+
+    def test_only_expired_entries_and_their_metadata_are_deleted(self):
+        for name, date in (("old", OLD), ("cutoff", "2026-11-13T00:00:00"),
+                           ("recent", "2026-12-12T10:00:00"), ("invalid", "20201001")):
+            (self.files / name).write_text(name)
+            self.metadata(name, date)
+        (self.files / "no-date").touch()
+        self.metadata("orphan")
+        self.assertEqual(self.cleanup(0), 0)
+        self.assertTrue((self.files / "old").exists())
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(sorted(p.name for p in self.files.iterdir()), ["cutoff", "invalid", "no-date", "recent"])
+        self.assertEqual(sorted(p.name for p in self.info.iterdir()), [
+            "cutoff.trashinfo", "invalid.trashinfo", "orphan.trashinfo", "recent.trashinfo"
+        ])
+        self.assertTrue(self.sentinel.exists())
+
+    def test_nested_directories_and_symlinks_are_removed_without_following_links(self):
+        nested = self.files / "old-folder" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "file").touch()
+        (nested / "link").symlink_to(self.outside, target_is_directory=True)
+        (self.files / "old-link").symlink_to(self.outside, target_is_directory=True)
+        self.metadata("old-folder")
+        self.metadata("old-link")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(list(self.files.iterdir()), [])
+        self.assertTrue(self.sentinel.exists())
+
+    def test_a_link_on_the_way_to_the_data_folder_is_followed(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        link = self.data.parent / "link"
+        link.symlink_to(self.data.parent, target_is_directory=True)
+        self.assertEqual(CLEANER.cleanup(link / "data", 30, NOW), 0)
+        self.assertEqual(list(self.files.iterdir()), [])
+
+    def test_symlinked_trash_or_required_subdirectory_is_refused(self):
+        for target in (self.trash, self.files, self.info):
+            with self.subTest(target=target.name):
+                saved = target.with_name(f"{target.name}-saved")
+                target.rename(saved)
+                target.symlink_to(saved, target_is_directory=True)
+                try:
+                    with self.assertRaises(OSError):
+                        self.cleanup()
+                finally:
+                    target.unlink()
+                    saved.rename(target)
+
+    def test_expunge_staging_and_other_volumes_are_left_alone(self):
+        volume = self.outside / ".Trash-123"
+        (volume / "files").mkdir(parents=True)
+        (volume / "files" / "old").touch()
+        (self.trash / "expunged").symlink_to(self.outside, target_is_directory=True)
+        (self.files / "old").touch()
+        self.metadata("old")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertFalse((self.files / "old").exists())
+        self.assertTrue(self.sentinel.exists())
+        self.assertTrue((volume / "files" / "old").exists())
+        self.assertTrue((self.trash / "expunged").is_symlink())
+
+    def test_symlinked_and_special_metadata_are_ignored(self):
+        for name in ("symlink", "fifo"):
+            (self.files / name).touch()
+        (self.info / "symlink.trashinfo").symlink_to(self.metadata("orphan"))
+        os.mkfifo(self.info / "fifo.trashinfo")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(sorted(p.name for p in self.files.iterdir()), ["fifo", "symlink"])
+
+    def test_replaced_metadata_cannot_authorize_deletion(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        original = CLEANER.trash_date
+
+        def retrash(fd, name):
+            result = original(fd, name)
+            self.metadata("old", "2026-12-12T10:00:00")
+            return result
+
+        with patch.object(CLEANER, "trash_date", retrash):
+            self.assertEqual(self.cleanup(), 0)
+        self.assertTrue((self.files / "old").exists())
+
+    def test_oversized_metadata_is_ignored(self):
+        (self.files / "big").touch()
+        padding = "x" * (CLEANER.INFO_LIMIT + 64)
+        (self.info / "big.trashinfo").write_text(f"[Trash Info]\nPath={self.sentinel}\nDeletionDate={OLD}\n{padding}\n")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertTrue((self.files / "big").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

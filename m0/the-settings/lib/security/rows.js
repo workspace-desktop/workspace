@@ -6,9 +6,11 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 
-import { group, row, dim } from '../widgets.js';
+import { confirmDialog } from '../dialog.js';
+import { copyText, group, row, dim } from '../widgets.js';
 import { installCommand } from './distro.js';
 import { explainError } from './units.js';
+import { wrapTip } from '../../../the-theme/tooltip.js';
 
 /** A titled card with one sentence on what it protects against. */
 export function section(title, explanation) {
@@ -119,8 +121,7 @@ export function commandRow(title, explanation, command) {
         }));
         const copy = new Gtk.Button({ label: 'Copy', valign: Gtk.Align.START });
         copy.connect('clicked', () => {
-            copy.get_clipboard().set(command);
-            copy.set_label('Copied');
+            if (copyText(command, copy)) copy.set_label('Copied');
         });
         line.append(copy);
         box.append(line);
@@ -131,8 +132,8 @@ export function commandRow(title, explanation, command) {
 }
 
 /** The one row a page shows while a tool is not installed. */
-export function missingTool(title, what, tool) {
-    const command = installCommand(tool);
+export function missingTool(title, what, tool, family) {
+    const command = installCommand(tool, family);
     return commandRow(title, command
         ? `${what} It is not installed. Run this in a terminal to install it:`
         : `${what} It is not installed. Install the package "${tool}" with your package manager.`, command);
@@ -146,20 +147,13 @@ export function fileRow(path, detail, buttons = []) {
     const r = talkingRow(name, detail, controls);
     r._title.set_wrap(false);
     r._title.set_ellipsize(Pango.EllipsizeMode.MIDDLE);
-    r._title.set_tooltip_text(name);
+    r._title.set_tooltip_text(wrapTip(name));
     return r;
 }
 
 /** Ask before something that is hard to undo. Resolves true when the user agrees. */
-export function confirm(win, message, detail, yesLabel) {
-    const dialog = new Gtk.AlertDialog({ message, detail, modal: true });
-    dialog.set_buttons(['Cancel', yesLabel]);
-    dialog.set_cancel_button(0);
-    dialog.set_default_button(0);
-    return new Promise((resolve) => dialog.choose(win, null, (d, res) => {
-        try { resolve(d.choose_finish(res) === 1); } catch (e) { resolve(false); }
-    }));
-}
+export const confirm = (win, message, detail, yesLabel) =>
+    confirmDialog(win, { message, detail, action: yesLabel });
 
 /**
  * Runs `read` now and after every ask(), one at a time, and never after the window

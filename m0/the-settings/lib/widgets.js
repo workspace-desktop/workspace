@@ -4,6 +4,7 @@
 // the whole app reads as one design.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
@@ -14,6 +15,27 @@ import { mergeShell } from '../../the-theme/translucency.js';
 import { configCandidates, userConfigPath } from '../../the-theme/config-path.js';
 export { watchBlurActive } from '../../the-theme/theme.js';
 
+export const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+
+export function disconnectAll(handlers) {
+    for (const [object, id] of handlers.splice(0)) object.disconnect(id);
+}
+
+// Put plain text on the clipboard. Returns true on success.
+export function copyText(text, widget = null) {
+    try {
+        const clipboard = widget?.get_clipboard() ?? Gdk.Display.get_default()?.get_clipboard();
+        if (!clipboard) return false;
+        const value = new GObject.Value();
+        value.init(GObject.TYPE_STRING);
+        value.set_string(`${text}`);
+        return clipboard.set_content(Gdk.ContentProvider.new_for_value(value));
+    } catch (e) {
+        logError(e, 'the-settings: could not copy text to clipboard');
+        return false;
+    }
+}
+
 export const readFile = (path) => {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
@@ -23,31 +45,18 @@ export const readFile = (path) => {
     }
 };
 
-// Run a command asynchronously; resolves { ok, stdout, stderr }. Never
-// rejects — a missing binary resolves { ok: false } so pages degrade to
-// their fallback instead of breaking.
-//
-// ALWAYS runs in the C locale. Every caller parses machine output —
-// nmcli's `activated`, bluetoothctl's `Powered: yes`, localectl's
-// `X11 Layout:` — and all of those are translated strings. Under a German
-// session an active VPN read as not-connected, so its button offered to
-// connect an already-connected profile.
-//
-// `timeoutMs` (0 = wait forever) force-kills the child and resolves
-// { ok: false, timedOut: true }. Not optional for anything mutating:
-// `bluetoothctl connect` on a device that is merely off never returns on its
-// own, and a page that gates a `busy` flag on the result wedges permanently.
-// Deadlines for the two kinds of command a settings page runs. READ is for
-// status queries, which should be instant and are safe to abandon. MUTATE is for
-// anything that changes the system and may legitimately take a while (a Wi-Fi
-// association, a VPN handshake).
+// Run a command and resolve { ok, stdout, stderr }, never rejecting. It runs in the C
+// locale because callers parse the output, and nmcli, bluetoothctl and localectl
+// translate theirs. `timeoutMs` (0 = wait forever) kills the child and adds
+// `timedOut: true`. Anything that changes the system needs it: `bluetoothctl connect`
+// on a device that is off never returns, and the page would stay busy.
 export const READ_TIMEOUT_MS = 8_000;
 export const MUTATE_TIMEOUT_MS = 30_000;
 // A polkit-gated command blocks until a HUMAN answers the authorization prompt.
 // Anything shorter than this would kill a legitimate password entry mid-typing.
 export const PRIVILEGED_TIMEOUT_MS = 180_000;
 
-export const runCmd = (argv, { timeoutMs = 0, env = null } = {}) => new Promise((resolve) => {
+const execCmd = (argv, input, { timeoutMs = 0, env = null } = {}) => new Promise((resolve) => {
     let done = false;
     let timer = 0;
     const finish = (result) => {
@@ -58,9 +67,9 @@ export const runCmd = (argv, { timeoutMs = 0, env = null } = {}) => new Promise(
         resolve(result);
     };
     try {
-        const launcher = new Gio.SubprocessLauncher({
-            flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
-        });
+        let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
+        if (input !== null) flags |= Gio.SubprocessFlags.STDIN_PIPE;
+        const launcher = new Gio.SubprocessLauncher({ flags });
         launcher.setenv('LC_ALL', 'C', true);
         launcher.setenv('LANGUAGE', 'C', true); // GNU gettext consults this FIRST
         // Per-call environment, for tools whose input is an env var rather than
@@ -78,7 +87,7 @@ export const runCmd = (argv, { timeoutMs = 0, env = null } = {}) => new Promise(
                 return GLib.SOURCE_REMOVE;
             });
         }
-        proc.communicate_utf8_async(null, null, (p, res) => {
+        proc.communicate_utf8_async(input, null, (p, res) => {
             try {
                 const [, stdout, stderr] = p.communicate_utf8_finish(res);
                 finish({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
@@ -88,56 +97,17 @@ export const runCmd = (argv, { timeoutMs = 0, env = null } = {}) => new Promise(
         });
     } catch (e) {
         finish({ ok: false, stdout: '', stderr: `${e.message}` });
+    } finally {
+        // Gio keeps the input it needs while it writes to the subprocess.
+        input = null;
     }
 });
 
-// `runCmd` with a body written to the child's stdin.
-//
-// Separate from runCmd because it needs STDIN_PIPE, and because the only caller
-// is handing a privileged helper a config: passing it through the pipe rather
-// than a temp file means the bytes never exist anywhere another local process
-// could read or swap them between our write and the helper's read.
-export const runCmdWithInput = (argv, input, { timeoutMs = 0, env = null } = {}) =>
-    new Promise((resolve) => {
-        let done = false;
-        let timer = 0;
-        const finish = (result) => {
-            if (done) return;
-            done = true;
-            if (timer) GLib.source_remove(timer);
-            timer = 0;
-            resolve(result);
-        };
-        try {
-            const launcher = new Gio.SubprocessLauncher({
-                flags: Gio.SubprocessFlags.STDIN_PIPE
-                    | Gio.SubprocessFlags.STDOUT_PIPE
-                    | Gio.SubprocessFlags.STDERR_PIPE,
-            });
-            launcher.setenv('LC_ALL', 'C', true);
-            launcher.setenv('LANGUAGE', 'C', true);
-            for (const [key, value] of Object.entries(env || {})) launcher.setenv(key, value, true);
-            const proc = launcher.spawnv(argv);
-            if (timeoutMs > 0) {
-                timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeoutMs, () => {
-                    timer = 0;
-                    try { proc.force_exit(); } catch (e) { /* already gone */ }
-                    finish({ ok: false, stdout: '', stderr: 'timed out', timedOut: true });
-                    return GLib.SOURCE_REMOVE;
-                });
-            }
-            proc.communicate_utf8_async(input, null, (p, res) => {
-                try {
-                    const [, stdout, stderr] = p.communicate_utf8_finish(res);
-                    finish({ ok: p.get_successful(), stdout: stdout || '', stderr: stderr || '' });
-                } catch (e) {
-                    finish({ ok: false, stdout: '', stderr: `${e.message}` });
-                }
-            });
-        } catch (e) {
-            finish({ ok: false, stdout: '', stderr: `${e.message}` });
-        }
-    });
+export const runCmd = (argv, opts = {}) => execCmd(argv, null, opts);
+
+// `runCmd` with a body written to the child's stdin, avoiding temp files for
+// configs handed to privileged helpers.
+export const runCmdWithInput = (argv, input, opts = {}) => execCmd(argv, input ?? '', opts);
 
 // --- page scaffolding -------------------------------------------------------------------
 
@@ -202,7 +172,7 @@ export function clamp(child, max) {
 // The standard page container: title, optional subtitle, then content groups.
 // Returned wrapped in a ScrolledWindow so long pages never clip; content fills
 // the pane up to PAGE_MAX_WIDTH and is centred beyond that.
-export function page(title, subtitle = null) {
+export function page(title, subtitle = null, { headerEnd = null } = {}) {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 14,
@@ -217,15 +187,37 @@ export function page(title, subtitle = null) {
     box.set_size_request(380, -1);
     const t = new Gtk.Label({ label: title, xalign: 0 });
     t.add_css_class('settings-page-title');
-    box.append(t);
-    if (subtitle) box.append(dim(subtitle));
+    let sub = null;
+    if (headerEnd) {
+        t.hexpand = true;
+        headerEnd.valign = Gtk.Align.CENTER;
+        const titleRow = new Gtk.Box({ spacing: 12 });
+        titleRow.add_css_class('settings-page-header');
+        titleRow.append(t);
+        titleRow.append(headerEnd);
+        if (subtitle !== null) {
+            const header = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4 });
+            header.append(titleRow);
+            sub = dim(subtitle);
+            header.append(sub);
+            box.append(header);
+        } else {
+            box.append(titleRow);
+        }
+    } else {
+        box.append(t);
+        if (subtitle) {
+            sub = dim(subtitle);
+            box.append(sub);
+        }
+    }
 
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
     // The clamp counts the box's 32 px margins on each side, so it gets
     // PAGE_MAX_WIDTH + 64 and the content itself is up to PAGE_MAX_WIDTH wide.
     scroller.set_child(clamp(box, PAGE_MAX_WIDTH + 64));
-    return { widget: scroller, box };
+    return { widget: scroller, box, subtitle: sub };
 }
 
 export function heading(text) {
@@ -241,18 +233,33 @@ export function dim(text) {
 }
 
 // A titled group of rows in a rounded card (the GNOME "boxed list").
-export function group(title, rows = []) {
+export function group(title, rows = [], description = null) {
     const wrap = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6, margin_top: 8 });
-    if (title) {
+    let desc = null;
+    if (title && description) {
+        const header = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        const t = new Gtk.Label({ label: title, xalign: 0 });
+        t.add_css_class('settings-group-title');
+        header.append(t);
+        desc = dim(description);
+        desc.add_css_class('settings-group-description');
+        header.append(desc);
+        wrap.append(header);
+    } else if (title) {
         const t = new Gtk.Label({ label: title, xalign: 0 });
         t.add_css_class('settings-group-title');
         wrap.append(t);
+    } else if (description) {
+        desc = dim(description);
+        desc.add_css_class('settings-group-description');
+        wrap.append(desc);
     }
     const card = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
     card.add_css_class('settings-card');
     for (const r of rows) addRow(card, r);
     wrap.append(card);
     wrap._card = card;
+    wrap._description = desc;
     return wrap;
 }
 
@@ -265,7 +272,16 @@ export function addRow(card, row) {
     card.append(row);
 }
 
+// Hide a card row together with the separator above it, so a hidden row leaves
+// no stray line in the card.
+export function setRowVisible(r, visible) {
+    r.set_visible(visible);
+    const prev = r.get_prev_sibling();
+    if (prev && prev.has_css_class('settings-row-sep')) prev.set_visible(visible);
+}
+
 export function clearCard(card) {
+    // Step before removing: a child the card cannot remove must not loop forever.
     let child = card.get_first_child();
     while (child) {
         const next = child.get_next_sibling();
@@ -300,9 +316,25 @@ export function row(title, subtitle = null, control = null) {
     return h;
 }
 
+/**
+ * The handler for a switch's `notify::active`. A page that could not save sets the
+ * switch back from inside onToggle. That is no second answer, and with a file nobody
+ * can write it would never end. GTK reports it only after onToggle is done, so a flag
+ * around the call is not enough.
+ */
+export function answerOnce(sw, onToggle) {
+    let answer = null;
+    return () => {
+        const on = sw.get_active();
+        if (answer !== null && on !== answer) { answer = null; return; }
+        answer = on;
+        try { onToggle(on, sw); } finally { if (sw.get_active() === on) answer = null; }
+    };
+}
+
 export function switchRow(title, subtitle, active, onToggle) {
     const sw = new Gtk.Switch({ active });
-    sw.connect('notify::active', () => onToggle(sw.get_active(), sw));
+    sw.connect('notify::active', answerOnce(sw, onToggle));
     const r = row(title, subtitle, sw);
     r._switch = sw;
     return r;
@@ -317,6 +349,118 @@ export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     const r = row(title, subtitle, dd);
     r._dropdown = dd;
     return r;
+}
+
+/**
+ * Build a row of buttons where one is chosen, exposed to assistive technology as
+ * a radio group with a single Tab stop (the chosen button) and arrow-key
+ * navigation between them. Appearance uses it for Light / Dark and Displays
+ * for Join / Mirror.
+ *
+ * `options` is a list of { label, value }. `onSelect(value, idx)` runs when the
+ * user picks a half, not when the page calls setValue().
+ */
+export function segmentedControl(options, { labelWidget = null, onSelect = null } = {}) {
+    const seg = new Gtk.Box({
+        orientation: Gtk.Orientation.HORIZONTAL,
+        spacing: 6,
+        homogeneous: true,
+        valign: Gtk.Align.CENTER,
+        accessible_role: Gtk.AccessibleRole.RADIO_GROUP,
+    });
+    seg.add_css_class('settings-segmented');
+    if (labelWidget) {
+        // GTK wants an AccessibleList here (4.14+); a bare widget is dropped
+        // with a critical. Older GTK gets a plain label instead.
+        if (Gtk.AccessibleList?.new_from_list) {
+            seg.update_relation([Gtk.AccessibleRelation.LABELLED_BY],
+                [Gtk.AccessibleList.new_from_list([labelWidget])]);
+        } else {
+            seg.update_property([Gtk.AccessibleProperty.LABEL], [labelWidget.get_label()]);
+        }
+    }
+
+    const buttons = [];
+    const syncState = () => {
+        const activeIdx = buttons.findIndex((b) => b.get_active());
+        const tabIdx = activeIdx >= 0 ? activeIdx : 0;
+        const focusedIdx = buttons.findIndex((b) => b.has_focus);
+        buttons.forEach((btn, i) => {
+            btn.set_focusable(i === tabIdx);
+            btn.update_state(
+                [Gtk.AccessibleState.CHECKED],
+                [btn.get_active() ? Gtk.AccessibleTristate.TRUE : Gtk.AccessibleTristate.FALSE]);
+        });
+        // The value can change outside Settings while a half has focus. Move
+        // focus to the checked half, or the control has two Tab stops again.
+        if (focusedIdx >= 0 && focusedIdx !== tabIdx) buttons[tabIdx].grab_focus();
+    };
+
+    let syncing = false;
+    options.forEach((opt, idx) => {
+        const btn = new Gtk.ToggleButton({
+            label: opt.label,
+            accessible_role: Gtk.AccessibleRole.RADIO,
+        });
+        btn.add_css_class('settings-segment');
+        if (idx > 0) btn.set_group(buttons[0]);
+        btn.connect('toggled', () => {
+            syncState();
+            if (!syncing && btn.get_active() && onSelect) onSelect(opt.value, idx);
+        });
+        buttons.push(btn);
+        seg.append(btn);
+    });
+
+    const moveTo = (targetIdx) => {
+        const btn = buttons[targetIdx];
+        if (!btn || !btn.get_sensitive()) return;
+        buttons.forEach((b, i) => b.set_focusable(i === targetIdx));
+        btn.set_active(true);
+        btn.grab_focus();
+    };
+
+    const keyCtrl = new Gtk.EventControllerKey();
+    keyCtrl.connect('key-pressed', (_ctrl, keyval) => {
+        const rtl = seg.get_direction() === Gtk.TextDirection.RTL;
+        let delta = 0;
+        if (keyval === Gdk.KEY_Left || keyval === Gdk.KEY_KP_Left) delta = rtl ? 1 : -1;
+        else if (keyval === Gdk.KEY_Right || keyval === Gdk.KEY_KP_Right) delta = rtl ? -1 : 1;
+        else if (keyval === Gdk.KEY_Up || keyval === Gdk.KEY_KP_Up) delta = -1;
+        else if (keyval === Gdk.KEY_Down || keyval === Gdk.KEY_KP_Down) delta = 1;
+        else if (keyval === Gdk.KEY_Home || keyval === Gdk.KEY_KP_Home) {
+            moveTo(0);
+            return Gdk.EVENT_STOP;
+        } else if (keyval === Gdk.KEY_End || keyval === Gdk.KEY_KP_End) {
+            moveTo(buttons.length - 1);
+            return Gdk.EVENT_STOP;
+        } else {
+            return Gdk.EVENT_PROPAGATE;
+        }
+        const focused = buttons.findIndex((b) => b.has_focus);
+        const active = buttons.findIndex((b) => b.get_active());
+        const cur = focused >= 0 ? focused : Math.max(0, active);
+        moveTo((cur + delta + buttons.length) % buttons.length);
+        return Gdk.EVENT_STOP;
+    });
+    seg.add_controller(keyCtrl);
+
+    const setValue = (value) => {
+        const idx = options.findIndex((o) => o.value === value);
+        if (idx < 0) return;
+        syncing = true;
+        buttons[idx].set_active(true);
+        syncing = false;
+        syncState();
+    };
+
+    const setSensitive = (sensitive) => {
+        seg.set_sensitive(sensitive);
+        for (const btn of buttons) btn.set_sensitive(sensitive);
+    };
+
+    syncState();
+    return { widget: seg, buttons, setValue, setSensitive };
 }
 
 // The nearest multiple of `step` above `min`. A click on a GtkScale trough
@@ -373,18 +517,22 @@ export function infoRow(title, value) {
     return r;
 }
 
-// A "Planned" pill for controls that exist in the design but aren't wired yet.
-export function plannedBadge(text = 'Planned') {
-    const l = new Gtk.Label({ label: text });
-    l.add_css_class('settings-badge');
-    l.valign = Gtk.Align.CENTER;
-    return l;
+/** Open a web page or a file in the app for it. `fail` runs when none opens it. */
+export function openLink(uri, fail) {
+    try {
+        const launch = new Gio.AppLaunchContext();
+        // The shell preloads its layer-shell library. Other apps must not get it.
+        launch.unsetenv('LD_PRELOAD');
+        Gio.AppInfo.launch_default_for_uri_async(uri, launch, null, (_o, res) => {
+            try { Gio.AppInfo.launch_default_for_uri_finish(res); } catch (e) { fail(e); }
+        });
+    } catch (e) {
+        fail(e);
+    }
 }
 
-// A full "this isn't available here" section: styled, not sad. Used for STATES
-// — no battery, no Bluetooth adapter, no notification service — so it carries
-// no "Planned" badge. Nothing is coming; the hardware or service simply isn't
-// there. (`plannedRow` is the one that badges a roadmap item.)
+// A full "this isn't available here" section: styled, not sad. Used for states
+// such as no battery, no Bluetooth adapter, or no notification service.
 export function placeholder(iconName, title, body) {
     const box = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -406,30 +554,12 @@ export function placeholder(iconName, title, body) {
     return box;
 }
 
-// A disabled preview control row: shows the intended UI, wired to nothing.
-export function plannedRow(title, subtitle, control) {
-    control.sensitive = false;
-    // A preview switch stays off: an "on" switch for a feature that does not
-    // exist yet reads as a setting that is already active.
-    if (control instanceof Gtk.Switch) control.set_active(false);
-    control.add_css_class('settings-planned');
-    const h = row(title, subtitle, control);
-    const badge = plannedBadge();
-    // badge sits between the text and the disabled control
-    const kids = [];
-    let c = h.get_first_child();
-    while (c) { kids.push(c); c = c.get_next_sibling(); }
-    h.insert_child_after(badge, kids[0]);
-    return h;
-}
-
 // --- shared config plumbing (config.json, same contract as the-bar) ---------------------
 
 const CONFIG_TARGET = userConfigPath();
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 export const ROOT = GLib.getenv('THESHELL_ROOT') || GLib.build_filenamev([SELF_DIR, '..', '..']);
-export const configTarget = () => CONFIG_TARGET;
 
 // Parsed config, or the string 'corrupt' (callers must refuse to patch over it).
 export function readConfig() {
@@ -473,7 +603,7 @@ function parseConfigFile(p) {
     if (raw === null) return 'corrupt';
     try {
         const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : 'corrupt';
+        return isPlainObject(parsed) ? parsed : 'corrupt';
     } catch (e) {
         return 'corrupt';
     }
@@ -557,6 +687,36 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
     }
 }
 
+// Guard a config write that restores the control on failure without
+// re-triggering the control's own change callback.
+export function saveGuard(ctx, message = 'Could not save config.json. It may be unreadable, unwritable, or changed outside Settings.') {
+    let reverting = false;
+    const mute = (fn) => {
+        reverting = true;
+        try {
+            fn();
+        } finally {
+            reverting = false;
+        }
+    };
+    return {
+        get reverting() { return reverting; },
+        mute,
+        check(ok, restore) {
+            if (ok) return true;
+            mute(() => {
+                try {
+                    restore();
+                } catch (e) {
+                    logError(e, 'the-settings: could not put a control back');
+                }
+            });
+            if (message) ctx.oops(message);
+            return false;
+        },
+    };
+}
+
 // Shallow top-level merge. For a patch whose value is a whole subtree built
 // from a PREVIOUS read, use mutateConfig instead — see the note above.
 export function writeConfigPatch(patch) {
@@ -615,7 +775,7 @@ export function activeConfig() {
 export function shellConfig() {
     const c = activeConfig();
     const s = c !== 'corrupt' ? c.shell : null;
-    return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+    return isPlainObject(s) ? s : {};
 }
 
 // Merge keys into `shell` inside the race guard. `shell` also holds the accent
@@ -632,9 +792,8 @@ export function patchShell(patch) {
 // Normalize a raw `input` value into the three device classes, so callers can
 // read `.touchpad.tapToClick` without guarding every level.
 function normalizeInput(raw) {
-    const input = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
-    const cls = (name) => (input[name] && typeof input[name] === 'object' && !Array.isArray(input[name])
-        ? { ...input[name] } : {});
+    const input = isPlainObject(raw) ? raw : {};
+    const cls = (name) => (isPlainObject(input[name]) ? { ...input[name] } : {});
     return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
 }
 
@@ -720,7 +879,7 @@ export function inputState() {
 // Ask the compositor to re-read and re-apply the input section. Fire-and-forget:
 // the file on disk is the source of truth, so a Core that isn't up yet (or a
 // nested dev session) just picks the settings up at its next start.
-export function reloadInput() {
+function reloadInput() {
     try {
         Gio.DBus.session.call(
             'org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
@@ -733,4 +892,82 @@ export function reloadInput() {
     } catch (e) {
         logError(e, 'the-settings: could not reach the compositor to reload input settings');
     }
+}
+
+// --- app icons --------------------------------------------------------------------------
+
+const FALLBACK_APP_ICON = 'application-x-executable-symbolic';
+// GTK decodes an icon file whole on the main thread, so cap what Icon= may name.
+const MAX_APP_ICON_BYTES = 2 * 1024 * 1024;
+
+// A non-empty regular file no larger than MAX_APP_ICON_BYTES. A directory, a
+// device such as /dev/zero, a FIFO or a huge file would hand GTK something it
+// cannot load, never finishes reading, or reads into hundreds of MB. Size 0
+// also rules out procfs files such as /proc/self/pagemap.
+function iconFileUsable(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        const size = info.get_size();
+        return info.get_file_type() === Gio.FileType.REGULAR && size > 0 && size <= MAX_APP_ICON_BYTES;
+    } catch (_e) {
+        return false;
+    }
+}
+
+function resolveAppGIcon(iconOrStr, display) {
+    let gicon = null;
+    if (typeof iconOrStr === 'string') {
+        const trimmed = iconOrStr.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('/')) {
+            if (!iconFileUsable(trimmed)) return null;
+            return Gio.FileIcon.new(Gio.File.new_for_path(trimmed));
+        }
+        const base = trimmed.replace(/\.(png|svg|xpm)$/i, '');
+        gicon = Gio.ThemedIcon.new_with_default_fallbacks(base);
+    } else if (iconOrStr instanceof Gio.FileIcon) {
+        const path = iconOrStr.get_file()?.get_path();
+        return path && iconFileUsable(path) ? iconOrStr : null;
+    } else if (iconOrStr instanceof Gio.Icon) {
+        gicon = iconOrStr;
+    } else {
+        return null;
+    }
+    const theme = display ? Gtk.IconTheme.get_for_display(display) : null;
+    if (theme && !theme.has_gicon(gicon)) return null;
+    return gicon;
+}
+
+// Set an app icon onto a Gtk.Image from a Gio.Icon, themed icon name, or file
+// path. Falls back to a generic executable icon when the icon is missing.
+export function setAppIcon(img, iconOrStr) {
+    const gicon = resolveAppGIcon(iconOrStr, img.get_display());
+    if (gicon) img.set_from_gicon(gicon);
+    else img.set_from_icon_name(FALLBACK_APP_ICON);
+}
+
+// A "Planned" pill for controls that exist in the design but aren't wired yet.
+export function plannedBadge(text = 'Planned') {
+    const l = new Gtk.Label({ label: text });
+    l.add_css_class('settings-badge');
+    l.valign = Gtk.Align.CENTER;
+    return l;
+}
+
+// A disabled preview control row: shows the intended UI, wired to nothing.
+export function plannedRow(title, subtitle, control) {
+    control.sensitive = false;
+    // A preview switch stays off: an "on" switch for a feature that does not
+    // exist yet reads as a setting that is already active.
+    if (control instanceof Gtk.Switch) control.set_active(false);
+    control.add_css_class('settings-planned');
+    const h = row(title, subtitle, control);
+    const badge = plannedBadge();
+    // badge sits between the text and the disabled control
+    const kids = [];
+    let c = h.get_first_child();
+    while (c) { kids.push(c); c = c.get_next_sibling(); }
+    h.insert_child_after(badge, kids[0]);
+    return h;
 }

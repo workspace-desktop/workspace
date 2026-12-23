@@ -195,6 +195,7 @@ export function fakePrograms(dir, programs) {
 
 /** Stands in for clamdscan and clamscan: a file with VIRUS in its name is a find. */
 export const FAKE_SCANNER = `case "$*" in *--ping*) exit \${PING:-0};; esac
+while test -e "$HOME/hold"; do sleep 0.05; done
 for f in "$@"; do case "$f" in
   -*) ;;
   *VIRUS*) echo "$f: Test.Virus FOUND";;
@@ -237,3 +238,42 @@ export function writeDefinitions(dir, days, name = 'daily.cld') {
     const built = Math.floor(Date.now() / 1000) - days * 86400;
     GLib.file_set_contents(`${dir}/${name}`, `ClamAV-VDB:14 Dec 2026 06-24 +0000:28211:355834:90:X:X:b:${built}   `);
 }
+
+export function snapshotFiles(dir, files) {
+    for (const [path, content] of Object.entries(files)) {
+        GLib.mkdir_with_parents(dir + GLib.path_get_dirname(path), 0o755);
+        GLib.file_set_contents(dir + path, content);
+        if (content.startsWith('#!')) GLib.chmod(dir + path, 0o755);
+    }
+}
+
+export const SNAP_BIN = { '/usr/bin/snapper': '#!/bin/sh\nexit 1', '/usr/bin/pkexec': '#!/bin/sh\nexit 1' };
+export const PAC_HOOKS = {
+    '/usr/share/libalpm/scripts/snap-pac': '#!/bin/sh\nexit 1',
+    '/usr/share/libalpm/hooks/05-snap-pac-pre.hook': 'Exec = /usr/share/libalpm/scripts/snap-pac pre',
+    '/usr/share/libalpm/hooks/zz-snap-pac-post.hook': 'Exec = /usr/share/libalpm/scripts/snap-pac post',
+};
+export const CACHY = {
+    ...SNAP_BIN, ...PAC_HOOKS,
+    '/usr/share/applications/btrfs-assistant.desktop': '',
+    '/usr/share/applications/limine-snapper-restore.desktop': '',
+    '/usr/bin/limine-snapper-sync': '#!/bin/sh\nexit 1',
+    '/usr/lib/snapper/plugins/10-limine-snapper-sync': '#!/bin/sh\nexit 1',
+};
+export const SUSE = {
+    ...SNAP_BIN,
+    '/usr/lib/zypp/plugins/commit/snapper-zypp-plugin': '#!/bin/sh\nexit 1',
+    '/usr/share/applications/YaST2/org.opensuse.yast.Snapper.desktop': '',
+    '/etc/grub.d/80_suse_btrfs_snapshot': '#!/bin/sh\nexit 1',
+    '/etc/default/grub': 'SUSE_BTRFS_SNAPSHOT_BOOTING="true"',
+};
+export const TIMESHIFT = (btrfs) => ({
+    '/etc/cron.d/timeshift-hourly': '0 * * * * root timeshift --check --scripted',
+    ...(btrfs ? { '/etc/cron.d/timeshift-boot': '@reboot root sleep 10m && timeshift --create --scripted --tags B' } : {}),
+    '/usr/share/applications/timeshift-gtk.desktop': '',
+    '/etc/timeshift/timeshift.json': JSON.stringify({
+        btrfs_mode: String(btrfs), schedule_daily: 'true', count_daily: '5',
+        schedule_boot: btrfs, count_boot: '2', schedule_hourly: 'false',
+    }),
+});
+export const HOURLY = { props: { TimersCalendar: v('a(sst)', [['OnCalendar', '*-*-* *:00:00', 0]]) } };

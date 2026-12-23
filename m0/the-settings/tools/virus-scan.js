@@ -10,7 +10,6 @@ import System from 'system';
 
 import * as Scan from '../lib/security/scan.js';
 
-const PIECE = 64 * 1024;
 const scheduled = ARGV.includes('--scheduled');
 const folders = Scan.cleanFolders(ARGV.filter((a) => a !== '--scheduled'));
 
@@ -32,23 +31,12 @@ const exit = (child) => new Promise((resolve) => child.wait_async(null, (c, res)
     resolve(c.get_if_exited() ? c.get_exit_status() : 255);
 }));
 
-const readAll = async (stream, onBytes) => {
-    for (;;) {
-        const bytes = await new Promise((resolve, reject) => stream.read_bytes_async(
-            PIECE, GLib.PRIORITY_DEFAULT, null, (s, res) => {
-                try { resolve(s.read_bytes_finish(res)); } catch (e) { reject(e); }
-            }));
-        if (bytes.get_size() === 0) return;
-        onBytes(bytes);
-    }
-};
-
 /** Count normal files and names with a line break in one filesystem walk. */
 const countFiles = async (args) => {
     let total = 0;
     let oddNames = 0;
     const child = spawn(args, Gio.SubprocessFlags.STDERR_SILENCE);
-    await readAll(child.get_stdout_pipe(), (b) => {
+    await Scan.readAll(child.get_stdout_pipe(), (b) => {
         const arr = b.toArray();
         let odd = 0;
         for (let i = 0; i < arr.length; i++) if (arr[i] === 111 /* 'o' */) odd += 1;
@@ -62,7 +50,7 @@ const serviceAnswers = async () => {
     if (!GLib.find_program_in_path('clamdscan')) return false;
     // Right after sign-in the service may still be loading its definitions.
     const child = spawn(['clamdscan', '--ping', scheduled ? '15:2' : '1'], Gio.SubprocessFlags.STDERR_SILENCE);
-    await readAll(child.get_stdout_pipe(), () => {});
+    await Scan.readAll(child.get_stdout_pipe(), () => {});
     return await exit(child) === 0;
 };
 
@@ -114,7 +102,7 @@ async function run(scan, choice, progress, earlier, unix) {
         walk = exit(find);
         // Keep reading answers while xargs waits for clamdscan to finish a batch.
         const input = scanner.get_stdin_pipe();
-        unix.set_fd_nonblocking(input.get_fd(), true);
+        unix.set_fd_nonblocking(input.fd, true);
         input.splice_async(find.get_stdout_pipe(),
             Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
             GLib.PRIORITY_DEFAULT, null, (s, res) => {
@@ -145,7 +133,7 @@ async function run(scan, choice, progress, earlier, unix) {
         }
         progress.soon();
     });
-    await readAll(scanner.get_stdout_pipe(), (b) => lines.push(b.toArray()));
+    await Scan.readAll(scanner.get_stdout_pipe(), (b) => lines.push(b.toArray()));
     lines.end();
     const status = await exit(scanner);
     const walkStatus = walk && await walk;
@@ -165,10 +153,12 @@ async function run(scan, choice, progress, earlier, unix) {
 
 async function main() {
     // First, so that Stop right after the start is not missed.
-    // Before GLib 2.80 the Unix functions were in GLib.
-    const unix = await import('gi://GLibUnix').then((m) => m.default).catch(() => ({
-        signal_add: GLib.unix_signal_add, set_fd_nonblocking: GLib.unix_set_fd_nonblocking,
-    }));
+    // GLib 2.84 has signal_add only in GLib, and before 2.80 both functions were there.
+    const lib = await import('gi://GLibUnix').then((m) => m.default).catch(() => null);
+    const unix = {
+        signal_add: lib?.signal_add ?? GLib.unix_signal_add,
+        set_fd_nonblocking: lib?.set_fd_nonblocking ?? GLib.unix_set_fd_nonblocking,
+    };
     unix.signal_add(GLib.PRIORITY_HIGH, 15 /* SIGTERM */, () => {
         cancelled = true;
         for (const c of children) c.force_exit();

@@ -8,7 +8,7 @@ import { execQuote, manager, readUnit, setUnit, startTransient, stopUnit } from 
 const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 const RUNNER = GLib.canonicalize_filename(GLib.build_filenamev([HERE, '..', '..', 'tools', 'virus-scan.js']), null);
 
-export const SCAN_UNIT = 'workspace-virus-scan.service';
+const SCAN_UNIT = 'workspace-virus-scan.service';
 export const SCHEDULED_UNIT = 'workspace-virus-scan-scheduled.service';
 export const TIMER_UNIT = 'workspace-virus-scan-scheduled.timer';
 export const SCHEDULES = ['off', 'daily', 'weekly'];

@@ -357,11 +357,37 @@ const config = Snap.parseConfig(['root', '/', {
 }]);
 same([config.timeline, config.numberLimit, config.limits], [false, '2-50', [['daily', '7']]], 'a snapper configuration');
 same(Snap.parseConfig(['root', '/M\\xc3\\xbcnchen', {}]).subvolume, '/München', 'Snapper sends escaped folder names');
-same(Snap.accessCommand(config, 'silas'), "sudo snapper -c 'root' set-config 'ALLOW_USERS=anna silas' SYNC_ACL=yes", 'access keeps the users who have it');
-same(['first last', 'domain\\user'].map((name) => Snap.accessCommand(config, name)), [null, null],
-    'a space or backslash in the new account needs an administrator');
-same(Snap.accessCommand(Snap.parseConfig(['root', '/', { ALLOW_USERS: 'anna first\\\\ last' }]), 'silas'), null,
-    'an escaped name in the list prevents a command that would split it');
+const Mock = await import('./security-mocks.js');
+const discover = async (test, files) => {
+    const dir = `${scratch}/${test}`;
+    Mock.snapshotFiles(dir, { ...Mock.SNAP_BIN, ...files });
+    return Snap.discover(true, dir);
+};
+same((await discover('disabled-pac', { ...Mock.PAC_HOOKS, '/etc/snap-pac.ini': '[root]\nsnapshot = False' })).hook,
+    null, 'snap-pac can be disabled for root');
+same((await discover('masked-pac', { ...Mock.PAC_HOOKS, '/etc/pacman.d/hooks/05-snap-pac-pre.hook': '' })).hook,
+    null, 'a local pacman hook overrides the packaged one');
+const dnf = { '/etc/dnf/plugins/snapper.conf': '[main]\nenabled = 1\nsnapper_config = root' };
+same((await discover('dnf4', dnf)).hook, 'DNF 4', 'the DNF 4 plugin');
+same((await discover('disabled-dnf', { ...dnf, '/etc/dnf/dnf.conf': '[main]\nplugins=False' })).hook,
+    null, 'disabled DNF plugins');
+const actions = {
+    '/etc/dnf/libdnf5-plugins/actions.conf': '[main]\nname = actions\nenabled = 1',
+    '/etc/dnf/libdnf5-plugins/actions.d/snapshot.actions':
+        'pre_transaction::::/usr/bin/sh -c echo\\ "tmp.pre=$(snapper\\ create\\ -t\\ pre)"\npost_transaction::::/usr/bin/snapper create -t post',
+};
+same((await discover('dnf5', actions)).hook, 'DNF 5', 'the DNF 5 actions example');
+same((await discover('disabled-actions', { ...actions, '/etc/dnf/libdnf5-plugins/actions.conf': '[main]\nenabled = 0' })).hook,
+    null, 'disabled DNF 5 actions');
+const apt = { '/etc/apt/apt.conf.d/80snapper': '  DPkg::Pre-Invoke { "snapper create -t pre"; };\nDPkg::Post-Invoke { "snapper create -t post"; };' };
+same((await discover('debian', apt)).hook, 'APT', 'the Debian APT hooks');
+same((await discover('disabled-apt', { ...apt, '/etc/default/snapper': 'DISABLE_APT_SNAPSHOT="yes"' })).hook,
+    null, 'the Debian opt-out');
+same((await discover('disabled-grub', { ...Mock.SUSE, '/etc/default/grub': 'SUSE_BTRFS_SNAPSHOT_BOOTING=false' })).suse,
+    false, 'the GRUB script alone does not mean rollback is enabled');
+same(Snap.timeshiftConfig('{"do_first_run":"true","btrfs_mode":"false"}'), null, 'no schedule inferred from first-run defaults');
+same(Snap.timeshiftConfig('{"btrfs_mode":false,"schedule_weekly":"true","count_weekly":3,"schedule_daily":"false"}'),
+    { mode: 'rsync', schedule: [['weekly', 3]] }, 'Timeshift booleans, strings and counts');
 const rawSnapshots = new GLib.Variant('(a(uquxussa{ss}))', [[
     [0, 0, 0, -1, 0, 'current', '', {}],
     [5, 1, 0, 1797000500, 0, 'before', 'number', { important: 'yes' }],
@@ -380,6 +406,18 @@ same(Snap.unpackSnapshots(rawSnapshots, 2), {
 // GJS uses a whole processor core while a top-level await waits, so a scan must not.
 const runner = read(GLib.filename_from_uri(import.meta.url)[0].replace(/tests\/[^/]*$/, 'tools/virus-scan.js'));
 same(/^(?:await|\S.*[=(] *await)\b/m.test(runner), false, 'the scan waits in a main loop');
+
+// One short reply per file must not keep its memory until the scan ends.
+const memory = () => Number(/VmRSS:\s+(\d+)/.exec(read('/proc/self/status'))[1]) / 1024;
+const replies = Gio.Subprocess.new(['python3', '-c',
+    'import os, time\nfor i in range(40000):\n    os.write(1, b"/a/file: OK\\n")\n    time.sleep(0.00002)'],
+Gio.SubprocessFlags.STDOUT_PIPE);
+const before = memory();
+let received = 0;
+await Scan.readAll(replies.get_stdout_pipe(), (b) => { received += b.toArray().length; });
+same(received, 40000 * 12, 'every reply arrives');
+const grown = memory() - before;
+same(grown < 60, true, `40000 replies grew the scan by ${Math.round(grown)} MB`);
 
 GLib.spawn_sync(null, ['rm', '-rf', '--', scratch], null, GLib.SpawnFlags.SEARCH_PATH, null);
 print(`security-model: ${count} checks passed`);

@@ -4,15 +4,16 @@
 // leave the desktop looking wrong with no obvious way back. So every one of them
 // goes through here: the four arrangement files are snapshotted first (the same
 // restore points the session keeps), the change is applied, and a small window
-// counts down from TRIAL_SECONDS. Keep closes it; Revert, or the countdown
-// running out, puts the restore point back.
+// counts down from TRIAL_SECONDS. Keep closes it. Go back, Escape, or the countdown
+// running out puts the restore point back.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 
+import { questionWindow } from './dialog.js';
 import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
 
-export const TRIAL_SECONDS = 30;
+const TRIAL_SECONDS = 30;
 
 // One trial at a time: a second snapshot taken mid-countdown would make the first
 // countdown's revert discard whatever the second changed.
@@ -27,7 +28,7 @@ let activeTrial = null;
  * away again.
  */
 export function trialApply(ctx, { reason, what, apply, onRevert = null, files = null }) {
-    if (activeTrial) return 'Choose Keep or Revert for the current change first.';
+    if (activeTrial) return 'Choose Keep or Go back for the current change first.';
     const dir = takeSnapshot(reason, { allowEmpty: true });
     if (!dir) {
         // Applying without a way back is the one thing this must never do.
@@ -45,64 +46,28 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
 
 function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
-    // Modal over Settings: nothing else changes the arrangement until this is
-    // answered, so the revert restores exactly what the trial replaced.
-    const win = new Gtk.Window({
-        title: 'Keep changes?',
-        transient_for: parent,
-        modal: parent !== null,
-        resizable: false,
-        default_width: 400,
-    });
-    activeTrial = win;
-    win.add_css_class('theshell-trial');
-
-    const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
-    box.set_margin_top(18);
-    box.set_margin_bottom(18);
-    box.set_margin_start(18);
-    box.set_margin_end(18);
-
-    const title = new Gtk.Label({ label: `${what} is applied.`, xalign: 0 });
-    title.add_css_class('heading');
-    box.append(title);
-
     // The deadline is a point in time, not a count of ticks: a page busy loading
     // thumbnails delays the ticks, and the countdown must not stretch with it.
     const deadline = GLib.get_monotonic_time() + TRIAL_SECONDS * GLib.USEC_PER_SEC;
-    const secondsLeft = () => Math.max(0, Math.ceil((deadline - GLib.get_monotonic_time()) / GLib.USEC_PER_SEC));
-    const text = () => `Reverts in ${secondsLeft()} seconds unless you keep it.`;
-    const body = new Gtk.Label({ label: text(), xalign: 0, wrap: true });
-    box.append(body);
+    const left = () => Math.max(0, (deadline - GLib.get_monotonic_time()) / GLib.USEC_PER_SEC);
+    const text = () => {
+        const n = Math.ceil(left());
+        return `Your old setup comes back in ${n} second${n === 1 ? '' : 's'}.`;
+    };
 
-    const buttons = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END });
-    const revertBtn = new Gtk.Button({ label: 'Revert now' });
-    revertBtn.add_css_class('destructive-action');
-    const keepBtn = new Gtk.Button({ label: 'Keep' });
-    keepBtn.add_css_class('suggested-action');
-    buttons.append(revertBtn);
-    buttons.append(keepBtn);
-    box.append(buttons);
-    win.set_child(box);
-
-    let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
-        if (secondsLeft() <= 0) {
-            timer = 0;
-            revert();
-            return GLib.SOURCE_REMOVE;
-        }
-        body.set_label(text());
-        return GLib.SOURCE_CONTINUE;
-    });
-    const stop = () => {
+    let timer = 0;
+    const end = () => {
         if (timer) GLib.source_remove(timer);
         timer = 0;
+        if (activeTrial !== win) return false;
+        activeTrial = null;
+        win.destroy();
+        return true;
     };
     const revert = () => {
-        stop();
+        if (!end()) return;
         const err = applySnapshot({ dir }, files);
         if (err && typeof ctx?.oops === 'function') ctx.oops(`Could not revert the change. ${err}`);
-        win.close();
         // A failed restore leaves the files on the trial, so the rest of the trial
         // stays as well. Undoing only that would mix the trial's files with the old
         // settings.
@@ -110,26 +75,33 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
             try { onRevert(); } catch (e) { logError(e, 'the-settings: onRevert threw'); }
         }
     };
-    const keep = () => {
-        stop();
-        win.close();
-    };
-    revertBtn.connect('clicked', revert);
-    keepBtn.connect('clicked', keep);
-    // Closing the window is keeping: nothing surprising happens behind the user's back.
-    win.connect('close-request', () => {
-        stop();
-        if (activeTrial === win) activeTrial = null;
-        return false;
+    // Modal over Settings: nothing else changes the arrangement until this is
+    // answered, so the revert restores exactly what the trial replaced.
+    const win = questionWindow(parent, {
+        title: `Keep ${what}?`, text: text(), escape: revert,
+        buttons: [['Go back', null, revert], ['Keep', 'suggested-action', end]],
     });
-    // Settings tearing down (page switch, quit) must not leave the timer ticking
-    // on disposed widgets or the trial guard set forever.
-    if (typeof ctx?.onTeardown === 'function') {
-        ctx.onTeardown(() => {
-            stop();
-            if (activeTrial === win) activeTrial = null;
-        });
-    }
+    activeTrial = win;
+    win.add_css_class('theshell-trial');
+    const bar = new Gtk.ProgressBar({ fraction: 1, margin_top: 4 });
+    bar.add_css_class('settings-question-time');
+    win._body.append(bar);
+    // The text says the same, and a screen reader should not read out a moving bar.
+    bar.update_state([Gtk.AccessibleState.HIDDEN], [true]);
+
+    timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+        if (left() <= 0) {
+            timer = 0;
+            revert();
+            return GLib.SOURCE_REMOVE;
+        }
+        win._text.set_label(text());
+        bar.set_fraction(left() / TRIAL_SECONDS);
+        return GLib.SOURCE_CONTINUE;
+    });
+    // Settings quitting must not leave the timer ticking on disposed widgets or the
+    // trial guard set forever.
+    if (typeof ctx?.onTeardown === 'function') ctx.onTeardown(end);
     win.present();
-    keepBtn.grab_focus();
+    win._buttons[1].grab_focus();
 }
