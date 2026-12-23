@@ -45,7 +45,11 @@ export function addressClass(addr) {
         // IPv4 inside IPv6: mapped, NAT64 and 6to4 reach the IPv4 address.
         const v4 = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
         if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) return addressClass(v4(words[6], words[7]));
-        if (w0 === 0x64 && w1 === 0xff9b) return addressClass(v4(words[6], words[7])) === 'public' ? 'public' : 'never';
+        if (w0 === 0x64 && w1 === 0xff9b) {
+            // A network of its own has 64:ff9b:1::/48, and only it knows where the IPv4 address stands.
+            if (words[2] === 1) return 'local';
+            return words.slice(2, 6).every((w) => w === 0) && addressClass(v4(words[6], words[7])) === 'public' ? 'public' : 'never';
+        }
         if (w0 === 0x2002) return addressClass(v4(w1, words[2])) === 'public' ? 'public' : 'never';
         if (words.slice(0, 7).every((w) => w === 0)) return words[7] === 1 ? 'local' : 'never';
         if ((w0 & 0xfe00) === 0xfc00 || (w0 & 0xffc0) === 0xfe80) return 'local';

@@ -111,6 +111,15 @@ runMain(async () => {
     is('and the data stays the same', JSON.parse(listed.out).widgets.find((w) => w.id === 'esc')?.error === 'a\u009b2J\u202eevil\u{e0041}');
     addToLog('esc', ['tag \u{e0041}\u{e0042}']);
     is('the log has no tag characters', !/[\u{e0000}-\u{e007f}]/u.test(readText(`${STATE_DIR}/esc/log.txt`)));
+    // A damaged last.json gives no time and no tree that would keep a timer busy.
+    const { readLast } = await import('../lib/store.js');
+    const lastOf = (last) => { writeLast('esc', last); return readLast('esc'); };
+    for (const next of ['bad', {}, [1]]) {
+        const l = lastOf({ tree: { type: 'text', text: 'x' }, at: 'then', next, version: 'v' });
+        is(`a next time of ${JSON.stringify(next)} is none`, l.next === undefined && l.at === 0 && l.tree.text === 'x' && l.version === 'v', l);
+    }
+    is('a clock or countdown with a damaged time is no tree', lastOf({ tree: { type: 'countdown', to: {} }, at: 1, next: 2 }).tree === null);
+    is('no next refresh stays none', lastOf({ tree: null, at: 1, next: 0 }).next === 0);
     // Delete leaves no empty state folder (review 4, nit 8).
     forget('esc');
     is('forget leaves no state folder behind', !GLib.file_test(`${STATE_DIR}/esc`, GLib.FileTest.EXISTS));

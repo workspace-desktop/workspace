@@ -74,7 +74,7 @@ export function layOut(widgets, screens) {
         || (!place.monitor || !screens.some((s) => s.monitor) ? screens.find((s) => s.name === place.output) : null);
     const taken = new Map(screens.map((s) => [s.name, []]));
     const put = (w, screen, away) => {
-        const [columns, rows] = allowedSize(w.size, [w.place.columns ?? w.size.default[0], w.place.rows ?? w.size.default[1]]);
+        const [columns, rows] = allowedSize(w.size, ['columns', 'rows'].map((k, i) => (Number.isInteger(w.place[k]) ? w.place[k] : w.size.default[i])));
         const known = Number.isInteger(w.place.column) && Number.isInteger(w.place.row);
         const want = { columns, rows, ...(known ? { column: w.place.column, row: w.place.row } : {}) };
         const at = freeSpot(screen.grid, want, taken.get(screen.name));

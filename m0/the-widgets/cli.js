@@ -278,7 +278,7 @@ const COMMANDS = {
             const click = event(flags.event);
             run = click ? await clickRun(widget, samples, cells, click) : await testRun(widget, samples, cells);
         }
-        const [drawn] = await render(widget, samples.settings, [{ tree: run.tree, size: cells, out, error: run.error?.message }], look);
+        const [drawn] = await render(widget, flags.live ? store.readSettings(widget) : samples.settings, [{ tree: run.tree, size: cells, out, error: run.error?.message }], look);
         const notes = [...(run.error ? [failed('The run failed', run.error)] : []), ...drawn.notes.map((n) => oneLine(n)), ...(drawn.overflow.y || drawn.overflow.x ? ['The content is larger than the widget'] : []),
             ...(drawn.cut?.length ? [cutText(cells.join('x'), drawn.cut)] : [])];
         return { json: { ok: !run.error, out, size: cells, width: drawn.width, height: drawn.height, notes }, text: [`Drew ${out}`, ...notes.map((n) => `Note  ${n}`)].join('\n'), code: run.error ? 1 : 0 };

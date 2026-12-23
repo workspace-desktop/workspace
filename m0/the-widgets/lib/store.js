@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { ID, permissionKey, readManifest, settingValues, storedSettings } from './manifest.js';
 import { oneLine } from './text.js';
+import { checkTree } from './tree.js';
 
 const dir = (...parts) => GLib.build_filenamev(parts);
 const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
@@ -224,8 +225,17 @@ export function writeState(id, state) {
     if (readText(path) !== text) write(path, text);
     return true;
 }
-/** The last content: { tree, at, error }. `at` is in milliseconds. */
-export const readLast = (id) => readJson(statePath(id, 'last.json'));
+/**
+ * The last content: { tree, at, next, version, error }, or null. `at` and `next` are in
+ * milliseconds. A damaged tree is null and a damaged time is left out, because a
+ * timer or a clock made from one would never rest.
+ */
+export function readLast(id) {
+    const last = readJson(statePath(id, 'last.json'));
+    if (!last) return null;
+    const time = (v) => (Number.isFinite(v) ? v : undefined);
+    return { ...last, tree: last.tree ? checkTree(last.tree).tree : null, at: time(last.at) ?? 0, next: time(last.next) };
+}
 export const writeLast = (id, last) => write(statePath(id, 'last.json'), JSON.stringify(last));
 
 /** Add lines to the widget's log. It keeps the newest 64 KB. */

@@ -191,7 +191,8 @@ for (const [a, ok] of [[{ open: 'https://a.com/x' }, true], [{ open: 'https://b.
 
 // Web rules.
 for (const [a, c] of Object.entries({ '8.8.8.8': 'public', '127.0.0.1': 'local', '10.1.1.1': 'local', '172.20.0.1': 'local', '192.168.1.1': 'local', '169.254.169.254': 'local', '100.64.0.1': 'local', '0.0.0.0': 'never', '224.0.0.1': 'never',
-    '::1': 'local', '::ffff:127.0.0.1': 'local', 'fe80::1': 'local', 'fd00::1': 'local', '64:ff9b::7f00:1': 'never', '2002:7f00:1::': 'never', '2606:4700::1111': 'public', '::': 'never', '1.2.3': 'never' })) is(`${a} is ${c}`, addressClass(a) === c, addressClass(a));
+    '::1': 'local', '::ffff:127.0.0.1': 'local', 'fe80::1': 'local', 'fd00::1': 'local', '64:ff9b::7f00:1': 'never', '64:ff9b::808:808': 'public',
+    '64:ff9b:1::808:808': 'local', '64:ff9b:1:a00:1:100:808:808': 'local', '64:ff9b:2::808:808': 'never', '64:ff9b::1:0:808:808': 'never', '2002:7f00:1::': 'never', '2606:4700::1111': 'public', '::': 'never', '1.2.3': 'never' })) is(`${a} is ${c}`, addressClass(a) === c, addressClass(a));
 for (const u of ['https://a:b@c.com', 'ftp://a.com', 'https://a.com\\@b.com', 'https://a b.com', 'https://', 'https://a.com:99999']) is(`${u} is refused`, splitUrl(u) === null);
 const web = [{ host: 'a.com', port: null, write: false, local: false }, { host: 'w.com', port: null, write: true, local: false }];
 is('a listed host', checkRequest('https://a.com/x', 'GET', web, false).entry);
@@ -214,6 +215,7 @@ spots = layOut(widgets, [both[0]]);
 is('an unplugged screen moves it to the main one, beside the others', spots.get('b').screen.name === 'DP-1' && spots.get('b').away && (spots.get('b').column >= 3 || spots.get('b').row >= 2) && spots.get('a').column === 0, [...spots]);
 is('and it goes back', layOut(widgets, both).get('b').column === 0 && widgets[1].place.output === 'DP-2');
 is('the same monitor on another connector', layOut([at('b', 'DP-2', 4, 4)], [s('DP-1', { primary: true }), { ...s('DP-9'), monitor: 'id-DP-2' }]).get('b').screen.name === 'DP-9');
+is('a damaged size is the usual one', (({ columns, rows }) => columns === 3 && rows === 2)(layOut([{ id: 'a', size, place: { output: 'DP-1', column: 1, row: 1, columns: 'x', rows: {} } }], [both[0]]).get('a')));
 is('no screen at all', layOut(widgets, []).size === 0);
 is('a small screen still holds it', (({ column, columns }) => column + columns <= 2)(layOut([at('a', 'DP-1', 12, 6)], [s('DP-1', { primary: true, grid: gridFor(240, 400, 92, 12) })]).get('a')));
 const fresh = layOut([{ id: 'n', place: {}, size }, at('a', 'DP-1', 12, 0)], [both[0]]).get('n');
