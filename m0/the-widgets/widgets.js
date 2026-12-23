@@ -58,6 +58,8 @@ class Desk {
 
     /** Read the widget's files again. */
     load() {
+        // Nothing runs until begin() has checked that the user allowed these files.
+        this.ready = false;
         this.widget = store.findWidget(this.id) ?? { id: this.id, dir: null, manifest: null, problems: [{ line: 1, message: 'Its folder is gone' }] };
         this.watch?.cancel();
         // An agent that changes the files sees the new widget at once.
@@ -78,8 +80,8 @@ class Desk {
         const moved = JSON.stringify([spot.screen.name, spot.column, spot.row, spot.columns, spot.rows]);
         const sized = !this.spot || this.spot.columns !== spot.columns || this.spot.rows !== spot.rows;
         const grid = JSON.stringify(spot.screen.grid);
-        this.spot = spot;
         if (this.window && this.monitor !== monitor) this.hide();
+        this.spot = spot; // hide() takes it away
         const fresh = !this.window;
         if (fresh) this.#build(monitor);
         else if (moved === this.moved && grid === this.grid) return;
@@ -328,11 +330,7 @@ class Desk {
         if (!this.ready || host.editing) return;
         if (action.refresh) { this.fails = 0; this.run({ name: 'refresh' }); return; }
         if (action.event !== undefined) { this.run({ name: action.event, value: action.value ?? null }, true); return; }
-        this.#perform(action).then(() => { if (action.command) this.run({ name: 'refresh' }); }, (e) => this.fault(e));
-    }
-
-    #perform(action) {
-        return perform(this.widget, this.settings, action, this.frame);
+        perform(this.widget, this.settings, action, this.frame).then(() => { if (action.command) this.run({ name: 'refresh' }); }, (e) => this.fault(e));
     }
 
     /** Say for a few seconds why a click did nothing. */
@@ -364,7 +362,11 @@ class Desk {
                 const { manifest } = widget;
                 const settings = this.settings;
                 // Only a click has this, and it ends with the run.
-                const doing = byUser ? (a) => this.#perform(a) : null;
+                const doing = byUser ? (a) => {
+                    // The user allowed the files this run began with, not new ones.
+                    if (this.dead || widget !== this.widget || !this.ready) throw new Error('The widget changed while it ran');
+                    return perform(widget, settings, a, this.frame);
+                } : null;
                 // A countdown's run starts refresh commands no more often than a refresh would.
                 const commandsEvery = minutes(manifest.refreshMinutes ?? 60);
                 const refreshCommands = byUser || !end || Date.now() - this.commandsAt >= commandsEvery;

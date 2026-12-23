@@ -10,7 +10,7 @@ import { fitsBox, PICTURE_MEMORY } from './budget.js';
 import { inPlace } from './turns.js';
 
 const PIXELS = 4e6;
-const KEEP_HOURS = 24;
+export const KEEP_HOURS = 24;
 const KEEP_FILES = 40;
 const SECONDS = 20;
 

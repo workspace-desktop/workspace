@@ -46,6 +46,31 @@ export function readLines(stream, max, onLine) {
     });
 }
 
+/**
+ * The first `max` bytes of `stream` as text. It reads on to the end and drops the
+ * rest, so the program on the other side never waits for room in the pipe.
+ */
+export function readStart(stream, max) {
+    const kept = [];
+    let size = 0;
+    return new Promise((resolve) => {
+        const next = () => stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, null, (s, res) => {
+            let chunk;
+            try { chunk = s.read_bytes_finish(res).toArray(); } catch (e) { chunk = []; }
+            if (chunk.length === 0) {
+                resolve(kept.map((b) => new TextDecoder().decode(b)).join(''));
+                return;
+            }
+            if (size < max) {
+                kept.push(chunk.slice(0, max - size));
+                size += kept.at(-1).length;
+            }
+            next();
+        });
+        next();
+    });
+}
+
 /** All of `stream` as text, or an error when it is longer than `max` bytes. */
 export async function readAll(stream, max) {
     const lines = [];

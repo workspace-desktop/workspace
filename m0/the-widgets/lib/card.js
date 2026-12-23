@@ -5,7 +5,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import { appIcon, draw } from './draw.js';
-import { loadPicture } from './pictures.js';
+import { KEEP_HOURS, loadPicture } from './pictures.js';
 import { planPictures } from './budget.js';
 import { collectLater } from './collect.js';
 import { CSS } from './style.js';
@@ -62,6 +62,8 @@ export class Card {
         this.pictures = new Map();
         // Bytes each picture takes: what the plan allows while it loads, then what came.
         this.bytes = new Map();
+        // When each picture from the web was loaded. Its address may show a new one by now.
+        this.since = new Map();
         this.waiting = new Set();
         this.asked = [];
         this.pictureScale = pictureScale;
@@ -73,6 +75,17 @@ export class Card {
         if (this.pictures.size > 0) collectLater();
         this.pictures.clear();
         this.bytes.clear();
+        this.since.clear();
+    }
+
+    #forget(key) {
+        this.pictures.delete(key);
+        this.bytes.delete(key);
+        this.since.delete(key);
+    }
+
+    #isOld(key) {
+        return Date.now() - this.since.get(key) >= KEEP_HOURS * 3600000;
     }
 
     #count() {
@@ -104,10 +117,10 @@ export class Card {
         this.holder.append(w);
     }
 
-    /** Show a tree. The same tree twice changes nothing. */
+    /** Show a tree. The same tree twice changes nothing, unless a picture is a day old. */
     show(tree) {
         const text = JSON.stringify(tree);
-        if (text === this.text) return;
+        if (text === this.text && ![...this.since.keys()].some((key) => this.#isOld(key))) return;
         this.text = text;
         const now = draw(tree, {
             act: (a) => this.act?.(a),
@@ -158,11 +171,10 @@ export class Card {
         held.delete(this);
         const scale = this.pictureScale ?? Math.max(1, this.root.get_scale_factor());
         const { wanted, tooMuch } = planPictures(asked, { width: this.width, height: this.height, scale }, heldBytes());
-        // Pictures the new tree does not use go now.
+        // Pictures the new tree does not use go now, and so do old ones.
         for (const key of [...this.pictures.keys()]) {
-            if (wanted.has(key) && !tooMuch) continue;
-            this.pictures.delete(key);
-            this.bytes.delete(key);
+            if (wanted.has(key) && !tooMuch && !this.#isOld(key)) continue;
+            this.#forget(key);
             collectLater();
         }
         this.#count();
@@ -188,11 +200,11 @@ export class Card {
                         return Gdk.MemoryTexture.new(r.width, r.height, Gdk.MemoryFormat.R8G8B8A8, new GLib.Bytes(r.bytes), r.stride);
                     });
                 this.pictures.set(key, loading);
+                if (/^https?:/i.test(p.src)) this.since.set(key, Date.now());
                 this.waiting.add(loading);
                 loading.catch(() => {
                     if (this.pictures.get(key) !== loading) return;
-                    this.pictures.delete(key);
-                    this.bytes.delete(key);
+                    this.#forget(key);
                     this.#count();
                 }).finally(() => this.waiting.delete(loading));
             }

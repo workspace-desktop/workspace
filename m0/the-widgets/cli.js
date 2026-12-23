@@ -139,6 +139,7 @@ async function check(widget, click = null) {
     if (samples.problem) out.problems.push(problem('samples.json', 1, samples.problem));
     const sizes = [...new Map([manifest.size.default, manifest.size.min, manifest.size.max].map((s) => [s.join('x'), s])).values()];
     const jobs = [];
+    let left; // the state the first refresh leaves, which every click starts with
     const fail = (r, after = '') => {
         if (r.problems.length) out.problems.push(...r.problems.map((p) => problem('widget.js', lineFor(widget, p), `${after}${oneLine(p)}`)));
         else out.problems.push(problem(r.error.file ?? 'widget.js', r.error.line, failed(`${after}The run failed`, r.error)));
@@ -147,7 +148,7 @@ async function check(widget, click = null) {
     for (const s of sizes) {
         const r = await testRun(widget, samples, s);
         heard(r);
-        if (s === sizes[0]) { out.ms = r.ms; out.log = r.log; }
+        if (s === sizes[0]) { out.ms = r.ms; out.log = r.log; left = r.state; }
         if (r.error) { fail(r); return out; }
         jobs.push({ tree: r.tree, size: s, label: s.join('x') });
     }
@@ -169,7 +170,7 @@ async function check(widget, click = null) {
     }
     const clicks = [...events].slice(0, 12);
     for (const [name, value] of clicks) {
-        const r = await testRun(widget, samples, sizes[0], { name, value });
+        const r = await testRun(widget, samples, sizes[0], { name, value }, left);
         heard(r);
         if (r.error) out.problems.push(problem(r.error.file ?? 'widget.js', r.error.line, failed(`After a click on "${oneLine(name, 60)}": the run failed`, r.error)));
     }

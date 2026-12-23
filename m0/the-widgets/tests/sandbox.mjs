@@ -145,6 +145,16 @@ return { type: 'text', text: out.join() };`);
     is('an undeclared command is refused', /not in permissions.commands/.test(r.error?.message), r);
     r = await run(fn('return (await ctx.run("see")).text();'), p, { samples: {} });
     is('a test run starts no command', /samples.json/.test(r.error?.message), r);
+    // Keys: every host such a widget may reach gets one, so a test run reaches none, whatever the port.
+    const keyed = { permissions: { web: ['key.invalid:8443'], keys: { k: { label: 'Key', host: 'key.invalid:8443', header: 'X-Key' } } } };
+    r = await run(fn('return (await ctx.fetch("https://key.invalid:8443/a")).text();'), keyed, { samples: {} });
+    is('a test run never asks for a key', /A test run does not reach key.invalid/.test(r.error?.message), r);
+    // More words on stderr than a pipe holds must not stop the program or the widget.
+    const loud = { permissions: { commands: { loud: { run: ['python3', '-c', 'import sys; sys.stderr.write("e" * 400000); print("done")'], when: 'refresh' } } } };
+    r = await run(fn('return (await ctx.run("loud")).text();'), loud);
+    is('a command may write much to stderr', r.tree?.text === 'done' && r.ms < 10000, r);
+    r = await run(fn('console.log("x".repeat(400000)); console.log("y".repeat(400000)); return "done";'));
+    is('and so may a widget', r.tree?.text === 'done' && r.ms < 10000, r);
 
     // Pictures.
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><rect width="10" height="20" fill="#f00"/></svg>';

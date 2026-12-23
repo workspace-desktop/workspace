@@ -28,6 +28,15 @@ const isText = (v, max) => typeof v === 'string' && v.trim() !== '' && v.length 
  * `{ line, message }`. `manifest` is null when anything is wrong.
  */
 export function readManifest(text) {
+    try {
+        return readChecked(text);
+    } catch (e) {
+        // One broken file must never stop the program that shows all widgets.
+        return { manifest: null, problems: [{ line: 1, message: 'widget.json has a value of the wrong kind' }] };
+    }
+}
+
+function readChecked(text) {
     let parsed;
     try {
         if (text.length > 65536) throw Object.assign(new Error('The file is larger than 64 KB'), { line: 1 });
@@ -87,7 +96,7 @@ export function readManifest(text) {
         const at = `settings[${i}]`;
         if (!isObject(s)) { bad(at, 'A setting must be an object'); return; }
         known(s, at, ['key', 'type', 'label', 'help', 'default', 'choices', 'min', 'max']);
-        if (!KEY.test(s.key ?? '')) bad(`${at}.key`, '"key" must be a short name in letters and digits that starts with a small letter');
+        if (typeof s.key !== 'string' || !KEY.test(s.key)) bad(`${at}.key`, '"key" must be a short name in letters and digits that starts with a small letter');
         else if (seen.has(s.key)) bad(`${at}.key`, `The setting "${s.key}" is there twice`);
         seen.add(s.key);
         if (!isText(s.label, 60)) bad(`${at}.label`, '"label" must be a text of at most 60 characters');
@@ -170,7 +179,7 @@ function readPermissions(raw, settings, bad, known) {
         if (!host) bad(`${at}.host`, '"host" must be one of the hosts in permissions.web');
         if ((e.header === undefined) === (e.query === undefined)) bad(at, 'Say where the key goes: either "header" or "query"');
         const name = e.header ?? e.query;
-        if (name !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(name)) bad(at, `"${name}" is not a header or query name`);
+        if (name !== undefined && (typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name))) bad(at, `"${name}" is not a header or query name`);
         if (e.header !== undefined && /^(host|cookie|connection|content-length|transfer-encoding)$/i.test(e.header)) bad(`${at}.header`, `A key cannot go in the header "${e.header}"`);
         const format = e.format ?? '{key}';
         if (typeof format !== 'string' || format.length > 100 || format.split('{key}').length !== 2 || /[\r\n\x00]/.test(format)) bad(`${at}.format`, '"format" must contain {key} once, such as "Bearer {key}"');
@@ -203,7 +212,7 @@ function readPermissions(raw, settings, bad, known) {
                 const v = raw.open[k];
                 if (v === 'any') { out.open[k] = 'any'; continue; }
                 list(v, `${at}.${k}`, 30).forEach((x, i) => {
-                    if (k === 'web' ? !splitHost(x) : !/^[\w.+-]{1,200}$/.test(x ?? '')) bad(`${at}.${k}[${i}]`, k === 'web' ? `"${x}" is not a host such as "github.com"` : `"${x}" is not an app id such as "org.mozilla.firefox"`);
+                    if (k === 'web' ? !splitHost(x) : typeof x !== 'string' || !/^[\w.+-]{1,200}$/.test(x)) bad(`${at}.${k}[${i}]`, k === 'web' ? `"${x}" is not a host such as "github.com"` : `"${x}" is not an app id such as "org.mozilla.firefox"`);
                     else out.open[k].push(k === 'web' ? x.toLowerCase() : x.replace(/\.desktop$/, ''));
                 });
             }

@@ -8,7 +8,7 @@ import { commandText, webHosts } from './manifest.js';
 import { actionProblem } from './permissions.js';
 import { checkRequest } from './rules.js';
 import { firstToGo, startInSandbox, widgetCode } from './sandbox.js';
-import { readAll, readLines } from './lines.js';
+import { readAll, readLines, readStart } from './lines.js';
 import { systemValues } from './system.js';
 import { checkTree } from './tree.js';
 import { KIT_DIR, STATE_BYTES } from './store.js';
@@ -126,7 +126,7 @@ export async function runCommand(argv) {
     // A command is the user's own program, so it has no memory limit here. When
     // memory runs out it goes before the host, like the sandboxes.
     const proc = launcher.spawnv([...firstToGo(), 'timeout', '--kill-after=2', String(COMMAND_SECONDS), program, ...argv.slice(1)]);
-    const errors = readAll(proc.get_stderr_pipe(), 65536).catch(() => '');
+    const errors = readStart(proc.get_stderr_pipe(), 65536);
     let text;
     try {
         text = await readAll(proc.get_stdout_pipe(), BYTES);
@@ -209,7 +209,8 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
             if (samples) {
                 const sample = samples.web?.[url] ?? Object.entries(samples.web ?? {}).find(([k]) => k.endsWith('*') && url.startsWith(k.slice(0, -1)))?.[1];
                 if (sample !== undefined) return { status: 200, type: 'application/json', text: typeof sample === 'string' ? sample : JSON.stringify(sample) };
-                if (entry.local || method !== 'GET' || Object.values(p.keys).some((k) => k.host === at.host)) {
+                // With a key, every host the widget may reach is the host of a key.
+                if (entry.local || method !== 'GET' || Object.keys(p.keys).length > 0) {
                     throw new Error(`A test run does not reach ${at.host}. Put an answer for ${url} in samples.json under "web"`);
                 }
             }
@@ -259,7 +260,7 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
     const stderr = readLines(proc.get_stderr_pipe(), 65536, (l) => {
         const line = l.replace(/^(\(gjs:\d+\): )?Gjs-Console-[A-Za-z]+( \*\*)?: [\d:.]+: /, '');
         if (line.trim() && errors.length < 50) errors.push(line.slice(0, 500));
-    }).catch(() => {});
+    }).catch(() => readStart(proc.get_stderr_pipe(), 0));
     const stdout = readLines(proc.get_stdout_pipe(), LINE, (line) => {
         if (!line.startsWith('\x1e')) { note(line); return; }
         // Code that asks without end would fill the host's memory with answers.

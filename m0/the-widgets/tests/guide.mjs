@@ -109,6 +109,17 @@ runMain(async () => {
     is('check names a text that is cut off', plain.warnings.some((w) => /^At 2x1 this text is cut off with "...": "Ready when you are/.test(w)), plain.warnings);
     const text = cli('check', 'focus-try').out;
     is('and says so in words', /It tried a refresh at 3x2, 2x1, 4x2 with the state from samples.json\./.test(text) && /It clicked each of these once: start=25\./.test(text) && /Only these states were tested/.test(text), text);
+    // Each click starts with what the refresh left in ctx.state, as on the desktop.
+    GLib.mkdir_with_parents(`${WIDGETS_DIR}/keeps`, 0o755);
+    GLib.file_set_contents(`${WIDGETS_DIR}/keeps/widget.json`, '{ "name": "Keeps", "description": "A test." }');
+    GLib.file_set_contents(`${WIDGETS_DIR}/keeps/widget.js`, `export default (ctx) => {
+    if (ctx.event.name === 'refresh') ctx.state.items ??= [];
+    if (ctx.event.name === 'more') ctx.state.items.push('x');
+    return { type: 'button', label: 'More', action: { event: 'more' } };
+};
+`);
+    const keeps = cli('check', 'keeps');
+    is('a click finds the state of the refresh', keeps.code === 0, keeps.out);
     const clicked = JSON.parse(cli('check', 'focus-try', '--event', 'start=25', '--json').out);
     is('check takes a click', clicked.tested?.event === 'start=25' && clicked.warnings.some((w) => /^At 2x1 after start=25 this text is cut off with "...": "Focus for 25 minutes, done 2"/.test(w)), clicked.warnings);
     is('a wrong click name is refused', cli('check', 'focus-try', '--event', 'two words').code === 2);

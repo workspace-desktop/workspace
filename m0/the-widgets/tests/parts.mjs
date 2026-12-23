@@ -29,6 +29,35 @@ says('{\n "name": "A",\n "description": "B.",\n "refresh": 5\n}', /"refresh" is 
 says('{\n "name": "A",\n "description": "B.",\n}', /./, 4);
 says({ size: { default: [3, 2], min: [4, 2] } }, /between/);
 says({ refreshMinutes: 0.1 }, /1 to 10080/);
+// A value of the wrong kind is a problem of the file and never an exception.
+says({ permissions: { open: { apps: [123] } } }, /"123" is not an app id/);
+says({ permissions: { web: ['a.com'], keys: { k: { label: 'K', host: 'a.com', header: 123 } } } }, /not a header/);
+says({ settings: [{ key: true, type: 'text', label: 'A' }] }, /"key" must be/);
+{
+    const whole = {
+        name: 'A', description: 'B.', icon: 'x', size: { default: [3, 2], min: [2, 1], max: [4, 4] }, refreshMinutes: 5,
+        settings: [{ key: 'a', type: 'choice', label: 'L', help: 'H', default: 'c', choices: [{ value: 'c', label: 'C' }] }, { key: 'n', type: 'number', label: 'N', min: 1, max: 2 }, { key: 'u', type: 'url', label: 'U' }],
+        permissions: {
+            web: ['a.com', { host: 'b.com', write: true, local: false }, { setting: 'u' }], keys: { k: { label: 'K', host: 'a.com', header: 'X', format: '{key}', help: 'H' }, q: { label: 'K', host: 'a.com', query: 'x' } },
+            commands: { c: { run: ['ls', '-l'], when: 'click' } }, system: ['load'], open: { web: ['a.com'], apps: ['x'], files: true }, copy: true, media: false,
+        },
+    };
+    const odd = [null, true, 123, '', 'x', [], [1], [null], {}, { toString: 1, valueOf: 1 }, [{ toString: 1, valueOf: 1 }]];
+    const thrown = [];
+    const visit = (at, path) => {
+        for (const k of Object.keys(at)) {
+            const old = at[k];
+            for (const v of odd) {
+                at[k] = v;
+                try { readManifest(JSON.stringify(whole)); } catch (e) { thrown.push(`${path}${k} = ${JSON.stringify(v)}: ${e.message}`); }
+            }
+            at[k] = old;
+            if (old !== null && typeof old === 'object') visit(old, `${path}${k}.`);
+        }
+    };
+    visit(whole, '');
+    is('no value of the wrong kind throws', thrown.length === 0, thrown.slice(0, 5));
+}
 says({ permissions: { web: ['*.example.com'] } }, /star/);
 says({ permissions: { web: ['https://example.com'] } }, /not a host/);
 says({ permissions: { commands: { a: { run: ['sh', '-c', 'ls'], when: 'refresh' } } } }, /starts another program/);
