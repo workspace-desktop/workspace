@@ -141,17 +141,18 @@ const REPORT = /^workspace-storage-[0-9a-f]{64}\.json$/;
 /** The biggest amount of build files in a saved report of the last week, or null. */
 export async function lastBuilds(folder = GLib.get_user_cache_dir()) {
     const names = await new Promise(resolve => {
-        Gio.File.new_for_path(folder).enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, priority, null, (dir, res) => {
+        Gio.File.new_for_path(folder).enumerate_children_async('standard::name,time::modified', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, priority, null, (dir, res) => {
             const found = [];
+            const time = i => i.get_attribute_uint64('time::modified');
             let all;
             try { all = dir.enumerate_children_finish(res); } catch { resolve(found); return; } // Nothing measured yet.
             const more = () => all.next_files_async(256, priority, null, (_all, next) => {
                 let infos = [];
                 try { infos = all.next_files_finish(next); } catch { /* What was found so far counts. */ }
-                found.push(...infos.map(i => i.get_name()).filter(n => REPORT.test(n)));
+                found.push(...infos.filter(i => REPORT.test(i.get_name())));
                 if (infos.length) { more(); return; }
                 all.close_async(priority, null, null);
-                resolve(found);
+                resolve(found.sort((a, b) => time(b) - time(a)).slice(0, 32).map(i => i.get_name()));
             });
             more();
         });

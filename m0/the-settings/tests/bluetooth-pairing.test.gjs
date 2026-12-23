@@ -396,6 +396,17 @@ try {
             await mock.acquireBusName();
             await waitUntil(() => updates.length === 3, 'bluetoothd restarted');
             equal(updates[2].adapter.address, ADAPTER);
+
+            // Nothing tells about BlueZ while the page is away, so the old list may not come back.
+            monitor.stop();
+            await mock.releaseBusName();
+            monitor.start();
+            await waitUntil(() => updates.length === 4, 'started without bluetoothd');
+            equal(updates[3].adapter, null);
+            equal(updates[3].devices.length, 0);
+            await mock.acquireBusName();
+            await waitUntil(() => updates.length === 5, 'bluetoothd is back');
+            equal(updates[4].adapter.address, ADAPTER);
         } finally {
             monitor.stop();
             await clientBus.close(null);

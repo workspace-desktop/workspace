@@ -478,6 +478,8 @@ export function watchBluezState(onChange, {
     let syncGen = 0;
     let syncCancel = null;
     let notifyTimer = 0;
+    /** The lists came from this BlueZ, and its signals have reached them since. */
+    let current = false;
     const subIds = [];
 
     const snapshot = () => {
@@ -566,14 +568,18 @@ export function watchBluezState(onChange, {
             }
             adapters = nextAdapters;
             devices = nextDevices;
+            current = true;
             ready = true;
             notifyNow();
         } catch (error) {
             if (!active || gen !== syncGen || error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                 return snapshot();
             }
-            // Keep what is known. The signals went on changing it, and NameOwnerChanged tells when BlueZ is gone.
             journal = null;
+            if (!current) {
+                adapters.clear();
+                devices.clear();
+            }
             ready = true;
             notifyNow();
         }
@@ -637,6 +643,7 @@ export function watchBluezState(onChange, {
         subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
             '/org/freedesktop/DBus', BLUEZ, (_path, params) => {
                 const newOwner = params.get_child_value(2).get_string()[0];
+                current = false;
                 if (newOwner) {
                     sync();
                     return;
@@ -656,6 +663,7 @@ export function watchBluezState(onChange, {
     const stop = () => {
         if (!active) return;
         active = false;
+        current = false;
         syncGen++;
         syncCancel?.cancel();
         syncCancel = null;
