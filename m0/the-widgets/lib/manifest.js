@@ -177,7 +177,7 @@ function readPermissions(raw, settings, bad, known) {
         if (e.help !== undefined && !isText(e.help, 200)) bad(`${at}.help`, '"help" must be a text of at most 200 characters');
         const host = out.web.find((w) => w.host === String(e.host).toLowerCase());
         if (!host) bad(`${at}.host`, '"host" must be one of the hosts in permissions.web');
-        if ((e.header === undefined) === (e.query === undefined)) bad(at, 'Say where the key goes: either "header" or "query"');
+        if ((e.header == null) === (e.query == null)) bad(at, 'Say where the key goes: either "header" or "query"');
         const name = e.header ?? e.query;
         if (name !== undefined && (typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name))) bad(at, `"${name}" is not a header or query name`);
         if (e.header !== undefined && /^(host|cookie|connection|content-length|transfer-encoding)$/i.test(e.header)) bad(`${at}.header`, `A key cannot go in the header "${e.header}"`);

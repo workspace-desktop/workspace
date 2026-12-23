@@ -120,9 +120,10 @@ export function enable(ctx) {
     // path -> what a click would do (fileAction), learned with the icon. Only
     // the menu's label reads it ("Run" or "Open"); a click checks the file again.
     const fileActions = new Map();
-    // path -> the latest render's callback. One per path: a render replaces the
-    // widget, so an older callback would only paint a widget that is gone, and a
-    // list of them grew with every render while a query hung on a slow mount.
+    // path -> { apply }, the query that runs and the latest render's callback. One
+    // per path: a render replaces the widget, so an older callback would only paint
+    // a widget that is gone, and a list of them grew with every render while a
+    // query hung on a slow mount. Unpinning drops it, and its answer with it.
     const iconWaiters = new Map();
     const iconCancel = new Gio.Cancellable();
     ctx.onCleanup(() => iconCancel.cancel());
@@ -132,7 +133,9 @@ export function enable(ctx) {
         const keep = new Set(pins.filter((p) => p.kind === 'file').map((p) => p.path));
         for (const path of [...fileIcons.keys()]) if (!keep.has(path)) fileIcons.delete(path);
         for (const path of [...fileActions.keys()]) if (!keep.has(path)) fileActions.delete(path);
+        for (const path of [...iconWaiters.keys()]) if (!keep.has(path)) iconWaiters.delete(path);
     };
+    const isFilePin = (path) => pins.some((p) => p.kind === 'file' && p.path === path);
     const fileFacts = (info, path) => ({
         fileType: info.get_file_type(),
         contentType: info.get_content_type(),
@@ -149,39 +152,39 @@ export function enable(ctx) {
             return;
         }
         apply(genericFileIcon(p));
-        const asked = iconWaiters.has(p.path);
-        iconWaiters.set(p.path, apply);
-        if (asked) return;
+        const asked = iconWaiters.get(p.path);
+        if (asked) {
+            asked.apply = apply;
+            return;
+        }
+        const waiter = { apply };
+        iconWaiters.set(p.path, waiter);
         Gio.File.new_for_path(p.path).query_info_async(
             'standard::icon,thumbnail::*,standard::type,standard::content-type,standard::size,access::can-execute',
             Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, iconCancel, (f, res) => {
-                const pinned = () => pins.some((q) => q.kind === 'file' && q.path === p.path);
+                // Not once the pin is gone, also when its path was pinned again.
+                const pinned = () => iconWaiters.get(p.path) === waiter;
                 const show = (icon) => {
-                    const applier = iconWaiters.get(p.path);
-                    iconWaiters.delete(p.path);
                     if (disposed || !pinned()) return;
+                    iconWaiters.delete(p.path);
                     fileIcons.set(p.path, icon);
-                    if (applier) applier(icon);
+                    waiter.apply(icon);
                 };
                 if (disposed) return;
                 let icon = genericFileIcon(p);
-                // Unpinned while the query ran: nothing to paint or keep.
-                if (!pinned()) {
-                    iconWaiters.delete(p.path);
-                    return;
-                }
+                if (!pinned()) return;
                 let thumb = null;
                 try {
                     const info = f.query_info_finish(res);
                     const facts = fileFacts(info, p.path);
                     if (needsHead(facts)) {
                         readHead(f, iconCancel, (head) => {
-                            if (!disposed && pinned()) fileActions.set(p.path, fileAction({ ...facts, head }));
+                            if (!disposed && isFilePin(p.path)) fileActions.set(p.path, fileAction({ ...facts, head }));
                         });
                     } else {
                         fileActions.set(p.path, fileAction(facts));
                     }
-                    const kind = ['large', 'x-large', 'normal'].find(
+                    const kind = ['large', 'xlarge', 'normal'].find(
                         (k) => info.get_attribute_boolean(`thumbnail::is-valid-${k}`));
                     if (kind) thumb = info.get_attribute_byte_string(`thumbnail::path-${kind}`);
                     icon = info.get_icon() || icon;
@@ -650,6 +653,7 @@ export function enable(ctx) {
 
     const load = () => {
         pins = readPins();
+        pruneFileIcons();
         fileIcons.clear(); // a re-pinned path may be a different file now
         fileActions.clear();
         render();

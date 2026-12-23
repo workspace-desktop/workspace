@@ -170,7 +170,7 @@ grep -q "Recorded without the microphone: no microphone." "$TMP/notify" || fail 
 # No sound server: the plain gst-launch pipeline, and the notice says why.
 got="$(run PACTL=down THESHELL_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
 case "$got" in *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert"*"! mp4mux ! filesink"*) ;; *) fail "no server should record without sound: $got" ;; esac
-case "$got" in *gjs* | *pulsesrc*) fail "no server still tried sound: $got" ;; esac
+case "$got" in *"gjs -m"* | *pulsesrc*) fail "no server still tried sound: $got" ;; esac
 grep -q "Recorded without sound: no sound server is running." "$TMP/notify" || fail "no server notice: $(cat "$TMP/notify")"
 
 # The sound could not start (rec-pipeline.js exit 2): recorded again without it.
@@ -184,11 +184,11 @@ grep -q "The sound stopped early: device unplugged." "$TMP/notify" || fail "no e
 
 # No start time, or an unknown choice: no sound rather than sound out of step.
 got="$(run THESHELL_RECORDER_ENCODER=x264enc -- --audio desktop)"
-case "$got" in *gjs*) fail "sound without a start time: $got" ;; esac
+case "$got" in *"gjs -m"*) fail "sound without a start time: $got" ;; esac
 got="$(run THESHELL_RECORDER_ENCODER=x264enc -- --audio mic --start-ns 5)"
-case "$got" in *gjs* | *pulsesrc*) fail "an unknown choice recorded sound: $got" ;; esac
+case "$got" in *"gjs -m"* | *pulsesrc*) fail "an unknown choice recorded sound: $got" ;; esac
 got="$(run THESHELL_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 12x)"
-case "$got" in *gjs*) fail "a bad start time was used: $got" ;; esac
+case "$got" in *"gjs -m"*) fail "a bad start time was used: $got" ;; esac
 
 # WebM gets Opus; MP4 without an AAC encoder takes Opus too.
 got="$(run THESHELL_RECORDER_ENCODER=vp9enc -- --audio desktop --start-ns 5)"

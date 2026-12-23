@@ -32,6 +32,8 @@ says({ refreshMinutes: 0.1 }, /1 to 10080/);
 // A value of the wrong kind is a problem of the file and never an exception.
 says({ permissions: { open: { apps: [123] } } }, /"123" is not an app id/);
 says({ permissions: { web: ['a.com'], keys: { k: { label: 'K', host: 'a.com', header: 123 } } } }, /not a header/);
+for (const place of [{}, { header: null }, { query: null }, { header: null, query: null }, { header: 'X', query: 'x' }])
+    says({ permissions: { web: ['a.com'], keys: { k: { label: 'K', host: 'a.com', ...place } } } }, /where the key goes/);
 says({ settings: [{ key: true, type: 'text', label: 'A' }] }, /"key" must be/);
 {
     const whole = {
@@ -201,6 +203,7 @@ is('letters that turn the line around go', checkTree('a‮b').tree.text === 'ab'
 // As they come from the sandbox: names every object has are no fields.
 for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) wrong(JSON.parse(`{"type":"text","text":"a","${name}":{"x":1}}`), new RegExp(`text has no "${name}"$`));
 wrong({ type: 'constructor' }, /"constructor" is not a node\. Use one of/);
+wrong({ type: 'button', label: 'a', action: { valueOf: 'x' } }, /must have one of: open/);
 
 // Actions.
 const m = read({ settings: [{ key: 'f', type: 'folder', label: 'F' }], permissions: { open: { web: ['a.com'], apps: ['org.x'] }, commands: { go: { run: ['ls'], when: 'click' } } } }).manifest;

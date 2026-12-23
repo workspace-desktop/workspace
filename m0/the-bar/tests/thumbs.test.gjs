@@ -106,10 +106,10 @@ const write = (path, bytes) => GLib.file_set_contents(path, bytes);
 const mtimeOf = (path) => Gio.File.new_for_path(path)
     .query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
     .get_attribute_uint64('time::modified');
-const cacheThumb = (path, w, h, mtime = mtimeOf(path)) => {
+const cacheThumb = (path, w, h, mtime = mtimeOf(path), dir = cacheDir) => {
     const uri = Gio.File.new_for_path(path).get_uri();
     const md5 = GLib.compute_checksum_for_string(GLib.ChecksumType.MD5, uri, -1);
-    write(`${cacheDir}/${md5}.png`, withText(pngOf(w, h), { 'Thumb::URI': uri, 'Thumb::MTime': String(mtime) }));
+    write(`${dir}/${md5}.png`, withText(pngOf(w, h), { 'Thumb::URI': uri, 'Thumb::MTime': String(mtime) }));
     return uri;
 };
 
@@ -127,6 +127,12 @@ write(cover, pngOf(500, 500)); // the name decides, not the content
 const photoUri = cacheThumb(photo, 128, 96);
 const staleUri = cacheThumb(stale, 64, 64, 12345); // MTime that does not match
 cacheThumb(cover, 120, 120);
+// Only the 512 px size, as file managers make on a scaled screen.
+const film = `${root}/files/film.mp4`;
+write(film, new Uint8Array(64));
+const xlarge = `${root}/cache/thumbnails/x-large`;
+GLib.mkdir_with_parents(xlarge, 0o700);
+const filmUri = cacheThumb(film, 512, 288, mtimeOf(film), xlarge);
 const docUri = Gio.File.new_for_path(doc).get_uri();
 const songUri = Gio.File.new_for_path(song).get_uri();
 
@@ -143,6 +149,10 @@ const songUri = Gio.File.new_for_path(song).get_uri();
     t.lookup(photoUri, 'image/png', (tex) => (again = tex));
     check(waitFor(() => again !== null) && again === got, 'second lookup gets the kept texture');
     check(t.keptBytes === 128 * 96 * 4, 'kept bytes count the pixels');
+
+    let filmGot = null;
+    t.lookup(filmUri, 'video/mp4', (tex) => (filmGot = tex));
+    check(waitFor(() => filmGot !== null) && filmGot.get_width() === 512, 'a 512 px thumbnail counts too');
 
     // A stale thumbnail is ignored. With no decode budget nothing else is tried.
     let staleGot = null;

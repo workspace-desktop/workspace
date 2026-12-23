@@ -51,7 +51,7 @@ const ACTIONS = {
 
 function action(v) {
     if (!isObject(v)) no(`must be an object such as { event: 'done' } or { open: 'https://example.com' }`);
-    const kind = Object.keys(v).find((k) => ACTIONS[k]);
+    const kind = Object.keys(v).find((k) => Object.hasOwn(ACTIONS, k));
     if (!kind) no(`must have one of: ${Object.keys(ACTIONS).join(', ')}`);
     const extra = { event: 'value', app: 'appAction' }[kind];
     const other = Object.keys(v).find((k) => k !== kind && k !== extra);
