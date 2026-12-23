@@ -104,6 +104,22 @@ check('write, add, remove round trip', () => {
     if (left.some((n) => n.startsWith('pins.json.'))) throw new Error(`temp files left: ${left}`);
 });
 
+check('a file that is no pin list is kept when a pin is added', () => {
+    const odd = `${root}/state/odd.json`;
+    const pin = { kind: 'app', app: 'firefox' };
+    GLib.file_set_contents(odd, '[{"kind":"app","app":"krita"},');
+    eq(addPins(odd, [pin]), 1);
+    eq(readPins(odd), [pin]);
+    eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old`)[1]), '[{"kind":"app","app":"krita"},');
+    // An empty file and an empty list hold nothing to keep.
+    for (const [name, text] of [['empty', ''], ['none', '[]']]) {
+        const path = `${root}/state/${name}.json`;
+        GLib.file_set_contents(path, text);
+        eq(addPins(path, [pin]), 1);
+        eq(GLib.file_test(`${path}.old`, GLib.FileTest.EXISTS), false);
+    }
+});
+
 check('what is written can be read back', () => {
     const long = `${root}/state/long.json`;
     const pins = Array.from({ length: MAX_PINS }, (_, i) => ({ kind: 'file', path: `/${'d'.repeat(4000)}/${i}` }));

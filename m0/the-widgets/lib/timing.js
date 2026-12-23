@@ -11,7 +11,7 @@ const key = (e) => `${e.name}@${e.to}`;
  * tree was made, `fired` the keys that already ran, `lastEnd` when the last such
  * run started. Returns { fire, ended, wake }: the countdown to run for now or
  * null, every ended one (they share that run), and the milliseconds until
- * something here is due again.
+ * something here is due again, 0 when that is now.
  */
 export function endsDue(ends, { at, now, fired, lastEnd = -Infinity }) {
     const pending = ends.filter((e) => e.to > at && !fired.has(key(e)));
@@ -20,7 +20,7 @@ export function endsDue(ends, { at, now, fired, lastEnd = -Infinity }) {
     for (const e of pending) if (e.to > now + 50) wake = Math.min(wake, e.to - now);
     if (ended.length === 0) return { fire: null, ended, wake };
     const open = lastEnd + END_GAP;
-    if (now + 50 >= open) return { fire: ended[0], ended, wake };
+    if (now + 50 >= open) return { fire: ended[0], ended, wake: 0 };
     return { fire: null, ended, wake: Math.min(wake, open - now) };
 }
 

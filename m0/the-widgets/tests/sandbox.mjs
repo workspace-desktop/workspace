@@ -29,19 +29,28 @@ for (const [k, f] of Object.entries({ ${Object.entries(tries).map(([k, v]) => `$
 }
 return { type: 'text', text: JSON.stringify(out) };`);
 
-// How many processes run `what` now. With `gjs`, only the gjs processes, not bwrap.
-const processes = (what, gjs = false) => {
-    let n = 0;
+// Is this process one of this test? The user's own widgets may be running too.
+const self = new TextDecoder().decode(GLib.file_get_contents('/proc/self/stat')[1]).split(' ')[0];
+const mine = (p) => {
+    while (Number(p) > 1 && p !== self) p = /^PPid:\s*(\d+)/m.exec(new TextDecoder().decode(GLib.file_get_contents(`/proc/${p}/status`)[1]))[1];
+    return p === self;
+};
+// Every process that runs `what` now. With `gjs`, only the gjs processes, not bwrap.
+const running = (what, gjs = false) => {
+    const found = [];
     const dir = GLib.Dir.open('/proc', 0);
     for (let p = dir.read_name(); p; p = dir.read_name()) {
         if (!/^\d+$/.test(p)) continue;
         try {
             const argv = new TextDecoder().decode(GLib.file_get_contents(`/proc/${p}/cmdline`)[1]).split('\0');
-            if (argv.includes(what) || (!gjs && argv.join(' ').includes(what))) n += !gjs || argv[0].endsWith('gjs') ? 1 : 0;
+            if ((argv.includes(what) || (!gjs && argv.join(' ').includes(what))) && (!gjs || argv[0].endsWith('gjs'))) found.push(p);
         } catch (e) { /* it ended */ }
     }
-    return n;
+    return found;
 };
+// How many of this test do.
+const processes = (what, gjs = false) => running(what, gjs).filter((p) => { try { return mine(p); } catch (e) { return false; } }).length;
+const pause = (ms) => new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { done(); return GLib.SOURCE_REMOVE; }));
 
 async function main() {
     GLib.file_set_contents(`${scratch}/secret`, 'secret');
@@ -217,12 +226,6 @@ return { type: 'text', text: out.join() };`);
     is('a click beside three slow refreshes answers at once', r.tree?.text === 'got press' && clickTook < 1000, `${clickTook} ms`);
     // The kernel ends these first when memory runs out, never the host.
     const adj = (p) => Number(new TextDecoder().decode(GLib.file_get_contents(`/proc/${p}/oom_score_adj`)[1]));
-    // Only sandboxes of this test. The user's own widgets may be running too.
-    const self = new TextDecoder().decode(GLib.file_get_contents('/proc/self/stat')[1]).split(' ')[0];
-    const mine = (p) => {
-        while (Number(p) > 1 && p !== self) p = /^PPid:\s*(\d+)/m.exec(new TextDecoder().decode(GLib.file_get_contents(`/proc/${p}/status`)[1]))[1];
-        return p === self;
-    };
     const sandboxes = () => {
         const out = [];
         const dir = GLib.Dir.open('/proc', 0);
@@ -239,12 +242,12 @@ return { type: 'text', text: out.join() };`);
     await Promise.all(slowOnes);
     // What the OOM killer does to a sandbox: SIGKILL. Only that run fails.
     const victim = runWidget(waits, { settings: {} });
+    for (let i = 0; i < 100 && processes('/kit/boot.js', true) === 0; i++) await pause(30);
+    // Its processes, before the other run has any. The first one started the rest.
+    const killed = sandboxes().sort((a, b) => Number(a) - Number(b));
     const other = runWidget(make(fn('await new Promise((r) => setTimeout(r, 1500)); return "still here";')), { settings: {} });
-    await new Promise((resolve) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => { resolve(); return GLib.SOURCE_REMOVE; }));
-    const killed = sandboxes();
+    await pause(700);
     asked = Date.now();
-    // The newest sandbox is the 4 s one: it started first, so its number is lower.
-    killed.sort((a, b) => Number(a) - Number(b));
     GLib.spawn_command_line_sync(`kill -9 ${killed[0]}`);
     const [gone, kept] = await Promise.all([victim, other]);
     is('a killed sandbox fails only its own run', gone.error !== null && /stopped from outside/.test(gone.error.message) && Date.now() - asked < 3000, gone.error);
@@ -283,13 +286,18 @@ return { type: 'text', text: out.join() };`);
             const text = await readAll(proc.get_stdout_pipe(), 65536);
             if (stop) GLib.source_remove(stop);
             proc.force_exit();
-            await new Promise((done) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => { done(); return GLib.SOURCE_REMOVE; }));
             return text;
         };
-        const before = processes('kit/boot.js');
+        const before = running('kit/boot.js');
         is('native code cannot turn off its end with the sandbox', /pdeathsig -1/.test(await inside('stay')));
-        is('nothing stays behind the sandbox', processes('kit/boot.js') === before, `${before} then ${processes('kit/boot.js')}`);
+        // One that got away has another parent, so this looks at every new process.
+        // It would wait a minute. A widget of the user ends within seconds.
+        const left = () => running('kit/boot.js').filter((p) => !before.includes(p));
+        for (let i = 0; i < 100 && left().length > 0; i++) await pause(100);
+        is('nothing stays behind the sandbox', left().length === 0, left());
         is('shared memory without a file is refused', /shared 0\b/.test(await inside('shared')));
+        is('and memory that grows down', /down 0\b/.test(await inside('down')));
+        is('and semaphores and message queues', /queues -1 -1/.test(await inside('queues')));
     } else {
         print('no C compiler: the native code tests did not run');
     }

@@ -66,10 +66,12 @@ export const nextTick = (node, now) => {
     const left = node.to - now;
     if (left <= 0) return null;
     if (node.type === 'countdown') return left <= 60000 || node.seconds ? (left % 1000) || 1000 : (left % 60000) || 60000;
-    if (node.seconds && !node.text) return (left % 1000) || 1000;
+    // A ring without a text of its own shows the time left.
+    const says = node.type === 'ring' && !node.text;
+    if (says && (node.seconds || left <= 60000)) return (left % 1000) || 1000;
     // A ring or a bar moves in about 300 steps, at most one a second.
     const step = Math.min(60000, Math.max(1000, (node.to - node.from) / 300));
-    return Math.min(left, step - ((now - node.from) % step));
+    return Math.min(left, step - ((now - node.from) % step), says ? (left % 60000) || 60000 : Infinity);
 };
 
 // --- painted nodes ---------------------------------------------------------------

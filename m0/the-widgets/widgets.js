@@ -19,7 +19,7 @@ import { Card, CELL, CELL_GAP, shortError } from './lib/card.js';
 import { collectLater } from './lib/collect.js';
 import { onScreensChange, onSightChange, onWake, readScreens, sight } from './lib/desk.js';
 import { endKey, endsDue, needsSight } from './lib/timing.js';
-import { allowedSize, cellAt, fit, freeSpot, gridFor, layOut, rectOf } from './lib/grid.js';
+import { allowedSize, cellAt, fit, freeSpot, gridFor, layOut, meets, rectOf } from './lib/grid.js';
 import { asksNothing, questionText } from './lib/manifest.js';
 import { runWidget } from './lib/run.js';
 import { runMain } from './lib/stdio.js';
@@ -568,16 +568,24 @@ class Host {
 
     /** Runs what is due. Clocks moved in schedule(), and need no question to the Core. */
     async tick() {
-        const now = Date.now();
-        let seen = null;
-        for (const d of this.desks.values()) {
-            if (!d.spot || !d.ready) continue;
+        // What this widget wants to run for now, or null.
+        const wants = (d, now) => {
+            if (!d.spot || !d.ready) return null;
             const due = d.due && d.due <= now + 50;
             // A countdown that ended since its tree was made runs the widget once,
             // and a widget runs this way at most once a minute.
-            const { fire, ended } = endsDue(d.card.drawn?.ends ?? [], { at: d.at, now, fired: d.fired, lastEnd: d.lastEnd });
-            if (!due && !fire) continue;
-            seen ??= await sight();
+            const { fire, ended } = endsDue(d.card?.drawn?.ends ?? [], { at: d.at, now, fired: d.fired, lastEnd: d.lastEnd });
+            return due || fire ? { due, fire, ended } : null;
+        };
+        const before = Date.now();
+        const seen = [...this.desks.values()].some((d) => wants(d, before)) ? await sight() : null;
+        // While the Core answered, a click may have run a widget or taken one away.
+        // So ask each one again, and let nothing come between that and its run.
+        const now = Date.now();
+        for (const d of seen ? this.desks.values() : []) {
+            const want = wants(d, now);
+            if (!want) continue;
+            const { due, fire, ended } = want;
             d.hidden = !seen(d.area);
             if (d.hidden) continue;
             if (fire) {
@@ -654,8 +662,7 @@ class Host {
             const [w, h] = [Math.max(grid.cell, from.width + dx), Math.max(grid.cell, from.height + dy)];
             const [columns, rows] = allowedSize(desk.size, [Math.round((w + grid.gap) / step), Math.round((h + grid.gap) / step)]);
             const want = { column: spot.column, row: spot.row, columns: Math.min(columns, grid.columns - spot.column), rows: Math.min(rows, grid.rows - spot.row) };
-            const free = freeSpot(grid, want, this.#taken(desk, screen));
-            to = free.column === want.column && free.row === want.row ? want : this.target?.to ?? spot;
+            to = this.#taken(desk, screen).some((t) => meets(want, t)) ? this.target?.to ?? spot : want;
             rect = { x: from.x, y: from.y, width: w, height: h };
         } else {
             screen = this.screens.find((s) => px >= s.x && px < s.x + s.usable.x + s.usable.width + 1 && py >= s.y && py < s.y + s.usable.y + s.usable.height + 1) ?? this.target?.screen ?? screen;

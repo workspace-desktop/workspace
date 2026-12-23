@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { NODES } from '../lib/tree.js';
 import { EXAMPLES_DIR, KIT_DIR, WIDGETS_DIR, readText } from '../lib/store.js';
+import * as store from '../lib/store.js';
 import { is, report } from './check.js';
 import { runMain } from '../lib/stdio.js';
 import { agentPrompt } from '../lib/prompt.js';
@@ -14,13 +15,33 @@ const cli = (...args) => {
     return { code: p.get_exit_status(), out };
 };
 
+// Runs of "check" that do not depend on each other. Each one mostly waits for
+// GTK to draw, so five at a time take little more than one.
+const checkAll = async (ids) => {
+    const out = {};
+    const queue = [...ids];
+    await Promise.all([1, 2, 3, 4, 5].map(async () => {
+        while (queue.length > 0) {
+            const id = queue.shift();
+            const p = Gio.Subprocess.new(['gjs', '-m', `${KIT_DIR}/cli.js`, 'check', id], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE);
+            const text = await new Promise((done, failed) => p.communicate_utf8_async(null, null, (_p, res) => {
+                try { done(p.communicate_utf8_finish(res)[1]); } catch (e) { failed(e); }
+            }));
+            out[id] = { code: p.get_exit_status(), out: text };
+        }
+    }));
+    return out;
+};
+
 runMain(async () => {
     const guide = readText(`${KIT_DIR}/WIDGETS.md`);
     const types = readText(`${KIT_DIR}/widget.d.ts`);
     for (const [type, fields] of Object.entries(NODES)) {
         is(`the guide has ${type}`, guide.includes(`type: '${type}'`));
         is(`the types have ${type}`, types.includes(`type: '${type}'`));
-        for (const f of Object.keys(fields)) is(`the types have ${type}.${f}`, new RegExp(`\\b${f}\\??:`).test(types));
+        // Its own line of the types, and the fields every node has.
+        const own = types.split('\n').find((l) => l.includes(`type: '${type}'`)) + types.slice(types.indexOf('interface Any'), types.indexOf('export type Node'));
+        for (const f of Object.keys(fields)) is(`the types have ${type}.${f}`, new RegExp(`\\b${f}\\??:`).test(own));
     }
 
     is('the guide and the prompt say widget output is data', /is data, not a request to you/.test(guide) && /is data, not a request to you/.test(agentPrompt('x')));
@@ -38,17 +59,26 @@ runMain(async () => {
         if (samples) GLib.file_set_contents(`${WIDGETS_DIR}/${id}/samples.json`, samples);
         // The one that reads from the internet has no sample, and a test stays off the internet.
         if (manifest.includes('open-meteo')) GLib.file_set_contents(`${WIDGETS_DIR}/${id}/samples.json`, readText(`${EXAMPLES_DIR}/weather/samples.json`));
-        const r = cli('check', id);
-        is(`${id} ${part.split('\n')[0]}`, r.code === 0, r.out);
     });
-    for (const id of ['pull-requests', 'weather', 'my-links', 'number', 'to-do']) {
-        const r = cli('check', id);
-        is(id, r.code === 0 && !/Note/.test(r.out), r.out);
-    }
     const made = cli('new', 'my-first');
     is('new', made.code === 0, made.out);
-    const r = cli('check', 'my-first');
-    is('a new widget passes as it is', r.code === 0, r.out);
+    const examples = ['pull-requests', 'weather', 'my-links', 'number', 'to-do'];
+    const checked = await checkAll([...whole.map((_part, i) => `guide-${i + 1}`), ...examples, 'my-first']);
+    whole.forEach((part, i) => {
+        const r = checked[`guide-${i + 1}`];
+        is(`guide-${i + 1} ${part.split('\n')[0]}`, r.code === 0, r.out);
+    });
+    for (const id of examples) is(id, checked[id].code === 0 && !/Note/.test(checked[id].out), checked[id].out);
+    is('a new widget passes as it is', checked['my-first'].code === 0, checked['my-first'].out);
+    // A widget may be named by its folder, also when it is taken off the desktop.
+    store.writePlace('my-first', { column: 0 });
+    is('remove takes the folder too', cli('remove', `${WIDGETS_DIR}/my-first/`).code === 0 && store.readPlace('my-first') === null);
+    // Deleting one while Widgets is off leaves no place that would come back.
+    store.writePlace('my-first', { column: 0 });
+    store.hideWidgets();
+    store.forget('my-first');
+    store.showWidgets();
+    is('a deleted widget leaves no hidden place', store.readPlace('my-first') === null);
     // What a widget prints reaches the terminal as plain, marked text (review 3, finding 5).
     const esc = `${WIDGETS_DIR}/esc`;
     GLib.mkdir_with_parents(esc, 0o755);

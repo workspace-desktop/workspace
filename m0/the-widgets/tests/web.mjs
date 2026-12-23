@@ -22,7 +22,7 @@ function serve(scheme, port) {
         if (to) { msg.set_redirect(302, to); return; }
         // Some servers send the request back, and some redirect with the whole query.
         if (path === '/moved') { msg.set_redirect(301, `https://other.test/new?${msg.get_uri().get_query()}`); return; }
-        const body = path.startsWith('/two-mb') ? JSON.stringify({ s: 'x'.repeat(2 * 1024 * 1024 - 100) }) : path === '/echo' ? JSON.stringify({ headers: all, query, raw: msg.get_uri().to_string() }) : path === '/big' ? 'x'.repeat(3 * 1024 * 1024) : path === '/svg' ? '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>' : JSON.stringify({ ok: true, path });
+        const body = path.startsWith('/two-mb') ? JSON.stringify({ s: 'x'.repeat(2 * 1024 * 1024 - 100) }) : path === '/echo' ? JSON.stringify({ headers: all, query, raw: msg.get_uri().to_string() }) : path === '/odd' ? '\x01'.repeat(1024 * 1024) : path === '/big' ? 'x'.repeat(3 * 1024 * 1024) : path === '/svg' ? '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>' : JSON.stringify({ ok: true, path });
         // A service that is still working on it, and one that fails and repeats the request.
         if (path === '/later' || path === '/fail') {
             msg.set_status(path === '/later' ? 202 : 500, null);
@@ -85,6 +85,10 @@ runMain(async () => {
     }
     r = await pub('https://public.test/big');
     is('a big answer is refused', /larger than 2 MB/.test(r.error), r);
+    // One megabyte, which JSON writes as six.
+    r = await runWidget(make('pub', `const [odd, fine] = await Promise.allSettled([ctx.fetch('https://public.test/odd'), ctx.fetch('https://public.test/json')]);
+        return odd.reason?.message + ' / ' + fine.value?.status;`, { web: ['public.test'] }), { settings: {} });
+    is('an answer too large as JSON fails alone', /^The answer is too large, or it is no text \/ 200$/.test(r.tree?.text), r.tree ?? r.error);
     r = await pub('https://public.test/x', { method: 'POST', body: { a: 1 } }, { byUser: true });
     is('a write needs the permission', /"write": true/.test(r.error) && seen.length === 0, r);
     r = await pub('https://public.test/x', { headers: { Host: 'other.test' } });
@@ -170,6 +174,12 @@ runMain(async () => {
     keyring('store', 'keyed', 'token', 'public.test');
     is('and leaves the others', keyring('forget', 'own').code === 0 && keyring('has', 'keyed', 'token', 'public.test').code === 0);
     is('forget needs a widget', keyring('forget').code !== 0);
+    // Without the user nobody can unlock it, and saying that the keys are gone would be wrong.
+    const { default: Secret } = await import('gi://Secret?version=1');
+    const service = Secret.Service.get_sync(Secret.ServiceFlags.LOAD_COLLECTIONS, null);
+    service.lock_sync(service.get_collections(), null);
+    k = keyring('forget', 'keyed');
+    is('a locked keyring keeps its keys and says so', k.code !== 0 && /stayed locked|prompt/i.test(k.err), k);
 
     const w = make('pic', 'return "x";', { web: ['public.test'] });
     const p = await loadPicture(w, {}, 'https://public.test/svg', 16, 16);

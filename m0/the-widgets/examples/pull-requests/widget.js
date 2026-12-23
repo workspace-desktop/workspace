@@ -8,7 +8,11 @@ export default async function (ctx) {
     const now = new Date();
     const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
     const days = [0, 1, 2, 3, 4, 5, 6].map((n) => new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + n));
-    const merged = answer.json().filter((p) => new Date(p.closedAt) >= monday);
+    const all = answer.json();
+    const merged = all.filter((p) => new Date(p.closedAt) >= monday);
+
+    // widget.json asks for the last 100, so with that many there may be more.
+    const total = `${merged.length}${all.length >= 100 ? '+' : ''}`;
 
     const items = days.map((d) => {
         const count = merged.filter((p) => day(new Date(p.closedAt)) === day(d)).length;
@@ -27,10 +31,10 @@ export default async function (ctx) {
             {
                 type: 'column', gap: 'small', children: [
                     { type: 'text', text: 'Pull requests merged this week', size: 'title', lines: 1 },
-                    { type: 'number', value: merged.length, size: 'large' },
+                    { type: 'number', value: total, size: 'large' },
                 ],
             },
-            { type: 'dots', items, describe: `${merged.length} pull requests merged this week` },
+            { type: 'dots', items, describe: `${total} pull requests merged this week` },
             // Room for the list only on a taller card.
             ctx.size.rows > 2 && {
                 type: 'list',

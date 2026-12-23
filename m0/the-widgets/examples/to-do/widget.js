@@ -2,7 +2,8 @@ export default function (ctx) {
     const items = ctx.state.items ?? [];
     const { name, value } = ctx.event;
 
-    if (name === 'add') items.push({ id: Date.now().toString(36), text: value, done: false });
+    // A label has at most 300 characters.
+    if (name === 'add') items.push({ id: Date.now().toString(36), text: value.slice(0, 300), done: false });
     if (name.startsWith('item.')) {
         const item = items.find((i) => `item.${i.id}` === name);
         if (item) item.done = value;

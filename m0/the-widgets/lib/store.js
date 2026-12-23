@@ -242,7 +242,7 @@ export const readLog = (id) => readText(statePath(id, 'log.txt')) ?? '';
 /** Forget everything about a widget that is gone. Its own folder stays. */
 export function forget(id) {
     if (typeof id !== 'string' || !ID.test(id)) throw new Error(`"${id}" is not the name of a widget`);
-    for (const p of [placePath(id), settingsPath(id), dir(DATA_DIR, `${id}.json`), ...['allowed.json', 'last.json', 'log.txt'].map((n) => statePath(id, n))]) remove(p);
+    for (const p of [placePath(id), dir(HIDDEN_DIR, `${id}.json`), settingsPath(id), dir(DATA_DIR, `${id}.json`), ...['allowed.json', 'last.json', 'log.txt'].map((n) => statePath(id, n))]) remove(p);
     // Its state folder, once empty. A file Workspace did not make there stays.
     try {
         remove(dir(STATE_DIR, id));

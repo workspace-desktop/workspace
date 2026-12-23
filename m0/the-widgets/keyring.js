@@ -23,6 +23,15 @@ async function open() {
     return { Secret, schema };
 }
 
+// libsecret clears only what is unlocked and says nothing about the rest. So this
+// asks the user to unlock the keyring first, and looks afterwards.
+function drop(Secret, schema, attributes) {
+    const { ALL, UNLOCK } = Secret.SearchFlags;
+    Secret.password_search_sync(schema, attributes, ALL | UNLOCK, null);
+    Secret.password_clear_sync(schema, attributes, null);
+    if (Secret.password_search_sync(schema, attributes, ALL, null).length > 0) throw new Error('The keyring stayed locked.');
+}
+
 const which = (widget, key, host) => ({ ...NAMES, widget, key, host });
 
 /** The key for this widget and host, or null. */
@@ -35,13 +44,13 @@ async function main([action, widget, key, host]) {
     const { Secret, schema } = await open();
     if (action === 'forget') {
         if (!widget) throw new Error('forget needs the name of the widget');
-        Secret.password_clear_sync(schema, { ...NAMES, widget }, null);
+        drop(Secret, schema, { ...NAMES, widget });
         return 0;
     }
     const attributes = which(widget, key, host);
     if (action === 'has') return Secret.password_lookup_sync(schema, attributes, null) ? 0 : 3;
     if (action === 'clear') {
-        Secret.password_clear_sync(schema, attributes, null);
+        drop(Secret, schema, attributes);
         return 0;
     }
     if (action !== 'store') throw new Error('store, clear, forget or has');

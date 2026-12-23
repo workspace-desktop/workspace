@@ -120,6 +120,26 @@ export function writePins(path, list) {
     }
 }
 
+// Move a file that is there but holds no pin list out of the way, so that writing
+// a new list loses nothing the user may still want to look at.
+function setAside(path) {
+    const file = Gio.File.new_for_path(path);
+    try {
+        const info = file.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
+        if (info.get_file_type() === Gio.FileType.REGULAR && info.get_size() <= MAX_FILE_BYTES) {
+            const [, bytes] = GLib.file_get_contents(path);
+            if (bytes.length === 0 || Array.isArray(JSON.parse(new TextDecoder().decode(bytes)))) return true;
+        }
+    } catch (e) {
+        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) return true;
+    }
+    try {
+        return file.move(Gio.File.new_for_path(`${path}.old`), Gio.FileCopyFlags.OVERWRITE | Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
+    } catch (e) {
+        return false;
+    }
+}
+
 // Append the valid ones of `pins` to the file at `path`, skipping pins it holds
 // already. Returns how many were added (0 also when the write failed).
 export function addPins(path, pins) {
@@ -134,6 +154,7 @@ export function addPins(path, pins) {
         added += 1;
     }
     if (!added) return 0;
+    if (list.length === added && !setAside(path)) return 0;
     return writePins(path, list) ? added : 0;
 }
 

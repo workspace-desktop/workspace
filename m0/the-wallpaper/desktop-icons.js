@@ -303,7 +303,8 @@ function makeTile(entry, { onTrash }) {
                 box._dockPin = pin;
                 box._dockPinButton = item('Pin to dock', () => {
                     const file = pinsPath();
-                    if (isPinned(file, pin)) removePin(file, pin);
+                    // What the button said, also when the dock changed since.
+                    if (box._dockPinned) removePin(file, pin);
                     else addPins(file, [pin]);
                 });
             }
@@ -323,7 +324,8 @@ function makeTile(entry, { onTrash }) {
             const show = dockConfigured();
             box._dockPinButton.set_visible(show);
             if (show) {
-                box._dockPinButton.set_label(isPinned(pinsPath(), box._dockPin) ? 'Unpin from dock' : 'Pin to dock');
+                box._dockPinned = isPinned(pinsPath(), box._dockPin);
+                box._dockPinButton.set_label(box._dockPinned ? 'Unpin from dock' : 'Pin to dock');
                 box._dockPinButton.get_first_child()?.set_halign?.(Gtk.Align.START);
             }
         }

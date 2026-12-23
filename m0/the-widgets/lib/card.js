@@ -67,6 +67,12 @@ export class Card {
         this.waiting = new Set();
         this.asked = [];
         this.pictureScale = pictureScale;
+        // Did a picture of the shown tree not come? Then the next refresh asks again.
+        this.missing = false;
+        // On a screen with another scale its pictures need another size.
+        this.root.connect('notify::scale-factor', () => {
+            if (this.pictureScale === null && this.pictures.size > 0) this.#again();
+        });
     }
 
     /** Give back the memory of its pictures. */
@@ -102,11 +108,15 @@ export class Card {
         this.root.set_size_request(this.width, this.height);
         if (rows === 1) this.root.add_css_class('small');
         else this.root.remove_css_class('small');
-        if (redraw) {
-            const tree = JSON.parse(this.text);
-            this.text = null;
-            this.show(tree);
-        }
+        if (redraw) this.#again();
+    }
+
+    /** Draw the shown tree once more. */
+    #again() {
+        if (this.text === null) return;
+        const tree = JSON.parse(this.text);
+        this.text = null;
+        this.show(tree);
     }
 
     #fill(w, centered) {
@@ -117,10 +127,10 @@ export class Card {
         this.holder.append(w);
     }
 
-    /** Show a tree. The same tree twice changes nothing, unless a picture is a day old. */
+    /** Show a tree. The same tree twice changes nothing, unless a picture is missing or a day old. */
     show(tree) {
         const text = JSON.stringify(tree);
-        if (text === this.text && ![...this.since.keys()].some((key) => this.#isOld(key))) return;
+        if (text === this.text && !this.missing && ![...this.since.keys()].some((key) => this.#isOld(key))) return;
         this.text = text;
         const now = draw(tree, {
             act: (a) => this.act?.(a),
@@ -168,6 +178,7 @@ export class Card {
     #loadAsked() {
         const asked = this.asked;
         this.asked = [];
+        this.missing = false;
         held.delete(this);
         const scale = this.pictureScale ?? Math.max(1, this.root.get_scale_factor());
         const { wanted, tooMuch } = planPictures(asked, { width: this.width, height: this.height, scale }, heldBytes());
@@ -179,6 +190,7 @@ export class Card {
         }
         this.#count();
         if (tooMuch) {
+            this.missing = true;
             const e = new Error(TOO_MUCH);
             for (const a of asked) a.reject(e);
             this.note(TOO_MUCH);
@@ -205,6 +217,7 @@ export class Card {
                 loading.catch(() => {
                     if (this.pictures.get(key) !== loading) return;
                     this.#forget(key);
+                    if (/^https?:/i.test(p.src)) this.missing = true;
                     this.#count();
                 }).finally(() => this.waiting.delete(loading));
             }

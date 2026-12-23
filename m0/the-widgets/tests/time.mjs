@@ -33,6 +33,10 @@ is('a 25 minute ring steps every 5 seconds', nextTick(ring, ring.from) === 5000,
 is('a long ring steps once a minute at most', nextTick({ ...ring, from: T - 30 * 86400000 }, T - 86400000) <= 60000);
 is('a short ring steps once a second at least', nextTick({ ...ring, from: T - 10000 }, T - 10000) === 1000);
 is('a ring without text wakes each second with seconds', nextTick({ ...ring, text: undefined, seconds: true }, at(10.25)) === 250);
+const bare = { ...ring, text: undefined };
+is('a ring without text wakes when its minute changes', nextTick({ ...bare, from: T - 36020000 }, at(24 * 60 + 2)) === 2000);
+is('and each second in its last minute', nextTick({ ...bare, from: T - 86400000 }, at(30.4)) === 400);
+is('a bar has no text to keep up', nextTick({ ...bare, type: 'progress', from: T - 86400000 }, at(30)) === 30000);
 is('an ended ring needs no wakeup', nextTick(ring, T) === null);
 
 // What the tree accepts.
@@ -75,6 +79,7 @@ is('a covered card runs no countdown', play(30, { hidden: () => true }) === 0);
 is('and catches up once when it shows', play(25, { hidden: (now) => now < T + 20000 }) === 1);
 const ended = endsDue([{ to: T - 10, name: 'a' }, { to: T - 5, name: 'b' }], { at: T - 100, now: T, fired: new Set() });
 is('countdowns that end together share one run', ended.fire?.name === 'a' && ended.ended.length === 2, ended);
+is('an ended countdown is due now', ended.wake === 0, ended);
 const soon = endsDue([{ to: T - 10, name: 'a' }], { at: T - 100, now: T, fired: new Set(), lastEnd: T - 20000 });
 is('a run too soon waits for the minute', soon.fire === null && soon.wake === 40000, soon);
 is('a countdown from before the tree does not run', endsDue([{ to: T - 10, name: 'a' }], { at: T, now: T, fired: new Set() }).fire === null);

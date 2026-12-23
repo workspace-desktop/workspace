@@ -112,7 +112,7 @@ function readChecked(text) {
             bad(`${at}.choices`, '"choices" must be a list such as [{ "value": "c", "label": "Celsius" }]');
             return;
         }
-        if (s.default !== undefined && settingValue(s, s.default) === undefined) {
+        if (s.default !== undefined && (s.type === 'file' || s.type === 'folder' || settingValue(s, s.default) === undefined)) {
             bad(`${at}.default`, s.type === 'file' || s.type === 'folder'
                 ? 'The user picks the file or folder, so it has no default'
                 : `"default" does not fit the type "${s.type}"`);

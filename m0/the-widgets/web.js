@@ -20,6 +20,9 @@ export const BYTES = 2 * 1024 * 1024;
 // All answers of one run together. One web.js serves one run, so this bounds
 // what it, the host and the sandbox hold of them (lib/budget.js).
 const RUN_BYTES = 4 * 1024 * 1024;
+// The longest line the host reads from here (LINE in lib/run.js). JSON writes some
+// letters as six, so an answer within BYTES may still be longer than this.
+const LINE = 2 * BYTES;
 let received = 0;
 // The host sets these, or they would undo a check.
 // The method overrides would turn a read into a change on many servers.
@@ -156,7 +159,12 @@ function withoutKeys(url, names) {
 const out = stdout();
 let open = 0;
 let ended = false;
-const say = (o) => out.write_all(new TextEncoder().encode(`${JSON.stringify(o)}\n`), null);
+const say = (o) => {
+    let line = new TextEncoder().encode(`${JSON.stringify(o)}\n`);
+    // The host ends this program after a longer line, and every other request with it.
+    if (line.length > LINE) line = new TextEncoder().encode(`${JSON.stringify({ call: o.call, error: 'The answer is too large, or it is no text' })}\n`);
+    out.write_all(line, null);
+};
 let finish;
 runMain(() => new Promise((resolve) => { finish = resolve; }));
 // At most two requests at a time. Each answer is up to 2 MB and web.js holds a

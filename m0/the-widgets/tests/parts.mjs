@@ -126,7 +126,11 @@ is('the question shows the exact command', permissionSentences(read({ permission
 
 // Settings.
 const set = read({ settings: [{ key: 'n', type: 'number', label: 'N', min: 1, max: 5, default: 2 }, { key: 'u', type: 'url', label: 'U' }], permissions: { web: [{ setting: 'u' }] } }).manifest;
-is('a wrong value becomes the default', settingValues(set, { n: 9, u: 'javascript:1' }).n === 2 && settingValues(set, { u: 'javascript:1' }).u === '');
+const kept = (v) => settingValues(set, storedSettings(set, v));
+is('a good value stays', kept({ n: 4, u: 'https://a.com' }).n === 4 && kept({ u: 'https://a.com' }).u === 'https://a.com');
+is('a wrong value becomes the default', kept({ n: 9 }).n === 2 && kept({ u: 'javascript:1' }).u === '');
+// The user picks a file, so a widget cannot point at one of theirs.
+for (const type of ['file', 'folder']) says({ settings: [{ key: 'f', type, label: 'F', default: '/home/u/.ssh' }] }, /so it has no default/);
 says({ permissions: { web: ['a.com'], keys: { k: { label: 'K', host: 'a.com', header: 'X-K' } }, copy: true } }, /cannot copy/);
 // A stored value goes when its setting changes type (review 2, nit 7): the old version
 // offered the address as a choice, the new one calls it the address you fill in.

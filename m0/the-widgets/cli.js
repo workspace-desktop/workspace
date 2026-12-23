@@ -292,8 +292,10 @@ const COMMANDS = {
         if (!there) store.writePlace(w.id, {});
         return { json: { ok: true, id: w.id, asks, alreadyThere: there }, text: there ? `${w.id} is already on the desktop.` : asks ? `Workspace now asks the user to allow ${w.id}. It shows its content after that.` : `${w.id} is on the desktop.` };
     },
-    remove([id]) {
-        if (!id) throw new Use('Which widget? Give its id');
+    remove([given]) {
+        if (!given) throw new Use('Which widget? Give its id');
+        // The folder may be gone already, so only its name counts.
+        const id = given.includes('/') || given === '.' ? GLib.path_get_basename(GLib.canonicalize_filename(given, null)) : given;
         const there = ID.test(id) && store.readPlace(id) !== null;
         if (there) store.removePlace(id);
         return { json: { ok: true, id, wasThere: there }, text: there ? `${id} is off the desktop. Its folder is still there.` : `${id} was not on the desktop.` };

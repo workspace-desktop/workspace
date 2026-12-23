@@ -115,7 +115,8 @@ function clearState() {
 }
 
 // Leave edit mode restoring the entry-time config. The bars' config watcher
-// reconciles live, so the layout snaps back without any restart.
+// reconciles live, so the layout snaps back without any restart. Returns false,
+// and stays in edit mode, when the widgets could not go back.
 function cancelEdit() {
     const snap = readFile(SNAPSHOT);
     if (snap !== null) {
@@ -132,9 +133,11 @@ function cancelEdit() {
             restorePlaces(JSON.parse(widgets));
         } catch (e) {
             logError(e, 'edit-mode: could not put the widgets back');
+            return false;
         }
     }
     clearState();
+    return true;
 }
 
 function buildHud(app) {
@@ -194,7 +197,12 @@ function buildHud(app) {
     box.append(err);
 
     save.connect('clicked', () => clearState());
-    cancel.connect('clicked', () => cancelEdit());
+    cancel.connect('clicked', () => {
+        if (cancelEdit()) return;
+        // The saved places stay, so Cancel works again once the cause is gone.
+        err.set_label('The widgets could not go back to their places. Try again, or press "Save and exit" to keep them where they are.');
+        err.set_visible(true);
+    });
     saveAs.connect('clicked', () => {
         nameRow.set_visible(!nameRow.get_visible());
         err.set_visible(false);

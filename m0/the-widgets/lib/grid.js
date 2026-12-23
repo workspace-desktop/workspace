@@ -20,7 +20,8 @@ export function rectOf(grid, { column, row, columns, rows }) {
 }
 
 const clamp = (v, low, high) => Math.min(Math.max(v, low), Math.max(low, high));
-const meets = (a, b) => a.column < b.column + b.columns && b.column < a.column + a.columns && a.row < b.row + b.rows && b.row < a.row + a.rows;
+/** Do two places share a cell? */
+export const meets = (a, b) => a.column < b.column + b.columns && b.column < a.column + a.columns && a.row < b.row + b.rows && b.row < a.row + a.rows;
 
 /** `place` moved and cut until it lies on `grid`. */
 export function fit(grid, place) {

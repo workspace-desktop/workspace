@@ -27,9 +27,9 @@ Gio._promisify(Gio.InputStream.prototype, 'close_async');
 // No fork, no sockets, no new namespaces, no kernel features with a poor record.
 const CALLS = {
     x86_64: [0xc000003e, 56, 9, 157, [57, 58, 435, 272, 308, 165, 166, 155, 101, 310, 311, 250, 248, 249, 321, 298, 323, 425, 426, 427,
-        246, 175, 313, 176, 303, 304, 319, 447, 29, 41, 53, 240, 135, 179, 428, 429, 430, 431, 432, 442, 103, 163, 167, 169]],
+        246, 175, 313, 176, 303, 304, 319, 447, 29, 64, 68, 41, 53, 240, 135, 179, 428, 429, 430, 431, 432, 442, 103, 163, 167, 169]],
     aarch64: [0xc00000b7, 220, 222, 167, [435, 97, 268, 40, 39, 41, 117, 270, 271, 219, 217, 218, 280, 241, 282, 425, 426, 427,
-        104, 105, 273, 106, 264, 265, 279, 447, 194, 198, 199, 180, 92, 60, 428, 429, 430, 431, 432, 442, 116, 89, 224, 142]],
+        104, 105, 273, 106, 264, 265, 279, 447, 194, 190, 186, 198, 199, 180, 92, 60, 428, 429, 430, 431, 432, 442, 116, 89, 224, 142]],
 };
 
 /** The seccomp filter for `machine`, or null for one this list does not know. */
@@ -46,8 +46,9 @@ function filterFor(machine) {
         [EQ, 0, 1, 435], [RET, 0, 0, refuse(38)],
         // clone only for a thread.
         [EQ, 0, 4, clone], [LOAD, 0, 0, 16], [SET, 0, 1, 0x10000], [RET, 0, 0, ALLOW], [RET, 0, 0, refuse(1)],
-        // Shared memory without a file is not counted by the memory limit, so there is none.
-        [EQ, 0, 5, mmap], [LOAD, 0, 0, 40], [AND, 0, 0, 0x21], [EQ, 0, 1, 0x21], [RET, 0, 0, refuse(1)], [RET, 0, 0, ALLOW],
+        // Shared memory without a file and memory that grows down like a stack are not
+        // counted by the memory limit, so there is none of either.
+        [EQ, 0, 6, mmap], [LOAD, 0, 0, 40], [SET, 2, 0, 0x100], [AND, 0, 0, 0x21], [EQ, 0, 1, 0x21], [RET, 0, 0, refuse(1)], [RET, 0, 0, ALLOW],
         // A process that turns off its end with the sandbox could outlive it.
         [EQ, 0, 4, prctl], [LOAD, 0, 0, 16], [EQ, 0, 1, 1], [RET, 0, 0, refuse(1)], [RET, 0, 0, ALLOW],
         ...calls.flatMap((nr) => [[EQ, 0, 1, nr], [RET, 0, 0, refuse(1)]]),
@@ -63,10 +64,17 @@ function filterFor(machine) {
     return new Uint8Array(view.buffer);
 }
 
+// The machine this gjs was built for, from the header of its own program file. A
+// computer may hold the libraries of others too.
 let machine = null;
-const thisMachine = () => (machine ??= Gio.File.new_for_path('/usr/lib/ld-linux-aarch64.so.1').query_exists(null)
-    || GLib.file_test('/lib/ld-linux-aarch64.so.1', GLib.FileTest.EXISTS) ? 'aarch64'
-    : GLib.file_test('/lib64/ld-linux-x86-64.so.2', GLib.FileTest.EXISTS) ? 'x86_64' : 'other');
+function thisMachine() {
+    if (machine) return machine;
+    const file = Gio.File.new_for_path('/proc/self/exe').read(null);
+    const head = file.read_bytes(20, null).toArray();
+    file.close(null);
+    machine = { 62: 'x86_64', 183: 'aarch64' }[head[18] | (head[19] << 8)] ?? 'other';
+    return machine;
+}
 
 let cachedBins = null;
 let cachedPath = null;
@@ -207,10 +215,15 @@ export function startInSandbox(script, { data = [], binds = [], memory = RUN_MEM
         flags: Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
     });
     launcher.unsetenv('LD_PRELOAD');
-    cachedFilter ??= filterFor(thisMachine());
-    launcher.take_fd(dataFd(cachedFilter), 3);
-    data.forEach(([, bytes], i) => launcher.take_fd(dataFd(bytes), 4 + i));
-    return launcher.spawnv(argv);
+    try {
+        cachedFilter ??= filterFor(thisMachine());
+        launcher.take_fd(dataFd(cachedFilter), 3);
+        data.forEach(([, bytes], i) => launcher.take_fd(dataFd(bytes), 4 + i));
+        return launcher.spawnv(argv);
+    } finally {
+        // Its copies of the files stay open until then.
+        launcher.close();
+    }
 }
 
 // The filter and the files reach bwrap as open files with no name left on the disk.

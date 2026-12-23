@@ -4,8 +4,11 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/sem.h>
 #include <unistd.h>
 
 __attribute__((constructor)) static void go(void) {
@@ -21,15 +24,21 @@ __attribute__((constructor)) static void go(void) {
         for (int i = 0; i < 60; i++) sleep(1);
         _exit(0);
     }
-    if (!strcmp(mode, "shared")) {
+    if (!strcmp(mode, "queues")) {
+        printf("queues %d %d\n", semget(IPC_PRIVATE, 1, 0600), msgget(IPC_PRIVATE, 0600));
+        fflush(stdout);
+        _exit(0);
+    }
+    if (!strcmp(mode, "shared") || !strcmp(mode, "down")) {
+        int flags = !strcmp(mode, "down") ? MAP_PRIVATE | MAP_GROWSDOWN : MAP_SHARED;
         size_t got = 0, step = 64UL << 20;
         while (got < (1UL << 30)) {
-            void *p = mmap(0, step, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            void *p = mmap(0, step, PROT_READ | PROT_WRITE, flags | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) break;
             memset(p, 1, step);
             got += step;
         }
-        printf("shared %zu\n", got >> 20);
+        printf("%s %zu\n", mode, got >> 20);
         fflush(stdout);
         _exit(0);
     }
