@@ -1,0 +1,16 @@
+{
+  "name": "Pull requests",
+  "description": "Your pull requests merged this week, with a dot for each day.",
+  "icon": "emblem-ok-symbolic",
+  "size": { "default": [3, 2], "min": [3, 2], "max": [6, 5] },
+  "refreshMinutes": 30,
+  "permissions": {
+    "commands": {
+      "merged": {
+        "run": ["gh", "search", "prs", "--author=@me", "--merged", "--sort=updated", "--limit=100", "--json", "closedAt,repository,title,updatedAt,url"],
+        "when": "refresh"
+      }
+    },
+    "open": { "web": ["github.com"] }
+  }
+}

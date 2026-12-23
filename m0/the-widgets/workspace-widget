@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Make, check and place desktop widgets. "workspace-widget guide" explains the rest.
+exec gjs -m "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/cli.js" "$@"

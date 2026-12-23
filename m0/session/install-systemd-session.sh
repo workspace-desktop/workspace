@@ -135,7 +135,7 @@ fi
 # on the same filesystem, so the window where the payload is absent is a syscall
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
-for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
+for d in the-bar the-wallpaper the-widgets the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
          the-placeholder the-search the-agent config tools; do
     PAYLOAD+=("$d|$HERE/$d|")

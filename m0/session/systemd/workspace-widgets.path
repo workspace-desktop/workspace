@@ -1,0 +1,14 @@
+[Unit]
+Description=Start the desktop widgets with the first one
+# The compositor has to be up, as for every other part of the desktop.
+After=workspace-compositor.service
+PartOf=workspace-compositor.service
+PartOf=workspace-session.target
+
+[Path]
+DirectoryNotEmpty=%E/theshell/widgets/desktop
+MakeDirectory=yes
+DirectoryMode=0700
+
+[Install]
+WantedBy=workspace-session.target

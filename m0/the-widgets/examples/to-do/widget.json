@@ -1,0 +1,6 @@
+{
+  "name": "To-do",
+  "description": "A short list of things to do, kept on this computer.",
+  "icon": "checkbox-checked-symbolic",
+  "size": { "default": [3, 3], "min": [2, 2], "max": [5, 8] }
+}

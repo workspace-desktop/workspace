@@ -14,9 +14,8 @@ import Gio from 'gi://Gio';
 import system from 'system';
 
 import { fileMtime } from './mtime.js';
-import { resolveConfigPath as resolveSharedConfigPath } from '../the-theme/config-path.js';
+import { resolveConfigPath, userConfigPath } from '../the-theme/config-path.js';
 
-const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 // [display label, config value] pairs.
 const THEMES = [['Automatic', 'auto'], ['Dark', 'dark'], ['Light', 'light']];
 const MODES = [['Zoom', 'cover'], ['Fit', 'contain'], ['Stretch', 'fill'], ['Center', 'center'], ['Tile', 'tile']];
@@ -25,18 +24,10 @@ const ROTATIONS = [['Slideshow', 'slideshow'], ['Random', 'random'], ['Static', 
 // Accept the familiar aliases for the current-value match (mirrors the-wallpaper).
 const MODE_ALIAS = { zoom: 'cover', fit: 'contain', stretch: 'fill', centered: 'center', tiled: 'tile' };
 
-// ---- Config read/write (the writable user config, seeded if absent; never throws) -------
-
-function resolveConfigPath() {
-    return resolveSharedConfigPath(GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']));
-}
-
 // The writable user config (THESHELL_CONFIG or XDG), seeded from the resolved config the
 // first time so edits never touch the read-only in-tree default. Returns null on failure.
 function ensureUserConfig() {
-    const target =
-        GLib.getenv('THESHELL_CONFIG') ||
-        GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const target = userConfigPath();
     if (GLib.file_test(target, GLib.FileTest.EXISTS)) return target;
     try {
         GLib.mkdir_with_parents(GLib.path_get_dirname(target), 0o755);

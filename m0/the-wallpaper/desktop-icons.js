@@ -19,6 +19,9 @@ import Pango from 'gi://Pango';
 // of being handed to the host session by DBus activation (and GTK2/3/Qt apps
 // don't crash under the GTK4 shim).
 import { launchContext, spawnOnCore } from '../the-launcher/apps.js';
+// The dock's pin list, shared with the bar (pins.json in the dock's state dir).
+import { addPins, dockConfigured, isPinned, pinsPath, removePin } from '../the-bar/pins.js';
+import { wrapTip } from '../the-theme/tooltip.js';
 
 // Category → the kinds macOS groups by. Order = display order of the stacks.
 const STACK_ORDER = ['Folders', 'Images', 'Documents', 'Videos', 'Music', 'Archives', 'Apps', 'Other'];
@@ -42,7 +45,7 @@ function kindOf(entry) {
 
 // The user's Desktop directory. Created on demand: enabling the feature on a
 // system without one (GNOME hasn't shipped it for years) should just work.
-export function desktopDir() {
+function desktopDir() {
     const d = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP)
         || GLib.build_filenamev([GLib.get_home_dir(), 'Desktop']);
     GLib.mkdir_with_parents(d, 0o755);
@@ -110,6 +113,23 @@ function listDesktop(dir) {
     return out;
 }
 
+// The dock pin for a desktop item: a file or folder pins as itself. A trusted
+// launcher pins as the installed app it is a copy of, when it starts the same
+// command. One for an app that is not installed, or with an Exec of its own, has
+// no pin: the pin would start something else, and as a file it would only open
+// in a text editor.
+function dockPinFor(entry) {
+    if (!entry.appInfo) return { kind: 'file', path: entry.path };
+    const base = GLib.path_get_basename(entry.path);
+    try {
+        const installed = Gio.DesktopAppInfo.new(base);
+        if (!installed || installed.get_commandline() !== entry.appInfo.get_commandline()) return null;
+        return { kind: 'app', app: base.slice(0, -'.desktop'.length) };
+    } catch (e) {
+        return null;
+    }
+}
+
 function launchEntry(entry) {
     try {
         if (entry.appInfo) {
@@ -125,7 +145,8 @@ function launchEntry(entry) {
         if (handler) {
             spawnOnCore(handler, [entry.path]);
         } else {
-            // No registered handler — the GIO fallback beats refusing to open.
+            // No registered handler: the GIO fallback beats refusing to open. Its
+            // context strips the layer-shell preload and the shell defaults too.
             Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(entry.path).get_uri(), launchContext());
         }
     } catch (e) {
@@ -166,7 +187,11 @@ function ensurePopover(owner, build) {
 
 // Icon-grid label + hover CSS. White text with a soft dark shadow reads on any
 // wallpaper (GNOME's desktop-icons do the same); the hover pill matches both
-// themes. One provider per display (idempotent across rebuilds).
+// themes. The Stack popover is a shell popover like the bar's (.theshell-menu
+// in bar.js): @theshell_panel_bg is translucent while the compositor blurs
+// behind it (Core1.BlurActive) and nearly opaque when it does not, and its
+// tiles take the panel's text colour instead of the wallpaper look. One
+// provider per display (idempotent across rebuilds).
 function installIconsCss() {
     const display = Gdk.Display.get_default();
     if (!display || display._theshellDesktopIconsCss) return;
@@ -186,7 +211,35 @@ function installIconsCss() {
             padding: 1px 7px;
             font-size: 0.75em;
         }
-        popover.desktop-stack > contents { padding: 10px; }
+        popover.desktop-stack > contents {
+            background: @theshell_panel_bg;
+            color: @theshell_panel_fg;
+            border-radius: 14px;
+            padding: 10px;
+            border: 1px solid rgba(255,255,255,0.09);
+            box-shadow: 0 6px 20px rgba(0,0,0,0.14);
+        }
+        popover.desktop-stack > arrow {
+            background: @theshell_panel_bg;
+            border-color: rgba(255,255,255,0.09);
+        }
+        /* The keyboard focus ring is GTK's outline on the FlowBoxChild. With
+           no padding and the tile's radius it traces the hover pill. */
+        popover.desktop-stack flowboxchild {
+            color: inherit;
+            background: transparent;
+            padding: 0;
+            border-radius: 12px;
+        }
+        popover.desktop-stack .desktop-icon label,
+        popover.desktop-stack .desktop-icon label:backdrop {
+            color: inherit;
+            text-shadow: none;
+        }
+        popover.desktop-stack .desktop-icon:hover { background-color: alpha(currentColor, 0.12); }
+        popover.desktop-stack flowboxchild:focus-visible > .desktop-icon {
+            background-color: alpha(currentColor, 0.2);
+        }
     `);
     Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     display._theshellDesktopIconsCss = css;
@@ -212,7 +265,7 @@ function makeTile(entry, { onTrash }) {
     });
     box.append(img);
     box.append(label);
-    box.set_tooltip_text(entry.label);
+    box.set_tooltip_text(wrapTip(entry.label));
 
     const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
     click.connect('pressed', (g, nPress) => {
@@ -239,8 +292,22 @@ function makeTile(entry, { onTrash }) {
                 b.get_first_child()?.set_halign?.(Gtk.Align.START);
                 b.connect('clicked', () => { p.popdown(); cb(); });
                 list.append(b);
+                return b;
             };
             item(entry.isDir ? 'Open folder' : 'Open', () => launchEntry(entry));
+            // Shown only with a dock on some bar to show the pin. The menu is
+            // built once, so whether it shows and its label are set each time
+            // it opens (see below): a bar change does not rebuild the icons.
+            const pin = dockPinFor(entry);
+            if (pin) {
+                box._dockPin = pin;
+                box._dockPinButton = item('Pin to dock', () => {
+                    const file = pinsPath();
+                    // What the button said, also when the dock changed since.
+                    if (box._dockPinned) removePin(file, pin);
+                    else addPins(file, [pin]);
+                });
+            }
             item('Move to trash', () => {
                 try {
                     Gio.File.new_for_path(entry.path).trash(null);
@@ -252,6 +319,16 @@ function makeTile(entry, { onTrash }) {
             p.set_child(list);
             return p;
         });
+        if (box._dockPinButton) {
+            // One small config read per menu open.
+            const show = dockConfigured();
+            box._dockPinButton.set_visible(show);
+            if (show) {
+                box._dockPinned = isPinned(pinsPath(), box._dockPin);
+                box._dockPinButton.set_label(box._dockPinned ? 'Unpin from dock' : 'Pin to dock');
+                box._dockPinButton.get_first_child()?.set_halign?.(Gtk.Align.START);
+            }
+        }
         pop.set_pointing_to(new Gdk.Rectangle({ x, y, width: 1, height: 1 }));
         pop.popup();
     });
@@ -266,6 +343,66 @@ const STACK_ICONS = {
     Videos: 'video-x-generic', Music: 'audio-x-generic', Archives: 'package-x-generic',
     Apps: 'application-x-executable', Other: 'text-x-generic',
 };
+
+// How tall a Stack popover may be. The compositor keeps desktop popovers out
+// of the bars' exclusive zones (and 12 px off them when that fits), and flips
+// a popover above its tile only when the whole popover fits there. So before
+// each popup the grid is cut to fit the side of the tile with more room. The
+// Core does not tell clients the work area, so the room is the screen height
+// less STACK_EDGE_RESERVE on each edge: a bar or dock of up to 64 px plus the
+// 12 px gap. A reserve larger than the real bar only costs part of a row; a
+// smaller one would let the popover overflow and shrink below the tile.
+const STACK_EDGE_RESERVE = 64 + 12;
+const STACK_MAX_CONTENT = 420; // the grid's height when the screen has room
+const STACK_MIN_ROWS = 2; // never shorter than this many rows of tiles
+// The popover around the grid: 2 x 10 px padding, 2 x 1 px border and the
+// arrow make 34 px in GTK 4.24, plus a little slack. A constant, because an
+// unrealized popover measures 0 before its first popup.
+const STACK_CHROME = 40;
+
+// Natural height of a widget at its natural width, or `fallback`.
+function naturalHeight(widget, fallback) {
+    try {
+        const [, nat] = widget.measure(Gtk.Orientation.VERTICAL, -1);
+        return nat > 0 ? nat : fallback;
+    } catch (e) {
+        return fallback;
+    }
+}
+
+// The most the grid may take for a tile at `top`..`bottom` (logical px,
+// output-local) on a `screenH` tall output. A smaller grid than this keeps its
+// own height: the scrolled window only caps it.
+function stackContentHeight({ top, bottom, screenH, chrome, rowH, rowSpacing }) {
+    const above = top - STACK_EDGE_RESERVE;
+    const below = screenH - bottom - STACK_EDGE_RESERVE;
+    const room = Math.max(above, below) - chrome;
+    const min = STACK_MIN_ROWS * rowH + (STACK_MIN_ROWS - 1) * rowSpacing;
+    return Math.round(Math.max(min, Math.min(STACK_MAX_CONTENT, room)));
+}
+
+// Size the Stack popover's grid so the whole popover fits above or below its
+// tile, whichever has more room, and GTK's own flip puts it there.
+function fitStackPopover(anchor, pop) {
+    const root = anchor.get_root();
+    const scroll = pop._stackScroll;
+    const flow = pop._stackFlow;
+    if (!root || !scroll || !flow) return;
+    const [ok, bounds] = anchor.compute_bounds(root);
+    if (!ok) return;
+    const first = flow.get_child_at_index(0);
+    const rowH = first ? naturalHeight(first, 96) : 96;
+    const h = stackContentHeight({
+        top: bounds.get_y(),
+        bottom: bounds.get_y() + bounds.get_height(),
+        screenH: root.get_height(),
+        chrome: STACK_CHROME,
+        rowH,
+        rowSpacing: flow.get_row_spacing(),
+    });
+    scroll.set_max_content_height(h);
+}
+
 function makeStackTile(kind, entries, tileOpts) {
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 4, width_request: 88 });
     box.add_css_class('desktop-icon');
@@ -317,14 +454,17 @@ function makeStackTile(kind, entries, tileOpts) {
             for (const e of entries) flow.append(makeTile(e, tileOpts));
             const scroll = new Gtk.ScrolledWindow({
                 hscrollbar_policy: Gtk.PolicyType.NEVER,
-                max_content_height: 420,
+                max_content_height: STACK_MAX_CONTENT,
                 propagate_natural_height: true,
                 propagate_natural_width: true,
             });
             scroll.set_child(flow);
             p.set_child(scroll);
+            p._stackScroll = scroll;
+            p._stackFlow = flow;
             return p;
         });
+        fitStackPopover(box, pop);
         pop.popup();
     });
     box.add_controller(click);

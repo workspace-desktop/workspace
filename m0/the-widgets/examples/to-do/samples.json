@@ -1,0 +1,9 @@
+{
+  "state": {
+    "items": [
+      { "id": "a", "text": "Water the plants", "done": true },
+      { "id": "b", "text": "Book the train to Aarhus", "done": false },
+      { "id": "c", "text": "Call the bike shop", "done": false }
+    ]
+  }
+}

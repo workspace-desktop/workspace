@@ -1,0 +1,14 @@
+{
+  "name": "Any number",
+  "description": "One number from a JSON address, with a chart of how it changed.",
+  "icon": "view-continuous-symbolic",
+  "size": { "default": [3, 2], "min": [2, 2], "max": [6, 4] },
+  "refreshMinutes": 15,
+  "settings": [
+    { "key": "title", "type": "text", "label": "Title", "default": "My number" },
+    { "key": "address", "type": "url", "label": "Address", "help": "An https address that answers with JSON." },
+    { "key": "path", "type": "text", "label": "Where the number is", "help": "For example: data.items.0.price" },
+    { "key": "unit", "type": "text", "label": "Unit", "help": "For example: kr, % or visitors" }
+  ],
+  "permissions": { "web": [{ "setting": "address" }] }
+}

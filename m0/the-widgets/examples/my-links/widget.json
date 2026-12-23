@@ -1,0 +1,10 @@
+{
+  "name": "My links",
+  "description": "Your websites and apps, one click away.",
+  "icon": "user-bookmarks-symbolic",
+  "size": { "default": [3, 2], "min": [2, 1], "max": [8, 6] },
+  "settings": [
+    { "key": "links", "type": "links", "label": "Links", "help": "A website or an app, with the name to show." }
+  ],
+  "permissions": { "open": { "web": "any", "apps": "any" } }
+}

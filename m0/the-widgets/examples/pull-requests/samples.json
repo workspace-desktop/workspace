@@ -1,0 +1,9 @@
+{
+  "commands": {
+    "merged": [
+      { "closedAt": "{today}T09:12:00Z", "title": "Keep the dock on the screen it started on", "url": "https://github.com/example/desk/pull/41", "repository": { "name": "desk" } },
+      { "closedAt": "{today}T07:40:00Z", "title": "Show the battery in the bar", "url": "https://github.com/example/desk/pull/40", "repository": { "name": "desk" } },
+      { "closedAt": "{today-1}T16:02:00Z", "title": "Add a dark picture to the guide", "url": "https://github.com/example/site/pull/12", "repository": { "name": "site" } }
+    ]
+  }
+}
