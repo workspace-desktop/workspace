@@ -61,6 +61,7 @@ for script in cursor-env.sh snapshot.sh run-gjs.sh crash-marker.sh recover-compo
     put 755 "$M0/session/lib/$script" "$LIB/$script"
 done
 put 755 "$M0/session/workspace-restore.sh" "$LIB/workspace-restore"
+put 755 "$ROOT/packaging/resolver-off.sh" "$LIB/resolver-off"
 [ -f "$M0/BUILD-INFO" ] && put 644 "$M0/BUILD-INFO" "$LIB/BUILD-INFO"
 
 mkdir -p "$DEST/usr/bin"

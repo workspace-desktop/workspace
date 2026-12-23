@@ -626,6 +626,7 @@ jobs:
 
       - name: Session script tests
         run: |
+          $AS_RUNNER bash packaging/tests/resolver-off.test.sh
           $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
           $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh

@@ -21,8 +21,10 @@ optdepends=(
     'gst-plugin-va: screen recording on the graphics card'
     'gst-plugins-bad: screen recording'
     'gst-plugins-good: screen recording and sounds in the welcome tour'
+    'libarchive: installing extensions from Settings'
     'networkmanager: network settings'
     'pipewire-audio: alert and device sounds'
+    'pipewire-pulse: volume in the bar'
     'python: emptying old trash, account pictures and GitHub runners in Settings'
     'ttf-font: text in apps and the shell'
     'wireplumber: sound'
@@ -36,7 +38,9 @@ backup=(etc/pam.d/the-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
 options=(!debug)
 install=workspace-desktop.install
 source=("$url/releases/download/v$pkgver/workspace-v$pkgver-$CARCH.tar.zst")
-sha256sums=(SKIP)
+# Zeros match no file, so makepkg refuses until `updpkgsums` has put in the sum of
+# a published release.
+sha256sums=(0000000000000000000000000000000000000000000000000000000000000000)
 
 package() {
     cd "workspace-v$pkgver"

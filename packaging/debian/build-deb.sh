@@ -33,11 +33,17 @@ Priority: optional
 Homepage: https://github.com/SilasVogt/Workspace
 Installed-Size: $(du -ks "$PKG" | cut -f1)
 Depends: $LIBS, curl, dbus-user-session, gir1.2-gtk-4.0, gir1.2-gtk4layershell-1.0, gir1.2-polkit-1.0, gir1.2-rsvg-2.0, gir1.2-secret-1, gir1.2-soup-3.0, gjs, libegl1, libgles2, libgtk4-layer-shell0, libpam-systemd, librsvg2-common, procps, systemd, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-utils, xkb-data
-Recommends: adwaita-icon-theme, bluez, bubblewrap, fonts-inter, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pulseaudio, gstreamer1.0-tools, network-manager, openssl, pipewire, pipewire-bin, pkexec, python3, wireplumber, xdg-desktop-portal-wlr, xwayland
+Recommends: adwaita-icon-theme, bluez, bubblewrap, fonts-inter, gir1.2-gstreamer-1.0, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pulseaudio, gstreamer1.0-tools, libarchive-tools | unzip, network-manager, openssl, pipewire, pipewire-bin, pipewire-pulse, pkexec, pulseaudio-utils, python3, wireplumber, xdg-desktop-portal-wlr, xwayland
 Suggests: ddcutil, xwayland-satellite
 Description: Wayland desktop with a Rust compositor and a GTK shell
  Workspace manages windows, workspaces, screens and input in a compositor built on
  Smithay. Separate GTK programs draw the bar, dock, launcher, settings and wallpaper.
 CONTROL
 (cd "$PKG" && find etc -type f -printf '/%p\n') > "$PKG/DEBIAN/conffiles"
+cat > "$PKG/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+# A failure keeps the package.
+[ "$1" != remove ] || /usr/lib/workspace/resolver-off
+PRERM
+chmod 755 "$PKG/DEBIAN/prerm"
 dpkg-deb --root-owner-group -Zzstd --build "$PKG" "$OUT/workspace-desktop_${VERSION}_$ARCH.deb"

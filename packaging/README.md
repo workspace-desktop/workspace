@@ -31,6 +31,12 @@ the package instead, remove the home install as described in
 `~/.config/systemd/user/workspace-*.service.d` away too. They also apply to the units
 of the package and would send it to the removed files.
 
+## Removal
+
+`resolver-off.sh` runs before a package is removed. If the DNS resolver of Workspace
+is on, it takes the resolver out of the network profiles and then turns it off. With
+an RPM or a .deb, the package stays if that fails. pacman removes it anyway.
+
 ## Build
 
 Build the six crates in release mode, with Rust 1.89 or newer:
@@ -60,8 +66,9 @@ packaging/source.sh 0.1.0 "$(rpm --eval %_sourcedir)"
 rpmbuild -bb packaging/fedora/workspace-desktop.spec
 ```
 
-`rpmbuild --with prebuilt` takes the programs from the archive instead of building
-them.
+`rpmbuild --with prebuilt` builds nothing and takes the programs from the archive. The
+one from `source.sh` has none, so use the archive of a release for this. Save
+`workspace-v0.1.0-x86_64.tar.zst` as `workspace-v0.1.0.tar.zst` in the same folder.
 
 openSUSE Leap has no `gtk4-layer-shell`. The source package from Tumbleweed builds
 there without changes, and has to be in the same repository.
@@ -71,6 +78,9 @@ Arch:
 ```sh
 cd packaging/arch/git && makepkg -si
 ```
+
+`arch/PKGBUILD` takes the archive of a release. Set `pkgver` to that release and run
+`updpkgsums`, which puts the checksum in. Until then `makepkg` refuses the download.
 
 A package runs only on systems whose C library is at least as new as the one it was
 built with. Build on the oldest system you want to support.

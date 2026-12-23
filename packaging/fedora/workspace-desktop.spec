@@ -25,6 +25,10 @@ BuildRequires:  pkgconfig(wayland-server) pkgconfig(xkbcommon)
 Requires:       bash coreutils curl findutils gawk grep sed systemd util-linux
 Requires:       gjs xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils xkeyboard-config
 Recommends:     NetworkManager bluez bubblewrap openssl pipewire wireplumber
+# The volume in the bar.
+Recommends:     pipewire-pulseaudio pulseaudio-utils
+# Settings unpacks extensions with it.
+Recommends:     bsdtar
 Recommends:     xdg-desktop-portal-wlr xwayland-satellite
 # For the root steps in Settings: the resolver and a full /tmp.
 Recommends:     /usr/bin/pkexec
@@ -75,6 +79,10 @@ find %{buildroot}%{_prefix}/lib/workspace -maxdepth 1 -type f -exec sh -c \
 %else
 packaging/stage.sh %{buildroot} --pam fedora
 %endif
+
+%preun
+# 0 = removed, not updated. A failure keeps the package.
+[ "$1" -gt 0 ] || %{_prefix}/lib/workspace/resolver-off
 
 %files
 %{_bindir}/workspace-*
