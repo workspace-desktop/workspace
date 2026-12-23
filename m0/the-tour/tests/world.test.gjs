@@ -30,6 +30,9 @@ async function run() {
     let calls = [];
     world.activate = async (ws) => { calls.push(['activate', ws]); };
     world.setLayout = async (ws, mode) => { calls.push([ws, mode]); };
+    let room = true;
+    const noted = [];
+    world.noteLayout = (ws, mode) => { noted.push([ws, mode, calls.length]); return room; };
     const show = async (active, windows) => {
         calls = [];
         world.state = { ...world.state, active, windows: windows.map(([workspace, sample]) => ({ workspace, sample })) };
@@ -42,6 +45,10 @@ async function run() {
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
+    check(JSON.stringify(noted) === '[[1,"tiled",0],[1,"tiled",0],[1,"tiled",0]]', 'the note comes before the layout');
+    room = refused = false;
+    try { await show(1, [[1, true]]); } catch { refused = true; }
+    check(refused && !calls.length, 'no note, no layout');
 
     // A letter that arrives after its room closed, also behind the next room's letter.
     const replies = [];

@@ -9,7 +9,7 @@ import test from 'node:test';
 import { ROOM, ROOMS, SHOTS, agentLine } from '../copy.js';
 import { Runner, lesson } from '../lessons.js';
 import { contrast, palette } from '../palette.js';
-import { barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
+import { aimed, barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
 
 const KEYS = {
     overview: 'Tap Super', appGrid: 'Double-tap Super', launcher: 'Super + Space', switch: 'Alt + Tab', fullScreen: 'Super + Ctrl + F',
@@ -112,6 +112,15 @@ test('the practice workspace gets its layout back', () => {
     // The person chose another layout during the lesson, or after a crash.
     assert.equal(layoutOwed(p, ['chill', 'rows'], mine, true), true);
     assert.equal(layoutOwed(p, ['chill', 'rows'], mine, false), false);
+    // "Show me" changes it later, and the tour dies before it hears that it happened.
+    const plain = place({ ws: 1, was: 'chill', now: 'chill' });
+    const next = place(aimed(plain, 1, ['tiled', 'chill'], 'tiled'));
+    assert.equal(layoutOwed(plain, ['tiled', 'tiled'], mine, false), false, 'without a note it looks like a choice');
+    assert.equal(layoutOwed(next, ['tiled', 'tiled'], mine, false), true, 'with the note it goes back');
+    assert.equal(layoutOwed(next, ['tiled', 'chill'], mine, false), false, 'the change did not happen');
+    // The practice windows moved up a number, and the note goes with them.
+    assert.deepEqual(aimed({ ws: 2, was: 'chill', now: 'tiled', next: 'floating' }, 1, ['floating', 'tiled'], 'floating'),
+        { ws: 1, was: 'chill', now: 'tiled', next: 'floating' });
 });
 
 test('a lesson looks at its own windows', () => {

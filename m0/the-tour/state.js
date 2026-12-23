@@ -46,6 +46,9 @@ export function layoutOwed(place, layouts, windows, live) {
     return now !== undefined && owed(place, now, live) && (!there.length || there.some((w) => w.sample));
 }
 
+/** The note before the tour itself gives workspace `ws` the layout `next`. The practice windows may have a new number. */
+export const aimed = (place, ws, layouts, next) => ({ ws, was: place.was, now: layouts[ws] ?? place.now, next });
+
 /**
  * The notes for a lesson that changes `keys`, whose values now are value(key). What an
  * earlier lesson could not put back stays noted, with the value from before that one.

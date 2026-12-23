@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
+import { aimed, barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -77,6 +77,8 @@ class Tour {
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), this.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10);
         this.world = new World((s) => this.changed(s), (f) => this.flag(f));
         this.world.note = (k, v) => this.intend(k, v);
+        this.world.noteLayout = (ws, mode) => this.state.place !== null
+            && this.save({ place: aimed(this.state.place, ws, this.world.state.layouts, mode) });
         this.samples = new Samples(app, this.ui, () => this.card?.grab());
         this.samples.onClosed = (name) => this.reopen(name);
         this.music = new Music({ muted: this.state.muted, onFail: () => this.page?.silent?.() });
@@ -578,7 +580,7 @@ class Tour {
         room.placed = typeof mode === 'string';
         const kept = this.save({ place: room.placed ? { ws: free, was: mode, now: mode, ...(other ? { next: 'floating' } : {}) } : null });
         // As with the settings: no note, no change.
-        if (other && kept) await world.setLayout(free, 'floating');
+        if (other && room.placed && kept) await world.setLayout(free, 'floating');
         await world.noteLaunch(this.connector);
         if (this.room !== room) return false;
         this.samples.show(room.def.samples);
@@ -891,8 +893,11 @@ class Tour {
         if (layoutOwed(place, now.layouts, now.windows, desk !== null)) {
             await this.world.setLayout(place.ws, place.was);
             // The Core answers before it has done it, and a lesson that starts now reads the layout.
-            for (let i = 0; i < 20 && (await this.world.workspaces())?.layouts[place.ws] !== place.was; i++)
+            for (let i = 0; i < 20; i++) {
+                const then = await this.world.workspaces();
+                if (!then || then.layouts[place.ws] === place.was) break;
                 await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
+            }
         }
         this.save({ place: null });
     }
