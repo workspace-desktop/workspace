@@ -80,6 +80,7 @@ if (ARGV[0] !== '--child') {
     let reads = true;
     let left = null;
     let next = 1;
+    let slow = [];
     let freed;
     const calls = [];
     const errors = [];
@@ -89,7 +90,7 @@ if (ARGV[0] !== '--child') {
         ...(s.drive ? { drive: { free: 1, total: 2, areas: areas.map(a => ({ ...a, enabled: !a.own && s.drive[a.name] === a.key, new: !a.own && !(a.name in s.drive) })) } } : {}) };
     const mock = async (op, value) => {
         calls.push(op === 'status' ? op : [op, copy(value)]);
-        await wait(1);
+        await wait((op === 'status' && slow.shift()) || 1);
         if (fail) throw new Error(fail);
         if (op === 'status') return copy({ broken, spaces: spaces.map(describe), freed,
             presets: { temporary: preset('agent-tmp'), builds: preset('builds', 'On your separate drive.') } });
@@ -281,7 +282,13 @@ if (ARGV[0] !== '--child') {
     await wait(500);
     line('Delete everything after a time').active = true;
     line('Delete everything after')._dropdown.selected = 3;
+    // The page is left and opened again before the new list is there. The choices
+    // from the form still follow.
+    slow = [80, 160];
     await press(button('Create'), 'create throwaway');
+    widget.unmap();
+    widget.map();
+    for (let i = 0; i < 100 && !button('Done'); i++) await wait(20);
     const rules = named('save').at(-1)[1];
     check(rules.confirmed && rules.previous.level === 'marked' && !rules.previous.enabled && rules.next.level === 'untouched' && rules.next.enabled
         && rules.next.untouched === 1440 && named('add').at(-1)[1].place.how === 'create', 'the safe start first, then the choice');

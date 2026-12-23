@@ -974,16 +974,24 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         return failed ? null : result;
     }
 
-    let loads = 0;
-    async function load(first = true) {
-        // Only the newest answer counts. An older one can arrive after a save.
-        const mine = ++loads;
+    // Only the newest answer counts. An older one can arrive after a save, and who
+    // waits for that one waits for the newest instead.
+    let newest = null;
+    function load(first = true) {
+        const mine = {};
+        newest = mine;
+        mine.done = readStatus(first, mine);
+        return mine.done;
+    }
+    async function readStatus(first, mine) {
         try {
             const data = await request('status');
-            if (cancel.is_cancelled() || mine !== loads) return;
+            if (cancel.is_cancelled()) return;
+            if (mine !== newest) return await newest.done;
             state = { broken: !!data.broken, spaces: data.spaces ?? [], presets: data.presets ?? {}, freed: data.freed };
         } catch (e) {
-            if (cancel.is_cancelled() || mine !== loads) return;
+            if (cancel.is_cancelled()) return;
+            if (mine !== newest) return await newest.done;
             if (!first) {
                 // Show what is saved, not what the user last clicked.
                 view.sync?.();
