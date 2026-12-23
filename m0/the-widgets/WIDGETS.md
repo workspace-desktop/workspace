@@ -341,7 +341,8 @@ Its samples.json:
 export default function (ctx) {
     const { name, value } = ctx.event;
     let items = ctx.state.items ?? [];
-    if (name === 'add') items = [...items, value];
+    // A list has at most 100 entries and a label at most 300 characters.
+    if (name === 'add') items = [...items, value.slice(0, 300)].slice(0, 100);
     if (name.startsWith('got.')) items = items.filter((_item, i) => `got.${i}` !== name);
     ctx.state.items = items;
     return {

@@ -196,6 +196,8 @@ runMain(async () => {
     is('nor over a redirect', got !== 'loaded' && seen.length === 1, { got, seen });
     got = await load('http://lan.test/svg?1', false);
     is('an allowed widget does', got === 'loaded' && seen.length === 1, got);
+    got = await load('http://lan.test/svg?1', true);
+    is('and a test run does not take that one from the cache', /loads no picture from lan.test/.test(got), got);
     is('an unlisted picture is refused', await loadPicture(w, {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('a widget with a key loads no picture from another host', await loadPicture(findWidget('keyed'), {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('the question says where the key may go', permissionSentences(findWidget('keyed').manifest).some((t) => t === 'It can reach no other address than public.test, and public.test receives what it sends.')

@@ -128,7 +128,9 @@ function setAside(path) {
         const info = file.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
         if (info.get_file_type() === Gio.FileType.REGULAR && info.get_size() <= MAX_FILE_BYTES) {
             const [, bytes] = GLib.file_get_contents(path);
-            if (bytes.length === 0 || JSON.parse(new TextDecoder().decode(bytes)).length === 0) return true;
+            if (bytes.length === 0) return true;
+            const list = JSON.parse(new TextDecoder().decode(bytes));
+            if (Array.isArray(list) && list.length === 0) return true;
         }
     } catch (e) {
         if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) return true;

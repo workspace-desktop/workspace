@@ -267,5 +267,19 @@ is('tag characters go', oneLine('tag\u{e0041}\u{e0042}!') === 'tag  !', oneLine(
     is('and reads back the same', JSON.parse(json).e === raw.e);
 }
 
+// The to-do example keeps working however much the user puts in.
+{
+    const { default: todo } = await import('../examples/to-do/widget.js');
+    const state = {};
+    let bad = null;
+    for (let i = 0; i < 120; i++) {
+        const { problems } = checkTree(todo({ state, event: { name: 'add', value: 'x'.repeat(2000) } }));
+        if (problems.length > 0) bad ??= [i, problems[0]];
+    }
+    is('120 long tasks never break the to-do list', bad === null && state.items.length === 100, bad);
+    todo({ state, event: { name: `item.${state.items[0].id}`, value: true } });
+    is('and there is room again after clearing', JSON.stringify(todo({ state, event: { name: 'clear' } })).includes('"input"'));
+}
+
 console.log(`parts: ${passed} passed, ${failed} failed`);
 if (failed) throw new Error('some checks failed');

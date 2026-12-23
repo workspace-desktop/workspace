@@ -30,16 +30,16 @@ function tidy(dir) {
 }
 
 async function fromWeb(widget, settings, url, test) {
+    const web = webProcess(widget, settings, test);
+    const { entry, url: at, error } = checkRequest(url, 'GET', web.web, false);
+    if (error) throw new Error(error);
+    // The same rule as for ctx.fetch in lib/run.js: the user has not said yes yet.
+    if (test && (entry.local || Object.keys(widget.manifest.permissions.keys).length > 0)) throw new Error(`A test run loads no picture from ${at.host}`);
     const dir = GLib.build_filenamev([CACHE_DIR, widget.id]);
     const path = GLib.build_filenamev([dir, GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, url, -1)]);
     if (age(path) < KEEP_HOURS) return path;
     GLib.mkdir_with_parents(dir, 0o700);
-    const web = webProcess(widget, settings, test);
     try {
-        const { entry, url: at, error } = checkRequest(url, 'GET', web.web, false);
-        if (error) throw new Error(error);
-        // The same rule as for ctx.fetch in lib/run.js: the user has not said yes yet.
-        if (test && (entry.local || Object.keys(widget.manifest.permissions.keys).length > 0)) throw new Error(`A test run loads no picture from ${at.host}`);
         await web.request({ url, method: 'GET', file: path });
         tidy(dir);
     } catch (e) {

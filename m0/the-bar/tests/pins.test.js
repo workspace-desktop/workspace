@@ -116,6 +116,9 @@ check('a file that is no pin list is kept when a pin is added', () => {
     eq(addPins(odd, [pin]), 1);
     eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old`)[1]), '[{"kind":"app","app":"krita"},');
     eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old-2`)[1]), '[{"kind":"later"}]');
+    GLib.file_set_contents(odd, '{"length":0}');
+    eq(addPins(odd, [pin]), 1);
+    eq(GLib.file_test(`${odd}.old-3`, GLib.FileTest.EXISTS), true);
     // An empty file and an empty list hold nothing to keep.
     for (const [name, text] of [['empty', ''], ['none', '[]']]) {
         const path = `${root}/state/${name}.json`;
