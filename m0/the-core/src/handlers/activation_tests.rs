@@ -253,6 +253,23 @@ impl Desk {
         state.recent_inputs.end_event();
     }
 
+    /// A mouse button, as the input devices send it.
+    fn button(&mut self, pressed: bool) {
+        use crate::gamepad::backend::{Button, PadBackend, PadDevice, PadEvent};
+        self.data.state.process_input_event::<PadBackend>(
+            smithay::backend::input::InputEvent::PointerButton {
+                event: PadEvent {
+                    device: PadDevice("mouse".into()),
+                    usec: 0,
+                    what: Button {
+                        code: 0x110,
+                        pressed,
+                    },
+                },
+            },
+        );
+    }
+
     fn token(&mut self, p: &mut Peer) -> String {
         let q = p.queue.handle();
         let token = p
@@ -465,4 +482,25 @@ fn a_window_waits_until_the_launcher_or_the_overview_has_closed() {
     desk.data.state.set_overview(false, true);
     desk.pump(&mut editor);
     assert_eq!(desk.front(), Some(log_id));
+
+    // The user chose another workspace in the overview meanwhile.
+    let (_other, other_id) = desk.window(&mut launcher);
+    desk.click(other_id);
+    desk.data.state.set_overview(true, true);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert!(desk.data.state.pending_forward.is_some());
+    let next = desk.data.state.active_workspace as u32 + 1;
+    desk.data.state.activate_workspace(next);
+    desk.data.state.set_overview(false, true);
+    desk.pump(&mut editor);
+    assert_eq!(desk.data.state.active_workspace as u32, next);
+    assert_ne!(desk.front(), Some(log_id));
+
+    // A request that waits ends with the next press, not with a release.
+    desk.data.state.pending_forward = Some((log_id, Instant::now()));
+    desk.button(false);
+    assert!(desk.data.state.pending_forward.is_some());
+    desk.button(true);
+    assert!(desk.data.state.pending_forward.is_none());
 }

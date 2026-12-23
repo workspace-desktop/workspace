@@ -506,7 +506,8 @@ pub struct TheCore {
     /// (`focus_window_by_id`) clears it — the user's choice wins.
     pub pending_map_focus: Option<Window>,
     /// The id of a window an app asked to bring forward while the overview or the
-    /// launcher was open, and when. See [`TheCore::bring_forward`].
+    /// launcher was open, and when. The next press or a workspace switch drops it.
+    /// See [`TheCore::bring_forward`].
     pub pending_forward: Option<(u32, std::time::Instant)>,
 
     /// A modal role requested for a namespace whose layer surface hasn't mapped yet.

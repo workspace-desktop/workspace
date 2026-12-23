@@ -238,6 +238,7 @@ impl TheCore {
         if target == self.active_workspace {
             return;
         }
+        self.pending_forward = None;
         crate::usage::count("workspaces");
         self.cancel_switcher();
         self.dismiss_magic();

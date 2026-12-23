@@ -431,6 +431,9 @@ impl TheCore {
         };
         if let Some(pressed) = press {
             self.recent_inputs.begin_event(pressed);
+            if pressed {
+                self.pending_forward = None;
+            }
         }
         self.dispatch_input_event(event);
         if press.is_some() {

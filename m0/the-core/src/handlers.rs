@@ -1373,8 +1373,9 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         if !self.placeholder_claimed(token.as_str(), surface.clone()) {
             if let Some(id) = self.window_asked_for(&token_data, &surface) {
                 // Outside this dispatch: it may switch the workspace.
-                self.loop_handle
-                    .insert_idle(move |data| data.state.bring_forward(id));
+                self.loop_handle.insert_idle(move |data| {
+                    data.state.bring_forward(id, std::time::Instant::now())
+                });
             }
             return;
         }

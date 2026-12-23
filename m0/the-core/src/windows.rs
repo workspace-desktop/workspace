@@ -1032,12 +1032,12 @@ impl TheCore {
     /// Focus window `id` because an app asked for it, not the user themselves. The
     /// launcher and the overview keep the keyboard; the window comes when they close,
     /// if that is soon: they often start an app that already runs, and close.
-    pub(crate) fn bring_forward(&mut self, id: u32) {
+    pub(crate) fn bring_forward(&mut self, id: u32, asked: std::time::Instant) {
         if self.locked() || self.modal.as_ref().is_some_and(|s| s.alive()) {
             return;
         }
         if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
-            self.pending_forward = Some((id, std::time::Instant::now()));
+            self.pending_forward = Some((id, asked));
             self.pending_map_focus = None;
             return;
         }
@@ -1046,14 +1046,18 @@ impl TheCore {
 
     /// The overview or the launcher closed: the window that waited for it comes now.
     pub(crate) fn bring_waiting_forward(&mut self) {
-        let Some((id, at)) = self.pending_forward.take() else {
+        if self.pending_forward.is_none() {
             return;
-        };
-        if at.elapsed() <= crate::inputserial::CLICK_ANSWER {
-            // Outside the close, which still sets the focus itself.
-            self.loop_handle
-                .insert_idle(move |data| data.state.bring_forward(id));
         }
+        // Outside the close, which still sets the focus itself.
+        self.loop_handle.insert_idle(|data| {
+            let state = &mut data.state;
+            if let Some((id, asked)) = state.pending_forward.take() {
+                if asked.elapsed() <= crate::inputserial::CLICK_ANSWER {
+                    state.bring_forward(id, asked);
+                }
+            }
+        });
     }
 
     /// Raise + activate + keyboard-focus a freshly MAPPED window (GNOME's
