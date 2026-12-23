@@ -13,6 +13,8 @@
 #   ./dev-supervisor.sh                                    # nested (default w/ host session)
 #   THESHELL_BACKEND=tty ./dev-supervisor.sh               # DRM login session
 #   THESHELL_WAYLAND_DISPLAY=name ./dev-supervisor.sh      # override the socket name
+#   THESHELL_VOICE_ALLOW_NESTED=1 ./dev-supervisor.sh     # allow voice on a trusted test host
+# The host can synthesize the shortcut and consent. Leave this unset for normal use.
 # Backend defaults to winit when a host display is present, tty otherwise.
 
 set -u
@@ -81,6 +83,11 @@ bar_hung() {
 # pre-built binary instead of failing.
 if command -v cargo >/dev/null 2>&1; then
     ( cd "$HERE/the-core" && cargo build --release --locked ) || { echo "[supervisor] build failed"; exit 1; }
+    ( cd "$HERE/the-storage" && cargo build --release --locked ) || exit 1
+    ( cd "$HERE/the-usage" && cargo build --release --locked ) || exit 1
+    if [ -f "$HERE/the-voice/Cargo.toml" ]; then
+        ( cd "$HERE/the-voice" && cargo build --release --locked ) || exit 1
+    fi
 else
     echo "[supervisor] cargo not in PATH; using the pre-built binary"
 fi
@@ -110,6 +117,23 @@ fi
 }
 [ -x "$CORE_BIN" ] || { echo "[supervisor] missing/!executable: $CORE_BIN"; exit 1; }
 
+_storage_target="${CARGO_TARGET_DIR:-$HERE/the-storage/target}"
+case "$_storage_target" in /*) ;; *) _storage_target="$HERE/the-storage/$_storage_target" ;; esac
+export THESHELL_STORAGE_BIN="$_storage_target/release/workspace-storage"
+_usage_target="${CARGO_TARGET_DIR:-$HERE/the-usage/target}"
+case "$_usage_target" in /*) ;; *) _usage_target="$HERE/the-usage/$_usage_target" ;; esac
+export THESHELL_USAGE_BIN="$_usage_target/release/workspace-usage"
+
+if [ -z "${THESHELL_VOICE_BIN:-}" ]; then
+    _voice_target="${CARGO_TARGET_DIR:-$HERE/the-voice/target}"
+    case "$_voice_target" in /*) ;; *) _voice_target="$HERE/the-voice/$_voice_target" ;; esac
+    # An empty override prevents fallback to a stale binary beside the Core.
+    export THESHELL_VOICE_BIN=
+    if [ -f "$HERE/the-voice/Cargo.toml" ]; then
+        export THESHELL_VOICE_BIN="$_voice_target/release/the-voice"
+    fi
+fi
+
 # Capture the HOST display BEFORE overriding WAYLAND_DISPLAY: the-core --winit nests in
 # the host compositor, so it needs the HOST's display (e.g. wayland-0). The export below
 # points the bar/launcher at the-core's OWN socket — handing that to winit would make
@@ -127,6 +151,9 @@ if [ -z "$BACKEND" ]; then
     fi
 fi
 echo "[supervisor] backend: $BACKEND"
+
+# shellcheck source=session/lib/cursor-env.sh
+. "$HERE/session/lib/cursor-env.sh"
 
 # On a real TTY session, log to a FILE, not stdout: under GDM stdout is a pipe to the
 # session worker, and if that pipe ever fills/stops being read, any log write — e.g.
@@ -220,7 +247,10 @@ export RUST_BACKTRACE=1
 
 # GTK4 client requirements when running nested under the Core:
 #  - GSK_RENDERER=gl: GTK4's default Vulkan renderer crashes nested with
-#    VK_ERROR_SURFACE_LOST_KHR; the GL (or cairo) renderer works.
+#    VK_ERROR_SURFACE_LOST_KHR; the GL (or cairo) renderer works. Every client
+#    inherits it, so components whose real-session starter defaults to Cairo
+#    (the launcher, the wallpaper, the toasts) run with GL here. Export
+#    GSK_RENDERER=cairo before starting the supervisor to try Cairo nested.
 #  - LD_PRELOAD of libgtk4-layer-shell: it must load before libwayland-client, else its
 #    GDK hook isn't installed and LayerShell.is_supported() is false (bar exits FATAL).
 export GSK_RENDERER="${GSK_RENDERER:-gl}"
@@ -245,9 +275,16 @@ if [ -z "${THESHELL_CONFIG:-}" ]; then
     CFG_DIR="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/theshell"
     CFG="$CFG_DIR/config.json"
     if [ ! -e "$CFG" ] && [ -e "$HERE/config/config.default.json" ]; then
-        mkdir -p "$CFG_DIR" 2>/dev/null && cp "$HERE/config/config.default.json" "$CFG" 2>/dev/null \
-            && echo "[supervisor] seeded $CFG from the default config" \
-            || echo "[supervisor] WARNING: could not seed $CFG (the bar will use its built-in default)"
+        if mkdir -p "$CFG_DIR" 2>/dev/null && cp "$HERE/config/config.default.json" "$CFG" 2>/dev/null; then
+            echo "[supervisor] seeded $CFG from the default config"
+            # A new config gets the default theme too, unless a theme is already there.
+            if [ -z "${THESHELL_THEME:-}" ] && [ ! -e "$CFG_DIR/theme.css" ] \
+                && cp "$HERE/config/themes/workspace.css" "$CFG_DIR/theme.css" 2>/dev/null; then
+                echo "[supervisor] seeded $CFG_DIR/theme.css with the Workspace theme"
+            fi
+        else
+            echo "[supervisor] WARNING: could not seed $CFG (the bar will use its built-in default)"
+        fi
     fi
     [ -e "$CFG" ] && export THESHELL_CONFIG="$CFG"
 fi
@@ -301,6 +338,7 @@ cleanup() {
     reap "$BAR_PID" TERM
     reap "$WALL_PID" TERM
     reap "$NOTIF_PID" TERM
+    reap "$WIDGETS_PID" TERM
     # Autostart apps too: each is its own setsid group — tray agents and
     # daemons would otherwise outlive the session (they don't die with the
     # Wayland socket).
@@ -313,6 +351,7 @@ cleanup() {
     reap "$BAR_PID" KILL
     reap "$WALL_PID" KILL
     reap "$NOTIF_PID" KILL
+    reap "$WIDGETS_PID" KILL
     for ap in $AUTOSTART_PIDS; do reap "$ap" KILL; done
     if [ -n "$APP_PIDS_FILE" ]; then
         dev_app_pids_kill
@@ -364,6 +403,9 @@ propagate_session_env() {
     [ "$BACKEND" = tty ] || return 0
     [ "$ENV_PROPAGATED" = 0 ] || return 0
     local vars="WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM"
+    [ -n "${XCURSOR_THEME:-}" ] && vars="$vars XCURSOR_THEME"
+    [ -n "${XCURSOR_SIZE:-}" ] && vars="$vars XCURSOR_SIZE"
+    [ -n "${XCURSOR_PATH:-}" ] && vars="$vars XCURSOR_PATH"
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         # --systemd also imports into the systemd user manager; fall back to plain
         # D-Bus-only on non-systemd systems, and never fail the session over this.
@@ -392,31 +434,20 @@ CORE_RESTART_AT=0
 # on the group-kill teardown. (Detaching from the controlling terminal is fine: the
 # windows live in the Core's Wayland session, not the terminal; Ctrl-C still reaches the
 # supervisor, which orchestrates the teardown.)
-# Login sound (GNOME's desktop-login), fire-and-forget: only on the real TTY
-# session, only if the file exists, and `"loginSound": false` in config.json
-# opts out. Failure is silent — audio must never gate the session.
-if [ "$BACKEND" = tty ]; then
-    _cfg="${THESHELL_CONFIG:-$HOME/.config/theshell/config.json}"
-    if ! grep -q '"loginSound"[[:space:]]*:[[:space:]]*false' "$_cfg" 2>/dev/null; then
-        for _snd in /usr/share/sounds/freedesktop/stereo/service-login.oga \
-                    /usr/share/sounds/gnome/default/alerts/click.ogg; do
-        if [ -f "$_snd" ]; then
-            ( sleep 3; paplay "$_snd" ) >/dev/null 2>&1 &
-            break
-        fi
-        done
-    fi
-fi
-
+# $1 = 1 when this start replaces a Core that crashed: THESHELL_CORE_RELAUNCH=1
+# makes it skip the login intro (m0/the-core/src/intro.rs). Only the Core gets
+# it; the first start of the session clears any value inherited from outside.
 start_core() {
+    local relaunch="${1:-0}"
     if [ "$BACKEND" = tty ]; then
         # DRM/KMS on a bare TTY under libseat. No host display to nest in — and we must
         # NOT pass one, so the Core never mistakes our own socket for a host.
-        setsid env -u WAYLAND_DISPLAY -u DISPLAY "$CORE_BIN" --tty &
+        setsid env -u WAYLAND_DISPLAY -u DISPLAY THESHELL_CORE_RELAUNCH="$relaunch" "$CORE_BIN" --tty &
     else
         # Run with the HOST display (captured above), so --winit nests in the host compositor
         # rather than the bar/launcher's WAYLAND_DISPLAY (which points at the-core's own socket).
-        WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY" DISPLAY="$HOST_DISPLAY" setsid "$CORE_BIN" --winit &
+        WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY" DISPLAY="$HOST_DISPLAY" THESHELL_CORE_RELAUNCH="$relaunch" \
+            setsid "$CORE_BIN" --winit &
     fi
     CORE_PID=$!
     CORE_START=$(date +%s)
@@ -444,6 +475,20 @@ start_notifications() {
     NOTIF_PID=$!
     NOTIF_START=$(date +%s)
     echo "[supervisor] the-notifications started (pid $NOTIF_PID)"
+}
+# The widgets run only while there is one on the desktop, as workspace-widgets.path
+# does it under systemd.
+WIDGETS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/theshell/widgets/desktop"
+widgets_wanted() {
+    local f
+    for f in "$WIDGETS_DIR"/*; do [ -e "$f" ] && return 0; done
+    return 1
+}
+start_widgets() {
+    setsid gjs -m "$HERE/the-widgets/widgets.js" &
+    WIDGETS_PID=$!
+    WIDGETS_START=$(date +%s)
+    echo "[supervisor] the-widgets started (pid $WIDGETS_PID)"
 }
 
 # True when the ';'-separated desktop list in $1 (an OnlyShowIn or NotShowIn value)
@@ -522,6 +567,9 @@ WALL_FAST=0
 WALL_DISABLED=0
 NOTIF_FAST=0
 NOTIF_DISABLED=0
+WIDGETS_PID=""
+WIDGETS_FAST=0
+WIDGETS_DISABLED=0
 start_core
 start_bar
 start_wallpaper
@@ -575,7 +623,7 @@ while true; do
         b="$(backoff_for "$CORE_FAST")"
         echo "[supervisor] restarting the-core in ${b}s"
         sleep "$b"
-        start_core
+        start_core 1
         continue # re-evaluate the bar against the fresh Core next iteration
     fi
 
@@ -703,5 +751,28 @@ while true; do
                 start_notifications
             fi
         fi
+    fi
+
+    # --- the-widgets (non-critical: giving up just leaves the desktop without them) ---
+    if [ -n "$WIDGETS_PID" ] && ! kill -0 "$WIDGETS_PID" 2>/dev/null; then
+        wait "$WIDGETS_PID" 2>/dev/null
+        rc=$?
+        WIDGETS_PID="" # cleanup() must never TERM a reused pid
+        now=$(date +%s)
+        echo "[supervisor] the-widgets exited (rc=$rc) after $(( now - WIDGETS_START ))s"
+        if [ "$rc" -ne 0 ] && [ $(( now - WIDGETS_START )) -lt "$MIN_UPTIME" ] && [ $(( now - CORE_RESTART_AT )) -ge "$MIN_UPTIME" ]; then
+            WIDGETS_FAST=$((WIDGETS_FAST + 1))
+            if [ "$WIDGETS_FAST" -ge "$MAX_FAST_CRASHES" ]; then
+                echo "[supervisor] the-widgets crash-looped ${WIDGETS_FAST}×; disabling it (session continues)"
+                WIDGETS_DISABLED=1
+            else
+                sleep "$(backoff_for "$WIDGETS_FAST")"
+            fi
+        else
+            WIDGETS_FAST=0
+        fi
+    fi
+    if [ -z "$WIDGETS_PID" ] && [ "$WIDGETS_DISABLED" = 0 ] && widgets_wanted; then
+        start_widgets
     fi
 done
