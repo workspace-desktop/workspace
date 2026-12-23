@@ -254,9 +254,9 @@ impl Desk {
     }
 
     /// A mouse button, as the input devices send it.
-    fn button(&mut self, pressed: bool) {
+    fn button(state: &mut TheCore, pressed: bool) {
         use crate::gamepad::backend::{Button, PadBackend, PadDevice, PadEvent};
-        self.data.state.process_input_event::<PadBackend>(
+        state.process_input_event::<PadBackend>(
             smithay::backend::input::InputEvent::PointerButton {
                 event: PadEvent {
                     device: PadDevice("mouse".into()),
@@ -499,8 +499,68 @@ fn a_window_waits_until_the_launcher_or_the_overview_has_closed() {
 
     // A request that waits ends with the next press, not with a release.
     desk.data.state.pending_forward = Some((log_id, Instant::now()));
-    desk.button(false);
+    Desk::button(&mut desk.data.state, false);
     assert!(desk.data.state.pending_forward.is_some());
-    desk.button(true);
+    Desk::button(&mut desk.data.state, true);
     assert!(desk.data.state.pending_forward.is_none());
+}
+
+#[test]
+fn a_click_that_the_app_answered_itself_is_used_up() {
+    let mut desk = Desk::new();
+    let mut editor = desk.app();
+    let (log, _) = desk.window(&mut editor);
+    let mut tool = desk.app();
+    let (second, second_id) = desk.window(&mut tool);
+    let (_tool, tool_id) = desk.window(&mut tool);
+    desk.click(tool_id);
+    let token = desk.token(&mut tool);
+    desk.activate(&mut tool, token, &second);
+    assert_eq!(desk.front(), Some(second_id));
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert_eq!(desk.front(), Some(second_id));
+}
+
+#[test]
+fn a_press_right_after_the_request_drops_it() {
+    let mut desk = Desk::new();
+    let mut editor = desk.app();
+    let (log, log_id) = desk.window(&mut editor);
+    let minimised = desk.data.state.focused_window().unwrap();
+    let mut tool = desk.app();
+    let (_tool, tool_id) = desk.window(&mut tool);
+    assert!(desk.data.state.minimize_window(&minimised));
+    for overview in [false, true] {
+        desk.click(tool_id);
+        desk.data.state.set_overview(overview, true);
+        let token = desk.token(&mut editor);
+        // Runs after the request arrived and before the window would come.
+        desk.data
+            .state
+            .loop_handle
+            .insert_idle(|data| Desk::button(&mut data.state, true));
+        desk.activate(&mut editor, token, &log);
+        assert!(desk.data.state.pending_forward.is_none());
+        desk.data.state.set_overview(false, true);
+        desk.pump(&mut editor);
+        assert_ne!(desk.front(), Some(log_id));
+    }
+}
+
+#[test]
+fn waiting_does_not_add_time() {
+    let mut desk = Desk::new();
+    let mut editor = desk.app();
+    let (log, _) = desk.window(&mut editor);
+    let mut tool = desk.app();
+    let (_tool, tool_id) = desk.window(&mut tool);
+    desk.click(tool_id);
+    let click = Instant::now() - Duration::from_secs(2);
+    desk.data.state.recent_inputs.expect_answer(click);
+    desk.data.state.set_overview(true, true);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    let (_, until) = desk.data.state.pending_forward.unwrap();
+    assert_eq!(until, click + crate::inputserial::CLICK_ANSWER);
 }

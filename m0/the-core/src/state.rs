@@ -505,8 +505,9 @@ pub struct TheCore {
     /// keyboard). `set_overview(false)` drains it; an explicit window pick
     /// (`focus_window_by_id`) clears it — the user's choice wins.
     pub pending_map_focus: Option<Window>,
-    /// The id of a window an app asked to bring forward while the overview or the
-    /// launcher was open, and when. The next press or a workspace switch drops it.
+    /// The id of a window an app asked to bring forward, and until when it may come. It
+    /// waits here while the overview or the launcher is open. The next press or a
+    /// workspace switch drops it.
     /// See [`TheCore::bring_forward`].
     pub pending_forward: Option<(u32, std::time::Instant)>,
 

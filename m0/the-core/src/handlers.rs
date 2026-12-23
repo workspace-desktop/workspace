@@ -1371,11 +1371,9 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
             return;
         }
         if !self.placeholder_claimed(token.as_str(), surface.clone()) {
-            if let Some(id) = self.window_asked_for(&token_data, &surface) {
-                // Outside this dispatch: it may switch the workspace.
-                self.loop_handle.insert_idle(move |data| {
-                    data.state.bring_forward(id, std::time::Instant::now())
-                });
+            if let Some(asked) = self.window_asked_for(&token_data, &surface) {
+                self.pending_forward = Some(asked);
+                self.bring_waiting_forward();
             }
             return;
         }
@@ -1390,7 +1388,8 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
 smithay::delegate_xdg_activation!(TheCore);
 
 impl TheCore {
-    /// The id of the window `surface` belongs to, if the user asked for it.
+    /// The id of the window `surface` belongs to, if the user asked for it, and until
+    /// when it may come forward.
     ///
     /// They did if the app that made the token got the latest click or key press, a
     /// moment ago: an app shows a window it already has ("Preferences" a second time),
@@ -1406,7 +1405,7 @@ impl TheCore {
         &mut self,
         token: &smithay::wayland::xdg_activation::XdgActivationTokenData,
         surface: &WlSurface,
-    ) -> Option<u32> {
+    ) -> Option<(u32, std::time::Instant)> {
         let now = std::time::Instant::now();
         if self.locked() {
             return None;
@@ -1433,19 +1432,17 @@ impl TheCore {
                 .is_some_and(|t| t.wl_surface().id().same_client_as(&surface.id()))
                 && crate::layout::app_id_of(f) != crate::layout::app_id_of(&window)
         }) && self.is_x11_bridge(surface);
-        let asked = token
-            .client_id
-            .as_ref()
-            .is_some_and(|c| self.recent_inputs.owns_recent(c, now));
-        let answers = self.recent_inputs.expects_answer(now)
-            && !front.as_ref().is_some_and(crate::layout::is_fullscreen);
-        if asked && !other_x11 {
-            return Some(id);
-        }
-        if answers {
-            self.recent_inputs.answered();
-        }
-        answers.then_some(id)
+        let owner = token.client_id.as_ref().filter(|_| !other_x11);
+        let until = owner
+            .and_then(|c| self.recent_inputs.owner_until(c, now))
+            .map(|end| end.min(now + crate::inputserial::CLICK_ANSWER))
+            .or_else(|| {
+                self.recent_inputs
+                    .answer_until(now)
+                    .filter(|_| !front.as_ref().is_some_and(crate::layout::is_fullscreen))
+            })?;
+        self.recent_inputs.answered();
+        Some((id, until))
     }
 
     /// Is this the client that speaks for the X11 apps?

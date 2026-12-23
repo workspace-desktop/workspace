@@ -49,6 +49,8 @@ pub struct RecentInputs<C> {
     pressed: bool,
     /// Whether that event reached a client.
     delivered: bool,
+    /// When the owner received its latest press.
+    owner_press: Option<Instant>,
     /// The latest press was a click or Enter that something received, at this time.
     clicked: Option<Instant>,
 }
@@ -60,6 +62,7 @@ impl<C> Default for RecentInputs<C> {
             serials: VecDeque::new(),
             pressed: true,
             delivered: false,
+            owner_press: None,
             clicked: None,
         }
     }
@@ -73,6 +76,9 @@ impl<C: PartialEq> RecentInputs<C> {
         if self.owner.as_ref() != Some(&client) {
             self.owner = Some(client);
             self.serials.clear();
+        }
+        if self.pressed {
+            self.owner_press = Some(now);
         }
         while self
             .serials
@@ -125,12 +131,11 @@ impl<C: PartialEq> RecentInputs<C> {
         self.clicked = None;
     }
 
-    /// Is the latest press a click or Enter from a moment ago? A program that opens
-    /// something in another one often passes no token on (`xdg-open`), so the window
-    /// that comes then is taken as the answer.
-    pub fn expects_answer(&self, now: Instant) -> bool {
-        self.clicked
-            .is_some_and(|at| now.saturating_duration_since(at) <= CLICK_ANSWER)
+    /// Is the latest press a click or Enter from a moment ago? Then until when an
+    /// answer may come. A program that opens something in another one often passes no
+    /// token on (`xdg-open`), so the window that comes then is taken as the answer.
+    pub fn answer_until(&self, now: Instant) -> Option<Instant> {
+        Some(self.clicked? + CLICK_ANSWER).filter(|end| now <= *end)
     }
 
     /// Note where the event with `serial` went: to `client`, or to no client, which
@@ -157,14 +162,12 @@ impl<C: PartialEq> RecentInputs<C> {
         }
     }
 
-    /// Is `client` the input owner, and was its latest input recent? Then what it asks
-    /// for can be the answer to a click or a key.
-    pub fn owns_recent(&self, client: &C, now: Instant) -> bool {
-        self.owner.as_ref() == Some(client)
-            && self
-                .serials
-                .back()
-                .is_some_and(|(_, at)| now.saturating_duration_since(*at) <= GRAB_SERIAL_MAX_AGE)
+    /// Is `client` the input owner, and was its latest press recent? Then until when
+    /// what it asks for can be the answer to that click or key. A release does not
+    /// count: it can come long after.
+    pub fn owner_until(&self, client: &C, now: Instant) -> Option<Instant> {
+        self.owner.as_ref().filter(|o| *o == client)?;
+        Some(self.owner_press? + GRAB_SERIAL_MAX_AGE).filter(|end| now <= *end)
     }
 
     /// Is `client` the input owner, and does `serial` name a recent event it received?
@@ -235,13 +238,21 @@ mod tests {
     fn only_the_owner_with_recent_input_may_ask() {
         let t0 = Instant::now();
         let mut r = RecentInputs::default();
-        assert!(!r.owns_recent(&"app", t0));
+        assert_eq!(r.owner_until(&"app", t0), None);
         r.record(1, "app", t0);
-        assert!(r.owns_recent(&"app", t0 + GRAB_SERIAL_MAX_AGE));
-        assert!(!r.owns_recent(&"app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)));
-        assert!(!r.owns_recent(&"other", t0));
-        r.record(2, "other", t0);
-        assert!(!r.owns_recent(&"app", t0));
+        let end = t0 + GRAB_SERIAL_MAX_AGE;
+        assert_eq!(r.owner_until(&"app", end), Some(end));
+        let late = end + Duration::from_millis(1);
+        assert_eq!(r.owner_until(&"app", late), None);
+        // Letting go of a key that was held all the time is no new press.
+        r.begin_event(false);
+        r.note(2, Some("app"), late);
+        r.end_event();
+        assert_eq!(r.owner_until(&"app", late), None);
+        assert!(r.permits_grab(2, &"app", late));
+        assert_eq!(r.owner_until(&"other", t0), None);
+        r.record(3, "other", t0);
+        assert_eq!(r.owner_until(&"app", t0), None);
     }
 
     #[test]
@@ -254,31 +265,33 @@ mod tests {
             r.end_event();
         };
         click(&mut r, Some("app"), t0);
-        assert!(r.expects_answer(t0 + CLICK_ANSWER));
-        assert!(!r.expects_answer(t0 + CLICK_ANSWER + Duration::from_millis(1)));
+        assert!(r.answer_until(t0 + CLICK_ANSWER).is_some());
+        assert!(r
+            .answer_until(t0 + CLICK_ANSWER + Duration::from_millis(1))
+            .is_none());
         // Holding the button down over a menu: the release counts.
         let up = t0 + Duration::from_secs(5);
         r.begin_event(false);
         r.note_button(2, ButtonGrab::ToFocus, Some("app"), up);
         r.end_event();
-        assert!(r.expects_answer(up + CLICK_ANSWER));
+        assert!(r.answer_until(up + CLICK_ANSWER).is_some());
         // Typing ends it, and a key that goes up does not bring it back.
         r.begin_event(true);
         r.note(3, Some("app"), up);
         r.end_event();
-        assert!(!r.expects_answer(up));
+        assert!(r.answer_until(up).is_none());
         r.begin_event(false);
         r.note(4, Some("app"), up);
         r.end_event();
-        assert!(!r.expects_answer(up));
+        assert!(r.answer_until(up).is_none());
         // A click only the shell saw.
         click(&mut r, None, up);
-        assert!(!r.expects_answer(up));
+        assert!(r.answer_until(up).is_none());
         // One that started an app from the shell's own search.
         r.begin_event(true);
         r.expect_answer(up);
         r.end_event();
-        assert!(r.expects_answer(up));
+        assert!(r.answer_until(up).is_some());
     }
 
     #[test]
