@@ -8,6 +8,11 @@ set -u
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Workspace
 export XDG_SESSION_DESKTOP=Workspace
+# Blender draws its own title bar only on GNOME and reads this name first. Without it
+# its windows have no buttons, because Workspace draws no title bars. Older Electron
+# versions set the variable for themselves. A few Electron apps copy it back before they
+# start other programs, and those then behave as on GNOME (xdg-open uses gio).
+export ORIGINAL_XDG_CURRENT_DESKTOP=Workspace:GNOME
 export GDK_BACKEND=wayland
 # Fallback list, not a hard pin: a Qt app whose wayland platform plugin is
 # missing (qt5-wayland is often not installed) qFatal-ABORTS on a pinned
@@ -187,7 +192,7 @@ fi
 # published separately, once the display is reserved (X11 bridge, part 2).
 [ -n "${THESHELL_XWS_BIN:-}" ] && vars="$vars THESHELL_XWS_BIN"
 # shellcheck disable=SC2086  # word-splitting $vars into args is intentional
-systemctl --user import-environment $vars 2>/dev/null || true
+systemctl --user import-environment $vars ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     # A bus that does not answer must not hang the login, but a bus that is only
     # slow should still get the new values: 20 s covers a loaded login, and a
@@ -229,6 +234,7 @@ cleanup_units() {
     # way in, which runs after the publish above), and only the value this script
     # published: another desktop started later on the same user manager must not
     # inherit it.
+    [ -n "${1:-}" ] || systemctl --user unset-environment ORIGINAL_XDG_CURRENT_DESKTOP 2>/dev/null || true
     # The login published it to D-Bus activation too, which has no unset: an
     # empty value is the same as none to Qt.
     if [ -z "${1:-}" ] && [ "$_qt_theme_ours" = 1 ]; then

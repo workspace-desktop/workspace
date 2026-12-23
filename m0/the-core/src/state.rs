@@ -505,6 +505,11 @@ pub struct TheCore {
     /// keyboard). `set_overview(false)` drains it; an explicit window pick
     /// (`focus_window_by_id`) clears it — the user's choice wins.
     pub pending_map_focus: Option<Window>,
+    /// The id of a window an app asked to bring forward, and until when it may come. It
+    /// waits here while the overview or the launcher is open. The next press or a
+    /// workspace switch drops it.
+    /// See [`TheCore::bring_forward`].
+    pub pending_forward: Option<(u32, std::time::Instant)>,
 
     /// A modal role requested for a namespace whose layer surface hasn't mapped yet.
     /// The control-channel `MODAL` message and the client's Wayland surface commit race
@@ -1136,6 +1141,7 @@ impl TheCore {
             dbus_cmd_tx,
             modal: None,
             pending_map_focus: None,
+            pending_forward: None,
             pending_modal: None,
             pending_confirm: None,
             modal_ns: None,
@@ -3375,8 +3381,10 @@ impl TheCore {
     /// handle with its process once it has spawned.
     pub fn note_own_launch(&mut self) -> crate::launchscreen::LaunchedProcess {
         let output = self.pointer_layout_target().0;
-        self.launch_screens
-            .record(output, std::time::Instant::now())
+        let now = std::time::Instant::now();
+        // An app that already runs may bring its window forward instead of a new one.
+        self.recent_inputs.expect_answer(now);
+        self.launch_screens.record(output, now)
     }
 
     /// Pair an output NAME with its work area. One lookup, one answer.

@@ -318,6 +318,13 @@ impl Session {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn put_face_for_test(&mut self, bounds: Rect) {
+        let mut c = Companion::new(Instant::now());
+        c.face.bounds = bounds;
+        self.companion = Some(Box::new(c));
+    }
+
     pub(super) fn dragging_face(&self) -> bool {
         self.companion.as_ref().is_some_and(|c| c.drag.is_some())
     }

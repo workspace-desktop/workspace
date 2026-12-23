@@ -135,6 +135,12 @@ cursor_run
 grep -q '^qt-theme xdgdesktopportal$' "$T/calls" || fail "QT_QPA_PLATFORMTHEME=xdgdesktopportal not published"
 grep -q 'unset-environment QT_QPA_PLATFORMTHEME$' "$T/calls" || fail "logout left our QT_QPA_PLATFORMTHEME behind"
 grep -q '^dbus QT_QPA_PLATFORMTHEME= ' "$T/calls" || fail "logout left our QT_QPA_PLATFORMTHEME in D-Bus activation"
+# The name that gives Blender its title bar goes the same way, but never to D-Bus,
+# which can't forget it.
+imports | grep -qw ORIGINAL_XDG_CURRENT_DESKTOP || fail "ORIGINAL_XDG_CURRENT_DESKTOP not published"
+[ "$(last 'unset-environment ORIGINAL_XDG_CURRENT_DESKTOP$')" -gt "$(last 'start workspace-session.target')" ] \
+    || fail "logout left ORIGINAL_XDG_CURRENT_DESKTOP behind"
+grep '^dbus ' "$T/calls" | grep -q ORIGINAL_XDG_CURRENT_DESKTOP && fail "ORIGINAL_XDG_CURRENT_DESKTOP reached D-Bus"
 # A theme the user set, in the session's environment or in the user manager's
 # (environment.d), is neither replaced nor removed.
 for who in QT_QPA_PLATFORMTHEME=qt6ct MANAGER_QT_THEME=kvantum; do

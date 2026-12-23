@@ -977,6 +977,7 @@ impl TheCore {
     /// lives on another one (the taskbar's click behaviour). Leaves the overview if
     /// it's open — activating a concrete window is a "take me there" action.
     pub fn focus_window_by_id(&mut self, id: u32) {
+        self.pending_forward = None;
         // Activating a minimised window is how it comes back (the taskbar's click).
         if self.minimized_index(id).is_some() {
             self.restore_window_by_id(id);
@@ -1026,6 +1027,39 @@ impl TheCore {
         self.queue_redraw();
         self.refresh_pointer_focus();
         self.refresh_windows_snapshot();
+    }
+
+    /// Focus window `id` because an app asked for it, not the user themselves. The
+    /// launcher and the overview keep the keyboard; the window comes when they close,
+    /// if that is before `until`: they often start an app that already runs, and close.
+    fn bring_forward(&mut self, id: u32, until: std::time::Instant) {
+        if self.locked() || self.modal.as_ref().is_some_and(|s| s.alive()) {
+            return;
+        }
+        if self.overview_showing() || self.focused_layer.as_ref().is_some_and(|l| l.alive()) {
+            self.pending_forward = Some((id, until));
+            self.pending_map_focus = None;
+            return;
+        }
+        self.focus_window_by_id(id);
+    }
+
+    /// An app asked for its window, or the overview or the launcher that it waited for
+    /// has closed: it comes now, unless a press drops it first.
+    pub(crate) fn bring_waiting_forward(&mut self) {
+        if self.pending_forward.is_none() {
+            return;
+        }
+        // Outside the request and the close: this may switch the workspace, and the
+        // close still sets the focus itself.
+        self.loop_handle.insert_idle(|data| {
+            let state = &mut data.state;
+            if let Some((id, until)) = state.pending_forward.take() {
+                if std::time::Instant::now() <= until {
+                    state.bring_forward(id, until);
+                }
+            }
+        });
     }
 
     /// Raise + activate + keyboard-focus a freshly MAPPED window (GNOME's

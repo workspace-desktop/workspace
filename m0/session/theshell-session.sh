@@ -19,6 +19,11 @@ THESHELL_HOME="${THESHELL_HOME:-$(cd "$(dirname "$0")/.." && pwd)}"
 # Standard session env so child apps know they're in a Wayland session.
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Workspace
+# Blender draws its own title bar only on GNOME and reads this name first. Without it
+# its windows have no buttons, because Workspace draws no title bars. Older Electron
+# versions set the variable for themselves. A few Electron apps copy it back before they
+# start other programs, and those then behave as on GNOME (xdg-open uses gio).
+export ORIGINAL_XDG_CURRENT_DESKTOP=Workspace:GNOME
 export GDK_BACKEND=wayland
 # Fallback list, not a hard pin: a Qt app whose wayland platform plugin is
 # missing (qt5-wayland is often not installed) qFatal-ABORTS on a pinned
