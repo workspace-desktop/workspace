@@ -495,6 +495,7 @@ impl TheCore {
         let mut dispatch = None;
         let mut watch_key = None;
         let mut control_key = false;
+        let mut enter = false;
         let mut lock_requested = false;
         let mut voice_action = crate::voice::KeyAction::None;
         self.voice_key_time(event_usec);
@@ -508,6 +509,7 @@ impl TheCore {
                 // Translate the modified keysym once per event and reuse it below.
                 let modified_sym = keysym.modified_sym();
                 let raw_sym = modified_sym.raw();
+                enter = pressed && matches!(raw_sym, keysyms::KEY_Return | keysyms::KEY_KP_Enter);
                 if !locked && state.voice.first_look(key_code, raw_sym, pressed) {
                     let taken = inhibitor.is_some();
                     let first = state.voice_key_first(phys.get(), raw_sym, mods, pressed, taken);
@@ -880,7 +882,11 @@ impl TheCore {
             return true;
         }
         if intercepted.is_none() {
-            self.note_input_delivered(serial, keyboard.current_focus());
+            let focus = keyboard.current_focus();
+            if enter && focus.is_some() {
+                self.recent_inputs.expect_answer(std::time::Instant::now());
+            }
+            self.note_input_delivered(serial, focus);
         }
         // Record delivery before an action can change keyboard focus.
         if let Some(action) = dispatch {

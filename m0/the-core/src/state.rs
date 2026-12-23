@@ -3375,8 +3375,10 @@ impl TheCore {
     /// handle with its process once it has spawned.
     pub fn note_own_launch(&mut self) -> crate::launchscreen::LaunchedProcess {
         let output = self.pointer_layout_target().0;
-        self.launch_screens
-            .record(output, std::time::Instant::now())
+        let now = std::time::Instant::now();
+        // An app that already runs may bring its window forward instead of a new one.
+        self.recent_inputs.expect_answer(now);
+        self.launch_screens.record(output, now)
     }
 
     /// Pair an output NAME with its work area. One lookup, one answer.

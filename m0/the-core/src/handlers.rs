@@ -1352,10 +1352,10 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
         token_fits(self.xdg_activation_state.tokens().count(), held_by_client)
     }
 
-    /// A client presented a token on one of its surfaces. The only tokens the shell
-    /// acts on are the ones a "New window" placeholder launched an app with: that
-    /// surface's window takes the placeholder's place. Anything else is ignored;
-    /// focus stealing through activation is not offered.
+    /// A client presented a token on one of its surfaces. A token that a "New window"
+    /// placeholder launched an app with gives that surface's window the placeholder's
+    /// place. Any other token brings the window forward if the user asked for it, see
+    /// [`TheCore::window_asked_for`].
     fn request_activation(
         &mut self,
         token: smithay::wayland::xdg_activation::XdgActivationToken,
@@ -1370,6 +1370,11 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
             return;
         }
         if !self.placeholder_claimed(token.as_str(), surface.clone()) {
+            if let Some(id) = self.window_asked_for(&token_data, &surface) {
+                // Outside this dispatch: it may switch the workspace.
+                self.loop_handle
+                    .insert_idle(move |data| data.state.focus_window_by_id(id));
+            }
             return;
         }
         // Already mapped (the token arrived after the first buffer): replace now,
@@ -1381,6 +1386,67 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
     }
 }
 smithay::delegate_xdg_activation!(TheCore);
+
+impl TheCore {
+    /// The id of the window `surface` belongs to, if the user asked for it.
+    ///
+    /// They did if the app that made the token got the latest click or key press, a
+    /// moment ago: an app shows a window it already has ("Preferences" a second time),
+    /// or hands its token to another (a link that opens in the browser). The serial in
+    /// the token counts for nothing, because an app can write any number there.
+    ///
+    /// Many programs pass no token on, and the other app then asks for itself (a button
+    /// that opens a log in the editor). That is taken as the answer to a click or Enter
+    /// of the last moments, but not in front of a fullscreen window. A new window may do
+    /// more: it always gets the focus. Once the user types or presses something else,
+    /// only the app that got it may bring a window forward.
+    fn window_asked_for(
+        &self,
+        token: &smithay::wayland::xdg_activation::XdgActivationTokenData,
+        surface: &WlSurface,
+    ) -> Option<u32> {
+        let now = std::time::Instant::now();
+        if self.locked() || self.overview_showing() {
+            return None;
+        }
+        // A window that is being dragged stays in the user's hand.
+        let pointer = self.seat.get_pointer()?;
+        if Self::button_grab(&pointer) == crate::inputserial::ButtonGrab::Other {
+            return None;
+        }
+        let id = crate::layout::surface_state(surface)?.id as u32;
+        let (window, _) = self.window_by_id(id)?;
+        let front = self.focused_window();
+        if front.as_ref() == Some(&window) {
+            return None;
+        }
+        // All X11 apps are one client here, so the press may have gone to another of
+        // them. A game must not lose the screen to a launcher's pop-up.
+        let other_x11 = front.as_ref().is_some_and(|f| {
+            f.toplevel()
+                .is_some_and(|t| t.wl_surface().id().same_client_as(&surface.id()))
+                && crate::layout::app_id_of(f) != crate::layout::app_id_of(&window)
+        }) && self.is_x11_bridge(surface);
+        let asked = token
+            .client_id
+            .as_ref()
+            .is_some_and(|c| self.recent_inputs.owns_recent(c, now));
+        let answers = self.recent_inputs.expects_answer(now)
+            && !front.as_ref().is_some_and(crate::layout::is_fullscreen);
+        ((asked && !other_x11) || answers).then_some(id)
+    }
+
+    /// Is this the client that speaks for the X11 apps?
+    fn is_x11_bridge(&self, surface: &WlSurface) -> bool {
+        self.display_handle
+            .get_client(surface.id())
+            .ok()
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
+            // The kernel keeps 15 characters of a name.
+            .is_some_and(|name| name.trim_end() == "xwayland-satell")
+    }
+}
 
 /// Only allow a move/resize grab if the client has a current pointer grab from a
 /// matching click (mirrors smallvil).
@@ -4035,6 +4101,8 @@ mod layer_popup_bounds_tests {
     }
 }
 
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 mod fullscreen_tests;
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! Serials of recent input events, kept to check `xdg_popup.grab` requests.
+//! Serials of recent input events, kept to check `xdg_popup.grab` requests and
+//! requests to bring a window forward.
 //!
 //! A popup grab takes the keyboard focus (and with it the clipboard offer). The
 //! protocol makes the client name the input event that justifies it, and smithay's
@@ -33,6 +34,10 @@ pub const MAX_OWNER_INPUTS: usize = 512;
 /// on a loaded machine.
 pub const GRAB_SERIAL_MAX_AGE: Duration = Duration::from_secs(10);
 
+/// How long after a click or Enter another app may still answer it with its window.
+/// Handing a file to a running program takes well under a second.
+pub const CLICK_ANSWER: Duration = Duration::from_secs(3);
+
 /// The client that received the latest button or key event, with the serials it has
 /// received since then, oldest first. `C` identifies the client (a `ClientId` in the
 /// compositor, anything comparable in tests).
@@ -44,6 +49,8 @@ pub struct RecentInputs<C> {
     pressed: bool,
     /// Whether that event reached a client.
     delivered: bool,
+    /// The latest press was a click or Enter that something received, at this time.
+    clicked: Option<Instant>,
 }
 
 impl<C> Default for RecentInputs<C> {
@@ -53,6 +60,7 @@ impl<C> Default for RecentInputs<C> {
             serials: VecDeque::new(),
             pressed: true,
             delivered: false,
+            clicked: None,
         }
     }
 }
@@ -83,13 +91,18 @@ impl<C: PartialEq> RecentInputs<C> {
     pub fn begin_event(&mut self, pressed: bool) {
         self.pressed = pressed;
         self.delivered = false;
+        if pressed {
+            self.clicked = None;
+        }
     }
 
     /// Call after handling it. A press that no [`Self::note`] call claimed went to no
     /// client: the user has moved on, so no client keeps the right to grab.
     pub fn end_event(&mut self) {
         if self.pressed && !self.delivered {
-            self.revoke();
+            // Not `clicked`: the press may have started an app from the shell.
+            self.owner = None;
+            self.serials.clear();
         }
         self.pressed = true;
     }
@@ -98,6 +111,21 @@ impl<C: PartialEq> RecentInputs<C> {
     pub fn revoke(&mut self) {
         self.owner = None;
         self.serials.clear();
+        self.clicked = None;
+    }
+
+    /// The user just pressed a button, a menu item or Enter: they expect an answer.
+    /// Only the event [`Self::note`] recorded counts, or an app the shell started.
+    pub fn expect_answer(&mut self, now: Instant) {
+        self.clicked = Some(now);
+    }
+
+    /// Is the latest press a click or Enter from a moment ago? A program that opens
+    /// something in another one often passes no token on (`xdg-open`), so the window
+    /// that comes then is taken as the answer.
+    pub fn expects_answer(&self, now: Instant) -> bool {
+        self.clicked
+            .is_some_and(|at| now.saturating_duration_since(at) <= CLICK_ANSWER)
     }
 
     /// Note where the event with `serial` went: to `client`, or to no client, which
@@ -115,7 +143,23 @@ impl<C: PartialEq> RecentInputs<C> {
     /// Note a button event that ran through `grab`, with `focus` the client that has
     /// pointer focus after the event. See [`button_reached_focus`].
     pub fn note_button(&mut self, serial: u32, grab: ButtonGrab, focus: Option<C>, now: Instant) {
-        self.note(serial, focus.filter(|_| button_reached_focus(grab)), now);
+        let reached = focus.filter(|_| button_reached_focus(grab));
+        let answer = self.pressed && reached.is_some();
+        self.note(serial, reached, now);
+        // The release that chooses a menu item counts from its own time.
+        if answer || self.clicked.is_some() {
+            self.expect_answer(now);
+        }
+    }
+
+    /// Is `client` the input owner, and was its latest input recent? Then what it asks
+    /// for can be the answer to a click or a key.
+    pub fn owns_recent(&self, client: &C, now: Instant) -> bool {
+        self.owner.as_ref() == Some(client)
+            && self
+                .serials
+                .back()
+                .is_some_and(|(_, at)| now.saturating_duration_since(*at) <= GRAB_SERIAL_MAX_AGE)
     }
 
     /// Is `client` the input owner, and does `serial` name a recent event it received?
@@ -180,6 +224,56 @@ mod tests {
         r.record(7, 1u32, t0);
         assert!(r.permits_grab(7, &1, t0 + GRAB_SERIAL_MAX_AGE));
         assert!(!r.permits_grab(7, &1, t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn only_the_owner_with_recent_input_may_ask() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        assert!(!r.owns_recent(&"app", t0));
+        r.record(1, "app", t0);
+        assert!(r.owns_recent(&"app", t0 + GRAB_SERIAL_MAX_AGE));
+        assert!(!r.owns_recent(&"app", t0 + GRAB_SERIAL_MAX_AGE + Duration::from_millis(1)));
+        assert!(!r.owns_recent(&"other", t0));
+        r.record(2, "other", t0);
+        assert!(!r.owns_recent(&"app", t0));
+    }
+
+    #[test]
+    fn a_click_expects_an_answer_until_the_next_press() {
+        let t0 = Instant::now();
+        let mut r = RecentInputs::default();
+        let click = |r: &mut RecentInputs<&str>, client, at| {
+            r.begin_event(true);
+            r.note_button(1, ButtonGrab::None, client, at);
+            r.end_event();
+        };
+        click(&mut r, Some("app"), t0);
+        assert!(r.expects_answer(t0 + CLICK_ANSWER));
+        assert!(!r.expects_answer(t0 + CLICK_ANSWER + Duration::from_millis(1)));
+        // Holding the button down over a menu: the release counts.
+        let up = t0 + Duration::from_secs(5);
+        r.begin_event(false);
+        r.note_button(2, ButtonGrab::ToFocus, Some("app"), up);
+        r.end_event();
+        assert!(r.expects_answer(up + CLICK_ANSWER));
+        // Typing ends it, and a key that goes up does not bring it back.
+        r.begin_event(true);
+        r.note(3, Some("app"), up);
+        r.end_event();
+        assert!(!r.expects_answer(up));
+        r.begin_event(false);
+        r.note(4, Some("app"), up);
+        r.end_event();
+        assert!(!r.expects_answer(up));
+        // A click only the shell saw.
+        click(&mut r, None, up);
+        assert!(!r.expects_answer(up));
+        // One that started an app from the shell's own search.
+        r.begin_event(true);
+        r.expect_answer(up);
+        r.end_event();
+        assert!(r.expects_answer(up));
     }
 
     #[test]
