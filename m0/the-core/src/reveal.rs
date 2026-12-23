@@ -942,7 +942,7 @@ mod tests {
         el.dispatch(Some(Duration::from_millis(30)), &mut data)
             .unwrap();
         assert!(!data.state.reveal.input_changed);
-        assert!(data.state.reveal.timer.is_some());
+        assert_eq!(data.state.reveal.timer.map(|(_, at)| at), Some(moved));
         // Other events can end a dispatch early.
         while !data.state.reveal.input_changed && t0.elapsed() < Duration::from_secs(10) {
             el.dispatch(Some(Duration::from_millis(100)), &mut data)

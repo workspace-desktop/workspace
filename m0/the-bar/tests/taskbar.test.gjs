@@ -315,8 +315,8 @@ async function runChild() {
                 for (let b = row.get_first_child(); b; b = b.get_next_sibling()) all.push(image(b)?.get_gicon());
                 return all;
             };
-            for (let i = 0; i < 40 && !(icons()[0] instanceof Gdk.Texture); i++) await wait(50);
-            await wait(200);
+            for (let i = 0; i < 60 && !icons().slice(0, 2).every((g) => g instanceof Gdk.Texture); i++) await wait(50);
+            await wait(200); // the third one must not come
             const [small, only512, huge] = icons();
             assert(small instanceof Gdk.Texture && small.get_width() === 200, `the thumbnail: ${small}`);
             assert(only512 instanceof Gdk.Texture && only512.get_width() === 512, `the 512 px one: ${only512}`);
