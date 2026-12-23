@@ -23,7 +23,6 @@ use smithay::{
     output::Output,
     reexports::wayland_server::Resource,
     utils::{Buffer, Logical, Point, Rectangle, Transform},
-    wayland::selection::primary_selection::request_primary_client_selection,
 };
 use std::{
     io::{Read, Write},
@@ -102,7 +101,6 @@ struct SheetPayload {
     header: Value,
     picture: Picture,
     scan: Rectangle<i32, Buffer>,
-    primary: Option<UnixStream>,
 }
 enum Reply {
     Talk {
@@ -196,7 +194,6 @@ pub(crate) struct Magic {
     screen_seen: Option<(Rectangle<f64, Logical>, u32)>,
     wave_origin: [f32; 2],
     wave_played: bool,
-    pub(crate) primary_owner: Option<crate::handlers::SurfaceId>,
     armed: Option<Box<Armed>>,
     sheet: Option<(Screen, UnixStream)>,
     /// The first frame with the sheet in it, and the start of its exit.
@@ -963,20 +960,6 @@ impl TheCore {
         self.space.element_under(point).map(|(window, _)| window)
     }
 
-    fn magic_selection(&self, window: &smithay::desktop::Window) -> Option<UnixStream> {
-        let owner = self.magic.primary_owner.as_ref()?;
-        if window.toplevel()?.wl_surface().id() != *owner {
-            return None;
-        }
-        ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
-            .into_iter()
-            .find_map(|mime| {
-                let (read, write) = UnixStream::pair().ok()?;
-                request_primary_client_selection(&self.seat, mime.into(), write.into()).ok()?;
-                Some(read)
-            })
-    }
-
     /// Open the sheet for an armed gesture. A shake keeps its comet until the
     /// wave starts, so the hand sees at once that it worked.
     fn open_magic(&mut self) {
@@ -1031,7 +1014,6 @@ impl TheCore {
             let y = (point.y as i32 - size.1 / 2).clamp(0, screen.size.h - size.1);
             Rectangle::new(screen.loc + Point::from((x, y)), size.into())
         };
-        let primary = target_window.and_then(|w| self.magic_selection(w));
         self.magic.wave_origin = [pointer.x as f32, pointer.y as f32];
         let Some(mut desktop) = Desktop::new(self, &a.screen) else {
             return;
@@ -1131,7 +1113,6 @@ impl TheCore {
         self.magic.desktop = Some(Box::new(desktop));
         let _ = prewarm.payload.try_send(SheetPayload {
             header,
-            primary,
             picture,
             scan,
         });
@@ -1139,12 +1120,8 @@ impl TheCore {
 }
 
 impl SheetPayload {
-    fn send(mut self, writer: &mut UnixStream) -> Option<()> {
+    fn send(self, writer: &mut UnixStream) -> Option<()> {
         let fd = sealed_memfd(&self.picture)?;
-
-        if let Some(text) = self.primary.and_then(selected_text) {
-            self.header["selection"] = Value::String(text);
-        }
         writer
             .set_write_timeout(Some(Duration::from_secs(4)))
             .ok()?;
@@ -1191,24 +1168,6 @@ impl SheetPayload {
         }
         Some(())
     }
-}
-
-fn selected_text(mut stream: UnixStream) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let mut buf = [0; 16385];
-    let mut len = 0;
-    while len < buf.len() {
-        stream
-            .set_read_timeout(Some(deadline.checked_duration_since(Instant::now())?))
-            .ok()?;
-        let n = stream.read(&mut buf[len..]).ok()?;
-        if n == 0 {
-            let text = std::str::from_utf8(&buf[..len]).ok()?;
-            return (!text.trim().is_empty() && !text.contains('\0')).then(|| text.to_owned());
-        }
-        len += n;
-    }
-    None
 }
 
 const CALENDAR_GRACE: Duration = Duration::from_secs(30);
@@ -2225,7 +2184,6 @@ mod tests {
                 header: json!({}),
                 picture: sample(vec![0; 4]),
                 scan: Rectangle::default(),
-                primary: None,
             })
             .unwrap();
             let (copies, replies) = calloop::channel::sync_channel(1);
@@ -2325,14 +2283,10 @@ mod tests {
         assert!(file.set_len(0).is_err());
         // Header + fd framing delivers exact length-prefixed JSON and fd.
         let (mut tx, mut rx) = UnixStream::pair().unwrap();
-        let (read, mut write) = UnixStream::pair().unwrap();
-        write.write_all(b"selected").unwrap();
-        drop(write);
         SheetPayload {
             header: json!({"pixels":[1,2]}),
             picture: sample(pixels.to_vec()),
             scan: Rectangle::default(),
-            primary: Some(read),
         }
         .send(&mut tx)
         .unwrap();
@@ -2342,7 +2296,7 @@ mod tests {
         rx.read_exact(&mut hdr).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&hdr).unwrap(),
-            json!({"pixels":[1,2],"selection":"selected"})
+            json!({"pixels":[1,2]})
         );
         rx.read_exact(&mut [0]).unwrap();
         assert!(protected("Unlock", "org.pinentry"));

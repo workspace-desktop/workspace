@@ -3291,16 +3291,10 @@ impl SelectionHandler for TheCore {
     fn new_selection(
         &mut self,
         ty: smithay::wayland::selection::SelectionTarget,
-        source: Option<smithay::wayland::selection::SelectionSource>,
-        seat: Seat<Self>,
+        _source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
     ) {
-        // Smithay accepts primary selections only from the keyboard client.
-        // Remember the focused surface at that moment, even if focus later moves.
-        if ty == smithay::wayland::selection::SelectionTarget::Primary {
-            self.magic.primary_owner = source
-                .and_then(|_| seat.get_keyboard()?.current_focus())
-                .map(|s| s.id());
-        } else {
+        if ty == smithay::wayland::selection::SelectionTarget::Clipboard {
             self.clipboard_id = self.clipboard_id.wrapping_add(1);
             self.clipboard = None;
         }

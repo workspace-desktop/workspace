@@ -24,11 +24,11 @@ export function readJson(name, config = false) {
 
 export function writeJson(name, value, config = false) {
     const path = folder(config) + '/' + name;
-    // The thread list is disposable. Avoid a disk sync on every project reply.
     if (config) {
         GLib.file_set_contents_full(path, JSON.stringify(value), GLib.FileSetContentsFlags.CONSISTENT, 0o600);
         return;
     }
+    // The thread list is disposable. Avoid a disk sync on every project reply.
     const tmp = path + '.' + GLib.uuid_string_random();
     GLib.file_set_contents_full(tmp, JSON.stringify(value), GLib.FileSetContentsFlags.NONE, 0o600);
     try {
