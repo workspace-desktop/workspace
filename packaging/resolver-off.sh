@@ -19,9 +19,12 @@ if command -v nmcli > /dev/null 2>&1; then
             servers=$(get ipv4.dns "$id") || { failed="$failed $id"; continue; }
             case ",$(echo "$servers" | tr -d ' ')," in *",$ADDRESS,"*) ;; *) continue ;; esac
             set -- -ipv4.dns "$ADDRESS"
-            # Settings also turned the network's own servers off.
-            [ "$servers" != "$ADDRESS" ] || set -- "$@" ipv4.ignore-auto-dns no
-            [ -n "$(get ipv6.dns "$id")" ] || set -- "$@" ipv6.ignore-auto-dns no
+            # Settings also turned the network's own servers off. With another server
+            # in the list somebody changed the profile since, so the rest is theirs.
+            if [ "$servers" = "$ADDRESS" ]; then
+                set -- "$@" ipv4.ignore-auto-dns no
+                [ -n "$(get ipv6.dns "$id")" ] || set -- "$@" ipv6.ignore-auto-dns no
+            fi
             nmcli connection modify uuid "$id" "$@" || { failed="$failed $id"; continue; }
             changed=1
             name=$(get connection.id "$id")

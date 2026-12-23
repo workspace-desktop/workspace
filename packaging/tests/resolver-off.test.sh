@@ -56,6 +56,7 @@ fresh used
 profile ours 127.0.0.60 yes '' yes auto wlan0
 profile fixed 127.0.0.60 yes '' yes manual ''
 profile mixed '127.0.0.60, 9.9.9.9' yes 2620:fe::fe yes auto ''
+profile four '127.0.0.60,9.9.9.9' yes '' yes auto ''
 profile own 1.1.1.1 yes '' yes auto eth0
 profile near 127.0.0.601 yes '' yes auto ''
 run
@@ -68,6 +69,7 @@ is 'only its device takes the change over' wlan0 "$(cat "$DB/reapplied")"
 is 'another server beside ours stays' 9.9.9.9 "$(now mixed ipv4.dns)"
 is 'and is still the only one asked' yes "$(now mixed ipv4.ignore-auto-dns)"
 is 'its IPv6 server stays the only one too' yes "$(now mixed ipv6.ignore-auto-dns)"
+is 'nor does one without an IPv6 server ask the network' '9.9.9.9 yes yes' "$(now four ipv4.dns) $(now four ipv4.ignore-auto-dns) $(now four ipv6.ignore-auto-dns)"
 is "somebody's own server stays" '1.1.1.1 yes yes' "$(now own ipv4.dns) $(now own ipv4.ignore-auto-dns) $(now own ipv6.ignore-auto-dns)"
 is 'a longer address is another one' 127.0.0.601 "$(now near ipv4.dns)"
 is 'a fixed address without a server is named' 1 "$(grep -c 'name-fixed has a fixed address' <<< "$OUT")"
