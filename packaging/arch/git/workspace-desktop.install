@@ -1,0 +1,16 @@
+post_install() {
+    echo 'Log out and choose Workspace at the login screen.'
+    local home
+    while IFS=: read -r _ _ uid _ _ home _; do
+        if [ "$uid" -ge 1000 ] && [ -e "$home/.config/systemd/user/workspace-compositor.service" ]; then
+            echo "$home has its own Workspace install, which is used instead of this package."
+        fi
+    done < /etc/passwd
+}
+
+post_upgrade() {
+    post_install
+    if systemctl -q is-active workspace-resolver 2>/dev/null; then
+        echo 'Run "systemctl restart workspace-resolver" to use the new DNS resolver.'
+    fi
+}

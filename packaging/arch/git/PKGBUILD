@@ -1,0 +1,71 @@
+# Builds Workspace from the newest commit on develop.
+pkgname=workspace-desktop-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Wayland desktop with a Rust compositor and a GTK shell'
+arch=(x86_64 aarch64)
+url='https://github.com/SilasVogt/Workspace'
+license=(GPL-3.0-only)
+depends=(
+    bash coreutils curl dbus gawk gcc-libs gdk-pixbuf2 gjs glib2 glibc graphene grep
+    gtk4 gtk4-layer-shell hicolor-icon-theme libinput librsvg libseat.so libsecret libsoup3
+    libxkbcommon mesa pam pango pipewire pixman polkit procps-ng sed sqlite systemd
+    systemd-libs util-linux xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils
+    xkeyboard-config
+)
+makedepends=(cargo clang git pkgconf)
+optdepends=(
+    'adwaita-icon-theme: icons'
+    'bluez-utils: Bluetooth settings'
+    'bubblewrap: desktop widgets'
+    'ddcutil: brightness of external monitors'
+    'gst-plugin-va: screen recording on the graphics card'
+    'gst-plugins-bad: screen recording'
+    'gst-plugins-good: screen recording and sounds in the welcome tour'
+    'libarchive: installing extensions from Settings'
+    'networkmanager: network settings'
+    'pipewire-audio: alert and device sounds'
+    'pipewire-pulse: volume in the bar'
+    'python: emptying old trash, account pictures and GitHub runners in Settings'
+    'ttf-font: text in apps and the shell'
+    'wireplumber: sound'
+    'xdg-desktop-portal-wlr: screen sharing'
+    'xorg-xwayland: X11 apps'
+    'xwayland-satellite: X11 apps'
+)
+provides=(workspace-desktop)
+conflicts=(workspace-desktop)
+backup=(etc/pam.d/the-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
+# LTO objects from makepkg's flags don't link with Rust's own.
+options=(!debug !lto)
+install=workspace-desktop.install
+source=("workspace::git+$url.git#branch=develop")
+sha256sums=(SKIP)
+_crates=(the-core the-voice the-scratch the-storage the-usage the-resolver)
+
+pkgver() {
+    cd workspace
+    printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd workspace
+    for crate in "${_crates[@]}"; do
+        cargo fetch --locked --manifest-path "m0/$crate/Cargo.toml"
+    done
+}
+
+build() {
+    cd workspace
+    export CARGO_TARGET_DIR="$srcdir/target"
+    for crate in "${_crates[@]}"; do
+        cargo build --release --frozen --manifest-path "m0/$crate/Cargo.toml"
+    done
+}
+
+package() {
+    cd workspace
+    printf 'version=%s\ncommit=%s\nbuilt=%s\narch=%s\n' "$pkgver" "$(git rev-parse HEAD)" \
+        "$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%FT%TZ)" "$CARCH" > m0/BUILD-INFO
+    packaging/stage.sh "$pkgdir" --pam arch --bin "$srcdir/target/release"
+}

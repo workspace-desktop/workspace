@@ -219,6 +219,9 @@ jobs:
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
           done
 
+      - name: Licence texts match the Rust packages
+        run: $AS_RUNNER python3 -B packaging/licenses.py --check
+
       - name: Tests
         working-directory: m0/the-core
         run: $AS_RUNNER cargo test --locked
@@ -623,6 +626,7 @@ jobs:
 
       - name: Session script tests
         run: |
+          $AS_RUNNER bash packaging/tests/resolver-off.test.sh
           $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
           $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh
