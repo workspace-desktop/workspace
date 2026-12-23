@@ -1,7 +1,10 @@
 """Exercise the local Trash cleaner with directories created by the test."""
 
+import ctypes
 from datetime import datetime
+import errno
 import importlib.util
+from itertools import product
 import os
 from pathlib import Path
 import tempfile
@@ -188,16 +191,88 @@ class CleanupTest(unittest.TestCase):
     def test_an_entry_whose_record_cannot_be_moved_keeps_its_name(self):
         (self.files / "old").touch()
         self.metadata("old")
-        rename = os.rename
+        move = CLEANER.move
 
-        def fail(name, *args, **kwargs):
+        def fail(name, *args):
             if name == "old.trashinfo":
                 raise PermissionError("no")
-            rename(name, *args, **kwargs)
+            move(name, *args)
 
-        with patch.object(CLEANER.os, "rename", fail):
+        with patch.object(CLEANER, "move", fail):
             self.assertEqual(self.cleanup(), 1)
         self.assertEqual(self.left(), ["files", "files/old", "info", "info/old.trashinfo"])
+
+    def test_a_file_system_without_safe_renames_keeps_everything(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+
+        def fail(*args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+        with patch.object(CLEANER.LIBC, "renameat2", fail):
+            self.assertEqual(self.cleanup(), 1)
+        self.assertEqual(self.left(), ["files", "files/old", "info", "info/old.trashinfo"])
+
+    def stopped_after(self, moves, step):
+        """Run step in a process that ends right after that many moves. False if it made fewer."""
+        child = os.fork()
+        if child == 0:
+            move, count = CLEANER.move, 0
+
+            def counted(*args):
+                nonlocal count
+                move(*args)
+                count += 1
+                if count == moves:
+                    os._exit(9)
+
+            CLEANER.move = counted
+            try:
+                step()
+            finally:
+                os._exit(0)
+        return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+
+    def test_a_run_that_stops_after_any_move_loses_nothing(self):
+        def newer(record):
+            (self.files / "old").write_text("newer")
+            if record:
+                (self.info / "old.trashinfo").write_text("newer")
+
+        def rollback(record):
+            def fail(*args):
+                newer(record)
+                raise PermissionError("read-only")
+
+            with patch.object(CLEANER, "remove_entry", fail):
+                self.cleanup()
+
+        def recovery(record):
+            slot = self.trash / CLEANER.WORK / "new-1"
+            slot.mkdir(parents=True)
+            (self.files / "old").rename(slot / "old")
+            (self.info / "old.trashinfo").rename(slot / "old.trashinfo")
+            newer(record)
+            self.cleanup()
+
+        for step, record in product((rollback, recovery), (True, False)):
+            for moves in range(1, 9):
+                with self.subTest(step=step.__name__, record=record, moves=moves):
+                    for path in (*self.files.iterdir(), *self.info.iterdir()):
+                        path.unlink()
+                    (self.files / "old").write_text("mine")
+                    self.metadata("old")
+                    stopped = self.stopped_after(moves, lambda: step(record))
+                    self.assertEqual(CLEANER.cleanup(self.data, 30, datetime(2026, 10, 2)), 0)
+                    entries = {p.read_text(): p.name for p in self.files.iterdir()}
+                    self.assertIn("Path=", (self.info / f"{entries['mine']}.trashinfo").read_text())
+                    self.assertFalse((self.trash / CLEANER.WORK).exists())
+                    if not stopped:
+                        self.assertEqual(sorted(entries), ["mine", "newer"])
+                        break
+            else:
+                self.fail("the run never came to its end")
 
     def test_an_interrupted_run_is_finished_by_the_next_one(self):
         work = self.trash / CLEANER.WORK

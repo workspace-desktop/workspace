@@ -16,9 +16,10 @@ import sys
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 INFO_LIMIT = 16 * 1024
 # Entries are deleted in this folder of the Trash. Nobody can restore one from there halfway.
-# Each one is in a folder of its own, called "new" plus a number until it is checked, then
-# "expired" plus the number.
+# Each one is in a folder of its own, called "new" plus a number. While the entry is being
+# deleted, after the check, the folder is called "expired" plus the number.
 WORK = ".workspace-cleanup"
+LIBC = ctypes.CDLL(None, use_errno=True)
 RENAME_NOREPLACE = 1
 DELETION_DATE = re.compile(rb"DeletionDate=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})")
 
@@ -130,21 +131,21 @@ def exists(parent, name):
 
 
 def move(name, source, new_name, target):
-    """Rename without ever replacing something that has the new name."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(source, os.fsencode(name), target, os.fsencode(new_name), RENAME_NOREPLACE) == 0:
-        return
-    code = ctypes.get_errno()
-    # Some file systems, such as NFS, do not know the flag.
-    if code != errno.EINVAL:
+    """Rename without ever replacing something that has the new name.
+
+    Some file systems, such as NFS, cannot do that. The first move of an entry fails
+    there, so the Trash stays as it is.
+    """
+    if LIBC.renameat2(source, os.fsencode(name), target, os.fsencode(new_name), RENAME_NOREPLACE) != 0:
+        code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), name)
-    if exists(target, new_name):
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), new_name)
-    os.rename(name, new_name, src_dir_fd=source, dst_dir_fd=target)
 
 
-def put_back(slot, files, info):
-    """Move an entry and its record back to the Trash, under a new name if the old one is taken."""
+def put_back(slot, token, files, info):
+    """Move an entry and its record back to the Trash, under the token if the old name is taken.
+
+    A run can stop after any of the moves. The next one must then choose the same name.
+    """
     # On overlayfs a folder that is already open does not list what came in later.
     with directory(".", slot) as fresh:
         names = sorted(os.listdir(fresh), key=len)
@@ -152,7 +153,10 @@ def put_back(slot, files, info):
         return
     # The entry comes in first and goes out last, so what is alone here is the entry.
     name, record = names[0], names[1] if len(names) > 1 else None
-    for new_name in (name, secrets.token_hex(8)):
+    renamed = not record and exists(info, f"{token}.trashinfo")
+    for new_name in (token,) if renamed else (name, token):
+        if exists(files, new_name):
+            continue
         try:
             if record:
                 move(record, slot, f"{new_name}.trashinfo", info)
@@ -177,7 +181,7 @@ def finish(work, files, info, device):
                 remove_entry(work, name, entry_stat(work, name), device)
             else:
                 with directory(name, work) as slot:
-                    put_back(slot, files, info)
+                    put_back(slot, name.removeprefix("new-"), files, info)
                 os.rmdir(name, dir_fd=work)
         except (OSError, RecursionError):
             errors += 1
@@ -195,17 +199,20 @@ def remove_expired(work, files, info, name, saved, device):
     os.mkdir(folder, 0o700, dir_fd=work)
     with directory(folder, work) as slot:
         try:
-            os.rename(name, name, src_dir_fd=files, dst_dir_fd=slot)
-            os.rename(record, record, src_dir_fd=info, dst_dir_fd=slot)
+            move(name, files, name, slot)
+            move(record, info, record, slot)
             # The move changes the ctime, and of a folder maybe the mtime, so this leaves them out.
             moved, written = entry_stat(slot, name), entry_stat(slot, record)
             if (moved.st_ino, written.st_ino, written.st_mtime_ns) == (entry.st_ino, saved[1], saved[3]):
                 os.rename(folder, f"expired-{token}", src_dir_fd=work, dst_dir_fd=work)
-                folder = f"expired-{token}"
-                remove_entry(slot, name, moved, device)
-                os.unlink(record, dir_fd=slot)
+                try:
+                    remove_entry(slot, name, moved, device)
+                    os.unlink(record, dir_fd=slot)
+                finally:
+                    # What could not be deleted goes back, also when a later run has to do it.
+                    os.rename(f"expired-{token}", folder, src_dir_fd=work, dst_dir_fd=work)
         finally:
-            put_back(slot, files, info)
+            put_back(slot, token, files, info)
             os.rmdir(folder, dir_fd=work)
 
 
