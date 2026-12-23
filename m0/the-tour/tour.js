@@ -908,14 +908,8 @@ class Tour {
         if (!now) return;
         if (layoutOwed(place, now.layouts, now.windows, desk !== null)) {
             await this.world.setLayout(place.ws, place.was);
-            // The Core answers before it has done it, and a lesson that starts now reads the layout.
-            for (let i = 0; ; i++) {
-                const then = await this.world.workspaces();
-                if (then?.layouts[place.ws] === place.was) break;
-                // The note stays until the layout is back, and the next lesson or the next start tries again.
-                if (!then || i === 20) return;
-                await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
-            }
+            // The note stays until the layout is back, and the next lesson or the next start tries again.
+            if (!await this.world.arranged(place.ws, place.was)) return;
         }
         this.save({ place: null });
     }

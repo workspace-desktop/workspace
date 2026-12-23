@@ -156,6 +156,19 @@ export class World {
         return layouts === null || !all ? null : { layouts: list(layouts), windows: all };
     }
 
+    /**
+     * Wait until workspace `ws` has the layout `mode`: the Core answers before it has done
+     * it. False when it does not answer any more, or after a second.
+     */
+    async arranged(ws, mode) {
+        for (let i = 0; ; i++) {
+            const now = await this.workspaces();
+            if (now?.layouts[ws] === mode) return true;
+            if (!now || i === 20) return false;
+            await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
+        }
+    }
+
     /** Read the list again. Signals that arrive meanwhile lead to one more read, and everybody waits for that. */
     windows() {
         this.again = true;

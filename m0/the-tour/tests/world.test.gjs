@@ -62,6 +62,18 @@ async function run() {
     try { await show(1, [[1, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'no note, no layout');
 
+    // The note of a layout goes only when the layout is back.
+    const { workspaces } = world;
+    let asked = 0;
+    const answers = (f) => { asked = 0; world.workspaces = async () => { const mode = f(asked++); return mode && { layouts: ['floating', mode], windows: [] }; }; };
+    answers((i) => (i < 3 ? 'floating' : 'tiled'));
+    check(await world.arranged(1, 'tiled') && asked === 4, 'it waits until the layout is there');
+    answers(() => null);
+    check(!await world.arranged(1, 'tiled') && asked === 1, 'no answer ends the wait');
+    answers(() => 'floating');
+    check(!await world.arranged(1, 'tiled') && asked === 21, 'a layout that does not come ends it too');
+    world.workspaces = workspaces;
+
     // A letter that arrives after its room closed, also behind the next room's letter.
     const replies = [];
     const closed = [];
