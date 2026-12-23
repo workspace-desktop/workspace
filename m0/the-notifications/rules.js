@@ -41,6 +41,8 @@ export function ruleFor(config, key) {
     };
 }
 
+export const showsCards = (rule) => rule.allow && rule.banners;
+
 export function soundsEnabled(config, alertSound) {
     return typeof config?.sounds === 'boolean' ? config.sounds : alertSound !== 'none';
 }
@@ -51,7 +53,7 @@ export function deliveryFor(rule, urgency, { dnd, sounds, suppressSound }) {
     return {
         urgency: effectiveUrgency,
         history: rule.allow,
-        banner: rule.allow && rule.banners && (!dnd || effectiveUrgency === 2),
+        banner: showsCards(rule) && (!dnd || effectiveUrgency === 2),
         sound: rule.allow && rule.sounds && sounds && !dnd && !suppressSound,
     };
 }

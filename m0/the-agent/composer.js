@@ -20,7 +20,7 @@ const LAST_TIME = 3600000;
 const LONGEST = 56000;
 const dot = () => new Gtk.Box({ css_classes: ['busy-dot'], valign: Gtk.Align.CENTER, tooltip_text: 'Working' });
 
-export function composer({ dir, cfg, width, selection, submit, event, voiceButton, interact = () => {} }) {
+export function composer({ dir, cfg, width, submit, event, voiceButton, interact = () => {} }) {
     const widget = box(true, 12);
     const heard = label('', { visible: false, css_classes: ['dim-label'], lines: 3, ellipsize: Pango.EllipsizeMode.END });
     widget.append(heard);
@@ -406,25 +406,24 @@ export function composer({ dir, cfg, width, selection, submit, event, voiceButto
             send.sensitive = false;
         }
         if (t && !panel) {
-            const selected = selection();
-            const request = question(text, selected);
+            const request = question(text);
             name.label = t.title;
             send.label = sendLabel(t);
             send.tooltip_text = null;
             if (t.kind === 'agent') {
                 const a = t.agent;
                 tile.icon_name = a.kind === 'web' ? 'web-browser-symbolic' : a.kind === 'local' ? 'computer-symbolic' : 'utilities-terminal-symbolic';
-                problem ||= unavailable(a, { ...cfg, default: a.id }, !selected);
+                problem ||= unavailable(a, { ...cfg, default: a.id }, true);
                 what.label = recipient(a);
                 if (needsApp(a)) {
                     const link = handOffUri(a, request);
                     what.label = (link ? 'Opens a draft' : 'Copies the message') +
-                        (a.kind === 'web' ? ' for ' + a.host : '') + (selected ? '.' :
-                            link ? '. Paste the picture there.' : '. Paste the text and picture there.');
+                        (a.kind === 'web' ? ' for ' + a.host : '') +
+                        (link ? '. Paste the picture there.' : '. Paste the text and picture there.');
                 }
             } else if (t.kind === 'bot') {
                 tile.icon_name = 'user-available-symbolic';
-                what.label = selected ? 'Send the draft in Grok Bot.' : 'Paste the picture and send in Grok Bot.';
+                what.label = 'Paste the picture and send in Grok Bot.';
                 if (Array.from(request).length > 1000) problem = 'Grok Bot accepts up to 1,000 characters.';
             } else {
                 const duplicate = dir.threads.some(a => a.title === t.title && a.id !== t.id && a.root === t.root);
@@ -433,7 +432,7 @@ export function composer({ dir, cfg, width, selection, submit, event, voiceButto
                     if (!t.projectId || dir.verified.get(t.path) !== t.projectId)
                         problem = 'Open T3 Code to start a thread there';
                 } else if (duplicate) name.label += ' · ' + t.id.slice(0, 8);
-                if (request.length > messageLimit) problem = 'T3 Code accepts up to 32,768 characters. Shorten the message or selection.';
+                if (request.length > messageLimit) problem = 'T3 Code accepts up to 32,768 characters. Shorten the message.';
                 reconnect.visible = !panel && !!dir.offline;
                 const project = t.kind === 'project' ? t.title : t.root ? projectName(t) : 'project ' + (t.projectId || 'unknown');
                 what.label = 'T3 Code, ' + project;

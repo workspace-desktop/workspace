@@ -69,7 +69,7 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
     let threads = cached();
     let thread = null, several = 0;
     if (!name) {
-        const places = [...new Set(threads.map(t => t.path))].slice(0, 3);
+        const places = [...new Set(threads.length ? threads.map(t => t.path) : paths())].slice(0, 3);
         const now = (await fresh(places)).flat().filter(Boolean);
         thread = (now.length ? now : threads).sort(newest)[0];
     } else {

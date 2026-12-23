@@ -34,13 +34,12 @@ for (const patch of [{ title: 'Text\r\nBEGIN:VALARM' }, { date: '2027-02-29' }, 
     assert.equal(appointment({ ...event, ...patch }), null);
 assert.deepEqual(appointmentReply('```json\n' + JSON.stringify(event) + '\n```'), event);
 assert.equal(appointmentReply('```json\n{}\n```'), null);
-assert(question('Add to calendar', null, new Date(2028, 1, 29)).includes('2028-02-29'));
+assert(question('Add to calendar', new Date(2028, 1, 29)).includes('2028-02-29'));
 const file = calendar(event, 'uid');
 assert(file.includes('SUMMARY:Meeting\\, lunch\\;'));
 assert(file.split('\r\n').every(s => Buffer.byteLength(s) <= 75));
 assert(!file.includes('VALARM'));
-assert.equal(question('Ask', null), 'Ask');
-assert.equal(question('Ask', '<a>'), 'Ask\n\nSelected text:\n<a>');
+assert.equal(question('Ask'), 'Ask');
 for (const [preset, turns] of [['high', 3], ['gentle', 3], ['standard', 3], ['low', 4], ['firm', 5]]) {
     const detect = practice(preset);
     for (let n = 0; n <= turns + 1; n++) {

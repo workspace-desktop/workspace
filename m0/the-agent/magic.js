@@ -146,12 +146,11 @@ export function calendar(event, uid, now = new Date()) {
 }
 
 export const choices = ['What is this?', 'Explain the error', 'Copy the text', 'Translate', 'Add to calendar'];
-export function question(prompt, selection, now = new Date()) {
+export function question(prompt, now = new Date()) {
     const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
-    const instruction = prompt === choices[4]
+    return prompt === choices[4]
         ? 'Today is ' + today + '. Return only a JSON object with title, date (YYYY-MM-DD), start and end (HH:MM), location (or empty string). Use local time.'
         : prompt === choices[2] ? 'Transcribe the text exactly.' : prompt;
-    return instruction + (selection ? '\n\nSelected text:\n' + selection : '');
 }
 
 // Keep these distances, turn counts and timing limits in sync with Core's shake.rs.

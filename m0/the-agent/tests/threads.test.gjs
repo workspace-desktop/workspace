@@ -37,6 +37,8 @@ async function run() {
     r = await ask('open', 'trailer');
     check(r.say.endsWith('Another thread has that name.'), r.say);
     check((await ask('open', '')).link.endsWith('Loginpage'), 'the newest of all');
+    r = await answer({ want: 'open' }, { ...found, cached: () => [] });
+    check(r.say === 'Opened "Login page".', 'the newest of all with an empty cache: ' + r.say);
     r = await ask('tell', 'gtk', 'Fix & test "it"?');
     check(r.link === 't3code://threads/env/ReplaceGTKWithRustUI?prompt=Fix%20%26%20test%20%22it%22%3F' && r.say.includes('Press Enter'), r.link);
     r = await ask('open', 'shopping list');

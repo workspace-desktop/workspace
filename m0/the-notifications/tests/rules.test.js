@@ -1,4 +1,4 @@
-import { DEFAULT_RULE, MAX_APPS, notificationApp, ruleFor, soundsEnabled, deliveryFor } from '../rules.js';
+import { DEFAULT_RULE, MAX_APPS, notificationApp, ruleFor, showsCards, soundsEnabled, deliveryFor } from '../rules.js';
 import { MAX_THEME_CACHE, OWN_SOUND, SoundPlayer, resolveThemeSound, soundRequest } from '../sound.js';
 import { SeenApps } from '../seen-apps.js';
 import GLib from 'gi://GLib';
@@ -37,6 +37,8 @@ check('global sound switch and the suppress-sound hint both mute playback',
 const saved = ruleFor({ apps: { 'name:Mail': { lockScreen: false, priority: 'low', banners: null } } }, 'name:Mail');
 check('stored lock screen setting survives and invalid rule values use defaults',
     !saved.lockScreen && saved.priority === 'normal' && saved.banners);
+check('cards on screen stay only while their app may show some', showsCards(DEFAULT_RULE) &&
+    !showsCards({ ...DEFAULT_RULE, allow: false }) && !showsCards({ ...DEFAULT_RULE, banners: false }));
 check('unconfigured apps reuse the frozen default rule',
     ruleFor({}, 'name:Unconfigured') === DEFAULT_RULE && ruleFor({ apps: { 'name:Bad': null } }, 'name:Bad') === DEFAULT_RULE);
 check('an explicit switch setting takes precedence over a legacy silent alert',

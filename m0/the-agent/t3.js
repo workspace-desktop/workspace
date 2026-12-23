@@ -5,7 +5,7 @@ import Gio from 'gi://Gio';
 import { findProgram } from './registry.js';
 import { settings, writeAll } from './magic-agent.js';
 import { threadRoute } from './destinations.js';
-import { readJson, writeJson, prunePictures, savePicture } from './magic-store.js';
+import { readJson, writeJson, savePicture } from './magic-store.js';
 
 const home = GLib.get_home_dir();
 const validId = id => typeof id === 'string' && /^[\w][\w-]{0,127}$/.test(id);
@@ -246,7 +246,6 @@ export function t3Connection() {
         listTargets(changed) {
             notify = changed;
             if (settings().localOnly) return;
-            try { prunePictures(); } catch { /* Cache storage is optional for listing. */ }
             threads = cachedThreads();
             if (!executable()) return notify({ missing: true, paths, threads, loaded, verified, failed });
             const recent = [...new Set(threads.map(t => t.path))];

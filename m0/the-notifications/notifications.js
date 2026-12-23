@@ -46,7 +46,7 @@ import {
 } from './limits.js';
 import { mayReplace, mayClose, IdentityCache } from './identity.js';
 import { normalToastsToShow } from './fit.js';
-import { notificationApp, ruleFor, soundsEnabled, deliveryFor } from './rules.js';
+import { notificationApp, ruleFor, showsCards, soundsEnabled, deliveryFor } from './rules.js';
 import { SeenApps } from './seen-apps.js';
 import { SoundPlayer, soundRequest } from './sound.js';
 
@@ -167,6 +167,8 @@ function reloadNotificationConfig(doc) {
     notificationConfig = doc.notifications ?? {};
     alertSound = doc.shell?.alertSound;
     if (!soundsEnabled(notificationConfig, alertSound)) soundPlayer.stop();
+    // Cards of an app the user just turned off go too, also those that wait.
+    closeToasts((t) => !showsCards(ruleFor(notificationConfig, t.appKey)), 1);
     if (shellImpl?.get_connection()) shellImpl.emit_signal('PreferencesChanged', null);
 }
 
@@ -182,7 +184,7 @@ const stacks = {
     normal: { win: null, box: null, layer: LayerShell.Layer.TOP },
     critical: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
 };
-// id -> { widget, timer, critical, shown, remainingMs, since }, in arrival
+// id -> { widget, appKey, timer, critical, shown, remainingMs, since }, in arrival
 // order. A toast is in here from Notify until it closes, whether it is on
 // screen (shown) or waiting for room (see fitToasts). remainingMs is what is
 // left of its expiry (0: sticky), counted only while it is shown; since is
@@ -739,7 +741,7 @@ function showToast(n, wasShown = false) {
     const timeout = n.expireMs === 0 || n.urgency === URGENCY_CRITICAL
         ? 0 // sticky
         : (n.expireMs > 0 ? n.expireMs : DEFAULT_TIMEOUT_MS);
-    const entry = { widget: card, timer: 0, critical, shown: false, remainingMs: timeout, since: 0 };
+    const entry = { widget: card, appKey: n.appKey, timer: 0, critical, shown: false, remainingMs: timeout, since: 0 };
     if (wasShown && !critical) {
         // Rebuilt in order with the new entry before the first waiting one.
         const old = [...liveToasts];

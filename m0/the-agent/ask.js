@@ -3,7 +3,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { settings, needsApp, writeAll } from './magic-agent.js';
-import { handOffUri } from './registry.js';
+import { handOffUri, programDirs } from './registry.js';
 import { website } from './destinations.js';
 import { validModel } from './config.js';
 
@@ -165,6 +165,10 @@ async function cli(options, cancel, emit) {
     const flags = Gio.SubprocessFlags;
     const launcher = new Gio.SubprocessLauncher({ flags: flags.STDIN_PIPE | flags.STDOUT_PIPE | flags.STDERR_SILENCE });
     launcher.set_cwd(dir);
+    // An assistant from npm starts with `env node`, and that can be in a
+    // folder of nvm or fnm that only a terminal has in its PATH.
+    launcher.setenv('PATH', [...new Set([GLib.path_get_dirname(options.agent.path),
+        ...(GLib.getenv('PATH') ?? '').split(':').filter(d => d.startsWith('/')), ...programDirs()])].join(':'), true);
     for (const key of ['LD_PRELOAD', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'WAYLAND_DISPLAY', 'DISPLAY',
         'DBUS_SESSION_BUS_ADDRESS', 'CORE_WAYLAND_DISPLAY', 'THESHELL_CONFIG',
         'GSK_RENDERER', 'GDK_DISABLE', 'GJS_DISABLE_JIT', 'THESHELL_MAGIC_DIR', 'THESHELL_MAGIC_CORE']) launcher.unsetenv(key);

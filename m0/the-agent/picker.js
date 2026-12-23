@@ -7,6 +7,7 @@ import { websites } from './destinations.js';
 import { listAgents } from './registry.js';
 import { fold } from './transcript.js';
 import { settings } from './magic-agent.js';
+import { prunePictures } from './magic-store.js';
 import { t3Connection, offlineMessage } from './t3.js';
 
 export const box = (vertical = false, spacing = 8) => new Gtk.Box({
@@ -142,7 +143,9 @@ export async function directory(cfg, custom, connection = t3Connection()) {
     const dir = {
         connection, saved, agents, local: cfg.localOnly, paths: [], threads: [], loaded: new Set(), verified: new Map(), failed: new Set(),
         start() {
-            if (started || cfg.localOnly) return;
+            if (started) return;
+            try { prunePictures(); } catch { /* There may be no folder yet. */ }
+            if (cfg.localOnly) return;
             started = true;
             connection.listTargets(data => { Object.assign(dir, data); dir.changed?.(); });
         },

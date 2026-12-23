@@ -31,8 +31,8 @@ async function run() {
     const calls = [], packets = [];
     let speech, now = 0, touched = false, status = '';
     const reports = [];
-    let calendar = false, selection = 'Send to Hal';
-    const draft = composer({ dir, cfg, width: 310, selection: () => selection, event: () => { calendar = true; },
+    let calendar = false;
+    const draft = composer({ dir, cfg, width: 310, event: () => { calendar = true; },
         interact() { touched = true; status = ''; },
         voiceButton(transcribe, entry, preview, prepare, below) {
             speech = talk({ key: 'F9', entry, below, transcribe, preview, prepare, now: () => now,
@@ -123,10 +123,8 @@ async function run() {
     draft.entry.emit('activate');
     check(calls.length === 1 && calls[0].join('/') === 'one/Test', 'Enter confirms visible draft');
     check(JSON.parse(read(stored)).key === 'thread:local/one', 'the last destination is stored');
-    selection = 'a'.repeat(32768);
-    draft.refresh();
+    draft.entry.text = 'a'.repeat(32769);
     check(!find('Send').sensitive && widgets().some(w => w instanceof Gtk.Label && w.label.includes('32,768')), 'review length limit');
-    selection = 'Send to Hal';
     draft.reset();
     dir.offline = true;
     dir.changed();
@@ -395,7 +393,9 @@ async function run() {
         speech.release(Gdk.KEY_F9);
         speech.receive([turn, 'piece', 'Kept.']);
         speech.receive([turn, 'partial', 'and more']);
+        check(draft.typed() === 'Before', 'the message waits for the end of dictation');
         end();
+        check(draft.typed() === draft.entry.text, 'a sheet that leaves can keep the finished words');
         check(draft.entry.text === (turn === 8 ? 'Before Kept. and more' : 'Before Kept.') && draft.entry.editable, 'a failure or Escape keeps finished words');
         check(turn !== 8 || status === 'The microphone is gone.', 'and a failure says what went wrong');
     }
@@ -435,6 +435,15 @@ async function run() {
         try { await openBot({ ...options, message: local ? 'test' : 'x'.repeat(1001) }); } catch { /* expected */ }
         check(events.length === 2, 'length limit and local policy');
     }
+    // Pictures older than a week go when a sheet opens, also in local-only mode.
+    const [old, young] = [8, 6].map(days => {
+        const path = folder() + '/crop-' + GLib.uuid_string_random() + '.png';
+        write(path, 'x');
+        Gio.File.new_for_path(path).set_attribute_uint64('time::modified', Date.now() / 1000 - days * 86400, 0, null);
+        return path;
+    });
+    (await directory({ ...cfg, localOnly: true }, null, { listTargets() { throw Error('asked T3 Code'); } })).start();
+    check(!GLib.file_test(old, GLib.FileTest.EXISTS) && GLib.file_test(young, GLib.FileTest.EXISTS), 'old pictures are gone');
     const url = googleEvent({ title: 'A & B', date: '2027-02-28', start: '10:00', end: '10:30', location: '&x=1' });
     check(url === 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=A%20%26%20B&dates=20270228T100000/20270228T103000&location=%26x%3D1', 'calendar URL');
     print('GTK composer, presets and handoffs passed.');

@@ -58,6 +58,11 @@ case "$*" in *skills.include_instructions=false*) ;; *) exit 1;; esac
 cat >/dev/null
 printf 'a\\000b'`);
     check((await ask({ agent, prompt, picture: script })).text === 'ab', 'Codex picture and NUL in answer');
+    // An npm program of nvm: its `node` is beside it and not in the PATH.
+    GLib.file_set_contents(root + '/magic-node', '#!/bin/sh\ncat\n');
+    GLib.spawn_sync(null, ['/usr/bin/chmod', '700', root + '/magic-node'], null, 0, null);
+    GLib.file_set_contents(script, '#!/usr/bin/env magic-node\n');
+    check((await ask({ agent, prompt })).text === prompt, 'a runtime beside the assistant');
     make(`case "$*" in *--restricted*--tools*--strict-mcp-config*) ;; *) exit 1;; esac
 cat >/dev/null
 echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"Hello"}}}'

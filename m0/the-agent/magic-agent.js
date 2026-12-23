@@ -82,6 +82,6 @@ export function unavailable(agent, cfg, picture) {
     if (!agent?.installed || cfg.default !== agent.id) return 'Choose an installed assistant in AI assistants.';
     if (cfg.localOnly && (agent.kind !== 'local' || agent.sendsAway !== false)) return 'Only local assistants are allowed.';
     if (agent.kind === 'local' && !cfg.localModel) return 'Choose a local model in AI assistants.';
-    if (picture && !agent.pictures) return agent.name + ' cannot see pictures. Select text first.';
+    if (picture && !agent.pictures) return agent.name + ' cannot see pictures.';
     return '';
 }

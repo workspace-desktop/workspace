@@ -392,7 +392,11 @@ function vanish() {
 // Cancel, Escape and a finished request drop the message. Anything else that
 // takes the sheet away keeps it for the next one.
 function dismiss() { leave(''); }
-function interrupt() { leave(destination.visible && draft?.typed() || ''); }
+function interrupt() {
+    // Dictation first: it puts the finished words into the message.
+    speech?.cancel();
+    leave(destination.visible && draft?.typed() || '');
+}
 let pendingCopy;
 function copied(ok) {
     const { resolve, reject, limit } = pendingCopy ?? {};
@@ -593,7 +597,7 @@ function restore(target, more = false) {
 async function submit(target, prompt) {
     if (busy || closing || !destination.visible || !prompt) return;
     const agent = target.agent;
-    const request = question(prompt, null);
+    const request = question(prompt);
     const cancel = new Gio.Cancellable();
     touched = true;
     busy = cancel;
@@ -911,7 +915,8 @@ async function openSheet() {
         return;
     }
     const headerLen = new DataView(lenBytes.buffer).getUint32(0);
-    if (headerLen <= 0 || headerLen > 128 * 1024) throw Error('Invalid header size');
+    // A kept message has up to 56000 characters. JSON takes up to 6 bytes for one.
+    if (headerLen <= 0 || headerLen > 512 * 1024) throw Error('Invalid header size');
     meta = JSON.parse(new TextDecoder().decode(readExact(input, headerLen)));
     const [w, h] = meta.screen;
     {
@@ -980,8 +985,7 @@ async function openSheet() {
         });
         return speech.mic;
     }
-    draft = composer({ dir, cfg, width: width - 32, selection: () => null,
-        submit, event: reviewEvent, voiceButton, interact });
+    draft = composer({ dir, cfg, width: width - 32, submit, event: reviewEvent, voiceButton, interact });
     destination.append(draft.widget);
     const { entry } = draft;
     scroll.width_request = width;
