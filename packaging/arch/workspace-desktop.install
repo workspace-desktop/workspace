@@ -14,8 +14,3 @@ post_upgrade() {
         echo 'Run "systemctl restart workspace-resolver" to use the new DNS resolver.'
     fi
 }
-
-# pacman goes on with the removal even when this fails.
-pre_remove() {
-    /usr/lib/workspace/resolver-off
-}

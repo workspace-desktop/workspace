@@ -30,8 +30,14 @@ MIT = (ROOT / 'packaging/licenses/MIT.txt').read_text().strip()
 APACHE = (ROOT / 'packaging/licenses/Apache-2.0.txt').read_text().strip()
 
 
+# Packages without a licence text and without authors, with the holders their
+# repository names.
+HOLDERS = {'harfrust': ['HarfBuzz developers', '2020 Yevhenii Reizner']}
+
+
 def fenced(text):
-    return f'```\n{text.strip()}\n```\n'
+    fence = '`' * max(3, 1 + max(map(len, re.findall('`+', text)), default=0))
+    return f'{fence}\n{text.strip()}\n{fence}\n'
 
 
 def credits():
@@ -91,15 +97,26 @@ def packages():
 def texts(package):
     """The licence texts to reproduce. MIT is enough where a package offers it."""
     license = package['license'] or ''
-    names = sorted(p for p in Path(package['manifest_path']).parent.iterdir()
-                   if p.is_file() and LICENSE_FILE.match(p.name))
+    folder = Path(package['manifest_path']).parent
+    found = sorted(p for p in folder.rglob('*') if p.is_file() and LICENSE_FILE.match(p.name))
+    names = [p for p in found if p.parent == folder]
+    if not names and package['license_file']:
+        names = [folder / package['license_file']]
     if ' AND ' not in license and re.search(r'\bMIT\b', license):
         names = [p for p in names if 'mit' in p.name.lower()] or names
-    found = [p.read_text(errors='replace').strip() for p in names]
-    if found:
-        return found
-    authors = ', '.join(re.sub(r'\s*<.*?>', '', a) for a in package['authors']) or 'the authors'
-    return [f'Copyright (c) {authors}\n\n{MIT}' if 'MIT' in license else APACHE]
+    # Code from elsewhere has its own text beside it. Fonts for tests don't ship.
+    names += [p for p in found if p.parent != folder and p not in names
+              and p.relative_to(folder).parts[0] != 'tests']
+    if names:
+        return [p.read_text(errors='replace').strip() for p in names]
+    holders = HOLDERS.get(package['name']) or [
+        ', '.join(re.sub(r'\s*<.*?>', '', a) for a in package['authors'])]
+    if 'MIT' in license and all(holders):
+        return ['\n'.join(f'Copyright (c) {h}' for h in holders) + f'\n\n{MIT}']
+    if license == 'Apache-2.0':
+        return [APACHE]
+    sys.exit(f"licenses: {package['name']} {package['version']} ({license}) has no licence text. "
+             'Add its holders to HOLDERS.')
 
 
 def split(text):

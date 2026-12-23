@@ -18,6 +18,9 @@ cat > "$WORK/bin/nmcli" <<'S'
 [ ! -e "$DB/nm-down" ] || exit 8
 case "$*" in
     '-g UUID connection show') ls "$DB/p" ;;
+    '-g ipv6.dns connection show uuid '*) [ ! -e "$DB/p/$6/no-answer" ] || exit 1; cat "$DB/p/$6/$2" 2> /dev/null || true ;;
+    '-e no -g DEVICE device') ls "$DB/d" ;;
+    '-g IP4.DNS device show '*) cat "$DB/d/$5" ;;
     '-g '*' connection show uuid '*) cat "$DB/p/$6/$2" 2> /dev/null || true ;;
     'connection modify uuid '*)
         id=$4; shift 4
@@ -29,7 +32,10 @@ case "$*" in
             esac
             shift 2
         done ;;
-    'device reapply '*) echo "$3" >> "$DB/reapplied" ;;
+    'device reapply '*)
+        echo "$3" >> "$DB/reapplied"
+        [ ! -e "$DB/busy" ] || exit 4
+        echo 192.168.1.1 > "$DB/d/$3" ;;
     *) echo "nmcli $*" >> "$DB/unexpected"; exit 9 ;;
 esac
 S
@@ -39,33 +45,34 @@ fails=0
 is() { # WHAT WANTED GOT
     if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: wanted '$2', got '$3'"; fails=1; fi
 }
-fresh() { DB="$WORK/$1"; export DB; mkdir -p "$DB/p"; touch "$DB/on"; }
-profile() { # ID DNS IGNORE4 DNS6 IGNORE6 METHOD DEVICE
+fresh() { DB="$WORK/$1"; export DB; mkdir -p "$DB/p" "$DB/d"; touch "$DB/on"; }
+profile() { # ID DNS IGNORE4 DNS6 IGNORE6 METHOD
     mkdir "$DB/p/$1"
     echo "name-$1" > "$DB/p/$1/connection.id"
     echo "$2" > "$DB/p/$1/ipv4.dns"; echo "$3" > "$DB/p/$1/ipv4.ignore-auto-dns"
     [ -z "$4" ] || echo "$4" > "$DB/p/$1/ipv6.dns"
     echo "$5" > "$DB/p/$1/ipv6.ignore-auto-dns"
-    echo "$6" > "$DB/p/$1/ipv4.method"; echo "$7" > "$DB/p/$1/GENERAL.DEVICES"
+    echo "$6" > "$DB/p/$1/ipv4.method"
 }
 run() { code=0; OUT="$(PATH="$WORK/bin:$PATH" sh "$HERE/../resolver-off.sh" 2>&1)" || code=$?; }
 now() { cat "$DB/p/$1/$2" 2> /dev/null || true; }
 on() { [ -e "$DB/on" ] && echo on || echo off; }
 
 fresh used
-profile ours 127.0.0.60 yes '' yes auto wlan0
-profile fixed 127.0.0.60 yes '' yes manual ''
-profile mixed '127.0.0.60, 9.9.9.9' yes 2620:fe::fe yes auto ''
-profile four '127.0.0.60,9.9.9.9' yes '' yes auto ''
-profile own 1.1.1.1 yes '' yes auto eth0
-profile near 127.0.0.601 yes '' yes auto ''
+profile ours 127.0.0.60 yes '' yes auto
+profile fixed 127.0.0.60 yes '' yes manual
+profile mixed '127.0.0.60, 9.9.9.9' yes 2620:fe::fe yes auto
+profile four '127.0.0.60,9.9.9.9' yes '' yes auto
+profile own 1.1.1.1 yes '' yes auto
+profile near 127.0.0.601 yes '' yes auto
+echo '9.9.9.9 | 127.0.0.60' > "$DB/d/wlan0"; echo 127.0.0.601 > "$DB/d/eth0"; echo > "$DB/d/p2p-dev-wlan0"
 run
 is 'the removal goes on' 0 "$code"
 is 'the resolver is off' off "$(on)"
 is 'our profile has no server of its own' '' "$(now ours ipv4.dns)"
 is 'and asks the network again' no "$(now ours ipv4.ignore-auto-dns)"
 is 'for IPv6 too' no "$(now ours ipv6.ignore-auto-dns)"
-is 'only its device takes the change over' wlan0 "$(cat "$DB/reapplied")"
+is 'only the device that uses the resolver takes the change over' wlan0 "$(cat "$DB/reapplied")"
 is 'another server beside ours stays' 9.9.9.9 "$(now mixed ipv4.dns)"
 is 'and is still the only one asked' yes "$(now mixed ipv4.ignore-auto-dns)"
 is 'its IPv6 server stays the only one too' yes "$(now mixed ipv6.ignore-auto-dns)"
@@ -77,13 +84,32 @@ is 'only that one' 1 "$(grep -c 'has a fixed address' <<< "$OUT")"
 is 'no other call' '' "$(cat "$DB/unexpected" 2> /dev/null || true)"
 
 fresh refused
-profile ours 127.0.0.60 yes '' yes auto ''
-profile stuck 127.0.0.60 yes '' yes auto ''
+profile ours 127.0.0.60 yes '' yes auto
+profile stuck 127.0.0.60 yes '' yes auto
 touch "$DB/p/stuck/locked"
 run
 is 'a profile that cannot change keeps the package' 1 "$code"
 is 'and the resolver' on "$(on)"
-is 'and is named' 1 "$(grep -c 'could not leave.* stuck' <<< "$OUT")"
+is 'and is named' 1 "$(grep -c 'still use.* stuck' <<< "$OUT")"
+
+fresh busy
+profile ours 127.0.0.60 yes '' yes auto
+echo 127.0.0.60 > "$DB/d/wlan0"; touch "$DB/busy"
+run
+is 'a connected device that cannot change keeps the package' 1 "$code"
+is 'and the resolver it still asks' on "$(on)"
+is 'and is named with a way out' 1 "$(grep -c 'Reconnect wlan0' <<< "$OUT")"
+run
+is 'also when its profile is right by now' '1 on' "$code $(on)"
+echo 192.168.1.1 > "$DB/d/wlan0"
+run
+is 'connected again it lets the package go' '0 off' "$code $(on)"
+
+fresh silent
+profile ours 127.0.0.60 yes '' yes auto
+touch "$DB/p/ours/no-answer"
+run
+is 'a profile that gives no answer is not changed' '1 127.0.0.60 yes' "$code $(now ours ipv4.dns) $(now ours ipv6.ignore-auto-dns)"
 
 fresh down
 touch "$DB/nm-down"
@@ -93,12 +119,12 @@ is 'and the resolver too' on "$(on)"
 
 fresh off
 rm "$DB/on"
-profile ours 127.0.0.60 yes '' yes auto wlan0
+profile ours 127.0.0.60 yes '' yes auto
 run
 is 'a profile left over from a resolver that is off is freed too' '0 ' "$code $(now ours ipv4.dns)"
 run
 is 'with nothing left to free there is no word' '0 ' "$code $OUT"
-profile stuck 127.0.0.60 yes '' yes auto ''
+profile stuck 127.0.0.60 yes '' yes auto
 touch "$DB/p/stuck/locked"
 run
 is 'a resolver that is off is no reason to keep the package' 0 "$code"

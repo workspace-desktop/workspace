@@ -1,0 +1,11 @@
+# A pre_remove() in the install script can't stop pacman, this hook can.
+[Trigger]
+Operation = Remove
+Type = Path
+Target = usr/lib/workspace/resolver-off
+
+[Action]
+Description = Taking the DNS resolver of Workspace out of the network profiles...
+When = PreTransaction
+Exec = /usr/lib/workspace/resolver-off
+AbortOnFail
