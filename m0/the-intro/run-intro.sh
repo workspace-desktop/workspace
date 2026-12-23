@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Preview the session intro animations without logging out.
 #
-#   ./run-intro.sh                  cycle all three
-#   ./run-intro.sh --style sweep    one of: letters, switcher, sweep
+#   ./run-intro.sh                  cycle all four
+#   ./run-intro.sh --style sweep    one of: wordmark, letters, switcher, sweep
 #   ./run-intro.sh --loop           keep repeating one style
 #
 # Space replays, Left and Right change style, Escape quits.

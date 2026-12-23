@@ -15,7 +15,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
-import { CAPTURE_GAP_US, ControlChannel, ControlQueue, awaitCapture, captureName } from '../control.js';
+import { CAPTURE_GAP_US, ControlChannel, ControlQueue, awaitCapture, captureName, reapLater, reaping } from '../control.js';
 import { droppedNotice } from '../screens.js';
 
 const now = () => GLib.get_monotonic_time();
@@ -342,6 +342,53 @@ Gio.File.new_for_path(dir).delete(null);
     check('any other close gets the neutral notice',
         droppedNotice(null).body === 'Nothing was captured. The screenshot tool closed before the capture finished.');
     Gio.Subprocess.new(['rm', '-rf', '--', scratch], Gio.SubprocessFlags.NONE).wait(null);
+}
+
+// --- requests without a file ---------------------------------------------------------
+// The recording verbs make no file: the next request goes out right after the reply,
+// with no wait for a landing that never comes.
+{
+    const lines = [];
+    const quick = new ControlQueue({
+        send: (line, cb) => {
+            lines.push({ line, at: GLib.get_monotonic_time() });
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                cb(line === 'REC_STATE' ? 'recording 1200' : 'recording', null);
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        ready: () => true,
+        landed: () => false, // a landing wait would last the whole land timeout
+        landMs: 5000,
+    });
+    const got = [];
+    const loop = new GLib.MainLoop(null, false);
+    quick.request('REC FULL DP-1', (p, e) => got.push(p), { landing: false });
+    quick.request('REC_STATE', (p, e) => {
+        got.push(p);
+        loop.quit();
+    }, { landing: false });
+    loop.run();
+    const gapMs = (lines[1].at - lines[0].at) / 1000;
+    check(`a request without a file does not hold the queue (${Math.round(gapMs)} ms)`, gapMs < 500);
+    check('both replies came back', JSON.stringify(got) === JSON.stringify(['recording', 'recording 1200']));
+}
+
+// A picture nobody wants is deleted even when it lands late, and the tool knows
+// that it still waits for one.
+{
+    const late = GLib.build_filenamev([GLib.get_tmp_dir(), `shot-late-${GLib.uuid_string_random()}.png`]);
+    check('nothing to wait for at first', !reaping());
+    reapLater(late);
+    check('it waits for a late picture', reaping());
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => { GLib.file_set_contents(late, 'x'); return GLib.SOURCE_REMOVE; });
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        if (reaping()) return GLib.SOURCE_CONTINUE;
+        loop.quit();
+        return GLib.SOURCE_REMOVE;
+    });
+    loop.run();
+    check('the late picture is gone', !GLib.file_test(late, GLib.FileTest.EXISTS));
 }
 
 if (failures) {

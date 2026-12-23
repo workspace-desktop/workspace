@@ -2,8 +2,15 @@
 // at spawn by fd inheritance (THESHELL_CONTROL_FD), never the session bus, so no
 // other app can reach the compositor's captures. Line protocol (see
 // the-core/src/control.rs):
-//   FULL [<connector>] <name> | AREA <x> <y> <w> <h> <name> | WINDOW <id> <name>
+//   FULL [+pointer|+pointer-also] [<connector>] <name>
+//   AREA [+pointer] <x> <y> <w> <h> <name> | WINDOW [+pointer] <id> <name>
 //   ->  OK <path> | ERR <msg>
+//   REC [flags] FULL <connector> | REC [flags] AREA <x> <y> <w> <h>
+//   REC [flags] WINDOW <id>  ->  OK recording | OK recording indicator | ERR <msg>
+//     (flags: +pointer, +audio=desktop or +audio=desktop+mic, and +encoder=<name>)
+//     ("indicator": the Core started the stop control, rec-indicator.js, and the
+//     recording belongs to it now)
+//   REC_STOP -> OK stopped | OK idle;  REC_STATE -> OK recording <ms> | OK idle
 // AREA takes GLOBAL layout coordinates. OK means the capture was queued: the Core
 // renders it afterwards and writes the file on another thread.
 
@@ -35,7 +42,7 @@ export function captureName(prefix) {
 // How long the queue waits for a capture's file before it sends the next request
 // anyway: a capture that never lands (its screen went away, the GPU was lost) must
 // not hold the queue for good.
-export const LAND_TIMEOUT_MS = 2000;
+const LAND_TIMEOUT_MS = 2000;
 
 /** The socket itself. One request, one reply. */
 export class ControlChannel {
@@ -194,10 +201,12 @@ export class ControlQueue {
      * Queue `line`. cb(path, err) runs once with the reply, as soon as it comes; the
      * queue then waits for the file on its own. `wanted()` is asked again right before
      * sending: when it says no, the request is never sent and cb gets the error
-     * 'canceled'. `sent()` runs when the request goes out.
+     * 'canceled'. `sent()` runs when the request goes out. `landing: false` is for
+     * a request that makes no file (the recording verbs): the next one goes out
+     * right after its reply, with no wait for a file and no capture gap.
      */
-    request(line, cb, { wanted = () => true, sent = null } = {}) {
-        this._queue.push({ line, cb, wanted, sent });
+    request(line, cb, { wanted = () => true, sent = null, landing = true } = {}) {
+        this._queue.push({ line, cb, wanted, sent, landing });
         this._pump();
     }
 
@@ -231,8 +240,9 @@ export class ControlQueue {
                 this._reply(next, path, err);
                 // Answered with a path: the Core will run the capture, when it gets
                 // to it. Not answered (an error): nothing will run.
-                if (path && !err) this._awaitLanding(path);
-                else this._done();
+                if (path && !err && next.landing) this._awaitLanding(path);
+                else if (next.landing) this._done();
+                else this._next();
             });
         }
     }
@@ -261,6 +271,12 @@ export class ControlQueue {
         this._pump();
     }
 
+    /** After a request without a file: the gap still counts from the last capture. */
+    _next() {
+        this._busy = false;
+        this._pump();
+    }
+
     _reply(entry, path, err) {
         try {
             entry.cb(path, err);
@@ -277,6 +293,7 @@ export class ControlQueue {
  */
 export function reapLater(path) {
     let ticks = 0;
+    reaps++;
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
         const landed = GLib.file_test(path, GLib.FileTest.EXISTS);
         if (landed) {
@@ -284,9 +301,16 @@ export function reapLater(path) {
                 Gio.File.new_for_path(path).delete(null);
             } catch (e) { /* already gone */ }
         }
-        return landed || ++ticks > 50 ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
+        if (!landed && ++ticks <= 50) return GLib.SOURCE_CONTINUE;
+        reaps--;
+        return GLib.SOURCE_REMOVE;
     });
 }
+
+let reaps = 0;
+
+/** Does reapLater still wait for a file? The process must not end before it has. */
+export const reaping = () => reaps > 0;
 
 /**
  * Wait for a capture's file at `path`, checking every `tickMs`, and run exactly one of:
