@@ -215,7 +215,8 @@ export class Thumbnails {
     }
 
     // A cached thumbnail: checked for size first, then read whole and decoded
-    // with GTK's loader.
+    // with GTK's loader. The read stops at the limit, so a file that grew or was
+    // replaced after the check costs no more than one that was turned down.
     _loadCached(uri, thumb, cancel, stamp) {
         thumb.query_info_async('standard::size,standard::type', Gio.FileQueryInfoFlags.NONE,
             GLib.PRIORITY_LOW, cancel, (_t, res) => {
@@ -231,22 +232,48 @@ export class Thumbnails {
                     this._resolve(uri, null, cancel);
                     return;
                 }
-                thumb.load_bytes_async(cancel, (_t2, res2) => {
+                let stream = null;
+                let total = 0;
+                const chunks = [];
+                const end = (texture, e = null) => {
+                    stream?.close_async(GLib.PRIORITY_LOW, null, null);
+                    if (e && !cancel.is_cancelled()) this._log(e, `dash: bad cached thumbnail ${thumb.get_path()}`);
+                    this._resolve(uri, texture, cancel, stamp);
+                };
+                const read = () => stream.read_bytes_async(CHUNK, GLib.PRIORITY_LOW, cancel, (_s, res3) => {
                     let texture = null;
                     try {
-                        const [bytes] = thumb.load_bytes_finish(res2);
-                        // toArray, not GLib.Bytes.new_from_bytes: GJS 1.80 (Ubuntu 24.04)
-                        // does not expose that constructor. The file is at most 1 MiB.
-                        const dims = pngSize(bytes.toArray().subarray(0, 24));
-                        if (bytes.get_size() <= MAX_CACHED_BYTES && dims
-                            && dims.width > 0 && dims.height > 0
+                        const bytes = stream.read_bytes_finish(res3);
+                        total += bytes.get_size();
+                        if (total > MAX_CACHED_BYTES) {
+                            end(null);
+                            return;
+                        }
+                        if (bytes.get_size() > 0) {
+                            chunks.push(bytes);
+                            read();
+                            return;
+                        }
+                        const png = concat(chunks);
+                        const dims = pngSize(png.subarray(0, 24));
+                        if (dims && dims.width > 0 && dims.height > 0
                             && dims.width <= MAX_CACHED_PX && dims.height <= MAX_CACHED_PX) {
-                            texture = Gdk.Texture.new_from_bytes(bytes);
+                            texture = Gdk.Texture.new_from_bytes(new GLib.Bytes(png));
                         }
                     } catch (e) {
-                        if (!cancel.is_cancelled()) this._log(e, `dash: bad cached thumbnail ${thumb.get_path()}`);
+                        end(null, e);
+                        return;
                     }
-                    this._resolve(uri, texture, cancel, stamp);
+                    end(texture);
+                });
+                thumb.read_async(GLib.PRIORITY_LOW, cancel, (_t2, res2) => {
+                    try {
+                        stream = thumb.read_finish(res2);
+                    } catch (e) {
+                        end(null, e);
+                        return;
+                    }
+                    read();
                 });
             });
     }

@@ -736,6 +736,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                 _lastItemsSig = itemsSig;
                 host.applyPlacement(barPlacements(cfg), cfg.autoMount); // add/remove/move/reorder (live)
                 host.setSpacers(cfg.items || [], horiz0);
+                queueFit(); // a spacer changes the length and tells nobody
                 inbarSync(); // markers back into the (possibly re-mounted) gaps
             }
             // mode + x/y/width/height are in the sig so a free-mode move/resize (which

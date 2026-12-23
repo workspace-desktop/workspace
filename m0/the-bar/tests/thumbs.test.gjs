@@ -315,6 +315,48 @@ const songUri = Gio.File.new_for_path(song).get_uri();
     check(bigGot === null, 'a cached thumbnail over 512 px is not decoded');
 }
 {
+    // A cached thumbnail that grows between the size check and the read.
+    const grown = Gio.File.new_for_path(`${root}/grown.png`);
+    write(grown.get_path(), pngOf(100, 100));
+    const small = grown.query_info('standard::size,standard::type', Gio.FileQueryInfoFlags.NONE, null);
+    const png = pngOf(100, 100);
+    const long = new Uint8Array(16 * 1024 * 1024);
+    long.set(png);
+    write(grown.get_path(), long);
+    let taken = 0;
+    const slow = {
+        get_path: () => grown.get_path(),
+        query_info_async: (_a, _f, _p, _c, cb) => cb(null, null),
+        query_info_finish: () => small,
+        read_async: (...args) => grown.read_async(...args),
+        read_finish: (res) => {
+            const stream = grown.read_finish(res);
+            return {
+                read_bytes_async: (...args) => stream.read_bytes_async(...args),
+                read_bytes_finish: (r) => {
+                    const bytes = stream.read_bytes_finish(r);
+                    taken += bytes.get_size();
+                    return bytes;
+                },
+                close_async: (...args) => stream.close_async(...args),
+            };
+        },
+        load_bytes_async: (...args) => grown.load_bytes_async(...args),
+        load_bytes_finish: (res) => {
+            const out = grown.load_bytes_finish(res);
+            taken += out[0].get_size();
+            return out;
+        },
+    };
+    const t = new Thumbnails({ budget: 0 });
+    t.begin();
+    let got;
+    t._pending.set('file:///grown', [(tex) => (got = tex)]);
+    t._loadCached('file:///grown', slow, t._cancel, '1:0:1');
+    check(waitFor(() => got !== undefined) && got === null, 'a thumbnail that grew is not used');
+    check(taken > 0 && taken <= 1024 * 1024 + 65536, 'and is not read to its end');
+}
+{
     // A file that changes size within the same mtime second: GIO still calls
     // the old thumbnail valid, so it is not used again.
     const same = `${root}/files/same.png`;
