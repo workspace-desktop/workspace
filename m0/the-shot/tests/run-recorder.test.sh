@@ -39,7 +39,7 @@ esac
 echo "GLIBC_TUNABLES=${GLIBC_TUNABLES-unset}" >"$LOG"
 echo "$*" >>"$LOG"
 cat >/dev/null
-for a in "$@"; do case "$a" in location=*) eval "echo video >${a#location=}" ;; esac; done
+for a in "$@"; do case "$a" in location=*) echo video >"$(printf "%s\n" "${a#location=}" | sed 's/^"//; s/"$//; s/\\\(.\)/\1/g')" ;; esac; done
 exit 0
 FAKE
 chmod +x "$TMP/bin/gst-inspect-1.0" "$TMP/bin/gst-launch-1.0"

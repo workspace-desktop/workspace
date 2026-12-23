@@ -1011,29 +1011,40 @@ mod tests {
 
     #[test]
     fn a_still_screen_repeats_its_picture_and_time_never_goes_back() {
+        /// Hands on what is written, one message for each header and picture.
+        struct Tap(std::sync::mpsc::Sender<Vec<u8>>);
+        impl Write for Tap {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let (free_tx, _free) = std::sync::mpsc::sync_channel(POOL);
-        let mut out = Vec::new();
+        let (tap, written) = std::sync::mpsc::channel();
         let pace = Pace {
             still: Duration::from_millis(20),
             ..pace(0)
         };
-        std::thread::scope(|s| {
-            let out = &mut out;
-            s.spawn(move || {
-                write_stream(out, rx, free_tx, Arc::default(), Arc::default(), pace);
-            });
-            let frame = |pts, n: u8| {
-                let data = vec![n; 16];
-                tx.send(Msg::Frame { pts, data }).unwrap();
-            };
-            frame(1, 1);
-            std::thread::sleep(Duration::from_millis(200));
-            frame(2, 2); // taken before the last repeat, and late
-            drop(tx);
+        let writer = std::thread::spawn(move || {
+            write_stream(Tap(tap), rx, free_tx, Arc::default(), Arc::default(), pace);
         });
+        let frame = |pts, n: u8| {
+            let data = vec![n; 16];
+            tx.send(Msg::Frame { pts, data }).unwrap();
+        };
+        frame(1, 1);
+        // The picture and two repeats.
+        let mut out: Vec<u8> = written.iter().take(6).flatten().collect();
+        frame(2, 2); // taken before the last repeat, and late
+        drop(tx);
+        writer.join().unwrap();
+        out.extend(written.iter().flatten());
         let p = packets(&out);
-        assert!(p.len() > 3, "{} frames", p.len());
+        assert!(p.len() >= 4, "{} pictures", p.len());
         assert!(p.windows(2).all(|w| w[0].1 < w[1].1), "time goes back");
         let (old, new) = p.split_at(p.len() - 1);
         assert!(old.iter().all(|f| f.2 == vec![1; 16]));
