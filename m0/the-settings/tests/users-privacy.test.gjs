@@ -98,7 +98,7 @@ check('revocation leaves the other applications and decisions',
     ['org.example.Backup', 'org.example.Browser', 'org.example.Maps', 'org.example.Recorder']);
 await store.revoke({ table: 'notifications', id: 'notification', app: 'org.example.Chat' });
 check('notifications are refused, because the portal allows an app without a decision',
-    mock.events.at(-1), ['SetPermission', ['notifications', 'notification', 'org.example.Chat', ['no']]]);
+    mock.events.at(-1), ['SetPermission', ['notifications', false, 'notification', 'org.example.Chat', ['no']]]);
 check('capture indicators default on', captureIndicators(null), { camera: true, microphone: true });
 check('a camera indicator opt-out does not disable the microphone indicator',
     captureIndicators({ privacy: { cameraIndicator: false } }), { camera: false, microphone: true });

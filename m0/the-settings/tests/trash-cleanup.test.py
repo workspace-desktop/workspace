@@ -211,6 +211,24 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.cleanup(), 0)
         self.assertEqual(self.left(), [])
 
+    def test_a_stop_right_after_the_deletion_leaves_no_record_as_an_entry(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        remove = CLEANER.remove_entry
+
+        def stop(*args):
+            remove(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(CLEANER, "remove_entry", stop):
+            try:
+                self.cleanup()
+            except KeyboardInterrupt:
+                pass
+        self.assertEqual([*self.files.iterdir(), *self.info.iterdir()], [])
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(self.left(), [])
+
     def test_an_entry_whose_record_cannot_be_moved_keeps_its_name(self):
         (self.files / "old").touch()
         self.metadata("old")

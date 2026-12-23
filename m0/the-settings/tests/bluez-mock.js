@@ -76,6 +76,7 @@ export async function openMockBluez() {
     };
     let heldManagedObjects = null;
     let holdNextManagedObjects = false;
+    let failNextManagedObjects = false;
 
     mock.managedObjectsCalls = 0;
     mock.connectClient = () => connect();
@@ -84,6 +85,7 @@ export async function openMockBluez() {
         holdNextManagedObjects = true;
         return new Promise((resolve) => { heldManagedObjects = resolve; });
     };
+    mock.failNextGetManagedObjects = () => { failNextManagedObjects = true; };
     mock.emitInterfacesAdded = (path, interfaces) => {
         bus.emit_signal(null, '/', 'org.freedesktop.DBus.ObjectManager', 'InterfacesAdded',
             new GLib.Variant('(oa{sa{sv}})', [path, interfaces]));
@@ -115,6 +117,11 @@ export async function openMockBluez() {
             GetManagedObjectsAsync(_args, invocation) {
                 mock.managedObjectsCalls++;
                 const reply = () => invocation.return_value(new GLib.Variant('(a{oa{sa{sv}}})', [currentObjects]));
+                if (failNextManagedObjects) {
+                    failNextManagedObjects = false;
+                    invocation.return_dbus_error('org.bluez.Error.Failed', 'Busy');
+                    return;
+                }
                 if (holdNextManagedObjects) {
                     holdNextManagedObjects = false;
                     const resolve = heldManagedObjects;

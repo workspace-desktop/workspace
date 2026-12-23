@@ -66,6 +66,8 @@ const ata = { SmartSupported: true, SmartEnabled: true, SmartUpdated: 5, SmartFa
 const table = [[5, 'reallocated-sector-count', 0, 100, 100, 10, 0, 3, {}], [231, 'ssd-life-left', 0, 88, 88, 0, 88, 1, {}], [9, 'power-on-hours', 0, 99, 99, 0, 7200000, 2, {}]];
 const sata = fromAta(ata, table);
 same([sata.used, sata.hours, sata.badSectors, sata.values[0].value, sata.values[2].value], [12, 2, 0, '0 sectors', '2 hours'], 'a SATA drive');
+same(fromAta(ata, [[4000, 2], [0, 2], [310150, 4], [1500, 5], [97, 6], [2048, 7], [12, 1], [9, 0], [9, 8]].map(([v, kind]) => [1, 'x', 0, 1, 1, 0, v, kind, {}])).values.map((v) => v.value),
+    ['4 s', '0', '37 °C', '1.5%', '97%', '2048 MB', '12', 'Not known', 'Not known'], 'every unit of libatasmart');
 same([verdict({ health: fromAta({ ...ata, SmartFailing: true }, table) }).level, verdict({ health: fromAta({ ...ata, SmartNumBadSectors: 3 }, table) }).level,
     verdict({ health: fromAta({ ...ata, SmartEnabled: false }, table) }).level], ['bad', 'watch', 'unknown'], 'the SATA verdicts');
 same([allowTrimCommand('luks-9ea6'), allowTrimCommand('a; reboot'), allowTrimCommand('-x')],

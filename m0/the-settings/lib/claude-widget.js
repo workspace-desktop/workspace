@@ -152,6 +152,7 @@ export function claudeWidget({ binary, selection, select, window, chosen, localO
         const using = use.active || use.screenTasks;
         // A locked keyring only matters to someone who wants Claude.
         const locked = error === 'keyring' && (chosen() || open || using);
+        const remove = () => { if (!using || select(null)) run('remove'); };
         const rows = [];
         const notes = [];
         const links = [];
@@ -165,11 +166,9 @@ export function claudeWidget({ binary, selection, select, window, chosen, localO
             if (paused) rows.push(row('Claude is paused', 'Only assistants on this computer may answer. You can change this in AI assistants.',
                 using ? button('Turn off Claude', () => { select(null); render(); }) : null));
             if (error && (error !== 'keyring' || locked)) rows.push(row('Could not use Claude', errors[error] || errors.unavailable,
-                account?.saved ? button('Try again', () => run(failed === 'remove' ? 'remove' : 'models')) : error === 'keyring' ? button('Try again', () => run('status')) : null));
+                account?.saved ? button('Try again', () => (failed === 'remove' ? remove() : run('models'))) : error === 'keyring' ? button('Try again', () => run('status')) : null));
             if (account?.saved) {
-                rows.push(row('API key saved', 'Your keyring keeps it. Settings cannot show it again.', button('Remove key', () => {
-                    if (!using || select(null)) run('remove');
-                })));
+                rows.push(row('API key saved', 'Your keyring keeps it. Settings cannot show it again.', button('Remove key', remove)));
                 if (!paused) {
                     if (use.active) {
                         rows.push(picker('For answers', use.answers, account.models, id => select({ answersModel: id })));

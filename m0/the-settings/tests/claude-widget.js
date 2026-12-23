@@ -141,11 +141,20 @@ echo '{"saved":false}'
     find('Turn off Claude').emit('clicked');
     check(saves.at(-1) === null && !config.active, 'and it can be turned off');
     localOnly = false;
-    reply = { saved: false };
+    reply = { error: 'unavailable' };
     config.screenTasks = true;
     panel.refresh();
     find('Remove key').emit('clicked');
     check(saves.at(-1) === null && calls.at(-1)[0] === 'remove', 'stop the use before the key goes');
+    await until(() => find('Try again'), 'the key could not be removed');
+    const stops = saves.length;
+    config.screenTasks = true;
+    panel.refresh();
+    find('Try again').emit('clicked');
+    check(saves.length === stops + 1 && saves.at(-1) === null && calls.at(-1)[0] === 'remove', 'trying again stops the use as well');
+    await until(() => find('Remove key'), 'failed again');
+    reply = { saved: false };
+    find('Remove key').emit('clicked');
     await until(() => entry(), 'removed');
 
     who = 'local';

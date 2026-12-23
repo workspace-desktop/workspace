@@ -162,9 +162,10 @@ const LIFE = ['ssd-life-left', 'media-wearout-indicator', 'percent-lifetime-rema
 export function fromAta(p, table) {
     if (!p.SmartSupported || !p.SmartEnabled || !p.SmartUpdated) return null;
     const life = table.find(([, name, , value]) => LIFE.includes(name) && value >= 0 && value <= 100);
-    // udisks: 2 is milliseconds, 3 sectors, 4 thousandths of a kelvin.
-    const unit = (v, kind) => (kind === 3 ? `${v} sectors` : kind === 2 ? `${Math.round(v / 3600000)} hours`
-        : kind === 4 ? `${kelvin(v / 1000)} °C` : kind === 1 ? String(v) : null); // 0: the number has no meaning.
+    // The units of libatasmart, which udisks passes on. 0 means that the number has no meaning.
+    const unit = (v, kind) => [null, `${v}`,
+        v >= 3600000 ? `${Math.round(v / 3600000)} hours` : v ? `${v / 1000} s` : '0',
+        `${v} sectors`, `${kelvin(v / 1000)} °C`, `${v / 1000}%`, `${v}%`, `${v} MB`][kind];
     return {
         warnings: p.SmartFailing || p.SmartNumAttributesFailing > 0 ? ['failing'] : [],
         used: life ? 100 - life[3] : null,

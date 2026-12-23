@@ -318,8 +318,12 @@ def discover(index):
         else:
             state = "Off"
         diag = Path(row["path"]) / "_diag"
+        try:
+            has_diag = not diag.is_symlink() and diag.is_dir()
+        except OSError:
+            has_diag = False  # A folder that can't be read still gets its row.
         row.update(on=on, state=state, managed=managed, known=key in index["known"],
-                   diag=not diag.is_symlink() and diag.is_dir(),
+                   diag=has_diag,
                    boot=info.get("UnitFileState") == "enabled",
                    draining=status.get(watcher(key), {}).get("ActiveState") in ("activating", "active"))
     return rows

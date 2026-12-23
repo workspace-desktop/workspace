@@ -130,8 +130,8 @@ export async function exportMocks(username = GLib.get_user_name()) {
             events.push(['DeletePermission', [table, id, app]]);
             delete mockData[table][id][app];
         },
-        SetPermission(table, _create, id, app, values) {
-            events.push(['SetPermission', [table, id, app, values]]);
+        SetPermission(table, create, id, app, values) {
+            events.push(['SetPermission', [table, create, id, app, values]]);
             (mockData[table] ??= {})[id] = { ...mockData[table][id], [app]: values };
         },
     });

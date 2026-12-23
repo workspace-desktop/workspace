@@ -380,6 +380,13 @@ try {
             await waitUntil(() => updates.length === 1, 'replayed snapshot');
             equal(updates[0].devices[0].connected, true);
 
+            // A read that fails takes nothing away.
+            mock.failNextGetManagedObjects();
+            const kept = await monitor.sync();
+            equal(kept.adapter.address, ADAPTER);
+            equal(kept.devices.length, 1);
+            updates.length = 1;
+
             // bluetoothd leaving clears state; returning triggers a resync.
             await mock.releaseBusName();
             await waitUntil(() => updates.length === 2, 'bluetoothd stopped');

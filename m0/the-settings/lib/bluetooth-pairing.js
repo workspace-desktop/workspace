@@ -572,9 +572,8 @@ export function watchBluezState(onChange, {
             if (!active || gen !== syncGen || error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                 return snapshot();
             }
+            // Keep what is known. The signals went on changing it, and NameOwnerChanged tells when BlueZ is gone.
             journal = null;
-            adapters.clear();
-            devices.clear();
             ready = true;
             notifyNow();
         }

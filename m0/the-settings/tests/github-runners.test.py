@@ -147,6 +147,14 @@ class Runners(unittest.TestCase):
         return subprocess.run([runners.PYTHON, "-I", "-B", runners.SCRIPT, "serve", row["id"]],
                               timeout=3, capture_output=True, text=True, **kwargs)
 
+    def test_a_folder_that_cannot_be_read_keeps_its_row(self):
+        path, row = self.registered()
+        self.folder("second")
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o700)
+        rows = {r["name"] + Path(r["path"]).name: r for r in self.rows()}
+        self.assertEqual({k: r["missing"] for k, r in rows.items()}, {"desktopfirst": True, "desktopsecond": False})
+
     def test_identity_survives_remount(self):
         path, row = self.registered()
         self.assertEqual(row["identity"], str(path.stat().st_ino))

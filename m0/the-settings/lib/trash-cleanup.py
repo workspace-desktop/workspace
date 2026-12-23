@@ -204,8 +204,10 @@ def remove_expired(work, files, info, name, saved, device):
                     remove_entry(slot, name, moved, device)
                 except BaseException:
                     # What could not be deleted goes back, also when a later run has to do it.
-                    os.rename(folder, f"new-{token}", src_dir_fd=work, dst_dir_fd=work)
-                    folder = f"new-{token}"
+                    # If only the record is left, the next run deletes it.
+                    if exists(slot, name):
+                        os.rename(folder, f"new-{token}", src_dir_fd=work, dst_dir_fd=work)
+                        folder = f"new-{token}"
                     raise
                 os.unlink(record, dir_fd=slot)
         finally:
