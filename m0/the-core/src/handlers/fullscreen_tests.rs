@@ -559,8 +559,17 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
             (h.from, h.to)
         };
         let configs = app.configures;
+        let row = |s: &TheCore| -> Vec<u64> { s.workspaces.iter().map(|w| w.stable_id).collect() };
+        let origin = row(&data.state)[0];
+        let dynamic = matches!(policy, WorkspacePolicy::Dynamic);
+        // Its own workspace, and another one to look at.
+        let (own, other) = if dynamic { (0, 1) } else { (1, 0) };
         top.set_maximized();
         pump(&mut data, &mut app);
+        // A workspace it leaves empty is not in the row until it comes back.
+        assert_eq!(data.state.active_workspace, own);
+        assert_eq!(row(&data.state).len(), 2);
+        assert_eq!(row(&data.state).contains(&origin), !dynamic);
         assert_eq!(app.configures, configs + 1);
         assert_eq!(home(&data.state), (before, area));
         assert_eq!(requested(&data.state, &app), area);
@@ -571,6 +580,8 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         top.unset_maximized();
         pump(&mut data, &mut app);
         assert_eq!(data.state.active_workspace, 0);
+        assert_eq!(row(&data.state)[0], origin);
+        assert!(data.state.parked_origins.is_empty());
         assert_eq!(requested(&data.state, &app), before);
         let (from, to) = home(&data.state);
         assert_eq!(to, before);
@@ -594,16 +605,21 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
 
         top.set_maximized();
         pump(&mut data, &mut app);
-        // A switch on the way: it leaves with its workspace, to the right
+        // A switch on the way: it leaves with its workspace, sideways
         // under a top strip, and comes back to its place.
-        data.state.activate_workspace(0);
+        data.state.activate_workspace(other as u32);
+        let side = if dynamic {
+            -screen.size.w
+        } else {
+            screen.size.w
+        };
         assert_eq!(
             home(&data.state).1,
-            Rectangle::new(area.loc + Point::from((screen.size.w, 0)), area.size)
+            Rectangle::new(area.loc + Point::from((side, 0)), area.size)
         );
         assert!(data.state.polish.home_resize.is_none());
         assert!(data.state.space.element_location(&window).is_none());
-        data.state.activate_workspace(1);
+        data.state.activate_workspace(own as u32);
         assert_eq!(home(&data.state).1, area);
         assert!(data.state.space.element_location(&window).is_some());
         data.state.ws_slide = None;
@@ -616,6 +632,9 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         surface.destroy();
         pump(&mut data, &mut app);
         assert!(data.state.space.elements().next().is_none());
+        // It closed in its own workspace: the one it came from shows again.
+        assert_eq!(row(&data.state), [origin]);
+        assert!(data.state.parked_origins.is_empty());
         assert!(data.state.polish.home_resize.is_none());
         assert!(data.state.polish.closing.is_empty());
         assert!(data

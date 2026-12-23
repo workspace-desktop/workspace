@@ -310,6 +310,242 @@ fn pump(
     queue.dispatch_pending(app).unwrap();
 }
 
+/// A window in fullscreen has a workspace of its own. The one it came from is not
+/// left empty in the middle of the row, and is back at its place after that.
+#[test]
+fn an_emptied_workspace_waits_outside_the_row() {
+    let mut desk = Desk::new("chill");
+    let mut slots = Vec::new();
+    for i in 0..3 {
+        desk.state().activate_workspace(i);
+        slots.push(desk.open().0);
+    }
+    let row = |desk: &Desk| -> Vec<u64> {
+        let all = desk.data.state.workspaces.iter();
+        all.map(|w| w.stable_id).collect()
+    };
+    let before = row(&desk);
+    assert_eq!(before.len(), 4, "three with windows and the spare one");
+    let top = |desk: &Desk, slot: usize| desk.windows[slot].2.clone();
+    desk.state().activate_workspace(1);
+    desk.state().set_workspace_layout(1, LayoutKind::Floating);
+    for closes in [false, true] {
+        top(&desk, slots[1]).set_fullscreen(None);
+        desk.pump();
+        desk.draw(slots[1]);
+        let now = row(&desk);
+        assert_eq!(now.len(), 4, "no empty one between the others");
+        assert_eq!((now[0], &now[2..]), (before[0], &before[2..]));
+        assert_eq!(desk.state().active_workspace, 1);
+        // It stays away while others show, and with one more change of the row.
+        desk.state().activate_workspace(0);
+        desk.state().activate_workspace(2);
+        assert_eq!(row(&desk), now);
+        desk.state().activate_workspace(1);
+        if closes {
+            let (surface, xdg, top) = desk.windows[slots[1]].clone();
+            top.destroy();
+            xdg.destroy();
+            surface.destroy();
+            desk.pump();
+        } else {
+            top(&desk, slots[1]).unset_fullscreen();
+            desk.pump();
+            desk.draw(slots[1]);
+        }
+        // Empty and shown, it is the spare one itself.
+        assert_eq!(row(&desk), before[..if closes { 3 } else { 4 }]);
+        assert_eq!(desk.state().active_workspace, 1);
+        assert_eq!(desk.state().workspaces[1].kind, LayoutKind::Floating);
+        assert!(desk.state().parked_origins.is_empty());
+    }
+    // It collapses like any other once it is left.
+    desk.state().activate_workspace(0);
+    assert_eq!(row(&desk)[..2], [before[0], before[2]]);
+    assert_eq!(row(&desk).len(), 3);
+}
+
+/// A fixed number counts the workspace that waits outside, so nothing has to go
+/// when its window comes back.
+#[test]
+fn a_fixed_number_counts_the_workspace_outside_the_row() {
+    for count in [1, 2] {
+        let mut desk = Desk::new("chill");
+        let (first, _) = desk.open();
+        desk.state().activate_workspace(1);
+        desk.open();
+        desk.state().activate_workspace(0);
+        let ordinary = |desk: &Desk| -> Vec<u64> {
+            let all = desk.data.state.workspaces.iter();
+            let row = all.filter(|w| !w.fullscreen_home);
+            row.map(|w| w.stable_id).collect()
+        };
+        let before = ordinary(&desk);
+        desk.windows[first].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(first);
+        assert_eq!(desk.state().parked_origins.len(), 1);
+        let shown = |desk: &Desk| {
+            let state = &desk.data.state;
+            state.workspaces[state.active_workspace].stable_id
+        };
+        let home = shown(&desk);
+        desk.state()
+            .set_workspace_policy(WorkspacePolicy::Fixed { count });
+        assert_eq!(ordinary(&desk), before[..count]);
+        assert!(desk.state().parked_origins.is_empty());
+        assert_eq!(shown(&desk), home);
+        desk.windows[first].2.unset_fullscreen();
+        desk.pump();
+        desk.draw(first);
+        assert_eq!(ordinary(&desk), before[..count]);
+        assert_eq!(desk.state().workspaces.len(), count);
+        assert_eq!(desk.state().active_workspace, 0);
+    }
+}
+
+/// The workspace that waits outside can go for good when the number is fixed. The
+/// row is then the same as before, and so is what the bar hears.
+#[test]
+fn the_bar_does_not_count_a_workspace_that_goes_with_a_fixed_number() {
+    let mut desk = Desk::new("chill");
+    let (stays, _) = desk.open();
+    desk.state().activate_workspace(1);
+    let (away, _) = desk.open();
+    desk.windows[away].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(away);
+    desk.state().activate_workspace(0);
+    let (surface, xdg, top) = desk.windows[stays].clone();
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    desk.pump();
+    assert_eq!(desk.state().parked_origins.len(), 1);
+    let (tx, rx) = crate::bus::signal_queue();
+    desk.state().bus_signal_tx = Some(tx);
+    desk.state()
+        .set_workspace_policy(WorkspacePolicy::Fixed { count: 1 });
+    let state = desk.state();
+    assert!(state.parked_origins.is_empty());
+    let count = state.workspaces.len() as u32;
+    assert_eq!(count, 2);
+    assert_eq!(state.shared.workspace_count(), count);
+    assert_eq!(state.shared.active(), state.active_workspace as u32);
+    state.bus_signal_tx = None;
+    while let Some(signal) = rx.recv() {
+        if let crate::bus::BusSignal::WorkspacesChanged(heard) = signal {
+            assert_eq!(heard, count);
+        }
+    }
+}
+
+/// The bar hears of the workspace that comes back, also when the one beside it
+/// stays because another window opened there.
+#[test]
+fn the_bar_hears_of_a_workspace_that_comes_back() {
+    let mut desk = Desk::new("chill");
+    let (tx, rx) = crate::bus::signal_queue();
+    let (first, _) = desk.open();
+    desk.windows[first].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(first);
+    desk.open();
+    desk.state().bus_signal_tx = Some(tx);
+    let before = desk.state().workspaces.len();
+    desk.windows[first].2.unset_fullscreen();
+    desk.pump();
+    desk.draw(first);
+    let state = desk.state();
+    assert_eq!(state.workspaces.len(), before + 1);
+    assert_eq!(state.shared.workspace_count(), before as u32 + 1);
+    assert_eq!(state.shared.active(), state.active_workspace as u32);
+    state.bus_signal_tx = None;
+    let mut heard = None;
+    while let Some(signal) = rx.recv() {
+        if let crate::bus::BusSignal::WorkspacesChanged(count) = signal {
+            heard = Some(count);
+        }
+    }
+    assert_eq!(heard, Some(before as u32 + 1));
+}
+
+/// A minimised window comes back to the workspace of its own, not over the window
+/// on the one beside it.
+#[test]
+fn a_minimised_fullscreen_window_comes_back_to_its_own_workspace() {
+    let mut desk = Desk::new("chill");
+    let (first, window) = desk.open();
+    desk.state().activate_workspace(1);
+    let (_, other) = desk.open();
+    desk.state().activate_workspace(0);
+    desk.windows[first].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(first);
+    let row = |desk: &Desk| -> Vec<u64> {
+        let all = desk.data.state.workspaces.iter();
+        all.map(|w| w.stable_id).collect()
+    };
+    let before = row(&desk);
+    let id = crate::layout::window_state(&window).unwrap().id as u32;
+    assert!(desk.state().minimize_window(&window));
+    desk.state().activate_workspace(1);
+    assert!(desk.at(&other).is_some());
+    assert!(desk.state().restore_window_by_id(id));
+    assert_eq!(row(&desk), before);
+    assert_eq!(desk.state().active_workspace, 0);
+    assert!(desk.at(&window).is_some());
+    assert!(desk.at(&other).is_none());
+}
+
+/// The workspace a minimised window came from leaves the row like any other once
+/// its last window closes.
+#[test]
+fn the_origin_of_a_minimised_window_does_not_stay_empty_in_the_row() {
+    let mut desk = Desk::new("chill");
+    let (stays, _) = desk.open();
+    let (away, window) = desk.open();
+    let origin = desk.state().workspaces[0].stable_id;
+    desk.windows[away].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(away);
+    assert!(desk.state().minimize_window(&window));
+    desk.state().activate_workspace(2);
+    let (surface, xdg, top) = desk.windows[stays].clone();
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    desk.pump();
+    let in_row = |desk: &Desk| {
+        let mut all = desk.data.state.workspaces.iter();
+        all.position(|w| w.stable_id == origin)
+    };
+    assert_eq!(in_row(&desk), None);
+    let id = crate::layout::window_state(&window).unwrap().id as u32;
+    assert!(desk.state().restore_window_by_id(id));
+    assert_eq!(in_row(&desk), None);
+    desk.windows[away].2.unset_fullscreen();
+    desk.pump();
+    desk.draw(away);
+    assert_eq!(in_row(&desk), Some(0));
+    assert_eq!(desk.state().active_workspace, 0);
+    assert!(desk.at(&window).is_some());
+}
+
+/// A second window keeps the workspace in the row.
+#[test]
+fn a_workspace_with_another_window_stays_in_the_row() {
+    let mut desk = Desk::new("chill");
+    desk.open();
+    let (slot, _) = desk.open();
+    let origin = desk.state().workspaces[0].stable_id;
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    assert_eq!(desk.state().workspaces[0].stable_id, origin);
+    assert_eq!(desk.state().active_workspace, 1);
+    assert!(desk.state().parked_origins.is_empty());
+}
+
 #[test]
 fn a_prompt_puts_a_dragged_tile_back() {
     let mut desk = Desk::new("tiled");

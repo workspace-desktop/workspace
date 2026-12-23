@@ -722,6 +722,7 @@ impl XdgShellHandler for TheCore {
         // window pins. Asked from the surface: a client can destroy the wl_surface
         // before its xdg_toplevel, and by then the space has dropped the window.
         if let Some(st) = crate::layout::surface_state(surface.wl_surface()) {
+            self.unpark_origin(st.id);
             self.fullscreen_origins.remove(&st.id);
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
