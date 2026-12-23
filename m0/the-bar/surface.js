@@ -11,6 +11,8 @@
 // both perpendicular edges (compositor forces full length); a `fit`/fixed bar anchors its
 // edge + the `align` perpendicular edge (start/end) or none (center, GTK natural size).
 export function deriveSurface(bar) {
+    const dynamic = bar.reveal === 'autohide' || bar.reveal === 'dodge';
+    const layer = dynamic ? 'top' : bar.layer;
     const horizontal = bar.edge === 'top' || bar.edge === 'bottom';
 
     // Free placement: wlr-layer-shell can't position at an arbitrary point, so anchor to a
@@ -19,10 +21,10 @@ export function deriveSurface(bar) {
     // Reserves nothing (exclusiveZone -1) and overlaps everything. Drag moves it by editing x/y.
     if (bar.mode === 'free') {
         return {
-            namespace: `theshell-bar:${bar.id}`,
-            layer: bar.layer,
+            namespace: namespaceFor(bar),
+            layer,
             anchors: { top: true, left: true, bottom: false, right: false },
-            exclusiveZone: -1,
+            exclusiveZone: dynamic ? 0 : -1,
             margins: { top: bar.y || 0, left: bar.x || 0, right: 0, bottom: 0 },
             keyboard: bar.keyboard,
             orientation: horizontal ? 'horizontal' : 'vertical',
@@ -59,14 +61,15 @@ export function deriveSurface(bar) {
     if (bar.reveal === 'overview') exclusiveZone = -1; // dash floats over content, reserves
     // nothing — the Core maps/unmaps it as the overview opens/closes, so a reserved zone
     // would reflow every window on each toggle.
-    else if (bar.exclusive === 'respect') exclusiveZone = 0;
+    // Revealing the bar must not resize the window that made it hide.
+    else if (dynamic || bar.exclusive === 'respect') exclusiveZone = 0;
     else if (bar.exclusive === 'ignore') exclusiveZone = -1;
     else if (Number.isInteger(bar.exclusive)) exclusiveZone = bar.exclusive;
     else exclusiveZone = 'auto-natural'; // 'auto' → reserve what is actually on screen
 
     return {
         namespace: namespaceFor(bar),
-        layer: bar.layer, // 'background'|'bottom'|'top'|'overlay'
+        layer, // 'background'|'bottom'|'top'|'overlay'
         anchors,
         exclusiveZone, // number | 'auto-natural'
         margins: bar.margin, // {top,right,bottom,left}
@@ -87,11 +90,10 @@ export function applyLayerShell(LayerShell, win, bar) {
     return updateLayerShell(LayerShell, win, bar);
 }
 
-// A reveal:overview bar (the GNOME dash) is tagged with a distinct namespace so the Core
-// can map it into the scene ONLY while the overview is open and unmap it otherwise —
-// the-bar can't hide a layer surface itself without crashing (set_visible(false) tears
-// down the shared Wayland connection). All other bars keep the plain `theshell-bar:` name.
+// A corner anchor alone cannot tell the compositor which edge a dock uses.
 export function namespaceFor(bar) {
+    if (bar.reveal === 'autohide' || bar.reveal === 'dodge')
+        return `theshell-reveal:${bar.reveal}:${bar.edge}:${bar.id}`;
     return bar.reveal === 'overview' ? `theshell-dash:${bar.id}` : `theshell-bar:${bar.id}`;
 }
 

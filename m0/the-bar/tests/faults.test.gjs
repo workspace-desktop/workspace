@@ -1,11 +1,11 @@
-// GJS checks for the crash breadcrumb in faults.js: records written in place
-// must read back exactly, whatever was in the file before.
+// GJS checks for faults.js: breadcrumbs written in place must read back exactly,
+// whatever was in the file before, and a failed load is tried again by a new bar.
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { crumbClear, crumbMark, crumbReadStale } from '../faults.js';
+import { crumbClear, crumbMark, crumbReadStale, FaultLedger } from '../faults.js';
 
 function assert(condition, message) {
     if (!condition) throw new Error(message);
@@ -20,6 +20,7 @@ if (!GLib.getenv(CHILD)) {
     const self = GLib.filename_from_uri(import.meta.url)[0];
     let env = GLib.get_environ();
     env = GLib.environ_setenv(env, 'XDG_RUNTIME_DIR', scratch, true);
+    env = GLib.environ_setenv(env, 'XDG_STATE_HOME', scratch, true);
     env = GLib.environ_setenv(env, CHILD, '1', true);
     // No gvfs: it would try to mount itself in the scratch runtime dir.
     env = GLib.environ_setenv(env, 'GIO_USE_VFS', 'local', true);
@@ -37,7 +38,7 @@ if (!GLib.getenv(CHILD)) {
 function runChild() {
 
 const dir = GLib.getenv('XDG_RUNTIME_DIR');
-if (GLib.get_user_runtime_dir() !== dir || !GLib.path_get_basename(dir).startsWith('theshell-faults-test-'))
+if (GLib.get_user_runtime_dir() !== dir || GLib.get_user_state_dir() !== dir || !GLib.path_get_basename(dir).startsWith('theshell-faults-test-'))
     throw new Error('not running in the scratch runtime dir; refusing to touch the live breadcrumb');
 
 const crumbDir = GLib.build_filenamev([dir, 'theshell']);
@@ -109,7 +110,25 @@ try {
     crumbMark('pinned-dock@theshell', 'cb');
     const [uuid, phase] = read().trim().split('\t');
     assert(uuid === 'pinned-dock@theshell' && phase === 'cb', `crash record: ${JSON.stringify(read())}`);
+
+    // A failed load during an update turns an extension off for this process only.
+    const reason = "load failed: 'dash-model.js' doesn't provide an export named: 'dashGap'";
+    new FaultLedger().softStrike('dash@theshell', 'callback held the bar 1013ms');
+    new FaultLedger().requarantine('dash@theshell', reason);
+    let next = new FaultLedger();
+    assert(!next.isQuarantined('dash@theshell'), 'a new bar does not try a failed load again');
+    // The reason stays, so the host turns it off again if that load fails too.
+    assert(next.reason('dash@theshell') === reason, `reason: ${next.reason('dash@theshell')}`);
+    // Crashes and slow callbacks stay off until the user turns them back on.
+    for (let i = 0; i < 3; i++) next.hardStrike('crash@x', 'crashed the bar during enable');
+    for (let i = 0; i < 12; i++) next.softStrike('slow@x', 'callback held the bar 900ms');
+    next = new FaultLedger();
+    assert(next.isQuarantined('crash@x') && next.isQuarantined('slow@x'), 'a new bar lifted a real quarantine');
 } finally {
+    for (const name of ['faults.json', '']) {
+        const file = Gio.File.new_for_path(GLib.build_filenamev([crumbDir, 'bar', name]));
+        try { file.delete(null); } catch (e) { /* not created */ }
+    }
     try { GLib.unlink(crumbPath); } catch (e) { /* not written */ }
     try { GLib.rmdir(crumbDir); } catch (e) { /* not created */ }
     GLib.rmdir(dir);

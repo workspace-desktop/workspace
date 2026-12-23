@@ -147,3 +147,13 @@ export function patchSpacer(items, spacerIndex, changes) {
         it && it.type === 'spacer' && ++n === spacerIndex ? { ...it, ...changes } : it
     );
 }
+
+// An explicit placement, including the editor's enabled:false entry, wins.
+// Keep this default out of the config that the editor writes.
+export function barPlacements(bar) {
+    const items = bar.items || [];
+    const uuid = 'agent-workspaces@theshell';
+    if (bar.edge !== 'top' || bar.mode === 'dock' || bar.reveal === 'overview'
+        || items.some(item => item?.uuid === uuid)) return items;
+    return [...items, { uuid, slot: 'start', order: 10 }];
+}

@@ -267,6 +267,96 @@ async function runChild() {
         await wait(200);
         assert(dockBox.get_first_child() === pin, 'its app closing keeps the pin button');
 
+        // The two on one bar: the same marks, also when the dock's own file has old
+        // ones, and a choice in the taskbar's menu counts for both.
+        {
+            const barState = GLib.build_filenamev([state, 'theshell', 'bar']);
+            const both = {
+                ...ctx,
+                barEdge: 'left',
+                settings: { indicators: { position: 'left', focused: 'dots', running: 'dots' } },
+                extensionEnabled: () => true,
+            };
+            const dirs = {};
+            for (const uuid of ['taskbar@theshell', 'pinned-dock@theshell']) {
+                dirs[uuid] = GLib.build_filenamev([barState, uuid]);
+                GLib.mkdir_with_parents(dirs[uuid], 0o700);
+            }
+            const dockFile = GLib.build_filenamev([dirs['pinned-dock@theshell'], 'settings.json']);
+            const taskbarFile = GLib.build_filenamev([dirs['taskbar@theshell'], 'settings.json']);
+            const readJson = (file) => JSON.parse(new TextDecoder().decode(GLib.file_get_contents(file)[1]));
+            GLib.file_set_contents(dockFile, JSON.stringify(
+                { reverse: false, indicators: { position: 'bottom', focused: 'solid', running: 'dots' } }));
+            GLib.file_set_contents(GLib.build_filenamev([dirs['pinned-dock@theshell'], 'pins.json']),
+                JSON.stringify([{ kind: 'app', app: 'gimp' }]));
+            windows = [win(3, 'gimp', 'three'), win(2, 'foot', 'two')];
+            await setWindows(windows);
+            const pinned = dock.enable({ ...both, dataDir: dirs['pinned-dock@theshell'] });
+            const bar = enable({ ...both, dataDir: dirs['taskbar@theshell'] });
+            await wait(300);
+            const marks = () => [pinned.widget, bar.widget].map((w) => {
+                const st = w.get_first_child().get_child().get_last_child().indicatorState();
+                assert(st.running, 'the app runs');
+                return `${st.position} ${st.styleFocused} ${st.styleRunning}`;
+            }).join(', ');
+            const menu = (part, label) => part.contextMenu(1e6, 1e6).find((e) => e.label === label);
+            assert(marks() === 'left dots dots, left dots dots', `marks: ${marks()}`);
+            // One icon for each app beside the pinned ones, until the user says otherwise.
+            const icons = async (list) => {
+                windows = list;
+                await setWindows(windows);
+                await emit(1);
+                await wait(200);
+                let n = 0;
+                for (let c = bar.widget.get_first_child(); c; c = c.get_next_sibling()) n += 1;
+                return n;
+            };
+            const two = [...windows, win(4, 'foot', 'another')];
+            assert(menu(bar, 'Group windows').checked && await icons(two) === 1, 'one icon for two windows');
+            menu(bar, 'Group windows').activate();
+            assert(await icons(two) === 2 && readJson(taskbarFile).group === false, 'a choice in the menu counts');
+            menu(bar, 'Group windows').activate();
+            await icons(two.slice(0, 2));
+            menu(bar, 'Reverse order').activate();
+            assert(Object.keys(readJson(taskbarFile).indicators).length === 0, 'only a choice is saved');
+            menu(bar, 'Indicators').choices.find((c) => c.label === 'Right').activate();
+            menu(bar, 'Focused style').choices.find((c) => c.label === 'Pill').activate();
+            assert(JSON.stringify(readJson(taskbarFile).indicators) === '{"position":"right","focused":"pill"}',
+                `saved: ${JSON.stringify(readJson(taskbarFile))}`);
+            await wait(200);
+            assert(marks() === 'right pill dots, right pill dots', `marks after a choice: ${marks()}`);
+            // The list of an app's windows opens away from the edge and stays long
+            // enough for the pointer to reach it.
+            {
+                const window = new Gtk.Window({ child: pinned.widget });
+                window.present();
+                const pin = pinned.widget.get_first_child();
+                const all = pin.observe_controllers();
+                const motion = [...Array(all.get_n_items()).keys()].map((i) => all.get_item(i))
+                    .filter((c) => c instanceof Gtk.EventControllerMotion);
+                assert(motion.some((c) => c.propagation_limit === Gtk.PropagationLimit.NONE),
+                    'the icon knows of the pointer over its list');
+                const point = (name) => motion.forEach((c) => c.emit(name, ...(name === 'enter' ? [1, 1] : [])));
+                point('enter');
+                await wait(450);
+                const list = pin._hoverPop;
+                assert(list?.get_position() === Gtk.PositionType.RIGHT, `the list opens at ${list?.get_position()}`);
+                point('leave');
+                await wait(120);
+                point('enter');
+                await wait(400);
+                assert(pin._hoverPop === list && list.visible, 'the list waits for the pointer');
+                assert(!pin.has_tooltip, 'no label over the list');
+                point('leave');
+                await wait(400);
+                assert(!pin._hoverPop && !list.get_parent() && pin.has_tooltip, 'and closes without it');
+                window.child = null;
+                window.destroy();
+            }
+            menu(pinned, 'Reverse order').activate();
+            assert(!('indicators' in readJson(dockFile)), 'the dock saves no marks');
+        }
+
         // An app is installed while its window is open: the button picks up the
         // icon from the new .desktop entry without being rebuilt.
         const appsDir = GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']);

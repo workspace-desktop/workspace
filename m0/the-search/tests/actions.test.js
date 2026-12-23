@@ -2,12 +2,13 @@
 //
 // Search actions against a mock backend: every toggle reads and writes the
 // backend the quick settings use, destructive actions run only after an
-// explicit confirm.
+// explicit confirm, and the Tiling mode matches the quick settings' choice.
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { controlMedia, coreOwns, HELPER_TOGGLES, readToggle, runAction, runConfirmed, setBrightness } from '../actions.js';
+import { controlMedia, coreOwns, HELPER_TOGGLES, readToggle, runAction, runConfirmed, setBrightness, tilingModeFor } from '../actions.js';
+import * as qs from '../../the-bar/extensions/system-control@theshell/extension.js';
 import { check, finish } from './harness.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -160,6 +161,10 @@ check('run-action.js runs the rest', HELPER_TOGGLES.every((id) => !coreOwns(id))
 check('every action is runnable somewhere', actions.every((a) => coreOwns(a.id) || HELPER_TOGGLES.includes(a.id)
     || ['suspend', 'restart', 'power-off'].includes(a.id)));
 
+// The Tiling mode follows the quick settings' rule.
+for (const layout of [null, {}, { tilingMode: 'rio' }, { tilingMode: 'bogus' }, { newWorkspaces: 'mixed' }, { newWorkspaces: 'floating' }, { tilingMode: 'Smeary' }]) {
+    check(`tiling mode for ${JSON.stringify(layout)}`, tilingModeFor(layout) === qs.tilingModeFor(layout));
+}
 // Media keys by voice.
 {
     const media = (players) => {

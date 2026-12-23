@@ -1,3 +1,6 @@
+import { dockItemAt } from '../../indicators.js';
+import { barPopover } from '../../popover.js';
+
 // System tray — StatusNotifierItem / KStatusNotifierItem / AppIndicator host.
 //
 // Two acquisition modes, decided at enable():
@@ -325,6 +328,7 @@ export function enable(ctx) {
             null, () => removeItem(key)
         );
         refreshItem(key);
+        return true;
     };
 
     const removeItem = (key) => {
@@ -486,17 +490,14 @@ export function enable(ctx) {
     // Slot semantics matter: bus_acquired fires on CONNECTION (always — export the
     // object there so it exists before any grant), name_acquired only when the name
     // is actually ours, name_lost when it is taken/lost (including later transitions).
-    let watcherMode = false;
     let hostMode = false;
     ownId = Gio.bus_own_name(
         Gio.BusType.SESSION, WATCHER_NAME, Gio.BusNameOwnerFlags.NONE,
         () => becomeWatcher(), // export only; harmless while the name belongs to another
         () => {
-            watcherMode = true;
             ctx.log('tray: owning StatusNotifierWatcher');
         },
         () => {
-            watcherMode = false;
             if (!hostMode) {
                 hostMode = true; // taken (nested under another shell) -> mirror as a host
                 becomeHost();
@@ -550,7 +551,7 @@ export function enable(ctx) {
             more.add_css_class('flat');
             more.add_css_class('taskbar-item');
             more.set_tooltip_text(`${rest.length} more`);
-            const pop = new Gtk.Popover();
+            const pop = barPopover(Gtk);
             pop.add_css_class('theshell-menu');
             const list = new Gtk.Box({
                 orientation: Gtk.Orientation.VERTICAL,
@@ -609,17 +610,8 @@ export function enable(ctx) {
     // Right-click: the app's REAL menu for the icon under the cursor, then tray settings.
     const itemAt = (x, y) => {
         const vertical = ctx.barEdge === 'left' || ctx.barEdge === 'right';
-        const p = vertical ? y : x;
-        let i = 0;
-        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
-            const [ok, b] = c.compute_bounds(box);
-            const lo = ok ? (vertical ? b.get_y() : b.get_x()) : 0;
-            const len = ok ? (vertical ? b.get_height() : b.get_width()) : 0;
-            if (ok && p >= lo && p <= lo + len) return items.get(visibleOrder[i]) || null;
-            i += 1;
-            if (i >= Math.min(maxIcons, visibleOrder.length)) return null; // the arrow
-        }
-        return null;
+        const key = dockItemAt(box, visibleOrder.slice(0, maxIcons), vertical, x, y);
+        return key ? items.get(key) || null : null;
     };
 
     const SIZES = [3, 5, 8, 12];

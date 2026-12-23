@@ -1,3 +1,5 @@
+import { barPopover, positionAway } from '../../popover.js';
+
 // Settings gear — proves bus WRITE (SetLayout) and richer widgets (MenuButton +
 // Popover). Clicking a mode sets it for the current workspace; the popover dismisses on
 // click-outside / Escape via the compositor's popup grab.
@@ -18,19 +20,10 @@ export function enable(ctx) {
         tooltip_text: 'Windowing mode',
     });
     btn.update_property([Gtk.AccessibleProperty.LABEL], ['Windowing mode']);
-    const pop = new Gtk.Popover();
+    const pop = barPopover(Gtk);
     pop.add_css_class('theshell-menu');
     pop.add_css_class('tiling-menu');
-    // Open the menu AWAY from the bar's edge so it isn't pushed off-screen (a bottom bar's
-    // menu opens upward, a left bar's to the right, etc.). Re-read on each open so it tracks
-    // a live edge flip (the bar editor reconciles the edge without restarting).
-    const EDGE_POSITION = {
-        top: Gtk.PositionType.BOTTOM,
-        bottom: Gtk.PositionType.TOP,
-        left: Gtk.PositionType.RIGHT,
-        right: Gtk.PositionType.LEFT,
-    };
-    const placeMenu = () => pop.set_position(EDGE_POSITION[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
+    const placeMenu = () => pop.set_position(positionAway(Gtk, ctx.barEdge));
     placeMenu();
     ctx.connect(btn, 'notify::active', () => {
         if (btn.get_active()) placeMenu();

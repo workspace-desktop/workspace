@@ -1,0 +1,63 @@
+/** Space between the edge of the bar and a menu that opens from it. */
+export const MENU_GAP = 8;
+
+/**
+ * How far a menu moves away from what it points at, so that it starts
+ * MENU_GAP past the edge of the bar. A button can be smaller than the bar it
+ * sits in, so the gap counts from the bar and not from the button. A menu that
+ * opens from another menu keeps the place GTK gives it.
+ */
+export function gapOffset(Gtk, pop) {
+    const parent = pop.get_parent();
+    let bar = parent;
+    while (bar && !bar.has_css_class('bar-surface')) {
+        if (bar instanceof Gtk.Popover) return [0, 0];
+        bar = bar.get_parent();
+    }
+    // The right-click menus belong to the overlay around the bar.
+    if (!bar) {
+        bar = parent?.get_first_child();
+        while (bar && !bar.has_css_class('bar-surface')) bar = bar.get_next_sibling();
+    }
+    if (!bar) return [0, 0];
+    const [ok, bounds] = parent.compute_bounds(bar);
+    if (!ok) return [0, 0];
+    const [pointing, rect] = pop.get_pointing_to();
+    const x = bounds.get_x() + (pointing ? rect.x : 0);
+    const y = bounds.get_y() + (pointing ? rect.y : 0);
+    const width = pointing ? rect.width : bounds.get_width();
+    const height = pointing ? rect.height : bounds.get_height();
+    const past = room => Math.round(Math.max(0, room)) + MENU_GAP;
+    const { TOP, LEFT, RIGHT } = Gtk.PositionType;
+    switch (pop.get_position()) {
+    case TOP: return [0, -past(y)];
+    case LEFT: return [-past(x), 0];
+    case RIGHT: return [past(bar.get_width() - x - width), 0];
+    default: return [0, past(bar.get_height() - y - height)];
+    }
+}
+
+/** A menu of the bar. It has no arrow, because it does not touch the bar. */
+export function barPopover(Gtk, options = {}) {
+    const pop = new Gtk.Popover({ ...options, has_arrow: false });
+    const place = () => {
+        const [x, y] = gapOffset(Gtk, pop);
+        const [oldX, oldY] = pop.get_offset();
+        if (x !== oldX || y !== oldY) pop.set_offset(x, y);
+    };
+    // Before GTK places it for the first time, and again whenever the bar, the
+    // button or the side changed since the last time.
+    pop.connect('realize', place);
+    pop.connect('show', place);
+    return pop;
+}
+
+/** Popover side facing away from `edge` (top -> bottom, left -> right, ...). */
+export function positionAway(Gtk, edge) {
+    return ({
+        top: Gtk.PositionType.BOTTOM,
+        bottom: Gtk.PositionType.TOP,
+        left: Gtk.PositionType.RIGHT,
+        right: Gtk.PositionType.LEFT,
+    })[edge] ?? Gtk.PositionType.BOTTOM;
+}

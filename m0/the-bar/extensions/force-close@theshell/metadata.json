@@ -1,0 +1,10 @@
+{
+  "uuid": "force-close@theshell",
+  "name": "Force close",
+  "description": "Click a window to end its app, for an app that no longer answers.",
+  "version": "1",
+  "position": "end",
+  "order": 5,
+  "api-version": 1,
+  "auto-mount": false
+}

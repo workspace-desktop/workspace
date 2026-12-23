@@ -54,7 +54,7 @@ export function resolveHomes(bars, monitors, primary, choices = new Map()) {
             // One per monitor (the caller gives every monitor an identity, opaque
             // ones for the unnamed — see bar.js liveMonitors), plus one default
             // instance if there are none at all: the compositor puts that on its
-            // primary, so the bar is never simply absent (review).
+            // primary, so the bar is never simply absent.
             const named = monitors.filter((m) => m.connector);
             for (const m of named) natives.push({ bar, connector: m.connector, orphanOf: null });
             if (named.length === 0) natives.push({ bar, connector: null, orphanOf: null });

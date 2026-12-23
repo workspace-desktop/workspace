@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 
 import {
+    fullScreenEntry,
     idKey,
     indicatorKey,
     makeLru,
@@ -185,5 +186,17 @@ const W = (id, app_id, extra = {}) => ({ id, app_id, title: `t${id}`, focused: f
 
 assert.equal(idKey('Org.Gnome.Nautilus.desktop'), 'org.gnome.nautilus');
 assert.equal(idKey(undefined), '');
+
+// --- fullScreenEntry ---------------------------------------------------------------
+
+assert.deepEqual(fullScreenEntry(['floating']),
+    { label: 'Full screen', state: 'compositor-fullscreen', value: true });
+assert.deepEqual(fullScreenEntry(undefined),
+    { label: 'Full screen', state: 'compositor-fullscreen', value: true });
+// The compositor's own kind reports both names; either kind leaves the same way.
+assert.deepEqual(fullScreenEntry(['fullscreen', 'compositor-fullscreen', 'tiled']),
+    { label: 'Leave full screen', state: 'fullscreen', value: false });
+assert.deepEqual(fullScreenEntry(['fullscreen']),
+    { label: 'Leave full screen', state: 'fullscreen', value: false });
 
 console.log('winlist.test.js: ok');

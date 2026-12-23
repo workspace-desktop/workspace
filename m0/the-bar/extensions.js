@@ -25,7 +25,8 @@ import { sendNotification } from './notify.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
-import { FaultLedger, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
+import System from 'system';
+import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
@@ -193,6 +194,28 @@ function announceQuarantine(uuid) {
 // the process CWD, so the bar finds them wherever it's launched from).
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const BUILTIN_DIR = GLib.build_filenamev([SELF_DIR, 'extensions']);
+// A package's shell tree is root's. Its extensions must be too, like the code that
+// loads them. In a home install or a checkout both are the user's.
+const BUILTIN_IS_ROOTS = Gio.File.new_for_uri(import.meta.url)
+    .query_info('owner::user', Gio.FileQueryInfoFlags.NONE, null)
+    .get_attribute_string('owner::user') === 'root';
+// Only a checkout reloads the built-in extensions when their files change. In an
+// installed shell a change is an update. The modules they import stay the old ones
+// until the bar starts again, and the mix failed to load: an update switched off the
+// dash and quick settings, with the power menu in it.
+const BUILTIN_RELOADS = GLib.file_test(
+    GLib.build_filenamev([SELF_DIR, '..', 'the-core', 'Cargo.toml']), GLib.FileTest.EXISTS);
+/** Which file this module is, or '' while an update is replacing it. */
+function ownFile() {
+    try {
+        const info = Gio.File.new_for_uri(import.meta.url).query_info(
+            'unix::inode,time::modified', Gio.FileQueryInfoFlags.NONE, null);
+        return `${info.get_attribute_uint64('unix::inode')}-${info.get_attribute_uint64('time::modified')}`;
+    } catch (e) {
+        return '';
+    }
+}
+const STARTED_FROM = ownFile();
 const USER_DIR = GLib.build_filenamev([
     GLib.get_user_data_dir(),
     'theshell',
@@ -209,17 +232,17 @@ const SYSTEM_DIRS = [
 // overlay under /opt — trusted like the user dir (owned by the user).
 // The path as the kernel sees it: every symlink component resolved, so the
 // ownership walk below looks at the directories that really hold the files and
-// not at the names that point there (review). Absent components are kept as
+// not at the names that point there. Absent components are kept as
 // given from the first one that does not exist. Every symlink followed on the
 // way is reported too, so its own parents can be judged: an alias sitting in
 // another account's directory can be re-pointed at will, however sound its
-// current target (review). `null` for a link loop.
+// current target. `null` for a link loop.
 function realPath(path, links = []) {
     // Components are resolved IN FILESYSTEM ORDER: a `..` applies to whatever the
     // components before it resolved to, links included, never to the name as
     // written. Normalising `..` away first (canonicalize_filename does) would
     // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
-    // directory than the kernel opens (review).
+    // directory than the kernel opens.
     const queue = path.split('/').filter(Boolean);
     let cur = '/';
     let hops = 0;
@@ -292,7 +315,7 @@ function chainProblem(path, { strictLeaf = false } = {}) {
 
 // A root is only as trustworthy as the directories above it: an extension
 // directory whose root, or any ancestor of it, another account can write to
-// could be swapped between the trust check and the import (review). Three
+// could be swapped between the trust check and the import. Three
 // chains are judged: the path as written, every symlink followed on the way
 // (each with its own parents), and the resolved path. Returns the resolved
 // path to use as the root, or throws with the reason.
@@ -317,7 +340,7 @@ const EXTRA_ROOTS = (GLib.getenv('THESHELL_EXTENSION_ROOTS') || '')
     // RESOLVED, not merely normalised: the root the bar loads from is the
     // directory the files really live in, with every link followed and every
     // `..` applied to what came before it, never an alias someone else could
-    // re-point (review). A root spelled with a trailing slash or a `..` would
+    // re-point. A root spelled with a trailing slash or a `..` would
     // otherwise rank its own children as outside itself. Duplicates of the
     // fixed roots are dropped so every root keeps exactly one rank.
     .flatMap((p) => {
@@ -355,7 +378,7 @@ const isSystemDir = (dir) => SYSTEM_DIRS.some((r) => dir === r || dir.startsWith
 // compiling did not hold anything — it was queued like everyone else. But CPU
 // time alone is the wrong ruler too: a callback that blocks on a synchronous
 // D-Bus call or a file read holds the main loop just as surely while using no
-// CPU (review). So the charge is wall time MINUS run-queue wait: everything the
+// CPU. So the charge is wall time MINUS run-queue wait: everything the
 // callback did, minus the time the machine kept it from doing anything.
 // ~10us a read, so two reads per callback are cheap. -1 when unavailable (not
 // Linux, or /proc not mounted), in which case wall time is all there is.
@@ -381,6 +404,9 @@ const _starvedLoggedAt = new Map();
 
 function guard(uuid, fn) {
     return (...args) => {
+        // A callback already queued on another host must stop too. For timers,
+        // SOURCE_REMOVE also prevents an overdue source from running again.
+        if (ledger().isQuarantined(uuid)) return GLib.SOURCE_REMOVE;
         // Breadcrumb BEFORE the call: if this callback hangs (sync infinite loop)
         // or native-aborts, the process dies with the breadcrumb still set, so the
         // next bar start attributes the crash to this extension. Cleared on return.
@@ -395,7 +421,7 @@ function guard(uuid, fn) {
         } finally {
             const wallMs = (GLib.get_monotonic_time() - t0) / 1000;
             crumbClear(crumb);
-            if (wallMs > SLOW_CALLBACK_MS) {
+            if (wallMs > SLOW_CALLBACK_MS && !ledger().isQuarantined(uuid)) {
                 // The strike is for holding the main loop: the time this callback
                 // was on the clock MINUS the time it spent queued for a CPU.
                 // Eighteen strikes on this machine — every one during a release
@@ -417,10 +443,8 @@ function guard(uuid, fn) {
                         + `${Math.round(cpuMs)}ms (${Math.round(wallMs)}ms on the clock, `
                         + `${Math.round(waitedMs)}ms of it queued for a CPU)`
                         + (q ? ': now QUARANTINED (repeated jank)' : ''));
-                    // Newly quarantined → tear it down now (deferred past this
-                    // callback), so a chronically-janky extension actually stops
-                    // blocking the bar instead of lingering until some unrelated
-                    // reload.
+                    // Defer widget teardown past this callback. The guard blocks
+                    // further calls as soon as the ledger trips quarantine.
                     if (q) notifyQuarantined(uuid);
                 } else {
                     const now = GLib.get_monotonic_time() / 1000;
@@ -436,20 +460,41 @@ function guard(uuid, fn) {
     };
 }
 
+// Process-wide hot-reload generations keyed by extension entry file path.
+// Incremented when a file monitor sees a disk change, an import fails, or
+// quarantine clears, so reloads on the same bar reuse one ESM URL while each
+// bar host keeps its own module instance.
+const _hotReloadGen = new Map();
+let _nextHostKey = 0;
+// Modules whose enable() ran and whose disable() has not: a mounted instance,
+// or one whose enable() threw or whose load was discarded after it. Such a
+// module must not be enabled again (see _loadExtensionInner).
+const _liveModules = new WeakSet();
+
+function bumpHotReloadGen(dir) {
+    const jsPath = GLib.build_filenamev([dir, 'extension.js']);
+    _hotReloadGen.set(jsPath, (_hotReloadGen.get(jsPath) ?? 0) + 1);
+}
+
 export class ExtensionHost {
     // `slots` = { start, center, end } persistent Gtk.Box already set on the bar.
     // `core` / `ws` = the shared the-core D-Bus proxies (built once in bar.js).
-    constructor({ slots, core, ws, getBarEdge, getBarSize }) {
+    constructor({ hostKey, slots, core, ws, getBarEdge, getBarSize, getBarMargin, getBarNamespace, onItemsChanged }) {
+        this._hostKey = typeof hostKey === 'string' && hostKey.length
+            ? hostKey
+            : `host-${++_nextHostKey}`;
         this._slots = slots;
         this._core = core;
         this._ws = ws;
         this._getBarEdge = typeof getBarEdge === 'function' ? getBarEdge : () => 'top';
+        this._getBarNamespace = getBarNamespace ?? (() => '');
         this._getBarSize = typeof getBarSize === 'function' ? getBarSize : () => 0;
+        this._onItemsChanged = typeof onItemsChanged === 'function' ? onItemsChanged : () => {};
+        this._getBarMargin = typeof getBarMargin === 'function' ? getBarMargin : () => ({ top: 0, right: 0, bottom: 0, left: 0 });
 
         this._exts = new Map(); // uuid -> entry
         this._byDir = new Map(); // dir  -> uuid
         this._pendingRootAdds = new Map(); // dir  -> debounce source id
-        this._loadSeq = 0; // monotonic, guarantees a unique import URL per (re)load
         _hosts.add(this); // for process-wide runtime-quarantine teardown
 
         this._currentWs = 0;
@@ -617,7 +662,7 @@ export class ExtensionHost {
     async _discoverRoot(root) {
         // An extra root is judged again every time it is discovered, not only
         // at startup: the one that was absent then and has arrived now must be
-        // held to the same rule, on the path it resolves to now (review).
+        // held to the same rule, on the path it resolves to now.
         if (EXTRA_ROOTS.includes(root)) {
             try {
                 // Already resolved at startup; a root that has since become an
@@ -669,7 +714,7 @@ export class ExtensionHost {
         // The entry may be a symlink (a user dir that links a checkout). Then
         // the link, every link it leads through, and the directory it resolves
         // to are held to the root rule: owned by root or the user all the way
-        // up, nothing writable by others (review).
+        // up, nothing writable by others.
         const entry = realPath(dir);
         if (!entry) throw new Error(`symlink loop under ${dir}`);
         for (const chain of entry.links) {
@@ -679,7 +724,7 @@ export class ExtensionHost {
         // ...and the owning ROOT is re-judged on EVERY load, whichever path led
         // here (discovery, a live change, the fallback after a removal): a root
         // accepted while absent may have been created since by another account,
-        // and only a check at import time sees that (review). An extra root
+        // and only a check at import time sees that. An extra root
         // must still resolve to itself and pass the chain rule; the fixed roots
         // are root's (/usr) or the user's own (the shell tree, the user dir).
         const owningRoot = rootOf(entry.path) ?? rootOf(GLib.canonicalize_filename(dir, null));
@@ -706,11 +751,12 @@ export class ExtensionHost {
                 null
             );
             // A SYSTEM root is the distribution's: its files are root's, like the
-            // rest of /usr — a user-owned file THERE would be the anomaly. Every
-            // other root is the user's own. (GJS has no GLib.get_user_id();
+            // rest of /usr, and so is a packaged shell tree. A user-owned file THERE
+            // would be the anomaly. Every other root is the user's own. (GJS has no GLib.get_user_id();
             // compare the owner USERNAME instead.)
             const owner = info.get_attribute_string('owner::user');
-            const wanted = isSystemDir(canon) ? 'root' : GLib.get_user_name();
+            const rootsOwn = isSystemDir(canon) || (BUILTIN_IS_ROOTS && canon.startsWith(`${BUILTIN_DIR}/`));
+            const wanted = rootsOwn ? 'root' : GLib.get_user_name();
             if (owner !== wanted)
                 throw new Error(`owned by ${owner}, expected ${wanted}: ${p}`);
             if (info.get_attribute_uint32('unix::mode') & 0o022)
@@ -720,14 +766,16 @@ export class ExtensionHost {
 
     _cacheBust(jsPath) {
         const info = Gio.File.new_for_path(jsPath).query_info(
-            'time::modified,time::modified-usec',
+            'unix::inode,time::modified,time::modified-usec,standard::size',
             Gio.FileQueryInfoFlags.NONE,
             null
         );
+        const ino = info.get_attribute_uint64('unix::inode');
         const sec = info.get_attribute_uint64('time::modified');
         const usec = info.get_attribute_uint32('time::modified-usec');
-        // mtime-usec is granular but two saves can share it; loadSeq makes it unique.
-        return `${sec}-${usec}-${++this._loadSeq}`;
+        const size = info.get_attribute_uint64('standard::size');
+        const gen = _hotReloadGen.get(jsPath) ?? 0;
+        return `${encodeURIComponent(this._hostKey)}-${ino}-${sec}-${usec}-${size}-${gen}`;
     }
 
     // --- load / reload (atomic staged: import + validate NEW before tearing down OLD)
@@ -753,13 +801,21 @@ export class ExtensionHost {
             await this._loadExtensionInner(dir);
         } catch (e) {
             this._forgetRenamedKnown(dir);
+            // A bar that is built after an update, for a new screen, reads the new
+            // files too. A failure then says nothing about the extension. The
+            // session starts the bar again, and that one has every module new.
+            if (!BUILTIN_RELOADS && dir.startsWith(`${BUILTIN_DIR}/`) && ownFile() !== STARTED_FROM) {
+                logError(e, `[bar/host] ${dir} comes from an update, starting the bar again`);
+                System.exit(1);
+            }
             // A failed load of an extension WITH fault history restores its
             // quarantine: a sibling bar's late discovery failing after the user's
             // re-enable otherwise leaves the editor showing "recovered" with no
             // retry control anywhere (bot review). Fresh extensions (no history)
-            // keep the plain throw/log path.
-            if (loadUuid && ledger().reason(loadUuid)) {
-                ledger().requarantine(loadUuid, `load failed: ${e.message ?? e}`);
+            // keep the plain throw/log path. So does a broken edit of a running
+            // extension: the copy that works stays in the bar.
+            if (loadUuid && !this._exts.has(loadUuid) && ledger().reason(loadUuid)) {
+                ledger().requarantine(loadUuid, `${LOAD_FAILED}: ${e.message ?? e}`);
                 notifyQuarantined(loadUuid);
             }
             throw e;
@@ -871,12 +927,29 @@ export class ExtensionHost {
         // STAGING: import the new module, then build the new instance, all BEFORE
         // retiring the old one. If the import throws (syntax error mid-edit) OR enable()
         // throws, we return having touched nothing — the last-good instance lives on.
-        const v = this._cacheBust(jsPath);
         const loadGen = _loadGen.get(uuid) ?? 0;
         const importCrumb = crumbMark(uuid, 'import');
         let mod;
         try {
-            mod = await import(`file://${jsPath}?v=${v}`);
+            mod = await import(`file://${jsPath}?v=${this._cacheBust(jsPath)}`);
+            // An unchanged file has the same import URL, so this can be a module
+            // whose enable() already ran and was never undone. The staged path
+            // enables the new instance while the old one is still mounted, then
+            // disables the old one; with one module that disable() tears down
+            // what the new enable() set up (a settings reload, two overlapping
+            // loads of one folder). An enable() that threw, or a load discarded
+            // after it, leaves module state that a second enable() would double.
+            // A new generation gives this load its own module. Bounded: each try
+            // mints a URL no instance has enabled yet.
+            for (let tries = 0; tries < 3 && _liveModules.has(mod); tries++) {
+                bumpHotReloadGen(dir);
+                mod = await import(`file://${jsPath}?v=${this._cacheBust(jsPath)}`);
+            }
+        } catch (e) {
+            // SpiderMonkey caches rejected ESM evaluations per URL; bump the
+            // generation so a subsequent retry re-evaluates the file cleanly.
+            bumpHotReloadGen(dir);
+            throw e;
         } finally {
             crumbClear(importCrumb);
         }
@@ -894,6 +967,7 @@ export class ExtensionHost {
         // just-edited extension). A hard crash here is attributed on the next start.
         const enableCrumb = crumbMark(uuid, 'enable');
         try {
+            _liveModules.add(mod); // even if load() or enable() throws part way
             mod.load?.(ctx);
             const ret = mod.enable(ctx);
             widget = ret instanceof Gtk.Widget ? ret : ret?.widget;
@@ -1160,6 +1234,7 @@ export class ExtensionHost {
         ledger().clearQuarantine(uuid);
         fireQuarantineChanged(uuid);
         const loads = [];
+        const bumped = new Set();
         for (const h of _hosts) {
             // A host with no known dir for this uuid hasn't REACHED it yet:
             // _knownDirs is recorded before the quarantine gate, so any host whose
@@ -1168,7 +1243,13 @@ export class ExtensionHost {
             // moment its in-flight discovery arrives — skipping here is correct,
             // not a silent miss (bot review).
             const dir = h._knownDirs.get(uuid);
-            if (dir && !h._disposed) loads.push(h._loadExtension(dir));
+            if (dir && !h._disposed) {
+                if (!bumped.has(dir)) {
+                    bumped.add(dir);
+                    bumpHotReloadGen(dir);
+                }
+                loads.push(h._loadExtension(dir));
+            }
         }
         // Resolve to a SUCCESS boolean, not a blanket allSettled: a reload that
         // rejects (bad manifest, failed trust check, enable() threw) must reach
@@ -1197,13 +1278,13 @@ export class ExtensionHost {
         });
     }
 
-    // A soft strike just quarantined `uuid` at RUNTIME — tear its live instance down
-    // so it stops holding the main loop. Deferred to idle: we're called from inside
-    // the extension's own callback (via guard()), so unwinding first avoids freeing
-    // resources out from under the running code.
+    // Defer teardown until the extension's running callback returns, so its
+    // resources stay valid while it unwinds. Use a higher priority than extension
+    // timers. A timer whose callback outlasts its interval is always due and can
+    // prevent an ordinary idle source from ever running.
     _onQuarantined(uuid) {
         if (this._disposed || !this._exts.has(uuid)) return;
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        GLib.idle_add(GLib.PRIORITY_HIGH, () => {
             if (!this._disposed && this._exts.has(uuid) && ledger().isQuarantined(uuid)) {
                 log(`[bar/ext] tearing down runtime-quarantined ${uuid}`);
                 this._teardown(uuid, /*keepMonitor=*/ false);
@@ -1356,6 +1437,7 @@ export class ExtensionHost {
         } catch (err) {
             logError(err, `[bar/ext ${uuid}] disable() threw`);
         }
+        _liveModules.delete(e.mod);
         try {
             // Remove from the slot the widget is ACTUALLY in (may have been moved off its manifest
             // position by a placement override), not the manifest default.
@@ -1394,6 +1476,8 @@ export class ExtensionHost {
         const cleanups = []; // arbitrary teardown fns (LIFO)
         const getBarEdge = this._getBarEdge; // captured for the barEdge getter (a getter's `this` is the ctx)
         const getBarSize = this._getBarSize;
+        const getBarMargin = this._getBarMargin;
+        const getBarNamespace = this._getBarNamespace;
 
         const ctx = {
             uuid,
@@ -1427,10 +1511,20 @@ export class ExtensionHost {
                 return getBarEdge();
             },
 
+            // Core uses the layer namespace to pause previews on hidden bars.
+            get barNamespace() {
+                return getBarNamespace();
+            },
             // The bar's configured thickness in px (0 = natural/unknown) — read live,
             // so a dock can scale its icon squares to nearly fill the bar.
             get barSize() {
                 return getBarSize();
+            },
+            // The bar's distance to each screen edge in px: { top, right, bottom, left }.
+            // 0 means that side touches. Read live, when a widget opens something
+            // that has to match the bar's shape.
+            get barMargin() {
+                return getBarMargin();
             },
 
             // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
@@ -1540,6 +1634,10 @@ export class ExtensionHost {
                 this._barListeners.add(g);
             },
 
+            // A dock calls this after it added or removed items. The bar then checks
+            // that everything fits and lowers ctx.barSize if it does not.
+            itemsChanged: () => this._onItemsChanged(),
+
             // Whether another extension is currently mounted on this bar — for soft
             // integrations (the taskbar hides "Pin <app>" when the pinned dock is off).
             extensionEnabled: (otherUuid) => this._exts.has(otherUuid),
@@ -1587,6 +1685,7 @@ export class ExtensionHost {
     // --- runtime hot-reload (FileMonitors + debounce + reconcile) -------------------
 
     _watchRoot(root) {
+        if (!BUILTIN_RELOADS && root === BUILTIN_DIR) return;
         let monitor;
         try {
             monitor = Gio.File.new_for_path(root).monitor_directory(
@@ -1716,7 +1815,7 @@ export class ExtensionHost {
             // `file` is the old name, `other` the new. `extensions` renamed away
             // is a root leaving; something renamed to `extensions` is a root
             // arriving; an installer swapping `extensions.new` into place is
-            // both at once, for two registered names if both are roots (review).
+            // both at once, for two registered names if both are roots.
             if (event === E.RENAMED) {
                 const from = rootOfFile(file);
                 const to = rootOfFile(other);
@@ -1779,6 +1878,7 @@ export class ExtensionHost {
     }
 
     _watchExtensionDir(dir, uuid) {
+        if (!BUILTIN_RELOADS && dir.startsWith(`${BUILTIN_DIR}/`)) return null;
         let monitor;
         try {
             monitor = Gio.File.new_for_path(dir).monitor_directory(
@@ -1873,6 +1973,7 @@ export class ExtensionHost {
             if (parked && manifestUuid(dir) === null) {
                 log(`[bar/host] keeping ${parked} mounted: the folder that replaced it at ${dir} has no uuid to read in metadata.json`);
             }
+            bumpHotReloadGen(dir);
             this._loadExtension(dir)
                 .catch((err) => logError(err, `[bar/host] failed to load new ${dir}`))
                 .finally(() => this._rewatchParked(dir));
@@ -1921,6 +2022,7 @@ export class ExtensionHost {
             this._restoreBuiltin(uuid, dir);
             return;
         }
+        bumpHotReloadGen(dir);
         this._loadExtension(dir).catch((err) =>
             logError(err, `[bar/ext ${uuid}] reload failed (keeping last-good)`)
         );
@@ -1970,7 +2072,7 @@ export class ExtensionHost {
         // was already cleared by teardown) so its palette entry doesn't ghost after a live delete.
         // BEFORE the fallback loads: _loadExtensionInner records the fallback's dir only when
         // _knownDirs does not still name the removed, higher-ranked one, and a fallback that
-        // went unrecorded could not be re-enabled from the palette until rediscovery (review).
+        // went unrecorded could not be re-enabled from the palette until rediscovery.
         for (const [u, d] of this._knownDirs) {
             if (d === dir) {
                 this._knownDirs.delete(u);

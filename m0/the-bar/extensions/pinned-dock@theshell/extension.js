@@ -1,46 +1,46 @@
+import { barPopover, positionAway } from '../../popover.js';
+
 // Pinned dock — pinned APPS and FILES as square icons, Ubuntu-dock style.
 //
 //  - an app pin (`{ kind: 'app', app: '<app_id>' }`) launches its .desktop entry
-//  - a file pin (`{ kind: 'file', path }`) runs the file if it's executable (AppImages,
-//    scripts) and otherwise opens it with the file's associated application
+//  - a file pin (`{ kind: 'file', path }`) is any file or folder. An ELF program or
+//    AppImage, or a shell script, with the exec bit set runs; anything else opens with
+//    its default app (folders in the file manager). An AppImage without the exec bit is
+//    never made executable here: the click says so instead. See fileAction in pins.js.
 //  - everything launches INSIDE the shell: the bar's WAYLAND_DISPLAY points at the
 //    Core's socket and children inherit it
 //
 // Pins live in `<dataDir>/pins.json` — deliberately this extension's ctx.dataDir, so
 // the taskbar's "Pin <app>" (which appends to the same file by uuid) needs no other
 // channel; a file monitor makes external writes (taskbar, hand edits) apply live.
-// Right-click a pin to unpin it; right-click the dock's padding to pin a new file via
-// a file chooser.
+// Right-click a pin to unpin it; right-click the dock's padding to pin a file or a
+// folder via a chooser. Files and folders dragged from the file manager onto the dock
+// are pinned too.
 
 import {
+    dockIconSide,
+    dockItemAt,
+    installDockCss,
+    TASKBAR_UUID,
     makeIndicator,
     normalizeIndicators,
+    pickedIndicators,
+    sizeDockButton,
 } from '../../indicators.js';
-import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
+import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
 import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, setMagnifyEdge } from '../../magnify.js';
+import {
+    MAX_DROP, addPins, fileAction, isElf, isPinned, needsHead, pinForPath, pinIdentity, readHead, removePin,
+    runFileOnCore,
+    readPins as readPinsFile, writePins as writePinsFile,
+} from '../../pins.js';
 
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
 
-    // The square-icon metrics are shared dock chrome; whichever dock-family extension
-    // enables first installs them (display-guarded — module state resets on reload).
-    const display = Gdk.Display.get_default();
-    if (display && !display._theshellDockCssInstalled) {
-        display._theshellDockCssInstalled = true;
-        const css = new Gtk.CssProvider();
-        css.load_from_string(
-            // CONCENTRIC corners: the Garden dock capsule is radius 18 with an
-            // ~8px content inset, so tiles nested inside round at 18-8=10 —
-            // nested curves share a center instead of fighting (the generic
-            // bar-button pill radius is overridden here on purpose).
-            '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); }' +
-                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }'
-        );
-        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+    installDockCss({ Gtk, Gdk });
 
     const box = new Gtk.Box({ spacing: 2 });
     // `magnify: true` (per placement): the hovered icon grows, see magnify.js.
@@ -55,18 +55,15 @@ export function enable(ctx) {
     // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
     // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
     // extension, not per bar — two pinned docks on different bars share the flag.
-    let settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
+    let settings = { reverse: false };
     const readSettings = () => {
         try {
             const [ok, bytes] = GLib.file_get_contents(settingsPath);
             const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-            settings = {
-                reverse: parsed?.reverse === true,
-                indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
-            };
+            settings = { reverse: parsed?.reverse === true };
         } catch (e) {
             // missing/corrupt -> defaults, never a crash
-            settings = { reverse: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
+            settings = { reverse: false };
         }
     };
     const writeSettings = () => {
@@ -78,39 +75,25 @@ export function enable(ctx) {
     };
     readSettings();
 
+    // The marks of the running apps: the bar's own setting, and beside a taskbar
+    // what the user picked in its menu. Never from this dock's settings.json.
+    // Older versions saved a copy there that no menu could change.
+    const placedMarks = normalizeIndicators(ctx.settings?.indicators);
+    const taskbarDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', TASKBAR_UUID]);
+    const taskbarSettings = GLib.build_filenamev([taskbarDir, 'settings.json']);
+    let pickedMarks = pickedIndicators(GLib, taskbarSettings);
+    const marks = () => (ctx.extensionEnabled?.(TASKBAR_UUID) ? { ...placedMarks, ...pickedMarks } : placedMarks);
+
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
 
-    // Icon squares scale with the bar: nearly as wide as the bar itself (3px breathing
-    // room each side), so a dock gets big Ubuntu-style icons at NORMAL widths — the
-    // square, the glyph and the button chrome must not each take their own bite, or a
-    // 48px bar ends up with ~30px artwork. size:0 (natural thickness) falls back to a
-    // comfortable dock default.
-    const iconSide = () => Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
+    const iconSide = () => dockIconSide(ctx);
 
-    const readPins = () => {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(pinsPath);
-            if (!ok) return [];
-            const parsed = JSON.parse(new TextDecoder().decode(bytes));
-            if (!Array.isArray(parsed)) return [];
-            return parsed.filter(
-                (p) =>
-                    p &&
-                    ((p.kind === 'app' && typeof p.app === 'string') ||
-                        (p.kind === 'file' && typeof p.path === 'string'))
-            );
-        } catch (e) {
-            return []; // missing/corrupt file → empty dock, never a crash
-        }
-    };
+    // Missing, corrupt or hostile file: the valid pins only, or an empty dock.
+    const readPins = () => readPinsFile(pinsPath);
     const writePins = () => {
-        try {
-            GLib.file_set_contents(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
-            return true;
-        } catch (e) {
-            ctx.logError(e, 'pinned-dock: could not write pins.json');
-            return false;
-        }
+        if (writePinsFile(pinsPath, pins)) return true;
+        ctx.log('pinned-dock: could not write pins.json');
+        return false;
     };
 
     const nameOf = (p) => {
@@ -118,33 +101,106 @@ export function enable(ctx) {
             const info = desktopAppInfo(p.app);
             return (info && info.get_display_name()) || p.app;
         }
-        return GLib.path_get_basename(p.path);
+        // Display form: a name that is not valid UTF-8 or holds a newline still
+        // shows as one readable line.
+        return GLib.filename_display_basename(p.path).replace(/[\u0000-\u001f\u007f]/g, ' ');
+    };
+    const tooltipOf = (p) => {
+        if (p.kind === 'app') return nameOf(p);
+        const dir = GLib.filename_display_name(GLib.path_get_dirname(p.path)).replace(/[\u0000-\u001f\u007f]/g, ' ');
+        return `${nameOf(p)}\n${dir}`;
     };
 
-    const iconOf = (p) => {
-        if (p.kind === 'app') return appIcon(p.app);
-        try {
-            const f = Gio.File.new_for_path(p.path);
-            const info = f.query_info('standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
-            const icon = Gio.content_type_get_icon(info.get_content_type() || 'application/octet-stream');
-            if (icon) return icon;
-        } catch (e) {
-            // fall through — a dangling pin still shows a generic icon
-        }
-        return Gio.ThemedIcon.new_from_names(['text-x-generic']);
+    // File pin icons: the file's own icon (a folder's, a mime type's), or its
+    // thumbnail when the file manager already made one. Asked asynchronously and
+    // cached per path, so a pin on a slow or hung network mount never blocks a
+    // render. Until the answer comes, a generic icon shows.
+    const fileIcons = new Map(); // path -> Gio.Icon
+    // path -> what a click would do (fileAction), learned with the icon. Only
+    // the menu's label reads it ("Run" or "Open"); a click checks the file again.
+    const fileActions = new Map();
+    // path -> the latest render's callback. One per path: a render replaces the
+    // widget, so an older callback would only paint a widget that is gone, and a
+    // list of them grew with every render while a query hung on a slow mount.
+    const iconWaiters = new Map();
+    const iconCancel = new Gio.Cancellable();
+    ctx.onCleanup(() => iconCancel.cancel());
+    // Forget icons of paths that are no longer pinned, so a path unpinned and
+    // pinned again is asked afresh (it may be a different file by then).
+    const pruneFileIcons = () => {
+        const keep = new Set(pins.filter((p) => p.kind === 'file').map((p) => p.path));
+        for (const path of [...fileIcons.keys()]) if (!keep.has(path)) fileIcons.delete(path);
+        for (const path of [...fileActions.keys()]) if (!keep.has(path)) fileActions.delete(path);
     };
+    const fileFacts = (info, path) => ({
+        fileType: info.get_file_type(),
+        contentType: info.get_content_type(),
+        canExecute: info.get_attribute_boolean('access::can-execute'),
+        name: GLib.path_get_basename(path),
+        size: info.get_size(),
+    });
+    const genericFileIcon = (p) => Gio.ThemedIcon.new_from_names(
+        /\.appimage$/i.test(p.path) ? ['application-vnd.appimage', 'application-x-executable'] : ['text-x-generic']);
+    const fileIcon = (p, apply) => {
+        const cached = fileIcons.get(p.path);
+        if (cached) {
+            apply(cached);
+            return;
+        }
+        apply(genericFileIcon(p));
+        const asked = iconWaiters.has(p.path);
+        iconWaiters.set(p.path, apply);
+        if (asked) return;
+        Gio.File.new_for_path(p.path).query_info_async(
+            'standard::icon,thumbnail::path,thumbnail::is-valid,standard::type,standard::content-type,standard::size,access::can-execute',
+            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, iconCancel, (f, res) => {
+                const applier = iconWaiters.get(p.path);
+                iconWaiters.delete(p.path);
+                if (disposed) return;
+                let icon = genericFileIcon(p);
+                const pinned = () => pins.some((q) => q.kind === 'file' && q.path === p.path);
+                // Unpinned while the query ran: nothing to paint or keep.
+                if (!pinned()) return;
+                try {
+                    const info = f.query_info_finish(res);
+                    const facts = fileFacts(info, p.path);
+                    if (needsHead(facts)) {
+                        readHead(f, iconCancel, (head) => {
+                            if (!disposed && pinned()) fileActions.set(p.path, fileAction({ ...facts, head }));
+                        });
+                    } else {
+                        fileActions.set(p.path, fileAction(facts));
+                    }
+                    const thumb = info.get_attribute_byte_string('thumbnail::path');
+                    if (thumb && info.get_attribute_boolean('thumbnail::is-valid')) {
+                        icon = Gio.FileIcon.new(Gio.File.new_for_path(thumb));
+                    } else {
+                        icon = info.get_icon() || icon;
+                    }
+                } catch (e) {
+                    // Gone or unreadable: the generic icon stays.
+                }
+                fileIcons.set(p.path, icon);
+                if (applier) applier(icon);
+            });
+    };
+    const iconOf = (p) => (p.kind === 'app' ? appIcon(p.app) : genericFileIcon(p));
 
     // --- launch feedback -----------------------------------------------------
     // Starting an app can take seconds with no cursor or progress anywhere (user
     // report). The icon dims and shows a spinner until its window appears, or
     // until the attempt times out.
     const LAUNCH_TIMEOUT_MS = 20000;
+    // A file pin's window has an app id the dock can't know ahead (an AppImage's
+    // is its own), so its spinner goes when any new window appears, or sooner.
+    const FILE_LAUNCH_TIMEOUT_MS = 8000;
     const launching = new Map(); // pin key -> timer id
     const pinKey = (p) => (p.kind === 'app' ? `app:${idKey(p.app)}` : `file:${p.path}`);
     const markLaunching = (p) => {
         const key = pinKey(p);
         if (launching.has(key)) return;
-        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LAUNCH_TIMEOUT_MS, () => {
+        const ms = p.kind === 'app' ? LAUNCH_TIMEOUT_MS : FILE_LAUNCH_TIMEOUT_MS;
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             launching.delete(key);
             render();
             return GLib.SOURCE_REMOVE;
@@ -185,19 +241,94 @@ export function enable(ctx) {
         } catch (e) { /* never let feedback break a launch */ }
     };
 
-    const isExecutable = (path) => {
-        try {
-            const f = Gio.File.new_for_path(path);
-            const info = f.query_info('access::can-execute,standard::content-type', Gio.FileQueryInfoFlags.NONE, null);
-            if (info.get_attribute_boolean('access::can-execute')) {
-                const ct = info.get_content_type() || '';
-                // Directories are "executable" but must open in the file manager.
-                return !ct.startsWith('inode/');
-            }
-        } catch (e) {
-            // treat unreadable as non-executable
-        }
-        return false;
+    // A file pin's click: look at the file as it is NOW (asynchronously, so a hung
+    // mount costs nothing), read its first bytes when it could run, then run, open
+    // or explain. See fileAction in pins.js.
+    const launchFile = (p) => {
+        const file = Gio.File.new_for_path(p.path);
+        file.query_info_async('standard::type,standard::content-type,standard::size,access::can-execute',
+            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, iconCancel, (f, res) => {
+                if (disposed) return;
+                let info;
+                try {
+                    info = f.query_info_finish(res);
+                } catch (e) {
+                    notify(`${nameOf(p)} is not available`,
+                        'The pinned file was moved, deleted, or is on a drive that is not connected.');
+                    return;
+                }
+                const facts = fileFacts(info, p.path);
+                const act = (head) => {
+                    if (disposed) return;
+                    const action = fileAction({ ...facts, head });
+                    fileActions.set(p.path, action);
+                    try {
+                        if (action === 'run' && isElf(head, facts.size)) {
+                            // A program or AppImage starts through the Core, whose
+                            // exec never hands a file to /bin/sh (runFileOnCore).
+                            runFileOnCore(p.path, nameOf(p)).then((ok) => {
+                                if (ok && !disposed) markLaunching(p);
+                            });
+                        } else if (action === 'run') {
+                            // A shell script whose #! line names a shell: the kernel
+                            // starts that shell, so there is no ENOEXEC to fall back
+                            // from. One argv element: the name is only a name.
+                            ctx.spawnDetached([p.path], nameOf(p));
+                            markLaunching(p);
+                        } else if (action === 'not-executable') {
+                            notify(`Could not start ${nameOf(p)}`,
+                                'The AppImage is not marked as executable. In Files, open its Properties and allow it to run as a program.');
+                        } else if (action === 'not-a-program') {
+                            notify(`Could not start ${nameOf(p)}`, 'The file is not an AppImage program.');
+                        } else if (action === 'other-machine') {
+                            notify(`Could not start ${nameOf(p)}`, 'It is built for another kind of computer.');
+                        } else if (action === 'unsupported') {
+                            notify(`Could not open ${nameOf(p)}`, 'It is not a file or folder that can be opened.');
+                        } else {
+                            // Its default app, resolved and spawned by the host.
+                            ctx.openUri(file.get_uri(), { contentType: facts.contentType || null });
+                        }
+                    } catch (e) {
+                        ctx.logError(e, `pinned-dock: could not open ${nameOf(p)}`);
+                    }
+                };
+                if (needsHead(facts)) readHead(file, iconCancel, act);
+                else act(null);
+            });
+    };
+
+    // An app pin's recorded `exec` runs only when it is an executable ELF program
+    // for this machine (isElf), and then through the Core (runFileOnCore), whose
+    // exec never hands a file to /bin/sh. Checked asynchronously, like a file pin.
+    const runExec = (p) => {
+        const file = Gio.File.new_for_path(p.exec);
+        file.query_info_async('standard::type,standard::size,access::can-execute', Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT, iconCancel, (f, res) => {
+                if (disposed) return;
+                let info = null;
+                try { info = f.query_info_finish(res); } catch (e) { /* gone */ }
+                const refuse = () => {
+                    ctx.log(`pinned-dock: not starting '${p.app}': its recorded program is not an executable ELF file`);
+                    notify(`Could not start ${p.app}`,
+                        'The program this pin starts is missing or is not a program. Re-pin it while the app is running.');
+                };
+                if (!info || !needsHead({
+                    fileType: info.get_file_type(), canExecute: info.get_attribute_boolean('access::can-execute'),
+                })) {
+                    refuse();
+                    return;
+                }
+                readHead(file, iconCancel, (head) => {
+                    if (disposed) return;
+                    if (!isElf(head, info.get_size())) {
+                        refuse();
+                        return;
+                    }
+                    runFileOnCore(p.exec, p.app).then((ok) => {
+                        if (ok && !disposed) markLaunching(p);
+                    });
+                });
+            });
     };
 
     // Every launch goes through the host's launchers (ctx.launchApp & co, see
@@ -223,8 +354,7 @@ export function enable(ctx) {
                 // `exec` is one absolute executable path — $APPIMAGE or the process's
                 // /proc exe, recorded by the taskbar's pin — never a command line.
                 if (p.exec) {
-                    ctx.spawnDetached([p.exec], p.app);
-                    markLaunching(p);
+                    runExec(p);
                     return;
                 }
                 ctx.log(`pinned-dock: no .desktop and no exec recorded for '${p.app}'`);
@@ -234,15 +364,7 @@ export function enable(ctx) {
                 );
                 return;
             }
-            if (isExecutable(p.path)) {
-                // AppImages, scripts, binaries: run the file itself.
-                ctx.spawnDetached([p.path], nameOf(p));
-                markLaunching(p);
-            } else {
-                // Any other file: its associated application, resolved and spawned
-                // by the host (a document viewer floods session.log as well as any app).
-                ctx.openUri(Gio.File.new_for_path(p.path).get_uri());
-            }
+            launchFile(p);
         } catch (e) {
             ctx.logError(e, `pinned-dock: launch failed for ${nameOf(p)}`);
         }
@@ -293,9 +415,13 @@ export function enable(ctx) {
                     });
                     const map = runningOf(wins);
                     // A window appeared for something we started: drop its spinner.
+                    // A file pin's window can't be matched by app id, so any app
+                    // that was not running before clears every file pin's spinner.
+                    const newApp = [...map.keys()].some((k) => !runningByApp.has(k));
                     let cleared = false;
                     for (const key of [...launching.keys()]) {
-                        if (key.startsWith('app:') && map.has(key.slice(4))) {
+                        if ((key.startsWith('app:') && map.has(key.slice(4)))
+                            || (key.startsWith('file:') && newApp)) {
                             clearLaunching(key);
                             cleared = true;
                         }
@@ -354,14 +480,10 @@ export function enable(ctx) {
             const btn = new Gtk.Button();
             btn.add_css_class('flat');
             btn.add_css_class('taskbar-item'); // same square metrics as the taskbar
-            // Stay square: the slot box stretches children across the bar's thickness,
-            // which turns icons into wide rows on a thick dock.
-            btn.set_halign(Gtk.Align.CENTER);
-            btn.set_valign(Gtk.Align.CENTER);
-            const side = iconSide();
+            const side = sizeDockButton({ Gtk }, btn, ctx);
             const img = Gtk.Image.new_from_gicon(iconOf(p));
+            if (p.kind === 'file') fileIcon(p, (icon) => img.set_from_gicon(icon));
             img.set_pixel_size(dockIconSize(side, magnify));
-            btn.set_size_request(side, side);
             // A bar too thin to fit a grown icon gets plain ones.
             if (magnify && magnifyFit(side)) attachMagnify(Gtk, box, btn, img);
             const overlay = new Gtk.Overlay();
@@ -380,25 +502,26 @@ export function enable(ctx) {
             const appKey = p.kind === 'app' ? idKey(p.app) : null;
             const indicator = makeIndicator({ Gtk, GLib }, () => {
                 const st = appKey ? runningByApp.get(appKey) : null;
+                const { position, focused, running } = marks();
                 return {
                     running: !!st,
                     focused: !!st?.focused,
                     count: st?.count || 0,
-                    position: settings.indicators.position,
-                    styleFocused: settings.indicators.focused,
-                    styleRunning: settings.indicators.running,
+                    position,
+                    styleFocused: focused,
+                    styleRunning: running,
                 };
             });
             overlay.add_overlay(indicator);
             indicators.push(indicator);
             btn.set_child(overlay);
-            btn.set_tooltip_text(nameOf(p));
+            btn.set_tooltip_text(tooltipOf(p));
             btn.connect('clicked', () => {
                 const st = appKey ? runningByApp.get(appKey) : null;
                 if (st && st.ids.length) {
                     // Focus the app; if it is already focused, cycle its
                     // windows — cursor derived from the FOCUSED id, which
-                    // survives runningByApp refreshes (Sol review).
+                    // survives runningByApp refreshes.
                     const next = st.focused && st.ids.length > 1
                         ? st.ids[(st.ids.indexOf(st.focusedId) + 1) % st.ids.length]
                         : st.ids[0];
@@ -423,18 +546,38 @@ export function enable(ctx) {
                 launch(p);
             });
             if (appKey) {
-                const hover = new Gtk.EventControllerMotion();
+                // The list is a child of the button on a surface of its own. Without
+                // a limit the pointer over the list counts as over the button.
+                const hover = new Gtk.EventControllerMotion({
+                    propagation_limit: Gtk.PropagationLimit.NONE,
+                });
                 let hoverTimer = 0;
-                hover.connect('enter', () => {
-                    if (hoverTimer) { GLib.source_remove(hoverTimer); hoverTimers.delete(hoverTimer); }
-                    let hid;
+                const cancel = () => {
+                    if (hoverTimer) GLib.source_remove(hoverTimer);
+                    hoverTimers.delete(hoverTimer);
                     hoverTimer = 0;
-                    hid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
-                        hoverTimers.delete(hid);
+                };
+                const later = (ms, fn) => {
+                    cancel();
+                    const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                        hoverTimers.delete(id);
                         hoverTimer = 0;
+                        fn();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    hoverTimer = id;
+                    hoverTimers.add(id);
+                };
+                hover.connect('enter', () => {
+                    if (btn._hoverPop) {
+                        cancel();
+                        return;
+                    }
+                    later(350, () => {
                         const st2 = runningByApp.get(appKey);
-                        if (!st2 || !st2.ids.length) return GLib.SOURCE_REMOVE;
-                        const pop = new Gtk.Popover({ autohide: false, has_arrow: true });
+                        if (!st2 || !st2.ids.length) return;
+                        const pop = barPopover(Gtk, { autohide: false });
+                        pop.set_position(positionAway(Gtk, ctx.barEdge));
                         pop.add_css_class('theshell-menu');
                         const vbox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
                         // Rows from the current window list. A change that leaves
@@ -473,25 +616,19 @@ export function enable(ctx) {
                         pop.connect('closed', () => {
                             hoverLists.delete(pop);
                             pop.unparent();
+                            btn.has_tooltip = true;
                             if (btn._hoverPop === pop) btn._hoverPop = null;
                         });
+                        // The name of the icon would cover the list.
+                        btn.has_tooltip = false;
                         pop.popup();
                         btn._hoverPop = pop;
-                        return GLib.SOURCE_REMOVE;
                     });
-                    hoverTimer = hid;
-                    hoverTimers.add(hid);
                 });
+                // Time to cross the gap between the dock and the list.
                 hover.connect('leave', () => {
-                    if (hoverTimer) {
-                        GLib.source_remove(hoverTimer);
-                        hoverTimers.delete(hoverTimer);
-                        hoverTimer = 0;
-                    }
-                    if (btn._hoverPop) {
-                        btn._hoverPop.popdown();
-                        btn._hoverPop = null;
-                    }
+                    if (btn._hoverPop) later(300, () => btn._hoverPop?.popdown());
+                    else cancel();
                 });
                 btn.add_controller(hover);
             }
@@ -500,10 +637,13 @@ export function enable(ctx) {
             btn.add_controller(mid);
             box.append(btn);
         }
+        ctx.itemsChanged?.();
     };
 
     const load = () => {
         pins = readPins();
+        fileIcons.clear(); // a re-pinned path may be a different file now
+        fileActions.clear();
         render();
     };
     // First run only (no pins.json yet, checked ONCE at startup — not from
@@ -574,6 +714,7 @@ export function enable(ctx) {
                 // rebuild when nothing changed, so an open hover list stays open.
                 if (JSON.stringify([next, settings]) === before) return GLib.SOURCE_REMOVE;
                 pins = next;
+                pruneFileIcons();
                 render();
                 return GLib.SOURCE_REMOVE;
             });
@@ -582,61 +723,82 @@ export function enable(ctx) {
     } catch (e) {
         ctx.logError(e, 'pinned-dock: could not watch pins.json (pin adds need a reload)');
     }
+    try {
+        GLib.mkdir_with_parents(taskbarDir, 0o755);
+        const monitor = Gio.File.new_for_path(taskbarDir).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        ctx.connect(monitor, 'changed', (_m, f, other, event) => {
+            if (!touchedNames(['settings.json'], f, other, event).length) return;
+            pickedMarks = pickedIndicators(GLib, taskbarSettings);
+            for (const area of indicators) area.queue_draw();
+        });
+        ctx.onCleanup(() => monitor.cancel());
+    } catch (e) {
+        ctx.logError(e, 'pinned-dock: could not watch the taskbar (a new choice of marks needs a reload)');
+    }
 
-    // Which pin sits at the click, along the bar's MAIN axis (y on a vertical bar) —
-    // indexed into `rendered`, the on-screen order.
-    const pinAt = (x, y) => {
-        const vert = vertical();
-        const p = vert ? y : x;
-        let i = 0;
-        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
-            const [ok, b] = c.compute_bounds(box);
-            const lo = ok ? (vert ? b.get_y() : b.get_x()) : 0;
-            const len = ok ? (vert ? b.get_height() : b.get_width()) : 0;
-            if (ok && p >= lo && p <= lo + len) return rendered[i];
-            i += 1;
+    const pinAt = (x, y) => dockItemAt(box, rendered, vertical(), x, y);
+
+    // Append pins for these local paths (non-local files have none and are
+    // skipped), keeping the ones already pinned where they are.
+    // Read, merge and write through pins.js, so a pin the taskbar or the desktop
+    // icons added a moment ago is kept. When the write fails, nothing changes.
+    const pinPaths = (paths) => {
+        const add = paths.slice(0, MAX_DROP).map((path) => (path ? pinForPath(path) : null));
+        if (!addPins(pinsPath, add)) {
+            // Nothing new to pin, or the write failed.
+            if (add.some((pin) => pin && !pins.some((q) => pinIdentity(q) === pinIdentity(pin)))) {
+                ctx.log('pinned-dock: could not add the pins: pins.json is full or could not be written');
+            }
+            return;
         }
-        return null;
+        pins = readPins();
+        render();
     };
 
-    const pickFile = () => {
+    const pickFile = (folder = false) => {
         try {
-            const dialog = new Gtk.FileDialog({ title: 'Pin a file to the dock' });
-            dialog.open(null, null, (d, res) => {
+            const dialog = new Gtk.FileDialog({ title: folder ? 'Pin a folder to the dock' : 'Pin a file to the dock' });
+            const finish = (d, res) => {
                 try {
-                    const file = d.open_finish(res);
-                    const path = file && file.get_path();
-                    if (path && !pins.some((q) => q.kind === 'file' && q.path === path)) {
-                        pins.push({ kind: 'file', path });
-                        writePins();
-                        render();
-                    }
+                    const file = folder ? d.select_folder_finish(res) : d.open_finish(res);
+                    pinPaths([file && file.get_path()]);
                 } catch (e) {
                     // dismissed — not an error
                 }
-            });
+            };
+            if (folder) dialog.select_folder(null, null, finish);
+            else dialog.open(null, null, finish);
         } catch (e) {
             ctx.logError(e, 'pinned-dock: file dialog failed');
         }
     };
 
+    // Files and folders dragged here from the file manager (or the desktop) are
+    // pinned. COPY only: a MOVE could let the drag source delete what it thinks
+    // was moved, and pinning moves nothing.
+    try {
+        const drop = Gtk.DropTarget.new(Gdk.FileList.$gtype, Gdk.DragAction.COPY);
+        drop.connect('drop', (_t, value) => {
+            try {
+                const files = value?.get_files?.() ?? [];
+                pinPaths(files.slice(0, MAX_DROP).map((f) => f.get_path()));
+                return true;
+            } catch (e) {
+                ctx.logError(e, 'pinned-dock: could not pin the dropped files');
+                return false;
+            }
+        });
+        box.add_controller(drop);
+    } catch (e) {
+        ctx.logError(e, 'pinned-dock: no drop target (pin files with the chooser)');
+    }
+
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => render());
 
     // An app installed, removed or edited: a pin's icon and name come from its
-    // .desktop entry, so rebuild the pins. Installs come in bursts: one rebuild.
-    const apps = appInfoMonitor();
-    if (apps) {
-        let pending = 0;
-        ctx.connect(apps, 'changed', () => {
-            if (pending) return;
-            pending = ctx.timeoutAdd(250, () => {
-                pending = 0;
-                render();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
-    }
+    // .desktop entry, so rebuild the pins.
+    onAppsChanged(ctx, () => render());
 
     // Flow toggle: normal follows the bar (top-down / left-to-right), reverse anchors
     // the other way (bottom-up / right-to-left) — Ubuntu-dock top-down is a left bar
@@ -657,7 +819,11 @@ export function enable(ctx) {
             const p = pinAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
             if (p) {
                 const entries = [
-                    { label: 'New window', activate: () => launch(p) },
+                    // A file has no windows of its own: it opens (or runs) again.
+                    {
+                        label: p.kind === 'app' ? 'New window' : (fileActions.get(p.path) === 'run' ? 'Run' : 'Open'),
+                        activate: () => launch(p),
+                    },
                 ];
                 const st = p.kind === 'app' ? runningByApp.get(idKey(p.app)) : null;
                 if (st && st.ids.length) {
@@ -694,15 +860,25 @@ export function enable(ctx) {
                 entries.push({
                     label: `Unpin ${nameOf(p)}`,
                     activate: () => {
-                        pins = pins.filter((q) => q !== p);
-                        writePins();
+                        // Read, change and write the file, like pinPaths, so a pin
+                        // another process added a moment ago stays. A pin shown but
+                        // not in the file (a first-run seed that could not be
+                        // written) just leaves the screen.
+                        if (removePin(pinsPath, p)) pins = readPins();
+                        else if (!isPinned(pinsPath, p)) pins = pins.filter((q) => q !== p);
+                        else return;
+                        pruneFileIcons();
                         render();
                     },
                 });
                 entries.push(directionEntry());
                 return entries;
             }
-            return [{ label: 'Pin a file…', activate: () => pickFile() }, directionEntry()];
+            return [
+                { label: 'Pin a file…', activate: () => pickFile(false) },
+                { label: 'Pin a folder…', activate: () => pickFile(true) },
+                directionEntry(),
+            ];
         },
     };
 }

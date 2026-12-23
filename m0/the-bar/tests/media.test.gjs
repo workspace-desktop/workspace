@@ -3,7 +3,7 @@
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { lineSplitter } from '../extensions/system-control@theshell/extension.js';
+import { lineSplitter } from '../subprocess.js';
 import * as media from '../extensions/media@theshell/extension.js';
 
 const spin = (ms) => { const end = Date.now() + ms; while (Date.now() < end) GLib.MainContext.default().iteration(false); };

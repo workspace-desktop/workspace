@@ -18,12 +18,14 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { installUserTheme, translucencyState } from '../the-theme/theme.js';
-import { reportLaunchScreens } from '../the-launcher/apps.js';
-import { watchConfig as watchSharedConfig } from '../the-theme/config-path.js';
+import { installUserTheme, motionCurve, readReducedAnimations, translucencyState } from '../the-theme/theme.js';
+import { ease as easeCurve, stretch } from '../the-theme/easing.js';
+import { watchConfig } from '../the-theme/config-path.js';
 import { barAlpha, barAlphaClass, barHasOverride } from '../the-theme/translucency.js';
 import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
 import { closeNotification, sendNotification } from './notify.js';
+import { afterIntro, animationScale } from './intro-wait.js';
+import { reportLaunchScreens } from '../the-launcher/apps.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 // Called when Core1.BlurActive flips or `shell` changes; set once the bars exist.
@@ -35,6 +37,8 @@ import { ExtensionHost } from './extensions.js';
 import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
+import { barPlacements } from './items.js';
+import { fitSize, roomFor } from './fit.js';
 import { attachEditor } from './editor.js';
 import { attachInbar } from './inbar.js';
 
@@ -51,6 +55,7 @@ const CoreIface = `
     <method name="GetSnapshot">
       <arg type="a{sv}" direction="out" name="state"/>
     </method>
+    <method name="Lock"/>
     <method name="Quit"/>
     <method name="Confirm">
       <arg type="s" direction="in" name="title"/>
@@ -82,7 +87,7 @@ const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CoreIface);
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(WorkspacesIface);
 
 // A click on a bar or dock button tells the Core about the launch, so the app
-// opens on that bar's screen and the Core knows whether it showed a window.
+// opens on that bar's screen even if the pointer moves on while it starts.
 reportLaunchScreens();
 const app = new Gtk.Application({ application_id: 'org.theshell.Bar' });
 
@@ -153,7 +158,6 @@ app.connect('activate', () => {
     // (editor Save, the wallpaper's "new bar" menu, hand edits) funnels through here.
     function syncBars() {
         const config = loadConfig(SELF_DIR);
-        applyAccent(config);
         if (!config.unreadable) _shellCfg = config.shell ?? null;
         const want = config.bars.filter((b) => b.enabled);
         log(`the-bar: config has ${config.bars.length} bar(s), ${want.length} enabled`);
@@ -199,7 +203,7 @@ app.connect('activate', () => {
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
                         // Only OUR instance: an outputs rebuild in between may have
                         // put a fresh one under this key, which must not be torn
-                        // down again for a change it was built with (review).
+                        // down again for a change it was built with.
                         const cur = bars.get(key);
                         if (cur === inst) {
                             cur.destroy();
@@ -231,7 +235,7 @@ app.connect('activate', () => {
      *  leave a connector name null; such a monitor gets an opaque per-position id
      *  (`anon:<index>`) so it still counts as a screen of its own — for `output: all`
      *  and as a possible landing for orphans — rather than collapsing into one
-     *  nameless default (review). `monitorByConnector` resolves it back. */
+     *  nameless default. `monitorByConnector` resolves it back. */
     function liveMonitors() {
         const out = [];
         const mons = Gdk.Display.get_default()?.get_monitors?.();
@@ -256,7 +260,7 @@ app.connect('activate', () => {
         // it any more (deleted, disabled, re-homed while it was unplugged) — judged
         // by the live monitor set and the config, not by the homes: after "keep this
         // screen's bars" the orphans are filtered out of the homes while the screen
-        // is still gone, and that must not read as a return (review). Forget the
+        // is still gone, and that must not read as a return. Forget the
         // timer and the answer, and close the notice, which is sticky and would
         // otherwise keep claiming a screen is unplugged.
         for (const conn of new Set([...orphanGrace.keys(), ...orphanChoices.keys(), ...orphanNotice.keys()])) {
@@ -302,13 +306,13 @@ app.connect('activate', () => {
                     },
                     // Closed without an answer (dismissed, expired): that IS an
                     // answer — leave both — and the question is not asked again
-                    // for this unplug (review).
+                    // for this unplug.
                     onClose: (reason) => {
                         orphanNotice.delete(conn);
                         // Reason 3 = closed by a CloseNotification call — that is US,
                         // taking the notice down because the screen came back. Not an
                         // answer: recording 'both' for a screen that is present would
-                        // skip the grace and the ask on its NEXT unplug (Greptile).
+                        // skip the grace and the ask on its NEXT unplug.
                         if (reason === 3) return;
                         if (!orphanChoices.has(conn)) orphanChoices.set(conn, 'both');
                     },
@@ -324,7 +328,7 @@ app.connect('activate', () => {
                         // Cleanup ran while Notify was in flight (the screen came back,
                         // or its bar was reconfigured): the id it could not close then
                         // is closed now, so a sticky notice does not outlive its
-                        // reason (Greptile).
+                        // reason.
                         closeNotification(id);
                     }
                 });
@@ -332,48 +336,6 @@ app.connect('activate', () => {
             }));
         }
     }
-
-// Accent color (`shell.accent`, set from Settings -> Appearance): one replaced
-// provider recoloring the shell's highlight marks. Validated as #rgb/#rrggbb —
-// a corrupt value must never inject arbitrary CSS.
-// Provider stored on the DISPLAY, not module state: a hot reload imports a
-// fresh module (null module state) so a module-level handle would leak the
-// previous provider onto the display forever (Kimi/resilience).
-let _accentApplied = null;
-function applyAccent(config) {
-    const DEFAULT_ACCENT = '#3584e4'; // keep in sync with the-theme/theme.js
-    const a = config && config.shell && typeof config.shell.accent === 'string'
-        ? config.shell.accent : DEFAULT_ACCENT;
-    const hex = a && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(a) ? a : null;
-    if (hex === _accentApplied) return;
-    const display = Gdk.Display.get_default();
-    if (!display) return;
-    _accentApplied = hex;
-    // Provider stored ON THE DISPLAY (not module state): a hot reload imports a
-    // fresh module with null module state, so a module-level handle would leak
-    // the previous provider onto the display forever (Kimi/resilience).
-    let provider = display._theshellBarAccentProvider;
-    if (!provider) {
-        provider = new Gtk.CssProvider();
-        display._theshellBarAccentProvider = provider;
-        Gtk.StyleContext.add_provider_for_display(
-            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
-    }
-    if (!hex) {
-        provider.load_from_string(''); // clear when no accent configured
-        return;
-    }
-    provider.load_from_string(
-        `.taskbar-active { border-bottom-color: ${hex}; }` +
-        `.taskbar-active-v { border-left-color: ${hex}; }` +
-        `.notif-badge { background: ${hex}; }` +
-        `.ws-pill .ws-dot.active { background: ${hex}; }` +
-        `.quick-settings .qs-pill:checked { background: ${hex}; }` +
-        `.quick-settings .qs-chev.on { background: shade(${hex}, 0.82); }` +
-        `.quick-settings .qs-chev.on:hover { background: shade(${hex}, 0.72); }` +
-        `.quick-settings scale highlight { background: ${hex}; }`
-    );
-}
 
 // Corner radius via dynamic classes: bars in this process may each use a different
 // radius, so one shared provider carries a `.bar-radius-<n>` rule per radius in use
@@ -438,31 +400,16 @@ function applyBarAlpha(widget, cfg) {
         provider.load_from_string([..._alphaRules]
             .map((c) => {
                 const a = Number(c.slice(10)) / 100;
-                return `.bar-surface.${c} { background: alpha(@theshell_surface_tint, ${a}); }`
+                return `.bar-surface.${c} { background-color: alpha(@theshell_surface_tint, ${a}); }`
                     + ` .bar-surface.${c} popover.theshell-menu > contents,`
-                    + ` .bar-surface.${c} popover.theshell-menu > arrow { background: alpha(@theshell_panel_tint, ${a}); }`;
+                    + ` .bar-surface.${c} popover.theshell-menu > arrow { background-color: alpha(@theshell_panel_tint, ${a}); }`;
             })
             .join(' '));
     }
     widget.add_css_class(want);
 }
 
-// GNOME-style reduced animations (Core1.ReducedAnimations — true on virtual/
-// software GPUs where every animation frame is a full software composite).
-// One synchronous read at startup: the supervisor starts us after the Core's
-// bus is up, and a missing/old Core just keeps animations on.
-const REDUCED_ANIMS = (() => {
-    try {
-        const r = Gio.DBus.session.call_sync(
-            'org.theshell.Core', '/org/theshell/Core',
-            'org.freedesktop.DBus.Properties', 'Get',
-            new GLib.Variant('(ss)', ['org.theshell.Core1', 'ReducedAnimations']),
-            null, Gio.DBusCallFlags.NONE, 1000, null);
-        return r.deep_unpack()[0].deep_unpack() === true;
-    } catch (e) {
-        return false;
-    }
-})();
+const REDUCED_ANIMS = readReducedAnimations({ Gio, GLib });
 
 // Bars that already played their login slide-in (per id, this process run) —
 // live reconcile rebuilds must not replay it.
@@ -524,9 +471,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // layer-shell setup.
         const mon = monitorByConnector(home.connector);
         if (mon) LayerShell.set_monitor(win, mon);
-        // Track the live namespace so a reveal edit (always <-> overview) re-applies it —
-        // the Core gates dash layers by namespace, and set_namespace remaps the window
-        // itself when it changes.
+        // A visibility change can remap the layer with a new namespace.
         let liveNamespace = derived.namespace;
 
         // The CenterBox + slot boxes follow the bar's orientation: horizontal for
@@ -557,6 +502,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             ? new Gtk.CenterBox({ orientation: ORIENT })
             : new Gtk.Box({ orientation: ORIENT });
         bar.add_css_class('bar-surface');
+        if (barCfg.mode === 'dock') bar.add_css_class('bar-dock');
         bar.set_overflow(Gtk.Overflow.HIDDEN); // clip children to the rounded outline
         applyBarRadius(bar, barCfg.radius || 0);
         applyBarAlpha(bar, barCfg);
@@ -595,21 +541,67 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             alignBoxSlots(slots, horizontal);
         }
 
+        // A bar with more items than room reports a smaller size, so docks shrink
+        // their icons. The bar itself keeps its configured thickness.
+        let fitIdle = 0;
+        let fitted = ''; // what the last fit saw: nothing to do while it stays
+        const itemsLength = () => {
+            const axis = bar.get_orientation();
+            // The minimum: a long window title may shorten itself, an icon cannot.
+            const lengths = [slots.start, slots.center, slots.end].map((s) => s.measure(axis, -1)[0]);
+            return lengths.reduce((sum, v) => sum + v, 16); // and the bar's own padding
+        };
+        const fitItems = () => {
+            const full = _lastSize;
+            if (!(full > 0) || barCfg.mode === 'free') return;
+            const surface = win.get_surface();
+            const geo = surface ? win.get_display().get_monitor_at_surface(surface)?.get_geometry() : null;
+            if (!geo) return;
+            const vertical = liveEdge === 'left' || liveEdge === 'right';
+            const others = [...bars.values()].filter((b) => b !== instance && b.connector === home.connector)
+                .map((b) => b.geometry()).filter((g) => g.reveal === 'always' && g.mode !== 'free');
+            const room = roomFor(vertical ? geo.height : geo.width, { edge: liveEdge, margin: liveMargin }, others);
+            const seen = () => `${itemsLength()}/${room}/${full}/${liveSize}`;
+            if (seen() === fitted) return;
+            fitSize({
+                full, size: liveSize, room, length: itemsLength,
+                apply: (size) => {
+                    liveSize = size;
+                    host.notifyBarChanged();
+                },
+            });
+            fitted = seen();
+        };
+        // In an idle: docks call this from inside the render that a fit triggers.
+        const queueFit = () => {
+            if (fitIdle) return;
+            fitIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                fitItems();
+                fitIdle = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
         // INCLUDING live previews — the editor re-arranges the bar before saving, and a
         // dock re-rendering from onBarChanged must see what is actually on screen.
         let liveEdge = barCfg.edge;
         let liveSize = barCfg.size;
+        let liveMargin = barCfg.margin;
         const host = new ExtensionHost({
+            hostKey: key,
             slots,
             core,
             ws,
             getBarEdge: () => liveEdge,
             getBarSize: () => liveSize,
+            getBarMargin: () => liveMargin,
+            onItemsChanged: () => queueFit(),
+            getBarNamespace: () => liveNamespace,
         });
         // Seed extension placement overrides BEFORE discovery starts, so an overridden
         // extension mounts at its target slot the first time (no mount-then-move flash).
-        host.applyPlacement(barCfg.items || [], barCfg.autoMount);
+        host.applyPlacement(barPlacements(barCfg), barCfg.autoMount);
         host.start();
         host.setSpacers(barCfg.items || [], horizontal); // layout spacers (empty flex/space items)
 
@@ -652,19 +644,29 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // hide the window itself: set_visible(false) on a mapped wlr-layer-shell toplevel
         // tears down the surface and drops the WHOLE bar process's Wayland connection
         // (every bar shares it), and hiding the content only leaves stale pixels behind.
-        win.present();
-
         // Login entry: the bar slides in from ITS edge (a top bar from above, a
-        // dock from its side) — ~380ms ease-out on the layer-shell margin, from
+        // dock from its side). It moves for about 380 ms on the layer-shell margin, on the
+        // `animations.curve` motion curve (the-theme/easing.js), from
         // -(thickness) to the configured margin. Only on the bar's FIRST build
         // this process run (config edits reconcile in place and must not
         // re-slide). The exclusive zone is set from the start, so windows never
         // reflow during the slide — the bar just glides into its reserved band.
         // (Layer-shell margins may be negative: that's what puts it offscreen.)
+        // The start margin is set before `win.present()`, so the bar does not
+        // flash at its resting place on frame one. It waits off screen and starts
+        // sliding once the Core's session intro is over (intro-wait.js), so the
+        // slide is not hidden under it. The compositor moves bars that hide.
         let _slideTick = 0; // live while the login slide runs; a config edit cancels it
+        let _slideWait = null; // cancels the wait for the intro
+        let _slideRest = null; // puts the bar where the slide would have ended
         // Per INSTANCE: a bar on every screen, or an orphan next to a native of
-        // the same id, are several instances that must each slide (review).
-        if (!_slidIn.has(key) && !REDUCED_ANIMS) {
+        // the same id, are several instances that must each slide.
+        const shouldSlide =
+            !_slidIn.has(key) &&
+            !REDUCED_ANIMS &&
+            barCfg.reveal === 'always' &&
+            barCfg.mode !== 'free';
+        if (shouldSlide) {
             _slidIn.add(key);
             const EDGE = {
                 top: LayerShell.Edge.TOP,
@@ -675,64 +677,86 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             const edge = barCfg.edge || 'top';
             const finalMargin = derived.margins?.[edge] || 0;
             const travel = (barCfg.size || 32) + finalMargin + 8;
-            const SLIDE_MS = 380;
             let start = null;
             LayerShell.set_margin(win, EDGE[edge], -travel + finalMargin);
-            _slideTick = win.add_tick_callback((_w, clock) => {
-                const now = clock.get_frame_time() / 1000;
-                if (start === null) start = now;
-                const t = Math.min(1, (now - start) / SLIDE_MS);
-                const ease = 1 - (1 - t) ** 3;
-                LayerShell.set_margin(win, EDGE[edge], Math.round(-travel * (1 - ease) + finalMargin));
-                if (t >= 1) {
-                    LayerShell.set_margin(win, EDGE[edge], finalMargin);
-                    _slideTick = 0;
-                    return GLib.SOURCE_REMOVE;
-                }
-                return GLib.SOURCE_CONTINUE;
+            _slideRest = () => LayerShell.set_margin(win, EDGE[edge], finalMargin);
+            // After the intro this runs at once, and then there is no wait to cancel.
+            let waiting = true;
+            const stopWaiting = afterIntro(() => {
+                waiting = false;
+                _slideWait = null;
+                const curve = motionCurve();
+                const SLIDE_MS = 380 * animationScale() * stretch(curve);
+                _slideTick = win.add_tick_callback((_w, clock) => {
+                    const now = clock.get_frame_time() / 1000;
+                    if (start === null) start = now;
+                    const t = Math.min(1, (now - start) / SLIDE_MS);
+                    const ease = easeCurve(curve, t);
+                    LayerShell.set_margin(win, EDGE[edge], Math.round(-travel * (1 - ease) + finalMargin));
+                    win.queue_resize();
+                    if (t >= 1) {
+                        LayerShell.set_margin(win, EDGE[edge], finalMargin);
+                        win.queue_resize();
+                        _slideTick = 0;
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    return GLib.SOURCE_CONTINUE;
+                });
             });
+            if (waiting) _slideWait = stopWaiting;
         }
+        win.present();
 
         // Re-apply the bar's surface (edge / size / mode / layer / margins) to the LIVE
         // window without rebuilding it — so editing stays instant and the editor popover
         // stays open. A signature guard skips a redundant re-commit (e.g. the watcher
         // firing after the editor already applied the same change) so an open popover
         // isn't disturbed by a no-op configure.
-        let _lastSig = null;
+        // The signature of what reconcileSurface applies to the surface. It starts
+        // at the build's config, so a reconcile that changes nothing (a monitor
+        // change, the config watcher) leaves the login slide alone.
+        const surfaceSig = (cfg) => JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height, cfg.radius, cfg.reveal]);
+        let _lastSig = surfaceSig(barCfg);
         let _lastEdge = barCfg.edge; // edge/size changes notify geometry-aware extensions
         let _lastSize = barCfg.size;
         // Spacers depend on items + orientation, NOT the surface sig below (which omits
         // items). Tracked separately so a spacer-only preview still re-lays-out.
-        let _lastItemsSig = JSON.stringify([barCfg.items || null, horizontal, barCfg.autoMount]);
+        let _lastItemsSig = JSON.stringify([barPlacements(barCfg), horizontal, barCfg.autoMount]);
         // Late-bound: re-seats the in-bar insertion points after a placement change, and
         // re-baselines an open editor after a disk reconcile (attachInbar/attachEditor
         // exist only after reconcileSurface is defined; no-ops until then).
         let inbarSync = () => {};
         let editorRefresh = () => {};
         function reconcileSurface(cfg) {
-            // A live edit supersedes the login slide: cancel it so the animation
-            // can't keep writing stale margins to a possibly-changed edge while
-            // updateLayerShell applies the new surface.
-            if (_slideTick) {
-                win.remove_tick_callback(_slideTick);
-                _slideTick = 0;
-            }
             // Orientation follows the edge (top/bottom = horizontal); derive it without
             // the full surface update so spacers re-apply even on an early-return.
             const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
-            const itemsSig = JSON.stringify([cfg.items || null, horiz0, cfg.autoMount]);
+            const itemsSig = JSON.stringify([barPlacements(cfg), horiz0, cfg.autoMount]);
             if (itemsSig !== _lastItemsSig) {
                 _lastItemsSig = itemsSig;
-                host.applyPlacement(cfg.items || [], cfg.autoMount); // add/remove/move/reorder (live)
+                host.applyPlacement(barPlacements(cfg), cfg.autoMount); // add/remove/move/reorder (live)
                 host.setSpacers(cfg.items || [], horiz0);
                 inbarSync(); // markers back into the (possibly re-mounted) gaps
             }
             // mode + x/y/width/height are in the sig so a free-mode move/resize (which
             // leaves edge/size/margin untouched) still re-commits. reveal too: it
             // changes the namespace (and nothing else), which the block below applies.
-            const sig = JSON.stringify([cfg.mode, cfg.edge, cfg.length, cfg.align, cfg.exclusive, cfg.size, cfg.layer, cfg.margin, cfg.keyboard, cfg.x, cfg.y, cfg.width, cfg.height, cfg.radius, cfg.reveal]);
+            const sig = surfaceSig(cfg);
             if (sig === _lastSig) return;
             _lastSig = sig;
+            // A live edit supersedes the login slide: cancel it so the animation
+            // can't keep writing stale margins to a possibly-changed edge while
+            // updateLayerShell applies the new surface. A bar still waiting for
+            // the intro goes straight to its resting margin.
+            if (_slideWait) {
+                _slideWait();
+                _slideWait = null;
+                _slideRest?.();
+            }
+            if (_slideTick) {
+                win.remove_tick_callback(_slideTick);
+                _slideTick = 0;
+            }
             const ns = namespaceFor(cfg);
             if (ns !== liveNamespace) {
                 liveNamespace = ns;
@@ -740,6 +764,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             }
             applyBarRadius(bar, cfg.radius || 0);
             const d = updateLayerShell(LayerShell, win, cfg);
+            liveMargin = cfg.margin;
             const horiz = d.orientation === 'horizontal';
             const ORIENT2 = horiz ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
             for (const w of [bar, slots.start, slots.center, slots.end]) w.set_orientation(ORIENT2);
@@ -753,6 +778,8 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                 host.notifyBarChanged(); // docks re-orient + re-scale their icon stacks
             }
             // Re-orient the inset padding (see build: padding, never margins).
+            if (cfg.mode === 'dock') bar.add_css_class('bar-dock');
+            else bar.remove_css_class('bar-dock');
             bar.remove_css_class(horiz ? 'bar-surface-v' : 'bar-surface-h');
             bar.add_css_class(horiz ? 'bar-surface-h' : 'bar-surface-v');
             const thick = cfg.size > 0 ? cfg.size : 32;
@@ -763,6 +790,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             } else {
                 bar.set_size_request(horiz ? -1 : thick, horiz ? thick : -1);
             }
+            queueFit();
             setHandleEdge(cfg.edge); // re-pin the resize handle to the (possibly new) inner edge
             // Request a relayout + the next frame-clock paint, so GDK commits the queued
             // gtk4-layer-shell state promptly (the compositor sends frame callbacks on
@@ -993,18 +1021,28 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                     GLib.source_remove(emptyRebuild);
                     emptyRebuild = 0;
                 }
-                // A bar torn down mid-slide (an outputs rebuild, an orphan moving):
-                // the tick must not keep addressing a destroyed window (review).
+                // A bar torn down mid-slide or while it waits for the intro (an
+                // outputs rebuild, an orphan moving): the tick and the wait must not
+                // keep addressing a destroyed window, and the bar drops its
+                // `_slidIn` mark so the rebuilt bar still slides in.
+                if (_slideWait) {
+                    _slideWait();
+                    _slideWait = null;
+                    _slidIn.delete(key);
+                }
                 if (_slideTick) {
                     win.remove_tick_callback(_slideTick);
                     _slideTick = 0;
+                    _slidIn.delete(key);
                 }
+                if (fitIdle) GLib.source_remove(fitIdle);
                 host.dispose();
                 win.destroy();
             },
             /// Which container this bar was built with (syncBars rebuilds on change).
             fillLayout: isFill,
             outputCfg: barCfg.output || 'primary',
+            geometry: () => ({ edge: liveEdge, size: barCfg.size, margin: liveMargin, reveal: barCfg.reveal, mode: barCfg.mode }),
             /// The screen this instance is on and, for an orphan, the screen it is FOR.
             connector: home.connector,
             orphanOf: home.orphanOf,
@@ -1013,7 +1051,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
     }
 
     syncBars();
-    watchConfig(() => syncBars());
+    _configMonitor = watchConfig(() => syncBars());
     _onTranslucency = () => {
         for (const inst of bars.values()) inst.applyTranslucency();
     };
@@ -1034,7 +1072,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             // again for every bar this rebuild makes (and respects reduced motion).
             // Only for a change to the SET of monitors (Gdk's items-changed): the
             // Core's Outputs1.Changed also fires for a mode, scale or primary edit,
-            // which rebuilds the bars but starts no pulse (review).
+            // which rebuilds the bars but starts no pulse.
             if (reason === 'monitor set changed') _slidIn.clear();
             for (const [id, inst] of [...bars]) {
                 try {
@@ -1082,7 +1120,7 @@ function freeSizeRequest(cfg, horiz, thick) {
 }
 
 // A subtle resize-handle strip, brighter on hover, plus the in-bar insertion "+" markers
-// (quiet until hovered, then blue). Added once (activate runs once per app).
+// (quiet until hovered, then the accent). Added once (activate runs once per app).
 function installHandleCss() {
     const css = new Gtk.CssProvider();
     css.load_from_string(
@@ -1095,10 +1133,10 @@ function installHandleCss() {
             '.bar-surface { background-color: @theshell_surface_bg; }' +
             '.bar-surface-h { padding: 0 8px; }' +
             '.bar-surface-v { padding: 8px 0; }' +
-            '.bar-resize-handle { background-color: rgba(120,140,255,0.35); }' +
-            '.bar-resize-handle:hover { background-color: rgba(120,140,255,0.7); }' +
-            '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: rgba(120,140,255,0.8); background-color: rgba(120,140,255,0.10); border-radius: 4px; }' +
-            '.bar-insert-point:hover { color: #ffffff; background-color: rgba(80,110,255,0.95); }' +
+            '.bar-resize-handle { background-color: alpha(@theshell_accent, 0.35); }' +
+            '.bar-resize-handle:hover { background-color: alpha(@theshell_accent, 0.7); }' +
+            '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: @theshell_accent; background-color: alpha(@theshell_accent, 0.10); border-radius: 4px; }' +
+            '.bar-insert-point:hover { color: @theshell_accent_fg; background-color: @theshell_accent; }' +
             // Bars are layer-shell surfaces that NEVER hold keyboard focus, so
             // GTK renders them permanently in :backdrop and dims every label and
             // symbolic icon. A bar is not a background window — keep it at full
@@ -1118,13 +1156,20 @@ function installHandleCss() {
             // with real breathing room; dock icon tiles override below with a
             // CONCENTRIC radius (outer dock radius − inset) instead.
             '.bar-surface button { background: transparent; border: none; box-shadow: none; color: inherit; padding: 4px 11px; border-radius: 99px; min-height: 0; }' +
+            // App icons are as wide as the bar (see sizeDockButton). These margins
+            // keep their highlight off its edges, and square in a dock.
+            '.bar-surface-h.bar-dock button.taskbar-item { margin: 5px 2px; }' +
+            '.bar-surface-v.bar-dock button.taskbar-item { margin: 2px 5px; }' +
+            '.bar-surface-h:not(.bar-dock) button.taskbar-item { margin: 2px 0; }' +
+            '.bar-surface-v:not(.bar-dock) button.taskbar-item { margin: 0 2px; }' +
             '.bar-surface button:hover { background: alpha(currentColor, 0.12); }' +
             '.bar-surface button:active, .bar-surface button:checked { background: alpha(currentColor, 0.2); }' +
-            // The generic rules above sit above the-theme's stock accent rule, so it
-            // is restated here for the overview button and the bar editor.
+            '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
+            // A suggested-action button on the bar (the overview button while the
+            // overview is open) is filled with the accent. The generic rules above
+            // sit above the-theme's stock accent rule, so they are restated here.
             '.bar-surface button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }' +
             '.bar-surface button.suggested-action:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
-            '.bar-surface dropdown > button { background: alpha(currentColor, 0.08); }' +
             // Shell popovers (.theshell-menu): a consistent dark look for EVERY
             // menu the shell opens (calendar, tray menus, editor, quick
             // settings) — without this they fall back to the GTK default light
@@ -1134,7 +1179,7 @@ function installHandleCss() {
             // part of a shell surface more opaque than that, and a dark halo
             // would get blurred along with the body.
             '.theshell-menu > contents { background: @theshell_panel_bg; color: @theshell_panel_fg; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 6px 20px rgba(0,0,0,0.14); }' +
-            '.theshell-menu > arrow { background: @theshell_panel_bg; border-color: rgba(255,255,255,0.09); }' +
+            '.theshell-menu > arrow { background: @theshell_arrow_bg; border-color: rgba(255,255,255,0.09); }' +
             '.theshell-menu label { color: inherit; }' +
             // ListBox rows re-assert the GTK theme's foreground (dark text on
             // our forced-dark popover — the unreadable asthma app-menu
@@ -1142,6 +1187,7 @@ function installHandleCss() {
             '.theshell-menu row, .theshell-menu list { color: inherit; background: transparent; }' +
             '.theshell-menu button { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 8px; padding: 4px 8px; }' +
             '.theshell-menu button:hover { background: alpha(currentColor, 0.12); }' +
+            // The bar editor's Save and its current choice.
             '.theshell-menu button.suggested-action { background: @theshell_accent; color: @theshell_accent_fg; }' +
             '.theshell-menu button.suggested-action:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
             // Right-click menu rows (menuitem.js): one left edge, roomy targets,
@@ -1155,7 +1201,7 @@ function installHandleCss() {
             // The on/off state of a menu row: a small switch, drawn only. Its
             // colours follow the menu's text colour, so it reads on dark and
             // light panels alike; on it takes the accent.
-            '.theshell-menu switch.menu-switch { color: inherit; min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; background: alpha(currentColor, 0.24); }' +
+            '.theshell-menu switch.menu-switch { color: inherit; min-height: 18px; min-width: 32px; border-radius: 99px; margin-left: 16px; border: none; box-shadow: none; animation: none; background: alpha(currentColor, 0.24); }' +
             '.theshell-menu switch.menu-switch slider { color: inherit; min-width: 14px; min-height: 14px; margin: 2px; border-radius: 99px; border: none; box-shadow: none; background: currentColor; }' +
             '.theshell-menu switch.menu-switch:checked { background: @theshell_accent; }' +
             '.theshell-menu switch.menu-switch:checked slider { background: @theshell_accent_fg; }' +
@@ -1164,11 +1210,16 @@ function installHandleCss() {
             '.theshell-menu button.menu-choice { padding: 4px 12px; }' +
             '.theshell-menu .menu-title { font-weight: 700; font-size: 0.9em; opacity: 0.7; padding: 4px 12px 2px 12px; }' +
             '.theshell-context-menu separator { margin: 4px 8px; min-height: 1px; background: alpha(currentColor, 0.12); }' +
+            '.cal-popover separator { margin: 2px 0; min-height: 1px; background: alpha(currentColor, 0.12); }' +
+            // A group of menu rows that expands in place (the clock settings):
+            // tinted like the quick settings panels, rows inset to its rounding.
+            '.theshell-menu .menu-sub { background: alpha(currentColor, 0.06); border-radius: 14px; padding: 4px; margin-top: 2px; }' +
+            '.theshell-menu .menu-sub button.menu-item { border-radius: 10px; padding-left: 8px; padding-right: 8px; }' +
             '.theshell-menu.theshell-context-menu > contents { padding: 6px; border-radius: 12px; }' +
             // Calendar popover (the clock): quiet grid, lit today.
             '.cal-header { font-weight: 700; font-size: 1.06em; margin-bottom: 2px; }' +
             '.theshell-menu calendar { background: transparent; color: inherit; border: none; }' +
-            '.theshell-menu calendar header { background: transparent; color: inherit; }' +
+            '.theshell-menu calendar header { background: transparent; color: inherit; border-color: alpha(currentColor, 0.12); }' +
             '.theshell-menu calendar .day-name { opacity: 0.55; font-size: 0.85em; }' +
             '.theshell-menu calendar .week-number { opacity: 0.45; font-size: 0.8em; font-weight: 700; }' +
             // Quick settings, GNOME-46 language: round icon buttons up top, a
@@ -1194,33 +1245,117 @@ function installHandleCss() {
             '.quick-settings .qs-flat-chev { background: transparent; border: none; box-shadow: none; border-radius: 8px; min-width: 18px; padding: 6px 8px; }' +
             '.quick-settings .qs-flat-chev:hover { background: alpha(currentColor, 0.10); }' +
             '.quick-settings .qs-flat-chev:checked { background: alpha(currentColor, 0.14); }' +
-            // Flyout panel: radius follows the pill capsules it hangs under, so the
-            // pair reads as one component instead of two mismatched shapes.
-            '.quick-settings .qs-sub { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 8px; margin-top: 2px; }' +
-            '.quick-settings .qs-sub-row { border-radius: 12px; }' +
-            '.quick-settings .qs-sub-row { padding: 6px 8px; }' +
+            // The volume and microphone rows have no card. Their drop-down is the
+            // tiles' .qs-sub panel.
+            '.quick-settings .qs-audio-card { padding: 4px 0; }' +
+            // Headings and values in a drop-down line up with the rows' text.
+            // A slider in one reaches a little past it, by its own thumb.
+            '.quick-settings .qs-sub-head { padding: 6px 10px 2px 10px; font-size: 0.9em; font-weight: 600; }' +
+            '.quick-settings .qs-sub-value { font-size: 0.9em; font-weight: 400; opacity: 0.72; font-feature-settings: "tnum"; }' +
+            '.quick-settings scale.qs-night-warmth { padding: 8px 10px; margin-bottom: 4px; }' +
+            '.quick-settings .qs-night-times { padding: 2px 10px 6px 10px; font-size: 0.9em; }' +
+            // The slider rows' arrow: never a filled background, and a thin outline
+            // only when it has keyboard focus. Every arrow turns a quarter on the
+            // motion curve as its drop-down opens.
+            '.quick-settings qschev { background: none; border: none; box-shadow: none; outline: none; color: inherit; border-radius: 8px; min-width: 18px; min-height: 18px; padding: 6px 10px; }' +
+            '.quick-settings qschev:focus-visible { outline: 2px solid alpha(currentColor, 0.5); outline-offset: -2px; }' +
+            '.quick-settings qschev image, .quick-settings .qs-chev image { -gtk-icon-transform: none; transition-property: -gtk-icon-transform; transition-duration: 160ms; }' +
+            '.quick-settings qschev:checked image, .quick-settings .qs-chev:checked image { -gtk-icon-transform: rotate(90deg); }' +
+            '.quick-settings qschev:checked:dir(rtl) image, .quick-settings .qs-chev:checked:dir(rtl) image { -gtk-icon-transform: rotate(-90deg); }' +
+            // Flyout panel: one quiet card, radius following the pill capsules it
+            // hangs under. The rows inside are flat (GNOME's menu rows): only
+            // hover and press tint them, and the current one is bold with an
+            // accent check. Rows and tabs are `qsrow` / `qstab` nodes, not
+            // `button`, so a theme's generic `.theshell-menu button` rule does not
+            // turn each row into its own box (see subRow in system-control).
+            '.quick-settings .qs-sub { background: alpha(currentColor, 0.05); border-radius: 18px; padding: 6px; margin-top: 8px; }' +
+            '.quick-settings qsrow { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 12px; padding: 7px 10px; min-height: 0; }' +
+            '.quick-settings qsrow:hover { background: alpha(currentColor, 0.08); }' +
+            '.quick-settings qsrow:active { background: alpha(currentColor, 0.14); }' +
+            '.quick-settings qsrow:disabled { opacity: 0.55; }' +
+            '.quick-settings qsrow:focus-visible, .quick-settings qstab:focus-visible { outline: 2px solid alpha(currentColor, 0.5); outline-offset: -2px; }' +
+            '.quick-settings qsrow .qs-check { color: @theshell_accent; }' +
+            '.quick-settings qsrow.qs-current label:not(.qs-sub-value) { font-weight: 600; }' +
+            '.quick-settings .qs-sub-sep { margin: 4px 10px; min-height: 1px; background: alpha(currentColor, 0.10); }' +
             '.quick-settings .qs-subtitle { font-size: 0.8em; opacity: 0.82; }' +
-            '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 4px 8px; }' +
+            '.quick-settings .qs-sub-dim { opacity: 0.6; padding: 7px 10px; }' +
+            // The Outputs | Apps switch in the volume drop-down: one full-width
+            // track with the chosen tab raised.
+            '.quick-settings .qs-seg { background: alpha(currentColor, 0.07); border-radius: 99px; padding: 3px; margin-bottom: 2px; }' +
+            '.quick-settings .qs-seg > qstab { background: transparent; border: none; box-shadow: none; color: inherit; border-radius: 99px; min-height: 26px; padding: 0 16px; opacity: 0.75; }' +
+            '.quick-settings .qs-seg > qstab:hover { opacity: 1; }' +
+            '.quick-settings .qs-seg > qstab:checked { background: alpha(currentColor, 0.16); opacity: 1; font-weight: 600; }' +
+            '.quick-settings .qs-mixer-row { padding: 4px 8px; }' +
+            '.quick-settings .qs-mixer-name { font-size: 0.9em; }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
-            '.quick-settings .qs-pill:checked { background: #3584e4; color: #ffffff; }' +
-            '.quick-settings .qs-pill:checked:hover { background: #4a90e8; }' +
+            '.quick-settings .qs-pill:checked { background: @theshell_accent; color: @theshell_accent_fg; }' +
+            '.quick-settings .qs-pill:checked:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
+            // A focus ring in the accent would vanish on an accent fill.
+            '.quick-settings .qs-pill:checked:focus-visible, .theshell-menu button.suggested-action:focus-visible,' +
+                ' .bar-surface button.suggested-action:focus-visible { outline-color: alpha(@theshell_accent_fg, 0.8); }' +
+            // The chevron half of an ON split pill: the accent, a step darker.
+            '.quick-settings .qs-chev.on { background: shade(@theshell_accent, 0.82); color: @theshell_accent_fg; }' +
+            '.quick-settings .qs-chev.on:hover { background: shade(@theshell_accent, 0.72); }' +
             '.quick-settings scale trough { min-height: 14px; border-radius: 99px; background: alpha(currentColor, 0.15); }' +
-            '.quick-settings scale highlight { border-radius: 99px; background: #3584e4; }' +
+            '.quick-settings scale highlight { border-radius: 99px; background: @theshell_accent; }' +
             '.quick-settings scale slider { min-width: 18px; min-height: 18px; border-radius: 99px; background: #ffffff; }' +
+            // Media cards: artwork and text on top (one flat button that raises
+            // the player), a slim seek bar, and the transport row with a round,
+            // filled play button. Selectors carry `button` so they outrank
+            // `.theshell-menu button:hover`.
+            '.quick-settings .qs-media-card { background: alpha(currentColor, 0.06); border-radius: 18px; padding: 10px 12px 8px 10px; }' +
+            '.quick-settings button.qs-media-head { padding: 0; border-radius: 12px; }' +
+            '.quick-settings button.qs-media-head:hover { background: alpha(currentColor, 0.06); }' +
+            '.quick-settings .qs-media-art { min-width: 56px; min-height: 56px; border-radius: 10px; }' +
+            '.quick-settings .qs-media-art.fallback { background: alpha(currentColor, 0.1); }' +
+            '.quick-settings .qs-media-title { font-weight: 700; }' +
+            '.quick-settings .qs-media-app { font-size: 0.8em; opacity: 0.6; }' +
+            '.quick-settings .qs-media-time { font-size: 0.8em; opacity: 0.7; font-feature-settings: "tnum"; min-width: 32px; }' +
+            '.quick-settings scale.qs-media-seek trough { min-height: 4px; }' +
+            '.quick-settings scale.qs-media-seek slider { min-width: 12px; min-height: 12px; margin: -4px; }' +
+            '.quick-settings scale.qs-media-seek.ro slider { min-width: 0; min-height: 0; margin: 0; opacity: 0; }' +
+            '.quick-settings button.qs-media-ctl { min-width: 32px; min-height: 32px; padding: 4px; border-radius: 99px; }' +
+            '.quick-settings button.qs-media-play { min-width: 40px; min-height: 40px; padding: 0; border-radius: 99px; background: @theshell_accent; color: @theshell_accent_fg; }' +
+            '.quick-settings button.qs-media-play:hover { background: mix(@theshell_accent, @theshell_accent_fg, 0.12); }' +
+            '.quick-settings button.qs-media-ctl:disabled, .quick-settings button.qs-media-play:disabled { opacity: 0.4; }' +
             '.theshell-menu calendar label.day-number { padding: 5px 7px; border-radius: 8px; }' +
             '.theshell-menu calendar label.day-number.other-month { opacity: 0.35; }' +
-            '.theshell-menu calendar label.day-number.today { background: alpha(currentColor, 0.2); font-weight: 700; }' +
             '.theshell-menu calendar label.day-number:selected { background: alpha(currentColor, 0.3); }' +
-            // Notification bell: the unread badge + center rows.
-            '.notif-badge { background: #e95420; color: #ffffff; border-radius: 99px; font-size: 0.7em; font-weight: 700; padding: 0 4px; margin-left: -4px; margin-top: -6px; min-width: 12px; }' +
-            // Notification center: soft-card rows with GNOME-ish air; the
-            // dismiss button stays quiet until hovered.
-            '.notif-center { padding: 2px; }' +
-            '.notif-row { background: alpha(currentColor, 0.07); border-radius: 12px; padding: 10px; }' +
-            '.notif-row button { border-radius: 99px; padding: 2px; min-width: 22px; min-height: 22px; opacity: 0.55; }' +
-            '.notif-row button:hover { opacity: 1; background: alpha(currentColor, 0.15); }' +
-            '.notif-unread { font-weight: 700; }' +
-            '.notif-when { font-size: 0.8em; }' +
+            // Today in the accent, as GNOME marks it; after :selected so a selected
+            // today keeps the accent.
+            '.theshell-menu calendar label.day-number.today { background: @theshell_accent; color: @theshell_accent_fg; font-weight: 700; }' +
+            // Notification bell: the unread count is a small pill centred
+            // next to the bell, sized by its own text (min-width keeps one digit
+            // round), not by the bar's height. The second selector outranks
+            // the :backdrop label rule above, which would set color: inherit.
+            '.notif-badge, .bar-surface:backdrop label.notif-badge { background: @theshell_accent; color: @theshell_accent_fg; border-radius: 99px; font-size: 0.86em; font-weight: 700; font-feature-settings: "tnum"; padding: 1px 6px; min-width: 8px; min-height: 0; }' +
+            // Notification center: soft cards with the app and time on top,
+            // the title, then the body; the dismiss button and Clear all look
+            // like buttons, not bare glyphs. The opacity rules name the menu,
+            // the row and the element so they outrank the :backdrop label and
+            // image rule above, which sets opacity: 1.
+            '.notif-center { padding: 4px; }' +
+            '.notif-row { background: alpha(currentColor, 0.07); border-radius: 14px; padding: 12px 10px 12px 12px; }' +
+            '.theshell-menu .notif-row label.notif-app { font-size: 0.9em; font-weight: 600; opacity: 0.7; }' +
+            '.theshell-menu .notif-row label.notif-when { font-size: 0.9em; opacity: 0.6; font-feature-settings: "tnum"; }' +
+            '.bar-surface button.agent-run { min-width: 0; min-height: 0; padding: 2px; margin: 0; border: 0; border-radius: 6px; }' +
+            '.agent-picture { background-color: #15181f; border-radius: 4px; }' +
+            '.theshell-menu .agent-picture { border-radius: 9px; }' +
+            '.agent-run-dot { min-width: 6px; min-height: 6px; border-radius: 50%; border: 1px solid #22262c; }' +
+            '.agent-run-dot.starting { background: #ffbe6f; } .agent-run-dot.working { background: #56e69b; }' +
+            '.agent-run-dot.idle { background: #97abbd; } .agent-run-dot.finished { background: #76b8ff; }' +
+            '.agent-run-dot.failed { background: #ff6868; }' +
+            '.dock-indicator { color: @theshell_accent; }' +
+            '.notif-dot { background: @theshell_accent; border-radius: 99px; min-width: 8px; min-height: 8px; }' +
+            '.notif-title { font-weight: 700; }' +
+            '.theshell-menu .notif-row label.notif-body { opacity: 0.86; }' +
+            '.theshell-menu .notif-row button.notif-dismiss { border-radius: 99px; padding: 2px; min-width: 26px; min-height: 26px; opacity: 0.6; }' +
+            '.theshell-menu .notif-row button.notif-dismiss:hover { opacity: 1; background: alpha(currentColor, 0.15); }' +
+            '.theshell-menu .notif-row image.notif-icon-generic { opacity: 0.6; }' +
+            '.notif-empty { opacity: 0.55; }' +
+            '.notif-foot { margin-top: 2px; }' +
+            '.theshell-menu button.notif-clear { background: alpha(currentColor, 0.1); border-radius: 10px; padding: 6px 14px; font-weight: 600; }' +
+            '.theshell-menu button.notif-clear:hover { background: alpha(currentColor, 0.18); }' +
             // Workspace pill (GNOME 45+ style): normally just the dots — the
             // capsule background fades in on hover only; the active dot is
             // elongated and lit. The pill doubles as the overview button.
@@ -1233,7 +1368,7 @@ function installHandleCss() {
             '.ws-pill.overview-on { background: alpha(currentColor, 0.22); }' +
             '.ws-pill.overview-on:hover { background: alpha(currentColor, 0.28); }' +
             '.ws-pill .ws-dot { min-width: 8px; min-height: 8px; padding: 0; margin: 0 2px; border-radius: 99px; background: alpha(currentColor, 0.45); transition: min-width 150ms ease, background 150ms ease; }' +
-            '.ws-pill .ws-dot.active { min-width: 22px; background: currentColor; }' +
+            '.ws-pill .ws-dot.active { min-width: 22px; background: @theshell_accent; }' +
             '.ws-pill.vertical .ws-dot { margin: 2px 0; transition: min-height 150ms ease, background 150ms ease; }' +
             '.ws-pill.vertical .ws-dot.active { min-width: 8px; min-height: 22px; }' +
             '.ws-pill.vertical { padding: 12px 5px; min-width: 20px; min-height: 44px; }' +
@@ -1243,6 +1378,10 @@ function installHandleCss() {
     );
     const display = Gdk.Display.get_default();
     if (display) {
+        // Our own mark for the menu buttons. Icon themes draw "start-here" as
+        // another desktop's logo.
+        Gtk.IconTheme.get_for_display(display).add_search_path(
+            GLib.build_filenamev([SELF_DIR, '..', 'the-theme', 'icons']));
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
         // User theme (USER priority beats the built-ins above) — hot-reloaded.
         _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, {
@@ -1252,19 +1391,6 @@ function installHandleCss() {
     }
 }
 
-// Watch the resolved config file for changes (debounced; handles editors that save
-// atomically via temp-file + rename, like the extension watcher does). Keeps a
-// module-level reference so the monitor isn't garbage-collected.
-let _configMonitor = null;
-function watchConfig(onChange) {
-    // Every config candidate, the target of a symlinked config, and the
-    // writable user file, through the shared watcher (the-theme/config-path.js):
-    // a session that starts on the system or in-tree file sees the user config
-    // the moment it is created, and one whose user config is deleted or moved
-    // away sees the fallback's edits.
-    _configMonitor = watchSharedConfig(onChange, {
-        inTree: GLib.build_filenamev([SELF_DIR, '..', 'config', 'config.default.json']),
-    });
-}
+let _configMonitor = null; // keeps the config watcher alive across GC
 
 app.run([system.programInvocationName, ...system.programArgs]);

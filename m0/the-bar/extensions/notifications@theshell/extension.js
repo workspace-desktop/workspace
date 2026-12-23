@@ -1,3 +1,5 @@
+import { barPopover } from '../../popover.js';
+
 // Notifications — the bell. Talks to the-notifications daemon over
 // org.theshell.Notifications1 (on the daemon's own name, org.theshell.Notifications
 // — the history is not served on the public fd.o name): unread count badge on
@@ -19,12 +21,54 @@ const IFACE = `
   </interface>
 </node>`;
 
-export function enable(ctx) {
-    const { Gtk, GLib, Gio } = ctx;
+// A history row's icon. Only a plain themed icon name is used: an app_icon
+// that is a file path is any caller's file, and reading it here would put
+// file I/O on the bar's main loop (the daemon has its own bounded loader for
+// toasts). Anything else gets a small dimmed bell in the same 32 px slot, so
+// the text of every row starts at the same place.
+const FALLBACK_ICON = 'preferences-system-notifications-symbolic';
+const ICON_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-    const box = new Gtk.Box({ spacing: 2 });
+// The text as one paragraph. Pango caps a label's lines per paragraph, not in
+// total, so line breaks an app put in its name, title or body would make a row
+// as tall as it likes. The set is every character Pango breaks a paragraph
+// or a line on.
+const flat = (s) => (typeof s === 'string' ? s.replace(/[\n\v\f\r\u0085\u2028\u2029]+/g, ' ') : '');
+
+export function enable(ctx) {
+    const { Gtk, GLib, Gio, Gdk } = ctx;
+
+    let iconTheme = null;
+    const hasIcon = (name) => {
+        if (typeof name !== 'string' || !ICON_NAME.test(name)) return false;
+        try {
+            iconTheme ??= Gtk.IconTheme.get_for_display(Gdk.Display.get_default());
+            return iconTheme.has_icon(name);
+        } catch (e) {
+            return false;
+        }
+    };
+    const rowIcon = (name) => {
+        if (hasIcon(name)) return new Gtk.Image({ icon_name: name, pixel_size: 32, valign: Gtk.Align.START });
+        const img = new Gtk.Image({ icon_name: FALLBACK_ICON, pixel_size: 18, valign: Gtk.Align.START });
+        img.set_size_request(32, 32);
+        img.add_css_class('notif-icon-generic');
+        return img;
+    };
+
+    // On a left or right bar the count goes under the bell, so it never
+    // widens the bar past its configured size.
+    const orientationFor = (edge) => (edge === 'left' || edge === 'right')
+        ? Gtk.Orientation.VERTICAL
+        : Gtk.Orientation.HORIZONTAL;
+    const box = new Gtk.Box({ spacing: 4, orientation: orientationFor(ctx.barEdge) });
+    if (typeof ctx.onBarChanged === 'function') {
+        ctx.onBarChanged(({ edge }) => box.set_orientation(orientationFor(edge)));
+    }
     const icon = new Gtk.Image({ icon_name: 'preferences-system-notifications-symbolic', pixel_size: 14 });
-    const badge = new Gtk.Label({ label: '' });
+    // valign CENTER: a label left to fill the bar's height paints its pill
+    // from the top of the bar to the bottom around a small number.
+    const badge = new Gtk.Label({ label: '', valign: Gtk.Align.CENTER, halign: Gtk.Align.CENTER });
     badge.add_css_class('notif-badge');
     badge.set_visible(false);
     box.append(icon);
@@ -40,7 +84,7 @@ export function enable(ctx) {
 
     const sync = () => {
         const unread = state.notifications.filter((n) => n.unread).length;
-        badge.set_label(unread > 9 ? '9+' : `${unread}`);
+        badge.set_label(unread > 99 ? '99+' : `${unread}`);
         badge.set_visible(unread > 0);
         icon.set_from_icon_name(state.dnd
             ? 'notifications-disabled-symbolic'
@@ -84,67 +128,72 @@ export function enable(ctx) {
     const openCenter = () => {
         if (disposed) return;
         if (!popover) {
-            popover = new Gtk.Popover();
+            popover = barPopover(Gtk);
             popover.add_css_class('theshell-menu');
             popover.set_parent(button);
         }
-        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12 });
         v.add_css_class('notif-center');
-        v.set_size_request(340, -1);
+        v.set_size_request(400, -1);
 
-        const head = new Gtk.Box({ spacing: 8 });
-        const title = new Gtk.Label({ label: 'Notifications', xalign: 0, hexpand: true });
+        const title = new Gtk.Label({ label: 'Notifications', xalign: 0 });
         title.add_css_class('cal-header');
-        head.append(title);
-        const dndLabel = new Gtk.Label({ label: 'Do not disturb' });
-        dndLabel.add_css_class('dim-label');
-        head.append(dndLabel);
-        const dndSw = new Gtk.Switch({ active: state.dnd, valign: Gtk.Align.CENTER });
-        dndSw.connect('notify::active', () => {
-            proxy?.SetDndRemote(dndSw.get_active(), () => refresh());
-        });
-        head.append(dndSw);
-        v.append(head);
+        v.append(title);
 
         if (!state.notifications.length) {
-            const empty = new Gtk.Label({ label: 'No notifications', margin_top: 12, margin_bottom: 12 });
-            empty.add_css_class('dim-label');
+            const empty = new Gtk.Box({
+                orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+                margin_top: 20, margin_bottom: 20, halign: Gtk.Align.CENTER,
+            });
+            empty.add_css_class('notif-empty');
+            empty.append(new Gtk.Image({ icon_name: 'preferences-system-notifications-symbolic', pixel_size: 40 }));
+            empty.append(new Gtk.Label({ label: 'No notifications' }));
             v.append(empty);
         } else {
-            const scroll = new Gtk.ScrolledWindow({ max_content_height: 380, propagate_natural_height: true });
+            const scroll = new Gtk.ScrolledWindow({ max_content_height: 460, propagate_natural_height: true });
             scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-            const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+            const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
             for (const n of state.notifications.slice(0, 30)) {
-                const rowB = new Gtk.Box({ spacing: 8 });
+                const rowB = new Gtk.Box({ spacing: 12 });
                 rowB.add_css_class('notif-row');
-                const vv = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true });
-                // max_width_chars caps the wrapping labels' NATURAL width —
+                rowB.append(rowIcon(n.iconName));
+                const vv = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
+                // App name and time on one line, the unread dot in front.
+                const meta = new Gtk.Box({ spacing: 6 });
+                if (n.unread) {
+                    const dot = new Gtk.Box({ valign: Gtk.Align.CENTER });
+                    dot.add_css_class('notif-dot');
+                    meta.append(dot);
+                }
+                const appL = new Gtk.Label({ label: flat(n.app), xalign: 0, hexpand: true, max_width_chars: 24 });
+                appL.set_ellipsize?.(3);
+                appL.add_css_class('notif-app');
+                meta.append(appL);
+                const whenL = new Gtk.Label({ label: flat(n.when), xalign: 1 });
+                whenL.add_css_class('notif-when');
+                meta.append(whenL);
+                vv.append(meta);
+                // max_width_chars caps the wrapping labels' NATURAL width:
                 // without it one long body widens the whole popover until the
                 // compositor clips it (same bug as the daemon's toasts).
-                const top = new Gtk.Label({
-                    label: n.app ? `${n.summary} · ${n.app}` : n.summary,
-                    xalign: 0, wrap: true, max_width_chars: 30,
-                });
+                const top = new Gtk.Label({ label: flat(n.summary), xalign: 0, wrap: true, max_width_chars: 32 });
                 top.set_wrap_mode?.(2);
                 top.set_ellipsize?.(3);
                 top.set_lines?.(2);
-                if (n.unread) top.add_css_class('notif-unread');
+                top.add_css_class('notif-title');
                 vv.append(top);
                 if (n.body) {
-                    const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true, max_width_chars: 30 });
+                    const b = new Gtk.Label({ label: flat(n.body), xalign: 0, wrap: true, max_width_chars: 32 });
                     b.set_wrap_mode?.(2);
                     b.set_ellipsize?.(3);
-                    b.set_lines?.(2);
-                    b.add_css_class('dim-label');
+                    b.set_lines?.(3);
+                    b.add_css_class('notif-body');
                     vv.append(b);
                 }
-                const meta = new Gtk.Label({ label: n.when || '', xalign: 0 });
-                meta.add_css_class('dim-label');
-                meta.add_css_class('notif-when');
-                vv.append(meta);
                 rowB.append(vv);
                 const x = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.START });
-                x.add_css_class('flat');
+                x.add_css_class('notif-dismiss');
+                x.set_tooltip_text('Dismiss');
                 x.connect('clicked', () => {
                     proxy?.DismissRemote(n.id, () => {
                         refresh();
@@ -161,17 +210,31 @@ export function enable(ctx) {
             }
             scroll.set_child(list);
             v.append(scroll);
+        }
 
-            const clear = new Gtk.Button({ label: 'Clear all', halign: Gtk.Align.END });
-            clear.add_css_class('flat');
+        // Footer: Do not disturb on the left, Clear all on the right.
+        const foot = new Gtk.Box({ spacing: 8 });
+        foot.add_css_class('notif-foot');
+        const dndLabel = new Gtk.Label({ label: 'Do not disturb' });
+        foot.append(dndLabel);
+        const dndSw = new Gtk.Switch({ active: state.dnd, valign: Gtk.Align.CENTER });
+        dndSw.connect('notify::active', () => {
+            proxy?.SetDndRemote(dndSw.get_active(), () => refresh());
+        });
+        foot.append(dndSw);
+        foot.append(new Gtk.Box({ hexpand: true }));
+        if (state.notifications.length) {
+            const clear = new Gtk.Button({ label: 'Clear all' });
+            clear.add_css_class('notif-clear');
             clear.connect('clicked', () => {
                 proxy?.ClearHistoryRemote(() => {
                     refresh();
                     popover?.popdown();
                 });
             });
-            v.append(clear);
+            foot.append(clear);
         }
+        v.append(foot);
         popover.set_child(v);
         popover.popup();
         // Opening the center marks everything read — in the DAEMON, so the

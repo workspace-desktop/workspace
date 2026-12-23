@@ -1,3 +1,5 @@
+import { barPopover } from '../../popover.js';
+
 // System Monitor — the Vitals/Netspeed/Thermal-Monitor cluster (the largest
 // widget category in both the GNOME and Plasma ecosystems) as one widget:
 // CPU %, memory %, and network ↓/↑ rates straight from /proc, plus the
@@ -189,7 +191,7 @@ export function enable(ctx) {
     let popover = null;
     ctx.connect(button, 'clicked', () => {
         if (!popover) {
-            popover = new Gtk.Popover();
+            popover = barPopover(Gtk);
             popover.add_css_class('theshell-menu');
             popover.set_parent(button);
         }

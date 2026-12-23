@@ -1,3 +1,4 @@
+import { barPopover } from '../../popover.js';
 import { pipedProcess } from '../../../the-launcher/apps.js';
 
 // Script Widget — the ecosystem escape hatch, modeled on GNOME's Argos
@@ -139,7 +140,7 @@ export function enable(ctx) {
             ui.popover.unparent();
             ui.popover = null;
         }
-        const pop = new Gtk.Popover();
+        const pop = barPopover(Gtk);
         ui.popover = pop;
         pop.add_css_class('theshell-menu');
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });

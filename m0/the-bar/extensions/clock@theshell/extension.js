@@ -1,8 +1,12 @@
-// Clock — GNOME-style: "Mon 18 Aug 10:42" in the bar, click for a calendar
-// popover (month grid via Gtk.Calendar — locale-aware week start and
-// navigation for free — with a long-form today header, a Today button, and an
-// inline settings row: seconds, 12-hour, and CALENDAR WEEK numbers (standard
-// week-planning in Germany and much of Europe; GTK ships them behind a flag).
+import { barPopover } from '../../popover.js';
+
+// Clock, GNOME style: "Mon 18 Aug 10:42" in the bar. A click opens a calendar
+// popover: a month grid (Gtk.Calendar, which brings the locale's week start
+// and month navigation), a long-form today header, a Today button, and a
+// collapsed "Clock settings" row that expands in place, like the quick settings
+// panels, into switches for seconds, 12-hour, and CALENDAR WEEK numbers
+// (standard week-planning in Germany and much of Europe; GTK ships them behind
+// a flag).
 //
 // Per-placement settings (items[].settings) provide the DEFAULTS:
 //   { "format": "12h" | "24h",   // default 24h
@@ -11,8 +15,7 @@
 //     "weeks": true,             // default false; calendar week numbers
 //     "layout": "stacked" }      // default one line; "stacked" puts the time
 //                                // over the short numeric date (the locale's %x)
-// The popover toggles override them, persisted per-instance in dataDir
-// (clock-prefs.json) — same local-state pattern as the dock's pins.
+// The popover and Date & time share overrides across all placements.
 //
 // With seconds shown it ticks every second. Without, it sleeps until just past
 // the next minute boundary, so an idle bar wakes once a minute instead of 60
@@ -29,7 +32,11 @@
 // shipped bar layout, the default top bar included, so the indicator shows
 // wherever the user looks for the time.
 
-import { SCREENCAST_ICON, SCREENCAST_TOOLTIP, watchScreencast } from '../../screencast.js';
+import { clockPrefs } from '../../clock-prefs.js';
+import {
+    SCREENCAST_ICON, SCREENCAST_TOOLTIP, VOICE_PROPERTY, VOICE_TOOLTIP,
+    stopVoiceWork, watchCoreFlag, watchScreencast,
+} from '../../screencast.js';
 
 // Milliseconds from `now` (a GLib.DateTime) to just past the next minute
 // boundary. The 50 ms margin keeps a timer that fires a hair early from
@@ -43,39 +50,19 @@ export function msToNextMinute(now) {
 export function enable(ctx) {
     const { Gtk, GLib, Gio } = ctx;
 
-    // KNOWN LIMIT: dataDir is per-UUID, so multiple clock placements share one
-    // prefs file (last write wins). Proper isolation rides on the per-placement
-    // instanceId the host doesn't mint yet (documented in CONFIG.md).
-    const prefsPath = GLib.build_filenamev([ctx.dataDir, 'clock-prefs.json']);
-    const loadPrefs = () => {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(prefsPath);
-            if (ok) {
-                const p = JSON.parse(new TextDecoder().decode(bytes));
-                if (p && typeof p === 'object') return p;
-            }
-        } catch (e) { /* first run / unreadable — defaults below */ }
-        return {};
-    };
-    const saved = loadPrefs();
-    const prefs = {
-        twelveHour: saved.twelveHour ?? (ctx.settings?.format === '12h'),
-        seconds: saved.seconds ?? (ctx.settings?.seconds === true),
-        date: saved.date ?? (ctx.settings?.date !== false),
-        weeks: saved.weeks ?? (ctx.settings?.weeks === true),
-    };
-    const savePrefs = () => {
-        try {
-            GLib.file_set_contents(prefsPath, `${JSON.stringify(prefs, null, 2)}\n`);
-        } catch (e) {
-            ctx.logError(e, 'clock: could not write clock-prefs.json');
-        }
-    };
+    const store = clockPrefs(ctx, ctx.dataDir);
+    try {
+        ctx.onCleanup(store.watch(() => refresh()));
+    } catch (e) {
+        ctx.logError(e, 'clock: could not watch preferences');
+    }
+    let prefs = store.load(ctx.settings);
+    const showDate = ctx.settings?.date !== false;
 
     const timeFmt = () => (prefs.twelveHour
         ? (prefs.seconds ? '%l:%M:%S %p' : '%l:%M %p')
         : (prefs.seconds ? '%H:%M:%S' : '%H:%M'));
-    const fmtOf = () => (prefs.date ? `%a %e %b  ${timeFmt()}` : timeFmt());
+    const fmtOf = () => (showDate ? `%a %e %b  ${timeFmt()}` : timeFmt());
 
     // `layout: "stacked"` is fixed per placement (no popover toggle): the bar it
     // sits on was sized for it.
@@ -117,6 +104,24 @@ export function enable(ctx) {
         describe();
     }, (e) => ctx.logError(e, 'clock: screencast indicator threw')));
 
+    // Voice's sign: a red dot and the word Voice, left of the clock, while a
+    // Voice task looks at or uses the screens. It is a button of its own, so a
+    // click stops Voice and never opens the calendar.
+    const voiceIcon = new Gtk.Image({ icon_name: SCREENCAST_ICON, pixel_size: 14 });
+    voiceIcon.add_css_class('screencast-indicator');
+    const voiceRow = new Gtk.Box({ spacing: 4 });
+    voiceRow.append(voiceIcon);
+    voiceRow.append(new Gtk.Label({ label: 'Voice' }));
+    const voiceButton = new Gtk.Button({ child: voiceRow, visible: false });
+    voiceButton.add_css_class('flat');
+    voiceButton.add_css_class('voice-indicator');
+    voiceButton.set_tooltip_text(VOICE_TOOLTIP);
+    voiceButton.update_property([Gtk.AccessibleProperty.LABEL], [VOICE_TOOLTIP]);
+    ctx.connect(voiceButton, 'clicked', () => stopVoiceWork(Gio,
+        (e) => ctx.logError(e, 'clock: could not stop Voice')));
+    ctx.onCleanup(watchCoreFlag(Gio, VOICE_PROPERTY, (on) => voiceButton.set_visible(on),
+        (e) => ctx.logError(e, 'clock: Voice indicator threw')));
+
     const tidy = (s) => (s || '').replace(/\s+/g, ' ').trim();
     const fmtNow = () => GLib.DateTime.new_now_local().format(fmtOf());
     const render = () => {
@@ -124,7 +129,7 @@ export function enable(ctx) {
         if (stacked) {
             const now = GLib.DateTime.new_now_local();
             const time = tidy(now.format(timeFmt()));
-            const date = prefs.date ? tidy(now.format('%x')) : '';
+            const date = showDate ? tidy(now.format('%x')) : '';
             text = date ? `${time} ${date}` : time;
             if (text === lastLabel) return;
             label.set_label(time);
@@ -139,25 +144,21 @@ export function enable(ctx) {
         describe();
     };
 
-    // One timer at a time. Arming a new one bumps `timerGen`; an older timer that
-    // still fires sees the mismatch and removes itself. That avoids source_remove
-    // on host-tracked ids, which the host prunes on its own.
-    let timerGen = 0;
+    // Cancel the previous timer immediately, including when seconds turn off.
+    let timer = 0;
     const arm = () => {
-        const gen = ++timerGen;
+        if (timer) ctx.timeoutRemove(timer);
         if (prefs.seconds) {
-            ctx.timeoutAddSeconds(1, () => {
-                if (gen !== timerGen) return GLib.SOURCE_REMOVE;
+            timer = ctx.timeoutAddSeconds(1, () => {
                 render();
                 return GLib.SOURCE_CONTINUE;
             });
             return;
         }
-        ctx.timeoutAdd(msToNextMinute(GLib.DateTime.new_now_local()), () => {
-            if (gen === timerGen) {
-                render();
-                arm();
-            }
+        timer = ctx.timeoutAdd(msToNextMinute(GLib.DateTime.new_now_local()), () => {
+            timer = 0;
+            render();
+            arm();
             return GLib.SOURCE_REMOVE;
         });
     };
@@ -181,7 +182,6 @@ export function enable(ctx) {
             });
     } catch (e) { /* no system bus: wall clock still right at the next minute */ }
     ctx.onCleanup(() => {
-        timerGen++;
         if (sleepSub) Gio.DBus.system.signal_unsubscribe(sleepSub);
     });
 
@@ -189,9 +189,24 @@ export function enable(ctx) {
     let popover = null;
     let calendar = null;
     let headerDay = null;
+    const selectDate = (date) => {
+        if (calendar.set_date) calendar.set_date(date);
+        else calendar.select_day(date); // GTK before 4.20
+    };
+    const toggles = {};
+    const refresh = () => {
+        const next = store.load(ctx.settings);
+        const reschedule = next.seconds !== prefs.seconds;
+        if (!reschedule && next.twelveHour === prefs.twelveHour && next.weeks === prefs.weeks) return;
+        prefs = next;
+        render();
+        if (reschedule) arm();
+        calendar?.set_show_week_numbers(prefs.weeks);
+        for (const sync of Object.values(toggles)) sync();
+    };
     const openCalendar = () => {
         if (!popover) {
-            popover = new Gtk.Popover();
+            popover = barPopover(Gtk);
             popover.add_css_class('theshell-menu');
             popover.add_css_class('cal-popover');
             const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8 });
@@ -203,39 +218,93 @@ export function enable(ctx) {
             calendar.set_show_week_numbers(prefs.weeks);
             v.append(calendar);
 
-            // Inline clock settings — small switches, applied + persisted live.
-            const mkToggle = (text, key, extra = null) => {
-                const row = new Gtk.Box({ spacing: 8 });
-                const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true });
-                l.add_css_class('dim-label');
-                const sw = new Gtk.Switch({ active: prefs[key], valign: Gtk.Align.CENTER });
-                sw.connect('notify::active', () => {
-                    prefs[key] = sw.get_active();
-                    savePrefs();
-                    render();
-                    if (key === 'seconds') arm();
-                    extra?.();
+            // Clock settings behind one collapsed row: the label and a chevron. A
+            // click expands the switches in place, in a panel like the quick
+            // settings ones. The rows are the bar menus' rows (.menu-item,
+            // .menu-switch in bar.js), so the switches take the accent on any GTK
+            // theme.
+            const chevron = new Gtk.Image({ icon_name: 'pan-end-symbolic', pixel_size: 12 });
+            chevron.add_css_class('menu-item-value');
+            const headRow = new Gtk.Box({ spacing: 8 });
+            headRow.append(new Gtk.Label({ label: 'Clock settings', xalign: 0, hexpand: true }));
+            headRow.append(chevron);
+            const head = new Gtk.Button({ child: headRow });
+            head.add_css_class('menu-item');
+            head.add_css_class('cal-settings-head');
+            head.update_property([Gtk.AccessibleProperty.LABEL], ['Clock settings']);
+
+            const list = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            list.add_css_class('menu-sub');
+            const rev = new Gtk.Revealer({
+                child: list,
+                reveal_child: false,
+                transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN,
+                transition_duration: 120,
+            });
+            const setExpanded = (open) => {
+                rev.set_reveal_child(open);
+                chevron.set_from_icon_name(open ? 'pan-down-symbolic' : 'pan-end-symbolic');
+                // GTK reads both states as ints. A JS boolean logs a GLib
+                // critical and stores false.
+                head.update_state([Gtk.AccessibleState.EXPANDED], [open ? 1 : 0]);
+            };
+            setExpanded(false);
+            head.connect('clicked', () => setExpanded(!rev.get_reveal_child()));
+
+            // One row per setting: the whole row is the click target (pointer,
+            // Enter, Space) and the switch only shows the state, as in the bar menus.
+            const checked = (on) => (on ? Gtk.AccessibleTristate.TRUE : Gtk.AccessibleTristate.FALSE);
+            const mkToggle = (text, key) => {
+                // The switch only draws the state. The row button is the one
+                // switch in the accessibility tree.
+                const sw = new Gtk.Switch({
+                    can_target: false, can_focus: false, valign: Gtk.Align.CENTER,
+                    accessible_role: Gtk.AccessibleRole.PRESENTATION,
                 });
-                row.append(l);
-                row.append(sw);
-                return row;
+                sw.add_css_class('menu-switch');
+                const r = new Gtk.Box({ spacing: 8 });
+                r.append(new Gtk.Label({ label: text, xalign: 0, hexpand: true }));
+                r.append(sw);
+                const b = new Gtk.Button({ child: r, accessible_role: Gtk.AccessibleRole.SWITCH });
+                b.add_css_class('menu-item');
+                b.update_property([Gtk.AccessibleProperty.LABEL], [text]);
+                toggles[key] = () => {
+                    sw.set_active(prefs[key]);
+                    b.update_state([Gtk.AccessibleState.CHECKED], [checked(prefs[key])]);
+                };
+                toggles[key]();
+                b.connect('clicked', () => {
+                    try {
+                        store.set(key, !prefs[key]);
+                        refresh();
+                    } catch (e) {
+                        ctx.logError(e, 'clock: could not save preference');
+                    }
+                });
+                return b;
             };
             const sep = new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
             sep.add_css_class('settings-row-sep');
             v.append(sep);
-            v.append(mkToggle('Show seconds', 'seconds'));
-            v.append(mkToggle('12-hour clock', 'twelveHour'));
-            v.append(mkToggle('Week numbers', 'weeks', () => calendar.set_show_week_numbers(prefs.weeks)));
+            // The header and the revealer share one box with no spacing, so the
+            // collapsed revealer adds no gap of its own above "Today".
+            const settingsBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            settingsBox.append(head);
+            list.append(mkToggle('Show seconds', 'seconds'));
+            list.append(mkToggle('12-hour clock', 'twelveHour'));
+            list.append(mkToggle('Week numbers', 'weeks'));
+            settingsBox.append(rev);
+            v.append(settingsBox);
 
             const todayBtn = new Gtk.Button({ label: 'Today', halign: Gtk.Align.END });
             todayBtn.add_css_class('flat');
-            todayBtn.connect('clicked', () => {
-                const now = GLib.DateTime.new_now_local();
-                calendar.set_date(now); // select_day is deprecated since 4.20
-            });
+            todayBtn.connect('clicked', () => selectDate(GLib.DateTime.new_now_local()));
             v.append(todayBtn);
             popover.set_child(v);
             popover.set_parent(button);
+            // Every open starts collapsed. The popover is hidden by now, so the
+            // revealer closes without an animation.
+            popover.connect('closed', () => setExpanded(false));
         }
         if (popover.get_visible()) {
             // Toggle: a second click on the clock dismisses.
@@ -246,12 +315,15 @@ export function enable(ctx) {
         arm();
         const now = GLib.DateTime.new_now_local();
         headerDay.set_label(now.format('%A %e %B %Y').replace(/\s+/g, ' ').trim());
-        calendar.set_date(now); // re-center on today at every open
+        selectDate(now);
         popover.popup();
     };
     ctx.connect(button, 'clicked', openCalendar);
 
-    return button;
+    const outer = new Gtk.Box({ spacing: 2 });
+    outer.append(voiceButton);
+    outer.append(button);
+    return outer;
 }
 
 export function disable() {

@@ -2,7 +2,8 @@
 // window: tooltip shows the title, click focuses it (the Core switches workspaces
 // first when it lives elsewhere), the active window carries an accent underline.
 // Right-click an icon (routed through the bar's item context menu): pin its app to
-// the pinned dock (entry hidden when that extension isn't on the bar) or close it.
+// the pinned dock (entry hidden when that extension isn't on the bar), put a single
+// window full screen, or close it.
 //
 // Windows1 may be absent (older Core, bus down): the taskbar renders nothing and
 // retries on the Core's Ready signal — never an error the user has to care about.
@@ -22,6 +23,11 @@ const WINDOWS_IFACE = `
     <method name="Close">
       <arg type="u" direction="in" name="id"/>
     </method>
+    <method name="SetState">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="s" direction="in" name="state"/>
+      <arg type="b" direction="in" name="value"/>
+    </method>
     <signal name="Changed"/>
     <signal name="FocusChanged"><arg type="u" name="id"/></signal>
   </interface>
@@ -30,13 +36,20 @@ const WINDOWS_IFACE = `
 import {
     INDICATOR_POSITIONS,
     INDICATOR_STYLES,
+    dockIconSide,
+    dockItemAt,
+    installDockCss,
     makeIndicator,
     normalizeIndicators,
+    sizeDockButton,
+    validIndicators,
 } from '../../indicators.js';
-import { appIcon, appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
-import { idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
+import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
+import { fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
+import { MAX_DROP, addPins, pinForPath, readPins } from '../../pins.js';
+import { wrapTip } from '../../../the-theme/tooltip.js';
 
 const CORE_IFACE = `
 <node>
@@ -48,27 +61,7 @@ const CORE_IFACE = `
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
 
-    // The accent underline for the focused window's icon. Guarded on the DISPLAY
-    // object, not module state: a hot reload imports a fresh module (cache-busted
-    // URL), so a module-level flag would re-add one provider per reload forever.
-    const display = Gdk.Display.get_default();
-    if (display && !display._theshellDockCssInstalled) {
-        display._theshellDockCssInstalled = true;
-        const css = new Gtk.CssProvider();
-        css.load_from_string(
-            // CONCENTRIC corners: the Garden dock capsule is radius 18 with an
-            // ~8px content inset, so tiles nested inside round at 18-8=10 —
-            // nested curves share a center instead of fighting (the generic
-            // bar-button pill radius is overridden here on purpose).
-            '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
-                '.taskbar-active { border-bottom: 2px solid rgba(80,110,255,0.95); }' +
-                '.taskbar-active-v { border-left: 2px solid rgba(80,110,255,0.95); }' +
-                // Keyboard focus after a click left a bright theme background
-                // parked on the icon (read as a broken "selected" look).
-                '.taskbar-item:focus { background: transparent; outline: none; }'
-        );
-        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+    installDockCss({ Gtk, Gdk });
 
     const box = new Gtk.Box({ spacing: 2 });
     // `magnify: true` (per placement): the hovered icon grows, see magnify.js.
@@ -79,37 +72,37 @@ export function enable(ctx) {
 
     const settingsPath = GLib.build_filenamev([ctx.dataDir, 'settings.json']);
 
-    // Dock-wide layout settings. `reverse` flips flow along the bar's axis: bottom-up
-    // on a vertical bar, right-to-left on a horizontal one. NOTE: dataDir is per
-    // extension, not per bar — two taskbars on different bars share the flag.
-    let settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
-    try {
-        const [ok, bytes] = GLib.file_get_contents(settingsPath);
-        const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-        settings = {
-            reverse: parsed?.reverse === true,
-            group: parsed?.group === true,
-            indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
-        };
-    } catch (e) {
-        // missing/corrupt -> defaults
-    }
+    // `picked` and `group` are what the user chose in the menu. Only that is saved,
+    // so the bar's own setting and a new shell profile still count for the rest.
+    let settings;
+    const placed = normalizeIndicators(ctx.settings?.indicators);
+    const readSettings = () => {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(settingsPath);
+            const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+            const picked = validIndicators(parsed?.indicators);
+            settings = {
+                reverse: parsed?.reverse === true,
+                group: typeof parsed?.group === 'boolean' ? parsed.group : undefined,
+                picked,
+                indicators: { ...placed, ...picked },
+            };
+        } catch (e) {
+            settings = { reverse: false, group: undefined, picked: {}, indicators: { ...placed } };
+        }
+    };
+    readSettings();
     const writeSettings = () => {
         try {
-            GLib.file_set_contents(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+            const { reverse, group, picked } = settings;
+            GLib.file_set_contents(settingsPath, `${JSON.stringify({ reverse, group, indicators: picked }, null, 2)}\n`);
         } catch (e) {
             ctx.logError(e, 'taskbar: could not write settings.json');
         }
     };
 
     const vertical = () => ctx.barEdge === 'left' || ctx.barEdge === 'right';
-
-    // Icon squares scale with the bar: nearly as wide as the bar itself (3px breathing
-    // room each side), so a dock gets big Ubuntu-style icons at NORMAL widths — the
-    // square, the glyph and the button chrome must not each take their own bite, or a
-    // 48px bar ends up with ~30px artwork. size:0 (natural thickness) falls back to a
-    // comfortable dock default.
-    const iconSide = () => Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
+    const iconSide = () => dockIconSide(ctx);
 
     // The flag is shared across instances (same dataDir); watch the file so a flip
     // made on another bar's taskbar applies here too. render is assigned below —
@@ -128,17 +121,7 @@ export function enable(ctx) {
             debounce = ctx.timeoutAdd(150, () => {
                 debounce = 0;
                 const before = JSON.stringify(settings);
-                try {
-                    const [ok, bytes] = GLib.file_get_contents(settingsPath);
-                    const parsed = ok ? JSON.parse(new TextDecoder().decode(bytes)) : null;
-                    settings = {
-                        reverse: parsed?.reverse === true,
-                        group: parsed?.group === true,
-                        indicators: normalizeIndicators(parsed?.indicators ?? ctx.settings?.indicators),
-                    };
-                } catch (e) {
-                    settings = { reverse: false, group: false, indicators: normalizeIndicators(ctx.settings?.indicators) };
-                }
+                readSettings();
                 // Our own writeSettings comes back here. It already rebuilt.
                 if (JSON.stringify(settings) !== before) rebuild();
                 return GLib.SOURCE_REMOVE;
@@ -158,20 +141,14 @@ export function enable(ctx) {
     const pinsDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', PINS_UUID]);
     const pinsPath = GLib.build_filenamev([pinsDir, 'pins.json']);
     let pinnedIds = new Set();
+    // Through pins.js, which reads only a regular file of bounded size: a FIFO
+    // put in place of pins.json would otherwise block the bar.
     const readPinned = () => {
-        try {
-            const [ok, bytes] = GLib.file_get_contents(pinsPath);
-            const pins = ok ? JSON.parse(new TextDecoder().decode(bytes)) : [];
-            pinnedIds = new Set(
-                (Array.isArray(pins) ? pins : [])
-                    .filter((p) => p && p.kind === 'app' && typeof p.app === 'string')
-                    .map((p) => idKey(p.app))
-            );
-        } catch (e) {
-            pinnedIds = new Set();
-        }
+        pinnedIds = new Set(readPins(pinsPath).filter((p) => p.kind === 'app').map((p) => idKey(p.app)));
     };
     const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
+    // Beside the pinned apps, which show one icon each, the other apps do too.
+    const grouped = () => settings.group ?? dockActive();
     readPinned();
     try {
         GLib.mkdir_with_parents(pinsDir, 0o755);
@@ -195,7 +172,7 @@ export function enable(ctx) {
                 return GLib.SOURCE_REMOVE;
             });
         });
-        // Cancel on teardown or every hot reload leaks an inotify watch (Kimi).
+        // Cancel on teardown or every hot reload leaks an inotify watch.
         if (ctx.onCleanup) ctx.onCleanup(() => pinsMonitor.cancel());
     } catch (e) {
         ctx.logError(e, 'taskbar: could not watch pins.json (pin filtering needs a reload)');
@@ -223,14 +200,9 @@ export function enable(ctx) {
         const btn = new Gtk.Button();
         btn.add_css_class('flat');
         btn.add_css_class('taskbar-item');
-        // Stay square: the slot box stretches children across the bar's thickness,
-        // which turns icons into wide rows on a thick dock.
-        btn.set_halign(Gtk.Align.CENTER);
-        btn.set_valign(Gtk.Align.CENTER);
-        const side = iconSide();
+        const side = sizeDockButton({ Gtk }, btn, ctx);
         const img = new Gtk.Image();
         img.set_pixel_size(dockIconSize(side, magnify));
-        btn.set_size_request(side, side);
         // A bar too thin to fit a grown icon gets plain ones.
         if (magnify && magnifyFit(side)) attachMagnify(Gtk, box, btn, img);
         // Dash-to-Dock style indicator: position + per-state style from
@@ -245,7 +217,7 @@ export function enable(ctx) {
             // Grouped: focus the group; repeat clicks cycle its windows.
             // A visible member first: in a mixed group the snapshot may list a
             // minimised window before a shown one, and a click should not pull
-            // the hidden one back (CodeRabbit). A fully minimised group restores.
+            // the hidden one back. A fully minimised group restores.
             let target = w.wins.find((x) => !x.minimized) || w.wins[0];
             if (w.wins.length > 1 && w.focused) {
                 const cur = w.wins.findIndex((x) => x.focused);
@@ -280,7 +252,7 @@ export function enable(ctx) {
             : w.title || w.app_id || `window ${w.id}`;
         if (rec.tooltip !== tooltip) {
             rec.tooltip = tooltip;
-            rec.btn.set_tooltip_text(tooltip);
+            rec.btn.set_tooltip_text(wrapTip(tooltip));
         }
         const mark = `${!!w.focused}/${w.wins.length}`;
         if (rec.mark !== mark) {
@@ -298,7 +270,7 @@ export function enable(ctx) {
 
     const render = () => {
         const vert = vertical();
-        const shape = `${vert}/${iconSide()}/${settings.group}`;
+        const shape = `${vert}/${iconSide()}/${grouped()}`;
         if (shape !== builtFor) {
             for (const rec of buttons.values()) box.remove(rec.btn);
             buttons.clear();
@@ -311,12 +283,13 @@ export function enable(ctx) {
         // Only windows of UNPINNED apps get taskbar entries while the pinned
         // dock is present — its pins carry the indicator for the rest.
         rendered = taskbarEntries(wins, {
-            group: settings.group,
+            group: grouped(),
             reverse: settings.reverse,
             pinned: dockActive() ? pinnedIds : null,
         });
         const keys = rendered.map((e) => e.key);
         const plan = planKeyed(shownKeys, keys);
+        const hadItems = shownKeys.length;
         shownKeys = keys;
         for (const key of plan.remove) {
             box.remove(buttons.get(key).btn);
@@ -341,6 +314,7 @@ export function enable(ctx) {
                 prev = btn;
             }
         }
+        if (plan.remove.length || shownKeys.length !== hadItems) ctx.itemsChanged?.();
         // An icon added, removed or moved changes the hovered one's neighbours.
         // Renders follow window-list changes, never pointer motion.
         if (magnify) refreshMagnify(box);
@@ -389,6 +363,8 @@ export function enable(ctx) {
                                 // Absent on an older Core. `minimized` = hidden by the
                                 // user; Activate brings it back.
                                 minimized: (get('states') || []).includes('minimized'),
+                                // For the icon menu's Full screen entry.
+                                fullscreen: (get('states') || []).includes('fullscreen'),
                             };
                         });
                     } catch (e) {
@@ -422,34 +398,28 @@ export function enable(ctx) {
 
     // --- pin support (shared pins.json in the pinned dock's dataDir) -----------------
 
-    /// Write the pin list as a temp file renamed over pins.json, so a reader never
-    /// sees half-written JSON. The dock reads truncated JSON as "no pins" and would
-    /// show an empty dock. The rename reaches the dock's monitor as one RENAMED
-    /// event with pins.json as the new name (see filewatch.js).
-    ///
-    /// This does NOT make the file safe against two writers. The dock keeps its own
-    /// in-memory list and writes it whole, so a reorder there can still land on top of
-    /// a pin added here. Fixing that properly needs one owner for the file rather than
-    /// two extensions editing it in parallel.
-    const writePins = (list) => {
-        const tmp = `${pinsPath}.tmp-${Date.now()}`;
-        try {
-            GLib.mkdir_with_parents(pinsDir, 0o755);
-            if (!GLib.file_set_contents(tmp, `${JSON.stringify(list, null, 2)}\n`)) return;
-            if (GLib.rename(tmp, pinsPath) !== 0) GLib.unlink(tmp);
-        } catch (e) {
-            ctx.logError(e, 'taskbar: could not write pins.json');
-            try { GLib.unlink(tmp); } catch (e2) { /* nothing to clean up */ }
-        }
-    };
-
+    // Pins are added through pins.js, which reads pins.json, adds and writes it
+    // back the way the dock and the desktop icons do. GLib writes a temp file and
+    // renames it over pins.json, which the dock's monitor sees as one RENAMED event
+    // (see filewatch.js).
 
     // How to relaunch an app that has NO .desktop entry, resolved from the running
     // process: an AppImage exports APPIMAGE=<the .AppImage path> (its /proc exe
     // points into a temporary mount that will not exist next time), otherwise the
     // executable itself. Returns null when nothing usable is found.
+    // Only for a process in the bar's own mount namespace. A Flatpak or Snap app
+    // has its own, and could otherwise set APPIMAGE (or run an ELF) it wrote in
+    // its data folder; a pin of its button would then run that file outside the
+    // sandbox. A namespace that can't be read counts as someone else's.
+    const sameMountNs = (pid) => {
+        try {
+            return GLib.file_read_link(`/proc/${pid}/ns/mnt`) === GLib.file_read_link('/proc/self/ns/mnt');
+        } catch (e) {
+            return false;
+        }
+    };
     const execForPid = (pid) => {
-        if (!pid) return null;
+        if (!pid || !sameMountNs(pid)) return null;
         try {
             const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/environ`);
             if (ok) {
@@ -472,58 +442,45 @@ export function enable(ctx) {
     };
 
     const pinApp = (appId, exec) => {
-        let pins = [];
-        try {
-            const [ok, bytes] = GLib.file_get_contents(pinsPath);
-            if (ok) pins = JSON.parse(new TextDecoder().decode(bytes));
-        } catch (e) {
-            // missing/invalid → start fresh
-        }
-        if (!Array.isArray(pins)) pins = [];
-        if (pins.some((p) => p && p.kind === 'app' && p.app === appId)) return;
         const entry = { kind: 'app', app: appId };
         // Only for apps the desktop database can't launch on its own.
         if (exec && !desktopAppInfo(appId, { fresh: true })) entry.exec = exec;
-        pins.push(entry);
-        writePins(pins);
+        addPins(pinsPath, [entry]);
     };
 
-    // Which window icon sits at the click (extension-local coords from the bar's
-    // context-menu router), along the bar's MAIN axis — indexed into `rendered`,
-    // the on-screen order.
-    const windowAt = (x, y) => {
-        const vert = vertical();
-        const p = vert ? y : x;
-        let i = 0;
-        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
-            const [ok, b] = c.compute_bounds(box);
-            const lo = ok ? (vert ? b.get_y() : b.get_x()) : 0;
-            const len = ok ? (vert ? b.get_height() : b.get_width()) : 0;
-            if (ok && p >= lo && p <= lo + len) return rendered[i];
-            i += 1;
-        }
-        return null;
-    };
+    // Files and folders dropped on the taskbar go to the dock's pins, when a dock
+    // is on a bar to show them. COPY only: pinning moves nothing, and a MOVE could
+    // let the drag source delete what it thinks was moved.
+    try {
+        const drop = Gtk.DropTarget.new(Gdk.FileList.$gtype, Gdk.DragAction.COPY);
+        drop.connect('drop', (_t, value) => {
+            if (!dockActive()) return false;
+            try {
+                const files = (value?.get_files?.() ?? []).slice(0, MAX_DROP);
+                addPins(pinsPath, files.map((f) => pinForPath(f.get_path())).filter(Boolean));
+                return true;
+            } catch (e) {
+                ctx.logError(e, 'taskbar: could not pin the dropped files');
+                return false;
+            }
+        });
+        box.add_controller(drop);
+    } catch (e) {
+        ctx.logError(e, 'taskbar: no drop target');
+    }
+
+    const windowAt = (x, y) => dockItemAt(box, rendered, vertical(), x, y);
 
     // Icons re-stack when the bar moves to/from a side edge.
     ctx.onBarChanged(() => rebuild());
 
     // An app installed, removed or edited: its .desktop icon may have changed.
     // Buttons only reload an icon when their app id changes, so forget the ones
-    // shown and redraw. Installs come in bursts: one redraw per burst.
-    const apps = appInfoMonitor();
-    if (apps) {
-        let pending = 0;
-        ctx.connect(apps, 'changed', () => {
-            if (pending) return;
-            pending = ctx.timeoutAdd(250, () => {
-                pending = 0;
-                for (const rec of buttons.values()) rec.appId = null;
-                render();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
-    }
+    // shown and redraw.
+    onAppsChanged(ctx, () => {
+        for (const rec of buttons.values()) rec.appId = null;
+        render();
+    });
 
     // Each indicator setting lists its values; the menu expands the list in place
     // with the current one checked.
@@ -534,6 +491,7 @@ export function enable(ctx) {
             label: shown(v),
             selected: settings.indicators[key] === v,
             activate: () => {
+                settings.picked[key] = v;
                 settings.indicators[key] = v;
                 writeSettings();
                 rebuild();
@@ -557,9 +515,9 @@ export function enable(ctx) {
     });
     const groupEntry = () => ({
         label: 'Group windows',
-        checked: !!settings.group,
+        checked: grouped(),
         activate: () => {
-            settings.group = !settings.group;
+            settings.group = !grouped();
             writeSettings();
             render();
         },
@@ -624,6 +582,19 @@ export function enable(ctx) {
                 }
             }
             const group = w.wins && w.wins.length > 1 ? w.wins : [w];
+            // One window: it can go full screen (the compositor's kind, the app
+            // keeps its title bar). A grouped icon stands for several.
+            if (group.length === 1) {
+                const full = fullScreenEntry(w.fullscreen ? ['fullscreen'] : []);
+                entries.push({
+                    label: full.label,
+                    activate: () => {
+                        proxy.SetStateRemote(w.id, full.state, full.value, (_r, err) => {
+                            if (err) ctx.logError(err, 'taskbar: SetState failed');
+                        });
+                    },
+                });
+            }
             entries.push({
                 label: group.length > 1
                     ? `Quit ${w.app_id || 'app'} (${group.length} windows)`

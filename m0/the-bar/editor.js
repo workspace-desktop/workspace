@@ -1,3 +1,5 @@
+import { barPopover, positionAway } from './popover.js';
+
 // Bar editor — right-click the bar BACKGROUND to edit its edge / mode / thickness with a
 // LIVE PREVIEW: every click re-arranges the bar immediately (not saved), and you commit with
 // Save or revert with Discard. (A right-click ON a mounted item is claimed first by the
@@ -11,7 +13,6 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
-import GLib from 'gi://GLib';
 
 import { extHide, extShow, extMoveToSlot, extReorder } from './items.js';
 import { onQuarantineChanged } from './extensions.js';
@@ -33,14 +34,6 @@ const POS_STEP = 8;
 const POS_MAX = 8000;
 const MIN_VISIBLE = 40;
 
-// Open the popover AWAY from the bar's edge (top → down, left → right, …).
-const POSITION = {
-    top: Gtk.PositionType.BOTTOM,
-    bottom: Gtk.PositionType.TOP,
-    left: Gtk.PositionType.RIGHT,
-    right: Gtk.PositionType.LEFT,
-};
-
 // `getBarCfg()` returns the current resolved bar (snapshotted as the baseline on open).
 // `actions` = { preview(pending), commit(pending), discard() }:
 //   preview — re-arrange the bar to (original + pending) WITHOUT saving (live preview)
@@ -49,7 +42,7 @@ const POSITION = {
 // Returns a handle for the in-bar chrome (inbar.js): { popover, isOpen, current, setItems }
 // — so in-bar edits merge into the same pending preview while the editor is open.
 export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
-    const popover = new Gtk.Popover();
+    const popover = barPopover(Gtk);
     popover.add_css_class('theshell-menu');
     popover.add_css_class('bar-editor');
     popover.set_parent(barWidget);
@@ -72,7 +65,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
 
     function rebuild() {
         const c = cur();
-        popover.set_position(POSITION[c.edge] ?? Gtk.PositionType.BOTTOM);
+        popover.set_position(positionAway(Gtk, c.edge));
         // Pin to the original click for SAME-edge previews (a mode/size change that resizes the
         // bar) so the popover doesn't slide off. On an EDGE change the click is on the old edge,
         // so clear the pin and let GTK re-anchor to the moved bar (else it drifts off-screen).
@@ -203,7 +196,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
             const deleteBtn = new Gtk.Button({ label: 'Delete bar…', margin_top: 8 });
             deleteBtn.add_css_class('destructive-action');
             deleteBtn.connect('clicked', () => {
-                const confirm = new Gtk.Popover();
+                const confirm = barPopover(Gtk);
                 confirm.add_css_class('theshell-menu');
                 confirm.set_parent(deleteBtn);
                 confirm.set_autohide(true);
@@ -475,7 +468,7 @@ export function attachEditor(barWidget, getBarCfg, actions, chrome = {}) {
     };
 }
 
-export function makeTitle(text) {
+function makeTitle(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, margin_bottom: 2 });
     l.add_css_class('heading');
     return l;
@@ -620,7 +613,7 @@ function appendExtensions(box, c, actions, set) {
     addBtn.set_sensitive(hidden.length > 0);
     if (!hidden.length) addBtn.set_tooltip_text('All extensions are already on the bar');
     addBtn.connect('clicked', () => {
-        const pop = new Gtk.Popover();
+        const pop = barPopover(Gtk);
         pop.add_css_class('theshell-menu');
         pop.set_parent(addBtn);
         pop.set_autohide(true);

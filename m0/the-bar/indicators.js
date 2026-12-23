@@ -15,36 +15,32 @@
 export const INDICATOR_STYLES = ['dots', 'squares', 'dashes', 'segmented', 'solid', 'ciliora', 'metro', 'pill'];
 export const INDICATOR_POSITIONS = ['bottom', 'top', 'left', 'right'];
 
-// {position, focused, running} with Dash-to-Dock-ish defaults; accepts any
-// partial/garbage input (settings files are user-edited).
-export function normalizeIndicators(raw) {
-    const pick = (v, list, dflt) => (typeof v === 'string' && list.includes(v) ? v : dflt);
-    return {
-        position: pick(raw?.position, INDICATOR_POSITIONS, 'bottom'),
-        focused: pick(raw?.focused, INDICATOR_STYLES, 'solid'),
-        running: pick(raw?.running, INDICATOR_STYLES, 'dots'),
-    };
+const VALUES = { position: INDICATOR_POSITIONS, focused: INDICATOR_STYLES, running: INDICATOR_STYLES };
+
+/** The valid ones of the three settings; accepts any partial/garbage input. */
+export function validIndicators(raw) {
+    const valid = {};
+    for (const [key, values] of Object.entries(VALUES)) if (values.includes(raw?.[key])) valid[key] = raw[key];
+    return valid;
 }
 
-// The shell accent (same source the theme provider uses), cheaply cached — the
-// indicator redraws far more often than the config changes.
-let _accent = { hex: '#3584e4', at: 0 };
-export function accentRgb(GLib) {
-    const now = GLib.get_monotonic_time();
-    if (now - _accent.at > 2_000_000) {
-        _accent.at = now;
-        try {
-            const path = GLib.getenv('THESHELL_CONFIG')
-                || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-            const [ok, bytes] = GLib.file_get_contents(path);
-            const a = ok ? JSON.parse(new TextDecoder().decode(bytes))?.shell?.accent : null;
-            _accent.hex = typeof a === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.trim()) ? a.trim() : '#3584e4';
-        } catch (e) {
-            _accent.hex = '#3584e4';
-        }
+// {position, focused, running} with Dash-to-Dock-ish defaults (settings files
+// are user-edited).
+export function normalizeIndicators(raw) {
+    return { position: 'bottom', focused: 'solid', running: 'dots', ...validIndicators(raw) };
+}
+
+export const TASKBAR_UUID = 'taskbar@theshell';
+
+/** What the user picked in the taskbar's menu, from its settings file. The pinned
+ *  dock beside it reads the same file: to the user the two are one dock. */
+export function pickedIndicators(GLib, path) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        return ok ? validIndicators(JSON.parse(new TextDecoder().decode(bytes))?.indicators) : {};
+    } catch (e) {
+        return {}; // missing or corrupt
     }
-    const h = _accent.hex;
-    return [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
 }
 
 function rounded(cr, x, y, w, h, r) {
@@ -60,8 +56,12 @@ function rounded(cr, x, y, w, h, r) {
 // A DrawingArea that renders the indicator for one icon. `state()` returns
 // { running: bool, focused: bool, count: int, position, styleFocused,
 //   styleRunning } — re-queue with .queue_draw() whenever it changes.
-export function makeIndicator({ Gtk, GLib }, state) {
+export function makeIndicator({ Gtk }, state) {
     const area = new Gtk.DrawingArea({ can_target: false, hexpand: true, vexpand: true });
+    area.indicatorState = state; // for the tests
+    // The bar's CSS gives `.dock-indicator` the accent as its color, so the
+    // focused mark follows `shell.accent` and a theme that sets its own accent.
+    area.add_css_class('dock-indicator');
     area.set_draw_func((_a, cr, w, h) => {
         const st = state();
         if (!st || !st.running) return;
@@ -69,8 +69,8 @@ export function makeIndicator({ Gtk, GLib }, state) {
         const pos = st.position;
         const n = Math.max(1, Math.min(4, st.count | 0));
         if (st.focused) {
-            const [r, g, b] = accentRgb(GLib);
-            cr.setSourceRGBA(r, g, b, 1.0);
+            const c = area.get_color();
+            cr.setSourceRGBA(c.red, c.green, c.blue, 1.0);
         } else {
             // Running-but-unfocused must READ as an indicator, not a smudge: at
             // 0.55 alpha on a dark dock it was invisible and the dock looked like
@@ -161,4 +161,52 @@ export function makeIndicator({ Gtk, GLib }, state) {
         }
     });
     return area;
+}
+
+/** Shared dock icon CSS, installed once per Gdk.Display. */
+export function installDockCss({ Gtk, Gdk }) {
+    const display = Gdk.Display.get_default();
+    if (!display || display._theshellDockCssInstalled) return;
+    display._theshellDockCssInstalled = true;
+    const css = new Gtk.CssProvider();
+    css.load_from_string(
+        // Concentric corners with the dock capsule (radius 18 - 8px inset = 10px).
+        '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
+            '.taskbar-active { border-bottom: 2px solid @theshell_accent; }' +
+            '.taskbar-active-v { border-left: 2px solid @theshell_accent; }' +
+            // A click leaves the focus on the icon. Only the keyboard shows it.
+            '.taskbar-item:focus:not(:focus-visible) { background: transparent; outline: none; }'
+    );
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
+/** Icon square side for a dock button, scaling with the bar's thickness. */
+export const dockIconSide = (ctx) => Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
+
+/**
+ * Size a dock button: a square along the bar, and as wide as the bar across it,
+ * so a click at the edge of the screen counts. Its icon keeps its own size, and
+ * its highlight keeps a gap to the edges, see `.taskbar-item` in bar.js.
+ */
+export function sizeDockButton({ Gtk }, btn, ctx) {
+    const side = dockIconSide(ctx);
+    const vertical = ctx.barEdge === 'left' || ctx.barEdge === 'right';
+    btn.set_halign(vertical ? Gtk.Align.FILL : Gtk.Align.CENTER);
+    btn.set_valign(vertical ? Gtk.Align.CENTER : Gtk.Align.FILL);
+    btn.set_size_request(side, side);
+    return side;
+}
+
+/** Entry in `rendered` at extension-local `(x, y)` along the bar's main axis. */
+export function dockItemAt(box, rendered, vertical, x, y) {
+    const p = vertical ? y : x;
+    let i = 0;
+    for (let c = box.get_first_child(); c; c = c.get_next_sibling()) {
+        const [ok, b] = c.compute_bounds(box);
+        const lo = ok ? (vertical ? b.get_y() : b.get_x()) : 0;
+        const len = ok ? (vertical ? b.get_height() : b.get_width()) : 0;
+        if (ok && p >= lo && p <= lo + len) return rendered[i];
+        i += 1;
+    }
+    return null;
 }
