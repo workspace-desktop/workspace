@@ -30,6 +30,8 @@ smithay::backend::renderer::element::render_elements! {
     /// The edge-snap preview and the snap assist (`crate::snap`).
     Snap=crate::snap::SnapElement,
     Scene=crate::scene::SceneElement,
+    /// What the user drags.
+    Drag=crate::cursor::CursorElements<GlesRenderer>,
     /// The overview or the workspace slide, which replace the 1:1 scene.
     Overview=crate::overview::OverviewElement,
 }
@@ -305,12 +307,20 @@ pub fn init_winit(
                                 watch.into_iter().map(WinitSceneElements::Chrome).collect()
                             } else {
                                 let recomposed = state.scene_recomposed(&output);
-                                // The system modal goes in front of everything.
+                                let at = state.seat.get_pointer().map(|p| p.current_location());
+                                let geo = state.space.output_geometry(&output).unwrap_or_default();
+                                let scale = output.current_scale().fractional_scale();
                                 let mut elements: Vec<WinitSceneElements> =
+                                    crate::cursor::drag_icon_elements(renderer, state, at.unwrap_or_default(), geo, scale)
+                                        .into_iter()
+                                        .map(WinitSceneElements::Drag)
+                                        .collect();
+                                // The system modal goes in front of everything else.
+                                elements.extend(
                                     crate::overview::modal_elements(state, renderer, &output)
                                         .into_iter()
-                                        .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e)))
-                                        .collect();
+                                        .map(|e| WinitSceneElements::Scene(crate::scene::SceneElement::Surface(e))),
+                                );
                                 if let Some(dim) = state.memory_dim(&output) {
                                     elements.push(crate::overview::OverviewElement::Chrome(dim).into());
                                 }
@@ -519,9 +529,9 @@ pub fn init_winit(
                         }
                         // Xwayland waits for this callback before it will update
                         // the cursor image in a pointer-inclusive capture.
-                        if let smithay::input::pointer::CursorImageStatus::Surface(cursor) = &state.cursor_status {
+                        for surface in state.pointer_surfaces() {
                             smithay::desktop::utils::send_frames_surface_tree(
-                                cursor, &output, now, throttle, |_, _| Some(output.clone()),
+                                &surface, &output, now, throttle, |_, _| Some(output.clone()),
                             );
                         }
                     }

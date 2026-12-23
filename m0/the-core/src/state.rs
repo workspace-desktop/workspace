@@ -116,6 +116,8 @@ pub struct TheCore {
     /// Latest client-requested cursor image (`wl_pointer.set_cursor` / cursor-shape).
     /// Only the udev backend draws it — nested, the host compositor owns the pointer.
     pub cursor_status: smithay::input::pointer::CursorImageStatus,
+    /// What an app shows under the pointer while the user drags.
+    pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
     pub(crate) cursors: crate::cursor::CursorCache,
     #[allow(dead_code)] // Kept alive to hold the Wayland protocol global.
     pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
@@ -1027,6 +1029,7 @@ impl TheCore {
             dirty_outputs: std::collections::HashSet::new(),
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
+            drag_icon: None,
             cursors: crate::cursor::CursorCache::from_env(),
             cursor_shape_state,
             cursor_redraw_queued: false,
@@ -5689,6 +5692,17 @@ exit 0"#;
     {
         self.mark_dirty_output_names(names);
         self.arm_redraw_timer();
+    }
+
+    /// The surfaces of apps that move with the pointer: its picture, and what the
+    /// user drags. They need frame callbacks like any other.
+    pub(crate) fn pointer_surfaces(&self) -> Vec<WlSurface> {
+        let cursor = match &self.cursor_status {
+            smithay::input::pointer::CursorImageStatus::Surface(s) => Some(s.clone()),
+            _ => None,
+        };
+        let icon = self.drag_icon.as_ref().map(|i| i.surface.clone());
+        cursor.into_iter().chain(icon).collect()
     }
 
     /// Compute directional logical padding around the pointer from the active

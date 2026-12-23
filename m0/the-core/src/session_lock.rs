@@ -1324,6 +1324,10 @@ mod tests {
         source.set_actions(DndAction::Copy);
         let origin = peer.2.compositor.as_ref().unwrap().create_surface(&q, ());
         let destination = peer.2.compositor.as_ref().unwrap().create_surface(&q, ());
+        let icon = peer.2.compositor.as_ref().unwrap().create_surface(&q, ());
+        // From before the drag, so it must not move the picture.
+        icon.attach(None, 90, 90);
+        icon.commit();
         world.pump(&mut peer);
         let server_surface = |surface: &ClientSurface| -> WlSurface {
             peer.2
@@ -1335,6 +1339,7 @@ mod tests {
         };
         let start = server_surface(&origin);
         let target = server_surface(&destination);
+        let picture = server_surface(&icon);
         let pointer = world.1.state.seat.get_pointer().unwrap();
         let motion = |state: &mut TheCore, target: &WlSurface| {
             pointer.motion(
@@ -1362,13 +1367,27 @@ mod tests {
         };
         motion(&mut world.1.state, &start);
         let serial = button(&mut world.1.state, 0x110, ButtonState::Pressed);
-        device.start_drag(Some(&source), &origin, None, serial.into());
+        assert!(world.1.state.drag_icon.is_none());
+        device.start_drag(Some(&source), &origin, Some(&icon), serial.into());
         world.pump(&mut peer);
+        let place = |state: &TheCore| state.drag_icon.as_ref().map(|i| (i.offset.x, i.offset.y));
+        assert_eq!(place(&world.1.state), Some((0., 0.)));
+        for _ in 0..2 {
+            icon.attach(None, -5, -7);
+            icon.commit();
+        }
+        world.pump(&mut peer);
+        assert_eq!(place(&world.1.state), Some((-10., -14.)));
+        // It gets its frame callbacks with the pointer's own picture.
+        assert!(world.1.state.pointer_surfaces().contains(&picture));
         motion(&mut world.1.state, &target);
         button(&mut world.1.state, 0x111, ButtonState::Pressed);
         world.pump(&mut peer);
         assert!(peer.2.accepted);
         if destroy_origin {
+            icon.destroy();
+            world.pump(&mut peer);
+            assert!(world.1.state.drag_icon.is_none());
             origin.destroy();
             world.pump(&mut peer);
             assert!(!start.alive());
@@ -1376,6 +1395,8 @@ mod tests {
         }
         let events = peer.2.pointer_events;
         world.1.state.cover_session();
+        assert!(world.1.state.drag_icon.is_none());
+        assert!(!world.1.state.pointer_surfaces().contains(&picture));
         world.pump(&mut peer);
         // Smithay drops a drag whose window died, before the screen is locked.
         assert!(peer.2.left);

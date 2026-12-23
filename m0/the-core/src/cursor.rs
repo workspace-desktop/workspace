@@ -1,5 +1,6 @@
 //! DRM and pointer-inclusive captures share the same cursor images. The host
-//! compositor draws the pointer over the nested winit window.
+//! compositor draws the pointer over the nested winit window. What the user drags
+//! follows the pointer in all of them.
 
 use crate::TheCore;
 use calloop::{
@@ -29,9 +30,10 @@ use smithay::{
         ImportAll, ImportMem,
     },
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     render_elements,
-    utils::{Logical, Point, Rectangle, Transform},
-    wayland::compositor::with_states,
+    utils::{Logical, Physical, Point, Rectangle, Transform},
+    wayland::compositor::{with_states, SurfaceAttributes},
 };
 
 use smithay::backend::allocator::Fourcc;
@@ -404,10 +406,94 @@ fn named_frame(state: &mut TheCore, icon: CursorIcon, scale: f64) -> &Frame {
     entry.frames.current()
 }
 
-/// The cursor elements for one output, front-most first. Empty when the pointer sits
-/// outside `output_geo` (multi-monitor: the cursor exists on exactly one output) or the
-/// cursor is hidden. All positions are physical pixels relative to the output.
+/// The picture an app shows under the pointer while the user drags something
+/// out of it.
+pub(crate) struct DragIcon {
+    pub surface: WlSurface,
+    /// From the pointer to the top left corner.
+    pub offset: Point<f64, Logical>,
+}
+
+impl DragIcon {
+    pub fn new(surface: WlSurface) -> Self {
+        let mut icon = Self {
+            surface,
+            offset: Point::default(),
+        };
+        // It starts at the pointer. Only what the app asks for from now on moves it.
+        icon.commit();
+        icon.offset = Point::default();
+        icon
+    }
+
+    /// The app moves the picture with `wl_surface.offset`.
+    pub fn commit(&mut self) {
+        let delta = with_states(&self.surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            attrs.current().buffer_delta.take()
+        });
+        self.offset += delta.unwrap_or_default().to_f64();
+    }
+}
+
+/// Where the picture goes, in physical pixels of the output. None on a screen
+/// without the pointer, and for a place that no app needs and that would not fit
+/// into the numbers.
+fn drag_icon_position(
+    pointer: Point<f64, Logical>,
+    offset: Point<f64, Logical>,
+    output_geo: Rectangle<i32, Logical>,
+    scale: f64,
+) -> Option<Point<i32, Physical>> {
+    if !output_geo.to_f64().contains(pointer) {
+        return None;
+    }
+    let at = (pointer - output_geo.loc.to_f64() + offset).to_physical(scale);
+    let limit = f64::from(i32::MAX / 2);
+    (at.x.abs() <= limit && at.y.abs() <= limit).then(|| at.to_i32_round())
+}
+
+/// The picture under the pointer while the user drags, for the output that holds
+/// the pointer. Nested, the host draws the pointer itself and only this is needed.
+pub(crate) fn drag_icon_elements(
+    renderer: &mut GlesRenderer,
+    state: &TheCore,
+    pointer_location: Point<f64, Logical>,
+    output_geo: Rectangle<i32, Logical>,
+    scale: f64,
+) -> Vec<CursorElements<GlesRenderer>> {
+    let Some(icon) = &state.drag_icon else {
+        return Vec::new();
+    };
+    let Some(at) = drag_icon_position(pointer_location, icon.offset, output_geo, scale) else {
+        return Vec::new();
+    };
+    render_elements_from_surface_tree(renderer, &icon.surface, at, scale, 1.0, Kind::Unspecified)
+}
+
+/// The cursor elements for one output, front-most first: the pointer, then what the
+/// user drags. Empty when the pointer sits outside `output_geo` (multi-monitor: the
+/// cursor exists on exactly one output). All positions are physical pixels relative
+/// to the output.
 pub fn cursor_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut TheCore,
+    pointer_location: Point<f64, Logical>,
+    output_geo: Rectangle<i32, Logical>,
+    scale: f64,
+) -> Vec<CursorElements<GlesRenderer>> {
+    let mut elements = pointer_elements(renderer, state, pointer_location, output_geo, scale);
+    elements.extend(drag_icon_elements(
+        renderer,
+        state,
+        pointer_location,
+        output_geo,
+        scale,
+    ));
+    elements
+}
+
+fn pointer_elements(
     renderer: &mut GlesRenderer,
     state: &mut TheCore,
     pointer_location: Point<f64, Logical>,
@@ -500,6 +586,24 @@ mod tests {
             out.resize(out.len() + (n * n * 4) as usize, 0);
         }
         out
+    }
+
+    #[test]
+    fn a_dragged_picture_follows_the_pointer_on_its_screen_only() {
+        let at = |pointer: (f64, f64), offset: (f64, f64), scale| {
+            let screen = Rectangle::new((1920, 0).into(), (1000, 800).into());
+            drag_icon_position(pointer.into(), offset.into(), screen, scale).map(|p| (p.x, p.y))
+        };
+        assert_eq!(at((2020.0, 50.0), (0.0, 0.0), 1.0), Some((100, 50)));
+        // The app counts in logical pixels, like the pointer.
+        assert_eq!(at((2020.0, 50.0), (-10.0, -20.0), 1.5), Some((135, 45)));
+        assert_eq!(at((2920.0, 50.0), (0.0, 0.0), 1.0), None);
+        assert_eq!(at((1919.0, 50.0), (10.0, 0.0), 1.0), None);
+        // An app can ask for any place, again and again.
+        let far = f64::from(i32::MIN);
+        for offset in [(far, 0.0), (0.0, -far), (far * 4.0, far * 4.0)] {
+            assert_eq!(at((2020.0, 50.0), offset, 2.0), None);
+        }
     }
 
     #[test]
