@@ -1,6 +1,6 @@
 """Remove expired entries from the user's freedesktop home Trash."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import ctypes
 from datetime import datetime, timedelta
 import errno
@@ -213,7 +213,9 @@ def remove_expired(work, files, info, name, saved, device):
         finally:
             if folder.startswith("new-"):
                 put_back(slot, token, files, info)
-            os.rmdir(folder, dir_fd=work)
+            # What is left in it is for the next run. The first error is the one to report.
+            with suppress(OSError):
+                os.rmdir(folder, dir_fd=work)
 
 
 def cleanup(data_home, days, now=None):

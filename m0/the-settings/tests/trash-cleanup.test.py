@@ -221,10 +221,8 @@ class CleanupTest(unittest.TestCase):
             raise KeyboardInterrupt
 
         with patch.object(CLEANER, "remove_entry", stop):
-            try:
+            with self.assertRaises(KeyboardInterrupt):
                 self.cleanup()
-            except KeyboardInterrupt:
-                pass
         self.assertEqual([*self.files.iterdir(), *self.info.iterdir()], [])
         self.assertEqual(self.cleanup(), 0)
         self.assertEqual(self.left(), [])
