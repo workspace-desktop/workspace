@@ -38,6 +38,10 @@ class CleanupTest(unittest.TestCase):
         path.write_text(f"[Trash Info]\nPath={self.sentinel}\nDeletionDate={date}\n")
         return path
 
+    def left(self):
+        found = sorted(str(p.relative_to(self.trash)) for p in self.trash.rglob("*"))
+        return [] if found == ["files", "info"] else found
+
     def cleanup(self, days=30):
         return CLEANER.cleanup(self.data, days, NOW)
 
@@ -124,6 +128,101 @@ class CleanupTest(unittest.TestCase):
         with patch.object(CLEANER, "trash_date", retrash):
             self.assertEqual(self.cleanup(), 0)
         self.assertTrue((self.files / "old").exists())
+
+    def test_a_folder_restored_during_the_cleanup_keeps_its_files(self):
+        folder = self.files / "old"
+        folder.mkdir()
+        (folder / "a").touch()
+        self.metadata("old")
+        original = CLEANER.remove_entry
+        restored = self.outside / "restored"
+
+        def restore(parent, name, info, device):
+            if not restored.exists():
+                try:
+                    folder.rename(restored)
+                except FileNotFoundError:
+                    pass  # What a file manager gets when the entry is gone.
+            original(parent, name, info, device)
+
+        with patch.object(CLEANER, "remove_entry", restore):
+            self.assertEqual(self.cleanup(), 0)
+        self.assertFalse(restored.exists())
+        self.assertEqual(self.left(), [])
+
+    def test_an_entry_replaced_at_the_last_moment_goes_back(self):
+        (self.files / "old").write_text("old")
+        self.metadata("old")
+        original = CLEANER.secrets.token_hex
+
+        def replace(size):
+            (self.files / "new").write_text("new file")
+            (self.files / "new").rename(self.files / "old")
+            return original(size)
+
+        with patch.object(CLEANER.secrets, "token_hex", replace):
+            self.assertEqual(self.cleanup(), 0)
+        self.assertEqual((self.files / "old").read_text(), "new file")
+        self.assertEqual(self.left(), ["files", "files/old", "info", "info/old.trashinfo"])
+
+    def test_an_entry_that_cannot_be_deleted_stays_in_the_trash(self):
+        (self.files / "old").mkdir()
+        (self.files / "old" / "a").touch()
+        self.metadata("old")
+        (self.files / "taken").touch()
+        self.metadata("taken")
+
+        def fail(parent, name, info, device):
+            (self.files / "taken").write_text("newer")
+            raise PermissionError("read-only")
+
+        with patch.object(CLEANER, "remove_entry", fail):
+            self.assertEqual(self.cleanup(), 2)
+        self.assertTrue((self.files / "old" / "a").exists())
+        self.assertTrue((self.info / "old.trashinfo").exists())
+        self.assertEqual((self.files / "taken").read_text(), "newer")
+        self.assertEqual(len(list(self.files.iterdir())), 3)
+        self.assertFalse((self.trash / CLEANER.WORK).exists())
+
+    def test_an_entry_whose_record_cannot_be_moved_keeps_its_name(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        rename = os.rename
+
+        def fail(name, *args, **kwargs):
+            if name == "old.trashinfo":
+                raise PermissionError("no")
+            rename(name, *args, **kwargs)
+
+        with patch.object(CLEANER.os, "rename", fail):
+            self.assertEqual(self.cleanup(), 1)
+        self.assertEqual(self.left(), ["files", "files/old", "info", "info/old.trashinfo"])
+
+    def test_an_interrupted_run_is_finished_by_the_next_one(self):
+        work = self.trash / CLEANER.WORK
+        (work / "0123" / "b").mkdir(parents=True)
+        (work / "0123.trashinfo").touch()
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(self.left(), [])
+
+    def test_a_second_run_leaves_the_first_one_alone(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        with CLEANER.directory(self.trash) as trash, CLEANER.work_folder(trash) as work:
+            self.assertIsNotNone(work)
+            self.assertEqual(self.cleanup(), 0)
+            self.assertTrue((self.files / "old").exists())
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(self.left(), [])
+
+    def test_a_link_in_place_of_the_work_folder_is_refused(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        (self.trash / CLEANER.WORK).symlink_to(self.outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.cleanup()
+        self.assertTrue((self.files / "old").exists())
+        self.assertTrue(self.sentinel.exists())
 
     def test_oversized_metadata_is_ignored(self):
         (self.files / "big").touch()

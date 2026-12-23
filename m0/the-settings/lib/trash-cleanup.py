@@ -2,15 +2,19 @@
 
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timedelta
+import fcntl
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 INFO_LIMIT = 16 * 1024
+# Entries are deleted in this folder of the Trash. Nobody can restore one from there halfway.
+WORK = ".workspace-cleanup"
 DELETION_DATE = re.compile(rb"DeletionDate=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})")
 
 
@@ -90,6 +94,68 @@ def remove_entry(parent, name, info, device):
         os.unlink(name, dir_fd=parent)
 
 
+@contextmanager
+def work_folder(trash):
+    """The private folder, or None while another run has it."""
+    try:
+        os.mkdir(WORK, 0o700, dir_fd=trash)
+    except FileExistsError:
+        pass
+    with directory(WORK, trash) as work:
+        try:
+            fcntl.flock(work, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        try:
+            yield work
+        finally:
+            try:
+                os.rmdir(WORK, dir_fd=trash)
+            except OSError:
+                pass  # Something is left in it. The next run tries again.
+
+
+def exists(parent, name):
+    try:
+        entry_stat(parent, name)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def put_back(work, token, files, info, name):
+    record = exists(work, f"{token}.trashinfo")
+    if exists(files, name) or (record and exists(info, f"{name}.trashinfo")):
+        name = token  # Something new has the old name by now.
+    if exists(work, token):
+        os.rename(token, name, src_dir_fd=work, dst_dir_fd=files)
+    if record:
+        os.rename(f"{token}.trashinfo", f"{name}.trashinfo", src_dir_fd=work, dst_dir_fd=info)
+
+
+def remove_expired(work, files, info, name, saved, device):
+    """Take an entry and its record out of the Trash, then delete both."""
+    metadata = f"{name}.trashinfo"
+    entry = entry_stat(files, name)
+    if entry.st_dev != device:
+        raise OSError("Refusing to cross a filesystem boundary")
+    token = secrets.token_hex(8)
+    try:
+        os.rename(name, token, src_dir_fd=files, dst_dir_fd=work)
+        os.rename(metadata, f"{token}.trashinfo", src_dir_fd=info, dst_dir_fd=work)
+        # The move changes the ctime, and of a folder maybe the mtime, so this leaves them out.
+        moved, record = entry_stat(work, token), entry_stat(work, f"{token}.trashinfo")
+        if (moved.st_ino, record.st_ino, record.st_mtime_ns) != (entry.st_ino, saved[1], saved[3]):
+            put_back(work, token, files, info, name)
+            return
+        remove_entry(work, token, entry_stat(work, token), device)
+        os.unlink(f"{token}.trashinfo", dir_fd=work)
+    except (OSError, RecursionError):
+        put_back(work, token, files, info, name)
+        raise
+
+
 def cleanup(data_home, days, now=None):
     if not 1 <= days <= 2_147_483_647:
         return 0
@@ -118,25 +184,35 @@ def cleanup(data_home, days, now=None):
         if os.fstat(files).st_dev != device or os.fstat(info).st_dev != device:
             raise OSError("Trash directories must be on the same filesystem")
         errors = 0
+        expired = []
         with os.scandir(files) as entries:
             for item in entries:
-                name = item.name
-                metadata = f"{name}.trashinfo"
                 try:
-                    parsed = trash_date(info, metadata)
-                    if parsed is None:
-                        continue
-                    date, saved = parsed
-                    if date >= cutoff or identity(entry_stat(info, metadata)) != saved:
-                        continue
-                    entry = entry_stat(files, name)
-                    remove_entry(files, name, entry, device)
-                    if identity(entry_stat(info, metadata)) == saved:
-                        os.unlink(metadata, dir_fd=info)
-                except FileNotFoundError:
-                    continue  # Another Trash client can restore an entry at any time.
-                except (OSError, OverflowError, RecursionError):
+                    parsed = trash_date(info, f"{item.name}.trashinfo")
+                except OSError:
                     errors += 1
+                    continue
+                if parsed is not None and parsed[0] < cutoff:
+                    expired.append((item.name, parsed[1]))
+        if not expired and not exists(trash, WORK):
+            return 0
+        work = stack.enter_context(work_folder(trash))
+        if work is None:
+            return 0
+        # What a run left behind that was stopped halfway.
+        for name in os.listdir(work):
+            try:
+                remove_entry(work, name, entry_stat(work, name), device)
+            except (OSError, RecursionError):
+                errors += 1
+        for name, saved in expired:
+            try:
+                if identity(entry_stat(info, f"{name}.trashinfo")) == saved:
+                    remove_expired(work, files, info, name, saved, device)
+            except FileNotFoundError:
+                continue  # Another Trash client can restore an entry at any time.
+            except (OSError, RecursionError):
+                errors += 1
         return errors
 
 
