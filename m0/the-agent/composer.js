@@ -221,6 +221,8 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
             choose(draft.target, message);
         } else if (draft.explicit && !previousTarget && !fixed) {
             // Search is provisional. Back also restores the text from before this turn.
+            // The field has the words already, for a sheet that closes during the search.
+            if (message) fill(message);
             show(browse(dir, data.bots, t => choose(t, message), () => {
                 fill(before, wasAutomatic);
                 heard.label = lastHeard;
@@ -296,7 +298,7 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
     // What a destination does with the message, in one short phrase.
     function does(a) {
         if (a.kind === 'local') return 'on this computer';
-        if (needsApp(a)) return a.kind === 'web' ? a.host : 'opens a draft';
+        if (needsApp(a)) return a.kind === 'web' ? a.host : a.handOff ? 'opens a draft' : 'copies the message';
         return 'answers here';
     }
     function drawMenu() {
@@ -363,7 +365,9 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
     }
     // One sentence about where the message goes.
     function about(a) {
-        if (needsApp(a)) return 'Opens a draft' + (a.kind === 'web' ? ' on ' + a.host : ' in ' + a.name) + '. Paste the picture there.';
+        if (needsApp(a)) return a.handOff
+            ? 'Opens a draft' + (a.kind === 'web' ? ' on ' + a.host : ' in ' + a.name) + '. Paste the picture there.'
+            : 'Copies the message for ' + (a.kind === 'web' ? a.host : a.name) + '. Paste the text and picture there.';
         if (a.kind === 'local') return 'Answers here. The message and the picture stay on this computer.';
         return 'Answers here in the sheet. ' + recipient(a).replace('Goes to', 'The message and the picture go to') + '.';
     }
@@ -388,7 +392,8 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
         ask.visible = !panel;
         below.visible = !panel && !!below.get_first_child();
         // The field grows, so it can show everything. Only other words go above it.
-        heard.visible = (!panel || !!panel.search) && !!heard.label && !entry.text.includes(heard.label.slice(1, -1));
+        heard.visible = (!panel || !!panel.search) && !!heard.label &&
+            (!!panel || !entry.text.includes(heard.label.slice(1, -1)));
         suggestions.visible = !panel && !!suggestions.get_first_child();
         quick.visible = !panel;
         go.visible = !panel;
@@ -503,7 +508,10 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
             const fresh = dir.threads.find(t => key(t) === key(target));
             if (fresh && fresh.title === target.title) {
                 // From here on the message would be an answer to a question.
-                if (fresh.waiting && !target.waiting && ready && widget.get_mapped()) protectReview();
+                if (fresh.waiting && !target.waiting) {
+                    if (ready && widget.get_mapped()) protectReview();
+                    else pendingReview = key(fresh);
+                }
                 target = fresh;
             }
         }

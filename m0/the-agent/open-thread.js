@@ -20,7 +20,7 @@ if (!settings().localOnly) {
     if (reply.link && !app) reply = { say: 'No app on this computer opens T3 Code links.' };
     if (reply.link) {
         const { spawnOnCore } = await import('../the-launcher/apps.js');
-        spawnOnCore(app, [], [reply.link]);
+        try { spawnOnCore(app, [], [reply.link]); } catch { reply = { say: 'T3 Code did not start.' }; }
     }
 }
 print(JSON.stringify({ say: reply.say, opened: !!reply.link }));

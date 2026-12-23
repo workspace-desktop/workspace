@@ -277,6 +277,15 @@ async function run() {
     check(tabs()[2].has_css_class('on'), 'the menu opens on the tab of the destination');
     draft.backPage();
     dir.agents.shift();
+    // An app without a link for drafts gets the message from the clipboard.
+    dir.agents.unshift({ kind: 'agent', id: 'plain', title: 'Plain app',
+        agent: { id: 'plain', kind: 'app', name: 'Plain app', installed: true, handOff: null } });
+    draft.openMenu();
+    tabs().at(-1).emit('clicked');
+    const plain = menuRow('Plain app');
+    check(plain && [...visit(plain)].some(w => w instanceof Gtk.Label && w.label === 'copies the message'), 'the menu promises no draft');
+    draft.backPage();
+    dir.agents.shift();
     draft.reset();
     draft.reset();
     check(!draft.typed(), 'nothing to keep');
@@ -298,6 +307,13 @@ async function run() {
         'a misheard name leaves the transcript and nearby threads visible');
     click('Back');
     check(draft.entry.text === 'Previous text', 'Back restores text from before the address');
+    draft.reset();
+    draft.transcribe(misheard + ', check it');
+    check(!draft.entry.get_mapped() && draft.typed() === 'Check it' && says(misheard), 'a sheet that closes during the search keeps the words');
+    click('Back');
+    check(!draft.entry.text && !draft.typed(), 'and Back still takes them out');
+    draft.reset();
+    draft.entry.text = 'Previous text';
     draft.transcribe(misheard + ', check it', draft.entry.text);
     click('Workspace dev');
     check(find('Send') && says('T3 Code, Workspace') && draft.entry.text === 'Previous text Check it',
@@ -368,6 +384,19 @@ async function run() {
         draft.entry.text = '';
         await sleep(1500);
         check(!widgets().some(w => w instanceof Gtk.Button && w.has_css_class('send') && w.sensitive), 'nothing to send after the wait');
+        dir.threads[at] = before;
+        draft.reset();
+        // The same while a page covers Send.
+        draft.entry.text = 'Test';
+        for (let i = 0; i < 80 && !find('Send')?.sensitive; i++) await sleep(50);
+        check(find('Send').sensitive, 'the first choice again');
+        clickAdd();
+        dir.threads[at] = { ...before, waiting: true };
+        dir.changed();
+        click('Done');
+        check(find('Answer') && !find('Answer').sensitive, 'an answer needs a look after a page too');
+        for (let i = 0; i < 80 && !find('Answer').sensitive; i++) await sleep(50);
+        check(find('Answer').sensitive, 'and the look ends');
         dir.threads[at] = before;
         draft.reset();
         draft.entry.text = was;
