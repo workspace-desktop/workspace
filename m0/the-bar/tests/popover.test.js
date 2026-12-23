@@ -37,6 +37,8 @@ const open = (parent, side, pointing = null) => {
     Object.assign(pop, { parent, side, pointing });
     pop.signals.realize();
     pop.signals.show();
+    pop.signals['notify::position']();
+    pop.signals['notify::pointing-to']();
     assert.equal(pop.moved ?? 0, pop.offset.some(Boolean) ? 1 : 0, 'it moves at most once per opening');
     return pop;
 };

@@ -3,6 +3,8 @@
 
 /** Docks stay readable and clickable down to this thickness in px. */
 export const FIT_MIN = 32;
+/** What dock items assume when the bar has no thickness of its own (size 0). */
+export const NATURAL_SIZE = 48;
 const STEP = 4;
 const APART = 8; // px kept free towards a bar on the next edge
 

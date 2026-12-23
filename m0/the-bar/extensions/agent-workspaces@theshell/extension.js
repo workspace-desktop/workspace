@@ -238,8 +238,15 @@ export function enable(ctx) {
         const current = () => ticket === run.ticket;
         const failed = e => {
             if (!current()) return;
-            if (e && !String(e).match(/Suspended|UnknownRun/)) ctx.logError(e, 'Preview');
+            const lasting = String(e).match(/Suspended|UnknownRun/);
+            if (e && !lasting) ctx.logError(e, 'Preview');
             disconnect(run);
+            // A busy Core can miss the time limit once. disconnect() moved the
+            // ticket on, and so does everything that ends or replaces this wait.
+            const waiting = run.ticket;
+            if (!lasting && run.retries-- > 0) {
+                ctx.timeoutAddSeconds(5, () => { if (waiting === run.ticket) subscribe(run); });
+            }
         };
         request('subscribe', run.id, connector() + '\n' + (ctx.barNamespace || ''), socket => {
             if (!current()) { socket.close(); return; }
@@ -273,6 +280,7 @@ export function enable(ctx) {
                                 run.image.set_paintable(Gdk.MemoryTexture.new(run.w, run.h,
                                     Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED, pixels, run.w * 4));
                                 if (replaced) releaseFrames(length + HEADER);
+                                run.retries = 5;
                                 update(run, header[0] ? 'working' : 'idle', appName(header));
                                 if (active === run) describe();
                                 nextFrame();
@@ -296,7 +304,7 @@ export function enable(ctx) {
         const dot = new Gtk.Box({ halign: Gtk.Align.END, valign: Gtk.Align.END, can_target: false });
         box.add_overlay(dot);
         button.set_child(box);
-        const run = { ...row, button, image, dot, ticket: 0, phase: row.state,
+        const run = { ...row, button, image, dot, ticket: 0, retries: 5, phase: row.state,
             start: GLib.get_monotonic_time() - row.age * 1e6 };
         runs.set(row.id, run);
         update(run, row.state === 'live' ? 'starting' : row.state);

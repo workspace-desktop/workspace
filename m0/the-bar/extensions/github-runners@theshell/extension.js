@@ -47,6 +47,7 @@ export function enable(ctx) {
             for (const [title, command] of choices) {
                 panel.append(action(title, () => {
                     prompt = null;
+                    message = '';
                     act(rows, command).catch(e => { message = e.message; }).finally(() => {
                         if (!disposed) render();
                     });

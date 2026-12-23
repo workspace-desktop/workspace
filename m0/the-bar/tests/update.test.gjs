@@ -59,7 +59,8 @@ if (!mode) {
         // --unixsocket instead of a port that listens on every interface.
         const server = launcher.spawnv([broadwayd, '--unixsocket', `${dir}/runtime/http.sock`, display]);
         try {
-            GLib.usleep(400 * 1000);
+            const socket = `${dir}/runtime/broadway${Number(display.slice(1)) + 1}.socket`;
+            for (let n = 0; n < 100 && !GLib.file_test(socket, GLib.FileTest.EXISTS); n++) GLib.usleep(20 * 1000);
             let env = GLib.get_environ();
             for (const [k, v] of [
                 ['GIO_USE_VFS', 'local'], ['GTK_A11Y', 'none'],

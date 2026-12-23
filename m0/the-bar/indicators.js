@@ -12,6 +12,8 @@
 // Shared source (imported cross-component like the-launcher's apps.js), NOT a
 // separate process.
 
+import { NATURAL_SIZE } from './fit.js';
+
 export const INDICATOR_STYLES = ['dots', 'squares', 'dashes', 'segmented', 'solid', 'ciliora', 'metro', 'pill'];
 export const INDICATOR_POSITIONS = ['bottom', 'top', 'left', 'right'];
 
@@ -181,7 +183,7 @@ export function installDockCss({ Gtk, Gdk }) {
 }
 
 /** Icon square side for a dock button, scaling with the bar's thickness. */
-export const dockIconSide = (ctx) => Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 48) - 6);
+export const dockIconSide = (ctx) => Math.max(20, (ctx.barSize || NATURAL_SIZE) - 6);
 
 /**
  * Size a dock button: a square along the bar, and as wide as the bar across it,

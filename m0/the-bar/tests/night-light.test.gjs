@@ -29,7 +29,9 @@ if (!GLib.getenv(CHILD)) {
     for (let i = 0; i < 5 && !server; i++) {
         display = `:${40 + Math.floor(Math.random() * 400)}`;
         const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
-        GLib.usleep(300 * 1000);
+        // The socket's name counts one up from the display's.
+        const socket = `${scratch}/broadway${Number(display.slice(1)) + 1}.socket`;
+        for (let n = 0; n < 50 && !GLib.file_test(socket, GLib.FileTest.EXISTS); n++) GLib.usleep(20 * 1000);
         while (GLib.MainContext.default().iteration(false)) { /* notice an exit */ }
         if (s.get_identifier() !== null) server = s;
         else s.wait(null);
@@ -209,6 +211,15 @@ async function runChild() {
         `expected throttled preview calls in [2, 7], got ${warmCalls.length}`);
     assert(warmCalls[0] === 6000, `leading call should be 6000 K, got ${warmCalls[0]}`);
     assert(warmCalls.at(-1) === 2500, `trailing call should be 2500 K, got ${warmCalls.at(-1)}`);
+
+    // A warmth that could not be saved goes back once the preview ends.
+    const config = `${GLib.get_user_config_dir()}/theshell/config.json`;
+    const [, good] = GLib.file_get_contents(config);
+    GLib.file_set_contents(config, 'not JSON');
+    scale.set_value(5000); // 3500 K
+    for (let n = 0; n < 60 && Math.round(scale.get_value()) !== 4500; n++) await wait(50);
+    assert(Math.round(scale.get_value()) === 4500, `an unsaved warmth goes back to 4000 K, got ${scale.get_value()}`);
+    GLib.file_set_contents(config, good);
 
     // 5. Closing mid-drag flushes the pending warmth save and ends the preview at once.
     scale.set_value(5300); // 3200 K

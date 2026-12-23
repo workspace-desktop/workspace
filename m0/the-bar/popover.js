@@ -46,9 +46,9 @@ export function barPopover(Gtk, options = {}) {
         if (x !== oldX || y !== oldY) pop.set_offset(x, y);
     };
     // Before GTK places it for the first time, and again whenever the bar, the
-    // button or the side changed since the last time.
-    pop.connect('realize', place);
-    pop.connect('show', place);
+    // button or the side changed since the last time. The bar's editor changes
+    // the side while it is open.
+    for (const signal of ['realize', 'show', 'notify::position', 'notify::pointing-to']) pop.connect(signal, place);
     return pop;
 }
 

@@ -31,8 +31,9 @@ export function enable(ctx) {
             ctx.logError(e, 'app-grid: could not spawn the-grid');
         }
     };
-    // Activate `name` on the running grid; `otherwise` runs when none answers
-    // (none runs, it is just exiting, or it is older and lacks the action).
+    // Activate `name` on the running grid; `otherwise` runs when none does it
+    // (none runs, it is just exiting, or it is older and lacks the action). A busy
+    // grid that answers late still does it, and a second toggle would undo that.
     // NO_AUTO_START: nothing on the bus may start a grid for us.
     const gridAction = (name, otherwise) => {
         Gio.DBus.session.call(
@@ -43,7 +44,7 @@ export function enable(ctx) {
                 try {
                     conn.call_finish(res);
                 } catch (e) {
-                    otherwise();
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT)) otherwise();
                 }
             });
     };

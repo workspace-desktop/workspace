@@ -604,6 +604,7 @@ export function enable(ctx) {
         if (search.get_text().trim().toLowerCase() === builtQuery) return;
         expanded.clear();
         rebuild();
+        scroll.get_vadjustment().set_value(0);
     };
     // Clearing the field on open fires search-changed a moment later; the
     // results for an empty query are already there, so catchUp skips it.

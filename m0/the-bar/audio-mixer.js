@@ -322,6 +322,8 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
     const display = Gdk.Display.get_default();
     const theme = display ? Gtk.IconTheme.get_for_display(display) : null;
     let session = null;
+    // Closing the panel must not stop a change that is on its way.
+    const writes = { cancel: null, alive: () => true, onCleanup() {} };
     let sinks = [];
     let sinksByIndex = new Map();
     let shownNote = MIXER_NOTE_EMPTY;
@@ -598,11 +600,16 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
         r[field] = batch;
         let left = argvs.length;
         for (const argv of argvs) {
-            spawnBounded(ctx, current.life, argv, 0, () => {
+            spawnBounded(ctx, writes, argv, 0, () => {
                 if (--left > 0 || rows.get(r.key) !== r) return;
                 r[field] = null;
                 if (batch.next) write(r, field, batch.next);
-                else current.refreshStreams();
+                else {
+                    // A change that failed leaves the listing as it was, and the
+                    // control must still go back.
+                    current.invalidateStreams();
+                    current.refreshStreams();
+                }
             });
         }
     }
@@ -610,6 +617,7 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
     function setActive(active) {
         if (Boolean(session) === active) return;
         if (!active) {
+            flushVolumes();
             session.dispose();
             session = null;
             sinks = [];

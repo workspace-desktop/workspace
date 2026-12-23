@@ -38,7 +38,7 @@ import { startWatchdog } from './faults.js';
 import { loadConfig, resolveConfigPath, ensureUserConfig, writeBarEdit, deleteBar, resolveBar } from './config.js';
 import { applyLayerShell, updateLayerShell, namespaceFor } from './surface.js';
 import { barPlacements } from './items.js';
-import { fitSize, roomFor } from './fit.js';
+import { NATURAL_SIZE, fitSize, roomFor } from './fit.js';
 import { attachEditor } from './editor.js';
 import { attachInbar } from './inbar.js';
 
@@ -552,8 +552,8 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             return lengths.reduce((sum, v) => sum + v, 16); // and the bar's own padding
         };
         const fitItems = () => {
-            const full = _lastSize;
-            if (!(full > 0) || barCfg.mode === 'free') return;
+            const full = _lastSize || NATURAL_SIZE;
+            if (barCfg.mode === 'free') return;
             const surface = win.get_surface();
             const geo = surface ? win.get_display().get_monitor_at_surface(surface)?.get_geometry() : null;
             if (!geo) return;
@@ -564,9 +564,9 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             const seen = () => `${itemsLength()}/${room}/${full}/${liveSize}`;
             if (seen() === fitted) return;
             fitSize({
-                full, size: liveSize, room, length: itemsLength,
+                full, size: liveSize || full, room, length: itemsLength,
                 apply: (size) => {
-                    liveSize = size;
+                    liveSize = size === full ? _lastSize : size;
                     host.notifyBarChanged();
                 },
             });
@@ -1043,7 +1043,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             /// Which container this bar was built with (syncBars rebuilds on change).
             fillLayout: isFill,
             outputCfg: barCfg.output || 'primary',
-            geometry: () => ({ edge: liveEdge, size: barCfg.size, margin: liveMargin, reveal: barCfg.reveal, mode: barCfg.mode }),
+            geometry: () => ({ edge: liveEdge, size: _lastSize || NATURAL_SIZE, margin: liveMargin, reveal: barCfg.reveal, mode: barCfg.mode }),
             /// The screen this instance is on and, for an orphan, the screen it is FOR.
             connector: home.connector,
             orphanOf: home.orphanOf,

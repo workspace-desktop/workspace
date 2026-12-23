@@ -42,6 +42,7 @@ try {
     let watched = '';
     let stops = 0;
     let previews = 0;
+    let subscribed = 0;
     let peer = null;
     let lock = { enabled: true, locked: false, user: false, game: null, runs: 1 };
     const address = Gio.UnixSocketAddress.new(tmp + '/feed');
@@ -63,6 +64,10 @@ try {
                 return;
             }
             const list = new Gio.UnixFDList();
+            if (action === 'subscribe' && !subscribed++) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.TimedOut', 'Busy');
+                return;
+            }
             if (action === 'subscribe') {
                 const end = socket();
                 end.connect(address, null);
@@ -89,7 +94,7 @@ try {
     const root = enable({
         Gtk, Gdk, Gio, GLib, core: win, barSize: 32, barEdge: 'top',
         connect: (o, sig, cb) => o.connect(sig, cb), logError,
-        timeoutAddSeconds: (s, cb) => GLib.timeout_add_seconds(0, s, cb),
+        timeoutAddSeconds: (s, cb) => GLib.timeout_add(0, s * 50, cb),
         timeoutRemove: id => GLib.source_remove(id),
         onCleanup: cb => { cleanup = cb; }, onBarChanged() {},
     });
@@ -119,7 +124,7 @@ try {
     reads = 2;
     const image = button.get_child().get_first_child().get_next_sibling();
     await until(() => image.get_paintable());
-    check(image.get_paintable()?.get_width() === 480, 'Live preview reached the picture');
+    check(image.get_paintable()?.get_width() === 480 && subscribed === 2, 'Live preview reached the picture on the second try');
     button.emit('clicked');
     await until(() => watched);
     check(watched === 'a' && reads === 2, 'Click watches the selected run without polling');

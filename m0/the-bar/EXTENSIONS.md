@@ -160,7 +160,8 @@ Anything you make outside `ctx` (e.g. a file watcher) is yours to release. Do it
 The host watches both roots. Adding a dir loads it; editing `extension.js` /
 `metadata.json` reloads it (the new module is imported and validated **before** the old
 one is torn down, so a syntax error mid-edit keeps the last-good version running);
-removing the dir unloads it. File events are debounced, and a reload tears down all of
+removing the dir unloads it. The built-in extensions reload this way only in a
+checkout. In an installed shell they change when the bar starts again. File events are debounced, and a reload tears down all of
 your tracked resources, so e.g. the clock never ends up with two timers.
 
 ## Distributing your extension

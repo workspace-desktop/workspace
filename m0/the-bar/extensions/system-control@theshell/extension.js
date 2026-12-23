@@ -3647,6 +3647,7 @@ export function buildNightLight(ctx, life, pill, place) {
             dragging = false;
             cancelPreviewThrottle();
             call('PreviewNightLight', new GLib.Variant('(u)', [0]));
+            syncDetail(); // back to the saved warmth if the save failed
             return GLib.SOURCE_REMOVE;
         });
     };
@@ -4528,12 +4529,17 @@ export function enable(ctx) {
                 if (!hasAudio) micIcon.set_visible(false);
                 if (!hasVideo) camIcon.set_visible(false);
                 if (!hasAudio && !hasVideo) return finish(true);
-                spawnBounded(ctx, life, ['env', 'LC_ALL=C', 'pw-dump', '-R'], PRIVACY_MAX_DUMP_BYTES,
+                spawnBounded(ctx, life, ['env', 'LC_ALL=C', 'pw-dump'], PRIVACY_MAX_DUMP_BYTES,
                     (dumped, dump) => {
                         const privacy = dumped ? capturePrivacy(dump, isPortalPid) : null;
                         if (!privacy) {
-                            // Keep the last confirmed mic state while a read fails.
-                            if (hasVideo && indicators.camera) camIcon.set_visible(true);
+                            // A capture stream is open and nobody can say what it
+                            // records: show the icon until a read works again.
+                            if (hasVideo) camIcon.set_visible(true);
+                            if (hasAudio && !micIcon.get_visible()) {
+                                micIcon.set_visible(true);
+                                micIcon.set_tooltip_text('Microphone may be in use');
+                            }
                             finish(false);
                             return;
                         }
