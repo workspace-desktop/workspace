@@ -209,9 +209,9 @@ pipeline_for() {
     local caps="audio/x-raw,format=$fmt,rate=48000,channels=2"
     local raw="audioconvert ! audioresample ! $caps"
     local src="pulsesrc client-name=theshell-recorder provide-clock=false"
-    # No frame comes while the screen stands still, and mp4mux then takes no sound
-    # either. The sound has to wait here: 32 MB is about 25 minutes of it. With a time
-    # limit the sound server would drop what somebody says over a still picture.
+    # On a still screen a frame comes only every five seconds, and mp4mux takes no
+    # sound between them. The sound has to wait here. With a time limit the sound
+    # server would drop what somebody says over a still picture.
     local out="queue name=audio-out max-size-buffers=0 max-size-bytes=33554432 max-size-time=0 ! mux."
     local aqueue="queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000"
     local sound

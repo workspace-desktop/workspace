@@ -21,6 +21,8 @@
 //! - A writer thread sends each frame down the pipe in GStreamer's data protocol
 //!   (GDP), which carries a timestamp per frame. So the video plays back at the
 //!   speed it was recorded even though frames come only when something changed.
+//!   On a still screen it repeats the last one every [`STILL`], because the muxer
+//!   takes no sound while it waits for a picture.
 //! - The compositor never waits for the encoder: when the pool is empty (the encoder
 //!   is behind), the frame is dropped and counted.
 //! - With the recorder, the Core starts the stop control (`the-shot/run-indicator.sh`,
@@ -37,7 +39,7 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -320,8 +322,20 @@ enum Msg {
     Frame { pts: u64, data: Vec<u8> },
 }
 
+/// How long the video goes without a frame while nothing changes on the screen.
+const STILL: Duration = Duration::from_secs(5);
+
+/// The times the writer thread needs.
+struct Pace {
+    started: Instant,
+    frame_ns: u64,
+    /// [`STILL`], shorter in tests.
+    still: Duration,
+}
+
 /// Write `msgs` to `out` until the channel closes or a write fails (the recorder
 /// went away), then the last frame again at `stop`, the stop time, unless that is 0.
+/// While no frame comes, the last one goes out again every `pace.still`.
 /// Frame buffers go back to `free` once written. Sets `failed` on a write error.
 fn write_stream(
     mut out: impl Write,
@@ -329,21 +343,36 @@ fn write_stream(
     free: SyncSender<Vec<u8>>,
     failed: Arc<AtomicBool>,
     stop: Arc<AtomicU64>,
-    frame_ns: u64,
+    pace: Pace,
 ) {
     let mut last: Option<Vec<u8>> = None;
-    let frame = |out: &mut dyn Write, pts, data: &[u8]| {
-        out.write_all(&gdp_header(GDP_BUFFER, data.len() as u32, pts, frame_ns))
-            .and_then(|()| out.write_all(data))
+    let mut newest: Option<u64> = None;
+    let mut frame = |out: &mut dyn Write, pts: u64, data: &[u8]| {
+        // A frame may have been taken just before the last one was repeated. Time
+        // never goes back in the video.
+        let pts = newest.map_or(pts, |n| pts.max(n + 1_000_000));
+        newest = Some(pts);
+        out.write_all(&gdp_header(
+            GDP_BUFFER,
+            data.len() as u32,
+            pts,
+            pace.frame_ns,
+        ))
+        .and_then(|()| out.write_all(data))
     };
     let fail = |e: std::io::Error| {
         tracing::warn!(error = %e, "recording: the recorder stopped reading");
         failed.store(true, Ordering::SeqCst);
     };
-    while let Ok(msg) = msgs.recv() {
-        let result = match msg {
-            Msg::Start { w, h, fps } => out.write_all(&gdp_preamble(w, h, fps)),
-            Msg::Frame { pts, data } => {
+    loop {
+        let result = match msgs.recv_timeout(pace.still) {
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => match &last {
+                Some(data) => frame(&mut out, pace.started.elapsed().as_nanos() as u64, data),
+                None => continue,
+            },
+            Ok(Msg::Start { w, h, fps }) => out.write_all(&gdp_preamble(w, h, fps)),
+            Ok(Msg::Frame { pts, data }) => {
                 let r = frame(&mut out, pts, &data);
                 // Keep this one for the stop; the one before goes back to the pool.
                 if let Some(old) = last.replace(data) {
@@ -561,12 +590,16 @@ impl TheCore {
         let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(POOL);
         let failed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicU64::new(0));
-        let frame_ns = interval.as_nanos() as u64;
+        let pace = Pace {
+            started,
+            frame_ns: interval.as_nanos() as u64,
+            still: STILL,
+        };
         let spawned = {
             let (failed, stop) = (failed.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("the-core-recording".into())
-                .spawn(move || write_stream(writer, rx, free_tx, failed, stop, frame_ns))
+                .spawn(move || write_stream(writer, rx, free_tx, failed, stop, pace))
                 .map_err(|e| format!("no writer thread: {e}"))
         };
         let timer = spawned.and_then(|_| {
@@ -965,6 +998,48 @@ mod tests {
         out
     }
 
+    /// A stop time later than the frames in a test.
+    const STOP: u64 = 900_000_000;
+
+    fn pace(still_secs: u64) -> Pace {
+        Pace {
+            started: Instant::now(),
+            frame_ns: 16,
+            still: Duration::from_secs(still_secs),
+        }
+    }
+
+    #[test]
+    fn a_still_screen_repeats_its_picture_and_time_never_goes_back() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (free_tx, _free) = std::sync::mpsc::sync_channel(POOL);
+        let mut out = Vec::new();
+        let pace = Pace {
+            still: Duration::from_millis(20),
+            ..pace(0)
+        };
+        std::thread::scope(|s| {
+            let out = &mut out;
+            s.spawn(move || {
+                write_stream(out, rx, free_tx, Arc::default(), Arc::default(), pace);
+            });
+            let frame = |pts, n: u8| {
+                let data = vec![n; 16];
+                tx.send(Msg::Frame { pts, data }).unwrap();
+            };
+            frame(1, 1);
+            std::thread::sleep(Duration::from_millis(200));
+            frame(2, 2); // taken before the last repeat, and late
+            drop(tx);
+        });
+        let p = packets(&out);
+        assert!(p.len() > 3, "{} frames", p.len());
+        assert!(p.windows(2).all(|w| w[0].1 < w[1].1), "time goes back");
+        let (old, new) = p.split_at(p.len() - 1);
+        assert!(old.iter().all(|f| f.2 == vec![1; 16]));
+        assert_eq!(new[0].2, vec![2; 16]);
+    }
+
     #[test]
     fn the_stream_starts_like_gdppay_and_repeats_the_last_frame_at_the_stop() {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
@@ -982,14 +1057,14 @@ mod tests {
         })
         .unwrap();
         tx.send(Msg::Frame {
-            pts: 50,
+            pts: 50_000_000,
             data: vec![2; 16],
         })
         .unwrap();
         drop(tx);
         let mut out = Vec::new();
-        let stop = Arc::new(AtomicU64::new(900));
-        write_stream(&mut out, rx, free_tx, failed.clone(), stop, 16);
+        let stop = Arc::new(AtomicU64::new(STOP));
+        write_stream(&mut out, rx, free_tx, failed.clone(), stop, pace(60));
         assert!(!failed.load(Ordering::SeqCst));
         let p = packets(&out);
         let types: Vec<u16> = p.iter().map(|(t, ..)| *t).collect();
@@ -1011,9 +1086,9 @@ mod tests {
         );
         assert!(caps.ends_with('\0'), "payloads are C strings");
         assert_eq!(p[3].1, 0);
-        assert_eq!(p[4].1, 50);
+        assert_eq!(p[4].1, 50_000_000);
         // The stop repeats the last frame at the stop time.
-        assert_eq!((p[5].1, p[5].2.clone()), (900, vec![2; 16]));
+        assert_eq!((p[5].1, p[5].2.clone()), (STOP, vec![2; 16]));
         // The first frame went back to the pool once the second replaced it.
         assert_eq!(free_rx.try_recv().unwrap(), vec![1; 16]);
     }
@@ -1103,7 +1178,14 @@ mod tests {
         })
         .unwrap();
         drop(tx);
-        write_stream(Closed, rx, free_tx, failed.clone(), Arc::default(), 16);
+        write_stream(
+            Closed,
+            rx,
+            free_tx,
+            failed.clone(),
+            Arc::default(),
+            pace(60),
+        );
         assert!(failed.load(Ordering::SeqCst));
     }
 }
