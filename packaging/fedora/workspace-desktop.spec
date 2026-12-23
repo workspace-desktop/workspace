@@ -70,6 +70,9 @@ done
 %install
 %if %{without prebuilt}
 export CARGO_TARGET_DIR=$PWD/target
+%else
+# The programs of the archive, not those of a target folder in the environment.
+unset CARGO_TARGET_DIR
 %endif
 %if 0%{?suse_version}
 packaging/stage.sh %{buildroot} --pam suse

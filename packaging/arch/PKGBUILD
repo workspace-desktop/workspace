@@ -44,5 +44,6 @@ sha256sums=(0000000000000000000000000000000000000000000000000000000000000000)
 
 package() {
     cd "workspace-v$pkgver"
-    packaging/stage.sh "$pkgdir" --pam arch
+    # The programs of the archive, not those of a target folder in the environment.
+    env -u CARGO_TARGET_DIR packaging/stage.sh "$pkgdir" --pam arch
 }

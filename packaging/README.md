@@ -31,6 +31,12 @@ the package instead, remove the home install as described in
 `~/.config/systemd/user/workspace-*.service.d` away too. They also apply to the units
 of the package and would send it to the removed files.
 
+Both put the resolver, two polkit policies and the portal files in the same places under
+`/usr`. pacman refuses to install over them and names the files. `pacman -U --overwrite`
+with these names gives them to the package. RPM and dpkg take them over without a
+question. Removing the package takes them from the home install too, so run
+`install-systemd-session.sh` again afterwards.
+
 ## Removal
 
 `resolver-off.sh` runs before a package is removed. It takes the DNS resolver of

@@ -4,6 +4,7 @@
 #
 #   packaging/debian/build-deb.sh VERSION OUT_DIR [--bin DIR]...
 set -euo pipefail
+umask 022
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION="${1:?version}"; OUT="$(mkdir -p "${2:?output folder}" && cd "$2" && pwd)"; shift 2
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT

@@ -54,7 +54,8 @@ for part in the-bar the-wallpaper the-widgets the-notifications the-launcher the
             the-grid the-shot the-prompt the-portal the-theme the-setup the-intro the-tour \
             the-placeholder the-search the-agent config tools; do
     mkdir -p "$DEST$LIB"
-    tar -C "$M0" --exclude='*/tests' --exclude='*/target' --exclude='tools/*/docs' -cf - "$part" \
+    tar -C "$M0" --exclude='*/tests' --exclude='*/target' --exclude='tools/*/docs' \
+        --exclude='the-settings/docs' --exclude='the-theme/tools' -cf - "$part" \
         | tar -C "$DEST$LIB" --no-same-owner -xf -
 done
 for script in cursor-env.sh snapshot.sh run-gjs.sh crash-marker.sh recover-components.sh x11-bridge.sh; do
