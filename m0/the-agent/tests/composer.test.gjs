@@ -171,6 +171,11 @@ async function run() {
     check(draft.backPage() && draft.entry.text === 'Draft' && !draft.backPage(), 'Escape restores draft');
     click('Add to calendar');
     check(calendar && draft.entry.text === 'Draft', 'calendar leaves draft intact');
+    calendar = false;
+    draft.reset();
+    choose('Workspace dev');
+    click('Add to calendar');
+    check(calendar && !calls.some(c => c[1] === 'Add to calendar'), 'a chosen thread cannot fill in the event');
     draft.reset();
     draft.transcribe('Send this to my Workspace dev thread, change the text');
     check(draft.entry.text === 'Change the text' && find('Send'), 'review transcript');

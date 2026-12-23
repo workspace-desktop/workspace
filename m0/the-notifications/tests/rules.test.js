@@ -162,6 +162,17 @@ check('cached theme sound re-resolves when the file disappears',
     JSON.stringify(pwPlayer.commandFor({ name: 'message-new-instant' })) ===
     JSON.stringify(['/usr/bin/pw-play', '--media-role=Notification', '--', msgOgg]));
 
+// Any app can send any name: a search is short, and there is one a second at most.
+check('a long name is not searched word by word',
+    resolveThemeSound('bell' + '-a'.repeat(50), { soundDirs: [soundRoot] }) === undefined);
+let searches = 0;
+const flooded = new SoundPlayer({
+    soundDirs: [soundRoot], soundTheme: () => { searches++; return 'freedesktop'; },
+    programs: { pipewire: '/usr/bin/true', paplay: null, canberra: null },
+});
+for (let i = 0; i < 20; i++) flooded.play({ name: `nothing-${i}` });
+check('names without a sound wait for the cooldown too', searches === 1);
+
 // Cache stays bounded at MAX_THEME_CACHE entries.
 for (let i = 0; i < MAX_THEME_CACHE + 20; i++)
     pwPlayer.commandFor({ name: `event-${i}` });

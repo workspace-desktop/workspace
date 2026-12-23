@@ -19,21 +19,16 @@ const waiting = item => !!(item.waitingForInput || item.pendingQuestionRequestId
 
 class Unreachable extends Error {}
 
-// The AppImage wrapper owns a separate mount. TERM lets its exit trap unmount it.
+// Core can kill this program at any moment, so the command never depends on it for
+// its end. `timeout` stops it when its time is up, when we ask with TERM, and when
+// this program is gone. The AppImage wrapper owns a separate mount: TERM lets its
+// exit trap unmount it, and KILL follows after 2.5 seconds.
+const supervised = ms => ['/usr/bin/setsid', '/usr/bin/setpriv', '--pdeathsig', 'TERM',
+    '/usr/bin/timeout', '--kill-after=2.5', String(ms / 1000 + 1)];
 function terminate(child) {
     if (!child.get_identifier()) return Promise.resolve();
     child.send_signal(15);
-    return new Promise(resolve => {
-        let grace = GLib.timeout_add(0, 2500, () => {
-            grace = 0;
-            if (child.get_identifier()) child.force_exit();
-            return GLib.SOURCE_REMOVE;
-        });
-        child.wait_async(null, () => {
-            if (grace) GLib.source_remove(grace);
-            resolve();
-        });
-    });
+    return new Promise(resolve => child.wait_async(null, () => resolve()));
 }
 
 async function run(args, parent, input, timeout = 8000, dispatched) {
@@ -46,7 +41,7 @@ async function run(args, parent, input, timeout = 8000, dispatched) {
         launcher.unsetenv(key);
     launcher.set_cwd(home);
     let child, stopping;
-    try { child = launcher.spawnv(['/usr/bin/setsid', path, 'thread', ...args]); }
+    try { child = launcher.spawnv([...supervised(timeout), path, 'thread', ...args]); }
     catch { throw new Unreachable(); }
     const cancel = new Gio.Cancellable();
     const handler = parent.connect(() => {

@@ -173,8 +173,10 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
     function choose(t, message = null) {
         menu.popdown();
         clearCorrection();
-        if (t.kind === 'preset' && t.text === choices[4] && !t.destination &&
-            (((!target || guessed) && !dir.saved) || needsApp((target || dir.saved)?.agent))) {
+        // Only an assistant that answers here can fill in the event. A thread or a bot
+        // would get a question whose answer never comes back.
+        const to = (target || dir.saved)?.agent;
+        if (t.kind === 'preset' && t.text === choices[4] && !t.destination && (!to || needsApp(to))) {
             back();
             event();
             return;

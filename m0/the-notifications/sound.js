@@ -10,6 +10,8 @@ const DEFAULT_THEME = 'freedesktop';
 const SOUND_EXTENSIONS = ['.oga', '.ogg', '.wav'];
 const SOUND_SUBDIRS = ['stereo', ''];
 const COOLDOWN_US = 1_000_000;
+// Names of the freedesktop list have up to five words. Any app can send a name.
+const MAX_CANDIDATES = 8;
 const PLAY_LIMIT_MS = 3500;
 export const MAX_THEME_CACHE = 64;
 
@@ -33,7 +35,7 @@ function validThemeName(theme) {
 function soundCandidates(name) {
     const candidates = [name];
     let current = name;
-    for (let i = current.lastIndexOf('-'); i > 0; i = current.lastIndexOf('-')) {
+    for (let i = current.lastIndexOf('-'); i > 0 && candidates.length < MAX_CANDIDATES; i = current.lastIndexOf('-')) {
         current = current.slice(0, i);
         candidates.push(current);
     }
@@ -171,6 +173,8 @@ export class SoundPlayer {
     play(request) {
         const now = GLib.get_monotonic_time();
         if (!this.available || this.#process || now - this.#last < COOLDOWN_US) return;
+        // A name without a sound counts too, because the search reads the disk.
+        this.#last = now;
         const argv = this.commandFor(request);
         if (!argv) return;
 
@@ -186,7 +190,6 @@ export class SoundPlayer {
         } catch (e) {
             return;
         }
-        this.#last = now;
         this.#process = process;
         this.#timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PLAY_LIMIT_MS, () => {
             this.#timeout = 0;

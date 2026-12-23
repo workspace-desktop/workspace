@@ -152,7 +152,25 @@ while true; do sleep .02; done`);
     for (let n = 0; n < 200 && !read(home + '/started'); n++) await sleep(5);
     stop.cancel();
     await readPending;
-    check(read(home + '/term') === 'term\n', 'wrapper had time to clean up');
+    check(read(home + '/term')?.startsWith('term\n'), 'wrapper had time to clean up');
+    // A command that ignores TERM ends too, even when Core kills the program that asked.
+    fake(`trap 'echo term > "$HOME/term"' TERM
+rm "$HOME/term"
+echo $$ > "$HOME/pid"
+while true; do sleep .02; done`);
+    const asks = home + '/asks.js';
+    write(asks, `import Gio from 'gi://Gio';
+import { listThreads } from '${GLib.path_get_dirname(import.meta.url)}/../t3.js';
+await listThreads('${path}', new Gio.Cancellable(), 60000);`);
+    const program = Gio.Subprocess.new(['gjs', '-m', asks], 0);
+    for (let n = 0; n < 400 && !read(home + '/pid'); n++) await sleep(20);
+    const pid = read(home + '/pid')?.trim();
+    check(pid && !read(home + '/term'), 'the command runs');
+    program.force_exit();
+    for (let n = 0; n < 100 && !read(home + '/term'); n++) await sleep(20);
+    check(read(home + '/term'), 'the command hears that nobody waits for it');
+    for (let n = 0; n < 250 && GLib.file_test('/proc/' + pid, GLib.FileTest.EXISTS); n++) await sleep(20);
+    check(!GLib.file_test('/proc/' + pid, GLib.FileTest.EXISTS), 'and ends');
     await connection.stop();
     print('T3 connection tests passed.');
 }
