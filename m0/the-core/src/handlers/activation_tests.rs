@@ -12,6 +12,8 @@ use smithay::reexports::wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_v1::XdgActivationV1,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::client::{
+    xdg_popup::XdgPopup,
+    xdg_positioner::XdgPositioner,
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::XdgToplevel,
     xdg_wm_base::XdgWmBase,
@@ -34,6 +36,7 @@ struct App {
     shm: Option<wl_shm::WlShm>,
     activation: Option<XdgActivationV1>,
     token: Option<String>,
+    latest: Option<XdgSurface>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -96,6 +99,8 @@ noop!(
     WlBuffer,
     XdgWmBase,
     XdgToplevel,
+    XdgPositioner,
+    XdgPopup,
     XdgActivationV1
 );
 
@@ -178,6 +183,7 @@ impl Desk {
             .unwrap()
             .get_xdg_surface(&surface, &q, ());
         xdg.get_toplevel(&q, ());
+        p.app.latest = Some(xdg);
         surface.commit();
         self.pump(p);
         let mut pixels = std::fs::File::from(memfd_create(c"px", MemfdFlags::CLOEXEC).unwrap());
@@ -189,6 +195,34 @@ impl Desk {
         surface.commit();
         self.pump(p);
         (surface, self.front().expect("a new window gets the focus"))
+    }
+
+    /// Opens a menu in the latest window of `p`. It gets the keyboard.
+    fn menu(&mut self, p: &mut Peer) {
+        let q = p.queue.handle();
+        let shell = p.app.shell.as_ref().unwrap();
+        let place = shell.create_positioner(&q, ());
+        place.set_size(120, 80);
+        place.set_anchor_rect(0, 0, 40, 24);
+        let surface = p.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        shell
+            .get_xdg_surface(&surface, &q, ())
+            .get_popup(p.app.latest.as_ref(), &place, &q, ());
+        surface.commit();
+        self.pump(p);
+        let window = self.data.state.focused_window().unwrap();
+        let window = window.toplevel().unwrap().wl_surface().clone();
+        let (menu, _) = smithay::desktop::PopupManager::popups_for_surface(&window)
+            .next()
+            .unwrap();
+        let keyboard = self.data.state.seat.get_keyboard().unwrap();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        keyboard.set_focus(
+            &mut self.data.state,
+            Some(menu.wl_surface().clone()),
+            serial,
+        );
+        assert_eq!(self.front(), None);
     }
 
     /// The id of the window that has the keyboard.
@@ -374,4 +408,52 @@ fn another_app_answers_a_click() {
     let token = desk.token(&mut editor);
     desk.activate(&mut editor, token, &log);
     assert_eq!(desk.front(), Some(tool_id));
+
+    // Also while a menu of that game is open.
+    desk.click(tool_id);
+    desk.menu(&mut game);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert_ne!(desk.front(), Some(log_id));
+}
+
+#[test]
+fn a_window_waits_until_the_launcher_or_the_overview_has_closed() {
+    let mut desk = Desk::new();
+    let mut editor = desk.app();
+    let (log, log_id) = desk.window(&mut editor);
+    let mut launcher = desk.app();
+    let (_launcher, launcher_id) = desk.window(&mut launcher);
+
+    // Enter in the launcher started an app that already runs.
+    desk.click(launcher_id);
+    let window = desk.data.state.focused_window().unwrap();
+    let layer = window.toplevel().unwrap().wl_surface().clone();
+    desk.data.state.focused_layer = Some(layer.clone());
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert_eq!(desk.front(), Some(launcher_id));
+    desk.data.state.refresh_layer_keyboard_focus();
+    desk.pump(&mut editor);
+    assert_eq!(desk.front(), Some(log_id));
+
+    // One that asked long before the launcher closes stays where it is.
+    desk.click(launcher_id);
+    desk.data.state.focused_layer = Some(layer);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    let waiting = desk.data.state.pending_forward.as_mut().unwrap();
+    waiting.1 -= Duration::from_secs(4);
+    desk.data.state.refresh_layer_keyboard_focus();
+    desk.pump(&mut editor);
+    assert_ne!(desk.front(), Some(log_id));
+
+    desk.click(launcher_id);
+    desk.data.state.set_overview(true, true);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert!(desk.data.state.overview_showing());
+    desk.data.state.set_overview(false, true);
+    desk.pump(&mut editor);
+    assert_eq!(desk.front(), Some(log_id));
 }

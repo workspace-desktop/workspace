@@ -2029,6 +2029,7 @@ impl TheCore {
                 if let Some(win) = self.pending_map_focus.take() {
                     self.focus_new_window(&win);
                 }
+                self.bring_waiting_forward();
             }
             // Window hover focus is suppressed while the overview owns the scene
             // (pointer_surface_under); re-evaluate the pointer either way so a

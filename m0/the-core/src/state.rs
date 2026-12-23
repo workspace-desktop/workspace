@@ -505,6 +505,9 @@ pub struct TheCore {
     /// keyboard). `set_overview(false)` drains it; an explicit window pick
     /// (`focus_window_by_id`) clears it — the user's choice wins.
     pub pending_map_focus: Option<Window>,
+    /// The id of a window an app asked to bring forward while the overview or the
+    /// launcher was open, and when. See [`TheCore::bring_forward`].
+    pub pending_forward: Option<(u32, std::time::Instant)>,
 
     /// A modal role requested for a namespace whose layer surface hasn't mapped yet.
     /// The control-channel `MODAL` message and the client's Wayland surface commit race
@@ -1136,6 +1139,7 @@ impl TheCore {
             dbus_cmd_tx,
             modal: None,
             pending_map_focus: None,
+            pending_forward: None,
             pending_modal: None,
             pending_confirm: None,
             modal_ns: None,

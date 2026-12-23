@@ -327,6 +327,7 @@ impl CompositorHandler for TheCore {
                 // closes (set_overview drains this) or when the layer goes
                 // away (refresh_layer_keyboard_focus drains it).
                 self.pending_map_focus = Some(win);
+                self.pending_forward = None;
             } else {
                 // Focus OUTSIDE the commit dispatch: set_focus fans out enter/
                 // leave + configures to arbitrary clients, and doing that from
@@ -1373,7 +1374,7 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for TheCore {
             if let Some(id) = self.window_asked_for(&token_data, &surface) {
                 // Outside this dispatch: it may switch the workspace.
                 self.loop_handle
-                    .insert_idle(move |data| data.state.focus_window_by_id(id));
+                    .insert_idle(move |data| data.state.bring_forward(id));
             }
             return;
         }
@@ -1406,7 +1407,7 @@ impl TheCore {
         surface: &WlSurface,
     ) -> Option<u32> {
         let now = std::time::Instant::now();
-        if self.locked() || self.overview_showing() {
+        if self.locked() {
             return None;
         }
         // A window that is being dragged stays in the user's hand.
@@ -1416,7 +1417,11 @@ impl TheCore {
         }
         let id = crate::layout::surface_state(surface)?.id as u32;
         let (window, _) = self.window_by_id(id)?;
-        let front = self.focused_window();
+        // An open menu counts as its window.
+        let front = self
+            .focused_window_id()
+            .and_then(|id| self.window_by_id(id as u32))
+            .map(|(front, _)| front);
         if front.as_ref() == Some(&window) {
             return None;
         }
@@ -2802,6 +2807,7 @@ impl TheCore {
                 // destroy); if the user moved focus to another surface, leave it.
                 let current = keyboard.current_focus();
                 if current.is_none() || current == prev {
+                    self.bring_waiting_forward();
                     // A window that mapped WHILE the layer held focus is the
                     // NEWER intent (launcher → app started → launcher closed):
                     // it wins over restoring the pre-layer window — but only if
@@ -2846,6 +2852,7 @@ impl TheCore {
                 } else {
                     self.focus_before_layer = None;
                     self.pending_map_focus = None; // the user moved on — respect it
+                    self.pending_forward = None;
                 }
             }
         }
