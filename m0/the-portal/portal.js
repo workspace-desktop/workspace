@@ -269,9 +269,9 @@ let appStylesIo = null;
 let appStylesLast = '';
 let themeWatch = null;
 async function syncStyles() {
-    const on = appStyles.gtk || appStyles.qt;
-    if (!on && !GLib.file_test(APP_STYLES_RECORD, GLib.FileTest.EXISTS)) return;
+    if (!appStyles.gtk && !appStyles.qt && !GLib.file_test(APP_STYLES_RECORD, GLib.FileTest.EXISTS)) return;
     appStylesIo ??= await import('../the-theme/app-styles-io.js');
+    const on = appStyles.gtk || appStyles.qt; // after the wait: the switches may have changed
     if (on && !themeWatch) themeWatch = watchPaths(() => [THEME_CSS], runStyles);
     else if (!on) {
         themeWatch?.cancel();

@@ -189,14 +189,18 @@ check_audio() {
     if [ -z "$MIC_WHY" ] && [ -n "$DESKTOP_WHY" ]; then MIC_WHY="$DESKTOP_WHY"; fi
 }
 
+# The file $1 as a value in a pipeline description.
+location() {
+    local file="${1//\\/\\\\}"
+    printf 'location="%s"' "${file//\"/\\\"}"
+}
+
 # The pipeline description for recording with sound ($AUDIO: desktop or
 # desktop+mic), with $ENC, $MUX, $AENC, $AENC_FMT and the file $1, for
 # rec-pipeline.js. The names are what that script looks for. Every sound source is
 # converted to 48 kHz stereo in the encoder's native sample format; audiomixer adds
 # the microphone to the desktop, starting at the first sound that arrives.
 pipeline_for() {
-    local file="${1//\\/\\\\}"
-    file="${file//\"/\\\"}"
     # The muxer waits for both streams. The queue after the video encoder holds up to
     # 1.5 seconds or 8 MB of encoded data, so sound that comes a little later does not
     # stall the frame reads, without unbounded growth.
@@ -228,7 +232,7 @@ pipeline_for() {
             ;;
         *) return 1 ;;
     esac
-    echo "$video $sound $MUX name=mux ! filesink location=\"$file\""
+    echo "$video $sound $MUX name=mux ! filesink $(location "$1")"
 }
 
 notify() { # summary body icon
@@ -380,7 +384,7 @@ if [ "$AUDIO" = none ]; then
     # shellcheck disable=SC2086 # ENC is a pipeline description, split on purpose
     gst-launch-1.0 -q -f fdsrc fd=0 blocksize=1048576 ! gdpdepay \
         ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
-        ! $ENC ! $MUX ! filesink location="$part"
+        ! $ENC ! $MUX ! filesink "$(location "$part")"
     rc=$?
 fi
 if [ "$rc" -eq 0 ] && [ -s "$part" ] && mv -f "$part" "$out"; then

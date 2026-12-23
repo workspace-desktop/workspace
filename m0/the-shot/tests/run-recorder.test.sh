@@ -39,7 +39,7 @@ esac
 echo "GLIBC_TUNABLES=${GLIBC_TUNABLES-unset}" >"$LOG"
 echo "$*" >>"$LOG"
 cat >/dev/null
-for a in "$@"; do case "$a" in location=*) echo video >"${a#location=}" ;; esac; done
+for a in "$@"; do case "$a" in location=*) eval "echo video >${a#location=}" ;; esac; done
 exit 0
 FAKE
 chmod +x "$TMP/bin/gst-inspect-1.0" "$TMP/bin/gst-launch-1.0"
@@ -200,6 +200,8 @@ case "$got" in *"! opusenc bitrate=128000 !"*"mp4mux name=mux"*) ;; *) fail "MP4
 mkdir -p "$TMP/my \"home\""
 got="$(run HOME="$TMP/my \"home\"" THESHELL_RECORDER_ENCODER=x264enc -- --audio desktop --start-ns 5)"
 case "$got" in *"location=\"$TMP/my \\\"home\\\"/Videos/Screencasts/"*) ;; *) fail "the location is not quoted: $got" ;; esac
+got="$(run HOME="$TMP/my \"home\"" THESHELL_RECORDER_ENCODER=x264enc -- --start-ns 5)"
+case "$got" in *"location=\"$TMP/my \\\"home\\\"/Videos/Screencasts/"*) ;; *) fail "the location without sound is not quoted: $got" ;; esac
 
 # The element-list cache calls gst-inspect-1.0 once across all audio checks and
 # still reports missing elements.
