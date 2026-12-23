@@ -76,13 +76,15 @@ if (!mode) {
             let code = 0;
             try { GLib.spawn_check_wait_status(status); } catch (e) { code = e.code; }
             const faults = `${dir}/state/theshell/bar/faults.json`;
-            const ok = code === wanted && text(out).endsWith('done')
+            const crumb = `${dir}/runtime/theshell/bar-current-ext`;
+            const blamed = GLib.file_test(crumb, GLib.FileTest.EXISTS) ? text(GLib.file_get_contents(crumb)[1]) : '';
+            const ok = code === wanted && text(out).endsWith('done') && blamed === ''
                 && !(GLib.file_test(faults, GLib.FileTest.EXISTS)
                     && /"quarantined": ?true/.test(text(GLib.file_get_contents(faults)[1])));
             print(`${ok ? 'ok  ' : 'FAIL'} ${name}`);
             if (!ok) {
                 failed++;
-                printerr(`ended with ${code}, wanted ${wanted}\n${text(out)}\n${text(err)}`);
+                printerr(`ended with ${code}, wanted ${wanted}, blames "${blamed}"\n${text(out)}\n${text(err)}`);
             }
         } finally {
             server.force_exit();
@@ -143,6 +145,9 @@ async function child() {
     await wait(3000);
     check(shown() === 'version 1', `after the update the bar shows "${shown()}"`);
     print('done');
+    // Another bar is importing an extension at that moment.
+    const { crumbMark } = await import(`file://${prefix}/the-bar/faults.js`);
+    crumbMark('other@theshell', 'import');
     await bar();
     check(false, 'a bar built after the update starts the bar again');
 }

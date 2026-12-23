@@ -198,6 +198,12 @@ export function crumbClear(token) {
     writeCrumb(_crumbStack.length ? _crumbStack[_crumbStack.length - 1].text : '');
 }
 
+// The bar is about to end on purpose, maybe with an import of another extension
+// under way. The next bar must not hold that one responsible.
+export function crumbDrop() {
+    writeCrumb('');
+}
+
 // Read (and consume) a breadcrumb left by a PREVIOUS bar process. Returns
 // { uuid, phase } if the last process died mid-entry, else null.
 export function crumbReadStale() {

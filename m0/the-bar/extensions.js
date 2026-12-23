@@ -26,7 +26,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject';
 import System from 'system';
-import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
+import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadStale, SLOW_CALLBACK_MS } from './faults.js';
 // Apps launched by extensions go through the launcher's helpers (see ctx.launchApp).
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
@@ -806,6 +806,7 @@ export class ExtensionHost {
             // session starts the bar again, and that one has every module new.
             if (!BUILTIN_RELOADS && dir.startsWith(`${BUILTIN_DIR}/`) && ownFile() !== STARTED_FROM) {
                 logError(e, `[bar/host] ${dir} comes from an update, starting the bar again`);
+                crumbDrop();
                 System.exit(1);
             }
             // A failed load of an extension WITH fault history restores its
