@@ -47,6 +47,11 @@ async function run() {
     world.practice = () => 0;
     check(await show(1, [[0, false], [1, true]]) === '[[1,"tiled"]]', 'a new number');
     noted.length = 0;
+    world.practice = () => 1;
+    let kept = false;
+    try { await show(1, [[1, true], [1, false], [2, true]]); } catch { kept = true; }
+    check(kept && !calls.length && !noted.length, 'somebody else\'s window joined: the note stays with that workspace');
+    world.practice = null;
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');

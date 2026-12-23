@@ -641,7 +641,7 @@ class Tour {
     teach() {
         const { room, world, card } = this;
         if (!room || !card?.win) return;
-        this.runner = new Runner(room.def.steps, world.state, (i, how) => {
+        this.runner = new Runner(room.def.steps, this.desk(), (i, how) => {
             this.music.play(how === 'done' ? 'step' : 'keys');
             card.done(i, how);
             this.settle();
@@ -656,12 +656,15 @@ class Tour {
         this.settle();
     }
 
+    /** What a lesson looks at: the desktop, and which workspace is for practice. */
+    desk(s = this.world.state) { return { ...s, practice: this.state.place?.ws }; }
+
     // Wait until windows that are still moving stand still.
     settle() {
         const step = this.runner?.step;
         if (!step?.settle) return;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 900, () => {
-            if (this.runner?.step === step) this.runner.arm(this.world.state);
+            if (this.runner?.step === step) this.runner.arm(this.desk());
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -697,7 +700,7 @@ class Tour {
         const layout = place && this.room?.placed ? s.layouts[place.ws] : undefined;
         if (layout !== undefined && layout !== place.now && s.windows.some((w) => w.sample && w.workspace === place.ws))
             this.save({ place: { ws: place.ws, was: place.was, now: layout } });
-        this.runner?.update(s);
+        this.runner?.update(this.desk(s));
         const open = s.windows.some((w) => w.app_id === SETTINGS && w.geometry.width > 0);
         if (open !== this.settingsOpen && this.room?.opened.length) {
             if (open) this.makeRoom();
@@ -906,9 +909,11 @@ class Tour {
         if (layoutOwed(place, now.layouts, now.windows, desk !== null)) {
             await this.world.setLayout(place.ws, place.was);
             // The Core answers before it has done it, and a lesson that starts now reads the layout.
-            for (let i = 0; i < 20; i++) {
+            for (let i = 0; ; i++) {
                 const then = await this.world.workspaces();
-                if (!then || then.layouts[place.ws] === place.was) break;
+                if (then?.layouts[place.ws] === place.was) break;
+                // The note stays until the layout is back, and the next lesson or the next start tries again.
+                if (!then || i === 20) return;
                 await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
             }
         }

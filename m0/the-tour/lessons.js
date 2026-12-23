@@ -20,8 +20,12 @@ const snapsIn = (mode) => SNAPS.includes(String(mode).toLowerCase());
 
 const win = (s, title) => s.windows.find((w) => w.sample && w.title === title) ?? null;
 const has = (s, title, state) => win(s, title)?.states.includes(state) ?? false;
-// Where the practice windows are. The person may be looking at another workspace.
-const modeHere = (s) => s.layouts[(s.windows.find((w) => w.sample) ?? { workspace: s.active }).workspace] ?? 'floating';
+// Where the practice windows are. The person may be looking at another workspace, or may
+// have moved one of them, so the one that Show me arranges (`practice`) comes first.
+const modeHere = (s) => {
+    const samples = s.windows.filter((w) => w.sample);
+    return s.layouts[(samples.find((w) => w.workspace === s.practice) ?? samples[0] ?? { workspace: s.active }).workspace] ?? 'floating';
+};
 const panel = (name) => (s) => s.panels.includes(name);
 export const SETTINGS = 'org.theshell.Settings';
 const settingsOpen = (s) => s.windows.some((w) => w.app_id === SETTINGS);
