@@ -5,7 +5,7 @@ import Pango from 'gi://Pango';
 import { confirmDialog } from '../lib/dialog.js';
 import {
     page, group, row, switchRow, comboRow, buttonRow, addRow, clearCard,
-    activeConfig, mutateConfig, runCmd, READ_TIMEOUT_MS,
+    activeConfig, isPlainObject, mutateConfig, runCmd, READ_TIMEOUT_MS,
 } from '../lib/widgets.js';
 import { helperPath } from '../lib/voice.js';
 import { remembers } from '../lib/labs.js';
@@ -65,7 +65,7 @@ function build(ctx) {
     let saved = { facts: [], requests: [] };
     const save = patch => {
         if (applying || closed) return;
-        if (!mutateConfig(doc => { doc.voiceMemory = { ...readMemory(doc), ...patch }; }))
+        if (!mutateConfig(doc => { doc.voiceMemory = { ...(isPlainObject(doc.voiceMemory) ? doc.voiceMemory : {}), ...readMemory(doc), ...patch }; }))
             ctx.oops('Could not save the Voice memory settings.');
         settings();
     };

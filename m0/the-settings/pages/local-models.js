@@ -76,8 +76,7 @@ function commandRow(text, command) {
     label.add_css_class('ts-mono');
     line.append(label);
     line.append(button('Copy', (b) => {
-        copyText(command);
-        b.set_label('Copied');
+        if (copyText(command, b)) b.set_label('Copied');
     }));
     box.append(line);
     return box;

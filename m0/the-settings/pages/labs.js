@@ -3,7 +3,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import { page, group, row, buttonRow, activeConfig, mutateConfig } from '../lib/widgets.js';
 import { LAB_IDS, labOn, setLab } from '../lib/labs.js';
-import { openTour } from '../lib/tour.js';
+import { openTour, tourScript } from '../lib/tour.js';
 import { hideWidgets, placedIds, showWidgets } from '../../the-widgets/lib/store.js';
 
 function build(ctx) {
@@ -48,8 +48,8 @@ function build(ctx) {
         lab('voiceMemory', 'voice-memory', row('Voice memory', 'Voice remembers what you asked, also after a restart.')),
         lab('widgets', 'widgets', row('Widgets', 'Small cards on the desktop, such as the weather or a list. Your AI agent can write new ones.')),
         lab('agentWorkspaces', 'agent-workspaces', row('AI workspaces', 'Hidden screens where an AI agent opens and tests apps without using yours.')),
-        lab('tour', () => openTour().catch(() => ctx.oops('Could not open the tour.')),
-            row('Welcome tour', 'Open House: fifteen rooms, each with something to try. Also under About, and at the end of the first setup.')),
+        ...(tourScript() ? [lab('tour', () => openTour().catch(() => ctx.oops('Could not open the tour.')),
+            row('Welcome tour', 'Open House: fifteen rooms, each with something to try. Also under About, and at the end of the first setup.'))] : []),
     ]));
     const all = buttonRow('Turn on everything', 'Voice still needs a model. Its page helps you choose one.', 'Turn on',
         () => change(LAB_IDS, true));

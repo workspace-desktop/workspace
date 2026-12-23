@@ -40,11 +40,13 @@ if (ARGV[0] !== '--child') {
     const said = [];
     const calls = [];
     const kept = new Set();
+    let locked = false;
     const keyring = async (action, widget, key, host, value) => {
         calls.push([action, widget, key, host, value]);
         const id = `${widget} ${key} ${host}`;
         if (action === 'store') kept.add(id);
         if (action === 'clear') kept.delete(id);
+        if (locked) return { ok: false, message: 'locked' };
         return { ok: action !== 'has' || kept.has(id), message: '' };
     };
     const ctx = { getWindow: () => window, oops: (m) => said.push(m), onTeardown: (f) => teardown.push(f) };
@@ -119,8 +121,9 @@ if (ARGV[0] !== '--child') {
     row._save.emit('clicked');
     await wait(400);
     check(kept.has('test-one token api.example.com') && !row._entry.visible && row._remove.visible && row._entry.text === '', 'the key is kept');
-    const [, out] = GLib.spawn_command_line_sync(`grep -rl very-secret-key ${GLib.get_home_dir()}`);
-    check(out.length === 0, 'the key is in no file');
+    const [, out, , status] = GLib.spawn_sync(null, ['grep', '-rl', 'very-secret-key', GLib.get_home_dir()], null, GLib.SpawnFlags.SEARCH_PATH, null);
+    // grep ends with 1 when it read everything and found nothing.
+    check(out.length === 0 && status >> 8 === 1, `the key is in no file: ${status} ${new TextDecoder().decode(out)}`);
     row._remove.emit('clicked');
     await wait(100);
     check(kept.size === 0 && row._entry.visible, 'and can be removed');
@@ -140,6 +143,9 @@ if (ARGV[0] !== '--child') {
     GLib.file_set_contents(`${dir}/widget.json`, '{\n  "name": "Test one",\n  "descr": "x"\n}');
     await wait(700);
     check(shows('Line 3 of widget.json'), 'the mistake and its line');
+    GLib.file_set_contents(`${dir}/widget.json`, '{\n  "name": "Test one",\n  "description": "x",\n  "size": "x"\n}');
+    await wait(700);
+    check(shows('Line 4 of widget.json') && !shows('Line 3 of widget.json'), 'the next mistake');
 
     // A copy of a shipped widget belongs to the user.
     widget._openItem('weather');
@@ -154,6 +160,11 @@ if (ARGV[0] !== '--child') {
     const pics = `${GLib.get_user_cache_dir()}/workspace/widgets/weather-copy`;
     GLib.mkdir_with_parents(pics, 0o700);
     GLib.file_set_contents(`${pics}/a1b2`, 'picture');
+    // With a locked keyring it stays, so the person can try again.
+    locked = true;
+    await widget._forget('weather-copy');
+    check(store.findWidget('weather-copy') && said.splice(0).join().includes('was not deleted'), 'nothing goes without its keys');
+    locked = false;
     await widget._forget('weather-copy');
     await wait(200);
     check(calls.some(([a, w]) => a === 'forget' && w === 'weather-copy'), `every key is cleared: ${JSON.stringify(calls)}`);

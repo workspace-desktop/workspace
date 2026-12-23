@@ -111,6 +111,15 @@ async function runChild() {
         lib.joinAll(w);
         assert(w.every((o) => !o.mirror_of) && w[1].x === 1080 && w[2].x === 3000, 'Join puts the screens in one row');
         assert(!lib.mirrorAll([w[0]]), 'one screen cannot mirror');
+        // A screen that is off and copied DP-2 must not come back as the copy of a copy.
+        const off = lib.toWorking(STATE);
+        Object.assign(off[0], { mirror_of: 'DP-2', enabled: false });
+        lib.mirrorAll(off);
+        assert(off[0].mirror_of === null && off[1].mirror_of === 'DP-3', 'a screen that is off keeps no source');
+        // Dropped inside a larger screen, it ends beside it.
+        const inside = lib.toWorking({ outputs: [out('A', 0, 0, { width: 2560, height: 1440, modes: [{ width: 2560, height: 1440, refresh_mhz: 60000 }], current_mode: { width: 2560, height: 1440, refresh_mhz: 60000 } }), out('B', 200, 200)] });
+        lib.snapAndResolve(inside, inside[1]);
+        assert(inside[1].y === 1440 && inside[0].y === 0, `below the larger one, not over it: ${inside[1].x},${inside[1].y}`);
         assert(lib.scalesFor({ scale: 1.3 }).includes(1.3), 'a hand-edited scale shows as itself');
         assert(lib.ratesFor(w[2])[0].refresh_mhz === 119998, 'the fastest rate comes first');
         const near = [{ refresh_mhz: 60000 }, { refresh_mhz: 59940 }];

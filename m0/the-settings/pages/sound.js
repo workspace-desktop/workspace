@@ -349,14 +349,15 @@ function build(ctx) {
         }
         box.append(group('Alert sound', rows));
 
+        const saveSwitch = (key, on, sw) => {
+            if (patchShell({ [key]: on })) return;
+            sw.set_active(!on);
+            ctx.oops('Could not save config.json. Check permissions and disk space.');
+        };
         const devices = switchRow('Device sounds', 'Plays a sound when you plug in or remove a USB device',
-            shellCfg().deviceSounds !== false, (on) => {
-                if (!patchShell({ deviceSounds: on })) ctx.oops('Could not save config.json. Check permissions and disk space.');
-            });
+            shellCfg().deviceSounds !== false, (on, sw) => saveSwitch('deviceSounds', on, sw));
         const startup = switchRow('Startup sound', 'Plays with the intro when you log in',
-            shellCfg().startupSound !== false, (on) => {
-                if (!patchShell({ startupSound: on })) ctx.oops('Could not save config.json. Check permissions and disk space.');
-            });
+            shellCfg().startupSound !== false, (on, sw) => saveSwitch('startupSound', on, sw));
         box.append(group(null, [devices, startup]));
     }
 

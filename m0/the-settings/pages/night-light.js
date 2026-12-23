@@ -210,7 +210,12 @@ export function nightLightGroup(onTeardown = () => {}, oops = () => {}) {
 
     // Save `patch`, or put every control back and say so.
     const keep = (patch) => {
-        if (save(patch)) return;
+        if (save(patch)) {
+            // Without the compositor nothing else tells the page.
+            cfg = normalizeNightLight({ ...cfg, ...patch });
+            sync();
+            return;
+        }
         stopPreview();
         sync();
         oops('Could not save night light. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');

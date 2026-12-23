@@ -214,8 +214,9 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
     // --- recording -------------------------------------------------------------------
 
     // Record a gesture, then edit it. `editing` is the list item being changed,
-    // or null for a new gesture.
-    async function startRecording(editing) {
+    // or null for a new gesture. `form` is what the editor showed before.
+    async function startRecording(editing, form = null) {
+        const back = () => (form ? showEditor(form.shape, editing, form) : showList());
         stopRecording();
         mode = 'record';
         clear();
@@ -239,7 +240,7 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         const cancelBtn = new Gtk.Button({ label: 'Cancel', halign: Gtk.Align.CENTER });
         cancelBtn.connect('clicked', () => {
             stopRecording();
-            if (editing) showEditor(editing.shape, editing); else showList();
+            back();
         });
         panel.append(cancelBtn);
 
@@ -264,15 +265,15 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         recording = 0;
         stopCountdown();
         if (answer.error) {
-            showRecordProblem(editing, 'Could not ask the compositor to record a gesture. Settings must run inside a Workspace session.');
+            showRecordProblem(editing, form, back, 'Could not ask the compositor to record a gesture. Settings must run inside a Workspace session.');
         } else if (!answer.shape) {
-            showRecordProblem(editing, 'No gesture came in.');
+            showRecordProblem(editing, form, back, 'No gesture came in.');
         } else {
-            showEditor(answer.shape, editing);
+            showEditor(answer.shape, editing, form);
         }
     }
 
-    function showRecordProblem(editing, text) {
+    function showRecordProblem(editing, form, back, text) {
         mode = 'problem';
         clear();
         const g = group(null, [row(text, null, null)]);
@@ -280,9 +281,9 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         const buttons = new Gtk.Box({ spacing: 8 });
         const again = new Gtk.Button({ label: 'Try again' });
         again.add_css_class('suggested-action');
-        again.connect('clicked', () => startRecording(editing));
+        again.connect('clicked', () => startRecording(editing, form));
         const close = new Gtk.Button({ label: 'Cancel' });
-        close.connect('clicked', () => (editing ? showEditor(editing.shape, editing) : showList()));
+        close.connect('clicked', back);
         buttons.append(close);
         buttons.append(again);
         content.append(buttons);
@@ -291,21 +292,29 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
     // --- editor ----------------------------------------------------------------------
 
     // Choose what `shape` does. `editing` is the list item it came from (its
-    // action and place), or null for a new gesture.
-    function showEditor(shape, editing) {
+    // action and place), or null for a new gesture. `form` is what the user had
+    // chosen here before recording again.
+    function showEditor(shape, editing, form = null) {
         stopRecording();
         mode = 'edit';
         clear();
         const list = readList(activeConfig());
         const builtin = builtinFor(shape);
-        let replace = editing && builtinFor(editing.shape) === builtin ? editing.replace : false;
-        // Only an action for this same gesture carries over; a recorded new
-        // shape keeps the action the user had picked.
-        let kind = editing?.action.kind ?? 'shell';
-        const start = editing?.action ?? { kind: 'shell', value: SHELL_ACTIONS[0][0] };
+        const before = form ?? editing;
+        let replace = before && builtinFor(before.shape) === builtin ? before.replace : false;
+        const saved = editing?.action;
+        const start = form ?? {
+            kind: saved?.kind ?? 'shell',
+            app: saved?.kind === 'app' ? saved.value : null,
+            shell: saved?.kind === 'shell' ? saved.value : null,
+            command: saved?.kind === 'command' ? saved.value.map((a) => GLib.shell_quote(a)).join(' ') : '',
+        };
+        let kind = start.kind;
 
         const recordAgain = new Gtk.Button({ label: 'Record again' });
-        recordAgain.connect('clicked', () => startRecording(editing));
+        recordAgain.connect('clicked', () => startRecording(editing, {
+            shape, kind, replace, app: pickedApp()?.id ?? null, shell: pickedShell(), command: entry.get_text(),
+        }));
         const shapeRow = row(describeShape(shape), null, recordAgain);
         shapeRow._title.add_css_class('settings-row-strong');
         const gestureGroup = group('Gesture', [shapeRow]);
@@ -330,22 +339,27 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         content.append(gestureGroup);
 
         // The action: one of three controls, shown by kind.
-        const appItems = appsList();
-        const appIdx = Math.max(0, appItems.findIndex((a) => start.kind === 'app' && a.id === start.value));
+        const appItems = [...appsList()];
+        // An app that is gone stays the choice until the user picks another.
+        if (start.app && !appName(start.app)) appItems.unshift({ id: start.app, name: `${start.app} (not installed)` });
+        const appIdx = Math.max(0, appItems.findIndex((a) => a.id === start.app));
         const appRow = comboRow('App', null, appItems.length ? appItems.map((a) => a.name) : ['No apps found'], appIdx, () => {});
         appRow._dropdown.set_enable_search(true);
         appRow._dropdown.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, null, 'string'));
         appRow._dropdown.add_css_class('settings-dark-dropdown');
         if (!appItems.length) appRow._dropdown.set_sensitive(false);
 
-        const shellIdx = Math.max(0, SHELL_ACTIONS.findIndex(([n]) => start.kind === 'shell' && n === start.value));
+        const pickedApp = () => appItems[appRow._dropdown.get_selected()];
+
+        const shellIdx = Math.max(0, SHELL_ACTIONS.findIndex(([n]) => n === start.shell));
         const shellRow = comboRow('Workspace action', null, SHELL_ACTIONS.map(([, l]) => l), shellIdx, () => {});
         shellRow._dropdown.add_css_class('settings-dark-dropdown');
+        const pickedShell = () => SHELL_ACTIONS[shellRow._dropdown.get_selected()][0];
 
         const entry = new Gtk.Entry({
             hexpand: true, width_chars: 24,
             placeholder_text: 'notify-send "Hello"',
-            text: start.kind === 'command' ? start.value.map((a) => GLib.shell_quote(a)).join(' ') : '',
+            text: start.command,
         });
         const cmdRow = row('Command', 'Runs as a program, not through a shell. Quote arguments that contain spaces.', entry);
         const problem = dim('');
@@ -375,11 +389,11 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         saveBtn.connect('clicked', () => {
             let action;
             if (kind === 'app') {
-                const app = appItems[appRow._dropdown.get_selected()];
+                const app = pickedApp();
                 if (!app) return fail('Pick an app.');
                 action = { kind: 'app', value: app.id };
             } else if (kind === 'shell') {
-                action = { kind: 'shell', value: SHELL_ACTIONS[shellRow._dropdown.get_selected()][0] };
+                action = { kind: 'shell', value: pickedShell() };
             } else {
                 let argv;
                 try {
@@ -391,15 +405,15 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
                 action = { kind: 'command', value: argv };
             }
             const item = makeEntry(shape, action, Boolean(builtin) && replace);
-            const saved = save((raw) => {
+            const result = save((raw) => {
                 // Edit in place only while that place still holds the gesture
                 // being edited; otherwise add (another writer moved the list).
                 const at = editing ? readList({ gestures: { custom: raw } }).find((i) => i.index === editing.index) : null;
                 const index = at && describeShape(at.shape) === describeShape(editing.shape) ? editing.index : -1;
                 return saveEntry(raw, item, index);
             });
-            if (saved === 'full') return fail(`There are already ${MAX_GESTURES} gestures. Remove one first.`);
-            if (saved) showList();
+            if (result === 'full') return fail(`There are already ${MAX_GESTURES} gestures. Remove one first.`);
+            if (result) showList();
             return undefined;
         });
         const fail = (text) => {

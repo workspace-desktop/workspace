@@ -120,8 +120,43 @@ export function mirrorAll(working) {
     const on = working.filter((o) => o.enabled);
     if (on.length < 2) return false;
     const source = on.find((o) => o.primary && !o.mirror_of) || on.find((o) => !o.mirror_of) || on[0];
-    for (const o of on) o.mirror_of = o === source ? null : source.name;
+    // A screen that is off must not come back as the copy of a copy.
+    for (const o of working) o.mirror_of = o === source || !o.enabled ? null : source.name;
     return true;
+}
+
+/**
+ * Snap a dragged screen's edges to its neighbours, move it out of the way where it
+ * overlaps, along the shorter side, then put the layout's corner at (0,0).
+ */
+export function snapAndResolve(working, moved) {
+    const others = enabledExtending(working).filter((o) => o !== moved);
+    const ms = logicalSize(moved);
+    const SNAP = 160; // logical px
+    for (const other of others) {
+        const os = logicalSize(other);
+        if (Math.abs(moved.x - (other.x + os.w)) < SNAP) moved.x = other.x + os.w;
+        if (Math.abs((moved.x + ms.w) - other.x) < SNAP) moved.x = other.x - ms.w;
+        if (Math.abs(moved.x - other.x) < SNAP) moved.x = other.x;
+        if (Math.abs(moved.y - (other.y + os.h)) < SNAP) moved.y = other.y + os.h;
+        if (Math.abs((moved.y + ms.h) - other.y) < SNAP) moved.y = other.y - ms.h;
+        if (Math.abs(moved.y - other.y) < SNAP) moved.y = other.y;
+    }
+    for (const other of others) {
+        const os = logicalSize(other);
+        const ox = Math.min(moved.x + ms.w, other.x + os.w) - Math.max(moved.x, other.x);
+        const oy = Math.min(moved.y + ms.h, other.y + os.h) - Math.max(moved.y, other.y);
+        if (ox > 0 && oy > 0) {
+            // To the edge of the other screen. The overlap alone is too little
+            // when one screen lies inside the other.
+            if (ox < oy) moved.x = moved.x >= other.x ? other.x + os.w : other.x - ms.w;
+            else moved.y = moved.y >= other.y ? other.y + os.h : other.y - ms.h;
+        }
+    }
+    const ext = enabledExtending(working);
+    const minX = Math.min(...ext.map((o) => o.x));
+    const minY = Math.min(...ext.map((o) => o.y));
+    for (const o of ext) { o.x -= minX; o.y -= minY; }
 }
 
 /** Distinct resolutions, largest first. */
@@ -577,6 +612,9 @@ function buildPanel(ctx) {
             for (const other of working) {
                 if (other !== o && other.mirror_of === o.name) other.mirror_of = null;
             }
+        } else if (o.mirror_of && !enabledExtending(working).some((s) => s.name === o.mirror_of)) {
+            // What it copied before is off or a copy itself by now.
+            o.mirror_of = null;
         }
         markDirty();
         syncAll();
@@ -779,7 +817,7 @@ function buildPanel(ctx) {
             canvas.queue_draw();
             return;
         }
-        snapAndResolve(o);
+        snapAndResolve(working, o);
         markDirty();
         syncMode();
     };
@@ -790,36 +828,6 @@ function buildPanel(ctx) {
     drag.connect('drag-update', (_g, dx, dy) => updateDrag(dx, dy));
     drag.connect('drag-end', () => endDrag());
     canvas.add_controller(drag);
-
-    // Snap a dragged screen's edges to its neighbours, resolve overlap by
-    // nudging along the smaller overlap axis, then normalize to a (0,0) origin.
-    const snapAndResolve = (moved) => {
-        const others = enabledExtending(working).filter((o) => o !== moved);
-        const ms = logicalSize(moved);
-        const SNAP = 160; // logical px
-        for (const other of others) {
-            const os = logicalSize(other);
-            if (Math.abs(moved.x - (other.x + os.w)) < SNAP) moved.x = other.x + os.w;
-            if (Math.abs((moved.x + ms.w) - other.x) < SNAP) moved.x = other.x - ms.w;
-            if (Math.abs(moved.x - other.x) < SNAP) moved.x = other.x;
-            if (Math.abs(moved.y - (other.y + os.h)) < SNAP) moved.y = other.y + os.h;
-            if (Math.abs((moved.y + ms.h) - other.y) < SNAP) moved.y = other.y - ms.h;
-            if (Math.abs(moved.y - other.y) < SNAP) moved.y = other.y;
-        }
-        for (const other of others) {
-            const os = logicalSize(other);
-            const ox = Math.min(moved.x + ms.w, other.x + os.w) - Math.max(moved.x, other.x);
-            const oy = Math.min(moved.y + ms.h, other.y + os.h) - Math.max(moved.y, other.y);
-            if (ox > 0 && oy > 0) {
-                if (ox < oy) moved.x += (moved.x >= other.x ? ox : -ox);
-                else moved.y += (moved.y >= other.y ? oy : -oy);
-            }
-        }
-        const ext = enabledExtending(working);
-        const minX = Math.min(...ext.map((o) => o.x));
-        const minY = Math.min(...ext.map((o) => o.y));
-        for (const o of ext) { o.x -= minX; o.y -= minY; }
-    };
 
     // --- bus plumbing ---------------------------------------------------------------
     const buildRequest = (list) => ({

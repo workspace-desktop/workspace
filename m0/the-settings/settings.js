@@ -252,6 +252,7 @@ app.connect('activate', () => {
                     vexpand: true,
                 });
                 stack.add_named(slot, pageMod.id);
+                slot._loading = true;
                 const ready = loadPage(pageMod).then((mod) => {
                     if (stackClosed || !win) return;
                     const built = buildPage(mod, ctx);
@@ -267,7 +268,7 @@ app.connect('activate', () => {
                     err.hexpand = true;
                     err.vexpand = true;
                     slot.append(err);
-                });
+                }).finally(() => { slot._loading = false; });
                 // What others ask of the page waits until it is there.
                 for (const name of ['_openItem', 'offerModel'])
                     slot[name] = (id) => { ready.then((built) => built?.[name]?.(id)).catch(logError); };
@@ -626,6 +627,8 @@ app.connect('activate', () => {
                 highlightSource = 0;
                 return GLib.SOURCE_REMOVE;
             }
+            // The first visit loads the page. Its rows come after that.
+            if (pageWidget._loading) return GLib.SOURCE_CONTINUE;
             if (!highlighted) {
                 const label = findLabel(pageWidget, title.toLowerCase());
                 let target = label;

@@ -1445,27 +1445,33 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     let pickWorkspace = 0; // 0 = every workspace
     const scopeExtraBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, visible: false });
 
-    /** Merge `patch` into the scope the pickers name, without disturbing the others. */
-    const patchScope = (patch) => {
+    /** What the pickers name now: a connector or null for every screen, an index or null for every workspace. */
+    const scopeNow = () => ({
+        screen: pickScreen === 0 ? null : screens[pickScreen - 1].name,
+        workspace: pickWorkspace === 0 ? null : String(pickWorkspace - 1),
+    });
+
+    /** Merge `patch` into one scope, without disturbing the others. */
+    const patchScope = (patch, { screen, workspace }) => {
         const root = { ...wp() };
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
-        if (pickWorkspace === 0 && pickScreen === 0) {
+        if (workspace === null && screen === null) {
             Object.assign(root, patch);
-        } else if (pickWorkspace === 0) {
+        } else if (workspace === null) {
             const outputs = obj(root.outputs);
-            outputs[screens[pickScreen - 1].name] = patch.default;
+            outputs[screen] = patch.default;
             root.outputs = outputs;
         } else {
             const all = obj(root.workspaces);
-            const one = obj(all[String(pickWorkspace - 1)]);
-            if (pickScreen === 0) {
+            const one = obj(all[workspace]);
+            if (screen === null) {
                 one.default = patch.default;
             } else {
                 const outputs = obj(one.outputs);
-                outputs[screens[pickScreen - 1].name] = patch.default;
+                outputs[screen] = patch.default;
                 one.outputs = outputs;
             }
-            all[String(pickWorkspace - 1)] = one;
+            all[workspace] = one;
             root.workspaces = all;
         }
         // `source` is global, so only a change to the global default may set it.
@@ -1474,24 +1480,24 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         // put one image on one screen, and clearing that override afterwards left
         // folder mode off because nothing turned it back on. A per-workspace entry
         // already overrides folder mode on its own (see CONFIG.md), so it needs no help.
-        if (patch.source && pickWorkspace === 0 && pickScreen === 0) root.source = patch.source;
+        if (patch.source && workspace === null && screen === null) root.source = patch.source;
         if (patch.theme) root.theme = patch.theme;
         return patchWp(root);
     };
 
-    /** What the chosen scope currently holds, so light/dark edits build on it. */
-    const scopeImage = () => {
+    /** What a scope currently holds, so light/dark edits build on it. */
+    const scopeImage = ({ screen, workspace }) => {
         const w = wp();
         const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-        if (pickWorkspace === 0) {
-            return pickScreen === 0 ? w.default : obj(w.outputs)[screens[pickScreen - 1].name];
+        if (workspace === null) {
+            return screen === null ? w.default : obj(w.outputs)[screen];
         }
-        const one = obj(obj(w.workspaces)[String(pickWorkspace - 1)]);
-        return pickScreen === 0 ? one.default : obj(one.outputs)[screens[pickScreen - 1].name];
+        const one = obj(obj(w.workspaces)[workspace]);
+        return screen === null ? one.default : obj(one.outputs)[screen];
     };
 
-    const applyWall = (path, mode = null) => {
-        const next = withPick(scopeImage(), path, mode);
+    const applyWall = (path, mode = null, scope = scopeNow()) => {
+        const next = withPick(scopeImage(scope), path, mode);
         // A per-monitor override does nothing while the folder slideshow is running:
         // resolveSource is global, so folder mode draws from the folder on every screen
         // and never consults `outputs`. Rather than silently do nothing, or silently
@@ -1514,7 +1520,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             return !Object.keys(outs).some((k) => themed(outs[k]));
         };
         const folderMode = resolvesToFolder();
-        if (folderMode && pickScreen !== 0 && pickWorkspace === 0) {
+        if (folderMode && scope.screen !== null && scope.workspace === null) {
             ctx.oops(
                 'Per-monitor wallpapers require image mode. Folder slideshow uses the '
                 + 'same folder on every screen. Pick a single image first, '
@@ -1523,7 +1529,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         }
         // A wallpaper that is fixed to one mode would never show the other's picture.
         const fixed = mode && ['light', 'dark'].includes(wp().theme);
-        patchScope({ source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) });
+        patchScope({ source: 'image', default: next, ...(fixed ? { theme: 'auto' } : {}) }, scope);
         refreshOverrides();
     };
 
@@ -1802,9 +1808,11 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
 
     wallFlow.connect('child-activated', (_fb, child) => {
         if (child._isAddTile) {
+            // The picture is for what is chosen now, also when the user picks another screen meanwhile.
+            const scope = scopeNow();
             openWallpaperFileDialog((path, thumb) => {
                 ensureTileForPath(path, thumb);
-                applyWall(path);
+                applyWall(path, null, scope);
             });
             return;
         }

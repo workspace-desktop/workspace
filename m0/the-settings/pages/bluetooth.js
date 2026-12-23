@@ -43,6 +43,7 @@ function build(ctx) {
     let busy = false;          // a Bluetooth action is in flight
     let switching = false;     // suppress the switch's own notify during sync
     let scanned = new Set();   // MACs seen by the last scan
+    let scanEnded = false;     // a scan ended while nobody looked, so its finds are not read yet
     let lastSig = null;        // what the visible rows were rendered from
     let destroyed = false;     // the page went away while a command was in flight
     let pairing = null;
@@ -103,7 +104,7 @@ function build(ctx) {
             await monitor.sync();
             if (destroyed) return;
         }
-        scanned = new Set(monitor.snapshot().devices.map((d) => d.mac));
+        scanEnded = true;
         // Force a redraw even when the scan found nothing new: otherwise the
         // signature still matches, render() returns early, and the note is
         // left reading "Scanning for 10 seconds…" indefinitely.
@@ -177,6 +178,10 @@ function build(ctx) {
         if (destroyed) return;
         const { ready, adapter, devices } = monitor.snapshot();
         if (!ready) return;
+        if (scanEnded) {
+            scanEnded = false;
+            scanned = new Set(devices.map((d) => d.mac));
+        }
 
         adapterAddress = adapter?.address ?? null;
         haveAdapter = adapter !== null;

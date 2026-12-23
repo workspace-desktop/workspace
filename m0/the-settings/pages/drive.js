@@ -209,6 +209,10 @@ export function buildDrive(ctx, disk, title, back, io = real) {
         return { view, update };
     }
 
+    let testing = false;
+    function again(seconds) {
+        timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => { timer = 0; refresh(true); return GLib.SOURCE_REMOVE; });
+    }
     async function refresh(fresh) {
         if (timer) GLib.source_remove(timer);
         timer = 0;
@@ -220,6 +224,8 @@ export function buildDrive(ctx, disk, title, back, io = real) {
                 body.remove(body.get_first_child());
                 body.append(dim('Settings could not find the drive behind this folder.'));
             }
+            // One failed read does not end the progress of a test.
+            if (testing) again(10);
             return;
         }
         if (!views.size) body.remove(body.get_first_child());
@@ -233,9 +239,8 @@ export function buildDrive(ctx, disk, title, back, io = real) {
             }
         }
         // Only a running test changes while somebody looks.
-        if (found.some((d) => d.health?.test === 'inprogress')) {
-            timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => { timer = 0; refresh(true); return GLib.SOURCE_REMOVE; });
-        }
+        testing = found.some((d) => d.health?.test === 'inprogress');
+        if (testing) again(3);
     }
     refresh(true);
     box._close = () => {

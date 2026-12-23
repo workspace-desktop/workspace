@@ -314,7 +314,19 @@ async function runChild() {
     button(pageW, 'Save').emit('clicked');
     await wait(10);
     assert(labels(pageW).includes('The command has an unclosed quote, or is empty.'), 'a bad command is refused');
+    // Recording again keeps what is in the form, also when it is cancelled.
     entry.set_text('notify-send "hi there"');
+    const typed = () => all(pageW, (c) => c instanceof Gtk.Entry).filter(visibleIn)[0]?.get_text();
+    answers.push('hold');
+    button(pageW, 'Record again').emit('clicked');
+    await until('the third call', () => pendingCall !== null);
+    button(pageW, 'Cancel').emit('clicked');
+    await wait(10);
+    assert(typed() === 'notify-send "hi there"', `after Cancel: ${typed()}`);
+    answers.push('{"type":"pinch","fingers":5,"direction":"out"}');
+    button(pageW, 'Record again').emit('clicked');
+    await until('the editor again', () => labels(pageW).includes('Five-finger pinch out'));
+    assert(typed() === 'notify-send "hi there"', `after recording: ${typed()}`);
     button(pageW, 'Save').emit('clicked');
     await wait(20);
     saved = readCfg().gestures.custom;
@@ -327,6 +339,17 @@ async function runChild() {
     await wait(20);
     saved = readCfg().gestures.custom;
     assert(saved.length === 2 && saved[0].direction === 'out', `removed: ${JSON.stringify(saved)}`);
+
+    // 7b. An app that is gone stays the choice until another one is picked.
+    GLib.file_set_contents(cfgPath, JSON.stringify({ gestures: { custom: [{ type: 'pinch', fingers: 4, direction: 'in', app: 'gone.desktop' }] } }));
+    stack.set_visible_child_name('main');
+    open.emit('clicked');
+    await wait(20);
+    all(pageW, (c) => c instanceof Gtk.Button && c.get_icon_name() === 'document-edit-symbolic')[0].emit('clicked');
+    await wait(10);
+    button(pageW, 'Save').emit('clicked');
+    await wait(20);
+    assert(readCfg().gestures.custom[0].app === 'gone.desktop', `another app: ${JSON.stringify(readCfg().gestures.custom)}`);
 
     // 8. A Core that refuses: the page explains it.
     answers.push(new Error('privileged method: shell components only'));

@@ -189,14 +189,16 @@ async function runChild() {
         win.set_child(card);
         await wait(30);
         const scale = card._nightLight.scale;
+        const from = GLib.get_monotonic_time();
         for (let step = 0; step < 60; step++) {
             scale.set_value(2500 + (3500 * step) / 59);
             await wait(16);
         }
+        const most = Math.ceil((GLib.get_monotonic_time() - from) / 200000) + 2; // a busy computer drags for longer
         await wait(240);
         const warmCalls = previewCalls.filter((k) => k > 0);
-        assert(warmCalls.length >= 2 && warmCalls.length <= 7,
-            `expected throttled preview calls in [2, 7], got ${warmCalls.length}`);
+        assert(warmCalls.length >= 2 && warmCalls.length <= most,
+            `expected throttled preview calls in [2, ${most}], got ${warmCalls.length}`);
         assert(warmCalls[0] === 6000, `first preview call should be leading 6000 K, got ${warmCalls[0]}`);
         assert(warmCalls.at(-1) === 2500, `last preview call should be final 2500 K, got ${warmCalls.at(-1)}`);
         for (const fn of tds) fn();
@@ -240,6 +242,23 @@ async function runChild() {
             assert(shown() === before, `${name}: ${shown()} instead of ${before}`);
             if (name === 'warmth') assert(previewCalls.at(-1) === 0, `the preview stays: ${previewCalls}`);
         }
+        for (const fn of tds) fn();
+        win.set_child(null);
+    }
+
+    // 6. Saved while the compositor says nothing: the page follows by itself.
+    {
+        const config = `${GLib.get_user_config_dir()}/theshell/config.json`;
+        GLib.file_set_contents(config, '{ "bars": [] }');
+        nlState.schedule = 'sunset';
+        const tds = [];
+        const card = nightLightGroup((fn) => tds.push(fn), (text) => { throw new Error(text); });
+        win.set_child(card);
+        await wait(60);
+        const { scheduleDd, fromRow } = card._nightLight;
+        assert(!fromRow.get_visible(), 'no times with sunset');
+        scheduleDd.set_selected(1);
+        assert(fromRow.get_visible(), 'the times show with manual');
         for (const fn of tds) fn();
         win.set_child(null);
     }

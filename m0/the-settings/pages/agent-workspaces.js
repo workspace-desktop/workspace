@@ -265,7 +265,7 @@ function build(ctx) {
         'Copies text that tells agents how to use hidden screens. Paste it into AGENTS.md, a machine file or a skill.',
         'Copy',
         (btn) => {
-            copyText(AGENT_INSTRUCTIONS, btn);
+            if (!copyText(AGENT_INSTRUCTIONS, btn)) return ctx.oops('Could not copy the instructions.');
             btn.set_label('Copied');
             if (copiedTimer) GLib.source_remove(copiedTimer);
             copiedTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {

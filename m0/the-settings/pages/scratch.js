@@ -236,7 +236,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         const button = new Gtk.Button({ label, width_request: 88 });
         let stop = () => {};
         button.connect('clicked', () => {
-            copyText(text(), button);
+            if (!copyText(text(), button)) return ctx.oops('Could not copy the text.');
             button.label = 'Copied';
             stop();
             stop = later(2000, () => { button.label = label; });
@@ -974,13 +974,16 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
         return failed ? null : result;
     }
 
+    let loads = 0;
     async function load(first = true) {
+        // Only the newest answer counts. An older one can arrive after a save.
+        const mine = ++loads;
         try {
             const data = await request('status');
-            if (cancel.is_cancelled()) return;
+            if (cancel.is_cancelled() || mine !== loads) return;
             state = { broken: !!data.broken, spaces: data.spaces ?? [], presets: data.presets ?? {}, freed: data.freed };
         } catch (e) {
-            if (cancel.is_cancelled()) return;
+            if (cancel.is_cancelled() || mine !== loads) return;
             if (!first) {
                 // Show what is saved, not what the user last clicked.
                 view.sync?.();

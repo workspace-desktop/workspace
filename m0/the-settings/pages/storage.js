@@ -383,7 +383,10 @@ export function buildStorage(ctx, io, health = driveHealth, tmpIo = undefined) {
             }).catch((e) => {
                 if (mine !== showSeq || detail !== slot) return;
                 logError(e, 'the-settings: drive page failed to load');
+                const back = new Gtk.Button({ label: 'Back to Storage', halign: Gtk.Align.START });
+                back.connect('clicked', () => show(null));
                 slot.append(dim('Could not open drive health.'));
+                slot.append(back);
             });
         } else if (category) {
             detail = details(ctx, category, () => show(project ? category : null), show, project);

@@ -140,12 +140,13 @@ function build(ctx) {
     let modelNames = [];
 
     function save(patch) {
-        if (applying || closed.is_cancelled()) return;
+        if (applying || closed.is_cancelled()) return false;
         const ok = mutateConfig((doc) => { doc.agent = withAgent(doc.agent, patch); });
         readSaved();
         syncChoice();
         if (config.default === 'local' && models === undefined) loadModels();
         if (!ok) ctx.oops('Could not save the assistant settings. If the file changed elsewhere, open this page again.');
+        return ok;
     }
     function readSaved() {
         const doc = activeConfig();
@@ -202,11 +203,14 @@ function build(ctx) {
     const siteName = new Gtk.Entry({ max_length: 40, width_chars: 22 });
     const address = new Gtk.Entry({ max_length: 2048, width_chars: 22, input_purpose: Gtk.InputPurpose.URL });
     const custom = new Gtk.Expander({ label: 'Add a website' });
+    let shownSite = ['', ''];
+    const siteEdited = () => siteName.text !== shownSite[0] || address.text !== shownSite[1];
     function updateSite() {
         const site = agent('web-custom');
         custom.label = site ? 'Edit your website' : 'Add a website';
         siteName.text = site?.name ?? '';
         address.text = site?.path ?? '';
+        shownSite = [siteName.text, address.text];
     }
     const saveSite = buttonRow('Website', 'Clear both fields to remove the website.', 'Save', () => {
         const site = website(siteName.text, address.text);
@@ -215,8 +219,9 @@ function build(ctx) {
             return;
         }
         offered = [];
-        save({ website: site ? { name: site.name, address: site.path } : null,
+        const ok = save({ website: site ? { name: site.name, address: site.path } : null,
             ...(!site && config.default === 'web-custom' ? { default: null } : {}) });
+        if (!ok) return; // what the user wrote stays
         updateSite();
         custom.expanded = false;
     });
@@ -239,6 +244,11 @@ function build(ctx) {
             const found = await listModels(OLLAMA_URL, cancel);
             if (cancel.is_cancelled()) return;
             models = found;
+            syncChoice();
+        } catch (e) {
+            logError(e, 'the-settings: could not list the local models');
+            if (cancel.is_cancelled()) return;
+            models = null;
             syncChoice();
         } finally {
             if (loadingModels === cancel) loadingModels = null;
@@ -1097,7 +1107,7 @@ function build(ctx) {
             helpers ??= await loadHelpers();
             if (closed.is_cancelled() || cancel.is_cancelled() || gen !== refreshGen) return;
             readSaved();
-            updateSite();
+            if (!siteEdited()) updateSite();
             await rescan();
             if (closed.is_cancelled() || cancel.is_cancelled() || gen !== refreshGen) return;
 

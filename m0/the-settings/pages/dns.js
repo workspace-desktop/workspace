@@ -377,26 +377,27 @@ function build(ctx) {
                 'the-resolver is built but not installed system-wide. Run m0/session/install-systemd-session.sh to install it.',
                 dim('Not installed'))]);
         }
-        return group(null, [
-            buttonRow('Test these settings',
-                'Resolves a name through the servers above without changing anything',
-                'Test', async () => {
-                    if (busy) return;
-                    beginChange();
-                    say('Testing…');
-                    let result;
-                    try {
-                        result = await probe();
-                    } finally {
-                        busy = false;
-                    }
-                    if (destroyed) return;
-                    syncControls();
-                    say(result.ok
-                        ? `These servers work. Answered in ${result.ms} ms.`
-                        : `These servers did not resolve: ${result.why}`);
-                }),
-        ]);
+        // The result has its own line. The status above is read again every few seconds.
+        const testRow = buttonRow('Test these settings',
+            'Resolves a name through the servers above without changing anything',
+            'Test', async () => {
+                if (busy) return;
+                beginChange();
+                testRow._subtitle.set_label('Testing…');
+                let result;
+                try {
+                    result = await probe();
+                } finally {
+                    busy = false;
+                }
+                if (destroyed) return;
+                syncControls();
+                testRow._subtitle.set_label(result.ok
+                    ? `These servers work. Answered in ${result.ms} ms.`
+                    : `These servers did not resolve: ${result.why}`);
+                refresh();
+            });
+        return group(null, [testRow]);
     };
 
     // --- the switch-over ---------------------------------------------------

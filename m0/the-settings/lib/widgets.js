@@ -344,9 +344,14 @@ export function switchRow(title, subtitle, active, onToggle) {
 export function comboRow(title, subtitle, options, selectedIdx, onPick) {
     const dd = Gtk.DropDown.new_from_strings(options);
     dd.set_selected(Math.max(0, selectedIdx));
-    let ready = false;
-    dd.connect('notify::selected', () => { if (ready) onPick(dd.get_selected(), dd); });
-    ready = true;
+    // GTK reports a choice that `onPick` puts back only after `onPick` is done.
+    let shown = dd.get_selected();
+    dd.connect('notify::selected', () => {
+        const picked = dd.get_selected();
+        if (picked === shown) return;
+        shown = picked;
+        try { onPick(picked, dd); } finally { shown = dd.get_selected(); }
+    });
     const r = row(title, subtitle, dd);
     r._dropdown = dd;
     return r;

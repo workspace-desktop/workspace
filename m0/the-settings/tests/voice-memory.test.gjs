@@ -156,6 +156,9 @@ async function run() {
     GLib.file_set_contents(config, '{');
     rows().get('Remember conversations')._switch.active = true;
     check(errors.length === 1 && read(config) === '{', 'a broken config stays as it is');
+    GLib.file_set_contents(config, '{"voiceMemory":{"days":7,"later":[1]}}');
+    rows().get('Keep requests for')._dropdown.selected = 2;
+    check(read(config).replace(/\s/g, '').includes('"later":[1]'), 'a key this page does not know stays');
     GLib.file_set_contents(config, '{"voiceMemory":{"days":45}}');
 
     put({ error: 'newer' });

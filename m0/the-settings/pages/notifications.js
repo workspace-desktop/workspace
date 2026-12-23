@@ -182,9 +182,30 @@ function build(ctx) {
         });
     }
 
+    // The first read can fail while the service is busy. After five more tries it
+    // is asked again when the page is opened.
+    let retry = 0;
+    let tries = 5;
+    widget.connect('map', () => {
+        tries = 5;
+        if (owner && !ready && !retry) readDnd();
+    });
     function readDnd() {
+        if (retry) GLib.source_remove(retry);
+        retry = 0;
         call('GetDnd', null, (result) => {
-            if (!result) return;
+            if (!result) {
+                if (ready || cancel.is_cancelled() || retry) return;
+                status.set_label('The notification service does not answer.');
+                if (!tries) return;
+                tries--;
+                retry = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+                    retry = 0;
+                    if (owner && !ready) readDnd();
+                    return GLib.SOURCE_REMOVE;
+                });
+                return;
+            }
             syncing = true;
             dnd._switch.set_active(result[0]);
             syncing = false;
@@ -237,7 +258,11 @@ function build(ctx) {
             });
             connectOwner();
         });
-    ctx.onTeardown(() => cancel.cancel());
+    ctx.onTeardown(() => {
+        cancel.cancel();
+        if (retry) GLib.source_remove(retry);
+        retry = 0;
+    });
 
     return widget;
 }

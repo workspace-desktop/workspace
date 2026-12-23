@@ -113,19 +113,26 @@ export function buildWidgets(ctx, keyring = keyringCall) {
     }
 
     function copy(text, b) {
-        copyText(text, b);
+        if (!copyText(text, b)) return ctx.oops('Could not copy the text.');
         const { label } = b;
-        if (label === 'Copied') return;
+        if (label === 'Copied') return undefined;
         b.label = 'Copied';
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => { b.label = label; return GLib.SOURCE_REMOVE; });
+        return undefined;
     }
 
     const openFolder = (path) => openLink(GLib.filename_to_uri(path, null), (e) => ctx.oops(e.message));
 
-    const place = (w, on) => attempt(() => {
-        if (!on) store.removePlace(w.id);
-        else if (!store.readPlace(w.id)) store.writePlace(w.id, {});
-    });
+    // After a failure the switch shows again where the widget is.
+    const place = (w, sw) => {
+        const placed = () => store.readPlace(w.id) !== null;
+        if (sw.active === placed()) return;
+        attempt(() => {
+            if (sw.active) store.writePlace(w.id, {});
+            else store.removePlace(w.id);
+        });
+        sw.active = placed();
+    };
 
     // --- the list ------------------------------------------------------------------
 
@@ -139,7 +146,7 @@ export function buildWidgets(ctx, keyring = keyringCall) {
         const sw = new Gtk.Switch({ active: on, valign: Gtk.Align.CENTER, margin_end: 16, sensitive: w.manifest !== null || on });
         named(sw, `${name} on the desktop`);
         sw.tooltip_text = sw.sensitive ? 'On the desktop' : 'Fix the mistake first';
-        sw.connect('notify::active', () => place(w, sw.active));
+        sw.connect('notify::active', () => place(w, sw));
         const line = new Gtk.Box({});
         line.append(open);
         line.append(sw);
@@ -268,6 +275,14 @@ export function buildWidgets(ctx, keyring = keyringCall) {
             remove.connect('clicked', () => { set(w, s.key, links().filter((_x, j) => j !== i)); redraw(); });
             return wrap(row(l.label, l.url ?? `App: ${l.app}`, remove));
         });
+        // A list that does not pass the check reads as empty, and the next save would lose every link.
+        const addLink = (link) => {
+            const next = [...links(), link];
+            if (settingValue(s, next) === undefined) return next.length > 30 ? 'There are 30 links already. Remove one first.' : 'This link cannot be saved.';
+            set(w, s.key, next);
+            redraw();
+            return null;
+        };
         const site = button('Add a website…', () => {
             const name = new Gtk.Entry({ max_length: 60 });
             const url = new Gtk.Entry({ max_length: 2000, placeholder_text: 'https://' });
@@ -275,9 +290,7 @@ export function buildWidgets(ctx, keyring = keyringCall) {
                 const address = /^[a-z]+:\/\//i.test(url.text.trim()) ? url.text.trim() : `https://${url.text.trim()}`;
                 const at = splitUrl(address);
                 if (!at || !at.host.includes('.')) return 'Write an address such as https://example.com';
-                set(w, s.key, [...links(), { label: name.text.trim() || at.host.replace(/^www\./, ''), url: address }]);
-                redraw();
-                return null;
+                return addLink({ label: name.text.trim() || at.host.replace(/^www\./, '').slice(0, 60), url: address });
             });
         });
         const app = button('Add an app…', () => {
@@ -288,9 +301,7 @@ export function buildWidgets(ctx, keyring = keyringCall) {
             form('Add an app', '', [['App', pick]], 'Add', () => {
                 const a = apps[pick.selected];
                 if (!a) return 'Choose an app';
-                set(w, s.key, [...links(), { label: a.get_name().slice(0, 60), app: a.get_id().replace(/\.desktop$/, '') }]);
-                redraw();
-                return null;
+                return addLink({ label: a.get_name().slice(0, 60), app: a.get_id().replace(/\.desktop$/, '') });
             });
         });
         const add = new Gtk.Box({ spacing: 8 });
@@ -366,13 +377,18 @@ export function buildWidgets(ctx, keyring = keyringCall) {
     // Every key of the widget goes, also one that widget.json no longer names.
     async function forget(w) {
         const r = await keyring('forget', w.id, '', '');
+        // Without its folder nobody could ask again for the keys that are left.
+        if (!r.ok) {
+            if (cancel.is_cancelled()) log(`the-settings: "${w.id}" was not deleted, its keys are still in the keyring`);
+            else ctx.oops(`The keys of "${w.id}" are still in the keyring, so the widget was not deleted: ${r.message}`);
+            return;
+        }
         // The person said yes, so the folder goes also when the window is closed by now.
         if (cancel.is_cancelled()) {
             Gio.File.new_for_path(w.dir).trash(null);
             store.forget(w.id);
             return;
         }
-        if (!r.ok) ctx.oops(`The keys of "${w.id}" are still in the keyring: ${r.message}`);
         attempt(() => {
             Gio.File.new_for_path(w.dir).trash(null);
             store.forget(w.id);
@@ -405,7 +421,7 @@ export function buildWidgets(ctx, keyring = keyringCall) {
         if (!manifest) {
             body.append(group('What is wrong', w.problems.map((p) => wrap(row(`Line ${p.line} of widget.json`, p.message)))));
         } else {
-            const on = switchRow('On the desktop', null, store.readPlace(id) !== null, (v) => place(w, v));
+            const on = switchRow('On the desktop', null, store.readPlace(id) !== null, (_on, sw) => place(w, sw));
             const error = wrap(row('The last refresh failed', ' ', button('Show the log', () => {
                 const win = questionWindow(ctx.getWindow(), { title: `Log of ${manifest.name}`, width: 640, escape: () => win.destroy(), buttons: [['Close', null, () => win.destroy()]] });
                 const text = new Gtk.Label({ label: store.readLog(id).trimEnd() || 'It has not written anything yet.', xalign: 0, yalign: 0, selectable: true, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, css_classes: ['ts-mono'] });
@@ -466,7 +482,11 @@ export function buildWidgets(ctx, keyring = keyringCall) {
                 }
             };
         }
-        next.sync ??= () => { if (store.findWidget(id)?.manifest) showWidget(id); };
+        next.sync ??= () => {
+            const now = store.findWidget(id);
+            if (!now) showList();
+            else if (now.manifest || JSON.stringify(now.problems) !== JSON.stringify(w.problems)) showWidget(id);
+        };
 
         const file = wrap(row('Folder', home(w.dir), button('Open', () => openFolder(w.dir))));
         const files = group(`Files`, [file]);

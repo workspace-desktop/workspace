@@ -143,7 +143,8 @@ async function showLog(ctx, r) {
     view.buffer.text = text;
     win.set_child(new Gtk.ScrolledWindow({ child: view, min_content_height: 400 }));
     win.present();
-    view.scroll_to_iter(view.buffer.get_end_iter(), 0, false, 0, 0);
+    // GTK scrolls to a mark once it knows the height of the lines, to an iter at once.
+    view.scroll_to_mark(view.buffer.create_mark(null, view.buffer.get_end_iter(), false), 0, false, 0, 0);
 }
 
 function build(ctx) {

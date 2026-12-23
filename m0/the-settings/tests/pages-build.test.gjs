@@ -72,7 +72,7 @@ for (const [name, text] of Object.entries(CONFIGS)) {
             if (!(widget instanceof Gtk.Widget)) throw new Error('build() gave no widget');
             win.set_child(widget);
             win.present();
-            await until(() => widget.get_mapped(), 2000);
+            if (!await until(() => widget.get_mapped(), 2000)) throw new Error('it does not show');
             const last = LAST[meta.id];
             if (last && !await until(() => hasLabel(widget, last), 10000)) throw new Error(`no "${last}" after it opened`);
             await wait(40);
@@ -103,6 +103,15 @@ for (const [name, text] of Object.entries(CONFIGS)) {
     const was = sw.active;
     sw.set_active(!was); // as a click does it
     if (sw.active !== was || asked !== 1) failures.push(`search: a switch that could not be saved asked ${asked} times and is ${sw.active}`);
+}
+
+// The same for a list of choices. GTK reports the choice that is put back once more.
+{
+    const { comboRow } = await import('../lib/widgets.js');
+    let asked = 0;
+    const { _dropdown: dd } = comboRow('One', null, ['a', 'b'], 0, (i) => { if (++asked < 9) dd.set_selected(1 - i); });
+    dd.set_selected(1);
+    if (dd.get_selected() !== 0 || asked !== 1) failures.push(`a choice that could not be saved asked ${asked} times and is ${dd.get_selected()}`);
 }
 
 // Another page comes up while the shortcut page waits for a key. Coming back shows its buttons.

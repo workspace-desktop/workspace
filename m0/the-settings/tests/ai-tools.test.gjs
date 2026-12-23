@@ -227,7 +227,7 @@ ${end}`);
     script(`${home}/slow-probe`, 'echo $$ > "$HOME/probe-pid"; exec sleep 30');
     const c1 = new Gio.Cancellable();
     const p1 = installedVersion(toolInfo('antigravity'), { real: `${home}/slow-probe` }, `${home}/slow-probe`, { dirs, cancel: c1 });
-    while (!read(`${home}/probe-pid`)) await sleep(10);
+    await started(() => read(`${home}/probe-pid`), p1);
     const pid1 = read(`${home}/probe-pid`).trim();
     c1.cancel();
     check(await p1 === null, 'cancelled installedVersion returns null');
@@ -237,12 +237,24 @@ ${end}`);
     GLib.unlink(`${home}/probe-pid`);
     const c2 = new Gio.Cancellable();
     const p2 = signedIn(toolInfo('claude-code'), `${home}/slow-probe`, { dirs, cancel: c2 });
-    while (!read(`${home}/probe-pid`)) await sleep(10);
+    await started(() => read(`${home}/probe-pid`), p2);
     const pid2 = read(`${home}/probe-pid`).trim();
     c2.cancel();
     check(await p2 === null, 'cancelled signedIn returns null');
     for (let i = 0; i < 50 && exists(`/proc/${pid2}/cmdline`) && read(`/proc/${pid2}/cmdline`); i++) await sleep(10);
     check(!read(`/proc/${pid2}/cmdline`), 'cancelled signedIn child is killed');
+}
+
+/** Wait for the sign that a program runs. Fails when its command ends first, or after 30 s. */
+async function started(sign, command) {
+    let ended = null;
+    command.then((r) => { ended = JSON.stringify(r); }, (e) => { ended = `${e}`; });
+    for (let i = 0; i < 3000; i++) {
+        if (sign()) return;
+        if (ended !== null) throw new Error(`the program ended before it wrote its sign: ${ended}`);
+        await sleep(10);
+    }
+    throw new Error('the program did not write its sign');
 }
 
 async function jobs(home, tools) {
@@ -262,7 +274,7 @@ async function jobs(home, tools) {
     write(`${home}/mode`, 'slow');
     const cancel = new Gio.Cancellable();
     const running = runPlan('opencode', plan, cancel);
-    while (!read(`${home}/child`)) await sleep(10);
+    await started(() => read(`${home}/child`), running);
     const child = read(`${home}/child`).trim();
     check(exists(`/proc/${child}`), 'a child is running');
     cancel.cancel();
@@ -287,7 +299,7 @@ echo $$ > "$HOME/scope"; exec "$@"`);
     const nap = { argv: [`${home}/nap`], env: {} };
     const stopNap = new Gio.Cancellable();
     const napping = runPlan('nap', nap, stopNap, { systemd: true });
-    while (!exists(`${home}/scope`)) await sleep(10);
+    await started(() => exists(`${home}/scope`), napping);
     GLib.file_set_contents(logFile('nap'), 'what the first one wrote');
     result = await runPlan('nap', nap, new Gio.Cancellable(), { systemd: true });
     check(result.busy && !result.ok, 'a second one is refused');
@@ -299,7 +311,7 @@ echo $$ > "$HOME/scope"; exec "$@"`);
     script(`${home}/deaf`, `sh -c 'trap "" TERM; echo $$ > "$HOME/deaf-pid"; while :; do sleep 0.1; done' & wait`);
     const stopDeaf = new Gio.Cancellable();
     const deaf = runPlan('deaf', { argv: [`${home}/deaf`], env: {} }, stopDeaf, { systemd: false });
-    while (!exists(`${home}/deaf-pid`) || !read(`${home}/deaf-pid`)) await sleep(10);
+    await started(() => exists(`${home}/deaf-pid`) && read(`${home}/deaf-pid`), deaf);
     stopDeaf.cancel();
     result = await deaf;
     const state = `/proc/${read(`${home}/deaf-pid`).trim()}/stat`; // A container may leave a zombie.
@@ -1114,6 +1126,8 @@ if (GLib.getenv('FIXTURE')) {
     System.exit(code);
 } else {
     const file = GLib.filename_from_uri(import.meta.url)[0];
+    // It chooses the page's tests, so only the second run may have it.
+    GLib.unsetenv('GSK_RENDERER');
     if (!runIsolated(file)) System.exit(1);
     if (GLib.find_program_in_path('gtk4-broadwayd')) {
         GLib.setenv('GSK_RENDERER', 'cairo', true);

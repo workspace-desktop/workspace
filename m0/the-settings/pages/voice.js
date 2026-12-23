@@ -448,7 +448,8 @@ function build(ctx) {
             refresh();
         });
         splitOldSwitch();
-        if (busy) return refresh();
+        // A list that was still loading when the page was left has to load again.
+        if (busy && (who !== 'local' || models !== undefined)) return refresh();
         saved = readVoice(undefined, saved.config);
         who = saved.config.source;
         load();
