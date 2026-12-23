@@ -404,6 +404,42 @@ fn a_fixed_number_counts_the_workspace_outside_the_row() {
     }
 }
 
+/// The workspace that waits outside can go for good when the number is fixed. The
+/// row is then the same as before, and so is what the bar hears.
+#[test]
+fn the_bar_does_not_count_a_workspace_that_goes_with_a_fixed_number() {
+    let mut desk = Desk::new("chill");
+    let (stays, _) = desk.open();
+    desk.state().activate_workspace(1);
+    let (away, _) = desk.open();
+    desk.windows[away].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(away);
+    desk.state().activate_workspace(0);
+    let (surface, xdg, top) = desk.windows[stays].clone();
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    desk.pump();
+    assert_eq!(desk.state().parked_origins.len(), 1);
+    let (tx, rx) = crate::bus::signal_queue();
+    desk.state().bus_signal_tx = Some(tx);
+    desk.state()
+        .set_workspace_policy(WorkspacePolicy::Fixed { count: 1 });
+    let state = desk.state();
+    assert!(state.parked_origins.is_empty());
+    let count = state.workspaces.len() as u32;
+    assert_eq!(count, 2);
+    assert_eq!(state.shared.workspace_count(), count);
+    assert_eq!(state.shared.active(), state.active_workspace as u32);
+    state.bus_signal_tx = None;
+    while let Some(signal) = rx.recv() {
+        if let crate::bus::BusSignal::WorkspacesChanged(heard) = signal {
+            assert_eq!(heard, count);
+        }
+    }
+}
+
 /// The bar hears of the workspace that comes back, also when the one beside it
 /// stays because another window opened there.
 #[test]

@@ -1827,9 +1827,31 @@ impl TheCore {
         })
     }
 
-    /// Put the empty workspace window `id` came from back in the row, just before
-    /// the window's own one. The window returns to it or is about to close.
+    /// Put the empty workspace window `id` came from back in the row and tell the
+    /// bar. The window returns to it or is about to close.
     pub(crate) fn unpark_origin(&mut self, id: layout::WinId) {
+        let (len, index) = (self.workspaces.len(), self.active_workspace);
+        self.insert_parked_origin(id);
+        if self.workspaces.len() == len {
+            return;
+        }
+        // [`Self::ensure_workspace_invariant`] reports what it changes, and the row
+        // may be right already when it looks.
+        let (count, active) = (self.workspaces.len() as u32, self.active_workspace as u32);
+        self.shared.set_workspace_count(count);
+        self.shared.set_active(active);
+        if let Some(tx) = &self.bus_signal_tx {
+            let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(count));
+            if self.active_workspace != index {
+                let _ = tx.send(crate::bus::BusSignal::ActiveChanged(active));
+            }
+        }
+        self.publish_layouts();
+    }
+
+    /// The change to the row alone: the empty workspace goes just before the
+    /// window's own one.
+    fn insert_parked_origin(&mut self, id: layout::WinId) {
         let Some(origin) = self.fullscreen_origins.get(&id) else {
             return;
         };
@@ -1840,20 +1862,7 @@ impl TheCore {
         let origin = self.parked_origins.remove(at);
         let at = self.home_index(id).unwrap_or(self.active_workspace);
         self.workspaces.insert(at, origin);
-        let shifts = at <= self.active_workspace;
-        self.active_workspace += usize::from(shifts);
-        // [`Self::ensure_workspace_invariant`] reports what it changes, and the row
-        // may be right already when it looks.
-        let (count, active) = (self.workspaces.len() as u32, self.active_workspace as u32);
-        self.shared.set_workspace_count(count);
-        self.shared.set_active(active);
-        if let Some(tx) = &self.bus_signal_tx {
-            let _ = tx.send(crate::bus::BusSignal::WorkspacesChanged(count));
-            if shifts {
-                let _ = tx.send(crate::bus::BusSignal::ActiveChanged(active));
-            }
-        }
-        self.publish_layouts();
+        self.active_workspace += usize::from(at <= self.active_workspace);
     }
 
     /// Enforce the workspace-counting policy. Idempotent and cheap; called
@@ -1903,7 +1912,7 @@ impl TheCore {
                 if !self.parked_origins.is_empty() {
                     let away: Vec<_> = self.fullscreen_origins.keys().copied().collect();
                     for id in away {
-                        self.unpark_origin(id);
+                        self.insert_parked_origin(id);
                     }
                 }
                 let pinned: std::collections::HashSet<u64> =
