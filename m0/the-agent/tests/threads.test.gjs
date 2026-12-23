@@ -53,6 +53,10 @@ async function run() {
     check((await ask('new', 'kitchen', '')).say.includes('no project called "kitchen"'), 'unknown project');
     const down = { ...found, fresh: async list => list.map(() => null) };
     check((await answer({ want: 'open', name: 'workspace' }, down)).link.includes('Polish'), 'T3 Code is away, so the last list counts');
+    for (const name of ['', 'shopping list']) {
+        r = await answer({ want: 'open', name }, { ...down, cached: () => [] });
+        check(!r.link && r.say.startsWith("I couldn't reach T3 Code."), 'no answer is not an empty list: ' + r.say);
+    }
     for (const [config, want] of [['[remote "origin"]\n\turl = git@github.com:a/b.git\n', 'a/b'],
         ['[remote "origin"]\n url = https://github.com/a/b.c\n', 'a/b.c'], ['[remote "up"]\n url = https://github.com/x/y\n', null],
         ['[remote "origin"]\n url = https://evil.example/a/b\n', null]]) check(repository(config) === want, config);

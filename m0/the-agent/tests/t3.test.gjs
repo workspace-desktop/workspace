@@ -165,12 +165,14 @@ await listThreads('${path}', new Gio.Cancellable(), 60000);`);
     const program = Gio.Subprocess.new(['gjs', '-m', asks], 0);
     for (let n = 0; n < 400 && !read(home + '/pid'); n++) await sleep(20);
     const pid = read(home + '/pid')?.trim();
-    check(pid && !read(home + '/term'), 'the command runs');
+    // A container without an init process keeps an ended one as a zombie.
+    const lives = () => /^State:\s+[^ZX\s]/m.test(read('/proc/' + pid + '/status') ?? '');
+    check(pid && lives() && !read(home + '/term'), 'the command runs');
     program.force_exit();
     for (let n = 0; n < 100 && !read(home + '/term'); n++) await sleep(20);
     check(read(home + '/term'), 'the command hears that nobody waits for it');
-    for (let n = 0; n < 250 && GLib.file_test('/proc/' + pid, GLib.FileTest.EXISTS); n++) await sleep(20);
-    check(!GLib.file_test('/proc/' + pid, GLib.FileTest.EXISTS), 'and ends');
+    for (let n = 0; n < 250 && lives(); n++) await sleep(20);
+    check(!lives(), 'and ends');
     await connection.stop();
     print('T3 connection tests passed.');
 }

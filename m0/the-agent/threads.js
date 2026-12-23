@@ -67,10 +67,15 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
             say: `Here is a new thread${known ? ` in ${label}` : ''}${message ? ' with your message. Press Enter to send it.' : '.'}` + where };
     }
     let threads = cached();
-    let thread = null, several = 0;
+    let thread = null, several = 0, missed = false;
+    const ask = async places => {
+        const answers = await fresh(places);
+        missed ||= answers.includes(null);
+        return answers;
+    };
     if (!name) {
         const places = [...new Set(threads.length ? threads.map(t => t.path) : paths())].slice(0, 3);
-        const answers = await fresh(places);
+        const answers = await ask(places);
         const now = answers.flat().filter(Boolean);
         // A project that answered has no other threads than these.
         threads = threads.filter(t => !answers[places.indexOf(t.path)]);
@@ -79,7 +84,7 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
         // "The Workspace thread" is the newest one of that project.
         const path = findProject(name, [...new Set([...threads.map(t => t.path), ...paths()])]);
         if (path) {
-            const [now] = await fresh([path]);
+            const [now] = await ask([path]);
             thread = (now ?? threads.filter(t => t.path === path)).sort(newest)[0];
             if (now) threads = threads.filter(t => t.path !== path);
         }
@@ -87,13 +92,14 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
             let found = findThreads(name, threads);
             if (!found.length) {
                 const places = [...new Set([...threads.map(t => t.path), ...paths()])].slice(0, 4);
-                threads = (await fresh(places)).flat().filter(Boolean);
+                threads = (await ask(places)).flat().filter(Boolean);
                 found = findThreads(name, threads);
             }
             thread = found[0];
             several = found.length - 1;
         }
     }
+    if (!thread && missed) return { say: "I couldn't reach T3 Code. Open it and ask again." };
     if (!thread) return { say: name ? `I found no T3 Code thread called "${name}".` : 'I found no threads in T3 Code.' };
     const title = short(thread.title);
     const more = several > 0 ? ` ${several === 1 ? 'Another thread has' : `${several} more threads have`} that name.` : '';
