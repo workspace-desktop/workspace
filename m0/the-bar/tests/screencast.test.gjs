@@ -4,7 +4,7 @@
 // Run: dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { SCREENCAST_TOOLTIP, watchScreencast } from '../screencast.js';
+import { SCREENCAST_TOOLTIP, VOICE_TOOLTIP, watchScreencast } from '../screencast.js';
 import * as clock from '../extensions/clock@theshell/extension.js';
 
 const spin = (ms) => {
@@ -27,12 +27,19 @@ const waitFor = (pred, ms = 2000) => {
 // The fake Core: Core1 with only the property, on its own connection.
 const xml = `<node><interface name="org.theshell.Core1">
   <property name="ScreencastActive" type="b" access="read"/>
+  <property name="VoiceLooking" type="b" access="read"/>
+  <method name="StopVoiceWork"/>
 </interface></node>`;
 const iface = Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0];
 const core = Gio.DBusConnection.new_for_address_sync(GLib.getenv('DBUS_SESSION_BUS_ADDRESS'),
     Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null);
 let active = false;
-let reg = core.register_object('/org/theshell/Core', iface, null, () => new GLib.Variant('b', active), null);
+let looking = false;
+let stops = 0;
+let reg = core.register_object('/org/theshell/Core', iface, (_c, _s, _p, _i, _m, _a, inv) => {
+    stops += 1;
+    inv.return_value(null);
+}, (_c, _s, _p, _i, name) => new GLib.Variant('b', name === 'VoiceLooking' ? looking : active), null);
 const busCall = (method, params) => core.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
     'org.freedesktop.DBus', method, params, null, 0, -1, null);
 const own = () => busCall('RequestName', new GLib.Variant('(su)', ['org.theshell.Core', 4]));
@@ -41,6 +48,11 @@ const flip = (v) => {
     active = v;
     core.emit_signal(null, '/org/theshell/Core', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
         new GLib.Variant('(sa{sv}as)', ['org.theshell.Core1', { ScreencastActive: new GLib.Variant('b', v) }, []]));
+};
+const look = (v) => {
+    looking = v;
+    core.emit_signal(null, '/org/theshell/Core', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+        new GLib.Variant('(sa{sv}as)', ['org.theshell.Core1', { VoiceLooking: new GLib.Variant('b', v) }, []]));
 };
 
 // No Core yet: the watcher says false and nothing else.
@@ -131,14 +143,20 @@ spin(100);
         Gio,
         dataDir: GLib.dir_make_tmp('screencast-test-XXXXXX'),
         settings: {},
-        connect: () => 0,
+        connect: (w, sig, f) => {
+            w.handlers = { ...w.handlers, [sig]: f };
+            return 0;
+        },
         onCleanup: (f) => cleanups.push(f),
         logError: (e, m) => printerr(`${m} ${e}`),
         timeoutAdd: () => 0,
         timeoutAddSeconds: () => 0,
     };
-    const button = clock.enable(ctx);
-    const dot = images.find((i) => i.classes.includes('screencast-indicator'));
+    const outer = clock.enable(ctx);
+    const [voice, button] = outer.children;
+    check(voice.classes.includes('voice-indicator') && voice.visible === false, 'Voice has its own sign, hidden at first');
+    check(voice.tooltip === VOICE_TOOLTIP && voice.a11y === VOICE_TOOLTIP, 'the Voice sign says what a click does');
+    const dot = images.find((i) => i.classes.includes('screencast-indicator') && i.visible === false);
     check(!!dot, 'the clock has a screencast indicator');
     check(button.child.children[0] === dot, 'the indicator sits left of the time');
     check(dot.tooltip === SCREENCAST_TOOLTIP && dot.a11y === SCREENCAST_TOOLTIP, 'tooltip and accessible label');
@@ -153,6 +171,13 @@ spin(100);
     flip(false);
     check(waitFor(() => dot.visible === false), 'hidden again when it stops');
     check(button.a11y === time && button.tooltip === null, 'the button drops the sharing note');
+    look(true);
+    check(waitFor(() => voice.visible === true), 'the Voice sign shows while Voice looks');
+    check(dot.visible === false, 'the screencast dot stays off for Voice');
+    voice.handlers.clicked();
+    check(waitFor(() => stops === 1), 'a click on the Voice sign calls StopVoiceWork');
+    look(false);
+    check(waitFor(() => voice.visible === false), 'the Voice sign goes when Voice stops looking');
     for (const f of cleanups) f();
     flip(true);
     spin(150);

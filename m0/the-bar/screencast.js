@@ -1,11 +1,12 @@
 // The bar's screencast indicator follows Core1.ScreencastActive. The Core sets it
-// while the screencast portal reads the screen (wlr-screencopy is offered to the
-// portal and nothing else) and clears it about two seconds after the screencast
-// stops. Plain JS with no gi imports: the caller passes Gio in, so node can still
-// load the extensions that import this.
+// while the screencast portal reads the screen (the capture protocols are offered
+// to the portal and nothing else). It clears it when the portal's last capture
+// session ends, or about two seconds after the last wlr-screencopy frame. Plain JS
+// with no gi imports: the caller passes Gio in, so node can still load the
+// extensions that import this.
 // Test: dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
 
-export const SCREENCAST_PROPERTY = 'ScreencastActive';
+const SCREENCAST_PROPERTY = 'ScreencastActive';
 export const SCREENCAST_ICON = 'media-record-symbolic';
 export const SCREENCAST_TOOLTIP = 'Your screen is being shared';
 
@@ -17,6 +18,28 @@ export const SCREENCAST_TOOLTIP = 'Your screen is being shared';
 // given) and goes no further, since the proxy's signal handlers run straight from
 // the main loop. Returns a stop function.
 export function watchScreencast(Gio, onChange, onError = null) {
+    return watchCoreFlag(Gio, SCREENCAST_PROPERTY, onChange, onError);
+}
+
+// Voice's sign follows Core1.VoiceLooking the same way. The Core sets it while a
+// Voice task looks at or uses the real screens. A click calls StopVoiceWork,
+// which ends Voice's work there as Escape twice does.
+export const VOICE_PROPERTY = 'VoiceLooking';
+export const VOICE_TOOLTIP = 'Voice is looking at your screen. Click to stop.';
+
+export function stopVoiceWork(Gio, onError = null) {
+    Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+        'StopVoiceWork', null, null, Gio.DBusCallFlags.NO_AUTO_START, 2000, null, (conn, res) => {
+            try {
+                conn.call_finish(res);
+            } catch (e) {
+                if (onError) onError(e);
+            }
+        });
+}
+
+// Follow one boolean property of Core1, as described above for ScreencastActive.
+export function watchCoreFlag(Gio, property, onChange, onError = null) {
     let proxy = null;
     let sigs = [];
     let stopped = false;
@@ -33,7 +56,7 @@ export function watchScreencast(Gio, onChange, onError = null) {
     const read = () => {
         let v = false;
         try {
-            const c = proxy?.get_cached_property(SCREENCAST_PROPERTY);
+            const c = proxy?.get_cached_property(property);
             v = c ? c.unpack() === true : false;
         } catch (e) {
             v = false;

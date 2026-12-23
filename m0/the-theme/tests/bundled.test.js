@@ -26,6 +26,11 @@ assert.ok(BUNDLED['themes/workspace.css'].length > 1);
 // edited follows themes/workspace.css.
 assert.ok(BUNDLED['themes/workspace.css'].includes(
     'e46c1e0d9159db8f4755ce48b90f2a5b5a1697c67f1ab2af30151510297137e5'));
+// The Workspace preset carries the theme as it ships, so applying the preset
+// gives the same theme.css as picking the theme.
+const preset = JSON.parse(readFileSync(new URL('presets/workspace-2.json', config), 'utf8'));
+assert.ok(preset.theme_css === readFileSync(new URL('themes/workspace.css', config), 'utf8'),
+    'presets/workspace-2.json theme_css must equal themes/workspace.css');
 assert.equal(bundledThemeFile('', sha256), null);
 assert.equal(bundledThemeFile('window { color: red; }', sha256), null);
 

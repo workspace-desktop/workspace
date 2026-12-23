@@ -63,7 +63,7 @@ export function arrangementToApply(current, cfg, profileName) {
     // shows (`mode`, `theme`) is the profile's when it says so. Everything else under
     // `wallpaper` that the profile does not mention — the desktop-icon settings
     // Appearance keeps at `wallpaper.desktop`, slideshow tuning — is the user's and
-    // stays, exactly like a top-level key (review: every preset defines `wallpaper`,
+    // stays, exactly like a top-level key (every preset defines `wallpaper`,
     // so the top-level carry alone still wiped the icons). This runs even when the
     // profile has no `wallpaper` at all: a user-owned picture survives that too, a
     // profile-owned one does not — the profile that put it there is being replaced

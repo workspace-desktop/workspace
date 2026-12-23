@@ -33,12 +33,27 @@ function watch() {
 }
 
 // The Gio.AppInfoMonitor whose 'changed' signal tells extensions to reload the
-// icons and names they show, or null when there is none. Connect through
-// ctx.connect: this module's own handler is connected first, so the cache is
-// already empty when an extension's handler runs.
-export function appInfoMonitor() {
+// icons and names they show, or null when there is none. This module's own
+// handler is connected first, so the cache is already empty when an extension's
+// handler runs.
+function appInfoMonitor() {
     watch();
     return monitor;
+}
+
+/** Run `onChange` once per burst of .desktop installs, edits or removals. */
+export function onAppsChanged(ctx, onChange, delayMs = 250) {
+    const apps = appInfoMonitor();
+    if (!apps) return;
+    let pending = 0;
+    ctx.connect(apps, 'changed', () => {
+        if (pending) return;
+        pending = ctx.timeoutAdd(delayMs, () => {
+            pending = 0;
+            onChange();
+            return ctx.GLib.SOURCE_REMOVE;
+        });
+    });
 }
 
 function lookup(appId) {

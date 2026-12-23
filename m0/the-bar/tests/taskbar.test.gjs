@@ -25,6 +25,12 @@ if (!GLib.getenv(CHILD)) {
         System.exit(77);
     } else {
         const scratch = GLib.dir_make_tmp('theshell-taskbar-test-XXXXXX');
+        const runtime = `${scratch}/runtime`;
+        GLib.mkdir_with_parents(runtime, 0o700);
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        launcher.setenv('XDG_RUNTIME_DIR', runtime, true);
         // A display number another broadwayd already holds makes ours exit at once:
         // try a few.
         let display = null;
@@ -33,9 +39,10 @@ if (!GLib.getenv(CHILD)) {
             display = `:${40 + Math.floor(Math.random() * 400)}`;
             // --unixsocket replaces the HTTP listener, which otherwise binds port
             // 8080+N on every interface while the test runs.
-            const s = Gio.Subprocess.new([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-            GLib.usleep(300 * 1000); // broadwayd listens within a few ms
+            const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
+            // The socket's name counts one up from the display's.
+            const socket = `${runtime}/broadway${Number(display.slice(1)) + 1}.socket`;
+            for (let n = 0; n < 50 && !GLib.file_test(socket, GLib.FileTest.EXISTS); n++) GLib.usleep(20 * 1000);
             // Let GSubprocess notice an exit (its child watch runs on the main context).
             while (GLib.MainContext.default().iteration(false)) { /* drain */ }
             if (s.get_identifier() !== null) server = s; // still running
@@ -46,7 +53,8 @@ if (!GLib.getenv(CHILD)) {
             let env = GLib.get_environ();
             for (const [k, v] of [
                 [CHILD, '1'], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],
-                ['XDG_DATA_HOME', `${scratch}/data`],
+                ['XDG_DATA_HOME', `${scratch}/data`], ['XDG_CACHE_HOME', `${scratch}/cache`],
+                ['XDG_RUNTIME_DIR', runtime],
                 ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
             ]) env = GLib.environ_setenv(env, k, v, true);
             env = GLib.environ_unsetenv(env, 'WAYLAND_DISPLAY');
@@ -266,6 +274,137 @@ async function runChild() {
         await emit(1);
         await wait(200);
         assert(dockBox.get_first_child() === pin, 'its app closing keeps the pin button');
+
+        // A pinned file shows its cached thumbnail, but not one with too many pixels.
+        {
+            const { default: GdkPixbuf } = await import('gi://GdkPixbuf?version=2.0');
+            const cache = GLib.build_filenamev([GLib.get_user_cache_dir(), 'thumbnails', 'large']);
+            assert(cache.startsWith(state), `scratch cache: ${cache}`);
+            GLib.mkdir_with_parents(cache, 0o700);
+            const files = [['small', 200], ['huge', 2000]].map(([name, px]) => {
+                const path = GLib.build_filenamev([state, `${name}.pdf`]);
+                GLib.file_set_contents(path, name);
+                const file = Gio.File.new_for_path(path);
+                const mtime = file.query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+                    .get_attribute_uint64('time::modified');
+                const picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, px, px);
+                picture.fill(0x3584e4ff);
+                picture.savev(GLib.build_filenamev([cache,
+                    `${GLib.compute_checksum_for_string(GLib.ChecksumType.MD5, file.get_uri(), -1)}.png`]),
+                'png', ['tEXt::Thumb::URI', 'tEXt::Thumb::MTime'], [file.get_uri(), `${mtime}`]);
+                const known = file.query_info('thumbnail::*', Gio.FileQueryInfoFlags.NONE, null);
+                assert(known.get_attribute_boolean('thumbnail::is-valid-large'), `${name}: a valid thumbnail`);
+                return { kind: 'file', path };
+            });
+            const dir = GLib.build_filenamev([state, 'dock-files']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([dir, 'pins.json']), JSON.stringify(files));
+            const { widget: row } = dock.enable({ ...ctx, dataDir: dir });
+            const image = (w) => {
+                if (w instanceof Gtk.Image) return w;
+                for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+                    const found = image(c);
+                    if (found) return found;
+                }
+                return null;
+            };
+            const icons = () => [row.get_first_child(), row.get_last_child()].map((b) => image(b).get_gicon());
+            for (let i = 0; i < 40 && !(icons()[0] instanceof Gdk.Texture); i++) await wait(50);
+            await wait(200);
+            const [small, huge] = icons();
+            assert(small instanceof Gdk.Texture && small.get_width() === 200, `the thumbnail: ${small}`);
+            assert(huge instanceof Gio.ThemedIcon, `too large, so the icon of its type: ${huge}`);
+        }
+
+        // The two on one bar: the same marks, also when the dock's own file has old
+        // ones, and a choice in the taskbar's menu counts for both.
+        {
+            const barState = GLib.build_filenamev([state, 'theshell', 'bar']);
+            const both = {
+                ...ctx,
+                barEdge: 'left',
+                settings: { indicators: { position: 'left', focused: 'dots', running: 'dots' } },
+                extensionEnabled: () => true,
+            };
+            const dirs = {};
+            for (const uuid of ['taskbar@theshell', 'pinned-dock@theshell']) {
+                dirs[uuid] = GLib.build_filenamev([barState, uuid]);
+                GLib.mkdir_with_parents(dirs[uuid], 0o700);
+            }
+            const dockFile = GLib.build_filenamev([dirs['pinned-dock@theshell'], 'settings.json']);
+            const taskbarFile = GLib.build_filenamev([dirs['taskbar@theshell'], 'settings.json']);
+            const readJson = (file) => JSON.parse(new TextDecoder().decode(GLib.file_get_contents(file)[1]));
+            GLib.file_set_contents(dockFile, JSON.stringify(
+                { reverse: false, indicators: { position: 'bottom', focused: 'solid', running: 'dots' } }));
+            GLib.file_set_contents(GLib.build_filenamev([dirs['pinned-dock@theshell'], 'pins.json']),
+                JSON.stringify([{ kind: 'app', app: 'gimp' }]));
+            windows = [win(3, 'gimp', 'three'), win(2, 'foot', 'two')];
+            await setWindows(windows);
+            const pinned = dock.enable({ ...both, dataDir: dirs['pinned-dock@theshell'] });
+            const bar = enable({ ...both, dataDir: dirs['taskbar@theshell'] });
+            await wait(300);
+            const marks = () => [pinned.widget, bar.widget].map((w) => {
+                const st = w.get_first_child().get_child().get_last_child().indicatorState();
+                assert(st.running, 'the app runs');
+                return `${st.position} ${st.styleFocused} ${st.styleRunning}`;
+            }).join(', ');
+            const menu = (part, label) => part.contextMenu(1e6, 1e6).find((e) => e.label === label);
+            assert(marks() === 'left dots dots, left dots dots', `marks: ${marks()}`);
+            // One icon for each app beside the pinned ones, until the user says otherwise.
+            const icons = async (list) => {
+                windows = list;
+                await setWindows(windows);
+                await emit(1);
+                await wait(200);
+                let n = 0;
+                for (let c = bar.widget.get_first_child(); c; c = c.get_next_sibling()) n += 1;
+                return n;
+            };
+            const two = [...windows, win(4, 'foot', 'another')];
+            assert(menu(bar, 'Group windows').checked && await icons(two) === 1, 'one icon for two windows');
+            menu(bar, 'Group windows').activate();
+            assert(await icons(two) === 2 && readJson(taskbarFile).group === false, 'a choice in the menu counts');
+            menu(bar, 'Group windows').activate();
+            await icons(two.slice(0, 2));
+            menu(bar, 'Reverse order').activate();
+            assert(Object.keys(readJson(taskbarFile).indicators).length === 0, 'only a choice is saved');
+            menu(bar, 'Indicators').choices.find((c) => c.label === 'Right').activate();
+            menu(bar, 'Focused style').choices.find((c) => c.label === 'Pill').activate();
+            assert(JSON.stringify(readJson(taskbarFile).indicators) === '{"position":"right","focused":"pill"}',
+                `saved: ${JSON.stringify(readJson(taskbarFile))}`);
+            await wait(200);
+            assert(marks() === 'right pill dots, right pill dots', `marks after a choice: ${marks()}`);
+            // The list of an app's windows opens away from the edge and stays long
+            // enough for the pointer to reach it.
+            {
+                const window = new Gtk.Window({ child: pinned.widget });
+                window.present();
+                const pin = pinned.widget.get_first_child();
+                const all = pin.observe_controllers();
+                const motion = [...Array(all.get_n_items()).keys()].map((i) => all.get_item(i))
+                    .filter((c) => c instanceof Gtk.EventControllerMotion);
+                assert(motion.some((c) => c.propagation_limit === Gtk.PropagationLimit.NONE),
+                    'the icon knows of the pointer over its list');
+                const point = (name) => motion.forEach((c) => c.emit(name, ...(name === 'enter' ? [1, 1] : [])));
+                point('enter');
+                await wait(450);
+                const list = pin._hoverPop;
+                assert(list?.get_position() === Gtk.PositionType.RIGHT, `the list opens at ${list?.get_position()}`);
+                point('leave');
+                await wait(120);
+                point('enter');
+                await wait(400);
+                assert(pin._hoverPop === list && list.visible, 'the list waits for the pointer');
+                assert(!pin.has_tooltip, 'no label over the list');
+                point('leave');
+                await wait(400);
+                assert(!pin._hoverPop && !list.get_parent() && pin.has_tooltip, 'and closes without it');
+                window.child = null;
+                window.destroy();
+            }
+            menu(pinned, 'Reverse order').activate();
+            assert(!('indicators' in readJson(dockFile)), 'the dock saves no marks');
+        }
 
         // An app is installed while its window is open: the button picks up the
         // icon from the new .desktop entry without being rebuilt.

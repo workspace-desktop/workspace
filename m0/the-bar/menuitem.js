@@ -9,6 +9,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 
 import { normalizeEntry } from './menuentry.js';
+import { wrapTip } from '../the-theme/tooltip.js';
 
 const MAX_LABEL_CHARS = 40;
 const MAX_VALUE_CHARS = 16;
@@ -21,7 +22,7 @@ const MAX_TOOLTIP_CHARS = 300;
 function rowLabel(text) {
     const l = new Gtk.Label({ label: text, xalign: 0, hexpand: true, max_width_chars: MAX_LABEL_CHARS });
     l.set_ellipsize(2 /* Pango MIDDLE */);
-    if (text.length > MAX_LABEL_CHARS) l.set_tooltip_text(text.slice(0, MAX_TOOLTIP_CHARS));
+    if (text.length > MAX_LABEL_CHARS) l.set_tooltip_text(wrapTip(text.slice(0, MAX_TOOLTIP_CHARS)));
     return l;
 }
 

@@ -1,0 +1,270 @@
+[
+  {
+    "id": 33,
+    "type": "PipeWire:Interface:Client",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "change-mask": [
+        "props"
+      ],
+      "props": {
+        "application.name": "WirePlumber",
+        "application.process.binary": "wireplumber",
+        "application.process.host": "host",
+        "application.process.id": 1201,
+        "application.process.user": "user",
+        "core.version": "1.6.10",
+        "module.id": 2,
+        "object.id": 33,
+        "object.serial": 33,
+        "pipewire.access": "unrestricted",
+        "pipewire.access.effective": "unrestricted",
+        "pipewire.protocol": "protocol-native",
+        "pipewire.sec.gid": 1000,
+        "pipewire.sec.pid": 1201,
+        "pipewire.sec.socket": "pipewire-0-manager",
+        "pipewire.sec.uid": 1000
+      }
+    }
+  },
+  {
+    "id": 100,
+    "type": "PipeWire:Interface:Client",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "change-mask": [
+        "props"
+      ],
+      "props": {
+        "application.name": "Zen",
+        "application.process.binary": "zen",
+        "application.process.host": "host",
+        "application.process.id": 2210,
+        "application.process.user": "user",
+        "core.version": "1.6.10",
+        "module.id": 2,
+        "object.id": 100,
+        "object.serial": 100,
+        "pipewire.access": "flatpak",
+        "pipewire.access.effective": "flatpak",
+        "pipewire.protocol": "protocol-native",
+        "pipewire.sec.gid": 1000,
+        "pipewire.sec.pid": 2210,
+        "pipewire.sec.socket": "pipewire-0",
+        "pipewire.sec.uid": 1000,
+        "pipewire.access.portal.app_id": "app.zen_browser.zen",
+        "pipewire.client.access": "flatpak"
+      }
+    }
+  },
+  {
+    "id": 98,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "max-input-ports": 0,
+      "max-output-ports": 64,
+      "change-mask": [
+        "input-ports",
+        "output-ports",
+        "state",
+        "props",
+        "params"
+      ],
+      "n-input-ports": 0,
+      "n-output-ports": 1,
+      "state": "running",
+      "error": null,
+      "props": {
+        "client.id": 33,
+        "media.class": "Video/Source",
+        "node.name": "v4l2_input.pci-0000_02_00.0-usb-0_1.3_1.0",
+        "object.id": 98,
+        "object.serial": 107,
+        "device.api": "v4l2",
+        "factory.name": "api.v4l2.source",
+        "media.role": "Camera",
+        "node.description": "USB Webcam (V4L2)",
+        "node.nick": "USB Webcam",
+        "object.path": "v4l2:/dev/video1"
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 99,
+    "type": "PipeWire:Interface:Port",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "direction": "output",
+      "change-mask": [
+        "props",
+        "params"
+      ],
+      "props": {
+        "format.dsp": "32 bit float RGBA",
+        "node.id": 98,
+        "object.id": 99,
+        "port.direction": "out",
+        "port.id": 0,
+        "port.name": "capture_1"
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 48,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "max-input-ports": 0,
+      "max-output-ports": 64,
+      "change-mask": [
+        "input-ports",
+        "output-ports",
+        "state",
+        "props",
+        "params"
+      ],
+      "n-input-ports": 0,
+      "n-output-ports": 1,
+      "state": "suspended",
+      "error": null,
+      "props": {
+        "client.id": 33,
+        "media.class": "Audio/Source",
+        "node.name": "alsa_input.usb-Webcam-02.mono-fallback",
+        "object.id": 48,
+        "object.serial": 68
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 130,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "max-input-ports": 64,
+      "max-output-ports": 0,
+      "change-mask": [
+        "input-ports",
+        "output-ports",
+        "state",
+        "props",
+        "params"
+      ],
+      "n-input-ports": 1,
+      "n-output-ports": 0,
+      "state": "running",
+      "error": null,
+      "props": {
+        "client.id": 100,
+        "media.class": "Stream/Input/Video",
+        "node.name": "webrtc-consume-stream",
+        "object.id": 130,
+        "object.serial": 270,
+        "media.category": "Capture",
+        "media.role": "Camera",
+        "media.type": "Video"
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 131,
+    "type": "PipeWire:Interface:Port",
+    "version": 3,
+    "permissions": [
+      "r",
+      "w",
+      "x",
+      "m"
+    ],
+    "info": {
+      "direction": "input",
+      "change-mask": [
+        "props",
+        "params"
+      ],
+      "props": {
+        "format.dsp": "32 bit float RGBA",
+        "node.id": 130,
+        "object.id": 131,
+        "port.direction": "in",
+        "port.id": 0,
+        "port.name": "input_0"
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 132,
+    "type": "PipeWire:Interface:Link",
+    "version": 3,
+    "permissions": [
+      "r",
+      "x"
+    ],
+    "info": {
+      "output-node-id": 98,
+      "output-port-id": 99,
+      "input-node-id": 130,
+      "input-port-id": 131,
+      "change-mask": [
+        "state",
+        "format",
+        "props"
+      ],
+      "state": "active",
+      "error": null,
+      "format": {},
+      "props": {
+        "client.id": 33,
+        "factory.id": 21,
+        "link.input.node": 130,
+        "link.input.port": 131,
+        "link.output.node": 98,
+        "link.output.port": 99,
+        "object.id": 132,
+        "object.serial": 332
+      }
+    }
+  }
+]

@@ -16,8 +16,12 @@ let next = 0;
  * A new file for what an app prints: { name, fd, close() }, or null. The caller
  * closes it once the app has it.
  */
-export function newLog(dir = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace-launch'])) {
+export function newLog() {
+    // Without a runtime folder the file would lie on the disk, where the Core never looks.
+    const run = GLib.getenv('XDG_RUNTIME_DIR');
+    if (!run) return null;
     try {
+        const dir = GLib.build_filenamev([run, 'workspace-launch']);
         if (GLib.mkdir_with_parents(dir, 0o700) !== 0) return null;
         const name = `${new Gio.Credentials().get_unix_pid()}-${GLib.get_monotonic_time()}-${next++}.log`;
         const stream = Gio.File.new_for_path(GLib.build_filenamev([dir, name])).append_to(Gio.FileCreateFlags.PRIVATE, null);

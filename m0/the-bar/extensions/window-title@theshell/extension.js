@@ -1,3 +1,4 @@
+import { barPopover, positionAway } from '../../popover.js';
 // Window Title — the focused window's icon + title (org.theshell.Windows1),
 // the load-bearing widget of the Unity/macOS panel layout. Shows the shell
 // name when nothing is focused. Click toggles the overview (the closest
@@ -25,8 +26,8 @@ const WINDOWS_IFACE = `
   </interface>
 </node>`;
 
-import { appInfoMonitor, desktopAppInfo } from '../../appinfo.js';
-import { makeRefresher } from '../../winlist.js';
+import { desktopAppInfo, onAppsChanged } from '../../appinfo.js';
+import { fullScreenEntry, makeRefresher } from '../../winlist.js';
 
 const MAX_CHARS = 60;
 
@@ -217,19 +218,10 @@ export function enable(ctx) {
     }
 
     // An app installed, removed or edited: the shown icon may be out of date.
-    const apps = appInfoMonitor();
-    if (apps) {
-        let pending = 0;
-        ctx.connect(apps, 'changed', () => {
-            if (pending) return;
-            pending = ctx.timeoutAdd(250, () => {
-                pending = 0;
-                shownApp = null; // reload the icon on the next sync
-                sync();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
-    }
+    onAppsChanged(ctx, () => {
+        shownApp = null; // reload the icon on the next sync
+        sync();
+    });
 
     const toggleOverview = () => {
         try {
@@ -260,7 +252,7 @@ export function enable(ctx) {
         const siblingsNow = () => (w.appId ? allWins.filter((x) => x.appId === w.appId) : [{ id: w.id }]);
         const siblings = siblingsNow();
         const maximized = w.states.includes('maximized');
-        const fullscreen = w.states.includes('fullscreen');
+        const full = fullScreenEntry(w.states);
         const info = w.appId ? desktopAppInfo(w.appId) : null;
         const out = [];
         if (info) {
@@ -272,7 +264,7 @@ export function enable(ctx) {
         out.push(['Minimize', () => setState(w.id, 'minimized', true)]);
         out.push([`Hide ${name}`, () => { for (const x of siblingsNow()) setState(x.id, 'minimized', true); }]);
         out.push([maximized ? 'Restore size' : 'Maximize', () => setState(w.id, 'maximized', !maximized)]);
-        out.push([fullscreen ? 'Leave full screen' : 'Full screen', () => setState(w.id, 'fullscreen', !fullscreen)]);
+        out.push([full.label, () => setState(w.id, full.state, full.value)]);
         out.push(null);
         out.push(['Close window', () => closeWin(w.id)]);
         out.push([siblings.length > 1 ? `Quit all ${siblings.length} ${name} windows` : `Quit ${name}`,
@@ -287,15 +279,12 @@ export function enable(ctx) {
         if (focusStale) return;
         if (!focusedWin) { toggleOverview(); return; }
         if (!menu) {
-            menu = new Gtk.Popover({ has_arrow: false });
+            menu = barPopover(Gtk);
             menu.add_css_class('theshell-menu');
             menu.add_css_class('window-title-menu');
             menu.set_parent(button);
         }
-        // Open away from the bar's edge, as the other bar menus do.
-        const away = { top: Gtk.PositionType.BOTTOM, bottom: Gtk.PositionType.TOP,
-            left: Gtk.PositionType.RIGHT, right: Gtk.PositionType.LEFT };
-        menu.set_position(away[ctx.barEdge] ?? Gtk.PositionType.BOTTOM);
+        menu.set_position(positionAway(Gtk, ctx.barEdge));
         menuFor = focusedWin.id;
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
         for (const entry of menuEntries(focusedWin)) {

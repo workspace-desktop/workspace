@@ -344,7 +344,7 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
     // A command of the user, such as a widget's `playerctl next`, is no app: when
     // it ends with an error, that does not mean that something did not start.
-    const command = !name && argv[1] === '-c';
+    const command = !name && isScriptFlag(argv[1]);
     const failure = { name: name || GLib.path_get_basename(argv[0] || '?'), argv, dir: workDir ?? '', pid: 0 };
     const out = newLog();
     let pid = 0;

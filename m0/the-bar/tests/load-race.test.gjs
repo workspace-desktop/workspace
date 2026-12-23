@@ -114,8 +114,9 @@ async function runChild() {
     const state = GLib.get_user_state_dir();
     if (!GLib.path_get_basename(GLib.path_get_dirname(state)).startsWith('theshell-load-race-'))
         throw new Error('not running in the scratch state dir; refusing to touch real bar state');
-    // A hung load must fail the test, not stall it.
-    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+    // A hung load must fail the test, not stall it. The whole run takes about
+    // 28 s, so the bound leaves room for a loaded machine.
+    GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
         printerr('FAIL timed out');
         System.exit(1);
     });
@@ -842,6 +843,52 @@ export function enable() { throw new Error('enable fails on purpose'); }
     check(!host._knownDirs.has(FA) && host._knownDirs.get(FB) === fDir && !host._exts.has(FA) && !host._exts.has(FB),
         `a failed stale load forgets A's folder (A ${host._knownDirs.get(FA)}, B ${host._knownDirs.get(FB)})`);
     invariants('24 failed stale load');
+
+    // 25. Reloads of an unchanged file (a settings change, two overlapping loads)
+    //     mount a module of their own: the staged path disables the old instance
+    //     after enabling the new one, and with one shared module that disable()
+    //     would clear what the new enable() set up.
+    const MS = 'module-state@test';
+    const msDir = `${extraRoot}/module-state`;
+    GLib.mkdir_with_parents(msDir, 0o755);
+    GLib.file_set_contents(`${msDir}/metadata.json`, manifestOf(MS));
+    GLib.file_set_contents(`${msDir}/extension.js`, `let live = false;
+export function enable(ctx) { live = true; return new ctx.Gtk.Label({ label: 'MS' }); }
+export function disable() { live = false; }
+export function isLive() { return live; }
+`);
+    host.applyPlacement([...placementNow(), { uuid: MS, slot: 'end' }]);
+    await host._loadExtension(msDir);
+    const msFirst = host._exts.get(MS)?.mod;
+    check(msFirst?.isLive() === true, 'the module-state extension is live');
+    await host._loadExtension(msDir);
+    const msSecond = host._exts.get(MS)?.mod;
+    check(msSecond && msSecond !== msFirst && msSecond.isLive(),
+        'a reload of the unchanged file mounts its own module, still live');
+    await Promise.all([host._loadExtension(msDir), host._loadExtension(msDir)]);
+    check(host._exts.get(MS)?.mod?.isLive() === true, 'two overlapping loads leave the mounted module live');
+    // An enable() that throws leaves module state behind: the next load must not
+    // enable that module a second time.
+    const ET = 'enable-twice@test';
+    const etDir = `${extraRoot}/enable-twice`;
+    GLib.mkdir_with_parents(etDir, 0o755);
+    GLib.file_set_contents(`${etDir}/metadata.json`, manifestOf(ET));
+    GLib.file_set_contents(`${etDir}/extension.js`, `let enables = 0;
+export function enable(ctx) {
+    enables++;
+    if (globalThis.__wsFailEnable) throw new Error('enable fails on purpose');
+    return new ctx.Gtk.Label({ label: 'ET' });
+}
+export function enableCount() { return enables; }
+`);
+    host.applyPlacement([...placementNow(), { uuid: ET, slot: 'end' }]);
+    globalThis.__wsFailEnable = true;
+    await host._loadExtension(etDir).catch(() => { /* fails on purpose */ });
+    globalThis.__wsFailEnable = false;
+    await host._loadExtension(etDir);
+    check(host._exts.get(ET)?.mod?.enableCount() === 1,
+        `after a failed enable() the next load enables a fresh module (count ${host._exts.get(ET)?.mod?.enableCount()})`);
+    invariants('25 module per reload');
 
     for (const e of host._exts.values()) e.monitor?.cancel();
     if (failed) System.exit(1);

@@ -14,7 +14,7 @@ import GLib from 'gi://GLib';
 import { barTranslucency } from '../the-theme/translucency.js';
 import { resolveConfigPath as resolveShared, userConfigPath } from '../the-theme/config-path.js';
 
-export const CONFIG_VERSION = 1;
+const CONFIG_VERSION = 1;
 
 // Mode presets: the field defaults a `mode` selects. Any field is overridable per-bar
 // (resolution: explicit field → mode preset → BAR_DEFAULTS).
@@ -67,18 +67,12 @@ const EDGES = ['top', 'bottom', 'left', 'right'];
 const ALIGNS = ['start', 'center', 'end'];
 const LAYERS = ['background', 'bottom', 'top', 'overlay'];
 const KEYBOARDS = ['none', 'on-demand', 'exclusive'];
-// Visibility / reveal behaviour. 'always' and 'overview' act today; 'autohide' /
-// 'dodge' are RESERVED so the model + schema are complete (validated now, implemented
-// later): 'autohide' = hidden off-edge, slides out on mouse hover; 'dodge' = smart-hide
-// under an overlapping or fullscreen window; 'overview' = GNOME-dash style, hidden until
-// the overview opens (bar.js follows Overview1.StateChanged — keep it on layer:top so it
-// renders above the overview backdrop).
 const REVEALS = ['always', 'autohide', 'dodge', 'overview'];
 const SLOTS = ['start', 'center', 'end'];
 
 // The session must ALWAYS boot: when nothing loads, synthesize today's single top bar
 // with all discovered extensions at their default slots (the `items: []`-absent path).
-export function builtinFallback() {
+function builtinFallback() {
     return {
         version: CONFIG_VERSION,
         bars: [resolveBar({ id: 'top-bar', name: 'Top Bar', mode: 'bar' })],
@@ -157,8 +151,8 @@ export function loadConfig(selfDir) {
         return fallback();
     }
     tracing(`[config] loaded ${bars.length} bar(s) from ${path}`);
-    // `shell` rides along for consumers like applyAccent — dropping it here
-    // silently disabled the accent everywhere (Sol review).
+    // `shell` rides along for consumers like the per-bar translucency
+    // (barAlpha in bar.js). Dropping it here once silently disabled the accent.
     return { version, bars, shell };
 }
 
@@ -263,62 +257,52 @@ export function fileMtime(path) {
     }
 }
 
-// Apply an edit to one bar in the RAW config file on disk and write it back (atomically,
-// so the FileMonitor sees one clean change and the bar hot-reloads). Edits the raw user
-// config — NOT the resolved one — so only the changed field is touched and the user's
-// formatting/intent is preserved. Returns true on success. Used by the right-click editor.
-export function writeBarEdit(path, barId, changes) {
-    if (!path || typeof barId !== 'string') return false;
+function mutateBars(path, label, mutate) {
+    if (!path) return false;
     try {
         const before = fileMtime(path);
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok) return false;
         const raw = JSON.parse(new TextDecoder().decode(bytes));
         if (typeof raw !== 'object' || raw === null || !Array.isArray(raw.bars)) return false;
+        if (!mutate(raw)) return false;
+        if (fileMtime(path) !== before) {
+            log(`[config] ${label}: ${path} changed under us; not overwriting`);
+            return false;
+        }
+        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
+    } catch (e) {
+        logError(e, `[config] ${label} failed`);
+        return false;
+    }
+}
+
+// Apply an edit to one bar in the RAW config file on disk and write it back atomically.
+export function writeBarEdit(path, barId, changes) {
+    if (typeof barId !== 'string') return false;
+    return mutateBars(path, `writeBarEdit '${barId}'`, (raw) => {
         const bar = raw.bars.find((b) => b && typeof b === 'object' && b.id === barId);
         if (!bar) {
             log(`[config] writeBarEdit: no bar '${barId}' in ${path}`);
             return false;
         }
         Object.assign(bar, changes);
-        if (fileMtime(path) !== before) {
-            log(`[config] writeBarEdit: ${path} changed under us; not overwriting`);
-            return false;
-        }
-        // GLib.file_set_contents writes via a temp file + rename, so the write is atomic
-        // and the watcher (which keys on the basename, incl. the rename destination) fires.
-        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
-    } catch (e) {
-        logError(e, `[config] writeBarEdit failed for '${barId}'`);
-        return false;
-    }
+        return true;
+    });
 }
 
-// Remove a bar entirely from the on-disk config (the editor's "Delete bar"). Preserves all
-// other config values. Returns true if the bar was present and the write succeeded.
+// Remove a bar entirely from the on-disk config (the editor's "Delete bar").
 export function deleteBar(path, barId) {
-    if (!path || typeof barId !== 'string') return false;
-    try {
-        const mtime = fileMtime(path);
-        const [ok, bytes] = GLib.file_get_contents(path);
-        if (!ok) return false;
-        const raw = JSON.parse(new TextDecoder().decode(bytes));
-        if (typeof raw !== 'object' || raw === null || !Array.isArray(raw.bars)) return false;
+    if (typeof barId !== 'string') return false;
+    return mutateBars(path, `deleteBar '${barId}'`, (raw) => {
         const before = raw.bars.length;
         raw.bars = raw.bars.filter((b) => !(b && typeof b === 'object' && b.id === barId));
         if (raw.bars.length === before) {
             log(`[config] deleteBar: no bar '${barId}' in ${path}`);
             return false;
         }
-        if (fileMtime(path) !== mtime) {
-            log(`[config] deleteBar: ${path} changed under us; not overwriting`);
-            return false;
-        }
-        return GLib.file_set_contents(path, `${JSON.stringify(raw, null, 2)}\n`);
-    } catch (e) {
-        logError(e, `[config] deleteBar failed for '${barId}'`);
-        return false;
-    }
+        return true;
+    });
 }
 
 // length: 'fill' | 'fit' | '<n>%' | '<n>px' (anything else → 'fill').

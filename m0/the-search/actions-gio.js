@@ -8,7 +8,7 @@ import { tilingModeFor } from './actions.js';
 
 /** Longest a status or toggle command may take before it counts as failed. */
 const RUN_TIMEOUT_MS = 5000;
-/** Longest a D-Bus call may take. Confirm waits for the user. */
+/** Longest a D-Bus call may take. Confirm waits for the user, logind for a password when polkit asks. */
 const CALL_TIMEOUT_MS = 10000;
 const NO_TIMEOUT = 0x7fffffff;
 
@@ -35,7 +35,7 @@ export function gioBackend({ GLib, Gio }) {
         call(bus, name, path, iface, method, args) {
             const conn = bus === 'system' ? Gio.DBus.system : Gio.DBus.session;
             const params = args ? new GLib.Variant(args.sig, args.values) : null;
-            const timeout = method === 'Confirm' ? NO_TIMEOUT : CALL_TIMEOUT_MS;
+            const timeout = method === 'Confirm' || name === 'org.freedesktop.login1' ? NO_TIMEOUT : CALL_TIMEOUT_MS;
             return new Promise((resolve, reject) => {
                 conn.call(name, path, iface, method, params, null, Gio.DBusCallFlags.NONE, timeout, null, (c, res) => {
                     try {

@@ -1,3 +1,6 @@
+import { barPopover, positionAway } from '../../popover.js';
+import { isClosedError } from '../../subprocess.js';
+
 // Application Launcher, a start menu on a bar button. Three styles, chosen per
 // placement:
 //
@@ -18,12 +21,17 @@
 // Per-placement settings (items[].settings):
 //   { "style": "kickoff" | "tiles" | "centered",
 //     "favorites": ["firefox", "org.gnome.Nautilus"],  // desktop ids, no .desktop
-//     "icon": "start-here-symbolic",                   // the button's theme icon
+//     "icon": "workspace-logo-symbolic",               // the button's theme icon
 //     "search": true }   // a search field next to the button (default false)
 // With no favorites configured, a small set of well-known installed apps is
 // detected so the default view is never empty.
 //
 // Launching inherits the bar's environment, so apps open INSIDE the shell.
+
+import { holdClicks } from '../../../the-theme/clicks.js';
+import { recentFiles as readRecentFiles } from '../../../the-theme/privacy.js';
+import { rankApps } from '../../../the-launcher/app-search.js';
+import { searchFieldsOfInfo } from '../../../the-launcher/apps.js';
 
 const CATEGORIES = [
     // [sidebar label, icon, XDG category matchers]
@@ -47,37 +55,17 @@ const DEFAULT_FAVORITE_IDS = [
     'org.gnome.TextEditor', 'org.kde.kate', 'code', 'codium',
 ];
 
-function isClosedError(ctx, err) {
-    try {
-        return (
-            err instanceof ctx.GLib.Error &&
-            (err.matches(ctx.Gio.IOErrorEnum, ctx.Gio.IOErrorEnum.CLOSED) ||
-                err.matches(ctx.Gio.DBusError, ctx.Gio.DBusError.DISCONNECTED))
-        );
-    } catch (e) {
-        return false;
-    }
-}
-
 const STYLES = ['kickoff', 'tiles', 'centered'];
 // A theme icon name, nothing that could be read as a path.
 const ICON_NAME = /^[A-Za-z0-9_.-]{1,80}$/;
 // Most results the taskbar search field lists.
 const SEARCH_RESULTS = 8;
 
-// Search order: names that start with the query, then names with a word that
-// does, then any other match. Pure, so it is testable without GTK.
+// Search order: the shell's app search (the-launcher/app-search.js), the same
+// rules as the overview, the launcher and the app grid. Apps carry their
+// search fields in `search`.
 export function rankMatches(apps, query, limit = Infinity) {
-    const q = `${query}`.trim().toLowerCase();
-    if (!q) return [];
-    const tiers = [[], [], []];
-    for (const a of apps) {
-        const name = a.name.toLowerCase();
-        if (name.startsWith(q)) tiers[0].push(a);
-        else if (name.split(/[\s._-]+/).some((w) => w.startsWith(q))) tiers[1].push(a);
-        else if (a.lower.includes(q)) tiers[2].push(a);
-    }
-    return tiers.flat().slice(0, limit);
+    return rankApps(apps, `${query}`, { limit });
 }
 
 // The heading letter an app files under in the "tiles" list: A to Z (an
@@ -115,7 +103,7 @@ export function enable(ctx) {
     const style = STYLES.includes(ctx.settings?.style) ? ctx.settings.style : 'kickoff';
     const iconName = typeof ctx.settings?.icon === 'string' && ICON_NAME.test(ctx.settings.icon)
         ? ctx.settings.icon
-        : 'start-here-symbolic';
+        : 'workspace-logo-symbolic';
     const withSearch = ctx.settings?.search === true;
 
     // One-time CSS (display-guarded: module state resets on reload).
@@ -188,10 +176,15 @@ export function enable(ctx) {
                 const name = info.get_display_name() || info.get_name() || '';
                 if (!name) continue;
                 const cats = (info.get_categories?.() || '').split(';').filter(Boolean);
+                let fields = null;
                 apps.push({
                     info,
                     name,
-                    lower: `${name} ${info.get_description() || ''}`.toLowerCase(),
+                    // Built on the first search, not on every open.
+                    get search() {
+                        fields ??= searchFieldsOfInfo(info);
+                        return fields;
+                    },
                     categories: cats,
                 });
             } catch (e) { /* one broken .desktop must not empty the menu */ }
@@ -305,7 +298,7 @@ export function enable(ctx) {
     };
 
     // ---- panel ---------------------------------------------------------------------
-    const pop = new Gtk.Popover();
+    const pop = barPopover(Gtk);
     pop.add_css_class('theshell-menu');
     pop.add_css_class(`start-${style}`);
     pop.set_parent(btn);
@@ -322,6 +315,7 @@ export function enable(ctx) {
         const body = new Gtk.Box({ spacing: 10, vexpand: true });
         const sidebar = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE, valign: Gtk.Align.FILL });
         sidebar.add_css_class('kickoff-sidebar');
+        holdClicks(Gtk, sidebar);
         const sideScroll = new Gtk.ScrolledWindow({ propagate_natural_width: true });
         sideScroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
         sideScroll.set_child(sidebar);
@@ -396,8 +390,8 @@ export function enable(ctx) {
         };
 
         const currentList = () => {
-            const q = search.get_text().trim().toLowerCase();
-            if (q) return apps.filter((a) => a.lower.includes(q));
+            const q = search.get_text().trim();
+            if (q) return rankMatches(apps, q);
             const row = sidebar.get_selected_row();
             if (!row || row._filter === null) return favoriteApps();
             return apps.filter(row._filter);
@@ -526,6 +520,7 @@ export function enable(ctx) {
             single_click_activate: true,
         });
         list.add_css_class('start-list');
+        holdClicks(Gtk, list);
         const listScroll = new Gtk.ScrolledWindow({ vexpand: true });
         listScroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
         listScroll.set_child(list);
@@ -618,48 +613,10 @@ export function enable(ctx) {
         };
     };
 
-    // Recently used files, newest first, the Dash's source: entries their app did
-    // not mark private. Whether a file still exists is checked later, off the main
-    // loop (fillRecent), because RecentInfo.exists() stats the file right here and
-    // a stale entry on a hung network mount would freeze the whole bar.
-    const recentFiles = (limit) => {
-        const ts = (it) => {
-            try {
-                const m = it.get_modified();
-                return typeof m === 'number' ? m : (m?.to_unix?.() ?? 0);
-            } catch (e) {
-                return 0;
-            }
-        };
-        try {
-            return Gtk.RecentManager.get_default()
-                .get_items()
-                .filter((it) => {
-                    try {
-                        return !it.get_private_hint();
-                    } catch (e) {
-                        return false;
-                    }
-                })
-                .sort((a, b) => ts(b) - ts(a))
-                .slice(0, limit)
-                .map((it) => ({
-                    uri: (() => {
-                        try {
-                            return it.get_uri();
-                        } catch (e) {
-                            return null;
-                        }
-                    })(),
-                    name: it.get_display_name() || it.get_short_name() || it.get_uri(),
-                    mime: it.get_mime_type() || '',
-                    when: ts(it),
-                }))
-                .filter((f) => typeof f.uri === 'string' && f.uri !== '');
-        } catch (e) {
-            return [];
-        }
-    };
+    // Recently used files, newest first, the Dash's source. Existence is checked
+    // later off the main loop (fillRecent) so a hung network mount cannot stall
+    // the bar.
+    const recentFiles = (limit) => readRecentFiles(Gtk, { limit });
 
     const buildCentered = () => {
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 10 });
@@ -926,15 +883,6 @@ export function enable(ctx) {
         const x = Math.round(root.get_width() / 2 - bounds.get_x());
         pop.set_pointing_to(new Gdk.Rectangle({ x: x - 1, y: 0, width: 2, height: btn.get_height() }));
     };
-    // Away from the bar's edge, read at each open: the bar may have moved.
-    const sideFor = () => ({
-        top: Gtk.PositionType.BOTTOM,
-        bottom: Gtk.PositionType.TOP,
-        left: Gtk.PositionType.RIGHT,
-        right: Gtk.PositionType.LEFT,
-    })[ctx.barEdge] ?? Gtk.PositionType.BOTTOM;
-    if (style !== 'kickoff') pop.set_has_arrow(false);
-
     ctx.connect(btn, 'clicked', () => {
         if (pop.get_visible()) {
             pop.popdown();
@@ -942,7 +890,7 @@ export function enable(ctx) {
         }
         rescan();
         panel.onOpen();
-        if (style !== 'kickoff') pop.set_position(sideFor());
+        if (style !== 'kickoff') pop.set_position(positionAway(Gtk, ctx.barEdge));
         if (style === 'centered') centerOnScreen();
         pop.popup();
         panel.focus.grab_focus();
@@ -971,7 +919,7 @@ export function enable(ctx) {
         field.set_tooltip_text('Search apps');
         field.update_property([Gtk.AccessibleProperty.LABEL], ['Search apps']);
 
-        const spop = new Gtk.Popover({ has_arrow: false });
+        const spop = barPopover(Gtk);
         searchPop = spop;
         spop.add_css_class('theshell-menu');
         spop.add_css_class('start-search');
@@ -982,6 +930,7 @@ export function enable(ctx) {
         sv.append(entry);
         const results = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.NONE });
         sv.append(results);
+        holdClicks(Gtk, results);
         const empty = new Gtk.Label({ label: 'Type to search apps', margin_top: 12, margin_bottom: 12 });
         empty.add_css_class('dim-label');
         sv.append(empty);
@@ -1029,7 +978,7 @@ export function enable(ctx) {
             rescan();
             entry.set_text('');
             fill();
-            spop.set_position(sideFor());
+            spop.set_position(positionAway(Gtk, ctx.barEdge));
             spop.popup();
             entry.grab_focus();
         });

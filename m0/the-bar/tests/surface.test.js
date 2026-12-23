@@ -76,4 +76,12 @@ const base = {
     assert.equal(d.height, 0); // 0 = natural
 }
 
+for (const reveal of ['autohide', 'dodge']) {
+    const d = deriveSurface({ ...base, reveal, edge: 'right', align: 'start', length: 'fit' });
+    assert.equal(d.namespace, `theshell-reveal:${reveal}:right:t`);
+    assert.equal(d.exclusiveZone, 0);
+    assert.equal(deriveSurface({ ...base, reveal, exclusive: 40 }).exclusiveZone, 0);
+    assert.equal(deriveSurface({ ...base, reveal, layer: 'bottom' }).layer, 'top');
+}
+
 console.log('surface.test.js: all assertions passed');

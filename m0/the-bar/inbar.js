@@ -1,3 +1,5 @@
+import { barPopover, positionAway } from './popover.js';
+
 // In-bar editing chrome — the bar itself is an editor:
 //
 //  - INSERTION POINTS: while the popup editor is open (edit mode), a small "+" sits in
@@ -36,14 +38,6 @@ import { spawnArgvOnCore, spawnOnCore } from '../the-launcher/apps.js';
 const SPACER_MIN = 8;
 const SPACER_MAX = 512;
 const SPACER_STEP = 8;
-
-// Open popovers AWAY from the bar's edge (top bar → open downward, …).
-const POSITION = {
-    top: Gtk.PositionType.BOTTOM,
-    bottom: Gtk.PositionType.TOP,
-    left: Gtk.PositionType.RIGHT,
-    right: Gtk.PositionType.LEFT,
-};
 
 // `overlay` = the Gtk.Overlay wrapping the bar (right-click target + popover parent).
 // `slots` = the { start, center, end } boxes; `host` = the ExtensionHost (identify /
@@ -223,12 +217,12 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
     }
 
     function transientPopover(x, y) {
-        const pop = new Gtk.Popover();
+        const pop = barPopover(Gtk);
         pop.add_css_class('theshell-menu');
         pop.add_css_class('theshell-context-menu');
         pop.set_parent(overlay);
         pop.set_autohide(true);
-        pop.set_position(POSITION[edge()] ?? Gtk.PositionType.BOTTOM);
+        pop.set_position(positionAway(Gtk, edge()));
         pop.set_pointing_to(new Gdk.Rectangle({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 }));
         pop.connect('closed', () => pop.unparent());
         return pop;

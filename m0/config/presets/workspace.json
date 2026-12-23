@@ -1,9 +1,12 @@
 {
   "version": 1,
-  "name": "Workspace",
-  "description": "Floating top bar with workspaces on the left, clock in the center, and tray, notifications, and quick settings on the right. A permanent left dock on the main screen holds pinned apps, open windows, and the app grid button.",
+  "name": "Workspace Classic",
+  "description": "A floating top bar and a left dock. Workspaces switch sideways. The button at the bottom of the dock opens the app grid.",
   "config": {
     "version": 1,
+    "layout": {
+      "workspaceStrip": "top"
+    },
     "bars": [
       {
         "id": "workspace-top",
@@ -28,6 +31,11 @@
             "order": 0
           },
           {
+            "uuid": "agent-workspaces@theshell",
+            "slot": "start",
+            "order": 1
+          },
+          {
             "uuid": "clock@theshell",
             "slot": "center",
             "order": 0
@@ -38,14 +46,19 @@
             "order": 0
           },
           {
-            "uuid": "notifications@theshell",
+            "uuid": "github-runners@theshell",
             "slot": "end",
             "order": 1
           },
           {
-            "uuid": "system-control@theshell",
+            "uuid": "notifications@theshell",
             "slot": "end",
             "order": 2
+          },
+          {
+            "uuid": "system-control@theshell",
+            "slot": "end",
+            "order": 3
           }
         ]
       },

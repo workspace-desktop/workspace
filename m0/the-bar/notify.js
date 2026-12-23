@@ -6,7 +6,7 @@
 // through the session's notification daemon (the-notifications, or whatever
 // owns org.freedesktop.Notifications), with actions routed back here.
 //
-// Order of operations matters (review): the daemon's UNIQUE name is looked up
+// Order of operations matters: the daemon's UNIQUE name is looked up
 // and the signals are subscribed BEFORE the notification is sent, so a button
 // pressed the instant it appears is not lost in the gap, and a daemon that
 // restarts (and hands out ids from 1 again) cannot reach an old handler.
@@ -16,14 +16,28 @@ import GLib from 'gi://GLib';
 const BUS = 'org.freedesktop.Notifications';
 const PATH = '/org/freedesktop/Notifications';
 const DBUS = 'org.freedesktop.DBus';
-/** NotificationClosed reason for "a CloseNotification call" — i.e. us. */
-export const CLOSED_BY_CALL = 3;
+
+function notifyOwner(cb) {
+    Gio.DBus.session.call(
+        DBUS, '/org/freedesktop/DBus', DBUS, 'GetNameOwner',
+        new GLib.Variant('(s)', [BUS]), new GLib.VariantType('(s)'),
+        Gio.DBusCallFlags.NONE, 2000, null,
+        (c, r) => {
+            let current = null;
+            try {
+                current = c.call_finish(r).deep_unpack()[0] || null;
+            } catch (e) {
+                current = null;
+            }
+            cb(current);
+        });
+}
 
 /**
  * Take a notification down (no-op for id 0). Fire-and-forget. `owner` is the
  * daemon's unique name the notification was sent to; with a different owner
  * now on the bus the id belongs to someone else's notification, so nothing is
- * sent (review).
+ * sent.
  */
 export function closeNotification(id, owner = null) {
     if (!id) return;
@@ -39,21 +53,9 @@ export function closeNotification(id, owner = null) {
         close();
         return;
     }
-    // GDBusConnection has no owner lookup of its own; ask the bus. A different
-    // owner now means the daemon restarted and this id is someone else's.
-    Gio.DBus.session.call(
-        DBUS, '/org/freedesktop/DBus', DBUS, 'GetNameOwner',
-        new GLib.Variant('(s)', [BUS]), new GLib.VariantType('(s)'),
-        Gio.DBusCallFlags.NONE, 2000, null,
-        (c, r) => {
-            let current = null;
-            try {
-                current = c.call_finish(r).deep_unpack()[0] || null;
-            } catch (e) {
-                current = null; // no daemon at all: nothing to close
-            }
-            if (current === owner) close();
-        });
+    notifyOwner((current) => {
+        if (current === owner) close();
+    });
 }
 
 /**
@@ -111,7 +113,7 @@ export function sendNotification({ summary, body, actions = [], onAction, onClos
             // never sends NotificationClosed, and a subscription with nothing to
             // hear must not outlive the process's interest. A sticky notice must
             // not outlive its handler with a button that does nothing either, so
-            // the lease takes it down — from the daemon it was sent to (review).
+            // the lease takes it down — from the daemon it was sent to.
             lease = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 24 * 3600, () => {
                 lease = 0;
                 if (owner) closeNotification(id, owner);
@@ -162,20 +164,10 @@ export function sendNotification({ summary, body, actions = [], onAction, onClos
             send();
             return;
         }
-        Gio.DBus.session.call(
-            DBUS, '/org/freedesktop/DBus', DBUS, 'GetNameOwner',
-            new GLib.Variant('(s)', [BUS]), new GLib.VariantType('(s)'),
-            Gio.DBusCallFlags.NONE, 2000, null,
-            (c2, r2) => {
-                try {
-                    owner = c2.call_finish(r2).deep_unpack()[0] || null;
-                } catch (e) {
-                    // Not running yet: Notify below auto-starts it. Match on the
-                    // well-known name then — the owner is whoever answers.
-                    owner = null;
-                }
-                subscribe(owner ?? BUS);
-                send();
-            });
+        notifyOwner((current) => {
+            owner = current;
+            subscribe(owner ?? BUS);
+            send();
+        });
     });
 }

@@ -11,9 +11,10 @@ import Gio from 'gi://Gio';
 import { resolveBar } from '../config.js';
 import { resolveHomes } from '../homes.js';
 import { deriveSurface } from '../surface.js';
-import { INDICATOR_STYLES, normalizeIndicators } from '../indicators.js';
+import { INDICATOR_STYLES, normalizeIndicators, validIndicators } from '../indicators.js';
 import { dockIconSize, magnifyCss, magnifyFit, magnifyPlan, MAGNIFY_SCALE, MAX_LIFT } from '../magnify.js';
 import { groupByHeading, headingOf, rankMatches } from '../extensions/app-menu@theshell/extension.js';
+import { searchFields } from '../../the-launcher/app-search.js';
 
 let failures = 0;
 function check(name, ok) {
@@ -88,10 +89,10 @@ check('magnify: a thin square grows without the full lift', magnifyFit(24)?.lift
 check('magnify: a 48px bar gets the full lift', magnifyFit(42)?.lift === MAX_LIFT);
 check('magnify: CSS has a rule for every lift', [0, 1, 2, 3, 4].every((n) => magnifyCss().includes(`.dock-lift-${n} image.dock-mag-1`)));
 
-// Start-menu search order: prefix, then word prefix, then substring.
+// Start-menu search order: the shell's app search (the-launcher/app-search.js).
 const apps = ['Text Editor', 'Firefox', 'Files', 'Console', 'GNOME Terminal']
-    .map((name) => ({ name, lower: `${name} ${name === 'Console' ? 'terminal emulator' : ''}`.toLowerCase() }));
-check('search: prefix first', rankMatches(apps, 'fi').map((a) => a.name).join() === 'Firefox,Files');
+    .map((name) => ({ name, search: searchFields({ name, comment: name === 'Console' ? 'terminal emulator' : '' }) }));
+check('search: name prefixes, by name', rankMatches(apps, 'fi').map((a) => a.name).join() === 'Files,Firefox');
 check('search: word prefix before description match',
     rankMatches(apps, 'term').map((a) => a.name).join() === 'GNOME Terminal,Console');
 check('search: limit', rankMatches(apps, 'e', 2).length === 2);
@@ -105,12 +106,29 @@ check('headings: one section per letter, in list order', JSON.stringify(
 
 check('indicators: pill is a style', INDICATOR_STYLES.includes('pill'));
 check('indicators: pill survives normalizing', normalizeIndicators({ focused: 'pill', running: 'pill' }).running === 'pill');
+check('indicators: only valid values count', JSON.stringify(validIndicators({ position: 'middle', running: 'dashes', x: 1 }))
+    === '{"running":"dashes"}' && normalizeIndicators('garbage').position === 'bottom');
 
-// Workspace preset: floating top bar + primary-only left dock, both reserving
-// space so windows and bars keep clear of one another.
+const deskbarPreset = JSON.parse(read(GLib.build_filenamev([presetDir, 'deskbar.json'])));
+const deskbarBar = resolveBar(deskbarPreset.config.bars[0]);
+const deskbarSurface = deskbarBar ? deriveSurface(deskbarBar) : null;
+check('deskbar: reserves a full-height vertical right column',
+    deskbarSurface !== null
+    && deskbarSurface.orientation === 'vertical'
+    && deskbarSurface.anchors.top === true
+    && deskbarSurface.anchors.right === true
+    && deskbarSurface.anchors.bottom === true
+    && deskbarSurface.anchors.left === false
+    && deskbarSurface.exclusiveZone === 'auto-natural');
+
+// Workspace Classic preset (workspace.json): floating top bar + primary-only
+// left dock, both reserving space so windows and bars keep clear of one another.
+// The default "Workspace" preset is workspace-2.json.
 {
+    check('workspace: workspace-2.json is the default Workspace preset',
+        JSON.parse(read(GLib.build_filenamev([presetDir, 'workspace-2.json']))).name === 'Workspace');
     const ws = JSON.parse(read(GLib.build_filenamev([presetDir, 'workspace.json'])));
-    check('workspace: name is Workspace', ws.name === 'Workspace');
+    check('workspace: name is Workspace Classic', ws.name === 'Workspace Classic');
     const resolved = ws.config.bars.map(resolveBar);
     const top = resolved.find((b) => b && b.edge === 'top');
     const dock = resolved.find((b) => b && b.edge === 'left');

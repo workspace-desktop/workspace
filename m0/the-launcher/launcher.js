@@ -247,7 +247,7 @@ app.connect('activate', () => {
             const script = GLib.build_filenamev([SHELL_ROOT, 'the-settings', 'run-settings.sh']);
             const argv = item.row ? [script, item.page, item.row] : [script, item.page];
             launchingFrom(win, () => spawnArgvOnCore(argv, 'settings', null,
-                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`]));
+                [`CORE_WAYLAND_DISPLAY=${GLib.getenv('WAYLAND_DISPLAY') || 'wayland-1'}`], 'Settings'));
         };
 
         // Run a result. Toggles flip in place and keep the launcher open;

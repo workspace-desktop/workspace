@@ -1,7 +1,7 @@
 {
   "uuid": "dash@theshell",
   "name": "Dash",
-  "description": "Search panel for recent files, installed apps, videos, music, and photos.",
+  "description": "Search sheet attached to its bar, with recent files, installed apps, documents, videos, music and photos, and previews of pictures and albums.",
   "version": "1",
   "position": "start",
   "order": 0,

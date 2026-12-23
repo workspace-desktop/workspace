@@ -1,0 +1,67 @@
+[
+  {
+    "id": 48,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Audio/Source", "node.name": "alsa_input.usb-mic" } }
+  },
+  {
+    "id": 67,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Audio/Sink", "node.name": "alsa_output.speakers" } }
+  },
+  {
+    "id": 75,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Audio/Sink", "node.name": "virtual_sink", "node.virtual": true } }
+  },
+  {
+    "id": 81,
+    "type": "PipeWire:Interface:Port",
+    "info": { "props": { "node.id": 48, "port.direction": "out", "port.name": "capture_MONO" } }
+  },
+  {
+    "id": 86,
+    "type": "PipeWire:Interface:Port",
+    "info": { "props": { "node.id": 67, "port.direction": "out", "port.name": "monitor_FL", "port.monitor": true } }
+  },
+  {
+    "id": 103,
+    "type": "PipeWire:Interface:Port",
+    "info": { "props": { "node.id": 75, "port.direction": "out", "port.name": "monitor_FL", "port.monitor": true } }
+  },
+  {
+    "id": 98,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Stream/Input/Audio", "application.name": "OBS Studio" } }
+  },
+  {
+    "id": 104,
+    "type": "PipeWire:Interface:Client",
+    "info": { "props": { "application.name": "Web browser" } }
+  },
+  {
+    "id": 105,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Stream/Input/Audio", "client.id": 104 } }
+  },
+  {
+    "id": 113,
+    "type": "PipeWire:Interface:Port",
+    "info": { "props": { "node.id": 98, "port.direction": "in", "port.name": "input_FL" } }
+  },
+  {
+    "id": 114,
+    "type": "PipeWire:Interface:Port",
+    "info": { "props": { "node.id": 105, "port.direction": "in", "port.name": "input_MONO" } }
+  },
+  {
+    "id": 119,
+    "type": "PipeWire:Interface:Link",
+    "info": { "output-node-id": 67, "output-port-id": 86, "input-node-id": 98, "input-port-id": 113, "state": "active" }
+  },
+  {
+    "id": 120,
+    "type": "PipeWire:Interface:Link",
+    "info": { "output-node-id": 48, "output-port-id": 81, "input-node-id": 105, "input-port-id": 114, "state": "active" }
+  }
+]

@@ -177,3 +177,15 @@ export function makeLru(limit) {
         },
     };
 }
+
+// The "Full screen" entry of a window menu, from the window's Windows1 states.
+// Entering asks for the compositor's own full screen (the app keeps its title bar,
+// as on macOS); leaving sends "fullscreen" off, which the Core takes as the end of
+// either kind, so a window an app put in real fullscreen can be taken out too.
+// Returns the label and the SetState arguments.
+export function fullScreenEntry(states) {
+    const on = Array.isArray(states) && states.includes('fullscreen');
+    return on
+        ? { label: 'Leave full screen', state: 'fullscreen', value: false }
+        : { label: 'Full screen', state: 'compositor-fullscreen', value: true };
+}

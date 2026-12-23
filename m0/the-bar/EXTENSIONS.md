@@ -141,7 +141,10 @@ Handed fresh to `enable()` on every (re)load:
   and `ctx.barSize`, its configured thickness in px (0 = natural); both are live getters that
   track editor previews too. `ctx.onBarChanged(cb)` is called with `{ edge, size }` whenever
   either changes (auto-unsubscribed on teardown); geometry-aware widgets (docks) re-lay
-  and re-scale themselves from it.
+  and re-scale themselves from it. `ctx.barMargin` is the bar's distance to each screen edge,
+  `{ top, right, bottom, left }` in px. 0 means that side touches.
+  A dock calls `ctx.itemsChanged()` after it adds or removes items. When they need more room
+  than the screen has, the bar lowers `ctx.barSize` (down to 32) until they fit.
 - **Theming:** add the `theshell-menu` CSS class to any popover your extension opens.
   User themes style all shell menus through it (see ../THEMING.md).
 - **Soft integrations:** `ctx.extensionEnabled(uuid)`, whether another extension is mounted
@@ -157,7 +160,8 @@ Anything you make outside `ctx` (e.g. a file watcher) is yours to release. Do it
 The host watches both roots. Adding a dir loads it; editing `extension.js` /
 `metadata.json` reloads it (the new module is imported and validated **before** the old
 one is torn down, so a syntax error mid-edit keeps the last-good version running);
-removing the dir unloads it. File events are debounced, and a reload tears down all of
+removing the dir unloads it. The built-in extensions reload this way only in a
+checkout. In an installed shell they change when the bar starts again. File events are debounced, and a reload tears down all of
 your tracked resources, so e.g. the clock never ends up with two timers.
 
 ## Distributing your extension

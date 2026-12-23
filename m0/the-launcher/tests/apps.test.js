@@ -20,10 +20,12 @@ import {
 let root = GLib.getenv('APPS_TEST_ROOT');
 if (!root) {
     root = GLib.dir_make_tmp('apps-test-XXXXXX');
+    GLib.mkdir_with_parents(`${root}/run`, 0o700);
     let env = GLib.get_environ();
     for (const [k, v] of [
         ['APPS_TEST_ROOT', root], ['HOME', root], ['XDG_DATA_HOME', `${root}/share`],
         ['XDG_DATA_DIRS', `${root}/sys`], ['XDG_CONFIG_HOME', `${root}/config`],
+        ['XDG_RUNTIME_DIR', `${root}/run`],
     ]) env = GLib.environ_setenv(env, k, v, true);
     env = GLib.environ_unsetenv(env, 'THESHELL_APP_PIDS_FILE');
     const self = Gio.File.new_for_uri(import.meta.url).get_path();
@@ -368,7 +370,7 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
         }
         // What an app prints before it fails is in the file the Core is told about.
         const script = putBytes('fails.sh', '#!/bin/sh\necho one\necho two >&2\nexit 3\n');
-        spawnArgvOnCore(['sh', '-c', 'exit 1'], 'a widget');
+        for (const flag of ['-c', '-ec']) spawnArgvOnCore(['sh', flag, 'exit 1'], 'a widget');
         spawnArgvOnCore([script], 'fails', null, [], 'Fails');
         waitFor(failures);
         waitFor([], 300);
@@ -376,7 +378,10 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
         eq([failures[0]?.name, failures[0]?.code], ['Fails', 3], 'the report');
         const log = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace-launch', failures[0].log]);
         eq(new TextDecoder().decode(GLib.file_get_contents(log)[1]), 'one\ntwo\n', 'what the app printed');
-        GLib.unlink(log);
+        // The two commands left an empty log each.
+        for (let dir = GLib.Dir.open(GLib.path_get_dirname(log), 0), n = dir.read_name(); n; n = dir.read_name()) {
+            if (n.startsWith(`${new Gio.Credentials().get_unix_pid()}-`)) GLib.unlink(`${GLib.path_get_dirname(log)}/${n}`);
+        }
     } finally {
         Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
             'org.freedesktop.DBus', 'ReleaseName', new GLib.Variant('(s)', ['org.theshell.Core']),

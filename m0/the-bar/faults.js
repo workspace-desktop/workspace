@@ -34,6 +34,8 @@ const LEDGER_VERSION = 2;
 // callbacks are a nuisance → tolerate more before quarantine.
 const QUARANTINE_HARD = 3;
 const QUARANTINE_SOFT = 12;
+// A quarantine for this reason gets another try in every new bar process.
+export const LOAD_FAILED = 'load failed';
 // Sliding window for strike accumulation: strikes stop counting toward quarantine
 // once the window since the FIRST strike elapses with no new strike, so a rare
 // blip weeks apart never adds up. Quarantine, once tripped, is sticky regardless.
@@ -196,6 +198,12 @@ export function crumbClear(token) {
     writeCrumb(_crumbStack.length ? _crumbStack[_crumbStack.length - 1].text : '');
 }
 
+// The bar is about to end on purpose, maybe with an import of another extension
+// under way. The next bar must not hold that one responsible.
+export function crumbDrop() {
+    writeCrumb('');
+}
+
 // Read (and consume) a breadcrumb left by a PREVIOUS bar process. Returns
 // { uuid, phase } if the last process died mid-entry, else null.
 export function crumbReadStale() {
@@ -260,7 +268,7 @@ export class FaultLedger {
                     const ext = sanitizeExt(parsed.ext);
                     // No version, or one that is not a finite number, is v1 too (a
                     // hand-edited or pre-version file): a ledger that cannot say it
-                    // is v2 keeps no v1 strikes (review).
+                    // is v2 keeps no v1 strikes.
                     const version = Number(parsed.version);
                     const fromV1 = !Number.isInteger(version) || version < 2;
                     if (fromV1) {
@@ -273,13 +281,26 @@ export class FaultLedger {
                             r.soft = 0;
                             if (lifted) {
                                 // `last` stays: `_decay` needs it for any hard strikes
-                                // left to keep ageing (review).
+                                // left to keep ageing.
                                 r.quarantined = false;
                                 log(`[bar/faults] lifting the quarantine of ${uuid}: it was `
                                     + `tripped by slow-callback strikes counted on the wall `
                                     + `clock (ledger v1), which blamed extensions for a busy `
                                     + `machine (last reason: ${r.lastReason || 'none'})`);
                             }
+                        }
+                    }
+                    // An update replaces the files under a running bar. The new
+                    // extension then loads against modules the old process still has
+                    // in memory, and can fail. A new process has the right ones. If
+                    // the load fails again, the reason left here brings the
+                    // quarantine back.
+                    for (const uuid of Object.keys(ext)) {
+                        const r = ext[uuid];
+                        if (r.quarantined && r.lastReason.startsWith(`${LOAD_FAILED}:`)
+                            && r.hard < QUARANTINE_HARD && r.soft < QUARANTINE_SOFT) {
+                            r.quarantined = false;
+                            log(`[bar/faults] trying ${uuid} again: ${r.lastReason}`);
                         }
                     }
                     this._data = { version: LEDGER_VERSION, ext };
@@ -323,6 +344,7 @@ export class FaultLedger {
 
     _strike(uuid, kind, reason) {
         const r = this._rec(uuid);
+        if (r.quarantined) return false;
         this._decay(r);
         r.last = nowMs();
         if (kind === 'hard') r.hard++;
@@ -402,7 +424,7 @@ const WATCHDOG_MS = 2000;
 // the sd_notify socket instead, but touching this too is harmless). The supervisor
 // passes a per-run path via THESHELL_BAR_HEARTBEAT so a second, unrelated bar
 // process can't refresh the file it watches; default path otherwise.
-export function heartbeatPath() {
+function heartbeatPath() {
     const override = GLib.getenv('THESHELL_BAR_HEARTBEAT');
     if (override) return override;
     return GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell', 'bar-heartbeat']);
@@ -413,6 +435,9 @@ let _notifyAddr = null;
 let _notifyDead = false;
 
 // Minimal sd_notify(3): send a datagram to $NOTIFY_SOCKET. No-op off systemd.
+// Pre-encoded systemd watchdog payload reused on every 2 s tick.
+const WATCHDOG_BYTES = new TextEncoder().encode('WATCHDOG=1');
+
 function sdNotify(state) {
     if (_notifyDead) return;
     const sockPath = GLib.getenv('NOTIFY_SOCKET');
@@ -441,8 +466,16 @@ function sdNotify(state) {
     // A send failure is TRANSIENT (e.g. EAGAIN): swallow it and retry next tick.
     // Muting the watchdog here would make systemd abort a perfectly healthy bar.
     try {
-        _notifySock.send_to(_notifyAddr, new TextEncoder().encode(state), null);
+        const bytes = state === 'WATCHDOG=1' ? WATCHDOG_BYTES : new TextEncoder().encode(state);
+        _notifySock.send_to(_notifyAddr, bytes, null);
     } catch (e) { /* transient — try again in 2s */ }
+}
+
+function shouldWriteHeartbeat() {
+    // When NOTIFY_SOCKET is set under systemd, sdNotify drives the watchdog.
+    // Skip writing a runtime heartbeat file every 2 s unless a supervisor
+    // explicitly asks for it via THESHELL_BAR_HEARTBEAT.
+    return Boolean(GLib.getenv('THESHELL_BAR_HEARTBEAT')) || !GLib.getenv('NOTIFY_SOCKET');
 }
 
 function touchHeartbeat() {
@@ -455,13 +488,14 @@ function touchHeartbeat() {
 
 // Start the heartbeat. Call once, from the bar's process-once startup.
 export function startWatchdog() {
+    const writeFile = shouldWriteHeartbeat();
     sdNotify('WATCHDOG=1'); // systemd wants a prompt first ping
-    touchHeartbeat();
+    if (writeFile) touchHeartbeat();
     // PRIORITY_HIGH so ordinary paint/idle load doesn't delay the ping and trip a
     // false timeout — only a genuine main-loop hang stops it.
     GLib.timeout_add(GLib.PRIORITY_HIGH, WATCHDOG_MS, () => {
         sdNotify('WATCHDOG=1');
-        touchHeartbeat();
+        if (writeFile) touchHeartbeat();
         return GLib.SOURCE_CONTINUE;
     });
 }

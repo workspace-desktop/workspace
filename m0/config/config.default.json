@@ -1,16 +1,40 @@
 {
   "version": 1,
+  "voice": {
+    "microphone": null,
+    "enabled": false,
+    "key": "F8",
+    "speech": "moonshine-small",
+    "language": "en",
+    "source": "local",
+    "profileId": null,
+    "chatgptModel": "",
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "model": "",
+    "format": "text",
+    "warmSeconds": 0,
+    "quietMinutes": 5
+  },
+  "layout": {
+    "workspaceStrip": "top"
+  },
   "bars": [
     {
-      "id": "top-bar",
+      "id": "workspace-top",
       "name": "Top Bar",
       "enabled": true,
       "output": "primary",
-      "mode": "bar",
+      "mode": "floating",
       "edge": "top",
-      "size": 32,
+      "size": 36,
+      "radius": 12,
+      "margin": {
+        "top": 6,
+        "left": 6,
+        "right": 6
+      },
       "exclusive": "auto",
-      "stack": 0,
+      "autoMount": false,
       "items": [
         {
           "uuid": "workspace-switcher@theshell",
@@ -18,32 +42,98 @@
           "order": 0
         },
         {
+          "uuid": "agent-workspaces@theshell",
+          "slot": "start",
+          "order": 1
+        },
+        {
           "uuid": "clock@theshell",
           "slot": "center",
           "order": 0
         },
         {
-          "uuid": "settings-gear@theshell",
+          "uuid": "tray@theshell",
           "slot": "end",
           "order": 0
         },
         {
+          "uuid": "github-runners@theshell",
+          "slot": "end",
+          "order": 1
+        },
+        {
           "uuid": "notifications@theshell",
           "slot": "end",
-          "order": 0
+          "order": 2
+        },
+        {
+          "uuid": "system-control@theshell",
+          "slot": "end",
+          "order": 3
         }
       ]
     },
     {
-      "id": "dock",
+      "id": "workspace-dock",
       "name": "Dock",
-      "enabled": false,
+      "enabled": true,
       "output": "primary",
       "mode": "dock",
-      "edge": "bottom",
+      "edge": "left",
       "align": "center",
-      "margin": 8,
-      "items": []
+      "size": 60,
+      "radius": 12,
+      "margin": {
+        "left": 6
+      },
+      "exclusive": "respect",
+      "reveal": "dodge",
+      "stack": 1,
+      "autoMount": false,
+      "items": [
+        {
+          "uuid": "pinned-dock@theshell",
+          "slot": "start",
+          "order": 0,
+          "settings": {
+            "defaults": [
+              "firefox",
+              "firefox_firefox",
+              "org.mozilla.firefox",
+              "org.gnome.Nautilus",
+              "org.gnome.TextEditor",
+              "org.gnome.Calculator",
+              "org.gnome.Console",
+              "org.gnome.Terminal"
+            ],
+            "indicators": {
+              "position": "left",
+              "focused": "dots",
+              "running": "dots"
+            }
+          }
+        },
+        {
+          "uuid": "taskbar@theshell",
+          "slot": "start",
+          "order": 1,
+          "settings": {
+            "indicators": {
+              "position": "left",
+              "focused": "dots",
+              "running": "dots"
+            }
+          }
+        },
+        {
+          "uuid": "dash@theshell",
+          "slot": "end",
+          "order": 0,
+          "settings": {
+            "separator": true
+          }
+        }
+      ]
     }
   ],
   "wallpaper": {
