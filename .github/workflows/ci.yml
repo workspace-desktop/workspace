@@ -491,6 +491,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/scratch-instructions.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/github-runners.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/screenshots.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/icon-file.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/agent-instructions.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/dialog.test.gjs
 

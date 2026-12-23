@@ -11,6 +11,7 @@ import Graphene from 'gi://Graphene';
 import Gsk from 'gi://Gsk?version=4.0';
 import Gio from 'gi://Gio';
 
+import { iconFileUsable } from './icon-file.js';
 import { mergeShell } from '../../the-theme/translucency.js';
 import { configCandidates, userConfigPath } from '../../the-theme/config-path.js';
 export { watchBlurActive } from '../../the-theme/theme.js';
@@ -897,25 +898,8 @@ function reloadInput() {
 // --- app icons --------------------------------------------------------------------------
 
 const FALLBACK_APP_ICON = 'application-x-executable-symbolic';
-// GTK decodes an icon file whole on the main thread, so cap what Icon= may name.
-const MAX_APP_ICON_BYTES = 2 * 1024 * 1024;
 
-// A non-empty regular file no larger than MAX_APP_ICON_BYTES. A directory, a
-// device such as /dev/zero, a FIFO or a huge file would hand GTK something it
-// cannot load, never finishes reading, or reads into hundreds of MB. Size 0
-// also rules out procfs files such as /proc/self/pagemap.
-function iconFileUsable(path) {
-    try {
-        const info = Gio.File.new_for_path(path).query_info(
-            'standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
-        const size = info.get_size();
-        return info.get_file_type() === Gio.FileType.REGULAR && size > 0 && size <= MAX_APP_ICON_BYTES;
-    } catch (_e) {
-        return false;
-    }
-}
-
-function resolveAppGIcon(iconOrStr, display) {
+function resolveAppGIcon(iconOrStr, img) {
     let gicon = null;
     if (typeof iconOrStr === 'string') {
         const trimmed = iconOrStr.trim();
@@ -934,15 +918,20 @@ function resolveAppGIcon(iconOrStr, display) {
     } else {
         return null;
     }
+    const display = img.get_display();
     const theme = display ? Gtk.IconTheme.get_for_display(display) : null;
-    if (theme && !theme.has_gicon(gicon)) return null;
-    return gicon;
+    if (!theme) return gicon;
+    if (!theme.has_gicon(gicon)) return null;
+    // A name can stand for a file of the user's own theme folder. Nothing is decoded here.
+    const px = img.get_pixel_size() > 0 ? img.get_pixel_size() : 32;
+    const path = theme.lookup_by_gicon(gicon, px, img.get_scale_factor(), Gtk.TextDirection.NONE, 0)?.get_file()?.get_path();
+    return !path || iconFileUsable(path) ? gicon : null;
 }
 
 // Set an app icon onto a Gtk.Image from a Gio.Icon, themed icon name, or file
 // path. Falls back to a generic executable icon when the icon is missing.
 export function setAppIcon(img, iconOrStr) {
-    const gicon = resolveAppGIcon(iconOrStr, img.get_display());
+    const gicon = resolveAppGIcon(iconOrStr, img);
     if (gicon) img.set_from_gicon(gicon);
     else img.set_from_icon_name(FALLBACK_APP_ICON);
 }
