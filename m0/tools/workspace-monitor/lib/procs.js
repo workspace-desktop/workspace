@@ -39,7 +39,7 @@ export function classify(argv, comm, ctx = {}) {
     if (!native) for (const [key, info] of NATIVE) if (comm.length >= 12 && key.startsWith(comm)) native = info;
     if (native) {
         // The X11 bridge only when it is OURS: a nested Workspace shares /proc with
-        // the host desktop's Xwayland (review). The satellite runs under our unit
+        // the host desktop's Xwayland. The satellite runs under our unit
         // (or as the Core's child in a dev supervisor); Xwayland is the satellite's
         // child.
         if (native.kind === 'x11') {
@@ -58,7 +58,8 @@ export function classify(argv, comm, ctx = {}) {
         const m = script.match(/\/lib\/workspace\/([^/]+)\/[^/]+\.js$/)
             ?? script.match(/\/m0\/([^/]+)\/[^/]+\.js$/); // a dev checkout
         if (m) {
-            const hidden = argv.includes('--start-hidden');
+            // Started ahead of a likely open (the grid's --prewarm, the-shot's --start-hidden).
+            const hidden = argv.includes('--start-hidden') || argv.includes('--prewarm');
             return { name: m[1], kind: 'js', role: hidden ? 'pre-warmed' : 'component' };
         }
         return null;
@@ -66,7 +67,7 @@ export function classify(argv, comm, ctx = {}) {
     // Anything else run from the payload (a tool, a helper script). Only what was
     // LAUNCHED counts — the executable, or the script an interpreter was handed —
     // never an arbitrary argument: an editor opened on a payload file, or a build
-    // script that mentions one, is not the shell (review).
+    // script that mentions one, is not the shell.
     const launched = INTERPRETERS.has(base) ? (argv.slice(1).find((a) => !a.startsWith('-')) ?? '') : exe;
     // Anchored: an absolute path, not inline code (`python3 -c '…/lib/workspace/…'`)
     // whose first non-flag argument merely quotes the directory.
@@ -237,7 +238,7 @@ export class Sampler {
             const ticks = stat.utime + stat.stime;
             let prev = this.prev.get(p.pid);
             // A recycled pid is a new process: no delta against the old occupant, no
-            // inherited series, PSS or stale badge (review).
+            // inherited series, PSS or stale badge.
             if (prev && !sameProcess(prev, stat)) { this.forget(p.pid); prev = undefined; }
             const cpu = cpuPercent(prev, ticks, now);
             this.prev.set(p.pid, { ticks, at: now, starttime: stat.starttime });

@@ -12,7 +12,8 @@
 #   workspace-restore --snapshot   take one now, before trying something
 set -eu
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
+# A package has it in /usr/bin as a link.
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 for cand in "$HERE/snapshot.sh" "$HERE/lib/snapshot.sh"; do
     if [ -r "$cand" ]; then . "$cand"; break; fi
 done

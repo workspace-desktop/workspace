@@ -37,8 +37,8 @@ export const TimeSeriesChart = GObject.registerClass(
             const padL = 44, padR = 8, padT = 8, padB = 18;
             const pw = Math.max(1, w - padL - padR);
             const ph = Math.max(1, h - padT - padB);
-            // background
-            cr.setSourceRGBA(1, 1, 1, 0.035);
+            const { red, green, blue } = this.get_color();
+            cr.setSourceRGBA(red, green, blue, 0.035);
             cr.rectangle(0, 0, w, h);
             cr.fill();
             // scale
@@ -57,12 +57,12 @@ export const TimeSeriesChart = GObject.registerClass(
             cr.setFontSize(10);
             for (let i = 0; i <= 4; i++) {
                 const y = padT + ph - (ph * i) / 4 + 0.5;
-                cr.setSourceRGBA(1, 1, 1, i === 0 ? 0.18 : 0.07);
+                cr.setSourceRGBA(red, green, blue, i === 0 ? 0.18 : 0.07);
                 cr.moveTo(padL, y);
                 cr.lineTo(padL + pw, y);
                 cr.stroke();
                 if (i % 2 === 0) {
-                    cr.setSourceRGBA(1, 1, 1, 0.55);
+                    cr.setSourceRGBA(red, green, blue, 0.78);
                     const label = this.format((max * i) / 4);
                     const ext = cr.textExtents(label);
                     cr.moveTo(padL - 6 - ext.width, y + 3.5);
@@ -72,12 +72,12 @@ export const TimeSeriesChart = GObject.registerClass(
             // time ticks (every 30 samples = 30 s at 1 Hz)
             for (let i = 0; i <= this.window; i += 30) {
                 const x = padL + (pw * (this.window - i)) / this.window + 0.5;
-                cr.setSourceRGBA(1, 1, 1, 0.07);
+                cr.setSourceRGBA(red, green, blue, 0.07);
                 cr.moveTo(x, padT);
                 cr.lineTo(x, padT + ph);
                 cr.stroke();
                 if (i > 0) {
-                    cr.setSourceRGBA(1, 1, 1, 0.45);
+                    cr.setSourceRGBA(red, green, blue, 0.78);
                     const label = `-${i}s`;
                     const ext = cr.textExtents(label);
                     cr.moveTo(x - ext.width / 2, h - 5);

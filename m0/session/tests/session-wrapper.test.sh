@@ -3,7 +3,10 @@
 #   - the state directory ends up 0700 and session.log 0600, also when an older
 #     install left them 0755/0644;
 #   - DISPLAY=:12 is published only when workspace-x11.socket came up, and is
-#     scrubbed otherwise.
+#     scrubbed otherwise;
+#   - with snapd installed, its desktop folder is appended to XDG_DATA_DIRS once;
+#   - the display manager hears once that the session has its screen;
+#   - a new user gets the default config and the Workspace theme, nobody else does.
 # Nothing reaches the real user manager.
 #
 #   bash m0/session/tests/session-wrapper.test.sh
@@ -17,17 +20,33 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # A PATH with only these tools, so whether xwayland-satellite is installed is ours
 # to decide (the host may have one in /usr/bin).
 mkdir -p "$T/bin"
-for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout grep; do
+for tool in bash env date stat mv mkdir chmod sed tr seq sleep id basename rm cat timeout grep cp; do
     ln -s "$(command -v "$tool")" "$T/bin/$tool"
 done
 cat > "$T/bin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$CALLS"
 case "$*" in
+    "--user import-environment"*XCURSOR_THEME*) echo "cursor $XCURSOR_THEME $XCURSOR_SIZE" >> "$CALLS" ;;
+esac
+case "$*" in
+    "--user import-environment"*QT_QPA_PLATFORMTHEME*) echo "qt-theme ${QT_QPA_PLATFORMTHEME:-unset}" >> "$CALLS" ;;
+esac
+case "$*" in
+    "--user show-environment")
+        [ -n "${MANAGER_DATA_DIRS:-}" ] && echo "XDG_DATA_DIRS=$MANAGER_DATA_DIRS"
+        [ -n "${MANAGER_QT_THEME:-}" ] && echo "QT_QPA_PLATFORMTHEME=$MANAGER_QT_THEME"
+        exit 0 ;;
+    "--user import-environment"*XDG_DATA_DIRS*) echo "data-dirs ${XDG_DATA_DIRS:-unset}" >> "$CALLS"; exit 0 ;;
     "--user is-active --quiet workspace-x11.socket") [ "${X11_ACTIVE:-$X11_UP}" = 1 ] && exit 0; exit 3 ;;
     "--user start workspace-x11.socket") [ "$X11_UP" = 1 ] && exit 0; exit 1 ;;
     "--user start workspace-session.target") [ "${TARGET_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
     "--user is-active"*) exit 3 ;;
+    # RELAUNCH_FAIL=n: the first n updates of the relaunch marker fail.
+    "--user set-environment THESHELL_CORE_RELAUNCH="*)
+        [ "$(grep -c 'set-environment THESHELL_CORE_RELAUNCH=' "$CALLS")" -le "${RELAUNCH_FAIL:-0}" ] && exit 1
+        exit 0 ;;
+    "--user unset-environment THESHELL_CORE_RELAUNCH") [ "${UNSET_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
     "--user show -p Result"*)
         # CRASHES=n: the compositor crashes n times before a clean exit.
         n=$(grep -c 'start --wait workspace-compositor.service' "$CALLS")
@@ -45,14 +64,18 @@ exit 0
 FAKE
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/xwayland-satellite"
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/localectl"
+printf '#!/bin/sh\necho "busctl $*" >> "$CALLS"\nexit 1\n' > "$T/bin/busctl"
 chmod +x "$T/bin/systemctl" "$T/bin/dbus-update-activation-environment" \
-    "$T/bin/xwayland-satellite" "$T/bin/localectl"
+    "$T/bin/xwayland-satellite" "$T/bin/localectl" "$T/bin/busctl"
 
 run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start fails
     rm -f "$T/calls"
     local rc=0
     env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP="$1" TARGET_FAIL="${2:-0}" \
         ${X11_ACTIVE:+X11_ACTIVE="$X11_ACTIVE"} CRASHES="${CRASHES:-0}" DBUS_FAIL="${DBUS_FAIL:-0}" \
+        THESHELL_SNAP_DESKTOP_DIR="${SNAP_DIR:-$T/no-snapd}" ${MANAGER_DATA_DIRS:+MANAGER_DATA_DIRS="$MANAGER_DATA_DIRS"} \
+        ${HOST_DATA_DIRS:+XDG_DATA_DIRS="$HOST_DATA_DIRS"} \
+        RELAUNCH_FAIL="${RELAUNCH_FAIL:-0}" UNSET_FAIL="${UNSET_FAIL:-0}" \
         XDG_RUNTIME_DIR="$T/run" DISPLAY=:0 bash "$WRAPPER" >/dev/null 2>"$T/err" || rc=$?
     if [ "${2:-0}" = 1 ]; then
         [ "$rc" = 1 ] || fail "a failed target start exited $rc, want 1"
@@ -63,6 +86,64 @@ run_wrapper() { # $1 = whether the socket comes up, $2 = 1 if the target start f
 # Line number of the first call matching $1 (empty when none).
 first() { grep -n -- "$1" "$T/calls" | head -1 | cut -d: -f1; }
 last() { grep -n -- "$1" "$T/calls" | tail -1 | cut -d: -f1; }
+
+# --- pointer theme --------------------------------------------------------------
+# GNOME's cursor settings reach apps that only read XCURSOR_THEME/XCURSOR_SIZE.
+cat > "$T/bin/gsettings" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+    "get org.gnome.desktop.interface cursor-theme") echo "${CURSOR_THEME_OUT:-'macOS-White'}" ;;
+    "get org.gnome.desktop.interface cursor-size") echo "${CURSOR_SIZE_OUT:-32}" ;;
+    *) exit 1 ;;
+esac
+FAKE
+chmod +x "$T/bin/gsettings"
+mkdir -p "$T/run" "$T/home/.local/lib/workspace"
+ln -s "$HERE/../lib/cursor-env.sh" "$T/home/.local/lib/workspace/cursor-env.sh"
+cursor_run() { # extra env assignments as arguments
+    rm -f "$T/calls"
+    env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP=1 TARGET_FAIL=0 CRASHES=0 DBUS_FAIL=0 \
+        XDG_RUNTIME_DIR="$T/run" "$@" bash -c 'bash "$0"; echo "rc=$?"' "$WRAPPER" >/dev/null 2>"$T/err"
+}
+imports() { grep 'systemctl --user import-environment' "$T/calls" | head -1; }
+: > "$T/run/workspace-compositor-started"
+cursor_run XDG_SESSION_ID=27
+[ ! -e "$T/run/workspace-compositor-started" ] || fail "stale compositor marker at login"
+grep -q 'set-environment THESHELL_LOGIN_SESSION=27$' "$T/calls" || fail "missing login session id"
+grep -q 'unset-environment THESHELL_LOGIN_SESSION$' "$T/calls" || fail "logout left the session id behind"
+imports | grep -qw XCURSOR_THEME || fail "XCURSOR_THEME not published from GNOME's cursor-theme"
+imports | grep -qw XCURSOR_SIZE || fail "XCURSOR_SIZE not published from GNOME's cursor-size"
+grep -qx 'cursor macOS-White 32' "$T/calls" || fail "cursor values did not reach systemd"
+grep '^dbus --systemd ' "$T/calls" | grep -q 'XCURSOR_THEME XCURSOR_SIZE' || fail "missing cursor values in D-Bus"
+cursor_run XCURSOR_THEME=Adwaita XCURSOR_SIZE=48 XCURSOR_PATH=/custom/icons
+grep -qx 'cursor Adwaita 48' "$T/calls" || fail "login replaced explicit cursor settings"
+imports | grep -qw XCURSOR_PATH || fail "custom icon path did not reach the compositor"
+# A theme name with shell or path characters, or a size out of range, is not exported.
+cursor_run CURSOR_THEME_OUT="'a;rm -rf x'" CURSOR_SIZE_OUT=4096
+imports | grep -qw XCURSOR_THEME && fail "an unsafe cursor theme name was published"
+imports | grep -qw XCURSOR_SIZE && fail "an out-of-range cursor size was published"
+# Without gsettings nothing is published, and the login goes on.
+mv "$T/bin/gsettings" "$T/gsettings.off"
+cursor_run
+imports | grep -qw XCURSOR_THEME && fail "XCURSOR_THEME published without gsettings"
+grep -q 'start workspace-session.target' "$T/calls" || fail "a missing gsettings blocked the login"
+mv "$T/gsettings.off" "$T/bin/gsettings"
+
+# --- Qt platform theme ----------------------------------------------------------
+# Qt apps get the portal-reading theme, and logout takes it out of the manager.
+cursor_run
+grep -q '^qt-theme xdgdesktopportal$' "$T/calls" || fail "QT_QPA_PLATFORMTHEME=xdgdesktopportal not published"
+grep -q 'unset-environment QT_QPA_PLATFORMTHEME$' "$T/calls" || fail "logout left our QT_QPA_PLATFORMTHEME behind"
+grep -q '^dbus QT_QPA_PLATFORMTHEME= ' "$T/calls" || fail "logout left our QT_QPA_PLATFORMTHEME in D-Bus activation"
+# A theme the user set, in the session's environment or in the user manager's
+# (environment.d), is neither replaced nor removed.
+for who in QT_QPA_PLATFORMTHEME=qt6ct MANAGER_QT_THEME=kvantum; do
+    cursor_run "$who"
+    imports | grep -qw QT_QPA_PLATFORMTHEME && fail "the user's Qt theme was replaced ($who)"
+    grep -q 'unset-environment QT_QPA_PLATFORMTHEME' "$T/calls" && fail "the user's Qt theme was removed ($who)"
+    grep -q 'QT_QPA_PLATFORMTHEME=$\|QT_QPA_PLATFORMTHEME= ' "$T/calls" && fail "the user's Qt theme was cleared in D-Bus ($who)"
+done
+rm -rf "$T/home" "$T/run"
 
 # --- permissions ----------------------------------------------------------------
 state="$T/home/.local/state/workspace"
@@ -105,6 +186,31 @@ rc=0; timeout 30 env -i PATH="$T/bin" HOME="$T/home" CALLS="$T/calls" X11_UP=1 T
     XDG_RUNTIME_DIR="$T/run" bash "$WRAPPER" >/dev/null 2>&1 || rc=$?
 [ "$rc" = 0 ] || fail "a FIFO session.log blocked or failed the login (exit $rc)"
 [ -f "$state/session.log" ] || fail "a FIFO session.log was not replaced"
+
+# --- snap apps ------------------------------------------------------------------
+# Without snapd, XDG_DATA_DIRS is not touched.
+run_wrapper 1
+grep -q 'data-dirs' "$T/calls" && fail "XDG_DATA_DIRS published without snapd"
+mkdir -p "$T/snapd-desktop"
+# The manager's list (flatpak's generator fills it) gains the snap folder at the end.
+SNAP_DIR="$T/snapd-desktop" MANAGER_DATA_DIRS="/flatpak/exports/share:/usr/share" run_wrapper 1
+grep -qx "data-dirs /flatpak/exports/share:/usr/share:$T/snapd-desktop" "$T/calls" \
+    || fail "snap folder not appended to the manager's XDG_DATA_DIRS: $(grep data-dirs "$T/calls")"
+# Already there: the list goes out unchanged, with no second copy.
+SNAP_DIR="$T/snapd-desktop" MANAGER_DATA_DIRS="/usr/share:$T/snapd-desktop/" run_wrapper 1
+grep -qx "data-dirs /usr/share:$T/snapd-desktop/" "$T/calls" || fail "snap folder added twice"
+# A value the manager prints escaped is left alone: not replaced, not published.
+SNAP_DIR="$T/snapd-desktop" MANAGER_DATA_DIRS="\$'/flatpak/exports/share\\n:/usr/share'" run_wrapper 1
+grep -q 'data-dirs' "$T/calls" && fail "an escaped XDG_DATA_DIRS was replaced: $(grep data-dirs "$T/calls")"
+SNAP_DIR="$T/snapd-desktop" MANAGER_DATA_DIRS="'/my apps/share:/usr/share'" run_wrapper 1
+grep -q 'data-dirs' "$T/calls" && fail "a quoted XDG_DATA_DIRS was replaced: $(grep data-dirs "$T/calls")"
+SNAP_DIR="$T/snapd-desktop" MANAGER_DATA_DIRS='"/my apps/share:/usr/share"' run_wrapper 1
+grep -q 'data-dirs' "$T/calls" && fail "a double-quoted XDG_DATA_DIRS was replaced: $(grep data-dirs "$T/calls")"
+# No list in the manager: the session's own, else the spec default.
+SNAP_DIR="$T/snapd-desktop" HOST_DATA_DIRS="/host/share" run_wrapper 1
+grep -qx "data-dirs /host/share:$T/snapd-desktop" "$T/calls" || fail "the session's XDG_DATA_DIRS was not used"
+SNAP_DIR="$T/snapd-desktop" run_wrapper 1
+grep -qx "data-dirs /usr/local/share:/usr/share:$T/snapd-desktop" "$T/calls" || fail "no default XDG_DATA_DIRS"
 
 # --- DISPLAY --------------------------------------------------------------------
 run_wrapper 1
@@ -198,5 +304,117 @@ sed -n "${tgt},${second}p" "$T/calls" | grep -q 'stop workspace-x11.socket\|unse
     && fail "a compositor crash released :12 or unpublished DISPLAY"
 sed -n "1,${second}p" "$T/calls" | grep -q 'reset-failed .*workspace-x11.socket' \
     || fail "the relaunch does not reset a failed X11 socket"
+
+# --- a relaunch after a crash skips the intro ------------------------------------
+# THESHELL_CORE_RELAUNCH is 0 for this login's first start (the user manager may
+# still hold a 1 from a crashed session), 1 only between a crash and the next
+# start, and cleared at logout.
+CRASHES=1 run_wrapper 1
+zero=$(first '--user set-environment THESHELL_CORE_RELAUNCH=0$'); tgt=$(first 'start workspace-session.target')
+[ -n "$zero" ] && [ "$zero" -lt "$tgt" ] || fail "a stale THESHELL_CORE_RELAUNCH can reach the first start"
+start1=$(first 'start --wait workspace-compositor.service'); start2=$(last 'start --wait workspace-compositor.service')
+[ "$start1" -lt "$start2" ] || fail "the crashed compositor was not started again"
+mark=$(first '--user set-environment THESHELL_CORE_RELAUNCH=1$')
+[ -n "$mark" ] && [ "$start1" -lt "$mark" ] && [ "$mark" -lt "$start2" ] \
+    || fail "the relaunch after a crash is not marked THESHELL_CORE_RELAUNCH=1"
+[ "$(last 'unset-environment THESHELL_CORE_RELAUNCH$')" -gt "$start2" ] \
+    || fail "THESHELL_CORE_RELAUNCH is left in the user manager after logout"
+grep -q 'THESHELL_CORE_RELAUNCH' "$T/err" && fail "a marker that worked logged a failure"
+run_wrapper 1
+grep -q -- '--user set-environment THESHELL_CORE_RELAUNCH=1' "$T/calls" && fail "a session without a crash marked a relaunch"
+
+# One failed update is retried, and nothing is logged.
+RELAUNCH_FAIL=1 CRASHES=1 run_wrapper 1
+[ "$(sed -n "1,${tgt}p" "$T/calls" | grep -c 'set-environment THESHELL_CORE_RELAUNCH=0$')" = 2 ] \
+    || fail "a failed clear at login is not retried"
+grep -q 'THESHELL_CORE_RELAUNCH' "$T/err" && fail "a retried marker logged a failure"
+
+# A user manager that refuses every update: the login falls back to clearing the
+# value. After a crash we must return to the greeter if we cannot start locked.
+RELAUNCH_FAIL=99 CRASHES=1 run_wrapper 1
+tgt=$(first 'start workspace-session.target')
+[ "$(sed -n "1,${tgt}p" "$T/calls" | grep -c 'set-environment THESHELL_CORE_RELAUNCH=0$')" = 2 ] \
+    || fail "the explicit 0 is not retried"
+clear_in=$(first 'unset-environment THESHELL_CORE_RELAUNCH$')
+[ -n "$clear_in" ] && [ "$clear_in" -lt "$tgt" ] || fail "no fallback clear when the 0 failed"
+grep -q 'could not set THESHELL_CORE_RELAUNCH=0' "$T/err" || fail "a failed 0 was not logged"
+start1=$(first 'start --wait workspace-compositor.service'); start2=$(last 'start --wait workspace-compositor.service')
+[ "$start1" = "$start2" ] || fail "compositor restarted without the lock marker"
+[ "$(sed -n "${start1},\$p" "$T/calls" | grep -c 'set-environment THESHELL_CORE_RELAUNCH=1$')" = 2 ] \
+    || fail "a failed relaunch marker is not retried"
+grep -q 'could not set THESHELL_CORE_RELAUNCH=1; cannot restart safely, returning to login' "$T/err" \
+    || fail "a failed relaunch marker was not logged"
+grep -q 'may start locked' "$T/err" && fail "a working fallback clear logged a failure"
+
+RELAUNCH_FAIL=99 UNSET_FAIL=1 run_wrapper 1
+grep -q 'could not clear THESHELL_CORE_RELAUNCH; this session may start locked' "$T/err" \
+    || fail "a login that could neither set nor clear the marker did not say so"
+
+# --- default look for a new user ------------------------------------------------
+# Before the first run, with no config anywhere, login copies config.default.json
+# and the Workspace theme. Anyone with a config, a theme or a finished first run
+# keeps what they have.
+if [ -e /etc/xdg/theshell/config.json ]; then
+    echo "session-wrapper: skipping the default look checks, this host has /etc/xdg/theshell/config.json"
+else
+    lib="$T/home/.local/lib/workspace/config"
+    cfg="$T/home/.config/theshell"
+    mkdir -p "$lib/themes"
+    echo '{"version": 1, "layout": {"workspaceStrip": "top"}}' > "$lib/config.default.json"
+    echo '/* Workspace. */' > "$lib/themes/workspace.css"
+    rm -rf "$cfg" "$T/home/.local/state/workspace/first-run-done"
+    run_wrapper 1
+    cmp -s "$cfg/config.json" "$lib/config.default.json" || fail "a new user did not get the default config"
+    cmp -s "$cfg/theme.css" "$lib/themes/workspace.css" || fail "a new user did not get the Workspace theme"
+    # A user who emptied theme.css (the Stock theme) keeps it.
+    : > "$cfg/theme.css"; echo '{"version": 1}' > "$cfg/config.json"
+    run_wrapper 1
+    [ ! -s "$cfg/theme.css" ] || fail "an empty theme.css was replaced"
+    grep -q workspaceStrip "$cfg/config.json" && fail "an existing config was replaced"
+    # A config without a theme: the theme is not added either.
+    rm -f "$cfg/theme.css"
+    run_wrapper 1
+    [ ! -e "$cfg/theme.css" ] || fail "a theme was added to an existing config"
+    # A finished first run keeps a deleted config deleted.
+    rm -rf "$cfg"; mkdir -p "$T/home/.local/state/workspace"; : > "$T/home/.local/state/workspace/first-run-done"
+    run_wrapper 1
+    [ ! -e "$cfg/config.json" ] || fail "the default config came back after the first run"
+    rm -f "$T/home/.local/state/workspace/first-run-done"
+fi
+
+# --- the setup wizard ------------------------------------------------------------
+# It starts on the first login, and once more when a session ended in the middle of a
+# preview, so that it can put the settings back.
+state="$T/home/.local/state/workspace"
+setup="$T/home/.local/lib/workspace/the-setup/run-setup.sh"
+mkdir -p "$state" "$(dirname "$setup")" "$T/run"
+printf '#!/usr/bin/env bash\necho ran >> %q\n' "$T/setup-ran" > "$setup"
+chmod +x "$setup"
+setup_ran() { # $1 = tenths of a second to wait
+    for _ in $(seq 1 "$1"); do [ -s "$T/setup-ran" ] && return 0; sleep 0.1; done
+    return 1
+}
+for case in 'first yes' 'done no' 'undo yes'; do
+    rm -f "$T/setup-ran" "$state/first-run-done" "$state/setup-undo.json"
+    case "$case" in
+        done*) : > "$state/first-run-done" ;;
+        undo*) : > "$state/first-run-done"; echo '{}' > "$state/setup-undo.json" ;;
+    esac
+    run_wrapper 1
+    # The wizard waits for the display, which the wrapper takes away as it ends.
+    rm -f "$T/run/wayland-0"
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$T/run/wayland-0"
+    if [ "${case#* }" = yes ]; then
+        setup_ran 50 || fail "the setup did not start (${case% *})"
+    else
+        setup_ran 10 && fail "the setup started again after it was done"
+    fi
+done
+rm -f "$setup" "$state/first-run-done" "$state/setup-undo.json"
+
+# The call runs in the background and may fail, as on every display manager but GDM.
+run_wrapper 1
+for _ in $(seq 1 50); do grep -q '^busctl' "$T/calls" && break; sleep 0.1; done
+[ "$(grep -c '^busctl.*RegisterDisplay' "$T/calls")" = 1 ] || fail "the display manager was not told"
 
 echo "session-wrapper: all checks passed"

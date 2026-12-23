@@ -56,6 +56,22 @@ LOCK_BIN="$TARGET_DIR/release/the-lock"
 [ -x "$LOCK_BIN" ] || { echo "the-lock release binary missing: $LOCK_BIN"; exit 1; }
 [ -x "$CORE_BIN" ] || { echo "the-core release binary missing: $CORE_BIN"; exit 1; }
 
+STORAGE_TARGET="${CARGO_TARGET_DIR:-$HERE/the-storage/target}"
+case "$STORAGE_TARGET" in /*) ;; *) STORAGE_TARGET="$HERE/the-storage/$STORAGE_TARGET" ;; esac
+STORAGE_BIN="$STORAGE_TARGET/release/workspace-storage"
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building workspace-storage (release)"
+    ( cd "$HERE/the-storage" && cargo build --release --locked )
+fi
+
+USAGE_TARGET="${CARGO_TARGET_DIR:-$HERE/the-usage/target}"
+case "$USAGE_TARGET" in /*) ;; *) USAGE_TARGET="$HERE/the-usage/$USAGE_TARGET" ;; esac
+USAGE_BIN="$USAGE_TARGET/release/workspace-usage"
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building workspace-usage (release)"
+    ( cd "$HERE/the-usage" && cargo build --release --locked )
+fi
+
 # A source tree without the helper must not pick up a stale shared target.
 VOICE_TARGET="${CARGO_TARGET_DIR:-$HERE/the-voice/target}"
 case "$VOICE_TARGET" in /*) ;; *) VOICE_TARGET="$HERE/the-voice/$VOICE_TARGET" ;; esac
@@ -63,6 +79,14 @@ VOICE_BIN="$VOICE_TARGET/release/the-voice"
 if [ "$DO_BUILD" = 1 ] && [ -f "$HERE/the-voice/Cargo.toml" ]; then
     echo "==> Building the-voice (release)"
     ( cd "$HERE/the-voice" && cargo build --release --locked )
+fi
+
+SCRATCH_TARGET="${CARGO_TARGET_DIR:-$HERE/the-scratch/target}"
+case "$SCRATCH_TARGET" in /*) ;; *) SCRATCH_TARGET="$HERE/the-scratch/$SCRATCH_TARGET" ;; esac
+SCRATCH_BIN="$SCRATCH_TARGET/release/workspace-scratch"
+if [ "$DO_BUILD" = 1 ]; then
+    echo "==> Building workspace-scratch (release)"
+    ( cd "$HERE/the-scratch" && cargo build --release --locked )
 fi
 
 # Build the crates before changing the installed payload. --no-build accepts a
@@ -114,6 +138,25 @@ PAYLOAD=(
     "workspace-restore|$HERE/session/workspace-restore.sh|755"
     "BUILD-INFO|$BUILD_INFO|644"
 )
+# The Credits page opens this file.
+if [ -f "$HERE/../LICENSES.md" ]; then
+    PAYLOAD+=("LICENSES.md|$HERE/../LICENSES.md|644")
+fi
+if [ -x "$SCRATCH_BIN" ]; then
+    PAYLOAD+=("workspace-scratch|$SCRATCH_BIN|755")
+else
+    PAYLOAD+=("workspace-scratch||retire")
+fi
+if [ -x "$STORAGE_BIN" ]; then
+    PAYLOAD+=("workspace-storage|$STORAGE_BIN|755")
+else
+    PAYLOAD+=("workspace-storage||retire")
+fi
+if [ -x "$USAGE_BIN" ]; then
+    PAYLOAD+=("workspace-usage|$USAGE_BIN|755")
+else
+    PAYLOAD+=("workspace-usage||retire")
+fi
 # Older compositor-only builds can still install with --no-build.
 if [ -x "$TARGET_DIR/release/workspace-agent" ]; then
     PAYLOAD+=("workspace-agent|$TARGET_DIR/release/workspace-agent|755")
@@ -136,7 +179,7 @@ fi
 # wide instead of a whole recursive copy, and a component that reloads mid-swap
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-widgets the-notifications the-launcher the-settings \
-         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
+         the-grid the-shot the-prompt the-portal the-theme the-setup the-intro the-tour \
          the-placeholder the-search the-agent config tools; do
     PAYLOAD+=("$d|$HERE/$d|")
 done
@@ -210,7 +253,7 @@ payload_abort() {
             rm -rf "$old"
         fi
         # Older installations may have neither build metadata nor optional helpers.
-        case "$name" in BUILD-INFO|the-voice) continue ;; esac
+        case "$name" in BUILD-INFO|LICENSES.md|the-voice|workspace-storage|workspace-scratch|workspace-usage) continue ;; esac
         if [ ! -e "$PREFIX/$name" ] && [ ! -L "$PREFIX/$name" ]; then
             missing+=("$name")
         fi
@@ -394,14 +437,21 @@ EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } 
 EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
+# The tour, so the search finds it. Its icon lives beside it.
+EXEC_T=$(printf '%s' "$PREFIX/the-tour/run-tour.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$PREFIX/the-tour/org.theshell.Tour.svg" \
+    awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } /^Icon=/ { print ENVIRON["ICON_LINE"]; next } { print }' \
+    "$HERE/the-tour/org.theshell.Tour.desktop" > "$APPS_DIR/org.theshell.Tour.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "==> Installing systemd user units to $UNIT_DIR"
 for u in workspace-wayland.socket workspace-compositor.service \
          workspace-bar.service workspace-wallpaper.service \
          workspace-notifications.service workspace-xwayland.service \
+         workspace-widgets.service workspace-widgets.path \
          workspace-x11.socket workspace-x11-hold.service workspace-xsettings.service \
          workspace-recover.service workspace-recover.timer \
+         workspace-trash-cleanup.service workspace-trash-cleanup.timer \
          workspace-session.target; do
     install -m644 "$HERE/session/systemd/$u" "$UNIT_DIR/$u"
 done
@@ -409,8 +459,9 @@ done
 mkdir -p "$UNIT_DIR/workspace-compositor.service.d" \
          "$UNIT_DIR/workspace-bar.service.d" \
          "$UNIT_DIR/workspace-wallpaper.service.d" \
+         "$UNIT_DIR/workspace-widgets.service.d" \
          "$UNIT_DIR/workspace-notifications.service.d"
-for svc in compositor bar wallpaper notifications; do
+for svc in compositor bar wallpaper widgets notifications; do
     # Quote the value: a $HOME (hence $PREFIX) containing spaces would otherwise
     # be split by systemd's Environment= parser and truncate the path.
     cat > "$UNIT_DIR/workspace-$svc.service.d/root.conf" <<CONF
@@ -425,6 +476,11 @@ systemctl --user daemon-reload 2>/dev/null || true  # non-fatal: units load at n
 install -m755 "$HERE/session/workspace-update.sh" "$PREFIX/workspace-update"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$PREFIX/workspace-update" "$HOME/.local/bin/workspace-update"
+ln -sfn "$PREFIX/the-widgets/workspace-widget" "$HOME/.local/bin/workspace-widget"
+# No link: it finds the rest of the shell from its own path.
+rm -f "$HOME/.local/bin/workspace-ext"
+printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$PREFIX/tools/workspace-ext/workspace-ext" > "$HOME/.local/bin/workspace-ext"
+chmod 755 "$HOME/.local/bin/workspace-ext"
 if [ -x "$TARGET_DIR/release/workspace-agent" ]; then
     ln -sfn "$PREFIX/workspace-agent" "$HOME/.local/bin/workspace-agent"
 fi
@@ -455,31 +511,38 @@ if [ -x "$RESOLVER_TARGET/release/the-resolver" ] && [ -x "$RESOLVER_TARGET/rele
 else
     echo "    NOTE: resolver binaries missing; leaving the system resolver installation unchanged."
 fi
+# Settings → Storage runs this as root after a password. It changes nothing by itself.
+if [ -x "$STORAGE_TARGET/release/workspace-tmp" ]; then
+    ROOT_FILES+=(
+        "$STORAGE_TARGET/release/workspace-tmp|/usr/lib/workspace/workspace-tmp|755"
+        "$HERE/the-storage/polkit/org.theshell.tmp.policy|/usr/share/polkit-1/actions/org.theshell.tmp.policy|644"
+    )
+fi
 ROOT_RELOAD=0
 RESOLVER_CHANGED=0
 PENDING="$DATA_DIR/pending-root-step.sh"
+PENDING_FILES="$DATA_DIR/pending-root-files"
 root_todo=()   # the specs that differ
-root_cmds=()   # the same, as shell-quoted command lines (shown, and written to $PENDING)
+root_after=()  # the commands that follow them, for $PENDING
 for spec in "${ROOT_FILES[@]}"; do
     src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
     # Content AND mode: a session script that lost its x bit is as broken as a stale one.
     if ! cmp -s "$src" "$dest" || [ "$(stat -c %a "$dest" 2>/dev/null)" != "$mode" ] \
        || [ "$(stat -c %u:%g "$dest" 2>/dev/null)" != "0:0" ]; then
         root_todo+=("$spec")
-        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$src") $(printf '%q' "$dest")")
         [ "$dest" = /etc/systemd/system/workspace-resolver.service ] && ROOT_RELOAD=1
         case "$dest" in /usr/lib/workspace/the-resolver*) RESOLVER_CHANGED=1 ;; esac
     fi
 done
 if [ "$ROOT_RELOAD" = 1 ]; then
-    root_cmds+=("sudo systemctl daemon-reload || echo 'NOTE: systemd reload failed; run sudo systemctl daemon-reload when the system bus is available.'")
+    root_after+=("sudo systemctl daemon-reload || echo 'NOTE: systemd reload failed; run sudo systemctl daemon-reload when the system bus is available.'")
 fi
 if [ "$RESOLVER_CHANGED" = 1 ]; then
-    root_cmds+=("echo 'Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them.'")
+    root_after+=("echo 'Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them.'")
 fi
 if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
-    rm -f "$PENDING"
+    rm -rf "$PENDING" "$PENDING_FILES"
 elif command -v sudo >/dev/null 2>&1 \
      && { [ -t 0 ] || sudo -n true 2>/dev/null; }; then
     for spec in "${root_todo[@]}"; do
@@ -493,7 +556,7 @@ elif command -v sudo >/dev/null 2>&1 \
     if [ "$RESOLVER_CHANGED" = 1 ]; then
         echo "    Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them."
     fi
-    rm -f "$PENDING"
+    rm -rf "$PENDING" "$PENDING_FILES"
 else
     # The directory must be ours and closed to others: whoever can write to it can
     # rename their own script over this one before it is run with sudo.
@@ -510,6 +573,18 @@ else
         fi
         [ -z "$data_mode" ] || echo "    NOTE: other users could write to $DATA_DIR; removed their write permission."
     fi
+    # The files themselves wait there too. The tree this installer runs from can be
+    # gone by then, and when it was in /tmp anyone may have put another one in its place.
+    pending_files=$(umask 077 && mktemp -d "$DATA_DIR/.pending-root-files.XXXXXX")
+    root_cmds=()
+    for spec in "${root_todo[@]}"; do
+        src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
+        cp -- "$src" "$pending_files/${dest##*/}"
+        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$PENDING_FILES/${dest##*/}") $(printf '%q' "$dest")")
+    done
+    root_cmds+=("${root_after[@]}")
+    rm -rf "$PENDING_FILES"
+    mv -T "$pending_files" "$PENDING_FILES"
     # A new private file renamed over the old one, never a write into it. Whatever is
     # at that path now gets replaced, not trusted: a file another user owns, one that
     # others can write, or a symlink. A reader never sees half a script either.

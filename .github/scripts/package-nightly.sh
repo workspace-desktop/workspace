@@ -4,7 +4,7 @@
 #
 #   bash .github/scripts/package-nightly.sh nightly-20260910-abc123 dist
 #
-# Expects the release builds of m0/the-core, m0/the-resolver and m0/the-voice.
+# Expects a release build in each binary crate.
 set -euo pipefail
 
 VERSION="${1:?version label, e.g. nightly-20260910-abc123}"
@@ -16,10 +16,14 @@ cd "$ROOT"
 CORE="m0/the-core/target/release/the-core"
 LOCK="m0/the-core/target/release/the-lock"
 XSETTINGS="m0/the-core/target/release/workspace-xsettings"
+SCRATCH="m0/the-scratch/target/release/workspace-scratch"
 AGENT="m0/the-core/target/release/workspace-agent"
+STORAGE="m0/the-storage/target/release/workspace-storage"
+TMP="m0/the-storage/target/release/workspace-tmp"
+USAGE="m0/the-usage/target/release/workspace-usage"
 RESOLVER="m0/the-resolver/target/release/the-resolver"
 RESOLVER_CTL="m0/the-resolver/target/release/the-resolver-ctl"
-for bin in "$CORE" "$LOCK" "$AGENT" "$XSETTINGS" "$RESOLVER" "$RESOLVER_CTL"; do
+for bin in "$CORE" "$SCRATCH" "$LOCK" "$AGENT" "$STORAGE" "$TMP" "$USAGE" "$XSETTINGS" "$RESOLVER" "$RESOLVER_CTL"; do
     [ -x "$bin" ] || { echo "package-nightly: missing release binary $bin" >&2; exit 1; }
 done
 
@@ -37,9 +41,13 @@ git archive --format=tar HEAD \
 # target dir defaults to m0/the-core/target. Put the binaries where a source build
 # would have left them so --no-build finds them without any extra flag.
 install -Dm755 "$CORE" "$TREE/$CORE"
-install -Dm755 "$LOCK" "$TREE/$LOCK"
+install -Dm755 "$SCRATCH" "$TREE/$SCRATCH"
+install -Dm755 "$STORAGE" "$TREE/$STORAGE"
+install -Dm755 "$TMP" "$TREE/$TMP"
+install -Dm755 "$USAGE" "$TREE/$USAGE"
 install -Dm755 "$AGENT" "$TREE/$AGENT"
 install -Dm755 "$XSETTINGS" "$TREE/$XSETTINGS"
+install -Dm755 "$LOCK" "$TREE/$LOCK"
 if [ -f "$TREE/m0/the-voice/Cargo.toml" ]; then
     VOICE="m0/the-voice/target/release/the-voice"
     install -Dm755 "$VOICE" "$TREE/$VOICE"

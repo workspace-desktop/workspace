@@ -1,22 +1,35 @@
+@define-color theshell_panel_fg #eceaf0;
+@define-color theshell_panel_tint #141418;
+@define-color theshell_backdrop_tint #19191d;
 /* workspace-monitor — app stylesheet (APPLICATION priority). The user's theme.css
  * (USER priority) can override any class here. Same dark language as the-settings. */
 
-window.theshell-monitor { background: #1e1e22; color: #eceaf0; }
+window.theshell-monitor { background: #1e1e22; color: @theshell_panel_fg; }
 window.theshell-monitor headerbar, window.theshell-monitor .titlebar {
-  background: #19191d; color: #eceaf0;
+  background: @theshell_backdrop_tint; color: @theshell_panel_fg;
   border-bottom: 1px solid alpha(currentColor, 0.08); box-shadow: none; min-height: 42px;
 }
-window.theshell-monitor headerbar windowcontrols button {
-  color: #eceaf0; background: none; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 3px;
+/* Window controls as in the-settings: the disc is painted on the image, the
+ * button box stays clear in every state (themes like WhiteSur stretch it to the
+ * full header height), and close turns red with a white X under the pointer. */
+window.theshell-monitor headerbar windowcontrols button,
+window.theshell-monitor headerbar windowcontrols button:hover,
+window.theshell-monitor headerbar windowcontrols button:active,
+window.theshell-monitor headerbar windowcontrols button:checked,
+window.theshell-monitor headerbar windowcontrols button:backdrop {
+  color: @theshell_panel_fg; background: none; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 3px;
 }
 window.theshell-monitor headerbar windowcontrols button image {
-  background: alpha(currentColor, 0.14); border-radius: 99px; min-width: 24px; min-height: 24px; padding: 5px;
+  -gtk-icon-size: 16px; color: @theshell_panel_fg; background: alpha(currentColor, 0.1); border-radius: 99px; padding: 4px;
 }
-window.theshell-monitor headerbar windowcontrols button:hover image { background: alpha(currentColor, 0.24); }
+window.theshell-monitor headerbar windowcontrols button:hover image { background: alpha(currentColor, 0.2); }
+window.theshell-monitor headerbar windowcontrols button:active image { background: alpha(currentColor, 0.3); }
+window.theshell-monitor headerbar windowcontrols button.close:hover image { background: #d6303a; color: #ffffff; }
+window.theshell-monitor headerbar windowcontrols button.close:active image { background: #a8232b; color: #ffffff; }
 
 /* View switcher pills in the header */
-.monitor-switcher button { background: alpha(currentColor, 0.08); color: #eceaf0; border: none; box-shadow: none; border-radius: 99px; padding: 4px 14px; min-height: 0; }
-.monitor-switcher button:checked { background: #ed5b00; color: #ffffff; }
+.monitor-switcher button { background: alpha(currentColor, 0.08); color: @theshell_panel_fg; border: none; box-shadow: none; border-radius: 99px; padding: 4px 14px; min-height: 0; }
+.monitor-switcher button:checked { background: @theshell_accent; color: @theshell_accent_fg; }
 
 /* Summary tiles */
 .monitor-tile { background: alpha(currentColor, 0.06); border-radius: 14px; padding: 10px 14px; }
@@ -36,17 +49,17 @@ window.theshell-monitor headerbar windowcontrols button:hover image { background
 
 /* Process table — the list, its header strip and the empty space below the rows are
  * all ours: the theme's light view background must not show through anywhere. */
-.monitor-procs, .monitor-procs columnview, .monitor-procs columnview > listview { background: #141418; color: #eceaf0; border-radius: 10px; }
-.monitor-procs columnview > header { background: #19191d; }
-.monitor-procs columnview > header > button { background: #19191d; color: #eceaf0; border: none; box-shadow: none; padding: 6px 8px; font-size: 11px; font-weight: 600; }
+.monitor-procs, .monitor-procs columnview, .monitor-procs columnview > listview { background: @theshell_panel_tint; color: @theshell_panel_fg; border-radius: 10px; }
+.monitor-procs columnview > header { background: @theshell_backdrop_tint; }
+.monitor-procs columnview > header > button { background: @theshell_backdrop_tint; color: @theshell_panel_fg; border: none; box-shadow: none; padding: 6px 8px; font-size: 11px; font-weight: 600; }
 .monitor-procs columnview > listview > row { padding: 2px 0; }
-.monitor-procs columnview > listview > row:selected { background: alpha(#ed5b00, 0.35); }
+.monitor-procs columnview > listview > row:selected { background: alpha(@theshell_accent, 0.35); color: inherit; }
 .monitor-procs label { font-variant-numeric: tabular-nums; }
 
 /* Logs */
-.monitor-log { background: #141418; color: #c9c7d0; font-size: 12px; }
-.monitor-log text { background: #141418; }
-.monitor-level { padding: 2px 10px; min-height: 0; border-radius: 99px; background: alpha(currentColor, 0.08); border: none; box-shadow: none; color: #eceaf0; }
+.monitor-log { background: @theshell_panel_tint; color: @theshell_panel_fg; font-size: 12px; }
+.monitor-log text { background: @theshell_panel_tint; }
+.monitor-level { padding: 2px 10px; min-height: 0; border-radius: 99px; background: alpha(currentColor, 0.08); border: none; box-shadow: none; color: @theshell_panel_fg; }
 .monitor-level:checked { background: alpha(currentColor, 0.2); }
 .monitor-level-error:checked { background: alpha(#ff6b6b, 0.35); }
 .monitor-level-warn:checked { background: alpha(#f5c451, 0.35); }

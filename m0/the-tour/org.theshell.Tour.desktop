@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Workspace tour
+GenericName=Tour
+Comment=Open House: look around the desktop and try every room
+# Exec is rewritten by the installers to the absolute run-tour.sh path.
+Exec=run-tour.sh
+Icon=help-about
+Terminal=false
+# Not finished: Settings > Labs turns the tour on and opens it.
+NoDisplay=true
+Categories=Utility;Documentation;
+Keywords=tour;welcome;open house;help;tutorial;learn;introduction;guide;
+StartupNotify=false

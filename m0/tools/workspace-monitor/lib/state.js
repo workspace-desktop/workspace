@@ -14,7 +14,7 @@ import Gio from 'gi://Gio';
 const BUS = 'org.theshell.Core';
 
 // Asynchronous, always: a slow or wedged Core must not freeze the very window
-// meant to diagnose it (review). Each reader resolves to plain data.
+// meant to diagnose it. Each reader resolves to plain data.
 function call(path, iface, method, args, timeoutMs = 2000) {
     return new Promise((resolve, reject) => {
         Gio.DBus.session.call(BUS, path, iface, method, args, null, Gio.DBusCallFlags.NONE, timeoutMs, null, (conn, res) => {
@@ -100,7 +100,7 @@ export const StateView = GObject.registerClass(
             // Three independent async reads; each section fills in as its reply
             // lands, and a reply from a superseded refresh is dropped.
             // A GIO rejection is a GLib.Error, not a JS Error — never sort replies with
-            // instanceof; carry the outcome explicitly (review).
+            // instanceof; carry the outcome explicitly.
             const attempt = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, message: e?.message ?? String(e) }));
             const [ws, wins, out] = await Promise.all([attempt(readWorkspaces()), attempt(readWindows()), attempt(readOutputs())]);
             if (gen !== this.gen || this.torn) return;

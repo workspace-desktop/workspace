@@ -28,6 +28,7 @@ FAKE
 cat > "$T/new-satellite" <<'FAKE'
 #!/usr/bin/env bash
 [ "$*" = ":12 --test-listenfd-support" ] && exit 0
+echo "cursor $XCURSOR_THEME $XCURSOR_SIZE" >> "$CALLS"
 echo "satellite $* LISTEN_FDS=${LISTEN_FDS:-unset} LISTEN_PID=${LISTEN_PID:-unset}" >> "$CALLS"
 FAKE
 # Satellite 0.6 and older: a second argument is a panic.
@@ -50,8 +51,9 @@ rc=0; run THESHELL_XWS_BIN="$T/new-satellite" bash -c 'export LISTEN_PID=$((1 + 
 [ "$rc" = 1 ] || fail "run with another process's sockets exited $rc, want 1"
 
 : > "$CALLS"
-run THESHELL_XWS_BIN="$T/new-satellite" bash -c 'export LISTEN_PID=$$ LISTEN_FDS=2; exec bash "$0" run' "$BRIDGE" \
+run XCURSOR_THEME=Adwaita XCURSOR_SIZE=32 THESHELL_XWS_BIN="$T/new-satellite" bash -c 'export LISTEN_PID=$$ LISTEN_FDS=2; exec bash "$0" run' "$BRIDGE" \
     || fail "run with sockets failed"
+grep -qx 'cursor Adwaita 32' "$CALLS" || fail "the bridge dropped the session cursor settings"
 grep -qx 'satellite :12 -listenfd 3 -listenfd 4 LISTEN_FDS=unset LISTEN_PID=unset' "$CALLS" \
     || fail "satellite run as: $(cat "$CALLS")"
 
