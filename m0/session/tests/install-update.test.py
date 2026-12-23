@@ -235,7 +235,7 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertEqual(self.calls().count('sudo '), 1)  # noninteractive credential probe only
         self.env.pop('DENY_SUDO')
         # The files wait in a private folder. By now the tree can be gone, or be someone else's.
-        files = pending.parent / 'pending-root-files'
+        [files] = pending.parent.glob('pending-root-files*')
         self.assertEqual(files.stat().st_mode & 0o777, 0o700)
         self.assertNotIn(str(self.tree), pending.read_text())
         self.tree.rename(self.root / 'moved')
@@ -246,6 +246,27 @@ class InstallUpdateTests(unittest.TestCase):
         (self.root / 'moved').rename(self.tree)
         self.run_script('install-systemd-session.sh', '--no-build')
         self.assertFalse(pending.exists() or files.exists())
+
+    def test_deferred_root_step_keeps_working_until_the_next_one_is_there(self):
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        data = self.home / '.local/share/workspace'
+        pending = data / 'pending-root-step.sh'
+        before, [files] = pending.read_text(), data.glob('pending-root-files*')
+        # The second install stops when it would put its own script there.
+        fake = self.bin / 'mv'
+        fake.write_text(f'#!/bin/sh\ncase "$*" in *pending-root*) exit 1 ;; esac\nexec {shutil.which("mv")} "$@"\n')
+        fake.chmod(0o755)
+        self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertEqual(pending.read_text(), before)
+        self.assertEqual(list(data.glob('pending-root-files*')), [files])
+        fake.unlink()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        [now] = data.glob('pending-root-files*')
+        self.assertNotEqual(now, files)
+        self.env.pop('DENY_SUDO')
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_installs_the_extension_tool_by_name(self):
         self.run_script('install-systemd-session.sh')

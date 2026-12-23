@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { barItems, keyLabel, markViewed, nextRoom, overviewCorner, owed, parseState, viewed } from './state.js';
+import { barItems, keyLabel, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -532,6 +532,8 @@ class Tour {
         // F6 goes between the sample windows and the card, unless Voice listens for it.
         this.ui.cardKey = cfg.voice?.enabled === true && cfg.voice.key === 'F6' ? 'F5' : 'F6';
         const up = await this.world.start();
+        // The person can leave while the room is still being made ready.
+        if (this.room !== room) return;
         if (!up) def.off ??= 'The desktop does not answer. This room needs the Workspace compositor.';
         const card = this.card = new Card(this.app, this.ui, {
             plan: () => this.toPlan(), next: (r) => this.enter(r), again: (r) => this.enter(r), deed: () => this.toPlan('deed'),
@@ -543,7 +545,6 @@ class Tour {
         if (faded) animate(faded.get_child(), 200, this.ui.reduced, (p) => { if (this.main === faded) faded.get_child().set_opacity(1 - p); }, () => this.main === faded && this.dropWindow());
         if (def.off) return;
         await this.restored;
-        // The person can leave while the room is still being made ready.
         if (this.room !== room) return;
         if (def.changes.length) this.remember(def.changes);
         if (def.controls === 'look') {
@@ -716,7 +717,7 @@ class Tour {
             if (['accent', 'scheme', 'theme'].includes(what)) await this.change(what, this.look.other(this.world.state, what));
             else if (what === 'settings') {
                 if (this.world.state.overview) await this.world.overview(0);
-                this.settings(arg);
+                if (this.settings(arg)) this.runner?.flag('settings');
             } else await this.world.show(step.show);
             if (step.demo && what === 'state') this.card.showDemo(step.demo);
         } catch (e) {
@@ -726,8 +727,9 @@ class Tour {
     }
 
     reopen(name) {
+        const { room } = this;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
-            if (this.runner?.step && this.samples.keep) {
+            if (this.room === room && this.runner?.step && this.samples.keep) {
                 this.samples.one(name);
                 this.card?.note(`${name} came back. Show windows do that.`);
             }
@@ -740,6 +742,7 @@ class Tour {
         const p = this.launch([GLib.build_filenamev([ROOT, 'the-settings', 'run-settings.sh']), page]);
         // The tour closes the window it opened, and leaves one that was there.
         if (p && !was) this.room?.opened.push(p);
+        return p !== null;
     }
 
     launch(argv) {
@@ -818,7 +821,7 @@ class Tour {
                 const w = world.state.windows.find((x) => room.home.ids.includes(x.id));
                 await world.activate(w ? w.workspace : Math.min(room.home.active, world.state.count - 1));
             },
-            () => (room.keep ? this.save({ undo: null }) : room.def.changes.length && this.putBack(true)),
+            () => (room.keep ? this.save({ undo: unnoted(this.state.undo, room.def.changes) }) : room.def.changes.length && this.putBack(room.def.changes)),
         ];
         for (const step of steps) {
             try {
@@ -842,12 +845,7 @@ class Tour {
     }
 
     remember(keys) {
-        const undo = {};
-        for (const k of keys) {
-            const was = this.world.value(k);
-            undo[k] = { was, now: was };
-        }
-        this.save({ undo });
+        this.save({ undo: noted(this.state.undo, keys, (k) => this.world.value(k)) });
     }
 
     /**
@@ -861,8 +859,11 @@ class Tour {
         return this.save({ undo });
     }
 
-    /** Undo what a lesson changed. `live` is false after a crash, when a value may be somebody's newer choice. */
-    async putBack(live = false) {
+    /**
+     * Undo what lessons changed. `live` are the settings of the lesson that ends now.
+     * The others are from an earlier one, so a value may be somebody's newer choice.
+     */
+    async putBack(live = []) {
         // A change that is still on its way would win from the old value.
         await this.changing?.catch(() => null);
         const left = {};
@@ -871,7 +872,7 @@ class Tour {
         for (const [k, v] of Object.entries(this.state.undo ?? {})) {
             if (!['accent', 'scheme', 'theme', 'nightLight'].includes(k)) continue;
             const now = this.world.value(k);
-            if (!owed(v, now, live)) continue;
+            if (!owed(v, now, live.includes(k))) continue;
             // Another program can be writing the config at this moment.
             if (await back(k, v.was) === false && await back(k, v.was) === false) left[k] = { was: v.was, now };
         }

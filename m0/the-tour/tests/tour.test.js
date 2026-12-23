@@ -9,7 +9,7 @@ import test from 'node:test';
 import { ROOM, ROOMS, SHOTS, agentLine } from '../copy.js';
 import { Runner, lesson } from '../lessons.js';
 import { contrast, palette } from '../palette.js';
-import { barItems, keyLabel, markViewed, nextRoom, overviewCorner, owed, parseState, viewed } from '../state.js';
+import { barItems, keyLabel, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
 
 const KEYS = {
     overview: 'Tap Super', appGrid: 'Double-tap Super', launcher: 'Super + Space', switch: 'Alt + Tab', fullScreen: 'Super + Ctrl + F',
@@ -47,6 +47,7 @@ test('the second colour stands against every accent, and text reads on it', () =
             assert.ok(contrast(p.accText, p.paper) >= 4.5, `${at}: accent text ${contrast(p.accText, p.paper)}`);
             assert.ok(contrast(p.popInk, p.pop) >= 4.5, `${at}: main button ${contrast(p.popInk, p.pop)}`);
             assert.ok(contrast(p.btnInk, p.btn) >= 7, `${at}: button`);
+            assert.ok(contrast(p.accInk, p.acc) >= 3, `${at}: chat and calendar in the film`);
         }
     }
     assert.notEqual(palette('#ed5b00', false).pop, '#ed5b00');
@@ -72,6 +73,42 @@ test('only a whole note of what to put back counts', () => {
     assert.deepEqual(undo({ accent: null, theme: 'x', scheme: { was: 'default', now: 'prefer-dark' } }), { scheme: { was: 'default', now: 'prefer-dark' } });
     assert.deepEqual(undo({ accent: { was: null, now: '#fff000' } }), { accent: { was: null, now: '#fff000' } });
     assert.deepEqual(undo({ accent: { was: null, now: null, next: '#fff000' } }), { accent: { was: null, now: null, next: '#fff000' } });
+});
+
+test('what an earlier lesson could not put back stays noted', () => {
+    const values = { accent: '#222222', theme: 'preview', scheme: 'default' };
+    const value = (k) => values[k];
+    const left = { theme: { was: 'mine', now: 'preview' }, accent: { was: '#111111', now: '#222222' } };
+    // Another lesson: its own setting comes to the notes.
+    assert.deepEqual(noted(left, ['scheme'], value), { ...left, scheme: { was: 'default', now: 'default' } });
+    // The same setting again: the value from before the first lesson counts.
+    assert.deepEqual(noted(left, ['accent'], value).accent, { was: '#111111', now: '#222222' });
+    // The person chose another one since. That is what goes back then.
+    values.accent = '#333333';
+    assert.deepEqual(noted(left, ['accent'], value).accent, { was: '#333333', now: '#333333' });
+    assert.deepEqual(noted(null, ['accent'], value), { accent: { was: '#333333', now: '#333333' } });
+    // Keeping the changes of one lesson leaves the other notes.
+    assert.deepEqual(unnoted(left, ['accent']), { theme: left.theme });
+    assert.equal(unnoted(left, ['accent', 'theme']), null);
+    assert.equal(unnoted(null, ['accent']), null);
+});
+
+test('a lesson looks at its own windows', () => {
+    const at = (active, layouts, windows = [w('Notes', { workspace: 1 }), w('Postcard', { workspace: 1 })]) => ({ active, layouts, windows, overview: 0, panels: [] });
+    const tile = lesson('tiling', env()).steps[0];
+    const c = { start: at(0, ['tiled', 'floating']), flags: new Set() };
+    assert.equal(tile.done(at(0, ['tiled', 'floating']), c), false, 'the tiled workspace is somebody else\'s');
+    assert.equal(tile.done(at(0, ['floating', 'tiled']), c), true);
+    const settings = { app_id: 'org.theshell.Settings', workspace: 0, states: [], geometry: { x: 0, y: 0, width: 9, height: 9 } };
+    for (const id of ['snapshots', 'scratch']) {
+        const [step] = lesson(id, env()).steps;
+        const before = { start: at(0, [], [settings]), flags: new Set() };
+        assert.equal(step.done(at(0, [], [settings]), before), false, `${id}: Settings was open already`);
+        before.flags.add('settings');
+        assert.equal(step.done(at(0, [], [settings]), before), true, `${id}: the card opened the page`);
+        assert.equal(step.done(at(0, [], []), before), false, `${id}: no window yet`);
+        assert.equal(step.done(at(0, [], [settings]), { start: at(0, [], []), flags: new Set() }), true, `${id}: opened by hand`);
+    }
 });
 
 test('every room leads to a page that Settings has', () => {

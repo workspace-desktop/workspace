@@ -521,7 +521,13 @@ fi
 ROOT_RELOAD=0
 RESOLVER_CHANGED=0
 PENDING="$DATA_DIR/pending-root-step.sh"
-PENDING_FILES="$DATA_DIR/pending-root-files"
+# Every such script has a folder of its own with its files. Remove all but the folder $1.
+drop_pending_files() {
+    local d
+    for d in "$DATA_DIR"/pending-root-files* "$DATA_DIR"/.pending-root-files.*; do
+        [ "$d" = "${1:-}" ] || rm -rf -- "$d"
+    done
+}
 root_todo=()   # the specs that differ
 root_after=()  # the commands that follow them, for $PENDING
 for spec in "${ROOT_FILES[@]}"; do
@@ -542,7 +548,7 @@ if [ "$RESOLVER_CHANGED" = 1 ]; then
 fi
 if [ "${#root_todo[@]}" = 0 ]; then
     echo "    up to date; no sudo needed"
-    rm -rf "$PENDING" "$PENDING_FILES"
+    rm -rf "$PENDING"; drop_pending_files
 elif command -v sudo >/dev/null 2>&1 \
      && { [ -t 0 ] || sudo -n true 2>/dev/null; }; then
     for spec in "${root_todo[@]}"; do
@@ -556,7 +562,7 @@ elif command -v sudo >/dev/null 2>&1 \
     if [ "$RESOLVER_CHANGED" = 1 ]; then
         echo "    Resolver binaries updated. If DNS uses Workspace, run sudo systemctl restart workspace-resolver to load them."
     fi
-    rm -rf "$PENDING" "$PENDING_FILES"
+    rm -rf "$PENDING"; drop_pending_files
 else
     # The directory must be ours and closed to others: whoever can write to it can
     # rename their own script over this one before it is run with sudo.
@@ -575,16 +581,14 @@ else
     fi
     # The files themselves wait there too. The tree this installer runs from can be
     # gone by then, and when it was in /tmp anyone may have put another one in its place.
-    pending_files=$(umask 077 && mktemp -d "$DATA_DIR/.pending-root-files.XXXXXX")
+    pending_files=$(umask 077 && mktemp -d "$DATA_DIR/pending-root-files.XXXXXX")
     root_cmds=()
     for spec in "${root_todo[@]}"; do
         src="${spec%%|*}"; rest="${spec#*|}"; dest="${rest%%|*}"; mode="${rest#*|}"
         cp -- "$src" "$pending_files/${dest##*/}"
-        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$PENDING_FILES/${dest##*/}") $(printf '%q' "$dest")")
+        root_cmds+=("sudo install -D -o root -g root -m $mode $(printf '%q' "$pending_files/${dest##*/}") $(printf '%q' "$dest")")
     done
     root_cmds+=("${root_after[@]}")
-    rm -rf "$PENDING_FILES"
-    mv -T "$pending_files" "$PENDING_FILES"
     # A new private file renamed over the old one, never a write into it. Whatever is
     # at that path now gets replaced, not trusted: a file another user owns, one that
     # others can write, or a symlink. A reader never sees half a script either.
@@ -596,10 +600,12 @@ else
         echo 'set -e'
         printf '%s\n' "${root_cmds[@]}"
     } > "$pending_tmp" || ! chmod 0600 "$pending_tmp" || ! mv -fT "$pending_tmp" "$PENDING"; then
-        rm -f "$pending_tmp"
+        rm -rf "$pending_tmp" "$pending_files"
         echo "install: could not write $PENDING" >&2
         exit 1
     fi
+    # Only now: until here the script before this one was there, and it needs its files.
+    drop_pending_files "$pending_files"
     echo "    SUDO UNAVAILABLE; the commands are in $PENDING — run it when you can:"
     printf '        %s\n' "${root_cmds[@]}"
 fi

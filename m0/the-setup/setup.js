@@ -1254,10 +1254,16 @@ if (!DRY_RUN && !await undoLeftover()) {
 } else {
     const app = new Gtk.Application({
         application_id: 'org.theshell.Setup',
-        flags: Gio.ApplicationFlags.NON_UNIQUE,
+        // One at a time: they would share the note of what to put back.
+        flags: DRY_RUN ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.DEFAULT_FLAGS,
     });
 
     app.connect('activate', () => {
+        const open = app.get_active_window();
+        if (open) {
+            open.present();
+            return;
+        }
         // Before any page exists: the pages show the current settings as their starting
         // state, and the baseline is what Skip has to put back.
         takeBaseline();
@@ -1310,8 +1316,11 @@ if (!DRY_RUN && !await undoLeftover()) {
             index = to;
             pages[index].refresh?.();
             stack.set_visible_child_name(String(index));
-            back.set_opacity(index > 0 ? 1 : 0);
-            back.set_sensitive(index > 0);
+            // No way back from the last page: everything is saved there, and leaving
+            // from an earlier page would undo it.
+            const canGoBack = index > 0 && index < last;
+            back.set_opacity(canGoBack ? 1 : 0);
+            back.set_sensitive(canGoBack);
             next.set_label(index === last ? 'Finish' : 'Next');
             skip.set_visible(index < last);
             let dot = dots.get_first_child();

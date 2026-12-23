@@ -77,7 +77,7 @@ export function writeText(path, text, mode = 0o644) {
 export class World {
     constructor(onChange, onFlag) {
         // note(key, value) hears of a setting before it changes. False keeps it as it is.
-        Object.assign(this, { onChange, onFlag, note: null, subs: [], watches: [], running: false, letterId: 0, fetching: false, again: false });
+        Object.assign(this, { onChange, onFlag, note: null, subs: [], watches: [], running: false, turn: 0, letterId: 0, reading: null, again: false });
         this.iface = null;
         try {
             this.iface = new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' });
@@ -113,6 +113,7 @@ export class World {
     /** Follow the desktop. Resolves once the first state is complete. */
     async start() {
         this.stop();
+        const { turn } = this;
         this.sub(CORE, 'org.theshell.Overview1', 'StateChanged', path('Overview'), ([overview]) => this.patch({ overview }));
         this.sub(CORE, 'org.theshell.Workspaces1', 'ActiveChanged', path('Workspaces'), ([active]) => { this.patch({ active }); this.windows(); });
         this.sub(CORE, 'org.theshell.Workspaces1', 'WorkspacesChanged', path('Workspaces'), ([count]) => this.patch({ count }));
@@ -130,6 +131,7 @@ export class World {
             get('Overview', 'State'), get('Workspaces', 'ActiveWorkspace'), get('Workspaces', 'WorkspaceCount'),
             get('Workspaces', 'Layouts'), get('Core', 'Panels'), get('Core', 'NightLight')]);
         await this.windows();
+        if (turn !== this.turn) return false;
         this.readLook();
         this.patch({ overview: overview ?? 0, active: active ?? 0, count: count ?? 1, layouts: list(layouts), panels: panels ?? [], nightLight: parseNightLight(night) ?? {} });
         this.running = true;
@@ -138,6 +140,7 @@ export class World {
 
     stop() {
         this.running = false;
+        this.turn++;
         for (const id of this.subs.splice(0)) Gio.DBus.session.signal_unsubscribe(id);
         for (const w of this.watches.splice(0)) w.cancel();
         if (this.schemeSub) this.iface.disconnect(this.schemeSub);
@@ -147,25 +150,29 @@ export class World {
         this.closeLetter();
     }
 
-    // Read the list again. Signals that arrive meanwhile lead to one more read.
-    async windows() {
-        if (this.fetching) {
-            this.again = true;
-            return;
+    /** Read the list again. Signals that arrive meanwhile lead to one more read, and everybody waits for that. */
+    windows() {
+        this.again = true;
+        this.reading ??= this.readWindows();
+        return this.reading;
+    }
+
+    async readWindows() {
+        try {
+            do {
+                this.again = false;
+                const all = await get('Windows', 'Windows');
+                if (!all) break;
+                const windows = all.map((w) => {
+                    const [x, y, width, height] = w.geometry ?? [0, 0, 0, 0];
+                    return { ...w, sample: w.pid === PID, states: w.states ?? [], geometry: { x, y, width, height } };
+                });
+                const front = windows.find((w) => w.sample && w.focused);
+                this.patch({ windows, lastSample: front?.title ?? this.state.lastSample });
+            } while (this.again);
+        } finally {
+            this.reading = null;
         }
-        this.fetching = true;
-        do {
-            this.again = false;
-            const all = await get('Windows', 'Windows');
-            if (!all) break;
-            const windows = all.map((w) => {
-                const [x, y, width, height] = w.geometry ?? [0, 0, 0, 0];
-                return { ...w, sample: w.pid === PID, states: w.states ?? [], geometry: { x, y, width, height } };
-            });
-            const front = windows.find((w) => w.sample && w.focused);
-            this.patch({ windows, lastSample: front?.title ?? this.state.lastSample });
-        } while (this.again);
-        this.fetching = false;
     }
 
     find(title) {
@@ -274,11 +281,14 @@ export class World {
     // --- the letter --------------------------------------------------------------
 
     sendLetter(summary, body, action) {
+        const { turn } = this;
         Gio.DBus.session.call(...NOTIFY, 'Notify',
             new GLib.Variant('(susssasa{sv}i)', ['Workspace tour', 0, 'mail-unread-symbolic', summary, body, ['default', action, 'open', action], {}, 20000]),
             null, Gio.DBusCallFlags.NONE, 4000, null, (c, res) => {
                 try {
                     [this.letterId] = c.call_finish(res).recursiveUnpack();
+                    // The person has left the room in the meantime.
+                    if (turn !== this.turn) this.closeLetter();
                 } catch (e) {
                     this.letterId = 0;
                     this.onFlag('letter-lost');

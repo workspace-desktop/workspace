@@ -65,6 +65,14 @@ test('the runner button goes beside the quick settings, once, and comes off', ()
     setRunners(cfg, false);
     assert.equal(runnersOn(cfg), false);
     setRunners({}, true);
+    // A bar that is switched off shows nothing, so the button also goes on one that is on.
+    const off = { bars: [{ enabled: false, items: [{ uuid: 'github-runners@theshell', slot: 'end' }] }, { items: [] }] };
+    assert.equal(runnersOn(off), false);
+    setRunners(off, true);
+    assert.equal(runnersOn(off), true);
+    assert.equal(off.bars[1].items.length, 1);
+    setRunners(off, false);
+    assert.deepEqual(off.bars.map((b) => b.items.length), [0, 0]);
 });
 
 test('every layout has a picture inside its box', () => {

@@ -20,10 +20,13 @@ const snapsIn = (mode) => SNAPS.includes(String(mode).toLowerCase());
 
 const win = (s, title) => s.windows.find((w) => w.sample && w.title === title) ?? null;
 const has = (s, title, state) => win(s, title)?.states.includes(state) ?? false;
-const modeHere = (s) => s.layouts[s.active] ?? 'floating';
+// Where the practice windows are. The person may be looking at another workspace.
+const modeHere = (s) => s.layouts[(s.windows.find((w) => w.sample) ?? { workspace: s.active }).workspace] ?? 'floating';
 const panel = (name) => (s) => s.panels.includes(name);
 export const SETTINGS = 'org.theshell.Settings';
 const settingsOpen = (s) => s.windows.some((w) => w.app_id === SETTINGS);
+// A Settings window that was there already may show any page, until the card opened the right one.
+const settingsPage = (s, c) => settingsOpen(s) && (c.flags.has('settings') || !settingsOpen(c.start));
 const or = (a, b) => (a && b ? `${a}, or ${b}` : (a ?? b)?.replace(/^./, (c) => c.toUpperCase()) ?? null);
 
 /**
@@ -258,7 +261,7 @@ export function lesson(id, env) {
             steps: [{
                 text: 'A system snapshot keeps the system as it was before an update. Have a look at the shelves.',
                 how: 'This needs a btrfs disk and Snapper. The page tells you if yours can do it',
-                done: settingsOpen, show: ['settings', 'system-snapshots'], button: 'Open System snapshots',
+                done: settingsPage, show: ['settings', 'system-snapshots'], button: 'Open System snapshots',
             }],
             tip: 'It keeps the system, not your own files. Those need a backup somewhere else.',
         }),
@@ -266,7 +269,7 @@ export function lesson(id, env) {
             steps: [{
                 text: 'A scratch space is a folder for builds, downloads and AI agents. It stays small and can empty itself.',
                 how: 'You make one in Settings, and the size limit is yours to pick',
-                done: settingsOpen, show: ['settings', 'scratch'], button: 'Open Scratch space',
+                done: settingsPage, show: ['settings', 'scratch'], button: 'Open Scratch space',
             }],
         }),
         keys: () => ({

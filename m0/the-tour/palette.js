@@ -1,6 +1,8 @@
 // The tour's colours, worked out from the person's accent and light or dark
 // style. Pure, so the tests read it under node.
 
+import { accentForeground } from '../the-theme/accent.js';
+
 const POP = '#ed5b00';
 
 /** '#rrggbb' as [r, g, b], 0 to 1. Anything else reads as null. */
@@ -89,7 +91,7 @@ export function palette(accent, dark) {
         ...base, dark, acc, pop, brand: POP,
         popInk: contrast(pop, '#160b04') >= 4.5 ? '#160b04' : '#ffffff',
         accText: readable(acc, base.paper, base.ink),
-        accLight: mix(acc, '#ffffff', 0.72), accDeep: mix(acc, '#000000', 0.74),
+        accInk: accentForeground(acc), accLight: mix(acc, '#ffffff', 0.72), accDeep: mix(acc, '#000000', 0.74),
         tick: '#12843f', night: '#080b18', sky: mix(acc, '#080b18', 0.42),
         // Furniture lines in a finished room stay dark on its bright colours.
         line: base.ink, lineDone: dark ? '#0b0f1e' : '#14182b',

@@ -32,6 +32,25 @@ export function parseState(text) {
  */
 export const owed = (v, now, live) => now !== v.was && (live || now === v.now || ('next' in v && now === v.next));
 
+/**
+ * The notes for a lesson that changes `keys`, whose values now are value(key). What an
+ * earlier lesson could not put back stays noted, with the value from before that one.
+ */
+export function noted(undo, keys, value) {
+    const next = { ...undo };
+    for (const k of keys) {
+        const now = value(k);
+        next[k] = { was: undo?.[k] && owed(undo[k], now, false) ? undo[k].was : now, now };
+    }
+    return next;
+}
+
+/** The notes without `keys`, or null when none are left. */
+export function unnoted(undo, keys) {
+    const left = Object.entries(undo ?? {}).filter(([k]) => !keys.includes(k));
+    return left.length ? Object.fromEntries(left) : null;
+}
+
 /** The viewed rooms this build has. Others stay in the file for the build that knows them. */
 export const viewed = (state) => new Set(state.done.filter((id) => ROOMS.includes(id)));
 

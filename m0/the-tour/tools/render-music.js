@@ -7,9 +7,10 @@
 // instrument plays, so the tour can loop the part that fits the rooms seen so far.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SR = 48000;
 const NAMES = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
@@ -345,8 +346,10 @@ function wav(sides) {
     return data;
 }
 
-const out = process.argv[2] ?? new URL('../sounds', import.meta.url).pathname;
+const out = process.argv[2] ?? fileURLToPath(new URL('../sounds', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'tour-music-'));
+// The files in there take 60 MB. This also runs after an error.
+process.on('exit', () => rmSync(scratch, { recursive: true, force: true }));
 function save(name, sides, kbit) {
     const file = join(scratch, `${name}.wav`);
     writeFileSync(file, wav(sides));

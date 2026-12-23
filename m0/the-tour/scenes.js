@@ -112,7 +112,7 @@ const APPS = {
             const x = me ? w - bw - 1.2 * e : 1.2 * e;
             const y = (1 + i * 2.8) * e;
             draw(s, [R(x, y, bw, 2.2 * e, 1.1 * e, me ? ui.pal.acc : '#e6e8ef', FLAT)], ui.pal);
-            line(s, ui.widget, t, x + 0.8 * e, y + 0.5 * e, 0.92 * e, me ? '#ffffff' : '#26272f');
+            line(s, ui.widget, t, x + 0.8 * e, y + 0.5 * e, 0.92 * e, me ? ui.pal.accInk : '#26272f');
         });
     }],
     terminal: ['Terminal', (s, w, h, e, ui) => {
@@ -127,7 +127,7 @@ const APPS = {
             const x = 1.2 * e + ((i + 1) % 7) * cw;
             const y = 3.4 * e + Math.floor((i + 1) / 7) * 2 * e;
             if (i === 16) draw(s, [C(x + 0.6 * e, y + 0.62 * e, 0.95 * e, ui.pal.acc, FLAT)], ui.pal);
-            line(s, ui.widget, String(i + 1), x, y, 0.9 * e, i === 16 ? '#ffffff' : '#4b4e5c', { weight: 600 });
+            line(s, ui.widget, String(i + 1), x, y, 0.9 * e, i === 16 ? ui.pal.accInk : '#4b4e5c', { weight: 600 });
         }
     }],
 };

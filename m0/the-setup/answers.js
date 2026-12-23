@@ -12,16 +12,18 @@ const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const barsOf = (cfg) => (Array.isArray(cfg?.bars) ? cfg.bars.filter(isObject) : []);
 const itemsOf = (bar) => (Array.isArray(bar.items) ? bar.items.filter(isObject) : []);
 
-/** Is the runner button on one of the bars? It shows only on a computer with a runner. */
-export const runnersOn = (cfg) => barsOf(cfg).some((bar) => itemsOf(bar).some((i) => i.uuid === RUNNERS));
+const hasRunners = (bar) => itemsOf(bar).some((i) => i.uuid === RUNNERS);
+
+/** Is the runner button on a bar that is switched on? It shows only on a computer with a runner. */
+export const runnersOn = (cfg) => barsOf(cfg).some((bar) => bar.enabled !== false && hasRunners(bar));
 
 /** Put the runner button beside the quick settings, or take it off every bar. */
 export function setRunners(cfg, on) {
-    if (on === runnersOn(cfg)) return;
     if (!on) {
-        for (const bar of barsOf(cfg)) bar.items = itemsOf(bar).filter((i) => i.uuid !== RUNNERS);
+        for (const bar of barsOf(cfg).filter(hasRunners)) bar.items = itemsOf(bar).filter((i) => i.uuid !== RUNNERS);
         return;
     }
+    if (runnersOn(cfg)) return;
     const bars = barsOf(cfg).filter((bar) => bar.enabled !== false);
     const bar = bars.find((b) => itemsOf(b).some((i) => i.uuid === QUICK)) ?? bars[0];
     if (!bar) return;

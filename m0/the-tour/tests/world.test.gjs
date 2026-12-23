@@ -42,6 +42,24 @@ async function run() {
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
+
+    // Everybody who asks for the windows waits for the read that is under way.
+    let reads = 0;
+    const { readWindows } = world;
+    let finish = null;
+    world.readWindows = () => { reads++; return new Promise((r) => { finish = r; }); };
+    const first = world.windows();
+    check(world.windows() === first && reads === 1 && world.again, 'one read for both, and once more after it');
+    finish();
+    await first;
+    world.reading = null;
+    world.readWindows = readWindows;
+    await world.windows();
+    check(world.reading === null, 'without a Core the read ends too');
+    // A room that is left while it starts stays left.
+    const starting = world.start();
+    world.stop();
+    check(await starting === false && !world.running && !world.subs.length, 'nothing runs after stop()');
     print('Tour settings tests passed.');
 }
 if (GLib.getenv('FIXTURE')) await run();
