@@ -200,7 +200,7 @@ By Microsoft. Runs the speech models. <https://github.com/microsoft/onnxruntime>
 
 ## Rust packages
 
-The programs contain 433 packages from crates.io. Each text below stands under the packages it belongs to. Where a package offers a choice, Workspace uses it under the MIT licence. `deny.toml` lists the licences Workspace accepts.
+The programs contain 432 packages from crates.io. Each text below stands under the packages it belongs to. Where a package offers a choice, Workspace uses it under the MIT licence. `deny.toml` lists the licences Workspace accepts.
 
 - adler2 2.0.1 (0BSD OR MIT OR Apache-2.0)
 - ahash 0.8.12 (MIT OR Apache-2.0): Copyright (c) 2018 Tom Kaitchuck
@@ -354,7 +354,6 @@ The programs contain 433 packages from crates.io. Each text below stands under t
 - jsonwebtoken 9.3.1 (MIT): Copyright (c) 2015 Vincent Prouillet
 - kurbo 0.13.1 (Apache-2.0 OR MIT): Copyright (c) 2018 Raph Levien
 - lazy_static 1.5.0 (MIT OR Apache-2.0): Copyright (c) 2010 The Rust Project Developers
-- libc 0.2.189 (MIT OR Apache-2.0): Copyright (c) The Rust Project Developers
 - libc 0.2.191 (MIT OR Apache-2.0): Copyright (c) The Rust Project Developers
 - libseat 0.2.4 (MIT): Copyright (c) Poly
 - libseat-sys 0.2.0 (MIT): Copyright (c) Poly
@@ -497,7 +496,7 @@ The programs contain 433 packages from crates.io. Each text below stands under t
 - tinyvec 1.11.0 (Zlib OR Apache-2.0 OR MIT)
 - tinyvec 1.12.0 (Zlib OR Apache-2.0 OR MIT)
 - tinyvec_macros 0.1.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) 2020 Soveu
-- tokio 1.53.3 (MIT): Copyright (c) Tokio Contributors
+- tokio 1.54.1 (MIT): Copyright (c) Tokio Contributors
 - tokio 1.54.2 (MIT): Copyright (c) Tokio Contributors
 - tokio-macros 2.7.2 (MIT): Copyright (c) 2019 Yoshua Wuyts Copyright (c) Tokio Contributors
 - tokio-rustls 0.26.4 (MIT OR Apache-2.0): Copyright (c) 2017 quininer kel
