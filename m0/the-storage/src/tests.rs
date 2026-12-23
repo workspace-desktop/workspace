@@ -2,7 +2,12 @@ use crate::{mounts, scan};
 use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Where a walk of `disk` counts what is at `path`.
+fn canonical(disk: &mounts::Mount, list: &[mounts::Mount], path: &Path) -> Option<PathBuf> {
+    mounts::counted(list, &disk.roots(list), &disk.inner(list, path)?)
+}
 
 #[test]
 fn mount_roots_and_aliases() {
@@ -23,20 +28,18 @@ broken input"#,
     let scratch = disks.iter().find(|m| m.id == 3).unwrap();
     assert_eq!(scratch.roots(&list).len(), 1);
     assert_eq!(
-        scratch
-            .canonical(&list, Path::new("/home/me/.t3/worktrees/test"))
-            .unwrap(),
+        canonical(scratch, &list, Path::new("/home/me/.t3/worktrees/test")).unwrap(),
         Path::new("/mnt/scratch/worktrees/test")
     );
     assert_eq!(
-        scratch.canonical(&list, Path::new("/tmp")).unwrap(),
+        canonical(scratch, &list, Path::new("/tmp")).unwrap(),
         Path::new("/mnt/scratch/tmp")
     );
-    assert!(disks[0].canonical(&list, Path::new("/tmp")).is_none());
+    assert!(canonical(disks[0], &list, Path::new("/tmp")).is_none());
     assert!(disks
         .iter()
         .any(|m| m.remote && m.path == Path::new("/mnt/remote files")));
-    assert!(disks[0].canonical(&list, Path::new("/mnt/auto")).is_none());
+    assert!(canonical(disks[0], &list, Path::new("/mnt/auto")).is_none());
 }
 
 #[test]
@@ -61,7 +64,7 @@ fn a_folder_mounted_where_it_already_is_gets_its_own_walk() {
     };
     assert_eq!(paths(0), [Path::new("/"), Path::new("/home")]);
     assert_eq!(
-        disks[0].canonical(&list, Path::new("/home/me/x")).unwrap(),
+        canonical(disks[0], &list, Path::new("/home/me/x")).unwrap(),
         Path::new("/home/me/x")
     );
     // /srv is a second way to a folder that a walk already reaches.
@@ -70,7 +73,7 @@ fn a_folder_mounted_where_it_already_is_gets_its_own_walk() {
         [Path::new("/mnt/data"), Path::new("/mnt/data/in")]
     );
     assert_eq!(
-        disks[1].canonical(&list, Path::new("/srv/x")).unwrap(),
+        canonical(disks[1], &list, Path::new("/srv/x")).unwrap(),
         Path::new("/mnt/data/in/deep/x")
     );
 }
@@ -92,7 +95,7 @@ fn a_folder_below_another_disk_is_walked_where_it_still_shows() {
     assert_eq!(paths(2), [Path::new("/mnt/data/in/deep")]);
     for (path, counted) in [("/srv/deep/x", "/srv/deep/x"), ("/srv/x", "/mnt/data/in/x")] {
         assert_eq!(
-            disks[1].canonical(&list, Path::new(path)).unwrap(),
+            canonical(disks[1], &list, Path::new(path)).unwrap(),
             Path::new(counted)
         );
     }

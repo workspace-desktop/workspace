@@ -139,8 +139,10 @@ user.onTransient = (argv) => { child = Gio.Subprocess.new(argv, Gio.SubprocessFl
 user.onStop = () => child.send_signal(15);
 open(virus);
 await until(() => button('Scan now')?.sensitive, 'ready to scan');
+GLib.file_set_contents(`${HOME}/hold`, ''); // the scanner waits, so that the page can't miss it
 button('Scan now').emit('clicked');
 await until(() => button('Stop'), 'the page follows the running scan');
+GLib.unlink(`${HOME}/hold`);
 await until(() => shows('2 files, 1 reported') && shows('1 file with a line break in the name was skipped'), 'and shows its result');
 ok(user.transient[2].some(([k, v]) => k === 'Nice' && v === 19), 'the scan runs with the lowest priority');
 const find = `${files}/VIRUS <b>x.txt`;
@@ -385,40 +387,167 @@ await until(() => shows('USB protection is off'), 'turning off works without the
 ok(!root.calls.some((c) => c.includes('usbguard-dbus.service')), 'no call tries to disable the missing bridge');
 
 // --- snapshots ---
-open(snapshots, { mountinfo: Mock.EXT4 });
-await until(() => shows('No, it is on ext4'), 'ext4 cannot do it');
-ok(shows('nested subvolumes') && shows('rollback instructions') && !shows('new installation'), 'snapshot scope and rollback are explained');
-ok(!shows('snapper'), 'and nothing about snapper is offered');
-open(snapshots, { mountinfo: Mock.BTRFS });
-await until(() => shows('It is not installed'), 'a missing snapper shows one row');
-Mock.fakePrograms(`${HOME}/bin3`, { snapper: 'exit 1' });
+const launches = [];
+const showSnapshots = (which, files = {}, mountinfo = Mock.BTRFS, name = 'Fedora') => {
+    const dir = `${ETC}/${which}`;
+    Mock.snapshotFiles(dir, files);
+    open(snapshots, { mountinfo, snapshots: { root: dir, name, family: 'fedora', launch: (app) => launches.push(app.path) } });
+};
+const noSetup = () => !/ALLOW_USERS|TIMELINE_CREATE|create-config|install snapper|enable --now/.test(text())
+    && !top().some((w) => w instanceof Gtk.Switch);
+root.calls.length = 0;
+showSnapshots('nothing', {}, Mock.EXT4);
+await until(() => shows('unavailable on ext4'), 'ext4 without a snapshot service');
+ok(!shows('Snapper') && !shows('openSUSE'), 'no unrelated setup or rollback directions');
+showSnapshots('fedora');
+await until(() => shows('sudo dnf install snapper'), 'Fedora with Btrfs can install Snapper');
+
 const snapper = new Mock.FakeSnapper(system, [], Mock.SNAPSHOTS(14));
-open(snapshots, { mountinfo: Mock.BTRFS });
+root.units['snapper-timeline.timer'] = Mock.HOURLY;
+showSnapshots('empty', Mock.SNAP_BIN);
 await until(() => shows("sudo snapper -c 'root' create-config '/'"), 'without a configuration there is a command');
-snapper.configs = [Mock.CONFIG({ TIMELINE_CREATE: 'no' })];
+snapper.configs = [Mock.CONFIG({ TIMELINE_CREATE: 'no', NUMBER_LIMIT_IMPORTANT: '15' })];
 snapper.denied = true;
 snapper.signal('ConfigCreated', new GLib.Variant('(s)', ['root']));
-await until(() => shows('ALLOW_USERS=') && shows('TIMELINE_CREATE=yes'), 'without access there are commands');
-ok(!rowOf('Take a snapshot every hour')._switch.sensitive && shows('Run the command below first'), 'the hourly switch is off and says why');
-snapper.configs = [Mock.CONFIG({ ALLOW_USERS: 'first\\\\ last' })];
+await until(() => shows("/usr/bin/pkexec /usr/bin/snapper -c 'root' list"), 'one read in a terminal when no manager is available');
+ok(!shows('ALLOW_USERS') && !button('Create'), 'a private list never offers permanent access or creation');
+const optional = top().find((w) => w instanceof Gtk.Expander && w.label === 'Optional hourly snapshots');
+ok(optional && !optional.expanded, 'extra hourly snapshots start collapsed on a manual setup');
+optional.expanded = true;
+ok(shows('disk space') && shows('TIMELINE_CREATE=yes'), 'the optional command explains disk use');
+root.set('snapper-boot.timer', { active: true });
+await until(() => shows('snapshot at startup') && !shows('Optional hourly'), 'a startup timer suppresses the extra schedule');
+root.set('snapper-boot.timer', { active: false });
+showSnapshots('private', { '/usr/bin/snapper': Mock.SNAP_BIN['/usr/bin/snapper'] });
+await until(() => shows('Ask an administrator') && !shows('pkexec'), 'no one-time command without an installed helper');
+
+const hidden = window.get_child();
+hidden.visible = false;
+Mock.snapshotFiles(`${ETC}/private`, { '/usr/share/applications/btrfs-assistant.desktop': '' });
+hidden.visible = true;
+await until(() => button('Open Btrfs Assistant') && !shows('Ask an administrator'), 'returning to the page finds a newly installed manager');
+
+// Exercise the real launcher with a private desktop entry and no application scope.
+const probe = `${ETC}/probe`;
+Mock.snapshotFiles(probe, {
+    ...Mock.SNAP_BIN,
+    '/usr/share/applications/btrfs-assistant.desktop': `[Desktop Entry]\nType=Application\nName=Probe\nExec=${probe}/check\n`,
+    '/check': '#!/bin/sh\nprintf "%s|%s|%s" "$LD_PRELOAD" "$GSK_RENDERER" "$GLIBC_TUNABLES" > "$HOME/launch-env"\n',
+});
+open(snapshots, { mountinfo: Mock.BTRFS, snapshots: { root: probe } });
+await until(() => button('Open Btrfs Assistant'), 'the probe entry offers the real launch button');
+const env = {
+    LD_PRELOAD: 'libgtk4-layer-shell.so.0', GSK_RENDERER: 'cairo', THESHELL_DEFAULT_GSK_RENDERER: 'cairo',
+    GLIBC_TUNABLES: 'glibc.malloc.arena_max=2', THESHELL_DEFAULT_GLIBC_TUNABLES: '1',
+    THESHELL_APP_SLICE: null, THESHELL_APP_PIDS_FILE: null,
+};
+const saved = Object.keys(env).map((key) => [key, GLib.getenv(key)]);
+const setEnv = ([key, value]) => value === null ? GLib.unsetenv(key) : GLib.setenv(key, value, true);
+try {
+    Object.entries(env).forEach(setEnv);
+    button('Open Btrfs Assistant').emit('clicked');
+    await until(() => GLib.file_test(`${HOME}/launch-env`, GLib.FileTest.IS_REGULAR)
+        && GLib.file_get_contents(`${HOME}/launch-env`)[1].length > 0, 'the probe launches');
+    ok(new TextDecoder().decode(GLib.file_get_contents(`${HOME}/launch-env`)[1]) === '||',
+        'the manager inherits neither the GTK4 preload nor the shell defaults');
+} finally {
+    saved.forEach(setEnv);
+}
+
+const homeMount = `${Mock.BTRFS}31 30 0:26 /@home ${HOME} rw - btrfs /dev/a rw\n`;
+showSnapshots('cachy', Mock.CACHY, homeMount, 'CachyOS');
+await until(() => shows('CachyOS takes snapshots before and after') && shows('Limine boot menu'), 'update hooks and Limine work without a running watcher');
+ok(shows('50 recent') && shows('15 marked important') && !shows('5 hourly') && noSetup(), 'only relevant limits and no competing commands');
+ok(!shows('pkexec') && !button('Create') && !launches.length, 'opening the page never starts an app or asks for permission');
+button('Open Btrfs Assistant').emit('clicked');
+button('Open Limine Restore').emit('clicked');
+ok(launches[0].endsWith('/btrfs-assistant.desktop') && launches[1].endsWith('/limine-snapper-restore.desktop'), 'the system tools open on request');
+top().find((w) => w instanceof Gtk.Expander && w.label === 'Home folder').expanded = true;
+ok(shows("snapper -c 'home' create-config"), 'home setup appears only after expansion');
+snapper.configs = [Mock.CONFIG({ TIMELINE_CREATE: 'no', NUMBER_CLEANUP: 'no' })];
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
-await until(() => shows('administrator') && !shows('ALLOW_USERS='), 'an escaped account needs an administrator to grant access');
+await until(() => shows('can fill the disk') && !shows('removes old snapshots automatically'),
+    'timeline cleanup cannot remove snap-pac snapshots');
+snapper.configs = [Mock.CONFIG({ TIMELINE_CREATE: 'no' })];
+showSnapshots('suse', Mock.SUSE, Mock.BTRFS, 'openSUSE Tumbleweed');
+await until(() => shows('Zypper') && shows('Snapper rollback') && button('Open YaST'), 'Tumbleweed offers YaST and its own GRUB rollback instructions');
+ok(noSetup() && !shows('Limine'), 'no second setup on Tumbleweed');
+button('Open YaST').emit('clicked');
+ok(launches.at(-1).endsWith('/YaST2/org.opensuse.yast.Snapper.desktop'), 'the YaST snapshot module opens');
+
+root.units['cron.service'] = { active: true };
+for (const btrfs of [false, true]) {
+    const mode = btrfs ? 'Btrfs' : 'rsync';
+    showSnapshots(mode, Mock.TIMESHIFT(btrfs), btrfs ? Mock.BTRFS : Mock.EXT4);
+    await until(() => shows(`Timeshift is set to take ${mode} snapshots daily`) && shows('is set to keep 5 daily'), `Timeshift schedule in ${mode} mode`);
+    ok(noSetup() && !shows('unavailable') && shows('2 at startup') === btrfs, 'no competing setup or unsupported file system message');
+    button('Open Timeshift').emit('clicked');
+    ok(launches.at(-1).endsWith('/timeshift-gtk.desktop'), 'the Timeshift launcher opens');
+}
+root.set('cron.service', { active: false });
+await until(() => shows('schedule is not running') && !shows('daily') && !shows('at startup'),
+    'inactive cron hides the schedule and counts');
+root.set('crond.service', { active: true });
+await until(() => shows('5 daily') && shows('2 at startup'), 'a running crond restores the schedule');
+const partialJobs = Mock.TIMESHIFT(true);
+delete partialJobs['/etc/cron.d/timeshift-boot'];
+showSnapshots('partial-timeshift', partialJobs);
+await until(() => shows('5 daily') && !shows('at startup') && shows('part of the schedule'), 'the boot schedule needs its own cron file');
+delete partialJobs['/etc/cron.d/timeshift-hourly'];
+showSnapshots('missing-cron', partialJobs);
+await until(() => shows('schedule is not running') && !shows('daily') && noSetup(), 'a JSON file alone cannot schedule Timeshift');
+root.units['crond.service'] = { active: false };
+root.units['cronie.service'] = { active: true };
+showSnapshots('boot-only', { ...partialJobs, '/etc/cron.d/timeshift-boot': '@reboot root timeshift --create --scripted --tags B' });
+await until(() => shows('2 at startup') && !shows('daily'), 'cronie can run the boot job independently');
+showSnapshots('private-timeshift', { ...Mock.SNAP_BIN, '/etc/timeshift/timeshift.json': '{' });
+await until(() => shows('could not read its schedule') && shows('50 recent'), 'a private or broken Timeshift file does not hide Snapper');
+ok(noSetup(), 'an unknown schedule precludes a competing setup');
+showSnapshots('other', {
+    '/etc/yabsnap/configs/example.conf': '[DEFAULT]\nsource = /\ndest_prefix = /.snapshots/test-\nkeep_daily = 5',
+    '/usr/share/libalpm/hooks/01-yabsnap-pacman-pre.hook': 'Exec = /usr/share/yabsnap/yabsnap.sh internal-preupdate',
+    '/etc/btrbk/btrbk.conf': 'volume /mnt/disk',
+    '/etc/grub.d/41_snapshots-btrfs': '#!/bin/sh\nexit 1',
+});
+root.units['yabsnap.timer'] = root.units['btrbk.timer'] = root.units['grub-btrfsd.service'] = { active: true };
+await until(() => shows('before package changes and on a schedule') && shows('btrbk timer') && shows('grub-btrfs updates'), 'multiple existing snapshot tools remain visible');
+ok(noSetup(), 'yabsnap and btrbk preclude a new setup');
+
+root.units['grub-btrfsd.service'] = { missing: true };
+showSnapshots('fedora-grub', { ...Mock.SNAP_BIN, '/etc/default/grub-btrfs/config': '# defaults' });
+await until(() => shows('grub-btrfs can add'), 'the public configuration identifies grub-btrfs without access to grub.d');
+root.units['grub-btrfsd.service'] = { active: true };
+showSnapshots('grub-service', Mock.SNAP_BIN);
+await until(() => shows('grub-btrfs updates'), 'the service alone identifies grub-btrfs');
+showSnapshots('grub-disabled', { ...Mock.SNAP_BIN, '/etc/default/grub-btrfs/config': 'GRUB_BTRFS_DISABLE="true"' });
+await until(() => shows('View snapshots') && !shows('grub-btrfs'), 'an explicit disable overrides the service');
+root.units['grub-btrfsd.service'] = { missing: true };
+showSnapshots('manual', Mock.SNAP_BIN);
+await until(() => shows('View snapshots'), 'a private list shows the visible configuration');
 snapper.denied = false;
 snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '2-50' })];
 root.set('snapper-cleanup.timer', { active: false });
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
 await until(() => shows('number 14') && shows('4 older snapshots') && !shows('ALLOW_USERS='), 'with access the newest snapshots are listed');
-ok(shows('2-50') && !shows('newer ones') && shows('When cleanup runs'), 'cleanup limits do not promise a lifetime');
-ok(!shows('Only updates') && shows('skip the hourly snapshots'), 'hourly snapshots do not depend on update hooks');
+ok(shows('2-50') && shows('cleanup timer is inactive'), 'a limit does not imply active cleanup');
+ok(!shows('takes a snapshot every hour'), 'a timeline needs both the configuration and the timer');
 ok(shows('pacman -Syu <b>linux</b>'), 'descriptions are plain text');
 snapper.configs = [Mock.CONFIG({ NUMBER_LIMIT: '0' })];
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
-await until(() => !shows('2-50') && shows('0 for snapshots marked for cleanup'), 'cleanup can have a limit of zero');
+await until(() => !shows('2-50') && shows('0 recent'), 'cleanup can have a limit of zero');
+snapper.configs = [Mock.CONFIG({ TIMELINE_CLEANUP: 'no' })];
+root.set('snapper-cleanup.timer', { active: true });
+snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
+await until(() => shows('can fill the disk') && !shows('removes old snapshots automatically'),
+    'number cleanup cannot remove timeline snapshots');
 snapper.configs = [Mock.CONFIG({ TIMELINE_CLEANUP: 'no', NUMBER_CLEANUP: 'no' })];
 snapper.signal('ConfigModified', new GLib.Variant('(s)', ['root']));
-await until(() => shows('can fill the disk') && shows('Both cleanup methods are off'), 'disabled cleanup differs from a zero limit');
-rowOf('Take a snapshot every hour')._switch.set_active(true);
-await until(() => rowOf('Take a snapshot every hour')._switch.active, 'hourly snapshots turn on');
+await until(() => shows('can fill the disk') && shows('no automatic limits'), 'disabled cleanup differs from a zero limit');
+root.set('snapper-timeline.timer', { active: true, props: { TimersCalendar: new GLib.Variant('a(sst)', [['OnCalendar', '*-*-* 05:00:00', 0]]) } });
+await until(() => shows('follows the system timer') && !shows('every hour'), 'a custom timeline is not described as hourly');
+root.set('snapper-timeline.timer', { active: true, ...Mock.HOURLY });
+await until(() => shows('takes a snapshot every hour'), 'the page follows the hourly timer');
+ok(root.calls.length === 0 && noSetup(), 'no service or configuration changes');
 snapper.broken = true;
 button('Create').emit('clicked');
 await until(() => shows('The system reported an error: create snapshot failed.'), 'a failed snapshot says why');
@@ -436,7 +565,7 @@ try {
     Gio.File.new_for_path(`${HOME}/linked`).make_symbolic_link(files, null);
     GLib.get_home_dir = () => `${HOME}/linked`;
     snapper.configs = [{ ...Mock.CONFIG(), subvolume: files }];
-    open(snapshots, { mountinfo: `${Mock.EXT4}31 30 0:26 /@home ${HOME} rw - btrfs /dev/a rw\n` });
+    open(snapshots, { snapshots: { root: `${ETC}/manual` }, mountinfo: `${Mock.EXT4}31 30 0:26 /@home ${HOME} rw - btrfs /dev/a rw\n` });
     await until(() => shows('number 16'), 'a linked home has a Snapper configuration');
     ok(!shows('create-config'), 'the resolved home needs no duplicate configuration');
 } finally {

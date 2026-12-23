@@ -95,7 +95,12 @@ pub fn disks(mounts: &[Mount]) -> Vec<&Mount> {
 pub struct Root<'a> {
     pub mount: &'a Mount,
     pub path: PathBuf,
-    inner: PathBuf,
+    pub inner: PathBuf,
+}
+
+/// Where the walk that counts the folder `inner` of the device sees it.
+pub fn counted(mounts: &[Mount], roots: &[Root], inner: &Path) -> Option<PathBuf> {
+    roots.iter().find_map(|r| r.reach(mounts, inner))
 }
 
 impl Root<'_> {
@@ -140,19 +145,16 @@ impl Mount {
     /// Where this mount shows the folder `inner` of its device, unless another
     /// mount covers that place.
     fn reach(&self, mounts: &[Mount], inner: &Path) -> Option<PathBuf> {
+        // `join` with nothing would leave a slash at the end.
         let path = self.path.join(inner.strip_prefix(&self.root).ok()?);
-        (covering(mounts, &path)?.id == self.id).then_some(path)
+        (covering(mounts, &path)?.id == self.id).then(|| path.components().collect())
     }
 
-    pub fn canonical(&self, mounts: &[Mount], path: &Path) -> Option<PathBuf> {
+    /// The folder of this device that `path` shows.
+    pub fn inner(&self, mounts: &[Mount], path: &Path) -> Option<PathBuf> {
         let m = covering(mounts, path)?;
-        if !m.visible || m.device != self.device {
-            return None;
-        }
-        let relative = m.root.join(path.strip_prefix(&m.path).ok()?);
-        self.roots(mounts)
-            .iter()
-            .find_map(|r| r.reach(mounts, &relative))
+        (m.visible && m.device == self.device)
+            .then(|| Some(m.root.join(path.strip_prefix(&m.path).ok()?)))?
     }
 
     pub fn open(&self) -> Result<OwnedFd> {

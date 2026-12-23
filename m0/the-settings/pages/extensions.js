@@ -7,10 +7,14 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { confirmDialog } from '../lib/dialog.js';
 import {
-    page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, ROOT,
-    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
+    page, group, row, dim, readFile, readConfig, activeConfig, defaultConfig, writeConfigPatch, runCmd, addRow, clearCard, ROOT,
+    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS, mutateConfig, debounce, buttonRow,
 } from '../lib/widgets.js';
+import {
+    DASH_DEFAULT, UNIT_DEFAULT, UNIT_RANGE, applyDashSize, dashItems, dashSizeNote, readDashSize,
+} from '../lib/dash-size.js';
 import { isSafeUuid, pickInstallDirs } from '../../the-bar/install-dirs.js';
 
 const USER_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'theshell', 'bar', 'extensions']);
@@ -255,7 +259,7 @@ function realPath(path, links = []) {
     // components before it resolved to, links included, never to the name as
     // written. Normalising `..` away first (canonicalize_filename does) would
     // turn `pivot/../checkout` with `pivot -> /srv/shared/sub` into a different
-    // directory than the kernel opens (review).
+    // directory than the kernel opens.
     const queue = path.split('/').filter(Boolean);
     let cur = '/';
     let hops = 0;
@@ -383,7 +387,7 @@ export function loadedExtraRoots({ onIgnored = () => {} } = {}) {
 // is the convention. A user copy outranks all of these roots in the bar.
 // Throws when a root exists but cannot be read: a partial list would let a
 // registry take a uuid it was never checked against.
-export function builtinUuids() {
+function builtinUuids() {
     const strict = { strict: true };
     const out = new Set();
     for (const e of [
@@ -634,7 +638,7 @@ export function registryUrls() {
 
 // A registry URL is trusted only over https, or over plain http to THIS
 // machine. Parsed, not prefix-matched: `http://127.0.0.1:80@evil/index.json`
-// starts with the loopback prefix and goes to evil (review). Userinfo is
+// starts with the loopback prefix and goes to evil. Userinfo is
 // refused outright; nothing legitimate here carries credentials in the URL.
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 export function registryUrlAllowed(url) {
@@ -676,7 +680,7 @@ export async function fetchIndex() {
         try {
             // -L follows redirects, and curl follows them to plain http by
             // default; that would hand the index to whoever owns the network
-            // after all (review). Redirects may only land on https.
+            // after all. Redirects may only land on https.
             // Bounded in bytes as well as in time: an index is a few KB per
             // extension, so a registry answering with more than this is not one,
             // and a list longer than this would only be a way to fill memory.
@@ -755,13 +759,80 @@ function build(ctx) {
         }
     };
 
-    const rebuild = () => {
-        let child = listHolder.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            listHolder.remove(child);
-            child = next;
+    // The Dash's size, shown while a Dash is placed on a bar. Each change is
+    // written to its items[].settings after the value rests, and the bar
+    // reloads the Dash with it.
+    const pending = new Set();
+    const flushPending = () => {
+        for (const d of pending) d.flush();
+        pending.clear();
+    };
+    ctx.onTeardown(flushPending);
+    // The size rows' subtitles, by axis: { label, plain }. Updated after each
+    // save, so the "different sizes" note goes once the Dashes match.
+    const dashNotes = new Map();
+    const refreshDashNotes = () => {
+        const cfg = activeConfig();
+        if (cfg === 'corrupt') return;
+        const size = readDashSize(cfg);
+        for (const [key, { label, plain }] of dashNotes) label?.set_label(dashSizeNote(size[key], plain));
+    };
+    const saveDash = (key, value, unit) => {
+        if (!mutateConfig((cfg) => applyDashSize(cfg, key, value, unit))) {
+            ctx.oops('Could not save the Dash size. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
+            return;
         }
+        refreshDashNotes();
+    };
+    const dashSizeGroup = () => {
+        const size = readDashSize(activeConfig());
+        const axisRow = (key, title, subtitle) => {
+            const cur = size[key];
+            const spin = Gtk.SpinButton.new_with_range(...UNIT_RANGE[key][cur.unit], 1);
+            spin.set_value(cur.value);
+            const unit = Gtk.DropDown.new_from_strings(['px', '% of screen']);
+            unit.set_selected(cur.unit === '%' ? 1 : 0);
+            const unitOf = () => (unit.get_selected() === 1 ? '%' : 'px');
+            const save = debounce(() => saveDash(key, spin.get_value_as_int(), unitOf()), 400);
+            pending.add(save);
+            let quiet = false;
+            spin.connect('value-changed', () => {
+                if (!quiet) save.call();
+            });
+            unit.connect('notify::selected', () => {
+                // A new unit starts from its usual value: 60% of the screen
+                // has nothing to do with the old number of px.
+                const u = unitOf();
+                quiet = true;
+                spin.set_range(...UNIT_RANGE[key][u]);
+                spin.set_value(UNIT_DEFAULT[key][u]);
+                quiet = false;
+                save.call();
+            });
+            const box = new Gtk.Box({ spacing: 6 });
+            box.append(spin);
+            box.append(unit);
+            const r = row(title, dashSizeNote(cur, subtitle), box);
+            dashNotes.set(key, { label: r._subtitle, plain: subtitle });
+            return r;
+        };
+        const g = group('Dash size', []);
+        addRow(g._card, axisRow('width', 'Width',
+            'Pixels, or a percentage of the free width beside the bar on the screen the Dash opens on'));
+        addRow(g._card, axisRow('height', 'Height',
+            'Pixels, or a percentage of the free height beside the bar. Never larger than that space'));
+        addRow(g._card, buttonRow('Default size', `${DASH_DEFAULT.width} × ${DASH_DEFAULT.height} px, as in Unity`, 'Reset', () => {
+            flushPending();
+            const ok = mutateConfig((cfg) => applyDashSize(cfg, 'width', null) && applyDashSize(cfg, 'height', null));
+            if (!ok) ctx.oops('Could not reset the Dash size. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
+            rebuild();
+        }));
+        return g;
+    };
+
+    const rebuild = () => {
+        flushPending();
+        clearCard(listHolder);
         const user = scanRoot(USER_DIR, 'user');
         const builtin = scanRoot(BUILTIN_DIR, 'built-in');
         const system = [
@@ -772,6 +843,10 @@ function build(ctx) {
         // the copy below, so it must not be reported as "overridden by your copy".
         const userUuids = new Set(user.filter((e) => !e.broken).map((e) => e.uuid));
         const placed = placements();
+
+        // Settings of a placed extension come first, above the long lists.
+        const cfg = activeConfig();
+        if (cfg !== 'corrupt' && dashItems(cfg).length) listHolder.append(dashSizeGroup());
 
         const entryRow = (e) => {
             const controls = new Gtk.Box({ spacing: 6 });
@@ -784,23 +859,11 @@ function build(ctx) {
                 const del = new Gtk.Button({ icon_name: 'user-trash-symbolic' });
                 del.add_css_class('flat');
                 del.connect('clicked', () => {
-                    const dialog = new Gtk.AlertDialog({
+                    confirmDialog(ctx.getWindow(), {
                         message: `Uninstall "${e.name}"?`,
                         detail: `Deletes ${e.path}. The bar unloads it immediately.`,
-                        buttons: ['Cancel', 'Uninstall'],
-                        cancel_button: 0,
-                        default_button: 0,
-                    });
-                    dialog.choose(ctx.getWindow(), null, (d, res) => {
-                        // Only the dialog result may be swallowed (dismissal
-                        // throws); a FAILED delete must be reported, not leave
-                        // the extension silently installed.
-                        let confirmed = false;
-                        try {
-                            confirmed = d.choose_finish(res) === 1;
-                        } catch (err) {
-                            return; // dismissed
-                        }
+                        action: 'Uninstall',
+                    }).then((confirmed) => {
                         if (!confirmed) return;
                         try {
                             deleteRecursive(e.path);
@@ -872,6 +935,7 @@ function build(ctx) {
     newBtn.connect('clicked', () => {
         // Small name prompt.
         const w = new Gtk.Window({
+            css_classes: ['theshell-settings', 'settings-dialog'],
             transient_for: ctx.getWindow(), modal: true, title: 'New extension', default_width: 360,
         });
         const v = new Gtk.Box({
@@ -945,6 +1009,7 @@ function build(ctx) {
     const browse = new Gtk.Button({ label: 'Browse registry…' });
     browse.connect('clicked', () => {
         const w = new Gtk.Window({
+            css_classes: ['theshell-settings', 'settings-dialog'],
             transient_for: ctx.getWindow(), modal: true, title: 'Extension registry',
             default_width: 520, default_height: 480,
         });
@@ -1041,9 +1106,10 @@ export default {
     group: 'Display & shell',
     keywords: ['extension', 'widget', 'addon', 'plugin', 'install', 'develop', 'bar'],
     sections: [
-        { title: 'Install an extension', keywords: ['zip', 'addon', 'third party'] },
-        { title: 'Create a new extension', keywords: ['develop', 'template', 'scaffold'] },
-        { title: 'Uninstall an extension', keywords: ['remove', 'delete'] },
+        { title: 'Install an extension', label: 'Install…', keywords: ['zip', 'addon', 'third party'] },
+        { title: 'Create a new extension', label: 'New extension…', keywords: ['develop', 'template', 'scaffold'] },
+        { title: 'Uninstall an extension', label: 'Your extensions', keywords: ['remove', 'delete'] },
+        { title: 'Dash size', keywords: ['dash', 'unity', 'united', 'width', 'height', 'size'] },
     ],
     build,
 };

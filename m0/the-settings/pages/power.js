@@ -1,22 +1,20 @@
-// Power — live battery readout via UPower's D-Bus DisplayDevice (system bus,
-// read-only, no auth needed) plus live power-profile switching through
-// power-profiles-daemon. Screen blanking still needs compositor DPMS.
+// Power reads the battery status from UPower and switches profiles through
+// power-profiles-daemon. The compositor reads the idle delay from config.json.
 
+import { delayControl, idleOptions, saveIdle, watchIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, infoRow, dim, placeholder, plannedRow } from '../lib/widgets.js';
+import {
+    page, group, row, infoRow, dim, placeholder, switchRow, shellConfig, patchShell, comboRow, setRowVisible,
+} from '../lib/widgets.js';
+import {
+    DAEMON_MISSING, availablePowerProfiles, readPowerProfileProperty, setPowerProfile, watchPowerProfiles,
+} from '../lib/power-profiles.js';
 
 const STATES = ['Unknown', 'Charging', 'Discharging', 'Empty', 'Fully charged', 'Pending charge', 'Pending discharge'];
-
-// power-profiles-daemon renamed itself into the UPower namespace in 0.20 but
-// still answers on the old name. Try the new one, fall back to the old, so the
-// page works on both current and older distros.
-const PPD_BUSES = [
-    ['org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles'],
-    ['net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'],
-];
+const DBUS = { Gio, GLib };
 
 const PROFILE_LABELS = {
     'power-saver': 'Power saver',
@@ -29,37 +27,6 @@ const PROFILE_SUBTITLES = {
     performance: 'Maximum performance, with more heat and fan noise',
 };
 
-// Build a proxy for whichever ppd name is on the bus; calls `done(proxy, name)`
-// with a null proxy when the daemon isn't installed at all.
-function connectPpd(done) {
-    const attempt = (i) => {
-        if (i >= PPD_BUSES.length) {
-            done(null, null);
-            return;
-        }
-        const [name, path] = PPD_BUSES[i];
-        Gio.DBusProxy.new_for_bus(
-            Gio.BusType.SYSTEM,
-            // Auto-start deliberately ALLOWED: power-profiles-daemon is usually
-            // D-Bus-activated, so refusing to start it would report "not
-            // installed" on a machine where it is merely idle. A name that
-            // isn't there at all fails fast with ServiceUnknown and we fall
-            // through to the next candidate.
-            Gio.DBusProxyFlags.NONE, null,
-            name, path, name, null,
-            (_s, res) => {
-                let proxy = null;
-                try { proxy = Gio.DBusProxy.new_for_bus_finish(res); } catch (e) { proxy = null; }
-                // A proxy for an absent name still constructs; the giveaway is
-                // that it cached no properties.
-                const profiles = proxy?.get_cached_property('Profiles');
-                if (proxy && profiles) done(proxy, name);
-                else attempt(i + 1);
-            });
-    };
-    attempt(0);
-}
-
 // The profile group: one radio per profile the daemon actually offers, kept in
 // sync with the daemon (the battery-saver applet or a lid event can change it
 // behind our back).
@@ -70,43 +37,32 @@ function unavailableProfiles(holder, why) {
     holder.append(group('Power mode', [row('Power mode', why, dim('Unavailable'))]));
 }
 
-// Returns false when the daemon offered nothing to show.
-function powerProfiles(proxy, busName, holder, onTeardown, onError) {
-    const read = (name) => {
-        const v = proxy.get_cached_property(name);
-        return v ? v.deep_unpack() : null;
-    };
-    const available = (read('Profiles') || [])
-        .map((p) => (p.Profile ? p.Profile.deep_unpack() : null))
-        .filter(Boolean);
-    if (!available.length) return false;
+// Returns a sync callback when the daemon offered profiles to show, or null.
+function powerProfiles(client, holder, cancellable, onTeardown, onError) {
+    const read = (name) => readPowerProfileProperty(client, name);
+    const available = availablePowerProfiles(client);
+    if (!available.length) return null;
 
     const buttons = new Map();
     let syncing = false;
+    let switching = false;
     let first = null;
     const rows = available.map((id) => {
         const radio = new Gtk.CheckButton();
         if (first) radio.set_group(first); else first = radio;
         buttons.set(id, radio);
         radio.connect('toggled', () => {
-            if (syncing || !radio.get_active()) return;
-            // ActiveProfile is a plain writable property; ppd's polkit rule
-            // grants it to the active local session without a prompt.
-            Gio.DBus.system.call(
-                busName, proxy.get_object_path(), 'org.freedesktop.DBus.Properties', 'Set',
-                new GLib.Variant('(ssv)', [busName, 'ActiveProfile', new GLib.Variant('s', id)]),
-                null, Gio.DBusCallFlags.NONE, 5000, null,
-                (bus, res) => {
-                    try {
-                        bus.call_finish(res);
-                    } catch (e) {
-                        onError(`Could not switch to ${PROFILE_LABELS[id] || id}: ${e.message}`);
-                        // A refused Set need not emit g-properties-changed, so
-                        // nothing else would put the radio back — and it would
-                        // sit there claiming a profile the daemon never entered.
-                        sync();
-                    }
-                });
+            if (syncing || switching || !radio.get_active()) return;
+            switching = true;
+            for (const button of buttons.values()) button.set_sensitive(false);
+            setPowerProfile(DBUS, client, id, cancellable, (error) => {
+                switching = false;
+                for (const button of buttons.values()) button.set_sensitive(true);
+                if (error) {
+                    sync();
+                    onError(error);
+                }
+            });
         });
         return row(PROFILE_LABELS[id] || id, PROFILE_SUBTITLES[id] || null, radio);
     });
@@ -124,12 +80,92 @@ function powerProfiles(proxy, busName, holder, onTeardown, onError) {
         degraded.set_visible(!!why);
     };
     sync();
-    const sig = proxy.connect('g-properties-changed', sync);
-    onTeardown(() => proxy.disconnect(sig));
+    onTeardown(() => client.close());
 
     holder.append(group('Power mode', rows));
     holder.append(degraded);
-    return true;
+    return sync;
+}
+
+// Low memory mode: the launcher and the app grid exit sooner after use
+// (the-theme/idle-exit.js). Keep the app grid loaded: the grid never exits
+// (`shell.keepGridLoaded`). Both follow config.json, so no restart is needed.
+function memoryGroup(ctx) {
+    const flagRow = (key, title, subtitle, what) => {
+        const current = () => shellConfig()[key] === true;
+        let reverting = false;
+        return switchRow(title, subtitle, current(), (on, sw) => {
+            if (reverting || patchShell({ [key]: on })) return;
+            // Show what the session runs on, without writing again.
+            reverting = true;
+            sw.set_active(current());
+            reverting = false;
+            ctx.oops(`Could not save ${what}. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.`);
+        });
+    };
+    return group('Memory', [
+        flagRow('lowMemory', 'Low memory mode',
+            'The launcher and the app grid exit a minute after you close them, and the app grid does not start before you open it. Opening them again takes slightly longer.',
+            'low memory mode'),
+        flagRow('keepGridLoaded', 'Keep the app grid loaded',
+            'The app grid opens at once every time, at the cost of about 90 MB of memory while it is closed. Off, it exits 5 minutes after you close it and starts again when the overview or the dock button suggests you will open it.',
+            'the app grid setting'),
+    ]);
+}
+
+export function displayGroup(ctx) {
+    const opts = idleOptions();
+    const hint = 'Visible apps can pause screen blanking and automatic locking.';
+    let reverting = false;
+    const video = switchRow('Keep the screen on while a video plays', hint,
+        opts.keepScreenOn !== false, (on, sw) => {
+            if (reverting || saveIdle(ctx, { keepScreenOn: on })) return;
+            reverting = true;
+            sw.set_active(!on);
+            reverting = false;
+        });
+    const delay = row('Sleep after', 'Time since the screen locked or turned off, whichever came first.');
+    let delayMenu = null;
+    const action = comboRow('When the screen locks or goes blank', 'Checking whether this computer can sleep…',
+        ['Keep programs running', 'Go to sleep'], opts.sleep === true ? 1 : 0, (index, menu) => {
+            if (reverting) return;
+            if (!saveIdle(ctx, { sleep: index === 1 })) {
+                reverting = true;
+                menu.set_selected(1 - index);
+                reverting = false;
+            }
+            sync();
+        });
+    const card = group('Display', [
+        row('Screen blank', 'Dim the screen ten seconds before turning it off after inactivity',
+            delayControl(ctx, 'blankMinutes', opts)),
+        video, action, delay,
+    ]);
+    action._dropdown.set_sensitive(false);
+    setRowVisible(delay, false);
+    let supported = false;
+    let blocker = '';
+    function sync() {
+        const sleep = action._dropdown.get_selected() === 1;
+        const showDelay = sleep && supported;
+        if (showDelay && !delayMenu) {
+            delayMenu = delayControl(ctx, 'sleepMinutes');
+            delayMenu.valign = Gtk.Align.CENTER;
+            delay.append(delayMenu);
+        }
+        setRowVisible(delay, showDelay);
+        action._dropdown.set_sensitive(supported);
+        action._subtitle.set_label(!supported ? 'Automatic sleep is unavailable on this computer.'
+            : !sleep ? 'Programs can keep working while you are away.'
+            : blocker || 'Workspace locks the screen before sleep. Programs resume when you wake the computer.');
+    }
+    watchIdle(ctx, card, (app, canSleep, waiting) => {
+        video._subtitle.set_label(app ? `${app} is keeping the screen on.` : hint);
+        supported = !!canSleep;
+        blocker = waiting;
+        sync();
+    });
+    return card;
 }
 
 function build(ctx) {
@@ -139,12 +175,18 @@ function build(ctx) {
     box.append(holder);
     const note = dim('Reading power status…');
     holder.append(note);
+    box.append(displayGroup(ctx));
+    box.append(memoryGroup(ctx));
 
     // Both proxies resolve asynchronously and can land after the page is gone;
     // building UI into a destroyed page (and leaving a property-changed handler
     // behind on a system-bus proxy) is a leak with visible side effects.
     let destroyed = false;
-    ctx.onTeardown(() => { destroyed = true; });
+    const cancellable = new Gio.Cancellable();
+    ctx.onTeardown(() => {
+        destroyed = true;
+        cancellable.cancel();
+    });
 
     Gio.DBusProxy.new_for_bus(
         Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, null,
@@ -188,19 +230,32 @@ function build(ctx) {
                     'UPower is not reachable from this session.'));
             }
 
-            connectPpd((ppd, busName) => {
-                if (destroyed) return;
-                const shown = ppd
-                    && powerProfiles(ppd, busName, holder, ctx.onTeardown, (msg) => ctx.oops(msg));
-                if (!shown) {
+            let syncProfiles = null;
+            watchPowerProfiles(DBUS, cancellable, {
+                onChanged: (keys) => {
+                    if (!syncProfiles || destroyed) return;
+                    if (keys && !keys.has('ActiveProfile') && !keys.has('PerformanceDegraded')) return;
+                    syncProfiles();
+                },
+                onOwnerChanged: () => {
+                    if (!syncProfiles || destroyed) return;
+                    syncProfiles();
+                },
+            }, (ppd) => {
+                if (destroyed) {
+                    ppd?.close();
+                    return;
+                }
+                syncProfiles = ppd
+                    ? powerProfiles(ppd, holder, cancellable, ctx.onTeardown,
+                        (msg) => ctx.oops(msg, 'Could not switch power profile'))
+                    : null;
+                if (!syncProfiles) {
+                    ppd?.close();
                     unavailableProfiles(holder, ppd
                         ? 'No power profiles are available on this hardware'
-                        : 'power-profiles-daemon is not running');
+                        : DAEMON_MISSING);
                 }
-                const blank = Gtk.DropDown.new_from_strings(['5 minutes', '10 minutes', '15 minutes', 'Never']);
-                holder.append(group('Coming soon', [
-                    plannedRow('Screen blank', 'Turn displays off when idle', blank),
-                ]));
             });
         });
 
@@ -212,11 +267,14 @@ export default {
     title: 'Power',
     icon: 'battery-full-symbolic',
     group: 'Hardware',
-    keywords: ['battery', 'suspend', 'power', 'energy', 'blank', 'profile', 'performance'],
+    keywords: ['battery', 'suspend', 'power', 'energy', 'blank', 'profile', 'performance', 'memory', 'ram'],
     sections: [
         { title: "Battery", keywords: ["charge", "percentage"] },
         { title: "Power mode", keywords: ["performance", "power saver", "profile", "balanced"] },
         { title: "Screen blank", keywords: ["idle", "dpms", "timeout"] },
+        { title: 'Keep the screen on while a video plays', keywords: ['video', 'movie', 'lock', 'idle'] },
+        { title: 'When the screen locks or goes blank', keywords: ['sleep', 'suspend', 'keep programs running'] },
+        { title: "Memory", keywords: ["low memory", "ram", "launcher", "app grid"] },
     ],
     build,
 };

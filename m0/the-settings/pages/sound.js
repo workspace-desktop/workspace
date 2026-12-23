@@ -1,14 +1,14 @@
-// Sound — real controls over WirePlumber (`wpctl`), the session audio server
-// on this stack. Output/input volume + mute; degrades to an honest notice
-// when no audio service is reachable (nested dev sessions, containers).
+// Sound controls for WirePlumber and the session playback streams.
 
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { buildAppMixer } from '../../the-bar/audio-mixer.js';
 import {
-    page, group, row, dim, runCmd, placeholder, shellConfig, patchShell,
-    READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
+    page, group, row, dim, runCmd, placeholder, shellConfig, patchShell, READ_TIMEOUT_MS,
+    MUTATE_TIMEOUT_MS, ROOT, switchRow,
 } from '../lib/widgets.js';
 
 const SINK = '@DEFAULT_AUDIO_SINK@';
@@ -260,23 +260,38 @@ function build(ctx) {
         outDev._refresh();
         inpDev._refresh();
     };
-    refreshAll();
-    // Re-poll while the page lives, so external changes (media keys) track.
-    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
-        if (widget.get_mapped()) refreshAll();
-        return GLib.SOURCE_CONTINUE;
+    let poll = 0;
+    const mixer = buildAppMixer({
+        Gtk, Gdk, Gio, GLib, logError,
+        timeoutAdd: (ms, fn) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, fn),
+        timeoutRemove: (id) => GLib.source_remove(id),
+    }, { observe: true });
+    box.append(group('Per-app volume', [mixer.widget]));
+    widget.connect('map', () => {
+        mixer.setActive(true);
+        refreshAll();
+        if (poll) GLib.source_remove(poll);
+        poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+            refreshAll();
+            return GLib.SOURCE_CONTINUE;
+        });
     });
-    widget.connect('destroy', () => GLib.source_remove(poll));
+    const stop = () => {
+        mixer.setActive(false);
+        if (poll) GLib.source_remove(poll);
+        poll = 0;
+    };
+    widget.connect('unmap', stop);
+    ctx.onTeardown(stop);
 
-    box.append(dim('Per-app volume mixing is not available yet.'));
-
-    // --- Alert sound (GNOME's None/Click/String/Swing/Hum set) ---
-    // Selection persists as `shell.alertSound` in config.json; the
-    // notification daemon reads it per toast, so it applies immediately.
+    // --- Alert sound (our own, and GNOME's Click/String/Swing/Hum where installed) ---
+    // The system bell and the notification daemon read shell.alertSound.
+    // The notification daemon uses it when an app asks for no specific sound.
     // Clicking an option also PREVIEWS it.
     {
         const ALERT_DIR = '/usr/share/sounds/gnome/default/alerts';
-        const options = [['None', 'none']];
+        const OWN = GLib.build_filenamev([ROOT, 'the-theme', 'sounds', 'alert.ogg']);
+        const options = [['None', 'none'], ['Boop', 'default']];
         try {
             const en = Gio.File.new_for_path(ALERT_DIR).enumerate_children(
                 'standard::name', 0, null);
@@ -293,10 +308,13 @@ function build(ctx) {
                 options.push([label[0].toUpperCase() + label.slice(1),
                     GLib.build_filenamev([ALERT_DIR, n])]);
             }
-        } catch (e) { /* theme not installed: None only */ }
+        } catch (e) { /* theme not installed: only ours */ }
         const shellCfg = shellConfig;
-        const current = () => shellCfg().alertSound
-            ?? GLib.build_filenamev([ALERT_DIR, 'click.ogg']);
+        // Like the Core: a sound that is not there any more means ours.
+        const current = () => {
+            const value = shellCfg().alertSound;
+            return options.some(([, v]) => v === value) ? value : 'default';
+        };
         const rows = [];
         const checks = [];
         for (const [label, value] of options) {
@@ -309,24 +327,37 @@ function build(ctx) {
         // rewrite config.json (and play a preview) just for opening the page.
         for (let i = 1; i < checks.length; i++) checks[i][0].set_group(checks[0][0]);
         const cur = current();
-        (checks.find(([, v]) => v === cur) ?? checks[0])[0].set_active(true);
+        checks.find(([, v]) => v === cur)[0].set_active(true);
         for (const [check, value] of checks) {
             check.connect('toggled', () => {
                 if (!check.get_active()) return;
                 if (current() !== value) {
                     if (!patchShell({ alertSound: value })) {
                         ctx.oops('Could not save config.json. Check permissions and disk space.');
-                        // Restore the persisted selection so the UI doesn't show
-                        // a value that was never written (bot review).
+                        // Restore the persisted selection so the UI matches disk.
                         const persisted = current();
-                        (checks.find(([, v]) => v === persisted) ?? checks[0])[0].set_active(true);
+                        checks.find(([, v]) => v === persisted)[0].set_active(true);
                         return;
                     }
-                    if (value !== 'none') runCmd(['paplay', value], { timeoutMs: MUTATE_TIMEOUT_MS }); // preview the new pick
+                    if (value !== 'none') {
+                        // Preview the new pick.
+                        const player = GLib.find_program_in_path('pw-play') ?? 'paplay';
+                        runCmd([player, value === 'default' ? OWN : value], { timeoutMs: MUTATE_TIMEOUT_MS });
+                    }
                 }
             });
         }
         box.append(group('Alert sound', rows));
+
+        const devices = switchRow('Device sounds', 'Plays a sound when you plug in or remove a USB device',
+            shellCfg().deviceSounds !== false, (on) => {
+                if (!patchShell({ deviceSounds: on })) ctx.oops('Could not save config.json. Check permissions and disk space.');
+            });
+        const startup = switchRow('Startup sound', 'Plays with the intro when you log in',
+            shellCfg().startupSound !== false, (on) => {
+                if (!patchShell({ startupSound: on })) ctx.oops('Could not save config.json. Check permissions and disk space.');
+            });
+        box.append(group(null, [devices, startup]));
     }
 
     return widget;
@@ -343,7 +374,11 @@ export default {
         { title: "Input volume", keywords: ["microphone", "mic"] },
         { title: "Output device", keywords: ["speakers", "headphones", "sink"] },
         { title: "Input device", keywords: ["microphone", "source"] },
-        { title: "Mute", keywords: ["silence"] },
+        { title: "Mute", label: "Output", keywords: ["silence"] },
+        { title: "Alert sound", keywords: ["bell", "beep", "notification sound"] },
+        { title: "Device sounds", keywords: ["usb", "plug in", "unplug"] },
+        { title: "Startup sound", keywords: ["login", "intro", "boot"] },
+        { title: "Per-app volume", keywords: ["app mixer", "playback", "streams"] },
     ],
     build,
 };

@@ -1,23 +1,17 @@
-// Date & Time — live clock, time zone and NTP over systemd-timedated, plus the
-// bar clock's 12/24-hour format.
-//
-// Setting the time zone and toggling NTP are polkit-gated. That used to be the
-// blocker on this page; it isn't anymore — the-portal registers the session's
-// polkit authentication agent (S3), so the authorization prompt comes up on the
-// shell's own un-spoofable system modal. We just run timedatectl and report
-// what it says; the password never comes near this process.
-//
-// The format control writes `settings.format` onto every clock@theshell
-// placement in config.json (the bar hot-reloads an extension whose settings
-// blob changed) and clears the clock's own local override, because a per-widget
-// toggle in the clock popover must not silently win over a system-wide choice.
+// Date & Time: live clock, time zone and NTP over timedatectl (polkit auth goes
+// through the-portal), plus bar clock and calendar settings.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+
+import { CLOCK_UUID, clockPrefs } from '../../the-bar/clock-prefs.js';
+import { holdClicks } from '../../the-theme/clicks.js';
+import { watchConfig } from '../../the-theme/config-path.js';
+import { barStatuses } from './bars.js';
 
 import {
-    page, group, comboRow, infoRow, dim, runCmd, row,
-    activeConfig, mutateConfig,
+    page, group, switchRow, infoRow, runCmd, row, activeConfig, ROOT,
     READ_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS,
 } from '../lib/widgets.js';
 
@@ -30,6 +24,7 @@ const TZ_NAME = /^[A-Za-z][A-Za-z0-9+_-]*(\/[A-Za-z0-9+_-]+){0,2}$/;
 // Modal time-zone picker: the full tzdata list, filtered as you type.
 function pickTimezone(parent, current, onPick) {
     const win = new Gtk.Window({
+        css_classes: ['theshell-settings', 'settings-dialog'],
         transient_for: parent, modal: true, title: 'Time zone',
         default_width: 380, default_height: 480,
     });
@@ -41,6 +36,7 @@ function pickTimezone(parent, current, onPick) {
     v.append(search);
     const list = new Gtk.ListBox({ selection_mode: Gtk.SelectionMode.SINGLE });
     list.add_css_class('settings-card');
+    holdClicks(Gtk, list);
     const scroller = new Gtk.ScrolledWindow({ hexpand: true, vexpand: true });
     scroller.set_child(list);
     v.append(scroller);
@@ -104,64 +100,81 @@ function pickTimezone(parent, current, onPick) {
     win.present();
 }
 
-const CLOCK_UUID = 'clock@theshell';
-// Where the clock extension keeps the popover's per-widget overrides.
-const clockPrefsPath = () => GLib.build_filenamev(
-    [GLib.get_user_state_dir(), 'theshell', 'bar', CLOCK_UUID, 'clock-prefs.json']);
-
-function readClockPrefs() {
-    try {
-        const [ok, bytes] = GLib.file_get_contents(clockPrefsPath());
-        if (!ok) return {};
-        const p = JSON.parse(new TextDecoder().decode(bytes));
-        return p && typeof p === 'object' ? p : {};
-    } catch (e) {
-        return {}; // absent or unreadable: no override
+// When placements differ, show the first active clock until the user
+// chooses a shared value. The bar uses the last item for each UUID.
+function firstClock(config) {
+    const bars = config.bars;
+    const statuses = barStatuses(bars);
+    for (const [i, status] of statuses.entries()) {
+        const bar = bars[i];
+        if (status !== 'active' || bar.enabled === false) continue;
+        const item = Array.isArray(bar.items)
+            ? bar.items.findLast((it) => it?.type !== 'spacer' && it?.uuid === CLOCK_UUID) : null;
+        if (item ? item.enabled !== false : bar.autoMount !== false) return item?.settings ?? {};
     }
+    return null;
 }
 
-// Drop the popover's 12/24-hour override so the config-wide choice takes
-// effect. Everything else the popover owns (seconds, week numbers) is left
-// alone — this page isn't setting those.
-function clearClockFormatOverride() {
-    const prefs = readClockPrefs();
-    if (!('twelveHour' in prefs)) return;
-    delete prefs.twelveHour;
-    try {
-        GLib.mkdir_with_parents(GLib.path_get_dirname(clockPrefsPath()), 0o755);
-        GLib.file_set_contents(clockPrefsPath(), `${JSON.stringify(prefs, null, 2)}\n`);
-    } catch (e) {
-        logError(e, 'the-settings: could not clear the clock format override');
-    }
-}
-
-// Every bar we may set a clock format on, and whether it already carries an
-// explicit clock item. A bar with `autoMount:false` and no clock item is an
-// opt-in dock that deliberately has no clock — adding an item there would MOUNT
-// one, so those are skipped.
-function clockTargets(config) {
-    const out = [];
-    for (const bar of (Array.isArray(config.bars) ? config.bars : [])) {
-        if (!bar || typeof bar !== 'object') continue;
-        const items = Array.isArray(bar.items) ? bar.items : null;
-        const item = items?.find((i) => i && i.uuid === CLOCK_UUID);
-        if (!item && bar.autoMount === false) continue;
-        if (item && item.enabled === false) continue;
-        out.push({ bar, item });
-    }
-    return out;
-}
-
-// The format the clock is actually showing: the popover override first (it
-// wins today), then whatever the first clock placement configures, then 24h.
-function currentFormat(config) {
-    const override = readClockPrefs().twelveHour;
-    if (typeof override === 'boolean') return override ? '12h' : '24h';
-    for (const { item } of clockTargets(config)) {
-        if (item?.settings?.format === '12h') return '12h';
-        if (item?.settings?.format === '24h') return '24h';
-    }
-    return '24h';
+function clockGroup(ctx, onShown) {
+    const dir = GLib.build_filenamev([GLib.get_user_state_dir(), 'theshell', 'bar', CLOCK_UUID]);
+    const store = clockPrefs({ GLib, Gio }, dir);
+    let defaults = null;
+    // GTK can deliver the rollback notification after set_active returns.
+    let shown = {};
+    const save = (key) => (active) => {
+        if (!defaults || shown[key] === active) return;
+        try {
+            store.set(key, active);
+            shown[key] = active;
+            onShown();
+        } catch {
+            sync();
+            ctx.oops('Could not save the clock setting.');
+        }
+    };
+    const rows = {
+        twelveHour: switchRow('12-hour clock', null, false, save('twelveHour')),
+        seconds: switchRow('Show seconds', null, false, save('seconds')),
+        weeks: switchRow('Week numbers', 'Show week numbers in the calendar that opens from the clock.',
+            false, save('weeks')),
+    };
+    const card = group('Clock', Object.values(rows), 'No bar has a clock.');
+    const sync = () => {
+        shown = store.load(defaults ?? {});
+        for (const [key, r] of Object.entries(rows)) {
+            r._switch.set_sensitive(!!defaults);
+            r._switch.set_active(shown[key]);
+        }
+        onShown();
+    };
+    const reload = () => {
+        const config = activeConfig();
+        defaults = config === 'corrupt' ? null : firstClock(config);
+        card._description.set_label(config === 'corrupt' ? 'Cannot read config.json.' : 'No bar has a clock.');
+        card._description.set_visible(!defaults);
+        sync();
+    };
+    let unwatch = null;
+    let configWatch = null;
+    const stop = () => {
+        unwatch?.();
+        unwatch = null;
+        configWatch?.cancel();
+        configWatch = null;
+    };
+    card.twelveHour = () => shown.twelveHour === true;
+    card.connect('map', () => {
+        configWatch = watchConfig(reload, { inTree: GLib.build_filenamev([ROOT, 'config', 'config.default.json']) });
+        try {
+            unwatch = store.watch(sync);
+        } catch (e) {
+            logError(e, 'the-settings: could not watch clock preferences');
+        }
+        reload();
+    });
+    card.connect('unmap', stop);
+    ctx.onTeardown(stop);
+    return card;
 }
 
 function build(ctx) {
@@ -201,9 +214,10 @@ function build(ctx) {
 
     box.append(group(null, [clockRow, dateRow, tzRow, ntpRow]));
 
+    const clock = clockGroup(ctx, () => tick());
     const tick = () => {
         const now = GLib.DateTime.new_now_local();
-        clockRow._value.set_label(now.format('%H:%M:%S'));
+        clockRow._value.set_label(now.format(clock.twelveHour() ? '%l:%M:%S %p' : '%H:%M:%S').trim());
         dateRow._value.set_label(now.format('%A, %e %B %Y'));
         return GLib.SOURCE_CONTINUE;
     };
@@ -225,9 +239,8 @@ function build(ctx) {
     let ntpSyncing = false;
 
     const readTimedate = async () => {
-        // One `-p` PER property: systemd does not accept a comma-separated list
-        // in a single --property=, it just prints nothing and exits 0 — which
-        // is why this row used to read "unknown" on every machine.
+        // One `-p` per property: systemd ignores a comma-separated list in
+        // --property= and prints nothing with exit status 0.
         const res = await runCmd(['timedatectl', 'show',
             '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized'],
             { timeoutMs: READ_TIMEOUT_MS });
@@ -248,49 +261,7 @@ function build(ctx) {
         }
     };
 
-    // With no user config.json the bar runs config.default.json, which DOES
-    // place a clock — reading only the (absent) user file would disable a
-    // control that has something to act on. mutateConfig seeds from the same
-    // defaults when it writes, so the two agree.
-    const config = activeConfig();
-    const targets = config === 'corrupt' ? [] : clockTargets(config);
-    const fmtRow = comboRow('Clock format',
-        targets.length
-            ? 'Applies to every clock in the bar'
-            : 'No clock widget is placed on a bar right now',
-        ['24-hour', '12-hour'],
-        config === 'corrupt' ? 0 : (currentFormat(config) === '12h' ? 1 : 0),
-        (idx) => {
-            const format = idx === 1 ? '12h' : '24h';
-            // The bars array is edited IN PLACE inside the race guard. Reading
-            // it first and writing it back afterwards would silently discard
-            // any bar-editor change that landed in between — the whole
-            // arrangement, not just the clock.
-            const ok = mutateConfig((cfg) => {
-                if (!Array.isArray(cfg.bars)) return false; // no bars to place a clock on
-                for (const { bar, item } of clockTargets(cfg)) {
-                    if (item) item.settings = { ...(item.settings || {}), format };
-                    else {
-                        bar.items = Array.isArray(bar.items) ? bar.items : [];
-                        // An items[] entry is an ADDITIVE per-uuid override, so
-                        // this only sets the format — the clock keeps its
-                        // auto-mounted slot and order.
-                        bar.items.push({ uuid: CLOCK_UUID, settings: { format } });
-                    }
-                }
-                return true;
-            });
-            if (!ok) {
-                ctx.oops('Could not save the clock format. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
-                return;
-            }
-            // Only now drop the clock popover's own override, so a failed write
-            // can't cost the user a preference it didn't replace. The bar's file
-            // watcher is debounced, so this lands before the clock re-reads.
-            clearClockFormatOverride();
-        });
-    fmtRow._dropdown.set_sensitive(targets.length > 0 && config !== 'corrupt');
-    box.append(group('Clock', [fmtRow]));
+    box.append(clock);
 
     // Both of these are polkit-gated: timedatectl blocks until the shell's
     // system modal resolves the authorization, and we report whatever it says.
@@ -330,7 +301,9 @@ export default {
     sections: [
         { title: "Time zone", keywords: ["timezone", "region", "city", "change"] },
         { title: "Automatic time", keywords: ["ntp", "sync", "network time"] },
-        { title: "Clock format", keywords: ["12 hour", "24 hour"] },
+        { title: '12-hour clock', keywords: ['clock format', '12 hour', '24 hour', '24-hour', 'AM', 'PM'] },
+        { title: 'Show seconds', keywords: ['clock', 'time', 'bar'] },
+        { title: 'Week numbers', keywords: ['calendar', 'calendar weeks', 'clock'] },
     ],
     build,
 };

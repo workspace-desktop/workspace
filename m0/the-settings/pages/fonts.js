@@ -5,7 +5,6 @@
 // follow through the settings portal — no custom plumbing, immediate effect.
 
 import Gtk from 'gi://Gtk?version=4.0';
-import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 

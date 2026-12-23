@@ -24,7 +24,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, dim, comboRow, switchRow, buttonRow, addRow, clearCard,
+    page, group, row, dim, comboRow, buttonRow, addRow, clearCard,
     runCmd, runCmdWithInput, readFile, ROOT,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS, PRIVILEGED_TIMEOUT_MS,
 } from '../lib/widgets.js';
@@ -106,22 +106,73 @@ async function activeConnections() {
         .map(([name, uuid, type, device]) => ({ name, uuid, type, device }));
 }
 
+// How many of the DNS servers NetworkManager reports are the resolver: 'all',
+// 'some', 'none', or null when it reports none.
+export function resolverRouting(servers) {
+    if (!servers.length) return null;
+    const ours = servers.filter((server) => server.startsWith(RESOLVER_ADDRESS)).length;
+    if (ours === servers.length) return 'all';
+    return ours ? 'some' : 'none';
+}
+
+// Status line shown directly under the DNS page title.
+export function resolverStatusText({ hasBinaries, hasPrivilegedCtl, known = true, active, routed = null }) {
+    if (!hasBinaries) {
+        return 'Workspace resolver is not installed. Using your connection\'s DNS servers.';
+    }
+    if (!hasPrivilegedCtl) {
+        return 'Workspace resolver is not installed system-wide. Using your connection\'s DNS servers.';
+    }
+    if (!known) {
+        return 'Could not read the Workspace resolver\'s status.';
+    }
+    if (active && routed === 'all') {
+        return `Workspace resolver is on. Queries go through ${RESOLVER_ADDRESS}.`;
+    }
+    if (active && routed === 'some') {
+        return 'Workspace resolver is on, but some connections use other DNS servers.';
+    }
+    if (active && routed === 'none') {
+        // The service can run while no connection points at it, for example
+        // after a switch-over that was undone but could not stop the service.
+        return 'Workspace resolver is running, but your connections do not use it.';
+    }
+    if (active) {
+        return 'Workspace resolver is on.';
+    }
+    return 'Workspace resolver is off. Using your connection\'s DNS servers.';
+}
+
 function build(ctx) {
-    const { widget, box } = page('DNS',
-        'Which servers resolve names for this machine, how they are chosen, and whether the traffic is encrypted.');
+    const resolverSwitch = new Gtk.Switch({ active: false, sensitive: false });
+    resolverSwitch.set_tooltip_text('Turn the Workspace DNS resolver on or off');
+    resolverSwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Use Workspace resolver']);
+
+    const { widget, box, subtitle: statusNote } = page('DNS', 'Reading DNS status…', {
+        headerEnd: resolverSwitch,
+    });
 
     let destroyed = false;
-    ctx.onTeardown(() => { destroyed = true; });
 
     const resolverBin = firstExisting(RESOLVER_BIN);
     const ctlBin = firstExisting(CTL_BIN);
     const privilegedCtl = GLib.file_test(CTL_SYSTEM, GLib.FileTest.IS_EXECUTABLE) ? CTL_SYSTEM : null;
+    const hasBinaries = Boolean(resolverBin && ctlBin);
+    const hasPrivilegedCtl = Boolean(privilegedCtl);
+    const canControl = hasBinaries && hasPrivilegedCtl;
 
     // --- live status -------------------------------------------------------
-    const statusNote = dim('Reading DNS status…');
-    box.append(statusNote);
+    // Keep live status at full contrast while the resolver is off.
     const inUse = group('Resolving through', []);
     box.append(inUse);
+
+    // The resolver configuration groups are dimmed while the resolver is off, but
+    // stay editable: turning it on runs a probe against these servers, so on a
+    // network that blocks the defaults the user must be able to pick others first.
+    const bodyBox = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
+    bodyBox.add_css_class('settings-page-body');
+    bodyBox.add_css_class('off');
+    box.append(bodyBox);
 
     // --- the resolver ------------------------------------------------------
     // Working copy of the config. Nothing is written until the user acts.
@@ -131,13 +182,46 @@ function build(ctx) {
     ];
     let strategy = 'failover';
     let unit = { installed: false, enabled: false, active: false, configured: false };
+    let statusLoaded = false;
     let busy = false;
+    let syncingSwitch = false;
+    // Bumped when a change starts, so a status read that began before it is dropped.
+    let changeEpoch = 0;
+    let syncIdle = 0;
 
-    const serverGroup = group('Servers', []);
-    const strategyHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
-    const actionHolder = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+    const serverGroup = group('Servers', [],
+        'Enter servers as IP addresses, even for DNS-over-HTTPS. Because this is the system resolver, it cannot look up a provider\'s hostname before resolving names.');
 
-    const say = (text) => { if (!destroyed) statusNote.set_label(text); };
+    const say = (text) => { if (!destroyed && statusNote) statusNote.set_label(text); };
+
+    const syncControls = () => {
+        if (destroyed) return;
+        const active = Boolean(unit.active);
+        syncingSwitch = true;
+        resolverSwitch.set_active(active);
+        resolverSwitch.set_sensitive(canControl && statusLoaded && !busy);
+        syncingSwitch = false;
+        if (active) bodyBox.remove_css_class('off');
+        else bodyBox.add_css_class('off');
+    };
+
+    // GTK sets the switch's accessible checked state after `notify::active`
+    // returns. Moving the switch back from inside that handler would leave a
+    // screen reader announcing the requested state, so put it back from an idle.
+    const queueSync = () => {
+        if (syncIdle || destroyed) return;
+        syncIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            syncIdle = 0;
+            syncControls();
+            return GLib.SOURCE_REMOVE;
+        });
+    };
+
+    const beginChange = () => {
+        busy = true;
+        changeEpoch++;
+        queueSync();
+    };
 
     // Run the control helper. `status` is a plain read and runs directly;
     // anything that changes the system goes through pkexec, which raises the
@@ -169,14 +253,14 @@ function build(ctx) {
     // Resolve a name through the PROPOSED upstreams without binding anything.
     // The whole safety story rests on this running while the old resolver is
     // still in charge.
-    const probe = async () => {
+    const probe = async (config = configJson()) => {
         if (!resolverBin) return { ok: false, why: 'the-resolver is not installed' };
         // The proposed config goes in the user's runtime dir (0700, tmpfs) and
         // is handed over by env var — the binary never sees the system file, so
         // this cannot disturb a resolver that is already running.
         const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'theshell-resolver-probe.json']);
         try {
-            GLib.file_set_contents(path, configJson());
+            GLib.file_set_contents(path, config);
         } catch (e) {
             return { ok: false, why: `could not stage a config to test: ${e.message}` };
         }
@@ -217,9 +301,8 @@ function build(ctx) {
             addRow(serverGroup._card, row(server.address, detail, controls));
         });
         if (!servers.length) {
-            addRow(serverGroup._card, dim('No servers. Add one below, or pick a provider.'));
+            addRow(serverGroup._card, row('No servers configured', 'Add one below, or pick a provider.'));
         }
-        renderActions();
     };
 
     // Adding a server by hand: address + protocol + certificate name.
@@ -281,51 +364,39 @@ function build(ctx) {
         return row('Provider presets', note, controls);
     };
 
-    const renderActions = () => {
-        let child = actionHolder.get_first_child();
-        while (child) { const n = child.get_next_sibling(); actionHolder.remove(child); child = n; }
-
-        if (!resolverBin || !ctlBin) {
-            actionHolder.append(group(null, [row('Advanced DNS',
+    const buildActionGroup = () => {
+        if (!hasBinaries) {
+            return group(null, [row('Workspace resolver',
                 'the-resolver is not installed, so custom strategies and DNS-over-HTTPS are unavailable.',
-                dim('Unavailable'))]));
-            return;
+                dim('Unavailable'))]);
         }
-        if (!privilegedCtl) {
+        if (!hasPrivilegedCtl) {
             // A checkout build can test settings but never switch the machine
             // over: the switch runs as root, and root runs the installed copy only.
-            actionHolder.append(group(null, [row('Advanced DNS',
+            return group(null, [row('Workspace resolver',
                 'the-resolver is built but not installed system-wide. Run m0/session/install-systemd-session.sh to install it.',
-                dim('Not installed'))]));
-            return;
+                dim('Not installed'))]);
         }
-
-        const on = unit.active;
-        actionHolder.append(group(null, [
-            switchRow('Use Workspace resolver',
-                on ? `Active. Resolving through ${RESOLVER_ADDRESS}.`
-                   : 'Off. Using your connection\'s own DNS servers.',
-                on, (want, sw) => {
-                    if (busy) return;
-                    // Put the switch back; the real state comes from the system
-                    // once the work finishes.
-                    sw.set_active(on);
-                    if (want) enableResolver(); else disableResolver();
-                }),
+        return group(null, [
             buttonRow('Test these settings',
                 'Resolves a name through the servers above without changing anything',
                 'Test', async () => {
                     if (busy) return;
-                    busy = true;
+                    beginChange();
                     say('Testing…');
-                    const result = await probe();
-                    busy = false;
+                    let result;
+                    try {
+                        result = await probe();
+                    } finally {
+                        busy = false;
+                    }
                     if (destroyed) return;
+                    syncControls();
                     say(result.ok
                         ? `These servers work. Answered in ${result.ms} ms.`
                         : `These servers did not resolve: ${result.why}`);
                 }),
-        ]));
+        ]);
     };
 
     // --- the switch-over ---------------------------------------------------
@@ -357,7 +428,8 @@ function build(ctx) {
     const writeSaved = (state) => {
         try {
             GLib.mkdir_with_parents(GLib.path_get_dirname(savedPath()), 0o755);
-            GLib.file_set_contents(savedPath(), `${JSON.stringify(state, null, 2)}\n`);
+            // Names of networks are nobody else's business.
+            GLib.file_set_contents_full(savedPath(), `${JSON.stringify(state, null, 2)}\n`, GLib.FileSetContentsFlags.CONSISTENT, 0o600);
             return true;
         } catch (e) {
             logError(e, 'the-settings: could not record the previous DNS settings');
@@ -451,18 +523,9 @@ function build(ctx) {
         const saved = readSaved();
         const failures = [];
 
-        // READ EVERYTHING FIRST, then persist, and only then change anything.
-        //
-        // The order matters more than it looks. This used to overwrite each profile as
-        // it went and save the originals at the end, so a state directory that was
-        // unwritable or full meant the profiles had already been rewritten with no
-        // record of what they held. Disabling the resolver afterwards found no saved
-        // originals, fell back to "automatic", and a hand-configured DNS server was
-        // gone for good.
-        // A profile is only redirected if we managed to WRITE DOWN what it said. When
-        // nmcli fails or times out on the read there is no record, and redirecting it
-        // anyway means the eventual restore has nothing to put back and falls through to
-        // "automatic" — silently discarding hand-configured servers.
+        // Read and persist every profile's original DNS before changing any
+        // connection. Skipping a profile whose read fails keeps restoreDns from
+        // falling back to automatic DNS and discarding hand-configured servers.
         const recorded = new Set();
         for (const c of connections) {
             const before = await readDnsProps(c.uuid);
@@ -596,186 +659,259 @@ function build(ctx) {
         return { guessed, failed };
     };
 
-    const enableResolver = async () => {
-        busy = true;
+    const runResolverChange = async (work) => {
+        beginChange();
         try {
-            // 1. Prove the upstreams work while the CURRENT resolver is still
-            //    the one in charge. Everything after this can be undone; a
-            //    machine that cannot resolve cannot easily be fixed.
-            say('Checking that these servers can resolve…');
-            const probed = await probe();
-            if (destroyed) return;
-            if (!probed.ok) {
-                ctx.oops(`Not switching over: these servers did not resolve (${probed.why}). Nothing was changed.`);
-                say('');
-                return;
-            }
-
-            say('Saving the configuration…');
-            const wrote = await ctl('set-config', configJson());
-            if (destroyed) return;
-            if (!wrote.ok) {
-                ctx.oops(`Could not save the resolver configuration: ${(wrote.stderr || 'authorization was refused').trim().split('\n').pop()}`);
-                say('');
-                return;
-            }
-
-            say('Starting the resolver…');
-            const started = await ctl('enable');
-            if (destroyed) return;
-            if (!started.ok) {
-                ctx.oops(`Could not start the resolver: ${(started.stderr || 'authorization was refused').trim().split('\n').pop()}`);
-                say('');
-                return;
-            }
-
-            say('Pointing this machine at it…');
-            const { failures, aborted } = await takeOverDns();
-            if (destroyed) return;
-            if (aborted) {
-                // No NetworkManager profile was touched, so there is nothing to restore
-                // — but the resolver service IS running by now, started a few lines up.
-                // Leaving it up would show as "active" in the UI while nothing points at
-                // it, and switching that off later would run a restore with no saved
-                // record and replace hand-configured DNS with automatic. Put it back.
-                const undone = await ctl('disable');
-                if (destroyed) return;
-                // Say what actually happened. Reporting "nothing was changed" while the
-                // resolver is still running would be a lie, and the one thing that could
-                // put it right — a later disable — has no backup to restore from.
-                ctx.oops(undone.ok
-                    ? `Not switching over: ${failures.join(' ')}`
-                    : `Not switching over: ${failures.join(' ')} Could not stop the resolver either: ${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}. `
-                      + 'It is still running, and your DNS was not changed, so nothing '
-                      + 'is broken. Stop it from here once that is fixed.');
-                say('');
-                return;
-            }
-
-            // 2. Verify through the REAL path, not the probe. If name
-            //    resolution is broken now, put it back immediately — this is
-            //    the step that makes the feature safe to try.
-            // `getent hosts` goes through NSS exactly as an application would,
-            // which is the point: the probe proved the upstreams work, this
-            // proves the SYSTEM is actually reaching them.
-            const check = await runCmd(['getent', 'hosts', 'example.com'],
-                { timeoutMs: MUTATE_TIMEOUT_MS });
-            if (destroyed) return;
-            if (!check.ok) {
-                say('Lookup failed. Restoring your previous DNS…');
-                const back = await restoreDns();
-                if (destroyed) return;
-                if (back.failed.length) {
-                    // Same rule as the disable path: a profile still pointing at the
-                    // resolver must not be stranded by stopping it. Leave it up.
-                    ctx.oops(
-                        'The resolver started, but DNS lookup failed and previous settings could not be restored for '
-                        + `${back.failed.join(', ')}. `
-                        + 'The resolver is still running so those connections keep working. '
-                        + 'Existing backups are kept for profiles that could not be updated.'
-                    );
-                    return;
-                }
-                await ctl('disable');
-                ctx.oops('The resolver started, but DNS lookup failed. Your previous DNS settings were restored.');
-            } else if (failures.length) {
-                ctx.oops(`Some connections kept their own DNS: ${failures.join('; ')}`);
-            }
+            await work();
         } finally {
-            busy = false;
-            await refresh();
+            // Read the real state before releasing the switch. Otherwise it is
+            // clickable for the length of a status read while still showing the
+            // state from before the change, and a click repeats the change.
+            try {
+                await refresh();
+            } finally {
+                busy = false;
+                syncControls();
+            }
         }
     };
 
-    const disableResolver = async () => {
-        busy = true;
-        try {
-            say('Restoring your connection\'s DNS…');
-            // Order matters: hand DNS back BEFORE stopping the resolver, so
-            // there is never a moment pointing at something that isn't running.
-            const { guessed, failed } = await restoreDns();
+    const enableResolver = () => runResolverChange(async () => {
+        // One snapshot for the probe and the save, so an edit made while the
+        // probe runs is never saved without being tested.
+        const config = configJson();
+        // 1. Prove the upstreams work while the CURRENT resolver is still
+        //    the one in charge. Everything after this can be undone; a
+        //    machine that cannot resolve cannot easily be fixed.
+        say('Checking that these servers can resolve…');
+        const probed = await probe(config);
+        if (destroyed) return;
+        if (!probed.ok) {
+            ctx.oops(`Not switching over: these servers did not resolve (${probed.why}). Nothing was changed.`);
+            say('');
+            return;
+        }
+
+        say('Saving the configuration…');
+        const wrote = await ctl('set-config', config);
+        if (destroyed) return;
+        if (!wrote.ok) {
+            ctx.oops(`Could not save the resolver configuration: ${(wrote.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+            say('');
+            return;
+        }
+
+        say('Starting the resolver…');
+        const started = await ctl('enable');
+        if (destroyed) return;
+        if (!started.ok) {
+            ctx.oops(`Could not start the resolver: ${(started.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+            say('');
+            return;
+        }
+
+        say('Pointing this machine at it…');
+        const { failures, aborted } = await takeOverDns();
+        if (destroyed) return;
+        if (aborted) {
+            // No NetworkManager profile was touched, so there is nothing to restore
+            // — but the resolver service IS running by now, started a few lines up.
+            // Leaving it up would show as "active" in the UI while nothing points at
+            // it, and switching that off later would run a restore with no saved
+            // record and replace hand-configured DNS with automatic. Put it back.
+            const undone = await ctl('disable');
             if (destroyed) return;
-            if (guessed.length) {
-                ctx.oops(`No record of the previous DNS settings for ${guessed.join(', ')}, so ${guessed.length === 1 ? 'it was' : 'they were'} set back to automatic. Check them if you had servers configured by hand.`);
-            }
-            if (failed.length) {
-                // Those profiles still point at the resolver, so stopping it now would
-                // take their DNS away entirely. Better a working resolver nobody asked
-                // for than a machine that cannot resolve: leave it running and say so.
-                // Their originals are still recorded, so trying again can finish the job.
+            // Say what actually happened. Reporting "nothing was changed" while the
+            // resolver is still running would be a lie, and the one thing that could
+            // put it right — a later disable — has no backup to restore from.
+            ctx.oops(undone.ok
+                ? `Not switching over: ${failures.join(' ')}`
+                : `Not switching over: ${failures.join(' ')} Could not stop the resolver either: ${(undone.stderr || 'authorization was refused').trim().split('\n').pop()}. `
+                  + 'It is still running, and your DNS was not changed, so nothing '
+                  + 'is broken. Stop it from here once that is fixed.');
+            say('');
+            return;
+        }
+
+        // 2. Verify through the REAL path, not the probe. If name
+        //    resolution is broken now, put it back immediately — this is
+        //    the step that makes the feature safe to try.
+        // `getent hosts` goes through NSS exactly as an application would,
+        // which is the point: the probe proved the upstreams work, this
+        // proves the SYSTEM is actually reaching them.
+        const check = await runCmd(['getent', 'hosts', 'example.com'],
+            { timeoutMs: MUTATE_TIMEOUT_MS });
+        if (destroyed) return;
+        if (!check.ok) {
+            say('Lookup failed. Restoring your previous DNS…');
+            const back = await restoreDns();
+            if (destroyed) return;
+            if (back.failed.length) {
+                // Same rule as the disable path: a profile still pointing at the
+                // resolver must not be stranded by stopping it. Leave it up.
                 ctx.oops(
-                    `Could not restore DNS for ${failed.join(', ')}, so the resolver is `
-                    + 'still running. Turning it off now would leave those connections '
-                    + 'without DNS. Existing backups are kept for profiles that could not be updated. Try again.'
+                    'The resolver started, but DNS lookup failed and previous settings could not be restored for '
+                    + `${back.failed.join(', ')}. `
+                    + 'The resolver is still running so those connections keep working. '
+                    + 'Existing backups are kept for profiles that could not be updated.'
                 );
                 return;
             }
-            const stopped = await ctl('disable');
+            await ctl('disable');
             if (destroyed) return;
-            if (!stopped.ok) {
-                ctx.oops(`Could not stop the resolver: ${(stopped.stderr || 'authorization was refused').trim().split('\n').pop()}`);
-            }
-        } finally {
-            busy = false;
-            await refresh();
+            ctx.oops('The resolver started, but DNS lookup failed. Your previous DNS settings were restored.');
+        } else if (failures.length) {
+            ctx.oops(`Some connections kept their own DNS: ${failures.join('; ')}`);
         }
-    };
+    });
+
+    const disableResolver = () => runResolverChange(async () => {
+        say('Restoring your connection\'s DNS…');
+        // Order matters: hand DNS back BEFORE stopping the resolver, so
+        // there is never a moment pointing at something that isn't running.
+        const { guessed, failed } = await restoreDns();
+        if (destroyed) return;
+        if (guessed.length) {
+            ctx.oops(`No record of the previous DNS settings for ${guessed.join(', ')}, so ${guessed.length === 1 ? 'it was' : 'they were'} set back to automatic. Check them if you had servers configured by hand.`);
+        }
+        if (failed.length) {
+            // Those profiles still point at the resolver, so stopping it now would
+            // take their DNS away entirely. Better a working resolver nobody asked
+            // for than a machine that cannot resolve: leave it running and say so.
+            // Their originals are still recorded, so trying again can finish the job.
+            ctx.oops(
+                `Could not restore DNS for ${failed.join(', ')}, so the resolver is `
+                + 'still running. Turning it off now would leave those connections '
+                + 'without DNS. Existing backups are kept for profiles that could not be updated. Try again.'
+            );
+            return;
+        }
+        const stopped = await ctl('disable');
+        if (destroyed) return;
+        if (!stopped.ok) {
+            ctx.oops(`Could not stop the resolver: ${(stopped.stderr || 'authorization was refused').trim().split('\n').pop()}`);
+        }
+    });
+
+    resolverSwitch.connect('notify::active', () => {
+        if (syncingSwitch) return;
+        const want = resolverSwitch.get_active();
+        // Keep the switch at the current real state until the system change finishes.
+        queueSync();
+        if (busy || !canControl || !statusLoaded) return;
+        // Putting the switch back to the real state is never a request.
+        if (want === Boolean(unit.active)) return;
+        if (want) enableResolver(); else disableResolver();
+    });
 
     // --- refresh -----------------------------------------------------------
-    let refreshing = false;
-    const refresh = async () => {
-        if (refreshing || destroyed) return;
-        refreshing = true;
-        try {
-            const [inUseServers, status] = await Promise.all([
-                currentServers(),
-                ctlBin ? ctl('status') : Promise.resolve({ ok: false }),
-            ]);
-            if (destroyed) return;
-            if (status.ok) {
-                try { unit = { ...unit, ...JSON.parse(status.stdout.trim()) }; } catch (e) { /* keep the last */ }
-            }
-
-            clearCard(inUse._card);
-            if (inUseServers.length) {
-                for (const server of inUseServers) {
-                    const ours = server.startsWith(RESOLVER_ADDRESS);
-                    addRow(inUse._card, row(server,
-                        ours ? 'Workspace resolver' : 'From this connection', null));
-                }
-            } else {
-                addRow(inUse._card, dim('No DNS servers reported by NetworkManager.'));
-            }
-            say(unit.active
-                ? 'Queries go through the Workspace resolver.'
-                : 'Queries go directly to your connection\'s DNS servers.');
-            renderActions();
-        } finally {
-            refreshing = false;
+    const readStatus = async () => {
+        const epoch = changeEpoch;
+        const [inUseServers, status] = await Promise.all([
+            currentServers(),
+            ctlBin ? ctl('status') : Promise.resolve({ ok: false }),
+        ]);
+        if (destroyed) return;
+        // A change started while this read ran, so the result is older than the
+        // change. The change reads the status again when it finishes.
+        if (epoch !== changeEpoch) return;
+        let parsed = null;
+        if (status.ok) {
+            try { parsed = JSON.parse(status.stdout.trim()); } catch (e) { parsed = null; }
         }
+        if (parsed && typeof parsed === 'object' && typeof parsed.active === 'boolean') {
+            unit = { ...unit, ...parsed };
+            statusLoaded = true;
+        } else {
+            // Without a status the switch would show "off" whatever the service
+            // is doing, so it stays locked until a read succeeds.
+            statusLoaded = false;
+        }
+
+        clearCard(inUse._card);
+        if (inUseServers.length) {
+            for (const server of inUseServers) {
+                const ours = server.startsWith(RESOLVER_ADDRESS);
+                addRow(inUse._card, row(server,
+                    ours ? 'Workspace resolver' : 'From this connection', null));
+            }
+        } else {
+            addRow(inUse._card, row('No DNS servers reported',
+                'NetworkManager has no active DNS servers right now.'));
+        }
+        const routed = resolverRouting(inUseServers);
+        say(resolverStatusText({
+            hasBinaries, hasPrivilegedCtl, known: statusLoaded, active: Boolean(unit.active), routed,
+        }));
+        syncControls();
     };
 
-    box.append(serverGroup);
-    box.append(group(null, [providerRow(), addServerRow()]));
-    box.append(strategyHolder);
+    // One read at a time. A call while a read runs queues one more read after it,
+    // so a refresh asked for after a change never returns the older result.
+    let refreshing = null;
+    let refreshAgain = false;
+    const refresh = () => {
+        if (destroyed) return Promise.resolve();
+        if (refreshing) {
+            refreshAgain = true;
+            return refreshing;
+        }
+        refreshing = (async () => {
+            try {
+                do {
+                    refreshAgain = false;
+                    await readStatus();
+                } while (refreshAgain && !destroyed);
+            } finally {
+                refreshing = null;
+            }
+        })();
+        return refreshing;
+    };
+
+    bodyBox.append(serverGroup);
+    bodyBox.append(group(null, [providerRow(), addServerRow()]));
     const strategyRow = comboRow('Strategy', STRATEGY_NOTES[0], STRATEGY_LABELS, 0, (idx) => {
         strategy = STRATEGIES[idx];
-        // `row()` hands back its subtitle label precisely so this doesn't have
+        // `row()` hands back its subtitle label precisely so this does not have
         // to walk the widget tree and break the next time the layout changes.
         strategyRow._subtitle?.set_label(STRATEGY_NOTES[idx]);
     });
-    strategyHolder.append(group('How they are used', [strategyRow]));
-    box.append(actionHolder);
-    box.append(dim('Enter servers as IP addresses, even for DNS-over-HTTPS. Because this is the system resolver, it cannot look up a provider\'s hostname before resolving names.'));
-    box.append(dim('Encrypted DNS hides lookups from your local network, not from the DNS provider you choose.'));
+    bodyBox.append(group('How they are used', [strategyRow],
+        'Encrypted DNS hides lookups from your local network, not from the DNS provider you choose.'));
+    bodyBox.append(buildActionGroup());
 
     renderServers();
+    syncControls();
     refresh();
-    const poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
-        if (widget.get_mapped() && !busy) refresh();
-        return GLib.SOURCE_CONTINUE;
+
+    // Poll only while this page is visible. The stack unmaps hidden pages and window
+    // close unmaps every page, so no timer runs while DNS is off screen.
+    // A window that the user is not working in may be on another workspace, where GTK
+    // still calls it mapped. It looks every two minutes.
+    let poll = 0;
+    let turn = 0;
+    const stopPolling = () => {
+        if (poll) GLib.source_remove(poll);
+        poll = 0;
+    };
+    widget.connect('map', () => {
+        if (!busy) refresh();
+        if (!poll) {
+            poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 10, () => {
+                turn = (turn + 1) % 12;
+                if (!busy && (turn === 0 || ctx.getWindow()?.is_active)) refresh();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
     });
-    ctx.onTeardown(() => GLib.source_remove(poll));
+    widget.connect('unmap', stopPolling);
+    ctx.onTeardown(() => {
+        destroyed = true;
+        stopPolling();
+        if (syncIdle) GLib.source_remove(syncIdle);
+        syncIdle = 0;
+    });
 
     return widget;
 }
@@ -791,7 +927,7 @@ export default {
         { title: "Servers", keywords: ["nameserver", "upstream", "add"] },
         { title: "Provider presets", keywords: ["quad9", "cloudflare", "google", "mullvad", "adguard"] },
         { title: "How they are used", keywords: ["strategy", "round robin", "failover", "race", "adaptive"] },
-        { title: "Encrypted DNS", keywords: ["dns over tls", "dns over https", "doh", "dot", "privacy"] },
+        { title: "Encrypted DNS", label: "Add server", keywords: ["dns over tls", "dns over https", "doh", "dot", "privacy"] },
     ],
     build,
 };

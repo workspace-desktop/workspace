@@ -8,9 +8,10 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import {
-    page, group, row, infoRow, dim, runCmd, runCmdWithInput, placeholder, addRow,
+    page, group, row, infoRow, dim, runCmd, runCmdWithInput, placeholder, addRow, clearCard,
     READ_TIMEOUT_MS, MUTATE_TIMEOUT_MS,
 } from '../lib/widgets.js';
+import { buildTailscale } from './network-tailscale.js';
 
 // Connection types nmcli reports that belong under "VPN". WireGuard is its own
 // type (a kernel device, not NM's vpn plugin API) but it is a VPN to the user.
@@ -27,10 +28,11 @@ const IMPORTABLE = [
 // contain '\:').
 const splitTerse = (line) => line.split(/(?<!\\):/).map((s) => s.replace(/\\:/g, ':'));
 
-// Modal password prompt for a protected network (Gtk.AlertDialog can't take
+// Modal password prompt for a protected network (AskDialog takes no
 // input). Calls onDone(password) on Connect, nothing on cancel/close.
 function promptPassword(parent, ssid, onDone) {
     const w = new Gtk.Window({
+        css_classes: ['theshell-settings', 'settings-dialog'],
         transient_for: parent,
         modal: true,
         title: `Connect to ${ssid}`,
@@ -93,14 +95,6 @@ function build(ctx) {
     // nmcli calls take real time; the page can be closed mid-flight, and
     // touching its widgets after that is a use-after-destroy.
     let destroyed = false;
-    const clearHolder = (h) => {
-        let child = h.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            h.remove(child);
-            child = next;
-        }
-    };
 
     const scanWifi = async (rescan) => {
         if (scanning || !haveWifi || destroyed) return;
@@ -111,14 +105,15 @@ function build(ctx) {
             { timeoutMs: MUTATE_TIMEOUT_MS });
         scanning = false;
         if (destroyed) return;
-        clearHolder(wifiHolder);
+        clearCard(wifiHolder);
         // The Rescan control must survive a failed scan, or a transient nmcli
         // error leaves the page with no way to retry.
         const rescanBtn = new Gtk.Button({ label: 'Rescan', halign: Gtk.Align.START });
         rescanBtn.connect('clicked', () => scanWifi(true));
         if (!res.ok) {
-            wifiHolder.append(dim('The Wi-Fi scan failed. Try Rescan.'));
-            wifiHolder.append(rescanBtn);
+            wifiHolder.append(group('Wi-Fi networks', [
+                row('Wi-Fi scan failed', 'Could not scan for nearby networks.', rescanBtn),
+            ]));
             return;
         }
         const g = group('Wi-Fi networks', []);
@@ -165,7 +160,9 @@ function build(ctx) {
             }
             addRow(g._card, row(ssid, `Signal ${signal}%${secured ? ` · ${security}` : ' · open'}`, control));
         }
-        if (!seen.size) addRow(g._card, dim('No networks found.'));
+        if (!seen.size) {
+            addRow(g._card, row('No networks found', 'No Wi-Fi networks are in range right now.'));
+        }
         wifiHolder.append(g);
         wifiHolder.append(rescanBtn);
     };
@@ -233,42 +230,47 @@ function build(ctx) {
         }
     };
 
+    const VPN_AUTH_NOTE = 'Profiles that need a username or one-time code cannot prompt here yet. Connect those from your provider\'s app.';
+
     const renderVpn = async () => {
         const res = await runCmd(['nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,STATE', 'connection', 'show'],
             { timeoutMs: READ_TIMEOUT_MS });
         if (destroyed) return;
         if (!res.ok) {
-            // NM unreachable — the status block above already says so.
+            // NM unreachable: the status block above already says so.
             vpnSig = null;
-            clearHolder(vpnHolder);
+            clearCard(vpnHolder);
             return;
         }
         if (res.stdout === vpnSig) return;
         vpnSig = res.stdout;
-        clearHolder(vpnHolder);
-        const g = group('VPN', []);
+        clearCard(vpnHolder);
+        const g = group('VPN', [], VPN_AUTH_NOTE);
         const vpns = res.stdout.trim().split('\n')
             .map(splitTerse)
             .filter(([name, type]) => name && VPN_TYPES.has(type));
-        for (const [name, type, , state] of vpns) {
-            // nmcli leaves STATE empty for a connection that isn't active.
-            // `runCmd` pins LC_ALL=C, so this compares against the untranslated
-            // string rather than whatever the session language would print.
-            const active = state === 'activated';
-            const btn = new Gtk.Button({ label: active ? 'Disconnect' : 'Connect' });
-            if (!active) btn.add_css_class('suggested-action');
-            btn.connect('clicked', () => vpnAct(
-                ['nmcli', 'connection', active ? 'down' : 'up', 'id', name],
-                active ? `Could not disconnect ${name}` : `Could not connect ${name}`));
-            const label = type === 'wireguard' ? 'WireGuard' : 'VPN';
-            addRow(g._card, row(name, active ? `${label} · Connected` : label, btn));
-        }
-        if (!vpns.length) addRow(g._card, dim('No VPN profiles configured.'));
         const add = new Gtk.Button({ label: 'Import…' });
         add.connect('clicked', importVpn);
-        addRow(g._card, row('Add VPN', 'Import an OpenVPN .ovpn or WireGuard .conf file', add));
+        if (!vpns.length) {
+            addRow(g._card, row('No VPN connections',
+                'Import an OpenVPN or WireGuard file to add one', add));
+        } else {
+            for (const [name, type, , state] of vpns) {
+                // nmcli leaves STATE empty for a connection that is not active.
+                // `runCmd` pins LC_ALL=C, so this compares against the untranslated
+                // string rather than whatever the session language would print.
+                const active = state === 'activated';
+                const btn = new Gtk.Button({ label: active ? 'Disconnect' : 'Connect' });
+                if (!active) btn.add_css_class('suggested-action');
+                btn.connect('clicked', () => vpnAct(
+                    ['nmcli', 'connection', active ? 'down' : 'up', 'id', name],
+                    active ? `Could not disconnect ${name}` : `Could not connect ${name}`));
+                const label = type === 'wireguard' ? 'WireGuard' : 'VPN';
+                addRow(g._card, row(name, active ? `${label} · Connected` : label, btn));
+            }
+            addRow(g._card, row('Add VPN', 'Import an OpenVPN .ovpn or WireGuard .conf file', add));
+        }
         vpnHolder.append(g);
-        vpnHolder.append(dim('Profiles that need a username or one-time code cannot prompt here yet. Connect those from your provider\'s app.'));
     };
 
     let refreshing = false;
@@ -279,12 +281,7 @@ function build(ctx) {
             { timeoutMs: READ_TIMEOUT_MS });
         refreshing = false;
         if (destroyed) return;
-        let child = statusHolder.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            statusHolder.remove(child);
-            child = next;
-        }
+        clearCard(statusHolder);
         if (!res.ok) {
             note.set_label('');
             statusHolder.append(placeholder('network-wireless-symbolic', 'Network status unavailable',
@@ -305,11 +302,11 @@ function build(ctx) {
             rows.push(infoRow(`${dev} (${type})`, conn ? `${conn} · ${state}` : state));
         }
         if (rows.length) statusHolder.append(group('Devices', rows));
-        else statusHolder.append(dim('No network devices found.'));
+        else statusHolder.append(group('Devices', [row('No network devices found')]));
         // A Wi-Fi adapter appeared (or was here at first load): populate the
         // network list once; later scans are manual (Rescan).
         if (haveWifi && !hadWifi) scanWifi(false);
-        if (!haveWifi) clearHolder(wifiHolder);
+        if (!haveWifi) clearCard(wifiHolder);
         // A VPN can go up or down from anywhere (its own app, a killswitch),
         // so it rides the same poll as the device list.
         if (!vpnBusy) refreshVpn();
@@ -324,6 +321,9 @@ function build(ctx) {
         GLib.source_remove(poll);
     });
 
+    const tailscale = buildTailscale(ctx, widget);
+    if (tailscale) box.append(tailscale);
+
     return widget;
 }
 
@@ -332,11 +332,16 @@ export default {
     title: 'Network',
     icon: 'network-wireless-symbolic',
     group: 'Connectivity',
-    keywords: ['wifi', 'wireless', 'ethernet', 'wired', 'vpn', 'internet', 'connection'],
+    keywords: [
+        'wifi', 'wireless', 'ethernet', 'wired', 'vpn', 'internet', 'connection',
+        'tailscale', 'tailnet', 'exit node',
+    ],
     sections: [
         { title: "Wi-Fi networks", keywords: ["wireless", "join", "connect", "ssid"] },
         { title: "Network devices", keywords: ["ethernet", "wired", "interface"] },
         { title: "VPN", keywords: ["wireguard", "openvpn", "tunnel", "import"] },
+        // Searches list it only where the tailscale program is installed.
+        { title: "Tailscale", keywords: ["tailnet", "exit node", "vpn"], requires: 'tailscale' },
     ],
     build,
 };

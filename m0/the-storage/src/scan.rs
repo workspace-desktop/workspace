@@ -1,4 +1,4 @@
-use crate::mounts::{covering, resolve, Mount};
+use crate::mounts::{self, covering, resolve, Mount};
 use rustix::fd::OwnedFd;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
@@ -395,6 +395,32 @@ pub(crate) fn run(disk: &Mount, mounts: &[Mount]) -> io::Result<()> {
     crate::emit(&measure_disk(disk, mounts, &home)?)
 }
 
+/// A folder with a category of its own: `inner` on the device, counted at `path`.
+struct Folder {
+    path: PathBuf,
+    inner: PathBuf,
+    key: &'static str,
+    level: i16,
+    alias: bool,
+}
+
+/// The category of a walk that no folder asked for. It can still be a part of one
+/// that another disk hides from the walk of that folder.
+fn category(root: &mounts::Root, folders: &[Folder]) -> &'static str {
+    folders
+        .iter()
+        .filter(|f| root.inner.starts_with(&f.inner))
+        .max_by_key(|f| f.inner.components().count())
+        .map(|f| f.key)
+        .unwrap_or_else(|| {
+            if root.path == Path::new("/boot") || root.path.starts_with("/var/log") {
+                "system"
+            } else {
+                "other"
+            }
+        })
+}
+
 pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::Result<Report> {
     let mut scan = Walk {
         mounts,
@@ -406,7 +432,7 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
     };
     let roots = disk.roots(mounts);
     let home = resolve(mounts, home, disk).unwrap_or_else(|| home.to_owned());
-    let mut folders = Vec::new();
+    let mut folders: Vec<Folder> = Vec::new();
     let mut add = |path: PathBuf, key, level| {
         if !path.is_absolute()
             || path == Path::new("/")
@@ -422,14 +448,21 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
         if resolved == Path::new("/") || (resolved == home && key != "other") {
             return;
         }
-        if let Some(canonical) = disk.canonical(mounts, &resolved) {
-            let alias = path != resolved;
-            if let Some(existing) = folders.iter_mut().find(|(p, _, _, _)| p == &canonical) {
-                if existing.3 && !alias {
-                    *existing = (canonical, key, level, alias);
-                }
-            } else {
-                folders.push((canonical, key, level, alias));
+        let Some(inner) = disk.inner(mounts, &resolved) else {
+            return;
+        };
+        if let Some(counted) = mounts::counted(mounts, &roots, &inner) {
+            let folder = Folder {
+                path: counted,
+                inner,
+                key,
+                level,
+                alias: path != resolved,
+            };
+            match folders.iter_mut().find(|f| f.path == folder.path) {
+                Some(existing) if existing.alias && !folder.alias => *existing = folder,
+                Some(_) => {}
+                None => folders.push(folder),
             }
         }
     };
@@ -497,26 +530,24 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
     }
     // Visit specific folders before their parents. Skip their entries in all
     // later walks, including aliases reached through another bind mount.
-    folders.sort_by_key(|(p, _, _, _)| std::cmp::Reverse(p.components().count()));
+    folders.sort_by_key(|f| std::cmp::Reverse(f.path.components().count()));
     let mut measured = HashSet::new();
-    for (path, key, level, _) in folders {
+    for Folder {
+        path, key, level, ..
+    } in &folders
+    {
         if let Some(root) = roots.iter().find(|r| {
-            path.starts_with(&r.path) && covering(mounts, &path).is_some_and(|m| m.id == r.mount.id)
+            path.starts_with(&r.path) && covering(mounts, path).is_some_and(|m| m.id == r.mount.id)
         }) {
-            scan.measure(root.mount, &path, key, level)?;
+            scan.measure(root.mount, path, key, *level)?;
             measured.insert(path);
         }
     }
-    for root in roots {
+    for root in &roots {
         if measured.contains(&root.path) || root.path.iter().any(|p| p == ".snapshots") {
             continue;
         }
-        let key = if root.path == Path::new("/boot") || root.path.starts_with("/var/log") {
-            "system"
-        } else {
-            "other"
-        };
-        scan.measure(root.mount, &root.path, key, 1)?;
+        scan.measure(root.mount, &root.path, category(root, &folders), 1)?;
     }
     scan.report.done = true;
     Ok(scan.report)
@@ -525,6 +556,40 @@ pub(crate) fn measure_disk(disk: &Mount, mounts: &[Mount], home: &Path) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_that_another_disk_hides_keeps_the_category_of_its_folder() {
+        let list = mounts::parse(
+            r#"1 0 8:1 / / rw - ext4 /dev/sda rw
+2 1 8:2 / /mnt/data rw - xfs /dev/sdb rw
+3 1 8:2 /in /srv rw - xfs /dev/sdb rw
+4 2 8:3 / /mnt/data/in/deep rw - xfs /dev/sdc rw
+5 1 8:4 / /boot rw - ext4 /dev/sdd rw
+"#,
+        );
+        let folder = |path: &str, inner: &str, key| Folder {
+            path: path.into(),
+            inner: inner.into(),
+            key,
+            level: 1,
+            alias: false,
+        };
+        let mount = |path: &str| list.iter().find(|m| m.path == Path::new(path)).unwrap();
+        let data = mount("/mnt/data").roots(&list);
+        let part = data
+            .iter()
+            .find(|r| r.path == Path::new("/srv/deep"))
+            .unwrap();
+        let downloads = folder("/mnt/data/in", "/in", "downloads");
+        let whole = folder("/mnt/data", "/", "vms");
+        assert_eq!(category(part, &[whole, downloads]), "downloads");
+        assert_eq!(
+            category(part, &[folder("/mnt/data/i", "/i", "vms")]),
+            "other"
+        );
+        assert_eq!(category(&mount("/boot").roots(&list)[0], &[]), "system");
+    }
+
     #[test]
     fn bounded_largest_items() {
         let mut category = Category::default();

@@ -13,9 +13,11 @@ import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, ROOT } from '../lib/widgets.js';
-import { shellForProfile } from '../../the-theme/translucency.js';
-import { listSnapshots, applySnapshot, takeSnapshot, snapshotLabel } from '../lib/snapshots.js';
+import { confirmDialog } from '../lib/dialog.js';
+import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, clearCard, ROOT } from '../lib/widgets.js';
+import { PERSONAL_KEYS, arrangementToApply } from '../../the-theme/profile-layout.js';
+import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
+import { burstText, burstWhen, clockText, foldBursts, pointTime, reasonText, sentenceWhen } from '../lib/restore-points.js';
 import { trialApply } from '../lib/trial.js';
 
 const PROFILES_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'profiles']);
@@ -80,13 +82,6 @@ function listProfiles() {
     return out;
 }
 
-// Top-level config keys a profile must NOT carry. `input` is pointer, touchpad
-// and key-repeat tuning: that belongs to the person using the machine, not to
-// the desktop arrangement, and it is often hardware-specific — a profile moved
-// to another machine must not impose the old machine's touchpad settings.
-// Same reasoning that keeps display layouts out of profiles entirely.
-const PERSONAL_KEYS = ['input'];
-
 function saveProfile(name) {
     // The arrangement in use, which is the system or in-tree config until the
     // user has one of their own.
@@ -112,80 +107,6 @@ function saveProfile(name) {
     } catch (e) {
         return `Could not save the profile: ${e.message}`;
     }
-}
-
-// The document applyProfile writes: the profile's arrangement over the current
-// config, with what belongs to the USER carried over — the three rules are spelled
-// out in applyProfile. Pure, so tests/profile-apply.test.js can exercise it.
-export function arrangementToApply(current, cfg, profileName) {
-    const applied = { ...cfg };
-    // Rule 1: what the profile does not carry is not its to take away — carry every
-    // such top-level key over from the current config. `wallpaper` is NOT copied
-    // wholesale here: part of it is the profile's and part the user's (rule 3), and
-    // a wholesale copy would let a previous profile's picture through.
-    for (const [key, value] of Object.entries(current)) {
-        if (key === 'wallpaper') continue;
-        if (applied[key] === undefined && value !== undefined) applied[key] = value;
-    }
-    // Rule 2: the personal keys are never taken from a profile.
-    for (const key of PERSONAL_KEYS) {
-        delete applied[key];
-        if (current[key] !== undefined) applied[key] = current[key];
-    }
-    // Rule 3: the wallpaper. Which PICTURE shows follows ownership (below). How it
-    // shows (`mode`, `theme`) is the profile's when it says so. Everything else under
-    // `wallpaper` that the profile does not mention — the desktop-icon settings
-    // Appearance keeps at `wallpaper.desktop`, slideshow tuning — is the user's and
-    // stays, exactly like a top-level key (review: every preset defines `wallpaper`,
-    // so the top-level carry alone still wiped the icons). This runs even when the
-    // profile has no `wallpaper` at all: a user-owned picture survives that too, a
-    // profile-owned one does not — the profile that put it there is being replaced
-    // by one with nothing to offer, and the daemon falls back to its default.
-    const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-    const currentWp = isObj(current.wallpaper) ? current.wallpaper : undefined;
-    const incoming = isObj(cfg.wallpaper) ? cfg.wallpaper : undefined;
-    if (currentWp || incoming) {
-        // Cloned: `applied` is a shallow copy, so mutating in place would edit the
-        // caller's profile object too.
-        const wp = { ...(incoming ?? {}) };
-        // `folder` counts as an image: choosing a wallpaper FOLDER is choosing a
-        // wallpaper, and it is often the only key set — a folder slideshow has no
-        // `default`. Leaving it out classified that choice as profile-owned and threw
-        // it away, dropping the daemon back to its default directory.
-        const IMAGE_KEYS = ['default', 'outputs', 'workspaces', 'folder', 'source'];
-        const hasImage = (w) =>
-            !!w && IMAGE_KEYS.some((k) => k !== 'source' && w[k] !== undefined);
-        if (currentWp) {
-            for (const [k, v] of Object.entries(currentWp)) {
-                if (IMAGE_KEYS.includes(k) || k === 'from_profile') continue;
-                if (wp[k] === undefined && v !== undefined) wp[k] = v;
-            }
-        }
-        const userOwns = !!currentWp && hasImage(currentWp) && currentWp.from_profile === undefined;
-        if (userOwns) {
-            for (const k of IMAGE_KEYS) {
-                delete wp[k];
-                if (currentWp[k] !== undefined) wp[k] = currentWp[k];
-            }
-            delete wp.from_profile;
-        } else if (hasImage(wp)) {
-            wp.from_profile = profileName ?? true;
-        } else {
-            delete wp.from_profile; // no picture: a stale marker must not travel
-        }
-        applied.wallpaper = wp;
-    }
-    // Rule 4: `shell` merges per key. A preset may set one look setting (Plan 9
-    // sets the transparency to 0) without taking the user's accent away; a
-    // saved profile carries its own `shell` keys, and those win. A
-    // transparency a profile set is marked with the user's own value, which
-    // the next profile without one gives back (translucency.js).
-    if (isObj(cfg.shell) || isObj(current.shell)) {
-        const shell = shellForProfile(current.shell, cfg.shell, profileName);
-        if (Object.keys(shell).length) applied.shell = shell;
-        else delete applied.shell;
-    }
-    return applied;
 }
 
 // A profile that names a layout mode (the Plan 9 preset says `rio`) means it for
@@ -239,16 +160,16 @@ function readWorkspaceLayouts() {
 // since config.json only decides the mode of workspaces made later.
 function applyProfileOnTrial(ctx, p) {
     const mode = p.data?.config?.layout?.newWorkspaces;
-    const before = readWorkspaceLayouts();
+    const before = mode ? readWorkspaceLayouts() : [];
     return trialApply(ctx, {
         reason: 'pre-profile',
-        what: `The "${p.name}" profile`,
+        what: `the "${p.name}" profile`,
         apply: () => {
             const err = applyProfile(p);
             if (!err) switchWorkspacesTo(mode);
             return err;
         },
-        onRevert: () => setWorkspaceLayouts(before),
+        onRevert: before.length ? () => setWorkspaceLayouts(before) : null,
     });
 }
 
@@ -265,7 +186,8 @@ function applyProfile(profile) {
     // was already replaced, the desktop would be left half-applied. Order +
     // rollback keeps apply all-or-nothing.
     const previousTheme = readFile(THEME_TARGET);
-    if (hasTheme) {
+    const changeTheme = hasTheme && previousTheme !== profile.data.theme_css;
+    if (changeTheme) {
         try {
             GLib.mkdir_with_parents(GLib.path_get_dirname(THEME_TARGET), 0o755);
             GLib.file_set_contents(THEME_TARGET, profile.data.theme_css);
@@ -273,49 +195,14 @@ function applyProfile(profile) {
             return `Could not write the theme: ${e.message}`;
         }
     }
-    // The document written is the profile's arrangement over the current config
-    // (arrangementToApply), under three rules.
-    //
-    // A top-level key the profile does NOT carry is not part of its arrangement: it
-    // is a setting the user made — the accent colour under `shell`, `layout`'s
-    // workspace rules, desktop icons — and it stays. The shipped presets carry `bars`
-    // and `wallpaper` only, and the wholesale replace this used to be threw everything
-    // else away on every switch (report: "it doesn't remember the accent colour or
-    // workspaces-only-on-the-main-screen between logins"). A key the profile DOES
-    // carry is its own, whole: no deep merge — a profile's `layout` is the layout it
-    // was saved with.
-    //
-    // The personal keys (pointer speed and friends) travel with the person, so switching
-    // arrangement does not reset them — even against a profile that carries them.
-    //
-    // And a wallpaper the user chose is theirs. The image lives in `default` / `outputs`
-    // / `workspaces` (Settings writes those and deliberately leaves `source` unset — see
-    // the-wallpaper's resolveSource). The shipped presets carry `wallpaper: {mode, theme}`
-    // and nothing else, because a preset is a LAYOUT with no picture to offer, so a
-    // wholesale replace simply deleted the user's wallpaper and resolveSource fell back to
-    // the folder slideshow. Reported as "changing shell profiles resets my wallpaper".
-    //
-    // Presets are expected to ship their own wallpapers later, so "keep it when the profile
-    // has none" would only postpone the problem: the day a preset carries an image it would
-    // start overwriting deliberate choices again. The rule is OWNERSHIP, not absence.
-    // `from_profile` marks a wallpaper this code installed; Settings clears it on any user
-    // edit (appearance.js patchWp). So:
-    //   - user-owned image (present, unmarked) -> ALWAYS kept, even against a profile that
-    //     ships one;
-    //   - profile-owned or absent             -> the profile's wallpaper applies, and is
-    //     stamped so the next profile may replace it in turn.
-    // `source` travels with the image keys: alone it selects between images that would no
-    // longer exist. `mode` and `theme` still come from the profile — those are how the
-    // picture is shown, not which picture it is.
-    // Everything else under `wallpaper` the profile does not mention (the desktop-icon
-    // settings at `wallpaper.desktop`, slideshow tuning) stays, like a top-level key.
-    //
-    // Both reads happen INSIDE replaceConfig's race guard. Reading them out here would mean
-    // a `setInputOption` from the Mouse page — in this same window — could land in between
-    // and be discarded by the very code trying to preserve it.
+    // Compute the merged document inside replaceConfig's race guard so a
+    // concurrent edit (such as setInputOption) cannot be dropped.
     if (!replaceConfig((current) => arrangementToApply(current, cfg, profile.name))) {
-        if (hasTheme && previousTheme !== null) {
-            try { GLib.file_set_contents(THEME_TARGET, previousTheme); } catch (e) { /* best effort */ }
+        if (changeTheme) {
+            try {
+                if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);
+                else GLib.unlink(THEME_TARGET);
+            } catch (e) { /* best effort */ }
         }
         return 'Could not save. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.';
     }
@@ -333,6 +220,15 @@ function build(ctx) {
     saveBox.append(nameEntry);
     saveBox.append(saveBtn);
     box.append(saveBox);
+    box.append(dim('Profiles are JSON files in ~/.config/theshell/profiles/ that can move between machines. Display layouts and input tuning stay local to this machine.'));
+
+    const confirmApply = (p, message, detail) => {
+        confirmDialog(ctx.getWindow(), { message, detail, action: 'Apply', defaultAction: true }).then((yes) => {
+            if (!yes) return;
+            const err = applyProfileOnTrial(ctx, p);
+            if (err) ctx.oops(err);
+        });
+    };
 
     // --- Built-in presets: whole pre-made workspaces, shipped with the shell.
     const presets = listPresets();
@@ -340,22 +236,13 @@ function build(ctx) {
         const pg = group('Pre-made workspaces', []);
         for (const p of presets) {
             const apply = new Gtk.Button({ label: 'Apply' });
-            apply.connect('clicked', () => {
-                const dialog = new Gtk.AlertDialog({
-                    message: `Switch to the "${p.name}" workspace?`,
-                    detail: 'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup as a profile first if you want it back.',
-                    buttons: ['Cancel', 'Apply'],
-                    cancel_button: 0,
-                    default_button: 1,
-                });
-                dialog.choose(ctx.getWindow(), null, (d, res) => {
-                    try {
-                        if (d.choose_finish(res) !== 1) return;
-                        const err = applyProfileOnTrial(ctx, p);
-                        if (err) ctx.oops(err);
-                    } catch (e) { /* dismissed */ }
-                });
-            });
+            apply.connect('clicked', () => confirmApply(
+                p,
+                `Switch to the "${p.name}" workspace?`,
+                p.data.config.layout?.workspaceStrip === 'top'
+                    ? 'This replaces your bars and theme and moves the workspace strip to the top. You can revert the change or restore your previous settings later.'
+                    : 'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup as a profile first if you want it back.',
+            ));
             const r = row(p.name, p.description, apply);
             // The name is what the user compares by; the description supports it.
             r._title.add_css_class('settings-row-strong');
@@ -368,12 +255,7 @@ function build(ctx) {
     box.append(listHolder);
 
     const rebuild = () => {
-        let child = listHolder.get_first_child();
-        while (child) {
-            const next = child.get_next_sibling();
-            listHolder.remove(child);
-            child = next;
-        }
+        clearCard(listHolder);
         const profiles = listProfiles();
         if (!profiles.length) {
             listHolder.append(dim('No saved profiles yet. Arrange the shell how you like it, then save it under a name.'));
@@ -386,22 +268,11 @@ function build(ctx) {
             const controls = new Gtk.Box({ spacing: 8 });
             const apply = new Gtk.Button({ label: 'Apply' });
             apply.add_css_class('suggested-action');
-            apply.connect('clicked', () => {
-                const dialog = new Gtk.AlertDialog({
-                    message: `Apply "${p.name}"?`,
-                    detail: 'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup first if you want it back.',
-                    buttons: ['Cancel', 'Apply'],
-                    cancel_button: 0,
-                    default_button: 1,
-                });
-                dialog.choose(ctx.getWindow(), null, (d, res) => {
-                    try {
-                        if (d.choose_finish(res) !== 1) return;
-                        const err = applyProfileOnTrial(ctx, p);
-                        if (err) ctx.oops(err);
-                    } catch (e) { /* dismissed */ }
-                });
-            });
+            apply.connect('clicked', () => confirmApply(
+                p,
+                `Apply "${p.name}"?`,
+                'This replaces your current bars and theme. A wallpaper you chose yourself is kept. Save your current setup first if you want it back.',
+            ));
             const del = new Gtk.Button({ icon_name: 'user-trash-symbolic' });
             del.add_css_class('flat');
             del.connect('clicked', () => {
@@ -445,53 +316,136 @@ function build(ctx) {
     // This is the same set of files and the same directory the session script uses, so
     // a point saved here can be restored from a TTY with `workspace-restore` and the
     // other way round.
-    const restoreBox = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL, spacing: 4,
-        margin_start: 10, margin_end: 10, margin_top: 4, margin_bottom: 10,
-    });
-    const refreshRestore = () => {
-        for (let c = restoreBox.get_first_child(); c; c = restoreBox.get_first_child()) {
-            restoreBox.remove(c);
+    const askRestore = (snap, when) => {
+        confirmDialog(ctx.getWindow ? ctx.getWindow() : null, {
+            message: 'Restore this point?',
+            detail: 'Your bars, theme, workspaces, and display layout return to '
+                + `how they were ${when}. Your current setup is saved as `
+                + 'a restore point first, so you can undo this.',
+            action: 'Restore',
+            defaultAction: true,
+        }).then((yes) => {
+            if (!yes) return;
+            const err = applySnapshot(snap);
+            if (err) ctx.oops(err);
+            else {
+                ctx.oops('Bars and wallpaper update immediately. '
+                    + 'Display layout updates after you sign out and back in.', 'Restored');
+            }
+            refreshRestore();
+        });
+    };
+    // A Restore button whose accessible name says which point it restores: a
+    // screen reader on a list of identical "Restore" buttons gives no way to choose.
+    const restoreButton = (snap, when) => {
+        const b = new Gtk.Button({ label: 'Restore', valign: Gtk.Align.CENTER });
+        b.update_property([Gtk.AccessibleProperty.LABEL], [`Restore the point taken ${when}`]);
+        b.connect('clicked', () => askRestore(snap, when));
+        return b;
+    };
+    // The title of a point row: the day, then the time in tabular figures so the
+    // times line up from row to row.
+    const whenTitle = (day, times) => {
+        const h = new Gtk.Box({ spacing: 0 });
+        // The day gives way first on a narrow window; the time never does.
+        h.append(new Gtk.Label({ label: times ? `${day}, ` : day, xalign: 0, ellipsize: 3 }));
+        if (times) {
+            const t = new Gtk.Label({ label: times, xalign: 0 });
+            t.add_css_class('restore-time');
+            h.append(t);
         }
+        return h;
+    };
+    const pointRow = (titleWidget, subtitle, control, extraClass = null) => {
+        const h = new Gtk.Box({ spacing: 12 });
+        h.add_css_class('settings-row');
+        if (extraClass) h.add_css_class(extraClass);
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER });
+        v.append(titleWidget);
+        if (subtitle) {
+            const s = new Gtk.Label({ label: subtitle, xalign: 0, wrap: true });
+            s.add_css_class('dim-label');
+            s.add_css_class('settings-row-subtitle');
+            v.append(s);
+        }
+        h.append(v);
+        h.append(control);
+        return h;
+    };
+    // Bursts the user opened, by the name of their earliest point, so a refresh
+    // after a restore keeps them open.
+    const openBursts = new Set();
+    let restoreRows = [];
+    const refreshRestore = () => {
+        for (const w of restoreRows) rg._card.remove(w);
+        restoreRows = [];
+        const addPointRow = (w) => {
+            const before = rg._card.get_last_child();
+            addRow(rg._card, w);
+            for (let c = before ? before.get_next_sibling() : rg._card.get_first_child(); c; c = c.get_next_sibling()) {
+                restoreRows.push(c);
+            }
+        };
         const snaps = listSnapshots();
         if (!snaps.length) {
-            restoreBox.append(dim(
-                'No restore points yet. One is saved automatically once a session has been '
-                + 'up for two minutes.'));
+            const empty = dim('No restore points yet. One is saved automatically once a session has been '
+                + 'up for two minutes.');
+            empty.add_css_class('settings-row');
+            addPointRow(empty);
             return;
         }
-        for (const snap of snaps.slice(0, 10)) {
-            const line = new Gtk.Box({ spacing: 8 });
-            const lbl = new Gtk.Label({
-                label: snapshotLabel(snap), xalign: 0, hexpand: true, ellipsize: 3,
+        const now = GLib.DateTime.new_now_local();
+        for (const burst of foldBursts(snaps)) {
+            const earliest = burst[burst.length - 1];
+            const { day, times } = burstWhen(burst, now);
+            const when = sentenceWhen(earliest, now);
+            if (burst.length === 1) {
+                addPointRow(pointRow(whenTitle(day, times), reasonText(earliest.reason),
+                    restoreButton(earliest, when)));
+                continue;
+            }
+            const controls = new Gtk.Box({ spacing: 6, valign: Gtk.Align.CENTER });
+            const toggle = new Gtk.Button({ valign: Gtk.Align.CENTER });
+            toggle.add_css_class('flat');
+            controls.append(toggle);
+            controls.append(restoreButton(earliest, when));
+            addPointRow(pointRow(whenTitle(day, times),
+                `${burstText(earliest.reason, burst.length)}. Restore goes back to ${clockText(pointTime(earliest.name))}.`,
+                controls));
+
+            const inner = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+            for (const snap of burst) {
+                const sep = new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL });
+                sep.add_css_class('settings-row-sep');
+                inner.append(sep);
+                const t = pointTime(snap.name);
+                const time = new Gtk.Label({ label: t === null ? snap.name : clockText(t, { seconds: true }), xalign: 0 });
+                time.add_css_class('restore-time');
+                inner.append(pointRow(time, null, restoreButton(snap, sentenceWhen(snap, now)), 'restore-subrow'));
+            }
+            const revealer = new Gtk.Revealer({
+                child: inner,
+                transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN,
+                reveal_child: openBursts.has(earliest.name),
             });
-            const btn = new Gtk.Button({ label: 'Restore' });
-            btn.connect('clicked', () => {
-                const d = new Gtk.AlertDialog({
-                    message: 'Restore this point?',
-                    detail: 'Your bars, theme, workspaces, and display layout return to '
-                        + `how they were ${snapshotLabel(snap)}. Your current setup is saved as `
-                        + 'a restore point first, so you can undo this.',
-                    buttons: ['Cancel', 'Restore'],
-                    cancel_button: 0,
-                    default_button: 1,
-                });
-                d.choose(ctx.getWindow ? ctx.getWindow() : null, null, (dlg, res) => {
-                    let pick = 0;
-                    try { pick = dlg.choose_finish(res); } catch (e) { return; }
-                    if (pick !== 1) return;
-                    const err = applySnapshot(snap);
-                    if (err) ctx.oops(err);
-                    else {
-                        ctx.oops('Restored. Bars and wallpaper update immediately. '
-                            + 'Display layout updates after you sign out and back in.');
-                    }
-                    refreshRestore();
-                });
+            const sync = () => {
+                const open = revealer.get_reveal_child();
+                const text = `${open ? 'Hide' : 'Show'} the ${burst.length} points`;
+                toggle.set_icon_name(open ? 'pan-up-symbolic' : 'pan-down-symbolic');
+                toggle.set_tooltip_text(text);
+                toggle.update_property([Gtk.AccessibleProperty.LABEL], [text]);
+                toggle.update_state([Gtk.AccessibleState.EXPANDED], [open ? 1 : 0]);
+            };
+            toggle.connect('clicked', () => {
+                const open = !revealer.get_reveal_child();
+                revealer.set_reveal_child(open);
+                if (open) openBursts.add(earliest.name);
+                else openBursts.delete(earliest.name);
+                sync();
             });
-            line.append(lbl);
-            line.append(btn);
-            restoreBox.append(line);
+            sync();
+            rg._card.append(revealer);
+            restoreRows.push(revealer);
         }
     };
     const savePointBtn = new Gtk.Button({ label: 'Save restore point' });
@@ -504,11 +458,8 @@ function build(ctx) {
         'Saved automatically after two minutes of uptime. After three '
         + 'crashes in a row, the session restores the newest one.',
         savePointBtn)]);
-    rg._card.append(restoreBox);
     box.append(rg);
     refreshRestore();
-
-    box.append(dim('Profiles are JSON files in ~/.config/theshell/profiles/ that can move between machines. Display layouts and input tuning stay local to this machine.'));
     return widget;
 }
 
@@ -520,8 +471,8 @@ export default {
     keywords: ['profile', 'preset', 'snapshot', 'backup', 'workspace configuration', 'save setup'],
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
-        { title: 'Apply a saved profile', keywords: ['restore', 'switch setup'] },
-        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'continuous', 'eleven', 'infinite loop', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Apply a saved profile', label: 'Saved profiles', keywords: ['restore', 'switch setup'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'continuous', 'eleven', 'infinite loop', 'deskbar', 'beos', 'haiku', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
         { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,

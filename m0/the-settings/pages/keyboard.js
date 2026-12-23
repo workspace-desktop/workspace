@@ -1,14 +1,11 @@
-// Keyboard — the current layout (read live from systemd-localed, the same
-// source the Core's TTY backend uses for XKB), plus the shell's REAL built-in
-// shortcuts (documented from the compositor's input handling, not invented)
-// and live key-repeat tuning (config.json `input.keyboard` -> the Core's seat).
-// Custom shortcuts arrive with the Shortcuts1 bus interface.
-
+// Keyboard layout, repeat settings and shell shortcuts.
+import { buildShortcuts } from './shortcuts.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import { readVoice } from '../lib/voice.js';
 
 import {
-    page, group, row, infoRow, dim, runCmd, plannedRow,
+    page, group, row, infoRow, dim, runCmd,
     inputConfig, setInputOption,
 } from '../lib/widgets.js';
 
@@ -40,21 +37,10 @@ function repeatRow(title, subtitle, value, { min, max, step }, onCancel, onSet) 
     return row(title, subtitle, scale);
 }
 
-const SHORTCUTS = [
-    ['Tap Super', 'Toggle overview'],
-    ['Double-tap Super', 'Open app grid'],
-    ['Super + Space', 'Open app launcher'],
-    ['Super + T', 'Tile workspace, BSP'],
-    ['Super + M', 'Mixed layout, floating and tiled zones'],
-    ['Super + G', 'Floating layout'],
-    ['Super + F', 'Toggle floating for focused window'],
-    ['Shift + Super + F', 'Always float this app'],
-    ['Print Screen', 'Open screenshot tool'],
-    ['Esc', 'Close overview'],
-];
-
 function build(ctx) {
-    const { widget, box } = page('Keyboard');
+    const { widget: main, box } = page('Keyboard');
+    const widget = new Gtk.Stack({ hexpand: true, vexpand: true });
+    widget.add_named(main, 'main');
 
     // Filled in when localectl answers; until then the rows say so.
     const layoutRow = infoRow('Layout', 'Loading…');
@@ -74,7 +60,27 @@ function build(ctx) {
         }
     })();
 
-    box.append(group('Shell shortcuts', SHORTCUTS.map(([k, d]) => infoRow(d, k))));
+    const voice = infoRow('Hold to talk', '');
+    voice.connect('map', () => {
+        const { valid, config } = readVoice();
+        voice._value.set_label(valid && config.enabled ? config.key : `${config.key}, off`);
+    });
+    const open = new Gtk.Button({ icon_name: 'go-next-symbolic', tooltip_text: 'Open custom shortcuts' });
+    open.add_css_class('flat');
+    open.update_property([Gtk.AccessibleProperty.LABEL], ['Custom shortcuts']);
+    let shortcuts;
+    open.connect('clicked', () => {
+        if (!shortcuts) {
+            shortcuts = buildShortcuts(ctx, () => widget.set_visible_child_name('main'));
+            widget.add_named(shortcuts.widget, 'shortcuts');
+        }
+        shortcuts.refresh();
+        widget.set_visible_child_name('shortcuts');
+    });
+    box.append(group('Shell shortcuts', [
+        voice,
+        row('Custom shortcuts', 'Change shell shortcuts or add your own', open),
+    ]));
 
     const cancels = [];
     ctx.onTeardown(() => { for (const fn of cancels) fn(); });
@@ -93,10 +99,6 @@ function build(ctx) {
             (c) => cancels.push(c), (v) => saveRepeat('repeatRate', v)),
     ]));
 
-    const add = new Gtk.Button({ label: 'Add shortcut…' });
-    box.append(group('Coming soon', [
-        plannedRow('Custom shortcuts', 'Bind commands and shell actions', add),
-    ]));
     box.append(dim('Per-session layout switching and input methods are not wired up yet.'));
     return widget;
 }
@@ -106,10 +108,10 @@ export default {
     title: 'Keyboard',
     icon: 'input-keyboard-symbolic',
     group: 'Hardware',
-    keywords: ['shortcut', 'keybinding', 'layout', 'xkb', 'repeat', 'super'],
+    keywords: ['shortcut', 'keybinding', 'layout', 'xkb', 'repeat', 'super', 'alt', 'tab', 'switcher', 'full screen', 'fullscreen'],
     sections: [
         { title: "Keyboard layout", keywords: ["language", "xkb", "input source"] },
-        { title: "Shell shortcuts", keywords: ["keybinding", "hotkey", "super"] },
+        { title: "Shell shortcuts", keywords: ["keybinding", "hotkey", "super", "alt", "tab", "switcher", "full screen", "fullscreen"] },
         { title: "Custom shortcuts", keywords: ["keybinding", "bind"] },
         { title: "Key repeat", keywords: ["repeat rate", "delay", "speed", "hold"] },
     ],
