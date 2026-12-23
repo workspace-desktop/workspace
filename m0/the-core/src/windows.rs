@@ -723,23 +723,23 @@ impl TheCore {
             tracing::info!(id, "restore refused: the session is locked");
             return None;
         }
-        let m = self.minimized.remove(i);
         // Whatever brings it back (the dock, the taskbar, Show desktop), it is no
         // longer one of the windows Show desktop hid.
         if self.show_desktop.as_mut().is_some_and(|b| b.forget(id)) {
             self.show_desktop = None;
         }
-        if !m.window.alive() {
-            return None;
-        }
+        let home = self.minimized[i].workspace_id;
         if self.overview_showing() {
             self.set_overview(false, true);
         }
-        if let Some(ws) = self.workspace_index_by_id(m.workspace_id) {
+        if let Some(ws) = self.workspace_index_by_id(home) {
             if ws != self.active_workspace {
                 self.activate_workspace(ws as u32);
             }
         }
+        // Not before the switch: a workspace of its own that looks empty goes, and
+        // the window would land on the one beside it.
+        let m = self.minimized.remove(self.minimized_index(id)?);
         // The screen it was on may have gone since. Then it lands on the layout
         // screen — mapped INSIDE that screen, clamped to fit — rather than at
         // coordinates nothing displays, where a layout minted for a dead

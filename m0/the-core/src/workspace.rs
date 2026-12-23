@@ -1817,13 +1817,17 @@ impl TheCore {
         }
     }
 
-    /// The workspace made for window `id`, while the window is on it.
+    /// The workspace made for window `id`, while the window is on it, minimised or not.
     fn home_index(&self, id: layout::WinId) -> Option<usize> {
         let is = |w: &Window| layout::window_state(w).is_some_and(|s| s.id == id);
         self.workspaces.iter().enumerate().position(|(i, ws)| {
             ws.fullscreen_home
                 && (ws.stashed.iter().any(|(w, _)| is(w))
-                    || i == self.active_workspace && self.space.elements().any(is))
+                    || i == self.active_workspace && self.space.elements().any(is)
+                    || self
+                        .minimized
+                        .iter()
+                        .any(|m| m.workspace_id == ws.stable_id && is(&m.window)))
         })
     }
 

@@ -470,6 +470,68 @@ fn the_bar_hears_of_a_workspace_that_comes_back() {
     assert_eq!(heard, Some(before as u32 + 1));
 }
 
+/// A minimised window comes back to the workspace of its own, not over the window
+/// on the one beside it.
+#[test]
+fn a_minimised_fullscreen_window_comes_back_to_its_own_workspace() {
+    let mut desk = Desk::new("chill");
+    let (first, window) = desk.open();
+    desk.state().activate_workspace(1);
+    let (_, other) = desk.open();
+    desk.state().activate_workspace(0);
+    desk.windows[first].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(first);
+    let row = |desk: &Desk| -> Vec<u64> {
+        let all = desk.data.state.workspaces.iter();
+        all.map(|w| w.stable_id).collect()
+    };
+    let before = row(&desk);
+    let id = crate::layout::window_state(&window).unwrap().id as u32;
+    assert!(desk.state().minimize_window(&window));
+    desk.state().activate_workspace(1);
+    assert!(desk.at(&other).is_some());
+    assert!(desk.state().restore_window_by_id(id));
+    assert_eq!(row(&desk), before);
+    assert_eq!(desk.state().active_workspace, 0);
+    assert!(desk.at(&window).is_some());
+    assert!(desk.at(&other).is_none());
+}
+
+/// The workspace a minimised window came from leaves the row like any other once
+/// its last window closes.
+#[test]
+fn the_origin_of_a_minimised_window_does_not_stay_empty_in_the_row() {
+    let mut desk = Desk::new("chill");
+    let (stays, _) = desk.open();
+    let (away, window) = desk.open();
+    let origin = desk.state().workspaces[0].stable_id;
+    desk.windows[away].2.set_fullscreen(None);
+    desk.pump();
+    desk.draw(away);
+    assert!(desk.state().minimize_window(&window));
+    desk.state().activate_workspace(2);
+    let (surface, xdg, top) = desk.windows[stays].clone();
+    top.destroy();
+    xdg.destroy();
+    surface.destroy();
+    desk.pump();
+    let in_row = |desk: &Desk| {
+        let mut all = desk.data.state.workspaces.iter();
+        all.position(|w| w.stable_id == origin)
+    };
+    assert_eq!(in_row(&desk), None);
+    let id = crate::layout::window_state(&window).unwrap().id as u32;
+    assert!(desk.state().restore_window_by_id(id));
+    assert_eq!(in_row(&desk), None);
+    desk.windows[away].2.unset_fullscreen();
+    desk.pump();
+    desk.draw(away);
+    assert_eq!(in_row(&desk), Some(0));
+    assert_eq!(desk.state().active_workspace, 0);
+    assert!(desk.at(&window).is_some());
+}
+
 /// A second window keeps the workspace in the row.
 #[test]
 fn a_workspace_with_another_window_stays_in_the_row() {
