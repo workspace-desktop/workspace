@@ -76,7 +76,8 @@ export function writeText(path, text, mode = 0o644) {
 
 export class World {
     constructor(onChange, onFlag) {
-        Object.assign(this, { onChange, onFlag, subs: [], watches: [], running: false, letterId: 0, fetching: false, again: false });
+        // note(key, value) hears of a setting before it changes. False keeps it as it is.
+        Object.assign(this, { onChange, onFlag, note: null, subs: [], watches: [], running: false, letterId: 0, fetching: false, again: false });
         this.iface = null;
         try {
             this.iface = new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' });
@@ -235,6 +236,7 @@ export class World {
     }
 
     async change(key, value) {
+        if (this.note?.(key, value) === false) return false;
         if (key === 'nightLight') return patchNightLight({ enabled: value });
         if (key === 'scheme') {
             const ok = this.iface?.set_string('color-scheme', value) ?? false;

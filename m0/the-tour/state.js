@@ -26,6 +26,12 @@ export function parseState(text) {
     };
 }
 
+/**
+ * Whether what a lesson did to a setting is still there to undo. `v` is its note and
+ * `now` its value. After a crash (not `live`) any other value is somebody's newer choice.
+ */
+export const owed = (v, now, live) => now !== v.was && (live || now === v.now || ('next' in v && now === v.next));
+
 /** The viewed rooms this build has. Others stay in the file for the build that knows them. */
 export const viewed = (state) => new Set(state.done.filter((id) => ROOMS.includes(id)));
 

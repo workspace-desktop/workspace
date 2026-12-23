@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { barItems, keyLabel, markViewed, nextRoom, overviewCorner, parseState, viewed } from './state.js';
+import { barItems, keyLabel, markViewed, nextRoom, overviewCorner, owed, parseState, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -76,6 +76,7 @@ class Tour {
         // Above the theme: the house looks the same in every theme.
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), this.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10);
         this.world = new World((s) => this.changed(s), (f) => this.flag(f));
+        this.world.note = (k, v) => this.intend(k, v);
         this.samples = new Samples(app, this.ui, () => this.card?.grab());
         this.samples.onClosed = (name) => this.reopen(name);
         this.music = new Music({ muted: this.state.muted, onFail: () => this.page?.silent?.() });
@@ -147,9 +148,10 @@ class Tour {
         this.state = { ...this.state, ...patch };
         try {
             GLib.mkdir_with_parents(GLib.path_get_dirname(STATE), 0o700);
-            writeText(STATE, `${JSON.stringify(this.state, null, 2)}\n`, 0o600);
+            return writeText(STATE, `${JSON.stringify(this.state, null, 2)}\n`, 0o600);
         } catch (e) {
             printerr(`tour: could not save ${STATE}: ${e.message}`);
+            return false;
         }
     }
 
@@ -668,6 +670,7 @@ class Tour {
                 const now = this.world.value(k);
                 if (undo[k] && undo[k].now !== now) {
                     undo[k].now = now;
+                    if (undo[k].next === now) delete undo[k].next;
                     moved = true;
                 }
             }
@@ -799,24 +802,30 @@ class Tour {
         if (!room) return;
         this.room = null;
         const s = world.state;
-        try {
-            for (const p of room.opened) p.send_signal(15);
-            if (s.overview) await world.overview(0);
-            if (room.place) {
-                const { ws, mode } = room.place;
-                if (mode && s.layouts[ws] !== mode && world.state.windows.some((w) => w.sample && w.workspace === ws)) await world.setLayout(ws, mode);
-            }
-            this.samples.close();
-            if (room.home) {
+        // Each on its own: when the Core does not answer one, the others still happen.
+        const steps = [
+            () => room.opened.forEach((p) => p.send_signal(15)),
+            () => s.overview && world.overview(0),
+            () => {
+                const { ws, mode } = room.place ?? {};
+                return mode && s.layouts[ws] !== mode && world.state.windows.some((w) => w.sample && w.workspace === ws) && world.setLayout(ws, mode);
+            },
+            () => this.samples.close(),
+            async () => {
+                if (!room.home) return;
                 await this.until((st) => !st.windows.some((w) => w.sample), 1500);
                 // Workspaces can move up when an empty one goes, so follow a window.
                 const w = world.state.windows.find((x) => room.home.ids.includes(x.id));
                 await world.activate(w ? w.workspace : Math.min(room.home.active, world.state.count - 1));
+            },
+            () => (room.keep ? this.save({ undo: null }) : room.def.changes.length && this.putBack(true)),
+        ];
+        for (const step of steps) {
+            try {
+                await step();
+            } catch (e) {
+                logError(e, 'tour: leaving a room');
             }
-            if (room.keep) this.save({ undo: null });
-            else if (room.def.changes.length) await this.putBack(true);
-        } catch (e) {
-            logError(e, 'tour: leaving a room');
         }
         world.stop();
         this.card?.close();
@@ -841,18 +850,32 @@ class Tour {
         this.save({ undo });
     }
 
+    /**
+     * Note what a lesson is about to change, before it does. A crash right after the
+     * change finds it. No note, no change.
+     */
+    intend(key, value) {
+        const { undo } = this.state;
+        if (!undo?.[key] || this.undoing) return true;
+        undo[key].next = value;
+        return this.save({ undo });
+    }
+
     /** Undo what a lesson changed. `live` is false after a crash, when a value may be somebody's newer choice. */
     async putBack(live = false) {
         // A change that is still on its way would win from the old value.
         await this.changing?.catch(() => null);
         const left = {};
+        const back = (k, was) => this.world.change(k, was).catch((e) => { logError(e, `tour: putting ${k} back`); return false; });
+        this.undoing = true;
         for (const [k, v] of Object.entries(this.state.undo ?? {})) {
             if (!['accent', 'scheme', 'theme', 'nightLight'].includes(k)) continue;
             const now = this.world.value(k);
-            if (now === v.was || (!live && now !== v.now)) continue;
+            if (!owed(v, now, live)) continue;
             // Another program can be writing the config at this moment.
-            if (await this.world.change(k, v.was) === false && await this.world.change(k, v.was) === false) left[k] = { ...v, now };
+            if (await back(k, v.was) === false && await back(k, v.was) === false) left[k] = { was: v.was, now };
         }
+        this.undoing = false;
         this.save({ undo: Object.keys(left).length ? left : null });
     }
 

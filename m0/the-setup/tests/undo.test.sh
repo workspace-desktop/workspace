@@ -7,7 +7,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT
 export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" XDG_DATA_HOME="$T/data"
 export GSETTINGS_BACKEND=keyfile
 unset THESHELL_THEME THESHELL_CONFIG THESHELL_ROOT
@@ -41,6 +41,23 @@ start
 [ "$(gsettings get "${STYLE[@]}")" = "'default'" ] || fail "the style was not put back"
 [ ! -e "$UNDO" ] || fail "the note stayed"
 
+# The folder cannot be written: the note stays, also when the wizard would open, and
+# the next start puts everything back.
+for marker in yes no; do
+    [ "$marker" = yes ] || rm -f "$XDG_STATE_HOME/workspace/first-run-done"
+    preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
+    chmod 555 "$(dirname "$CFG")"
+    start --accent '#9141ac'
+    [ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "the test could write the config after all"
+    [ -e "$UNDO" ] || fail "the note is gone, and the preview is still there"
+    chmod 755 "$(dirname "$CFG")"
+    : > "$XDG_STATE_HOME/workspace/first-run-done"
+    start
+    [ "$(cat "$CFG")" = '{"mine": "before"}' ] || fail "the second try did not put the config back"
+    [ ! -e "$THEME" ] || fail "the theme stayed after the second try"
+    [ ! -e "$UNDO" ] || fail "the note stayed after the second try"
+done
+
 # Somebody changed the config after the preview: that is newer.
 preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
 printf '%s' '{"mine": "newer"}' > "$CFG"
@@ -58,7 +75,7 @@ start
 # A wizard that is open now keeps its note.
 preview
 bash -c 'exec -a "gjs setup.js" sleep 60' & open=$!
-trap 'kill "$open" 2>/dev/null || true; rm -rf "$T"' EXIT
+trap 'kill "$open" 2>/dev/null || true; chmod -R u+w "$T"; rm -rf "$T"' EXIT
 for _ in $(seq 1 50); do grep -q 'setup.js' "/proc/$open/cmdline" && break; sleep 0.1; done
 note "$open" '{"mine": "before"}' '{"mine": "preview"}'
 start

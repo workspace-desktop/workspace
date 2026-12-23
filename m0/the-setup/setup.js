@@ -241,15 +241,18 @@ function dropUndo() {
     if (!DRY_RUN) GLib.unlink(UNDO);
 }
 
-/** Put back what a wizard that ended in the middle of a preview left behind. */
+/**
+ * Put back what a wizard that ended in the middle of a preview left behind. False when
+ * that failed. The note stays then, and a new wizard would write over it.
+ */
 async function undoLeftover() {
     const undo = readJson(UNDO);
-    if (!undo?.config || !undo.theme) return;
+    if (!undo?.config || !undo.theme) return true;
     // Another wizard that is open now still needs it.
     const [, line] = (() => {
         try { return GLib.file_get_contents(`/proc/${Number(undo.pid)}/cmdline`); } catch (e) { return [false, null]; }
     })();
-    if (line && new TextDecoder().decode(line).includes('setup.js')) return;
+    if (line && new TextDecoder().decode(line).includes('setup.js')) return true;
     // What the wizard last wrote there, or null when the file is as it was before.
     const mine = (list, path, before) => {
         const now = readBytes(path);
@@ -267,11 +270,12 @@ async function undoLeftover() {
         styleWritten = undo.style.ours ?? null;
     }
     printerr('the-setup: the last run ended before it was finished; putting the settings back');
-    restore();
-    await restoreStyle();
+    const files = restore();
+    if (!await restoreStyle() || !files) return false;
     dropUndo();
     baselineBytes = lastWritten = themeBefore = themeWritten = styleBefore = styleWritten = null;
     baselineExisted = false;
+    return true;
 }
 
 function takeTheme() {
@@ -372,8 +376,9 @@ function applyTheme() {
 function writeTheme(want) {
     const now = readBytes(themePath);
     if (!sameBytes(now, want)) {
-        if (want === null) GLib.unlink(themePath);
-        else if (!writeAtomic(themePath, want, now)) return false;
+        if (want === null) {
+            if (GLib.unlink(themePath) !== 0) return false;
+        } else if (!writeAtomic(themePath, want, now)) return false;
     }
     themeWritten = want;
     return true;
@@ -556,14 +561,16 @@ async function setStyle(style) {
     return keepUndo() && writeStyle(styleWritten);
 }
 
-/** Put the style back, unless something else changed it after the wizard did. */
+/** Put the style back, unless something else changed it after the wizard did. False when that failed. */
 async function restoreStyle() {
-    if (styleWritten === null || (!styleSwitches && iface.get_string(STYLE_KEY) !== styleWritten)) return;
+    if (styleWritten === null || (!styleSwitches && iface.get_string(STYLE_KEY) !== styleWritten)) return true;
     styleWritten = null;
-    if (await writeStyle(styleBefore.value) && !styleBefore.own) {
+    if (!await writeStyle(styleBefore.value)) return false;
+    if (!styleBefore.own) {
         iface.reset(STYLE_KEY);
         Gio.Settings.sync();
     }
+    return true;
 }
 
 /**
@@ -605,20 +612,22 @@ function cancelPreview() {
  * Only ever undoes OUR OWN edit. If config.json no longer holds exactly the bytes we
  * last wrote, something else has changed it since and that newer state wins; reverting
  * it would destroy work this wizard has no claim on.
+ *
+ * False when something of ours is still there because it could not be put back.
  */
 function restore() {
     // Cancelled FIRST and unconditionally. A preview queued inside the debounce window
     // has not written yet, so `lastWritten` is still null and the early return below
     // would leave the timer armed to write the very choices being discarded.
     cancelPreview();
-    if (DRY_RUN) return;
+    if (DRY_RUN) return true;
     if (lastWritten !== null && !sameBytes(readBytes(configPath), lastWritten)) {
         printerr('the-setup: config.json changed since the preview; leaving it as it is');
-        return;
+        return true;
     }
     // After that check: the layout and its theme go back together or not at all.
-    if (themeWritten !== null && sameBytes(readBytes(themePath), themeWritten)) writeTheme(themeBefore);
-    if (lastWritten === null) return;   // nothing of ours is on disk
+    if (themeWritten !== null && sameBytes(readBytes(themePath), themeWritten) && !writeTheme(themeBefore)) return false;
+    if (lastWritten === null) return true;   // nothing of ours is on disk
     if (!baselineExisted) {
         // There was no config before the wizard ran, so "before" means no file. Keyed
         // on EXISTENCE, not on having bytes: an unreadable file has no bytes either,
@@ -628,15 +637,13 @@ function restore() {
         // a POSIX filesystem, so this narrows the window in which somebody else's new
         // config could be removed instead of ours; it does not close it. See the note
         // on writeAtomic: every writer of this file shares that limitation.
-        if (!sameBytes(readBytes(configPath), lastWritten)) return;
-        try {
-            Gio.File.new_for_path(configPath).delete(null);
-        } catch (e) { /* already gone */ }
-        return;
+        if (!sameBytes(readBytes(configPath), lastWritten)) return true;
+        return GLib.unlink(configPath) === 0;
     }
-    if (baselineBytes === null) return;   // nothing to put back; leave it alone
-    // Byte for byte, which also puts back a config that never parsed.
-    writeAtomic(configPath, baselineBytes, lastWritten);
+    if (baselineBytes === null) return true;   // nothing to put back; leave it alone
+    // Byte for byte, which also puts back a config that never parsed. When it fails
+    // because somebody else wrote it just now, nothing of ours is left either.
+    return writeAtomic(configPath, baselineBytes, lastWritten) || !sameBytes(readBytes(configPath), lastWritten);
 }
 
 function markDone() {
@@ -1205,9 +1212,9 @@ const tourOn = () => labOn(baseline, 'tour');
 
 // --- shell ------------------------------------------------------------------------
 
-if (!DRY_RUN) await undoLeftover();
-
-if (NON_INTERACTIVE) {
+if (!DRY_RUN && !await undoLeftover()) {
+    printerr('the-setup: not everything could be put back; the next login tries again');
+} else if (NON_INTERACTIVE) {
     const arg = (name, dflt) => {
         const i = argv.indexOf(name);
         return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : dflt;
@@ -1328,8 +1335,9 @@ if (NON_INTERACTIVE) {
                 dropUndo();
                 arrangeWorkspaces();
             } else {
-                restore();
-                restoreStyle().then(dropUndo).catch(logError);
+                // The note stays when something could not go back. The next login tries again.
+                const files = restore();
+                restoreStyle().then((style) => { if (files && style) dropUndo(); }).catch(logError);
             }
             // Skipping still writes the marker: a user who dismissed the wizard has
             // answered the only question that matters, and being asked again at every
