@@ -145,7 +145,9 @@ def move(name, source, new_name, target):
 
 def put_back(slot, files, info):
     """Move an entry and its record back to the Trash, under a new name if the old one is taken."""
-    names = sorted(os.listdir(slot), key=len)
+    # On overlayfs a folder that is already open does not list what came in later.
+    with directory(".", slot) as fresh:
+        names = sorted(os.listdir(fresh), key=len)
     if not names:
         return
     # The entry comes in first and goes out last, so what is alone here is the entry.
