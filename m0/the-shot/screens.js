@@ -1,8 +1,8 @@
 // The screen logic of the screenshot tool and the screencast picker, kept free of
 // GTK so the tests can import it without starting either app: which screens can be
 // captured and the number each one goes by, which overlay goes on which monitor,
-// and how a region dragged on one screen maps to the Core's global layout and to
-// the pixels of that screen's frozen frame.
+// how a region dragged over one or more screens maps to the Core's global layout and
+// to the pixels of their frozen frames, and how those become one picture.
 
 import { screenNumber } from '../the-theme/screen-numbers.js';
 
@@ -128,18 +128,94 @@ export function droppedNotice(closedBy) {
 
 /**
  * The rectangle of a drag that started at (sx, sy) and moved by (dx, dy), in the
- * coordinates of the screen it started on, clamped to that screen's `width` and
- * `height`. While a button is held the pointer stays with the surface it was pressed
- * on, so a drag that runs onto the next screen reports points outside this one.
- * Selecting across two screens is not supported, so the region stops at the edge.
+ * coordinates of the screen it started on, kept inside `box` (desktopBox, or only
+ * that screen). While a button is held the pointer stays with the surface it was
+ * pressed on, so a drag that runs onto the next screen reports points outside this
+ * one: negative, or past its size.
  */
-export function dragRect(sx, sy, dx, dy, width, height) {
-    const clamp = (v, max) => Math.min(Math.max(0, v), Math.max(0, max));
-    const x0 = Math.round(clamp(Math.min(sx, sx + dx), width));
-    const x1 = Math.round(clamp(Math.max(sx, sx + dx), width));
-    const y0 = Math.round(clamp(Math.min(sy, sy + dy), height));
-    const y1 = Math.round(clamp(Math.max(sy, sy + dy), height));
+export function dragRect(sx, sy, dx, dy, box) {
+    const x0 = Math.round(clampTo(Math.min(sx, sx + dx), box.x, box.w));
+    const x1 = Math.round(clampTo(Math.max(sx, sx + dx), box.x, box.w));
+    const y0 = Math.round(clampTo(Math.min(sy, sy + dy), box.y, box.h));
+    const y1 = Math.round(clampTo(Math.max(sy, sy + dy), box.y, box.h));
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** `v` kept between `start` and `start + length`. */
+export function clampTo(v, start, length) {
+    return Math.min(Math.max(start, v), start + Math.max(0, length));
+}
+
+/**
+ * The rectangle around every screen, in the coordinates of the one at `origin`.
+ * `screens` are `{ origin: { x, y }, size: { w, h } }` in logical pixels.
+ */
+export function desktopBox(origin, screens) {
+    const x0 = Math.min(...screens.map((s) => s.origin.x));
+    const y0 = Math.min(...screens.map((s) => s.origin.y));
+    const x1 = Math.max(...screens.map((s) => s.origin.x + s.size.w));
+    const y1 = Math.max(...screens.map((s) => s.origin.y + s.size.h));
+    return { x: x0 - origin.x, y: y0 - origin.y, w: x1 - x0, h: y1 - y0 };
+}
+
+/** `r`, given in the coordinates of the screen at `from`, in those of the one at `to`. */
+export function shiftRegion(r, from, to) {
+    return { x: r.x + from.x - to.x, y: r.y + from.y - to.y, w: r.w, h: r.h };
+}
+
+/**
+ * What of `r` (in the coordinates of the screen at `origin`) is on which screen, the
+ * largest part first: `{ on, x, y, w, h, at }`, `on` being the entry of `screens`,
+ * x and y in that screen's own coordinates and `at` the part's place inside `r`.
+ */
+export function regionParts(r, origin, screens) {
+    const parts = [];
+    for (const on of screens) {
+        const l = shiftRegion(r, origin, on.origin);
+        const x = Math.max(0, l.x);
+        const y = Math.max(0, l.y);
+        const w = Math.min(on.size.w, l.x + l.w) - x;
+        const h = Math.min(on.size.h, l.y + l.h) - y;
+        if (w > 0 && h > 0) parts.push({ on, x, y, w, h, at: { x: x - l.x, y: y - l.y } });
+    }
+    return parts.sort((a, b) => b.w * b.h - a.w * a.h);
+}
+
+/**
+ * How the frozen frames of several screens become one picture of `r`. `parts` as
+ * regionParts gives them, each with `img`, its frame's size `{ w, h }` in pixels.
+ * The picture has the pixels of the sharpest screen, so nothing is scaled down;
+ * frames with that scale are copied, the others enlarged. Returns
+ * `{ w, h, gaps, pieces }`: `gaps` is whether some of `r` is on no screen, and each
+ * piece copies `src` of its part's frame to `dst`, both `{ x, y, w, h }`.
+ */
+export function stitchPlan(r, parts) {
+    const scaleOf = (p) => p.img.w / Math.max(1, p.on.size.w);
+    const scale = Math.max(...parts.map(scaleOf));
+    const W = Math.max(1, Math.round(r.w * scale));
+    const H = Math.max(1, Math.round(r.h * scale));
+    const pieces = parts.map((p) => {
+        // Both edges are rounded from the same grid, so neighbours meet without a gap.
+        const x = Math.min(Math.round(p.at.x * scale), W - 1);
+        const y = Math.min(Math.round(p.at.y * scale), H - 1);
+        const dst = {
+            x,
+            y,
+            w: Math.max(1, Math.min(W, Math.round((p.at.x + p.w) * scale)) - x),
+            h: Math.max(1, Math.min(H, Math.round((p.at.y + p.h) * scale)) - y),
+        };
+        const src = regionToPixels(p, p.on.size, p.img);
+        // The same scale up to rounding: take exactly the pixels, never a blur.
+        if (Math.abs(src.w - dst.w) <= 1 && Math.abs(src.h - dst.h) <= 1) {
+            src.w = dst.w = Math.min(dst.w, p.img.w);
+            src.h = dst.h = Math.min(dst.h, p.img.h);
+            src.x = Math.min(src.x, p.img.w - src.w);
+            src.y = Math.min(src.y, p.img.h - src.h);
+        }
+        return { part: p, src, dst };
+    });
+    const covered = parts.reduce((sum, p) => sum + p.w * p.h, 0);
+    return { w: W, h: H, gaps: covered < r.w * r.h, pieces };
 }
 
 /**

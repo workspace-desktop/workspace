@@ -18,6 +18,13 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Polkit from 'gi://Polkit';
 import PolkitAgent from 'gi://PolkitAgent';
+import { exportInhibitors } from './inhibit.js';
+
+import { resolveConfigPath, watchConfig, watchPaths } from '../the-theme/config-path.js';
+import {
+    GNOME_NAMESPACES, appStyleSwitches, appearanceNamespace, cursorSettings, gnomeWrites, namespaceWanted, shellAppearance, syncNeeded,
+    unsetValue,
+} from './appearance.js';
 
 const BUS_NAME = 'org.freedesktop.impl.portal.desktop.theshell';
 const OBJECT_PATH = '/org/freedesktop/portal/desktop';
@@ -48,10 +55,8 @@ function initControl() {
     }
 }
 
-// One control transaction at a time: the Core's per-connection serve thread reads one line,
-// replies, then reads the next, and `CONFIRM` BLOCKS it until the user decides. Serializing
-// here (a promise chain) keeps request/reply lines paired and never interleaves two reads on
-// the same stream.
+// Only requests that expect a reply share the queue. Core keeps reading
+// IDLE and CANCEL_AUTH while a prompt is open.
 let controlChain = Promise.resolve();
 function readLine() {
     return new Promise((resolve, reject) => {
@@ -66,12 +71,19 @@ function readLine() {
         });
     });
 }
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function writeControl(line) {
+    controlOut.write_all(utf8Encoder.encode(`${line}\n`), null);
+}
+
 function controlRequest(line, beforeSend = null) {
     const run = async () => {
         // A queued authentication may have been cancelled while an earlier portal
         // transaction was still using the connection. Skip it before it reaches Core.
         if (beforeSend && beforeSend() === false) return 'OK cancel';
-        controlOut.write_all(new TextEncoder().encode(`${line}\n`), null);
+        writeControl(line);
         return readLine(); // "OK <...>" | "ERR <reason>"
     };
     const result = controlChain.then(run, run);
@@ -79,14 +91,21 @@ function controlRequest(line, beforeSend = null) {
     return result;
 }
 
-const b64 = (s) => GLib.base64_encode(new TextEncoder().encode(s));
+const b64 = (s) => GLib.base64_encode(utf8Encoder.encode(s));
 
 // Keep title+body comfortably under Core's 4096-byte request-line cap after base64.
 function capUtf8(value, maxBytes) {
-    const chars = Array.from(String(value || '')).slice(0, maxBytes);
-    const encoder = new TextEncoder();
-    while (chars.length && encoder.encode(chars.join('')).length > maxBytes) chars.pop();
-    return chars.join('');
+    const str = String(value || '');
+    let bytes = 0;
+    let end = 0;
+    for (const ch of str) {
+        const cp = ch.codePointAt(0);
+        const len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (bytes + len > maxBytes) return str.slice(0, end);
+        bytes += len;
+        end += ch.length;
+    }
+    return str;
 }
 
 // ---- the Screenshot impl interface -----------------------------------------------------
@@ -138,67 +157,263 @@ const SettingsIface = `
   </interface>
 </node>`;
 
-// org.freedesktop.appearance/color-scheme: 0 = no preference, 1 = prefer dark, 2 = prefer
-// light. LIVE from the same gsettings key the quick-settings Dark Style toggle
-// writes (org.gnome.desktop.interface color-scheme) — a hardcoded value meant
-// the toggle never reached portal-reading apps in a real session (user report).
-// Falls back to prefer-dark when the schema is absent (minimal installs).
+// What the Settings backend serves (appearance.js has the rules):
+//   org.freedesktop.appearance: color-scheme, accent-color, contrast and
+//     reduced-motion. libadwaita reads all four. Qt 6 (with the
+//     xdgdesktopportal platform theme the session sets), Chromium, Electron and
+//     Firefox read color-scheme.
+//   Selected GNOME settings: passed through for
+//     apps that read GNOME's keys through the portal, which GTK does in a Flatpak
+//     sandbox (appearance and recent file history).
+// Dark or light lives in GNOME settings, where the Settings app and the quick
+// settings toggle write it. The accent lives in config.json (`shell.accent`), and
+// while `shell.applyAppearanceToApps` is on (the default) it is served as the
+// exact color and mirrored into GNOME's accent-color key. Each change goes out as
+// SettingChanged, only for the keys whose value really changed.
 const APPEARANCE = 'org.freedesktop.appearance';
-let _ifaceSettings = null;
-function ifaceSettings() {
-    if (_ifaceSettings === null) {
+const IFACE_SCHEMA = 'org.gnome.desktop.interface';
+
+// schema id -> { settings, keys }, for the GNOME schemas this system has.
+let gnomeSchemas = null;
+function loadGnomeSchemas() {
+    if (gnomeSchemas) return gnomeSchemas;
+    gnomeSchemas = new Map();
+    let src = null;
+    try {
+        src = Gio.SettingsSchemaSource.get_default();
+    } catch (e) {
+        src = null;
+    }
+    for (const [id, wanted] of Object.entries(GNOME_NAMESPACES)) {
         try {
-            const src = Gio.SettingsSchemaSource.get_default();
-            _ifaceSettings = src && src.lookup('org.gnome.desktop.interface', true)
-                ? new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' })
-                : false;
+            const schema = src && src.lookup(id, true);
+            if (!schema) continue;
+            const all = schema.list_keys();
+            const keys = wanted ? wanted.filter((k) => all.includes(k)) : all;
+            gnomeSchemas.set(id, { settings: new Gio.Settings({ schema_id: id }), keys });
         } catch (e) {
-            _ifaceSettings = false;
+            logError(e, `the-portal: GNOME settings ${id} unavailable`);
         }
     }
-    return _ifaceSettings || null;
+    return gnomeSchemas;
 }
-function colorScheme() {
-    const st = ifaceSettings();
-    if (!st) return 1; // schema missing → the shell's dark default
-    switch (st.get_string('color-scheme')) {
-        case 'prefer-light': return 2;
-        case 'default': return 0;
-        default: return 1; // prefer-dark
+function gnomeValue(id, key, read) {
+    const s = loadGnomeSchemas().get(id);
+    if (!s || !s.keys.includes(key)) return undefined;
+    try {
+        return read(s.settings, key);
+    } catch (e) {
+        return undefined;
     }
 }
-function appearanceDict() {
-    return { [APPEARANCE]: { 'color-scheme': new GLib.Variant('u', colorScheme()) } };
+const gnomeString = (id, key) => gnomeValue(id, key, (st, k) => st.get_string(k));
+const gnomeBool = (id, key) => gnomeValue(id, key, (st, k) => st.get_boolean(k));
+
+// The shell's appearance from config.json. A file that does not parse (an editor
+// mid-save) keeps the last one that did, so apps never flash to the defaults.
+let shellLook = shellAppearance(null);
+let appStyles = appStyleSwitches(null);
+let configParsedOnce = false;
+function readShellLook() {
+    const path = resolveConfigPath();
+    if (!path) {
+        shellLook = shellAppearance(null);
+        appStyles = appStyleSwitches(null);
+        return;
+    }
+    let cfg;
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        cfg = ok ? JSON.parse(utf8Decoder.decode(bytes)) : undefined;
+    } catch (e) {
+        cfg = undefined;
+    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+        if (!configParsedOnce) shellLook = shellAppearance(null);
+        return;
+    }
+    configParsedOnce = true;
+    shellLook = shellAppearance(cfg);
+    appStyles = appStyleSwitches(cfg);
 }
-// Wired to the exported object once it exists (see export site): broadcasts
-// SettingChanged so live apps re-theme the moment the toggle flips.
-function watchColorScheme(obj) {
-    const st = ifaceSettings();
-    if (!st) return;
-    st.connect('changed::color-scheme', () => {
+
+// Mirror the shell's settings into GNOME's keys. Runs once at start and then
+// only when the shell's accent or the switch changes (syncNeeded), never on a
+// GNOME settings change. So it cannot loop, an unrelated config.json save does
+// not undo a hand-set GNOME accent, and only a key whose value differs is written.
+let lastSyncedLook = null;
+function syncGnomeSettings() {
+    if (!syncNeeded(lastSyncedLook, shellLook)) return;
+    lastSyncedLook = shellLook;
+    const iface = loadGnomeSchemas().get(IFACE_SCHEMA);
+    if (!iface) return;
+    const current = {};
+    for (const k of iface.keys) {
+        if (k === 'accent-color') current[k] = gnomeString(IFACE_SCHEMA, k);
+    }
+    for (const [key, value] of gnomeWrites(shellLook, current, iface.keys)) {
         try {
-            obj.emit_signal('SettingChanged', new GLib.Variant('(ssv)', [
-                APPEARANCE, 'color-scheme', new GLib.Variant('u', colorScheme()),
-            ]));
+            if (!iface.settings.is_writable(key)) continue; // locked by the administrator
+            if (iface.settings.set_string(key, value)) log(`the-portal: set ${IFACE_SCHEMA} ${key} to ${value}`);
         } catch (e) {
-            logError(e, 'portal: SettingChanged emit failed');
+            logError(e, `the-portal: could not write ${IFACE_SCHEMA} ${key}`);
         }
+    }
+}
+
+// The optional styles for other GTK and Qt apps. The module loads only once a
+// switch is on or an earlier run left files to take away, so a session without
+// them pays for one file check. theme.css is watched only while one is on.
+const THEME_CSS = GLib.getenv('THESHELL_THEME')
+    || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'theme.css']);
+const APP_STYLES_RECORD = GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'app-styles.json']);
+const STYLE_KEYS = ['color-scheme', 'high-contrast', 'font-name', 'monospace-font-name', 'icon-theme'];
+let appStylesIo = null;
+let appStylesLast = '';
+let themeWatch = null;
+async function syncStyles() {
+    const on = appStyles.gtk || appStyles.qt;
+    if (!on && !GLib.file_test(APP_STYLES_RECORD, GLib.FileTest.EXISTS)) return;
+    appStylesIo ??= await import('../the-theme/app-styles-io.js');
+    if (on && !themeWatch) themeWatch = watchPaths(() => [THEME_CSS], runStyles);
+    else if (!on) {
+        themeWatch?.cancel();
+        themeWatch = null;
+    }
+    let themeCss = '';
+    try {
+        themeCss = utf8Decoder.decode(GLib.file_get_contents(THEME_CSS)[1]);
+    } catch (e) { /* no theme file: the stock look */ }
+    const iface = loadGnomeSchemas().get(IFACE_SCHEMA);
+    const want = {
+        // GTK has a high contrast look of its own, and ours would hide it.
+        gtk: appStyles.gtk && !gnomeBool('org.gnome.desktop.a11y.interface', 'high-contrast'),
+        qt: appStyles.qt,
+        themeCss, accent: shellLook.accent,
+        dark: gnomeString(IFACE_SCHEMA, 'color-scheme') === 'prefer-dark',
+        // Not used by name: a change here only has to write the Qt file again.
+        fonts: appStyles.qt && ['font-name', 'monospace-font-name', 'icon-theme'].map((k) => gnomeString(IFACE_SCHEMA, k)),
+    };
+    const key = JSON.stringify(want);
+    if (key === appStylesLast) return; // config.json is saved for many other reasons
+    appStylesLast = key;
+    appStylesIo.syncAppStyles({ ...want, settings: iface?.settings ?? null });
+    // What sandboxed apps hear about the theme needs this module (computeServed).
+    refreshServed(settingsObj);
+}
+const runStyles = () => syncStyles().catch((e) => logError(e, 'the-portal: app styles failed'));
+
+// namespace -> key -> GLib.Variant, as last served.
+let served = new Map();
+function computeServed() {
+    const out = new Map();
+    const look = appearanceNamespace(shellLook, {
+        colorScheme: gnomeString(IFACE_SCHEMA, 'color-scheme'),
+        accentColor: gnomeString(IFACE_SCHEMA, 'accent-color'),
+        enableAnimations: gnomeBool(IFACE_SCHEMA, 'enable-animations'),
+        highContrast: gnomeBool('org.gnome.desktop.a11y.interface', 'high-contrast'),
     });
+    const app = new Map();
+    for (const [key, [sig, value]] of Object.entries(look)) app.set(key, new GLib.Variant(sig, value));
+    out.set(APPEARANCE, app);
+    for (const [id, { settings, keys }] of loadGnomeSchemas()) {
+        const ns = new Map();
+        for (const k of keys) {
+            try {
+                ns.set(k, settings.get_value(k));
+            } catch (e) { /* a key the schema lists but cannot read: leave it out */ }
+        }
+        out.set(id, ns);
+    }
+    const cursor = cursorSettings(GLib.getenv('XCURSOR_THEME'), GLib.getenv('XCURSOR_SIZE'));
+    const iface = out.get(IFACE_SCHEMA) ?? new Map();
+    for (const [key, [sig, value]] of Object.entries(cursor))
+        iface.set(key, new GLib.Variant(sig, value));
+    // A sandboxed app cannot see the theme files in the home folder. It keeps
+    // hearing about the theme it had before.
+    if (appStylesIo && iface.has('gtk-theme')) {
+        const name = iface.get('gtk-theme').unpack();
+        const before = appStylesIo.sandboxGtkTheme(name);
+        if (before !== null) iface.set('gtk-theme', new GLib.Variant('s', before));
+        else iface.delete('gtk-theme');
+    }
+    if (iface.size) out.set(IFACE_SCHEMA, iface);
+    return out;
 }
+
+function emitChanged(obj, ns, key, value) {
+    try {
+        obj.emit_signal('SettingChanged', new GLib.Variant('(ssv)', [ns, key, value]));
+    } catch (e) {
+        logError(e, 'the-portal: SettingChanged emit failed');
+    }
+}
+
+// Recompute and tell the apps about each key whose value changed.
+function refreshServed(obj) {
+    const next = computeServed();
+    if (obj) {
+        for (const [ns, keys] of next) {
+            const before = served.get(ns);
+            for (const [key, value] of keys) {
+                const old = before?.get(key);
+                if (old && old.print(true) === value.print(true)) continue;
+                if (!old && !before) continue; // a namespace that just appeared: nothing to compare
+                emitChanged(obj, ns, key, value);
+            }
+            // A key that went away (the accent, when the switch goes off and GNOME
+            // has none): tell running apps, or they keep the old value.
+            for (const key of before?.keys() ?? []) {
+                if (keys.has(key)) continue;
+                const unset = unsetValue(ns, key);
+                if (unset) emitChanged(obj, ns, key, new GLib.Variant(unset[0], unset[1]));
+            }
+        }
+    }
+    served = next;
+}
+
+// Follow config.json and the GNOME schemas, from when the portal name is ours.
+// A copy that could not own the name (a second Core on the same bus) never gets
+// here, so it never writes GNOME settings.
+let appearanceWatches = [];
+function startAppearance(obj) {
+    syncGnomeSettings();
+    refreshServed(obj);
+    runStyles();
+    for (const { settings } of loadGnomeSchemas().values()) {
+        appearanceWatches.push(settings.connect('changed', (_s, key) => {
+            if (STYLE_KEYS.includes(key)) runStyles();
+            refreshServed(obj);
+        }));
+    }
+    appearanceWatches.push(watchConfig(() => {
+        try {
+            readShellLook();
+            syncGnomeSettings();
+            runStyles();
+            refreshServed(obj);
+        } catch (e) {
+            logError(e, 'the-portal: appearance update failed');
+        }
+    }));
+}
+
 const settingsImpl = {
     ReadAllAsync(params, invocation) {
-        // Only return the appearance namespace if it was actually requested (empty list =
-        // everything). xdg matches by prefix, so a requested `org.freedesktop` matches too.
         const [namespaces] = params;
-        const wants = !namespaces || namespaces.length === 0
-            || namespaces.some((n) => n === '' || APPEARANCE === n || APPEARANCE.startsWith(`${n}.`));
-        const dict = wants ? appearanceDict() : {};
+        const dict = {};
+        for (const [ns, keys] of served) {
+            if (!namespaceWanted(namespaces, ns) || keys.size === 0) continue;
+            dict[ns] = Object.fromEntries(keys);
+        }
         invocation.return_value(new GLib.Variant('(a{sa{sv}})', [dict]));
     },
     ReadAsync(params, invocation) {
         const [ns, key] = params;
-        if (ns === APPEARANCE && key === 'color-scheme') {
-            invocation.return_value(new GLib.Variant('(v)', [new GLib.Variant('u', colorScheme())]));
+        const value = served.get(ns)?.get(key);
+        if (value) {
+            invocation.return_value(new GLib.Variant('(v)', [value]));
             return;
         }
         // Unknown key: the documented not-found error so the caller falls back to its default.
@@ -274,12 +489,13 @@ function fileIdentity(path) {
 // Candidate locations of the REAL xdg-desktop-portal frontend binary (distro variance).
 // On an exotic layout none matches: the frontend then displays by its exe name instead
 // of the app_id — degraded, but never spoofable.
-const FRONTEND_BIN_IDS = [
+const frontendBinIds = () => [
     '/usr/libexec/xdg-desktop-portal',
     '/usr/lib/xdg-desktop-portal',
     '/usr/bin/xdg-desktop-portal',
     '/usr/local/bin/xdg-desktop-portal',
 ].map(fileIdentity).filter(Boolean);
+const FRONTEND_BIN_IDS = frontendBinIds();
 
 // The caller-supplied app_id lands on the TRUSTED consent modal, so trust it only when
 // the sender is the real xdg-desktop-portal frontend (which validates caller identity,
@@ -290,7 +506,8 @@ function isTrustedFrontend(sender) {
     const pid = senderPid(sender);
     if (!pid || pid !== senderPid('org.freedesktop.portal.Desktop')) return false;
     const id = fileIdentity(`/proc/${pid}/exe`);
-    return !!id && FRONTEND_BIN_IDS.some(([d, i]) => d === id[0] && i === id[1]);
+    // Now, too: a system update puts a new file there, and the frontend starts again.
+    return !!id && [...FRONTEND_BIN_IDS, ...frontendBinIds()].some(([d, i]) => d === id[0] && i === id[1]);
 }
 
 // Display name for a DIRECT caller (not routed through the frontend): NONE — an
@@ -312,6 +529,10 @@ function escapeLogField(value) {
         .replace(/[\u200b-\u200f\u2028-\u2029\u202a-\u202e\u2066-\u2069]/g, '?');
 }
 
+// One question at a time. Password prompts wait in the same queue, so an app that
+// asks again and again must not put a row of questions in front of them.
+let askingForScreenshot = false;
+
 const impl = {
     // GJS calls `<Method>Async(params, invocation)` for async completion — we return the
     // result only after the user has decided and (maybe) the capture has landed.
@@ -324,6 +545,11 @@ const impl = {
         // resolves the real app identity for sandboxed callers). Any OTHER caller
         // reached this impl directly and self-declared its app_id — display the
         // sender's VERIFIED process identity instead.
+        if (askingForScreenshot) {
+            invocation.return_value(new GLib.Variant('(ua{sv})', [RESPONSE_OTHER, {}]));
+            return;
+        }
+        askingForScreenshot = true;
         const sender = invocation.get_sender();
         const routed = sender ? isTrustedFrontend(sender) : false;
         // Trusted wording only for frontend-routed requests (the frontend validates
@@ -343,8 +569,10 @@ const impl = {
                 return;
             }
             const cap = await controlRequest(`FULL ${nextCaptureName()}`);
-            if (!cap.startsWith('OK ')) {
-                logError(new Error(cap), 'the-portal: capture request rejected');
+            if (!cap.startsWith('OK /')) {
+                // Any other OK is the answer to another request and can hold a password.
+                const why = cap.startsWith('ERR ') ? cap : 'unexpected answer';
+                logError(new Error(why), 'the-portal: capture request rejected');
                 invocation.return_value(new GLib.Variant('(ua{sv})', [RESPONSE_OTHER, {}]));
                 return;
             }
@@ -360,6 +588,8 @@ const impl = {
         } catch (e) {
             logError(e, 'the-portal: screenshot request failed');
             invocation.return_value(new GLib.Variant('(ua{sv})', [RESPONSE_OTHER, {}]));
+        } finally {
+            askingForScreenshot = false;
         }
     },
 
@@ -399,7 +629,7 @@ let agentObj = null; // keep the exported system-bus object alive
 function cancelControlPrompt() {
     try {
         // No standalone reply: the Core resolves the outstanding AUTH request as `OK cancel`.
-        controlOut.write_all(new TextEncoder().encode('CANCEL_AUTH\n'), null);
+        writeControl('CANCEL_AUTH');
     } catch (e) {
         logError(e, 'the-portal: could not cancel the secure prompt');
     }
@@ -421,7 +651,7 @@ async function requestInput(record, title, prompt, echoOn) {
         if (record.cancelled) return null;
         const m = /^OK SECRET:(.*)$/.exec(reply.trim());
         if (!m) return null;
-        return new TextDecoder().decode(GLib.base64_decode(m[1]));
+        return utf8Decoder.decode(GLib.base64_decode(m[1]));
     } finally {
         record.modalPending = false;
     }
@@ -466,7 +696,24 @@ function pickIdentity(identities) {
     return fallback;
 }
 
-function runAuthSession(identity, cookie, title) {
+// pkexec supplies the program path. Other callers may omit it. Never
+// substitute the command line, which can contain secrets in its arguments.
+function authenticationContext(action, details, identity) {
+    // Keep a long path from pushing the account and PAM question out of the dialog.
+    const field = (value) => {
+        const clean = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+        const prefix = capUtf8(clean, 180);
+        return prefix === clean ? clean : prefix + '...';
+    };
+    const program = details.program || 'Not provided';
+    return [
+        `Action: ${field(action)}`,
+        `Program: ${field(program)}`,
+        `Authenticate as: ${field(identity.get_name())}`,
+    ].join('\n');
+}
+
+function runAuthSession(identity, cookie, title, context) {
     return new Promise((resolve) => {
         const session = PolkitAgent.Session.new(identity, cookie);
         const record = {
@@ -481,41 +728,52 @@ function runAuthSession(identity, cookie, title) {
         };
         inFlight.set(cookie, record);
 
+        const handlerIds = [];
+        const detachSession = () => {
+            for (const id of handlerIds) {
+                if (id) session.disconnect?.(id);
+            }
+            handlerIds.length = 0;
+            record.session = null;
+        };
+
         const remember = (text) => {
             if (!text) return;
             record.messages.push(text.slice(0, 512));
             if (record.messages.length > 4) record.messages.shift();
         };
-        session.connect('show-info', (_session, text) => remember(text));
-        session.connect('show-error', (_session, text) => remember(text));
-        session.connect('request', (_session, request, echoOn) => {
+        handlerIds.push(session.connect('show-info', (_session, text) => remember(text)));
+        handlerIds.push(session.connect('show-error', (_session, text) => remember(text)));
+        handlerIds.push(session.connect('request', (_session, request, echoOn) => {
             if (record.cancelled || record.promptPending) {
-                session.cancel();
+                record.session?.cancel();
                 return;
             }
             record.promptPending = true;
-            const body = [...record.messages, request].filter(Boolean).join('\n\n');
+            const body = [context, ...record.messages, request].filter(Boolean).join('\n\n');
             record.messages.length = 0;
             requestInput(record, title, body, echoOn)
                 .then((response) => {
-                    if (record.cancelled) return;
+                    const live = record.session;
+                    if (!live || record.cancelled || record.sessionCompleted) return;
                     if (response === null) {
                         record.userCancelled = true;
-                        session.cancel();
+                        live.cancel();
                     } else {
-                        session.response(response); // plaintext goes only to libpolkit-agent
+                        live.response(response); // plaintext goes only to libpolkit-agent
                     }
                 })
                 .catch((e) => {
                     record.error = e;
-                    session.cancel();
+                    if (!record.sessionCompleted) record.session?.cancel();
                 })
                 .finally(() => {
                     record.promptPending = false;
                 });
-        });
-        session.connect('completed', (_session, gainedAuthorization) => {
+        }));
+        handlerIds.push(session.connect('completed', (_session, gainedAuthorization) => {
             record.sessionCompleted = true;
+            detachSession();
             resolve({
                 gainedAuthorization,
                 cancelled: record.cancelled || record.userCancelled,
@@ -523,14 +781,19 @@ function runAuthSession(identity, cookie, title) {
                 messages: [...record.messages],
                 record,
             });
-        });
-        session.initiate();
+        }));
+        try {
+            session.initiate();
+        } catch (e) {
+            detachSession();
+            throw e;
+        }
     });
 }
 
 const agentImpl = {
     async BeginAuthenticationAsync(params, invocation) {
-        const [, message, , , cookie, identities] = params;
+        const [action, message, , details, cookie, identities] = params;
         const identity = pickIdentity(identities);
         if (!identity) {
             invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Failed', 'no usable identity');
@@ -547,7 +810,8 @@ const agentImpl = {
         let started = false;
         try {
             started = true;
-            const result = await runAuthSession(identity, cookie, title);
+            const context = authenticationContext(action, details, identity);
+            const result = await runAuthSession(identity, cookie, title, context);
             if (result.error) throw result.error;
             if (result.cancelled) {
                 invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Cancelled', 'authentication cancelled');
@@ -564,8 +828,9 @@ const agentImpl = {
             // polkitd whether authorization was gained. Failed credentials are not a D-Bus
             // transport error, matching PolkitAgentSession's contract.
             invocation.return_value(new GLib.Variant('()', []));
-        } catch (e) {
-            logError(e, 'the-portal: polkit BeginAuthentication failed');
+        } catch {
+            // A conversation error may include the response.
+            log('the-portal: polkit BeginAuthentication failed');
             invocation.return_dbus_error('org.freedesktop.PolicyKit1.Error.Failed', 'internal error');
         } finally {
             if (started) inFlight.delete(cookie);
@@ -576,30 +841,16 @@ const agentImpl = {
         if (!record) return;
         record.cancelled = true;
         if (record.modalPending) cancelControlPrompt();
-        if (!record.sessionCompleted) record.session.cancel();
+        if (!record.sessionCompleted) record.session?.cancel();
     },
 };
 
-// The unix-session subject this agent serves (env, else logind by pid).
-function currentSessionId(bus) {
-    const env = GLib.getenv('XDG_SESSION_ID');
-    if (env) return env;
-    try {
-        const [ok, stat] = GLib.file_get_contents('/proc/self/stat');
-        const pid = ok ? parseInt(new TextDecoder().decode(stat).split(' ')[0], 10) : 0;
-        const r = bus.call_sync('org.freedesktop.login1', '/org/freedesktop/login1',
-            'org.freedesktop.login1.Manager', 'GetSessionByPID', new GLib.Variant('(u)', [pid]),
-            null, Gio.DBusCallFlags.NONE, -1, null);
-        const sessionPath = r.deep_unpack()[0];
-        const p = bus.call_sync('org.freedesktop.login1', sessionPath,
-            'org.freedesktop.DBus.Properties', 'Get',
-            new GLib.Variant('(ss)', ['org.freedesktop.login1.Session', 'Id']),
-            null, Gio.DBusCallFlags.NONE, -1, null);
-        return p.deep_unpack()[0].deep_unpack();
-    } catch (e) {
-        logError(e, 'the-portal: could not resolve the session id');
-        return null;
-    }
+// GNOME Shell uses this lookup in src/shell-polkit-authentication-agent.c.
+// On systemd, libpolkit checks the PID's session, then the owner's display
+// session for processes in user units. See polkitunixsession-systemd.c.
+function currentSessionId() {
+    const pid = new Gio.Credentials().get_unix_pid();
+    return Polkit.UnixSession.new_for_process_sync(pid, null).get_session_id();
 }
 
 function setupPolkitAgent() {
@@ -613,24 +864,49 @@ function setupPolkitAgent() {
         log('the-portal: not a theshell session; skipping polkit agent registration');
         return;
     }
-    const bus = Gio.DBus.system;
-    const sid = currentSessionId(bus);
-    if (!sid) {
-        logError(new Error('no session id'), 'the-portal: polkit agent NOT registered');
-        return;
-    }
+    let sid;
     try {
-        agentObj = Gio.DBusExportedObject.wrapJSObject(AgentIface, agentImpl);
-        agentObj.export(bus, AGENT_PATH);
-        const subject = ['unix-session', { 'session-id': new GLib.Variant('s', sid) }];
-        bus.call_sync('org.freedesktop.PolicyKit1', '/org/freedesktop/PolicyKit1/Authority',
-            'org.freedesktop.PolicyKit1.Authority', 'RegisterAuthenticationAgent',
-            new GLib.Variant('((sa{sv})ss)', [subject, GLib.get_language_names()[0] || 'C', AGENT_PATH]),
-            null, Gio.DBusCallFlags.NONE, -1, null);
-        log(`the-portal: registered polkit authentication agent for session ${sid}`);
+        sid = currentSessionId();
+        if (!sid) throw new Error('No login session found');
     } catch (e) {
         logError(e, 'the-portal: RegisterAuthenticationAgent failed');
+        return;
     }
+    // Connect to the system bus and register asynchronously so a slow polkitd start
+    // never blocks loop.run() or the session-bus Settings and Screenshot portals.
+    Gio.bus_get(Gio.BusType.SYSTEM, null, (_src, busRes) => {
+        let bus;
+        try {
+            bus = Gio.bus_get_finish(busRes);
+            agentObj = Gio.DBusExportedObject.wrapJSObject(AgentIface, agentImpl);
+            agentObj.export(bus, AGENT_PATH);
+        } catch (e) {
+            logError(e, 'the-portal: RegisterAuthenticationAgent failed');
+            return;
+        }
+        const subject = ['unix-session', { 'session-id': new GLib.Variant('s', sid) }];
+        bus.call(
+            'org.freedesktop.PolicyKit1',
+            '/org/freedesktop/PolicyKit1/Authority',
+            'org.freedesktop.PolicyKit1.Authority',
+            'RegisterAuthenticationAgent',
+            new GLib.Variant('((sa{sv})ss)', [subject, GLib.get_language_names()[0] || 'C', AGENT_PATH]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                    log(`the-portal: registered polkit authentication agent for session ${sid}`);
+                } catch (e) {
+                    agentObj?.unexport();
+                    agentObj = null;
+                    logError(e, 'the-portal: RegisterAuthenticationAgent failed');
+                }
+            },
+        );
+    });
 }
 
 const loop = new GLib.MainLoop(null, false);
@@ -650,19 +926,34 @@ Gio.bus_own_name(
     Gio.BusNameOwnerFlags.NONE,
     (connection) => {
         try {
-            // Two interfaces at the one portal object path.
+            exportInhibitors(connection, isTrustedFrontend, writeControl);
             screenshotObj = Gio.DBusExportedObject.wrapJSObject(ScreenshotIface, impl);
             screenshotObj.export(connection, OBJECT_PATH);
             settingsObj = Gio.DBusExportedObject.wrapJSObject(SettingsIface, settingsImpl);
-            watchColorScheme(settingsObj);
+            // Appearance trouble must not cost the consent portal.
+            try {
+                readShellLook();
+            } catch (e) {
+                logError(e, 'the-portal: appearance settings unavailable');
+            }
+            // Serve what can still be read, so apps at least get the color scheme.
+            try {
+                refreshServed(null);
+            } catch (e) { /* nothing to serve: apps fall back to their defaults */ }
             settingsObj.export(connection, OBJECT_PATH);
-            log(`the-portal: exported Screenshot + Settings on ${BUS_NAME} at ${OBJECT_PATH}`);
+            log(`the-portal: exported Screenshot, Settings and Inhibit on ${BUS_NAME} at ${OBJECT_PATH}`);
         } catch (e) {
             logError(e, 'the-portal: failed to export portal interfaces');
             loop.quit();
         }
     },
-    null,
+    () => {
+        try {
+            startAppearance(settingsObj);
+        } catch (e) {
+            logError(e, 'the-portal: appearance settings unavailable');
+        }
+    },
     () => {
         // Another backend already owns the name, or it was lost — nothing to do but exit.
         logError(new Error('name lost'), `the-portal: could not own ${BUS_NAME}`);

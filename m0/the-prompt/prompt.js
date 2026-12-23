@@ -20,6 +20,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Pango from 'gi://Pango';
 import { installUserTheme } from '../the-theme/theme.js';
 
 const LayerShell = await import('gi://Gtk4LayerShell')
@@ -31,7 +32,7 @@ const BODY = GLib.getenv('THESHELL_PROMPT_BODY') || 'Are you sure?';
 // 'confirm' (Cancel/Confirm), 'info' (Dismiss), 'password' (masked PAM response), or
 // 'text' (PAM echo-on response). Input leaves only over the private control fd.
 const requestedMode = GLib.getenv('THESHELL_PROMPT_MODE');
-const MODE = ['info', 'password', 'text'].includes(requestedMode) ? requestedMode : 'confirm';
+const MODE = ['info', 'password', 'text', 'voice', 'memory'].includes(requestedMode) ? requestedMode : 'confirm';
 
 // ---- private control channel (same fd-passing as the-shot) ----------------------------
 // The Core hands us a SECRET, per-spawn layer-surface namespace over this fd as its first
@@ -41,7 +42,7 @@ const MODE = ['info', 'password', 'text'].includes(requestedMode) ? requestedMod
 // steal the modal role. Returns the namespace, or null if no usable channel.
 let controlOut = null;
 // The theme's FileMonitor: held for the prompt's lifetime so hot reload keeps
-// working while a password prompt sits open (review).
+// working while a password prompt sits open.
 let themeMonitor = null;
 let controlConn = null;
 let controlIn = null;
@@ -65,6 +66,7 @@ function initControl() {
             logError(new Error(`unexpected control handshake: ${line}`), 'the-prompt');
             return null;
         }
+        sock.set_timeout(0);
         const ns = line.slice(3).trim();
         return ns.length ? ns : null;
     } catch (e) {
@@ -83,7 +85,11 @@ function controlSend(line) {
     }
 }
 
-const app = new Gtk.Application({ application_id: 'org.theshell.Prompt' });
+const memory = MODE === 'memory' ? await import('./memory.js') : null;
+const app = new Gtk.Application({
+    application_id: 'org.theshell.Prompt',
+    flags: memory ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.DEFAULT_FLAGS,
+});
 let win = null;
 let decided = false;
 let modalNs = null; // the secret namespace the Core assigned; MODAL_OFF must echo it back
@@ -175,11 +181,16 @@ app.connect('activate', () => {
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, ns);
     LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-    for (const e of ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
+    for (const e of memory ? [] : ['TOP', 'BOTTOM', 'LEFT', 'RIGHT']) {
         LayerShell.set_anchor(win, LayerShell.Edge[e], true);
     }
     LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE);
     LayerShell.set_exclusive_zone(win, -1);
+
+    if (memory) {
+        memory.show(win, controlIn, controlSend, (keep) => finish(keep ? 'cancel' : 'timeout'), ns);
+        return;
+    }
 
     // Full-screen dimmed scrim (the CSS paints it) with a centered card.
     const scrim = new Gtk.Box({
@@ -202,7 +213,10 @@ app.connect('activate', () => {
     card.add_css_class('prompt-card');
     const title = new Gtk.Label({ label: TITLE, xalign: 0, wrap: true, max_width_chars: 40 });
     title.add_css_class('prompt-title');
-    const body = new Gtk.Label({ label: BODY, xalign: 0, wrap: true, max_width_chars: 44 });
+    const body = new Gtk.Label({
+        label: BODY, xalign: 0, wrap: true, max_width_chars: 44,
+        wrap_mode: Pango.WrapMode.WORD_CHAR,
+    });
     body.add_css_class('prompt-body');
     card.append(title);
     card.append(body);
@@ -220,7 +234,8 @@ app.connect('activate', () => {
         inputEntry.set_property('placeholder-text', MODE === 'password' ? 'Password' : 'Response');
         // 512 Unicode characters remain below the control protocol's 4096-byte line cap
         // even at four UTF-8 bytes per character plus base64 expansion.
-        inputEntry.set_property('max-length', 512);
+        const text = MODE === 'password' ? inputEntry.get_delegate() : inputEntry;
+        text.set_max_length(512);
         inputEntry.connect('activate', () => submitSecret(inputEntry.get_text()));
         card.append(inputEntry);
         const authBtn = new Gtk.Button({ label: 'Authenticate' });
@@ -254,12 +269,16 @@ app.connect('activate', () => {
         if (keyval === Gdk.KEY_Escape) return finish('cancel'), true;
         if (keyval === Gdk.KEY_Return || keyval === Gdk.KEY_KP_Enter) {
             if (MODE === 'password' || MODE === 'text') return submitSecret(inputEntry.get_text()), true;
+            // A voice prompt may appear while the user is still typing.
+            // Let GTK activate only the button the user selected.
+            if (MODE === 'voice') return false;
             return finish('confirm'), true;
         }
         return false;
     });
     win.add_controller(keys);
     if (inputEntry) inputEntry.grab_focus();
+    if (MODE === 'voice') cancel.grab_focus();
 
     // Claim the modal role AFTER the surface maps, so the Core can find it by namespace.
     win.connect('realize', () => {
@@ -292,4 +311,4 @@ app.connect('activate', () => {
     });
 });
 
-app.run([]);
+await app.runAsync([]);

@@ -22,7 +22,7 @@ for (const style of m.STYLES) {
         const cr = new cairo.Context(surf);
         m.setColour(cr, m.BG);
         cr.paint();
-        const g = m.glyphs(cr, W, H);
+        const g = m.glyphs(cr, W, H, style);
         m.DRAW[style](cr, g, t);
         cr.$dispose();
         const name = `${outDir}/${style}-${String(Math.round(t * 100)).padStart(3, '0')}.png`;

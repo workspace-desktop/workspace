@@ -1,15 +1,15 @@
 #!/usr/bin/env -S gjs -m
 //
-// the-intro — the session intro animation, and a way to watch it without logging out.
+// the-intro: the session intro animations, and a way to watch them without logging out.
 //
-// The shipped intro is one rasterised word fading in (the-core/src/overlay.rs, the boot
-// splash). These are three longer ones. Each is a pure function of elapsed time, so the
-// same description can drive this preview window today and the compositor's own
-// renderer later without the timing being reinvented.
+// The compositor plays the intro at login (m0/the-core/src/intro.rs). That code is a
+// port of the time functions in this file, with the same numbers, so this preview
+// shows what a login shows. Change one and change the other. The Settings
+// Appearance page starts this preview for the style it has selected.
 //
 // Preview:
-//   gjs -m intro.js                  cycle all three
-//   gjs -m intro.js --style letters  one of: letters, switcher, sweep
+//   gjs -m intro.js                  cycle all four
+//   gjs -m intro.js --style sweep    one of: wordmark, letters, switcher, sweep
 //   gjs -m intro.js --loop           keep repeating
 //
 // Space replays, Left and Right change style, Escape quits.
@@ -20,23 +20,213 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
+import cairo from 'cairo';
 
 const WORD = 'Workspace';
-/** The length a style runs unless it says otherwise. */
-export const DURATION_MS = 2600;
-export const STYLES = ['letters', 'switcher', 'sweep'];
-/**
- * Per-style length. The first two are the same beat and stay comparable; sweep is
- * longer because it does one more thing at the end, and cutting the new beat out of
- * the old budget would have meant hurrying the part that already worked.
- */
-export const STYLE_MS = { letters: 2600, switcher: 2600, sweep: 3800 };
-export const durationFor = (name) => STYLE_MS[name] || DURATION_MS;
+export const STYLES = ['wordmark', 'letters', 'switcher', 'sweep'];
+const STYLE_MS = { wordmark: 1600, letters: 2000, switcher: 2400, sweep: 3000 };
+const durationFor = (name) => STYLE_MS[name];
 
-// Colours match the shipped splash: near-black behind a warm off-white wordmark.
-export const BG = [0.055, 0.055, 0.07];
+// The compositor's cover colour, which is also its clear colour (intro.rs COVER).
+export const BG = [0.1, 0.1, 0.1];
 const FG = [214 / 255, 212 / 255, 224 / 255];
 const ACCENT = [0.36, 0.55, 0.98];
+
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const easeOut = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+const easeInOut = (x) => {
+    const c = clamp01(x);
+    return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+};
+// Ease-out with a small overshoot, for the switcher square's arrival.
+const easeOutBack = (x, k = 0.9) => {
+    const c = clamp01(x) - 1;
+    return 1 + (k + 1) * c * c * c + k * c * c;
+};
+const stagger = (t, i, n, overlap = 0.55) => {
+    const span = 1 / (n - (n - 1) * overlap);
+    const start = i * span * (1 - overlap);
+    return clamp01((t - start) / span);
+};
+// The shared exit: every style fades out over its last `ms` milliseconds.
+const exitAlpha = (msNow, total, ms) => 1 - easeInOut((msNow - (total - ms)) / ms);
+
+// Glyph positions stay fractional, like the compositor's textures. Rounded
+// positions snap each glyph to whole pixels, which reads as jitter when text
+// moves slowly.
+const _layouts = new Map();
+function layoutFor(cr, desc, text) {
+    const key = `${desc.to_string()}|${text}`;
+    let l = _layouts.get(key);
+    if (!l) {
+        l = PangoCairo.create_layout(cr);
+        l.get_context().set_round_glyph_positions(false);
+        l.context_changed();
+        l.set_font_description(desc);
+        l.set_text(text, -1);
+        _layouts.set(key, l);
+    }
+    return l;
+}
+
+export function glyphs(cr, width, height, style) {
+    // The wordmark stays a quiet label; the longer styles are the event.
+    const size = style === 'wordmark'
+        ? Math.round(height * 0.06)
+        : Math.round(Math.min(width * 0.085, height * 0.18));
+    const desc = Pango.FontDescription.from_string(`Cantarell Light ${size}px`);
+    const layout = layoutFor(cr, desc, WORD);
+    const [, logical] = layout.get_pixel_extents();
+    const originX = (width - logical.width) / 2;
+    const originY = (height - logical.height) / 2;
+    const cells = [];
+    const iter = layout.get_iter();
+    let i = 0;
+    do {
+        const r = iter.get_char_extents();
+        cells.push({ ch: WORD[i], x: originX + r.x / Pango.SCALE, y: originY + r.y / Pango.SCALE,
+            w: r.width / Pango.SCALE, h: r.height / Pango.SCALE });
+        i++;
+    } while (iter.next_char() && i < WORD.length);
+    return { layout, desc, size, originX, originY, box: logical, cells, W: width, H: height };
+}
+
+export function setColour(cr, [r, g, b], a = 1) {
+    cr.setSourceRGBA(r, g, b, a);
+}
+
+function roundRect(cr, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    cr.newSubPath();
+    cr.arc(x + w - rr, y + rr, rr, -Math.PI / 2, 0);
+    cr.arc(x + w - rr, y + h - rr, rr, 0, Math.PI / 2);
+    cr.arc(x + rr, y + h - rr, rr, Math.PI / 2, Math.PI);
+    cr.arc(x + rr, y + rr, rr, Math.PI, 1.5 * Math.PI);
+    cr.closePath();
+}
+
+function word(cr, g, alpha) {
+    setColour(cr, FG, alpha);
+    cr.moveTo(g.originX, g.originY);
+    PangoCairo.show_layout(cr, g.layout);
+}
+
+/** wordmark: eased fade in, a short rest, eased fade out. */
+function drawWordmark(cr, g, t) {
+    const total = STYLE_MS.wordmark;
+    const ms = t * total;
+    const a = easeOut(ms / 450) * exitAlpha(ms, total, 450);
+    if (a > 0) word(cr, g, a);
+}
+
+/** letters: each glyph rises a little and fades in, left to right; then the word fades. */
+function drawLetters(cr, g, t) {
+    const total = STYLE_MS.letters;
+    const ms = t * total;
+    const n = g.cells.length;
+    const out = exitAlpha(ms, total, 450);
+    // The stagger runs over the first 1300 ms; the word then rests until the exit.
+    const st = ms / 1300;
+    for (let i = 0; i < n; i++) {
+        const p = easeOut(stagger(st, i, n));
+        if (p <= 0) continue;
+        const c = g.cells[i];
+        const rise = (1 - p) * g.size * 0.12;
+        setColour(cr, FG, p * out);
+        cr.moveTo(c.x, c.y + rise);
+        PangoCairo.show_layout(cr, layoutFor(cr, g.desc, c.ch));
+    }
+}
+
+/** switcher: a rounded square travels along the word, lighting each letter it passes. */
+function drawSwitcher(cr, g, t) {
+    const total = STYLE_MS.switcher;
+    const ms = t * total;
+    const n = g.cells.length;
+    const TRAVEL = 1500;
+    // Ease in, then arrive with a slight overshoot that settles on the last letter.
+    const u = clamp01(ms / TRAVEL);
+    const travel = u < 0.5 ? easeInOut(u) : 0.5 + 0.5 * easeOutBack((u - 0.5) * 2, 0.6);
+    const head = travel * n;
+    const out = exitAlpha(ms, total, 400);
+
+    for (let i = 0; i < n; i++) {
+        const lit = clamp01(head - i + 0.85);
+        if (lit <= 0) continue;
+        const c = g.cells[i];
+        setColour(cr, FG, easeOut(lit) * out);
+        cr.moveTo(c.x, c.y);
+        PangoCairo.show_layout(cr, layoutFor(cr, g.desc, c.ch));
+    }
+
+    // One fixed-size square whose centre follows the letter centres. A width
+    // that followed each glyph made it pulse between the wide W and the narrow r.
+    const fade = 1 - easeInOut((ms - TRAVEL) / 350);
+    if (fade > 0) {
+        // Centre of letter 0 at the start, of the last letter at rest; the
+        // overshoot carries it a little past and back.
+        const pos = Math.max(0, travel * (n - 1));
+        const idx = Math.min(n - 2, Math.floor(pos));
+        const frac = pos - idx;
+        const a = g.cells[idx];
+        const b = g.cells[idx + 1];
+        const cx = a.x + a.w / 2 + (b.x + b.w / 2 - (a.x + a.w / 2)) * frac;
+        const pad = g.size * 0.16;
+        const h = g.box.height + pad;
+        // Wide enough for the widest letter (the W), so no glyph pokes out.
+        const w = Math.max(...g.cells.map((c) => c.w)) + pad * 2;
+        const y = g.originY - pad / 2;
+        roundRect(cr, cx - w / 2, y, w, h, g.size * 0.2);
+        setColour(cr, ACCENT, 0.24 * fade);
+        cr.fillPreserve();
+        setColour(cr, ACCENT, 0.8 * fade);
+        cr.setLineWidth(Math.max(1.5, g.size * 0.03));
+        cr.stroke();
+    }
+}
+
+// sweep beats in ms, now inside 3 s. The band enters at once instead of
+// spending 700 ms off screen.
+const SWEEP = { travelEnd: 1400, settleFrom: 1000, settleTo: 1900, lightOut: 1750, holdTo: 2400 };
+
+/** sweep: a band of light crosses the dim word, the word settles, rests, then opens out and fades. */
+function drawSweep(cr, g, t) {
+    const total = STYLE_MS.sweep;
+    const ms = t * total;
+    const width = g.box.width;
+    const band = width * 0.5;
+    const pos = easeInOut(ms / SWEEP.travelEnd);
+    const centre = g.originX - band / 2 + pos * (width + band);
+    const settle = easeOut((ms - SWEEP.settleFrom) / (SWEEP.settleTo - SWEEP.settleFrom));
+    const exit = easeInOut((ms - SWEEP.holdTo) / (total - SWEEP.holdTo));
+    const alpha = 1 - exit;
+    // The dim word fades up over 250 ms instead of being there on frame one.
+    const base = easeOut(ms / 250);
+
+    cr.save();
+    if (exit > 0) {
+        const s = 1 + 0.15 * exit;
+        const cx = g.originX + g.box.width / 2;
+        const cy = g.originY + g.box.height / 2;
+        cr.translate(cx, cy);
+        cr.scale(s, s);
+        cr.translate(-cx, -cy);
+    }
+    word(cr, g, (0.12 + 0.88 * settle) * alpha * base);
+    if (ms < SWEEP.lightOut) {
+        const fade = 1 - settle * 0.85;
+        const grad = new cairo.LinearGradient(centre - band / 2, 0, centre + band / 2, 0);
+        grad.addColorStopRGBA(0.0, 1, 1, 1, 0);
+        grad.addColorStopRGBA(0.35, ACCENT[0] + 0.35, ACCENT[1] + 0.3, 1, 0.55 * fade);
+        grad.addColorStopRGBA(0.5, 1, 1, 1, 0.95 * fade);
+        grad.addColorStopRGBA(0.65, ACCENT[0] + 0.35, ACCENT[1] + 0.3, 1, 0.55 * fade);
+        grad.addColorStopRGBA(1.0, 1, 1, 1, 0);
+        cr.moveTo(g.originX, g.originY);
+        cr.setSource(grad);
+        PangoCairo.show_layout(cr, g.layout);
+    }
+    cr.restore();
+}
 
 const argv = ARGV;
 const argOf = (name, dflt) => {
@@ -48,232 +238,7 @@ let style = argOf('--style', null);
 let cycling = style === null;
 let styleIndex = Math.max(0, STYLES.indexOf(style || STYLES[0]));
 
-/** Ease-out cubic. Fast to start, settles gently, which reads as deliberate. */
-const easeOut = (x) => 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3);
-/** Ease-in-out, for motion that starts and stops in place. */
-const easeInOut = (x) => {
-    const c = Math.max(0, Math.min(1, x));
-    return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
-};
-/** Progress of one slice of the whole, clamped. Slice i of n, with overlap. */
-const stagger = (t, i, n, overlap = 0.55) => {
-    const span = 1 / (n - (n - 1) * overlap);
-    const start = i * span * (1 - overlap);
-    return Math.max(0, Math.min(1, (t - start) / span));
-};
-
-/**
- * Per-glyph geometry for WORD at this size, measured once per draw.
- * Pango gives the real advance widths, so the square in `switcher` lands on the
- * letters rather than on an even split of the width.
- */
-// One layout per (size, text) rather than a fresh one per glyph per frame. At 60fps the
-// old shape allocated ten Pango layouts every frame purely to draw nine letters.
-const _glyphCache = new Map();
-function glyphLayout(cr, fontDesc, ch, size) {
-    const key = `${size}:${ch}`;
-    let l = _glyphCache.get(key);
-    if (!l) {
-        l = PangoCairo.create_layout(cr);
-        l.set_font_description(fontDesc);
-        l.set_text(ch, -1);
-        _glyphCache.set(key, l);
-    }
-    return l;
-}
-
-export function glyphs(cr, width, height) {
-    const layout = PangoCairo.create_layout(cr);
-    const size = Math.round(Math.min(width * 0.085, height * 0.18));
-    layout.set_font_description(Pango.FontDescription.from_string(`Cantarell Light ${size}px`));
-    layout.set_text(WORD, -1);
-    const [, logical] = layout.get_pixel_extents();
-    const originX = (width - logical.width) / 2;
-    const originY = (height - logical.height) / 2;
-
-    const out = [];
-    const iter = layout.get_iter();
-    let i = 0;
-    do {
-        const r = iter.get_char_extents();
-        out.push({
-            ch: WORD[i],
-            x: originX + r.x / Pango.SCALE,
-            y: originY + r.y / Pango.SCALE,
-            w: r.width / Pango.SCALE,
-            h: r.height / Pango.SCALE,
-        });
-        i++;
-    } while (iter.next_char() && i < WORD.length);
-
-    return { layout, size, originX, originY, box: logical, cells: out };
-}
-
-export function setColour(cr, [r, g, b], a = 1) {
-    cr.setSourceRGBA(r, g, b, a);
-}
-
-/** Rounded rectangle path. cairo has no primitive for it. */
-function roundRect(cr, x, y, w, h, r) {
-    const rr = Math.min(r, w / 2, h / 2);
-    cr.newSubPath();
-    cr.arc(x + w - rr, y + rr, rr, -Math.PI / 2, 0);
-    cr.arc(x + w - rr, y + h - rr, rr, 0, Math.PI / 2);
-    cr.arc(x + rr, y + h - rr, rr, Math.PI / 2, Math.PI);
-    cr.arc(x + rr, y + rr, rr, Math.PI, 1.5 * Math.PI);
-    cr.closePath();
-}
-
-/**
- * letters — each glyph rises a little and fades in, left to right.
- * The plainest of the three, and the one most likely to survive being watched
- * every single login.
- */
-export function drawLetters(cr, g, t) {
-    const n = g.cells.length;
-    for (let i = 0; i < n; i++) {
-        const p = easeOut(stagger(t, i, n));
-        if (p <= 0) continue;
-        const c = g.cells[i];
-        const rise = (1 - p) * g.size * 0.35;
-        cr.save();
-        setColour(cr, FG, p);
-        cr.moveTo(c.x, c.y + rise);
-        PangoCairo.show_layout(cr, glyphLayout(cr, g.layout.get_font_description(), c.ch, g.size));
-        cr.restore();
-    }
-}
-
-/**
- * switcher — a rounded square travels along the word and each letter it passes
- * stays lit behind it, the way the workspace switcher slides between workspaces.
- * The square overshoots slightly at the end and settles, so it reads as motion
- * with weight rather than a marker being teleported.
- */
-export function drawSwitcher(cr, g, t) {
-    const n = g.cells.length;
-    // The square spends the first 80% travelling, then fades out.
-    const travel = easeInOut(Math.min(1, t / 0.8));
-    const head = travel * n;
-
-    for (let i = 0; i < n; i++) {
-        const c = g.cells[i];
-        // Lit once the square reaches this letter, then held. The +0.85 means the
-        // letter currently under the square is already visible through it: the square
-        // reveals as it passes rather than covering the thing it is revealing.
-        const lit = Math.max(0, Math.min(1, head - i + 0.85));
-        if (lit <= 0) continue;
-        cr.save();
-        setColour(cr, FG, easeOut(lit));
-        cr.moveTo(c.x, c.y);
-        PangoCairo.show_layout(cr, glyphLayout(cr, g.layout.get_font_description(), c.ch, g.size));
-        cr.restore();
-    }
-
-    if (t < 0.95) {
-        // Interpolate between letter cells so the square tracks real advances.
-        const idx = Math.min(n - 1, Math.floor(head));
-        const frac = Math.min(1, head - idx);
-        const a = g.cells[idx];
-        const b = g.cells[Math.min(n - 1, idx + 1)];
-        const pad = g.size * 0.18;
-        const x = a.x + (b.x - a.x) * frac - pad;
-        const w = a.w + (b.w - a.w) * frac + pad * 2;
-        const h = g.box.height + pad;
-        const y = g.originY - pad / 2;
-        const fade = t < 0.8 ? 1 : 1 - (t - 0.8) / 0.15;
-        cr.save();
-        setColour(cr, ACCENT, 0.28 * fade);
-        roundRect(cr, x, y, w, h, g.size * 0.22);
-        cr.fill();
-        setColour(cr, ACCENT, 0.85 * fade);
-        cr.setLineWidth(Math.max(1.5, g.size * 0.035));
-        roundRect(cr, x, y, w, h, g.size * 0.22);
-        cr.stroke();
-        cr.restore();
-    }
-}
-
-/**
- * The beats of `sweep`, in milliseconds along its own timeline.
- *
- * Written as times rather than fractions of t because this style is a SEQUENCE —
- * cross, settle, hold, leave — and "hold for half a second" has to survive being read
- * later. As fractions of a total that has already changed once, it would not.
- */
-const SWEEP = {
-    travelEnd: 1872,   // the band of light has crossed and gone
-    settleFrom: 1430,  // the wordmark starts coming up to full
-    settleTo: 2600,    // ...and is fully lit
-    lightOut: 2392,    // the last of the moving light has faded
-    holdTo: 3100,      // it simply rests here, about half a second
-    // and from there to the end it swells and fades, which is the handover.
-};
-
-/**
- * sweep — a band of light crosses the screen and the word is only visible inside it,
- * the wordmark settles, rests, then grows and fades away.
- *
- * The exit is the point of the last beat: the wordmark does not cut, it opens out and
- * dissolves, so the wallpaper behind arrives THROUGH it rather than after it. Quiet,
- * and it suits the cosmic wallpapers better than either of the others.
- */
-export function drawSweep(cr, g, t) {
-    const total = STYLE_MS.sweep;
-    const ms = t * total;
-    const width = g.box.width;
-    const band = width * 0.5;
-    const pos = easeInOut(Math.min(1, ms / SWEEP.travelEnd));
-    const centre = g.originX - band + pos * (width + band * 2);
-    // Once the band has gone by, the wordmark rises to full and stays.
-    const settle = easeOut((ms - SWEEP.settleFrom) / (SWEEP.settleTo - SWEEP.settleFrom));
-    // The exit, after the hold. Both easings clamp, so this is 0 for the whole
-    // sweep and the whole hold, and the code above is untouched by it.
-    const exit = easeInOut((ms - SWEEP.holdTo) / (total - SWEEP.holdTo));
-    const alpha = 1 - exit;
-
-    cr.save();
-    if (exit > 0) {
-        // Scaled about the CENTRE of the wordmark. Scaling about the origin would
-        // walk it down and to the right as it grew, which reads as sliding away
-        // rather than as opening out.
-        const s = 1 + 0.3 * exit;
-        const cx = g.originX + g.box.width / 2;
-        const cy = g.originY + g.box.height / 2;
-        cr.translate(cx, cy);
-        cr.scale(s, s);
-        cr.translate(-cx, -cy);
-    }
-
-    // Base: the word at rest, dim at first.
-    cr.save();
-    cr.moveTo(g.originX, g.originY);
-    setColour(cr, FG, (0.12 + 0.88 * settle) * alpha);
-    PangoCairo.show_layout(cr, g.layout);
-    cr.restore();
-
-    // The light itself is painted THROUGH the glyphs: the gradient is the paint source
-    // for the text, so only the letters inside the band brighten. Drawing a lit
-    // rectangle instead put a grey box on screen with visible edges, which read as a
-    // rendering artefact rather than as light.
-    if (ms < SWEEP.lightOut) {
-        const fade = 1 - settle * 0.85;
-        const grad = new imports.cairo.LinearGradient(centre - band / 2, 0, centre + band / 2, 0);
-        grad.addColorStopRGBA(0.0, 1, 1, 1, 0);
-        grad.addColorStopRGBA(0.35, ACCENT[0] + 0.35, ACCENT[1] + 0.3, 1, 0.55 * fade);
-        grad.addColorStopRGBA(0.5, 1, 1, 1, 0.95 * fade);
-        grad.addColorStopRGBA(0.65, ACCENT[0] + 0.35, ACCENT[1] + 0.3, 1, 0.55 * fade);
-        grad.addColorStopRGBA(1.0, 1, 1, 1, 0);
-        cr.save();
-        cr.moveTo(g.originX, g.originY);
-        cr.setSource(grad);
-        PangoCairo.show_layout(cr, g.layout);
-        cr.restore();
-    }
-    cr.restore();
-}
-
-export const DRAW = { letters: drawLetters, switcher: drawSwitcher, sweep: drawSweep };
+export const DRAW = { wordmark: drawWordmark, letters: drawLetters, switcher: drawSwitcher, sweep: drawSweep };
 
 const app = new Gtk.Application({
     application_id: 'org.theshell.IntroPreview',
@@ -321,36 +286,39 @@ app.connect('activate', () => {
                 ended = true;
             }
         }
-        const g = glyphs(cr, width, height);
+        const g = glyphs(cr, width, height, name);
         DRAW[name](cr, g, t);
-        // Say what the last frame IS. sweep ends by fading out, so watching it once
-        // leaves an empty screen — correct, and indistinguishable from a crash unless
-        // something says so. In a real session the wallpaper arrives here.
+        // Say what the last frame IS. Every style ends by fading out, so watching one
+        // leaves an empty screen, which looks like a crash unless something says so.
+        // In a real session the wallpaper arrives here.
         label.set_label(`${name}   ${Math.round(t * total)}ms / ${total}ms` +
-            `   ${cycling ? 'cycling all three' : 'single style'}` +
+            `   ${cycling ? 'cycling all four' : 'single style'}` +
             `${ended ? '   ended (the wallpaper appears here)   space replays' : ''}`);
     });
 
-    // 60fps while previewing. The compositor drives its own frame clock; this is only
-    // so the preview does not stutter.
-    // Redraw only while something is moving. A finished, static frame was being
-    // repainted 60 times a second forever.
+    // Redraw with each frame of the screen, only while something is moving and the
+    // window shows. A finished, static frame was being repainted 60 times a second
+    // forever.
     let ticking = true;
     let ended = false;
+    let tickId = 0;
     const tick = () => {
-        if (!ticking) return GLib.SOURCE_REMOVE;
-        area.queue_draw();
-        return GLib.SOURCE_CONTINUE;
+        tickId ||= area.add_tick_callback(() => {
+            if (ticking) {
+                area.queue_draw();
+                return GLib.SOURCE_CONTINUE;
+            }
+            tickId = 0;
+            return GLib.SOURCE_REMOVE;
+        });
     };
     const restart = () => {
         startedAt = GLib.get_monotonic_time();
         ended = false;
-        if (!ticking) {
-            ticking = true;
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, tick);
-        }
+        ticking = true;
+        tick();
     };
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, tick);
+    tick();
 
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_c, keyval) => {

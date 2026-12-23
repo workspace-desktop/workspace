@@ -3,27 +3,34 @@
 // (the-theme/screen-numbers.js): numbers with a disabled and a mirrored screen in
 // the list, the overlay plan, a dragged region mapped to the Core's global
 // coordinates and to frozen-frame pixels on an offset 150% screen and on rotated
-// portrait screens, number keys on the main row and the keypad, that Capture in
+// portrait screens, a region over several screens and the one picture made of it,
+// number keys on the main row and the keypad, that Capture in
 // Screen mode saves the chosen screen's frame, and that a screen unplugged and
 // plugged back while its overlay could not paint never loses a frozen frame.
 //
 //   dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
 import Gdk from 'gi://Gdk?version=4.0';
+import GdkPixbuf from 'gi://GdkPixbuf';
+import GLib from 'gi://GLib';
 import System from 'system';
 import { screenNumber } from '../../the-theme/screen-numbers.js';
 import {
     captureTargets,
+    desktopBox,
     dragRect,
     homeTarget,
     numberKey,
     planOverlays,
+    regionParts,
     regionToGlobal,
     regionToPixels,
     screenCapture,
     screenLabel,
     sortOverlays,
+    stitchPlan,
     targetByNumber,
 } from '../screens.js';
+import { stitch } from '../stitch.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -164,11 +171,11 @@ check('portrait at 125%: both axes scale by 1.25',
 
 // A drag that starts on DP-1 near its bottom right corner and runs off the screen.
 check('a drag stops at the edge of the screen it started on',
-    same(dragRect(1000, 900, 900, 200, 1707, 960), { x: 1000, y: 900, w: 707, h: 60 }));
+    same(dragRect(1000, 900, 900, 200, { x: 0, y: 0, w: 1707, h: 960 }), { x: 1000, y: 900, w: 707, h: 60 }));
 check('a drag up and to the left stops at 0,0',
-    same(dragRect(100, 100, -300, -50, 1707, 960), { x: 0, y: 50, w: 100, h: 50 }));
+    same(dragRect(100, 100, -300, -50, { x: 0, y: 0, w: 1707, h: 960 }), { x: 0, y: 50, w: 100, h: 50 }));
 check('a drag inside the screen is untouched',
-    same(dragRect(10.4, 20.6, 100.2, 50.1, 1707, 960), { x: 10, y: 21, w: 101, h: 50 }));
+    same(dragRect(10.4, 20.6, 100.2, 50.1, { x: 0, y: 0, w: 1707, h: 960 }), { x: 10, y: 21, w: 101, h: 50 }));
 
 // --- Screen mode Capture --------------------------------------------------------
 // Three screens, all frozen. The tool sits on DP-1 (home), the user chose DP-3.
@@ -248,6 +255,123 @@ check('no screen known: an unnamed live capture', same(screenCapture(overlays, n
     check('a monitor object GTK made again would not have matched by identity',
         !sameObject({ connector: 'DP-3', home: plan.home, monitor: { cycle: 7 } }, plan) &&
         sortOverlays([plan], [{ connector: 'DP-3', home: plan.home, monitor: { cycle: 7 }, dirty: true }]).pairs[0][1] !== null);
+}
+
+// A region across screens: a 1920x1080 screen at 100% between a 2560x1440 one at 150%
+// on its left (1707x960) and a portrait one that starts higher.
+{
+    const left = { name: 'left', origin: { x: 0, y: 0 }, size: { w: 1707, h: 960 } };
+    const mid = { name: 'mid', origin: { x: 1707, y: 0 }, size: { w: 1920, h: 1080 } };
+    const tall = { name: 'tall', origin: { x: 3627, y: -400 }, size: { w: 1080, h: 1920 } };
+    const all = [left, mid, tall];
+    check('the desktop box is around every screen, seen from one of them',
+        same(desktopBox(mid.origin, all), { x: -1707, y: -400, w: 4707, h: 1920 }));
+    check('the desktop box of one screen is that screen',
+        same(desktopBox(tall.origin, [tall]), { x: 0, y: 0, w: 1080, h: 1920 }));
+    const box = desktopBox(mid.origin, all);
+    check('a drag from the middle screen runs onto the left one',
+        same(dragRect(100, 100, -600, 200, box), { x: -500, y: 100, w: 600, h: 200 }));
+    check('a drag stops at the edge of the desktop',
+        same(dragRect(100, 100, 9000, 9000, box), { x: 100, y: 100, w: 2900, h: 1420 }));
+
+    const names = (parts) => parts.map((q) => q.on.name).join(' ');
+    const r = { x: -500, y: 100, w: 600, h: 200 };
+    const parts = regionParts(r, mid.origin, all);
+    check('a region over two screens has a part on each, the largest first', names(parts) === 'left mid');
+    check('its part on the left screen',
+        parts[0].x === 1207 && parts[0].y === 100 && parts[0].w === 500 && parts[0].h === 200 && same(parts[0].at, { x: 0, y: 0 }));
+    check('its part on the middle screen',
+        parts[1].x === 0 && parts[1].y === 100 && parts[1].w === 100 && parts[1].h === 200 && same(parts[1].at, { x: 500, y: 0 }));
+    check('a region that ends at the edge is on one screen',
+        names(regionParts({ x: 0, y: 0, w: 1920, h: 1080 }, mid.origin, all)) === 'mid');
+    check('a region above the shorter screens is on none',
+        regionParts({ x: 0, y: -300, w: 500, h: 200 }, mid.origin, all).length === 0);
+
+    // Two screens with the same pixels: the parts are copied, side by side.
+    const right = { name: 'right', origin: { x: 1920, y: 0 }, size: { w: 1920, h: 1080 } };
+    const first = { name: 'first', origin: { x: 0, y: 0 }, size: { w: 1920, h: 1080 } };
+    const flat = regionParts({ x: 1900, y: 10, w: 120, h: 50 }, first.origin, [first, right])
+        .map((q) => ({ ...q, img: { w: 1920, h: 1080 } }));
+    const plan = stitchPlan({ w: 120, h: 50 }, flat);
+    check('the picture has the size of the region', plan.w === 120 && plan.h === 50 && !plan.gaps);
+    check('the right screen fills the right part',
+        same(plan.pieces[0].src, { x: 0, y: 10, w: 100, h: 50 }) && same(plan.pieces[0].dst, { x: 20, y: 0, w: 100, h: 50 }));
+    check('the left screen fills the left part',
+        same(plan.pieces[1].src, { x: 1900, y: 10, w: 20, h: 50 }) && same(plan.pieces[1].dst, { x: 0, y: 0, w: 20, h: 50 }));
+
+    // Mixed scales: the sharper screen gives the scale, the other one is enlarged.
+    const mixed = parts.map((q) => ({ ...q, img: q.on === left ? { w: 2560, h: 1440 } : { w: 1920, h: 1080 } }));
+    const sharp = stitchPlan(r, mixed);
+    check('the picture has the pixels of the sharper screen', sharp.w === 900 && sharp.h === 300);
+    check('the sharper screen is copied pixel by pixel',
+        sharp.pieces[0].src.w === sharp.pieces[0].dst.w && sharp.pieces[0].src.h === sharp.pieces[0].dst.h);
+    check('the other one is enlarged up to it', sharp.pieces[1].src.w === 100 && sharp.pieces[1].dst.w === 150);
+    check('the parts meet without a gap', sharp.pieces[0].dst.x + sharp.pieces[0].dst.w === sharp.pieces[1].dst.x);
+
+    // Every split of a region at 150%, and no part ever reads outside its frame.
+    let bad = 0;
+    for (let x = 1000; x < 1707; x += 7) {
+        for (const w of [708, 1111, 1900]) {
+            const q = { x, y: 3, w, h: 501 };
+            const img = (on) => ({ w: Math.round(on.size.w * 1.5), h: Math.round(on.size.h * 1.5) });
+            const z = stitchPlan(q, regionParts(q, left.origin, [left, mid]).map((e) => ({ ...e, img: img(e.on) })));
+            const byX = [...z.pieces].sort((a, b) => a.dst.x - b.dst.x);
+            const inside = byX.every(({ part, src, dst }) => src.x >= 0 && src.y >= 0 &&
+                src.x + src.w <= part.img.w && src.y + src.h <= part.img.h && src.w === dst.w && src.h === dst.h);
+            if (!inside || byX[0].dst.x !== 0 || byX[0].dst.w !== byX[1].dst.x || byX[1].dst.x + byX[1].dst.w !== z.w) bad += 1;
+        }
+    }
+    check('no split of a region leaves a gap, blurs, or reads outside a frame', bad === 0);
+
+    const tallPart = { x: 1900, y: -200, w: 400, h: 400 };
+    const gap = stitchPlan(tallPart, regionParts(tallPart, mid.origin, all).map((q) => ({ ...q, img: q.on.size })));
+    check('a corner without a screen counts as a gap', gap.gaps && gap.w === 400 && gap.h === 400);
+}
+
+// The picture itself, from two small screens of one color each: a red one with 40x30
+// pixels at 100%, and right of it a blue one with 80x60 pixels at 200%.
+{
+    const dir = GLib.dir_make_tmp('shot-stitch-XXXXXX');
+    const frame = (name, alpha, w, h, color) => {
+        const pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, alpha, 8, w, h);
+        pb.fill(color);
+        const file = `${dir}/${name}.png`;
+        pb.savev(file, 'png', [], []);
+        return file;
+    };
+    const red = { origin: { x: 0, y: 0 }, size: { w: 40, h: 30 } };
+    const blue = { origin: { x: 40, y: 0 }, size: { w: 40, h: 30 } };
+    const out = `${dir}/out.png`;
+    const pixel = (pb, x, y) => {
+        const n = pb.get_n_channels();
+        const at = y * pb.get_rowstride() + x * n;
+        return [...pb.read_pixel_bytes().get_data().slice(at, at + n)].join(' ');
+    };
+    // The Core's frames have an alpha channel. Another source may leave it out.
+    for (const alpha of [true, false]) {
+        const files = new Map([[red, frame('red', alpha, 40, 30, 0xff0000ff)], [blue, frame('blue', alpha, 80, 60, 0x0000ffff)]]);
+        const taken = (r) => {
+            stitch(r, regionParts(r, red.origin, [red, blue]).map((p) => ({ ...p, file: files.get(p.on) })), out);
+            return GdkPixbuf.Pixbuf.new_from_file(out);
+        };
+        const pb = taken({ x: 10, y: 5, w: 50, h: 20 });
+        check(`the picture is as sharp as the sharper screen (alpha ${alpha})`, pb.get_width() === 100 && pb.get_height() === 40);
+        check(`it shows both screens up to the edge between them (alpha ${alpha})`,
+            pixel(pb, 0, 0) === '255 0 0 255' && pixel(pb, 59, 39) === '255 0 0 255' &&
+            pixel(pb, 60, 0) === '0 0 255 255' && pixel(pb, 99, 39) === '0 0 255 255');
+        const gap = taken({ x: 30, y: 20, w: 20, h: 20 });
+        check(`it is clear where no screen is (alpha ${alpha})`,
+            pixel(gap, 0, 0) === '255 0 0 255' && pixel(gap, 39, 0) === '0 0 255 255' && pixel(gap, 5, 39).endsWith(' 0'));
+    }
+    let threw = false;
+    try {
+        stitch({ x: 0, y: 0, w: 9, h: 9 }, regionParts({ x: 0, y: 0, w: 9, h: 9 }, red.origin, [red]).map((p) => ({ ...p, file: `${dir}/none.png` })), out);
+    } catch (e) {
+        threw = true;
+    }
+    check('a frame that is gone is an error, not a black picture', threw);
+    for (const f of ['red', 'blue', 'out']) GLib.unlink(`${dir}/${f}.png`);
+    GLib.rmdir(dir);
 }
 
 if (failures) {
