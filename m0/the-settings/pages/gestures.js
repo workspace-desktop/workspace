@@ -110,6 +110,7 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
 
     let destroyed = false;
     let recording = 0;    // id of the recording in flight, 0 for none
+    let recordings = 0;   // counts them all, so a late answer meets no new one
     let countdown = 0;    // its countdown timer
     let mode = 'list';
 
@@ -218,7 +219,7 @@ export function buildGestures(ctx, { onBack, record = recordGesture, cancel = ca
         stopRecording();
         mode = 'record';
         clear();
-        const id = (recording = (recording % 1e9) + 1);
+        const id = recording = ++recordings;
 
         const panel = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL, spacing: 10, halign: Gtk.Align.FILL,

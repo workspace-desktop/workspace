@@ -152,6 +152,7 @@ async function runChild() {
         <method name="CancelGestureRecording"/>
     </interface></node>`;
     let pendingCall = null;
+    let lateCall = null;
     const fake = Gio.DBusExportedObject.wrapJSObject(iface, {
         RecordGestureAsync([timeoutMs], invocation) {
             records++;
@@ -159,6 +160,10 @@ async function runChild() {
             const next = answers.shift();
             if (next === 'hold') {
                 pendingCall = invocation;
+                return;
+            }
+            if (next === 'late') {
+                lateCall = invocation; // a cancel does not bring the answer at once
                 return;
             }
             if (next instanceof Error) {
@@ -254,6 +259,19 @@ async function runChild() {
     button(pageW, 'Cancel').emit('clicked');
     await wait(10);
     assert(labels(pageW).includes('Add gesture'), 'Cancel returns to the list');
+
+    // 4b. Cancelled and started again before the first answer: it ends nothing.
+    answers.push('late', 'hold');
+    button(pageW, 'Add gesture').emit('clicked');
+    await until('the first call', () => lateCall !== null);
+    button(pageW, 'Cancel').emit('clicked');
+    button(pageW, 'Add gesture').emit('clicked');
+    await until('the second call', () => pendingCall !== null);
+    lateCall.return_value(new GLib.Variant('(s)', ['']));
+    await wait(60);
+    assert(labels(pageW).includes('Do the gesture on your touchpad now'), `the late answer changed the page: ${labels(pageW)}`);
+    button(pageW, 'Cancel').emit('clicked');
+    await until('the end of the second call', () => pendingCall === null);
 
     // 5. Leaving the page mid-recording cancels it in the Core.
     answers.push('hold');
