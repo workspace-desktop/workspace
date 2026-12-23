@@ -9,7 +9,7 @@ import System from 'system';
 import { runMain, stdin } from '../lib/stdio.js';
 import { loadPicture } from '../lib/pictures.js';
 import { startInSandbox } from '../lib/sandbox.js';
-import { readAll } from '../lib/lines.js';
+import { readAll, readStart } from '../lib/lines.js';
 
 const scratch = GLib.Dir.make_tmp('widget-tests-XXXXXX');
 let n = 0;
@@ -162,6 +162,9 @@ return { type: 'text', text: out.join() };`);
     const loud = { permissions: { commands: { loud: { run: ['python3', '-c', 'import sys; sys.stderr.write("e" * 400000); print("done")'], when: 'refresh' } } } };
     r = await run(fn('return (await ctx.run("loud")).text();'), loud);
     is('a command may write much to stderr', r.tree?.text === 'done' && r.ms < 10000, r);
+    // The pipe is read in parts of 64 KB, and the 65536th byte is in the middle of a letter.
+    const words = `x${'é'.repeat(40000)}`;
+    is('no letter of it breaks between two reads', await readStart(Gio.MemoryInputStream.new_from_bytes(new GLib.Bytes(new TextEncoder().encode(words))), 200000) === words);
     r = await run(fn('console.log("x".repeat(400000)); console.log("y".repeat(400000)); return "done";'));
     is('and so may a widget', r.tree?.text === 'done' && r.ms < 10000, r);
 

@@ -2,6 +2,15 @@
 // never stops writing cannot fill this process. No GTK.
 import GLib from 'gi://GLib';
 
+// The bytes of `parts` as text. They are joined first, because one letter can
+// begin in one part and end in the next.
+function textOf(parts, size) {
+    const all = new Uint8Array(size);
+    let at = 0;
+    for (const p of parts) { all.set(p, at); at += p.length; }
+    return new TextDecoder().decode(all);
+}
+
 /**
  * Call `onLine(text)` for every line of `stream`. The promise resolves at the
  * end and rejects when a line is longer than `max` bytes.
@@ -10,12 +19,10 @@ export function readLines(stream, max, onLine) {
     let parts = [];
     let size = 0;
     const take = () => {
-        const all = new Uint8Array(size);
-        let at = 0;
-        for (const p of parts) { all.set(p, at); at += p.length; }
+        const text = textOf(parts, size);
         parts = [];
         size = 0;
-        return new TextDecoder().decode(all);
+        return text;
     };
     return new Promise((resolve, reject) => {
         const next = () => stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, null, (s, res) => {
@@ -58,7 +65,7 @@ export function readStart(stream, max) {
             let chunk;
             try { chunk = s.read_bytes_finish(res).toArray(); } catch (e) { chunk = []; }
             if (chunk.length === 0) {
-                resolve(kept.map((b) => new TextDecoder().decode(b)).join(''));
+                resolve(textOf(kept, size));
                 return;
             }
             if (size < max) {
