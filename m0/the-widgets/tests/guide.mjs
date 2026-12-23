@@ -119,6 +119,8 @@ runMain(async () => {
         is(`a next time of ${JSON.stringify(next)} is none`, l.next === undefined && l.at === 0 && l.tree.text === 'x' && l.version === 'v', l);
     }
     is('a clock or countdown with a damaged time is no tree', lastOf({ tree: { type: 'countdown', to: {} }, at: 1, next: 2 }).tree === null);
+    const broken = lastOf({ tree: { type: { toString: 0 } }, size: [{ toString: 0 }], at: 1, next: 2, error: { message: {} } });
+    is('a damaged last.json gives no tree, size or error', broken.tree === null && broken.size === undefined && broken.error === null, broken);
     is('no next refresh stays none', lastOf({ tree: null, at: 1, next: 0 }).next === 0);
     // Delete leaves no empty state folder (review 4, nit 8).
     forget('esc');

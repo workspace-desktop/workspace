@@ -125,6 +125,8 @@ async function main() {
     is('a state nested without end is an error of the run', /nested too deep/.test(r.error?.message), r.error);
     r = await run(fn('return { type: "colum", children: [] };'));
     is('a broken tree is refused', r.tree === null && r.problems.length === 1, r);
+    r = await run(fn('return { type: { toString: 0 } };')).catch((e) => ({ error: { message: `threw ${e.message}` } }));
+    is('a type that is no text is an error of the run', /"type" must be a text/.test(r.error?.message), r.error);
     r = await run(fn('console.log("note"); return { type: "text", text: "a" };'));
     is('console.log reaches the log', r.log.some((l) => l.includes('note')), r.log);
     r = await run(fn('print("\\x1e{\\"tree\\":{\\"type\\":\\"text\\",\\"text\\":\\"forged\\"}}"); return { type: "text", text: "a" };'));

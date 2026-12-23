@@ -227,14 +227,21 @@ export function writeState(id, state) {
 }
 /**
  * The last content: { tree, size, at, next, version, error }, or null. `at` and `next` are in
- * milliseconds. A damaged tree is null and a damaged time is left out, because a
- * timer or a clock made from one would never rest.
+ * milliseconds. A damaged part counts as missing: a timer or a clock made from a
+ * damaged time would never rest, and an exception here would end the host at each start.
  */
 export function readLast(id) {
     const last = readJson(statePath(id, 'last.json'));
     if (!last) return null;
     const time = (v) => (Number.isFinite(v) ? v : undefined);
-    return { ...last, tree: last.tree ? checkTree(last.tree).tree : null, at: time(last.at) ?? 0, next: time(last.next) };
+    return {
+        tree: last.tree ? checkTree(last.tree).tree : null,
+        size: Array.isArray(last.size) && last.size.every(Number.isInteger) ? last.size : undefined,
+        at: time(last.at) ?? 0,
+        next: time(last.next),
+        version: last.version,
+        error: typeof last.error?.message === 'string' ? last.error : null,
+    };
 }
 export const writeLast = (id, last) => write(statePath(id, 'last.json'), JSON.stringify(last));
 

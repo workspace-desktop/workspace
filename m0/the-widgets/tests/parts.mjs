@@ -176,6 +176,26 @@ wrong({ type: 'column', children: Array(99).fill({ type: 'column', children: Arr
 let deep = 'x';
 for (let i = 0; i < 20; i++) deep = { type: 'column', children: [deep] };
 wrong(deep, /levels deep/);
+wrong({ type: { toString: 0 } }, /"type" must be a text/);
+// A value of any kind in any place of a tree or a widget.json gives an answer, never an exception.
+{
+    const odd = [{ toString: 0 }, [{ toString: 0 }], [], {}, null, 0, -1, true, '', '__proto__'];
+    const paths = function* (v, path = []) { yield path; if (v && typeof v === 'object') for (const k of Object.keys(v)) yield* paths(v[k], [...path, k]); };
+    const put = (v, path, x) => {
+        if (path.length === 0) return x;
+        const out = structuredClone(v);
+        path.slice(0, -1).reduce((o, k) => o[k], out)[path.at(-1)] = x;
+        return out;
+    };
+    const thrown = (v, f) => [...paths(v)].flatMap((path) => odd.map((x) => { try { f(put(v, path, x)); return null; } catch (e) { return `${path.join('.')}: ${e.message}`; } })).filter(Boolean);
+    const tree = { type: 'column', children: [{ type: 'chart', kind: 'bar', values: [1], labels: ['a'], describe: 'x' }, { type: 'ring', from: 1, to: 2, describe: 'x' }, { type: 'dots', items: [{ label: 'M', state: 'on' }], describe: 'x' },
+        { type: 'button', label: 'a', action: { event: 'x', value: 1 } }, { type: 'link', text: 'a', url: 'https://a.com' }, { type: 'image', src: 'a.png', describe: 'x' }, { type: 'countdown', to: 1 }, { type: 'icon', letter: 'a' }] };
+    const manifest = { name: 'A', description: 'B', size: { default: [3, 2], min: [1, 1], max: [6, 4] }, refreshMinutes: 5, permissions: { web: ['a.com', { setting: 'u', local: true }], commands: { c: { run: ['ls'], when: 'click' } }, open: { apps: ['org.x'] } },
+        settings: [{ key: 'c', type: 'choice', label: 'C', choices: [{ value: 'a', label: 'A' }], default: 'a' }, { key: 'u', type: 'url', label: 'U' }] };
+    is('both are right to begin with', checkTree(tree).tree && read(manifest).manifest, [checkTree(tree).problems, read(manifest).problems]);
+    is('no value makes the check of a tree throw', thrown(tree, checkTree).length === 0, thrown(tree, checkTree).slice(0, 3));
+    is('no value makes the check of widget.json throw', thrown(manifest, read).length === 0, thrown(manifest, read).slice(0, 3));
+}
 is('markup stays text', checkTree({ type: 'text', text: '<b>x</b>' }).tree.text === '<b>x</b>');
 is('letters that turn the line around go', checkTree('a‮b').tree.text === 'ab');
 // As they come from the sandbox: names every object has are no fields.

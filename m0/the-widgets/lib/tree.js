@@ -133,6 +133,8 @@ export function checkTree(raw, { allowed = null } = {}) {
             return null;
         }
         if (depth > LIMITS.depth) { bad(where, `is more than ${LIMITS.depth} levels deep`); return null; }
+        // Only a text may be looked up: an object can throw when it is made into one.
+        if (node.type !== undefined && typeof node.type !== 'string') { bad(where, '"type" must be a text'); return null; }
         const fields = Object.hasOwn(NODES, node.type) ? NODES[node.type] : null;
         if (!fields) {
             const meant = own(MEANT.type, String(node.type).toLowerCase().replace(/[^a-z]/g, ''));
