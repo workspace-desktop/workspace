@@ -9,7 +9,7 @@ import test from 'node:test';
 import { ROOM, ROOMS, SHOTS, agentLine } from '../copy.js';
 import { Runner, lesson } from '../lessons.js';
 import { contrast, palette } from '../palette.js';
-import { barItems, keyLabel, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
+import { barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
 
 const KEYS = {
     overview: 'Tap Super', appGrid: 'Double-tap Super', launcher: 'Super + Space', switch: 'Alt + Tab', fullScreen: 'Super + Ctrl + F',
@@ -94,6 +94,24 @@ test('what an earlier lesson could not put back stays noted', () => {
     // Also when that lesson has the setting and did not touch it.
     const both = noted({ theme: left.theme }, ['theme', 'accent'], value);
     assert.deepEqual(unnoted(both, ['theme', 'accent']), { theme: { ...left.theme, left: true } });
+});
+
+test('the practice workspace gets its layout back', () => {
+    const place = (v) => parseState(JSON.stringify({ place: v })).place;
+    for (const bad of [null, 3, [], { ws: 1 }, { ws: '1', was: 'tiled' }]) assert.equal(place(bad), null);
+    const p = place({ ws: 1, was: 'tiled', now: 'tiled', next: 'floating' });
+    const mine = [{ workspace: 0 }];
+    const practice = [...mine, { workspace: 1, sample: true }, { workspace: 1 }];
+    for (const live of [true, false]) {
+        assert.equal(layoutOwed(p, ['chill', 'floating'], practice, live), true, 'with practice windows');
+        assert.equal(layoutOwed(p, ['chill', 'floating'], mine, live), true, 'after they closed');
+        assert.equal(layoutOwed(p, ['chill', 'tiled'], mine, live), false, 'nothing changed');
+        assert.equal(layoutOwed(p, ['chill', 'floating'], [{ workspace: 1 }], live), false, 'somebody else is there');
+        assert.equal(layoutOwed(p, ['chill'], mine, live), false, 'it is gone');
+    }
+    // The person chose another layout during the lesson, or after a crash.
+    assert.equal(layoutOwed(p, ['chill', 'rows'], mine, true), true);
+    assert.equal(layoutOwed(p, ['chill', 'rows'], mine, false), false);
 });
 
 test('a lesson looks at its own windows', () => {

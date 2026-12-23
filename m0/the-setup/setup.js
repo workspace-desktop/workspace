@@ -247,12 +247,18 @@ function dropUndo() {
  */
 async function undoLeftover() {
     const undo = readJson(UNDO);
-    if (!undo?.config || !undo.theme) return true;
+    if (!undo?.config || !undo.theme) {
+        // A note that cannot be read helps nobody, and the session starts the setup as long as there is one.
+        dropUndo();
+        return true;
+    }
     // Another wizard that is open now still needs it.
     const [, line] = (() => {
         try { return GLib.file_get_contents(`/proc/${Number(undo.pid)}/cmdline`); } catch (e) { return [false, null]; }
     })();
-    if (line && new TextDecoder().decode(line).includes('setup.js')) return true;
+    // After a restart of the computer this process can have the number in the note.
+    const other = Number(undo.pid) !== new Gio.Credentials().get_unix_pid();
+    if (other && line && new TextDecoder().decode(line).includes('setup.js')) return true;
     // What the wizard last wrote there, or null when the file is as it was before.
     const mine = (list, path, before) => {
         const now = readBytes(path);

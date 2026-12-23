@@ -15,8 +15,11 @@ export function parseState(text) {
     } catch (e) { /* a broken file is a fresh start */ }
     if (!plain(raw)) raw = {};
     const done = Array.isArray(raw.done) ? raw.done.filter((id, i, all) => typeof id === 'string' && all.indexOf(id) === i) : [];
+    const { place } = raw;
     return {
         ...raw,
+        // The practice workspace of a lesson that did not end: { ws, was, now, next }, layouts as in `undo`.
+        place: plain(place) && Number.isInteger(place.ws) && typeof place.was === 'string' ? place : null,
         version: Number.isInteger(raw.version) && raw.version > VERSION ? raw.version : VERSION,
         done,
         muted: raw.muted === true,
@@ -31,6 +34,17 @@ export function parseState(text) {
  * `now` its value. After a crash (not `live`) any other value is somebody's newer choice.
  */
 export const owed = (v, now, live) => now !== v.was && (live || now === v.now || ('next' in v && now === v.next));
+
+/**
+ * Whether the practice workspace still has to get its layout back. It holds practice
+ * windows or nothing. With other windows it may be another workspace by now, because
+ * the numbers move up when an empty one goes.
+ */
+export function layoutOwed(place, layouts, windows, live) {
+    const now = layouts[place.ws];
+    const there = windows.filter((w) => w.workspace === place.ws);
+    return now !== undefined && owed(place, now, live) && (!there.length || there.some((w) => w.sample));
+}
 
 /**
  * The notes for a lesson that changes `keys`, whose values now are value(key). What an

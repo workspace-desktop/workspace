@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { barItems, keyLabel, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
+import { barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -98,7 +98,7 @@ class Tour {
             return GLib.SOURCE_REMOVE;
         });
         // A tour that died in a lesson left a note of what to put back.
-        if (this.state.undo) this.restored = this.putBack();
+        if (this.state.undo || this.state.place) this.restored = this.putAllBack();
     }
 
     // --- look --------------------------------------------------------------------
@@ -531,7 +531,9 @@ class Tour {
         const room = this.room = { id, def, keep: false, opened: [] };
         // F6 goes between the sample windows and the card, unless Voice listens for it.
         this.ui.cardKey = cfg.voice?.enabled === true && cfg.voice.key === 'F6' ? 'F5' : 'F6';
-        const up = await this.world.start();
+        // First what an earlier tour left, so the lesson starts from the person's own settings.
+        await this.restored;
+        const up = this.room === room && await this.world.start();
         // The person can leave while the room is still being made ready.
         if (this.room !== room) return;
         if (!up) def.off ??= 'The desktop does not answer. This room needs the Workspace compositor.';
@@ -544,8 +546,6 @@ class Tour {
         card.open(id, def, viewed(this.state), this.state.muted || this.music.broken);
         if (faded) animate(faded.get_child(), 200, this.ui.reduced, (p) => { if (this.main === faded) faded.get_child().set_opacity(1 - p); }, () => this.main === faded && this.dropWindow());
         if (def.off) return;
-        await this.restored;
-        if (this.room !== room) return;
         if (def.changes.length) this.remember(def.changes);
         if (def.controls === 'look') {
             this.look = lookControls(this.ui, (k, v) => this.change(k, v), this.world.state.theme);
@@ -574,11 +574,11 @@ class Tour {
         if (free !== s.active) await world.activate(free);
         if (this.room !== room) return false;
         const mode = s.layouts[free];
-        room.place = { ws: free, mode };
-        if (room.def.layout && !room.def.layout(mode)) {
-            await world.setLayout(free, 'floating');
-            room.place.mine = true;
-        }
+        const other = room.def.layout && !room.def.layout(mode);
+        room.placed = typeof mode === 'string';
+        const kept = this.save({ place: room.placed ? { ws: free, was: mode, now: mode, ...(other ? { next: 'floating' } : {}) } : null });
+        // As with the settings: no note, no change.
+        if (other && kept) await world.setLayout(free, 'floating');
         await world.noteLaunch(this.connector);
         if (this.room !== room) return false;
         this.samples.show(room.def.samples);
@@ -681,6 +681,10 @@ class Tour {
                 this.card.keepSwitch(this.room.keep);
             }
         }
+        const { place } = this.state;
+        const layout = place && this.room?.placed ? s.layouts[place.ws] : undefined;
+        if (layout !== undefined && layout !== place.now && s.windows.some((w) => w.sample && w.workspace === place.ws))
+            this.save({ place: { ws: place.ws, was: place.was, now: layout } });
         this.runner?.update(s);
         const open = s.windows.some((w) => w.app_id === SETTINGS && w.geometry.width > 0);
         if (open !== this.settingsOpen && this.room?.opened.length) {
@@ -810,10 +814,7 @@ class Tour {
         const steps = [
             () => room.opened.forEach((p) => p.send_signal(15)),
             () => s.overview && world.overview(0),
-            () => {
-                const { ws, mode } = room.place ?? {};
-                return mode && s.layouts[ws] !== mode && world.state.windows.some((w) => w.sample && w.workspace === ws) && world.setLayout(ws, mode);
-            },
+            () => room.placed && this.putLayoutBack(world.state),
             () => this.samples.close(),
             async () => {
                 if (!room.home) return;
@@ -822,7 +823,11 @@ class Tour {
                 const w = world.state.windows.find((x) => room.home.ids.includes(x.id));
                 await world.activate(w ? w.workspace : Math.min(room.home.active, world.state.count - 1));
             },
-            () => (room.keep ? this.save({ undo: unnoted(this.state.undo, room.def.changes) }) : room.def.changes.length && this.putBack(room.def.changes)),
+            async () => {
+                if (!room.keep) return room.def.changes.length && this.putBack(room.def.changes);
+                await this.changing?.catch(() => null);
+                return this.save({ undo: unnoted(this.state.undo, room.def.changes) });
+            },
         ];
         for (const step of steps) {
             try {
@@ -841,7 +846,18 @@ class Tour {
     change(key, value) {
         // One after the other, so putBack() waits for all of them.
         const before = this.changing?.catch(() => null);
-        this.changing = before ? before.then(() => this.world.change(key, value)) : this.world.change(key, value);
+        const change = async () => {
+            await before;
+            const done = await this.world.change(key, value);
+            const { undo } = this.state;
+            // From here on it is this lesson's change, and no longer what an earlier one left.
+            if (done !== false && undo?.[key]?.left) {
+                delete undo[key].left;
+                this.save({ undo });
+            }
+            return done;
+        };
+        this.changing = change();
         return this.changing;
     }
 
@@ -857,8 +873,28 @@ class Tour {
         const { undo } = this.state;
         if (!undo?.[key] || this.undoing) return true;
         undo[key].next = value;
-        delete undo[key].left;
         return this.save({ undo });
+    }
+
+    /** What a tour that died in a lesson left behind. */
+    async putAllBack() {
+        await this.putLayoutBack().catch((e) => logError(e, 'tour: putting the layout back'));
+        if (this.state.undo) await this.putBack();
+    }
+
+    /** `desk` is the desktop while a lesson runs. Without it, a layout that changed since is somebody's choice. */
+    async putLayoutBack(desk = null) {
+        const { place } = this.state;
+        const now = place && (desk ?? await this.world.workspaces());
+        // The note stays when the Core does not answer.
+        if (!now) return;
+        if (layoutOwed(place, now.layouts, now.windows, desk !== null)) {
+            await this.world.setLayout(place.ws, place.was);
+            // The Core answers before it has done it, and a lesson that starts now reads the layout.
+            for (let i = 0; i < 20 && (await this.world.workspaces())?.layouts[place.ws] !== place.was; i++)
+                await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
+        }
+        this.save({ place: null });
     }
 
     /**

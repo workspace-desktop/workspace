@@ -150,6 +150,12 @@ export class World {
         this.closeLetter();
     }
 
+    /** The layouts and the windows, also before start(). Null when the Core does not answer. */
+    async workspaces() {
+        const [layouts, all] = await Promise.all([get('Workspaces', 'Layouts'), get('Windows', 'Windows')]);
+        return layouts === null || !all ? null : { layouts: list(layouts), windows: all };
+    }
+
     /** Read the list again. Signals that arrive meanwhile lead to one more read, and everybody waits for that. */
     windows() {
         this.again = true;

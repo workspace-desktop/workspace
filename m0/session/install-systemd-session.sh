@@ -437,7 +437,7 @@ EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } 
 EXEC_M=$(printf '%s' "$PREFIX/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$HERE/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
-# The tour, so the search finds it. Its icon lives beside it.
+# The tour, so its windows have a name and an icon. The icon lives beside it.
 EXEC_T=$(printf '%s' "$PREFIX/the-tour/run-tour.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$PREFIX/the-tour/org.theshell.Tour.svg" \
     awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } /^Icon=/ { print ENVIRON["ICON_LINE"]; next } { print }' \
