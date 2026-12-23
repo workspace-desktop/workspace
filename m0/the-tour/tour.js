@@ -77,7 +77,8 @@ class Tour {
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), this.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10);
         this.world = new World((s) => this.changed(s), (f) => this.flag(f));
         this.world.note = (k, v) => this.intend(k, v);
-        this.world.noteLayout = (ws, mode) => this.state.place !== null
+        this.world.practice = () => this.state.place?.ws;
+        this.world.noteLayout = (ws, mode) => this.room?.placed === true
             && this.save({ place: aimed(this.state.place, ws, this.world.state.layouts, mode) });
         this.samples = new Samples(app, this.ui, () => this.card?.grab());
         this.samples.onClosed = (name) => this.reopen(name);
@@ -514,7 +515,8 @@ class Tour {
         try {
             const from = this.main?.get_surface() ?? this.card?.win.get_surface();
             this.connector = (from && Gdk.Display.get_default().get_monitor_at_surface(from))?.get_connector() ?? '';
-            if (this.room) await this.leaveRoom();
+            // Also when the last room is still being cleared: that would close this one's card.
+            await this.leaveRoom();
             this.music.play('door');
             this.music.hush(true);
             await this.begin(id);
@@ -535,6 +537,8 @@ class Tour {
         this.ui.cardKey = cfg.voice?.enabled === true && cfg.voice.key === 'F6' ? 'F5' : 'F6';
         // First what an earlier tour left, so the lesson starts from the person's own settings.
         await this.restored;
+        // What the last room could not put back, for example because the Core was busy.
+        if (this.state.place) await this.putLayoutBack().catch((e) => logError(e, 'tour: putting the layout back'));
         const up = this.room === room && await this.world.start();
         // The person can leave while the room is still being made ready.
         if (this.room !== room) return;
@@ -548,7 +552,10 @@ class Tour {
         card.open(id, def, viewed(this.state), this.state.muted || this.music.broken);
         if (faded) animate(faded.get_child(), 200, this.ui.reduced, (p) => { if (this.main === faded) faded.get_child().set_opacity(1 - p); }, () => this.main === faded && this.dropWindow());
         if (def.off) return;
-        if (def.changes.length) this.remember(def.changes);
+        if (def.changes.length) {
+            this.remember(def.changes);
+            room.noted = true;
+        }
         if (def.controls === 'look') {
             this.look = lookControls(this.ui, (k, v) => this.change(k, v), this.world.state.theme);
             this.look.sync(this.world.state);
@@ -577,10 +584,13 @@ class Tour {
         if (this.room !== room) return false;
         const mode = s.layouts[free];
         const other = room.def.layout && !room.def.layout(mode);
-        room.placed = typeof mode === 'string';
-        const kept = this.save({ place: room.placed ? { ws: free, was: mode, now: mode, ...(other ? { next: 'floating' } : {}) } : null });
+        // An older note that is still open stays, and then this lesson changes no layout.
+        const open = this.state.place;
+        room.placed = typeof mode === 'string' && (!open || open.ws === free);
+        const was = open && owed(open, mode, false) ? open.was : mode;
+        const kept = room.placed && this.save({ place: { ws: free, was, now: mode, ...(other ? { next: 'floating' } : {}) } });
         // As with the settings: no note, no change.
-        if (other && room.placed && kept) await world.setLayout(free, 'floating');
+        if (other && kept) await world.setLayout(free, 'floating');
         await world.noteLaunch(this.connector);
         if (this.room !== room) return false;
         this.samples.show(room.def.samples);
@@ -826,7 +836,8 @@ class Tour {
                 await world.activate(w ? w.workspace : Math.min(room.home.active, world.state.count - 1));
             },
             async () => {
-                if (!room.keep) return room.def.changes.length && this.putBack(room.def.changes);
+                // Without its own note this lesson changed nothing, and what is open is from an earlier one.
+                if (!room.keep || !room.noted) return room.def.changes.length && this.putBack(room.noted ? room.def.changes : []);
                 await this.changing?.catch(() => null);
                 return this.save({ undo: unnoted(this.state.undo, room.def.changes) });
             },
@@ -874,6 +885,8 @@ class Tour {
     intend(key, value) {
         const { undo } = this.state;
         if (!undo?.[key] || this.undoing) return true;
+        // Another choice can be on its way since the last note.
+        undo[key].now = this.world.value(key);
         undo[key].next = value;
         return this.save({ undo });
     }

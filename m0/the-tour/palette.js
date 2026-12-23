@@ -70,7 +70,7 @@ function popFor(accent) {
 
 /** Every colour the tour draws with. `accent` is '#rrggbb'. */
 export function palette(accent, dark) {
-    const acc = parseHex(accent) ? accent.toLowerCase() : '#3584e4';
+    const acc = parseHex(accent) ? accent.trim().toLowerCase() : '#3584e4';
     const pop = popFor(acc);
     const base = dark ? {
         paper: mix(acc, '#0a0f1f', 0.2), ink: '#f2f4fb', soft: '#c3cadf', wall: '#e9eefb',

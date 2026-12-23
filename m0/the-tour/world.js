@@ -223,7 +223,9 @@ export class World {
         case 'state': return this.setState(...a);
         case 'layout': {
             // Only where nothing but the practice windows is, wherever the person is now.
-            const at = s.windows.find((w) => w.sample && s.windows.every((o) => o.sample || o.workspace !== w.workspace));
+            const fit = s.windows.filter((w) => w.sample && s.windows.every((o) => o.sample || o.workspace !== w.workspace));
+            // The person may have moved one of them, so the workspace of the note comes first.
+            const at = fit.find((w) => w.workspace === this.practice?.()) ?? fit[0];
             if (!at) throw new Error('no workspace with only practice windows');
             if (this.noteLayout?.(at.workspace, a[0]) === false) throw new Error('the layout could not be noted');
             // Leaving an empty workspace gives those after it new numbers, so arrange before going there.

@@ -42,10 +42,17 @@ async function run() {
     check(await show(1, [[0, false], [1, true], [1, true]]) === '[[1,"tiled"]]', 'the practice workspace is showing');
     check(await show(0, [[0, false], [1, true], [1, true]]) === '[[1,"tiled"],["activate",1]]', 'it arranges them, then goes there: the switch can renumber');
     check(await show(0, [[0, false], [0, true], [1, true]]) === '[[1,"tiled"],["activate",1]]', 'a practice window among others does not count');
+    world.practice = () => 2;
+    check(await show(1, [[1, true], [2, true]]) === '[[2,"tiled"],["activate",2]]', 'the workspace of the note comes before one a window was moved to');
+    world.practice = () => 0;
+    check(await show(1, [[0, false], [1, true]]) === '[[1,"tiled"]]', 'a new number');
+    noted.length = 0;
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
-    check(JSON.stringify(noted) === '[[1,"tiled",0],[1,"tiled",0],[1,"tiled",0]]', 'the note comes before the layout');
+    check(JSON.stringify(noted) === '[]', 'and nothing is noted');
+    await show(1, [[1, true]]);
+    check(JSON.stringify(noted) === '[[1,"tiled",0]]', 'the note comes before the layout');
     room = refused = false;
     try { await show(1, [[1, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'no note, no layout');

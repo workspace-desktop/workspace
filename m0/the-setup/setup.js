@@ -1264,7 +1264,11 @@ if (!DRY_RUN && !await undoLeftover()) {
         flags: DRY_RUN ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.DEFAULT_FLAGS,
     });
 
+    // From the close on, until the style is back. A second window would start from the
+    // preview and lose its note to the first one's end.
+    let closing = false;
     app.connect('activate', () => {
+        if (closing) return;
         const open = app.get_active_window();
         if (open) {
             open.present();
@@ -1343,7 +1347,7 @@ if (!DRY_RUN && !await undoLeftover()) {
         let settled = false;
         const settle = () => {
             if (settled) return;
-            settled = true;
+            settled = closing = true;
             cancelPreview();
             thumbs.cancel();
             if (index === last) {

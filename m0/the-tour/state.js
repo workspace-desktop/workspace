@@ -38,12 +38,14 @@ export const owed = (v, now, live) => now !== v.was && (live || now === v.now ||
 /**
  * Whether the practice workspace still has to get its layout back. It holds practice
  * windows or nothing. With other windows it may be another workspace by now, because
- * the numbers move up when an empty one goes.
+ * the numbers move up when an empty one goes. Minimised ones do not count, as when it
+ * was picked. A change that is still on its way counts at the end of a lesson.
  */
 export function layoutOwed(place, layouts, windows, live) {
     const now = layouts[place.ws];
-    const there = windows.filter((w) => w.workspace === place.ws);
-    return now !== undefined && owed(place, now, live) && (!there.length || there.some((w) => w.sample));
+    const there = windows.filter((w) => w.workspace === place.ws && !w.states?.includes('minimized'));
+    const coming = live && 'next' in place && place.next !== place.was;
+    return now !== undefined && (coming || owed(place, now, live)) && (!there.length || there.some((w) => w.sample));
 }
 
 /** The note before the tour itself gives workspace `ws` the layout `next`. The practice windows may have a new number. */

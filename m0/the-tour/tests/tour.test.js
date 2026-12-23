@@ -53,6 +53,7 @@ test('the second colour stands against every accent, and text reads on it', () =
     assert.notEqual(palette('#ed5b00', false).pop, '#ed5b00');
     assert.equal(palette('#3584e4', false).pop, '#ed5b00');
     assert.equal(palette('nonsense', false).acc, '#3584e4');
+    assert.equal(palette(' #FFFFFF ', false).accInk, palette('#ffffff', false).accInk);
 });
 
 test('a saved state survives broken, older and newer files', () => {
@@ -105,7 +106,7 @@ test('the practice workspace gets its layout back', () => {
     for (const live of [true, false]) {
         assert.equal(layoutOwed(p, ['chill', 'floating'], practice, live), true, 'with practice windows');
         assert.equal(layoutOwed(p, ['chill', 'floating'], mine, live), true, 'after they closed');
-        assert.equal(layoutOwed(p, ['chill', 'tiled'], mine, live), false, 'nothing changed');
+        assert.equal(layoutOwed(p, ['chill', 'tiled'], mine, live), live, 'nothing changed, or not yet');
         assert.equal(layoutOwed(p, ['chill', 'floating'], [{ workspace: 1 }], live), false, 'somebody else is there');
         assert.equal(layoutOwed(p, ['chill'], mine, live), false, 'it is gone');
     }
@@ -118,6 +119,13 @@ test('the practice workspace gets its layout back', () => {
     assert.equal(layoutOwed(plain, ['tiled', 'tiled'], mine, false), false, 'without a note it looks like a choice');
     assert.equal(layoutOwed(next, ['tiled', 'tiled'], mine, false), true, 'with the note it goes back');
     assert.equal(layoutOwed(next, ['tiled', 'chill'], mine, false), false, 'the change did not happen');
+    // It leaves before the Core has done it.
+    assert.equal(layoutOwed(next, ['tiled', 'chill'], mine, true), true, 'still on its way');
+    assert.equal(layoutOwed(place(aimed(next, 1, ['tiled', 'tiled'], 'chill')), ['tiled', 'chill'], mine, true), false, 'on its way back');
+    // A minimised window does not make the workspace somebody's.
+    const hidden = [{ workspace: 1, states: ['minimized'] }];
+    assert.equal(layoutOwed(next, ['tiled', 'tiled'], hidden, false), true, 'only a minimised window');
+    assert.equal(layoutOwed(next, ['tiled', 'tiled'], [...hidden, { workspace: 1, states: [] }], false), false);
     // The practice windows moved up a number, and the note goes with them.
     assert.deepEqual(aimed({ ws: 2, was: 'chill', now: 'tiled', next: 'floating' }, 1, ['floating', 'tiled'], 'floating'),
         { ws: 1, was: 'chill', now: 'tiled', next: 'floating' });
