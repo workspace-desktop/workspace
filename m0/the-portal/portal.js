@@ -547,7 +547,6 @@ const impl = {
             invocation.return_value(new GLib.Variant('(ua{sv})', [RESPONSE_OTHER, {}]));
             return;
         }
-        askingForScreenshot = true;
         const sender = invocation.get_sender();
         const routed = sender ? isTrustedFrontend(sender) : false;
         // Trusted wording only for frontend-routed requests (the frontend validates
@@ -560,6 +559,7 @@ const impl = {
         }
         const body = `${who} wants to take a screenshot of the whole screen.`;
         try {
+            askingForScreenshot = true;
             log(`the-portal: Screenshot request from "${who}"; asking consent`);
             const consent = await controlRequest(`CONFIRM ${b64('Allow screenshot?')} ${b64(body)}`);
             if (consent.trim() !== 'OK confirm') {

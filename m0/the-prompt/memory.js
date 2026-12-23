@@ -247,6 +247,6 @@ export function show(win, input, send, close, ns) {
     win.add_controller(keys);
     win.connect('map', () => { readyAt = pointerAt = GLib.get_monotonic_time() + 750000; });
     win.connect('realize', () => later(1, () => request('MODAL ' + ns)));
-    request('MEMORY');
     later(120000, close);
+    request('MEMORY');
 }
