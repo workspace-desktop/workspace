@@ -11,6 +11,37 @@ function textOf(parts, size) {
     return new TextDecoder().decode(all);
 }
 
+// JSON.parse() needs about 280 bytes for every level and about 100 for every list, so
+// 4 MB of brackets would cost the host half a gigabyte. A tree and a state are far
+// below both limits, which keep one line under 15 MB.
+const LEVELS = 64;
+const VALUES = 100000;
+
+/** Why `text` must not be parsed as JSON here, or null. It only counts, text in quotes aside. */
+export function tooMuchJson(text) {
+    let depth = 0;
+    let values = 0;
+    for (let i = 0; i < text.length; i++) {
+        switch (text.charCodeAt(i)) {
+        case 34: // "
+            for (i++; i < text.length && text.charCodeAt(i) !== 34; i++) if (text.charCodeAt(i) === 92) i++;
+            break;
+        case 91: case 123: // [ {
+            if (++depth > LEVELS) return `nested more than ${LEVELS} levels deep`;
+            values++;
+            break;
+        case 93: case 125: // ] }
+            depth--;
+            break;
+        case 44: // ,
+            values++;
+            break;
+        }
+        if (values > VALUES) return `with more than ${VALUES} values`;
+    }
+    return null;
+}
+
 /**
  * Call `onLine(text)` for every line of `stream`. The promise resolves at the
  * end and rejects when a line is longer than `max` bytes.

@@ -9,7 +9,7 @@ import System from 'system';
 import { runMain, stdin } from '../lib/stdio.js';
 import { loadPicture } from '../lib/pictures.js';
 import { startInSandbox } from '../lib/sandbox.js';
-import { readAll, readStart } from '../lib/lines.js';
+import { readAll, readStart, tooMuchJson } from '../lib/lines.js';
 
 const scratch = GLib.Dir.make_tmp('widget-tests-XXXXXX');
 let n = 0;
@@ -122,7 +122,18 @@ async function main() {
     // Written past the kit, which could not make this text itself.
     r = await run(fn(`print('\\x1e{"tree":"x","state":{"a":' + '['.repeat(400000) + ']'.repeat(400000) + '}}'); const s = (await import('system')).default; GLib.timeout_add(0, 100, () => s.exit(0)); await new Promise(() => {});`))
         .catch((e) => ({ error: { message: `threw ${e.message}` } }));
-    is('a state nested without end is an error of the run', /nested too deep/.test(r.error?.message), r.error);
+    is('a state nested without end is an error of the run', /nested more than 64 levels/.test(r.error?.message), r.error);
+    // 4 MB of brackets would cost the host half a gigabyte.
+    const small = async (name, line, pattern) => {
+        const before = rss();
+        r = await run(fn(`const line = '\\x1e' + ${line}; for (let i = 0; i < 29; i++) print(line); return "x";`)).catch((e) => ({ error: { message: `threw ${e.message}` } }));
+        is(name, pattern.test(r.error?.message ?? 'fine'), r.error);
+        is(`${name}, and the host stays small`, rss() - before < 100, `${(rss() - before).toFixed(0)} MB more`);
+    };
+    await small('4 MB of open lists end the run', "'['.repeat(1900000) + ']'.repeat(1900000)", /nested more than 64 levels/);
+    await small('4 MB of empty lists end the run', "'[' + '[],'.repeat(1300000) + '0]'", /with more than 100000 values/);
+    await small('questions just under the limit are read', `'{"call":1,"what":"fetch","args":{"x":[' + '[],'.repeat(47000) + '0]}}'`, /^fine$/);
+    is('brackets in a text count for nothing', tooMuchJson(JSON.stringify({ a: '[{,"\\'.repeat(100000) })) === null);
     r = await run(fn('return { type: "colum", children: [] };'));
     is('a broken tree is refused', r.tree === null && r.problems.length === 1, r);
     r = await run(fn('return { type: { toString: 0 } };')).catch((e) => ({ error: { message: `threw ${e.message}` } }));

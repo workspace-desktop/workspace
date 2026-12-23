@@ -8,7 +8,7 @@ import { commandText, webHosts } from './manifest.js';
 import { actionProblem } from './permissions.js';
 import { checkRequest } from './rules.js';
 import { firstToGo, startInSandbox, widgetCode } from './sandbox.js';
-import { readAll, readLines, readStart } from './lines.js';
+import { readAll, readLines, readStart, tooMuchJson } from './lines.js';
 import { systemValues } from './system.js';
 import { checkTree } from './tree.js';
 import { KIT_DIR, STATE_BYTES } from './store.js';
@@ -272,7 +272,14 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
             proc.force_exit();
             return;
         }
-        const m = JSON.parse(line.slice(1));
+        const json = line.slice(1);
+        const refused = tooMuchJson(json);
+        if (refused) {
+            stopped = `widget.js sent data ${refused}`;
+            proc.force_exit();
+            return;
+        }
+        const m = JSON.parse(json);
         if (m?.call === undefined) { last = m; return; }
         if (!Object.hasOwn(answer, m.what)) {
             stopped = 'widget.js sent a question Workspace does not know';
@@ -334,8 +341,6 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
         return done({ error: { message: `The content has a mistake. ${problems[0]}` }, problems });
     }
     const next = last.state !== null && typeof last.state === 'object' && !Array.isArray(last.state) ? last.state : state;
-    let bytes;
-    try { bytes = JSON.stringify(next).length; } catch (e) { return done({ error: { message: 'ctx.state is nested too deep' } }); }
-    if (bytes > STATE_BYTES) return done({ error: { message: 'ctx.state is larger than 64 KB' } });
+    if (JSON.stringify(next).length > STATE_BYTES) return done({ error: { message: 'ctx.state is larger than 64 KB' } });
     return done({ tree, state: next, nodes });
 }

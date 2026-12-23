@@ -46,7 +46,7 @@ The file runs from the start for each refresh, click, new size and changed setti
 |---|---|
 | `ctx.event` | `{ name, value }`. The name is `refresh`, `resize`, `settings`, or the name from the node that was clicked |
 | `ctx.settings` | the user's values by `key`. Nothing filled in is `''`, `0`, `false` or `[]` |
-| `ctx.state` | an object you may change. It is there again in the next run, also after the computer restarts. Deleting the widget clears it. At most 64 KB |
+| `ctx.state` | an object you may change. It is there again in the next run, also after the computer restarts. Deleting the widget clears it. At most 64 KB, and lists and objects in each other at most 60 levels deep |
 | `ctx.size` | `{ columns, rows }` now. Show more when there is more room |
 | `ctx.system` | the values from `permissions.system` |
 | `ctx.locale` | for `toLocaleString`, such as `en-GB`. In `check` and `preview` it is the language of your own shell, so `5.672` may show as `5,672` on the desktop |
