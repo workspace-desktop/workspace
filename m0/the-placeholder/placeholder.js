@@ -16,8 +16,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { userConfigPath } from '../the-theme/config-path.js';
 import { installUserTheme } from '../the-theme/theme.js';
-import { discoverApps } from '../the-launcher/apps.js';
+import { discoverApps, launchingFrom, reportLaunchScreens } from '../the-launcher/apps.js';
+import { rankApps } from '../the-launcher/app-search.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
 
@@ -80,8 +82,7 @@ function pinnedIds() {
     } catch (e) {
         // No pins yet: fall through to the config's defaults.
     }
-    const path = GLib.getenv('THESHELL_CONFIG')
-        || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
+    const path = userConfigPath();
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok) return [];
@@ -193,6 +194,7 @@ function findLaunchTarget(apps, what) {
     return byId.get(what.replace(/\.desktop$/, '').toLowerCase()) ?? null;
 }
 
+reportLaunchScreens(); // the Core knows then which apps showed a window
 const app = new Gtk.Application({ application_id: APP_ID, flags: Gio.ApplicationFlags.NON_UNIQUE });
 
 app.connect('activate', () => {
@@ -280,19 +282,34 @@ app.connect('activate', () => {
     const allBox = section('All apps', apps);
     lists.append(allBox);
 
-    const query = () => search.get_text().trim().toLowerCase();
+    const query = () => search.get_text().trim();
+    // While a query is typed: the matches (the-launcher/app-search.js) and
+    // their places, best first. The list shows them in that order.
+    let searching = false;
+    let placeOf = new Map();
+    const order = new Map(apps.map((a, i) => [a, i]));
+    const placeIn = (child) => {
+        const a = child.get_child()?._app;
+        return a ? (placeOf.get(a) ?? order.get(a) ?? 0) : 0;
+    };
+    allBox._flow.set_filter_func((child) => {
+        const a = child.get_child()?._app;
+        return !searching || (!!a && placeOf.has(a));
+    });
+    allBox._flow.set_sort_func((x, y) => placeIn(x) - placeIn(y));
     const applyFilter = () => {
         const q = query();
+        searching = q !== '';
+        placeOf = new Map((searching ? rankApps(apps, q) : []).map((a, i) => [a, i]));
         if (commonBox) commonBox.set_visible(q === '');
-        allBox._flow.set_filter_func((child) => {
-            const a = child.get_child()?._app;
-            return !q || (a && a.name.toLowerCase().includes(q));
-        });
+        allBox._flow.invalidate_filter();
+        allBox._flow.invalidate_sort();
     };
     search.connect('search-changed', applyFilter);
     applyFilter();
 
     const firstVisible = () => {
+        if (query()) return rankApps(apps, query(), { limit: 1 })[0] ?? null;
         let child = allBox._flow.get_first_child();
         while (child) {
             if (child.get_child_visible() && child.get_child()?._app) return child.get_child()._app;
@@ -357,9 +374,13 @@ app.connect('activate', () => {
         }
         const env = token ? [`XDG_ACTIVATION_TOKEN=${token}`, `DESKTOP_STARTUP_ID=${token}`] : [];
         let pid = 0;
+        let pending = null;
         try {
-            const r = a.launch(env, ctx);
+            const r = launchingFrom(win, () => a.launch(env, ctx));
             if (Number.isInteger(r) && r > 0) pid = r;
+            // An AppImage's launch is checked and sent to the Core
+            // asynchronously: it resolves to the started pid, or 0.
+            else if (r && typeof r.then === 'function') pending = r;
         } catch (e) {
             logError(e, `the-placeholder: could not launch ${a.name}`);
             setBusy(false, `${a.name} could not be started.`);
@@ -374,6 +395,26 @@ app.connect('activate', () => {
             setBusy(false, `${a.name} opened no window here. Pick another app, or press Escape.`);
             return GLib.SOURCE_REMOVE;
         });
+        if (pending) {
+            const timer = waitTimer;
+            pending.catch((e) => {
+                logError(e, `the-placeholder: could not launch ${a.name}`);
+                return 0;
+            }).then((started) => {
+                // A newer launch took over meanwhile: this one is not ours.
+                if (waitTimer !== timer) return;
+                // The app's window is let in by this pid (and its children).
+                if (started > 0) {
+                    register(started);
+                    return;
+                }
+                // Refused (the notification says why): the same as a launch
+                // that threw.
+                GLib.source_remove(waitTimer);
+                waitTimer = 0;
+                setBusy(false, `${a.name} could not be started.`);
+            });
+        }
     }
 
     const keys = new Gtk.EventControllerKey();

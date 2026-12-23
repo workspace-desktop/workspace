@@ -1,24 +1,29 @@
 // Shared app discovery + launch-on-Core helpers, extracted from the-launcher so the
 // app GRID (m0/the-grid) sees the exact same world: native .desktop apps, Flatpak and
 // Snap (all export .desktop into XDG_DATA_DIRS, so Gio.AppInfo covers them) PLUS
-// AppImages dropped in ~/Applications (no .desktop — scanned directly).
+// AppImages in ~/Applications, ~/AppImages and ~/.local/bin (no .desktop, scanned
+// directly; see appImageDirs).
 //
 // Every entry: { id, name, kind, icon, mtime, launch() } —
 //   id     stable across runs ("desktop:<desktop-file-id>" / "appimage:<path>"),
 //          what the grid persists in its custom order + folders
-//   icon   a Gio.Icon or null (AppImages get no lookup; callers pick a fallback)
+//   icon   a Gio.Icon or null (AppImages get a generic one; callers pick a fallback for null)
 //   mtime  unix seconds of the .desktop file / AppImage (newest/oldest sorts)
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { searchFields } from './app-search.js';
 import { ExecError, isScriptFlag, parseExec } from './exec-line.js';
+import { newLog, reportFailure, watchLaunch } from './launch-log.js';
 
 // Classify by how the .desktop's command launches it (for labels only).
 export function classify(commandline) {
     if (!commandline) return 'app';
     if (commandline.includes('flatpak run')) return 'flatpak';
     if (commandline.includes('snap run') || commandline.includes('/snap/')) return 'snap';
+    // AppImageLauncher and Gear Lever write entries whose Exec is the AppImage.
+    if (/\.appimage(?:["'\s]|$)/i.test(commandline)) return 'appimage';
     return 'native';
 }
 
@@ -27,7 +32,7 @@ export function classify(commandline) {
 // - THESHELL_DEFAULT_GLIBC_TUNABLES=1: GLIBC_TUNABLES holds the shell default,
 //   whose arena_max=2 suits GJS daemons but would throttle multithreaded apps.
 // - THESHELL_DEFAULT_GSK_RENDERER=<name>: GSK_RENDERER=<name> is the shell's
-//   choice, not one to force onto launched apps.
+//   choice (cairo for static surfaces), not one to force onto launched apps.
 const DEFAULT_TUNABLES_MARKER = 'THESHELL_DEFAULT_GLIBC_TUNABLES';
 const DEFAULT_GSK_MARKER = 'THESHELL_DEFAULT_GSK_RENDERER';
 
@@ -77,6 +82,63 @@ export function reap(pid) {
     GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, (p) => GLib.spawn_close_pid(p));
 }
 
+// The screen a launch came from. The Core opens a launched app's windows on
+// that screen for a few seconds (Core1.NoteLaunch) instead of the one under the
+// pointer. That matters for a launch typed into the launcher or the app grid
+// while the pointer rests on another screen. Only shell components may tell the
+// Core, so a process turns the report on with reportLaunchScreens().
+let reportLaunches = false;
+// The connector name of the screen the launch under way came from, set by
+// launchingFrom(). null tells the Core to take the screen under the pointer when
+// the report arrives, which is right for a click on a bar or dock button.
+let launchOrigin = null;
+
+export function reportLaunchScreens(on = true) {
+    reportLaunches = !!on;
+}
+
+// Run `fn`, a launch, as one that came from the screen `widget` is on, and
+// return what it returns.
+export function launchingFrom(widget, fn) {
+    const prev = launchOrigin;
+    launchOrigin = connectorOf(widget);
+    try {
+        return fn();
+    } finally {
+        launchOrigin = prev;
+    }
+}
+
+// The connector name (such as "DP-1") of the screen `widget` is shown on, or
+// null when it is on none.
+function connectorOf(widget) {
+    try {
+        const surface = widget?.get_native?.()?.get_surface?.();
+        if (!surface) return null;
+        const monitor = surface.get_display().get_monitor_at_surface(surface);
+        const name = monitor?.get_connector?.();
+        return typeof name === 'string' && name ? name : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Tell the Core that process `pid` was launched from screen `connector`. It
+// never waits and never throws: without the report the app opens on the screen
+// under the pointer.
+export function noteLaunch(pid, connector = launchOrigin) {
+    if (!reportLaunches || !Number.isInteger(pid) || pid <= 0) return;
+    try {
+        Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+            'NoteLaunch', new GLib.Variant('(us)', [pid, connector || '']), null,
+            Gio.DBusCallFlags.NO_AUTO_START, 2000, null, (c, r) => {
+                try {
+                    c.call_finish(r);
+                } catch (e) { /* an older Core, or none */ }
+            });
+    } catch (e) { /* no session bus */ }
+}
+
 // Launch a .desktop app by spawning its Exec line DIRECTLY, inheriting this process's
 // environment (hence the Core's WAYLAND_DISPLAY). Gio.AppInfo.launch() is avoided:
 // for DBus-activatable apps it hands the launch to the host session/systemd, which
@@ -92,6 +154,29 @@ export function reap(pid) {
 // placeholder): the GIO paths launch through it, so a DBus activation carries the
 // token that context minted rather than none.
 export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCtx = null) {
+    try {
+        return launchEntry(info, paths, uris, extraEnv, launchCtx);
+    } catch (e) {
+        // Nothing to run at all. A command that could not start told the user itself.
+        if (!e.reported) tellFailure({ name: info.get_display_name?.() || info.get_name?.() || 'The app', pid: 0, message: e.message });
+        throw e;
+    }
+}
+
+// The user hears about a launch that failed from the Core, or in short from here
+// when this program may not ask the Core. Only the Core knows whether the app had
+// shown a window, so from here just an app that ended in its first `seconds` counts.
+const RIGHT_AWAY_S = 5;
+const ASKED_TO_END = [1, 2, 9, 15]; // SIGHUP, SIGINT, SIGKILL, SIGTERM
+function tellFailure(failure, seconds = 0) {
+    reportFailure(failure, () => {
+        if (seconds > RIGHT_AWAY_S || ASKED_TO_END.includes(failure.signal)) return;
+        notifyUser(`${failure.name} did not start`,
+            failure.message || (failure.signal ? `It was ended by signal ${failure.signal}.` : `It ended right away with exit code ${failure.code}.`));
+    });
+}
+
+function launchEntry(info, paths, uris, extraEnv, launchCtx) {
     // Terminal=true (btop, vim, a game's console launcher): the entry wants a
     // terminal around its command, and only GIO knows the user's terminal and how
     // to wrap for it. Launch through GIO then — with the layer-shell preload
@@ -105,6 +190,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         log(`spawnOnCore: ${info.get_id() || '?'} -> a terminal (Terminal=true)`);
         const ok = uris.length ? info.launch_uris(uris, ctx) : info.launch(files, ctx);
         if (!ok) throw new Error(`launch failed for ${info.get_id()}`);
+        noteLaunch(ctx._launchedPid || 0);
         return ctx._launchedPid || 0;
     }
     const cmd = info.get_commandline();
@@ -115,9 +201,10 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         const ctx = launchContext(extraEnv, launchCtx);
         if (uris.length) {
             if (!info.launch_uris(uris, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
-            return ctx._launchedPid || 0;
+        } else if (!info.launch(files, ctx)) {
+            throw new Error(`launch failed for ${info.get_id()}`);
         }
-        if (!info.launch(files, ctx)) throw new Error(`launch failed for ${info.get_id()}`);
+        noteLaunch(ctx._launchedPid || 0);
         return ctx._launchedPid || 0;
     }
     // Split Exec into argv per the Desktop Entry spec and expand its field codes
@@ -174,7 +261,7 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
         ? path : null;
     let pid = 0;
     for (const argv of argvs) {
-        const p = spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv);
+        const p = spawnArgvOnCore(argv, info.get_id() || '?', workDir, extraEnv, info.get_display_name?.() || info.get_name?.());
         pid ||= p;
     }
     return pid;
@@ -187,8 +274,8 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
 // working directory (a .desktop entry's Path=), or null for ours. Returns the
 // spawned pid (under app.slice that is systemd-run, the app's parent), or 0.
 // A GIO launch context carrying the same environment the direct spawn uses: the
-// layer-shell preload stripped and `extraEnv` applied. `base` is a caller's own
-// context to prepare instead of a fresh one.
+// layer-shell preload and the shell's marked defaults stripped, and `extraEnv`
+// applied. `base` is a caller's own context to prepare instead of a fresh one.
 export function launchContext(extraEnv = [], base = null) {
     const ctx = base instanceof Gio.AppLaunchContext ? base : new Gio.AppLaunchContext();
     // GIO reports the pid of a process it forked itself; a DBus activation
@@ -222,21 +309,21 @@ export function launchContext(extraEnv = [], base = null) {
 // The child environment with `extraEnv` (`NAME=value` strings) added, replacing
 // any variable of the same name: the placeholder passes the launch's
 // xdg-activation token this way.
-export function withExtraEnv(extraEnv = []) {
+function withExtraEnv(extraEnv = []) {
     const extra = Array.isArray(extraEnv) ? extraEnv.filter((e) => typeof e === 'string' && e.includes('=')) : [];
     const names = new Set(extra.map((e) => e.slice(0, e.indexOf('='))));
     return [...childEnv().filter((e) => !names.has(e.slice(0, e.indexOf('=')))), ...extra];
 }
 
-export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, extraEnv = []) {
+// `name` is what the user knows the app by, for the notice when it fails to start.
+export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, extraEnv = [], name = null) {
     // APP SURVIVAL: under a systemd session, launch into a transient app.slice
     // scope so the app lives OUTSIDE the compositor's control-group and a
     // compositor crash+restart can't SIGKILL it (mirrors the-core's launch).
     const launchArgv = appSliceArgv(argv);
-    // One line per launch. The app's OWN output is detached to /dev/null (an inherited
-    // fd on the shared session.log is what let OBS write 5 GB into it), which means a
-    // launch that starts and immediately dies leaves no trace at all — today that cost
-    // real debugging time. This is the breadcrumb: bounded at one line per user action,
+    // One line per launch. The app's OWN output goes to a small file in memory
+    // (launch-log.js), never to the shared session.log, where an inherited fd let OBS
+    // write 5 GB. This is the breadcrumb: bounded at one line per user action,
     // and it records the resolved command, so "did it even try, and with what?" is
     // answerable from session.log.
     //
@@ -255,17 +342,30 @@ export function spawnArgvOnCore(argv, label = argv[0] || '?', workDir = null, ex
     // our stdout/stderr logs into it for its whole life — and under app.slice that
     // outlives the compositor. One chatty app can fill the disk (OBS wrote 5.0 GB of
     // v4l2 errors there in an evening), and a full disk is a session that won't start.
-    const [ok, pid] = GLib.spawn_async(
-        workDir,
-        launchArgv,
-        withExtraEnv(extraEnv),
-        GLib.SpawnFlags.SEARCH_PATH
-            | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
-            | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
-        null
-    );
-    if (!ok || !Number.isInteger(pid) || pid <= 0) return 0;
+    // A command of the user, such as a widget's `playerctl next`, is no app: when
+    // it ends with an error, that does not mean that something did not start.
+    const command = !name && argv[1] === '-c';
+    const failure = { name: name || GLib.path_get_basename(argv[0] || '?'), argv, dir: workDir ?? '', pid: 0 };
+    const out = newLog();
+    let pid = 0;
+    try {
+        const env = withExtraEnv(extraEnv);
+        const flags = GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD;
+        [, pid] = out
+            ? GLib.spawn_async_with_fds(workDir, launchArgv, env, flags, null, -1, out.fd, out.fd)
+            : GLib.spawn_async(workDir, launchArgv, env,
+                flags | GLib.SpawnFlags.STDOUT_TO_DEV_NULL | GLib.SpawnFlags.STDERR_TO_DEV_NULL, null);
+    } catch (e) {
+        tellFailure({ ...failure, message: e.message });
+        e.reported = true;
+        throw e;
+    } finally {
+        out?.close();
+    }
+    if (!Number.isInteger(pid) || pid <= 0) return 0;
+    watchLaunch(pid, (how, seconds) => command || tellFailure({ ...failure, ...how, pid, log: out?.name ?? '' }, seconds));
     if (!usesAppSlice()) recordLaunchedApp(pid);
+    noteLaunch(pid);
     return pid;
 }
 
@@ -394,15 +494,470 @@ function mtimeOf(path) {
     }
 }
 
+
+// Folders scanned for AppImages, top level only. ~/Applications is where
+// AppImageLauncher and most guides put them, ~/AppImages is Gear Lever's default,
+// and ~/.local/bin is where single-file tools often go.
+export function appImageDirs(home = GLib.get_home_dir()) {
+    return ['Applications', 'AppImages', '.local/bin'].map((d) => GLib.build_filenamev([home, d]));
+}
+
+// Entries read per folder. The grid and the launcher scan on their main loop, so
+// a folder holding 100 000 files must not stall them: past this many entries the
+// rest of that folder is skipped.
+export const APPIMAGE_SCAN_MAX_ENTRIES = 2000;
+// AppImages listed from all folders together.
+export const APPIMAGE_MAX = 256;
+
+// Bytes read from the start of a file to check it: the ELF header and the
+// program headers that follow it in every normal program. the-core reads the
+// same (runfile.rs ELF_READ_BYTES).
+export const ELF_READ_BYTES = 1024;
+
+// Largest program header table accepted here, the same bound as the-core's
+// MAX_PHDR_TABLE (runfile.rs): the kernel refuses one over 65536 bytes, and
+// kernels that also check ELF_MIN_ALIGN one over the page size. 4096 is the
+// stricter of the two; real programs use well under 1 KiB.
+const MAX_PHDR_TABLE = 4096;
+
+// The class, byte order and machine of the ELF program at the start of `head`
+// (a file's first bytes, a Uint8Array or array) of a file of `size` bytes, or
+// null when it is not a well-formed program. The same checks as the-core's
+// elf_kind (runfile.rs):
+// - the magic, class 32 or 64 bit, a byte order, version 1;
+// - type ET_EXEC or ET_DYN;
+// - a program header table of 1 or more entries of the right size, inside the
+//   file and no larger than the kernel loads;
+// - at least one PT_LOAD among the entries `head` holds.
+export function elfHeader(head, size) {
+    if (!head || head.length < 52 || !Number.isFinite(size)) return null;
+    if (head[0] !== 0x7f || head[1] !== 0x45 || head[2] !== 0x4c || head[3] !== 0x46) return null;
+    const cls = head[4];
+    const data = head[5];
+    if ((cls !== 1 && cls !== 2) || (data !== 1 && data !== 2) || head[6] !== 1) return null;
+    const le = data === 1;
+    const u16 = (i) => (i + 2 > head.length ? NaN
+        : le ? head[i] | (head[i + 1] << 8) : (head[i] << 8) | head[i + 1]);
+    const u32 = (i) => (i + 4 > head.length ? NaN
+        : le ? (head[i] | (head[i + 1] << 8) | (head[i + 2] << 16) | (head[i + 3] << 24)) >>> 0
+            : ((head[i] << 24) | (head[i + 1] << 16) | (head[i + 2] << 8) | head[i + 3]) >>> 0);
+    const u64 = (i) => {
+        const lo = u32(le ? i : i + 4);
+        const hi = u32(le ? i + 4 : i);
+        return hi > 0x1fffff ? NaN : hi * 0x100000000 + lo; // past 2^53: no real offset
+    };
+    const type = u16(16);
+    if (type !== 2 && type !== 3) return null; // ET_EXEC, ET_DYN
+    const machine = u16(18);
+    const [phoff, phentsize, phnum, entry] = cls === 2
+        ? [u64(32), u16(54), u16(56), 56]
+        : [u32(28), u16(42), u16(44), 32];
+    if (!Number.isFinite(phoff) || phentsize !== entry || !(phnum >= 1)) return null;
+    const table = phnum * phentsize;
+    if (table > MAX_PHDR_TABLE || phoff + table > size) return null;
+    let load = false;
+    for (let k = 0; k < phnum && !load; k++) load = u32(phoff + k * phentsize) === 1; // PT_LOAD
+    return load ? { cls, data, machine } : null;
+}
+
+// This machine's ELF kind, from the running program (/proc/self/exe). Read
+// once. Null when it can't be read; then nothing counts as runnable.
+let hostElf;
+export function hostElfHeader() {
+    if (hostElf === undefined) {
+        const head = readStart('/proc/self/exe', ELF_READ_BYTES);
+        let size = NaN;
+        try {
+            size = Gio.File.new_for_path('/proc/self/exe')
+                .query_info('standard::size', Gio.FileQueryInfoFlags.NONE, null).get_size();
+        } catch (e) { /* null below */ }
+        hostElf = elfHeader(head, size);
+    }
+    return hostElf;
+}
+
+// Whether `head` (the first bytes of a file of `size` bytes) is an ELF program
+// for this machine: same class, byte order and architecture as the running
+// program. Whatever passes is still started only through the Core (see
+// runFileOnCore): this check keeps obvious non-programs from getting that far.
+export function isElf(head, size, host = hostElfHeader()) {
+    const h = elfHeader(head, size);
+    return !!h && !!host && h.machine === host.machine && h.cls === host.cls && h.data === host.data;
+}
+
+// Up to `n` bytes from the start of the regular file at `path`, or null.
+function readStart(path, n) {
+    let stream = null;
+    try {
+        stream = Gio.File.new_for_path(path).read(null);
+        return stream.read_bytes(n, null).toArray();
+    } catch (e) {
+        return null;
+    } finally {
+        try { stream?.close(null); } catch (e) { /* closed either way */ }
+    }
+}
+
+// Up to `n` bytes from the start of `file` (a Gio.File), read without blocking
+// the main loop. Resolves to a Uint8Array, or null when it can't be read. The
+// caller checks the file is regular first.
+export function readStartAsync(file, n, cancellable = null) {
+    return new Promise((resolve) => {
+        file.read_async(GLib.PRIORITY_DEFAULT, cancellable, (f, res) => {
+            let stream;
+            try {
+                stream = f.read_finish(res);
+            } catch (e) {
+                resolve(null);
+                return;
+            }
+            stream.read_bytes_async(n, GLib.PRIORITY_DEFAULT, cancellable, (st, r) => {
+                let head = null;
+                try {
+                    head = st.read_bytes_finish(r).toArray();
+                } catch (e) { /* unreadable: null */ }
+                st.close_async(GLib.PRIORITY_DEFAULT, null, (c, cr) => {
+                    try { c.close_finish(cr); } catch (e) { /* closed either way */ }
+                });
+                resolve(head);
+            });
+        });
+    });
+}
+
+// Why the file at `path` can't run as a program, or null when it can: a
+// regular file with the exec bit that is an ELF program for this machine.
+// 'missing', 'not-a-program', 'not-executable', or 'other-machine' for a
+// program built for another kind of computer (32-bit, ARM).
+// Asynchronous, so a file on a hung mount never blocks the main loop.
+export function whyNotRunnable(path, cancellable = null) {
+    const file = Gio.File.new_for_path(path);
+    return new Promise((resolve) => {
+        file.query_info_async('standard::type,standard::size,access::can-execute',
+            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, (f, res) => {
+                let info;
+                try {
+                    info = f.query_info_finish(res);
+                } catch (e) {
+                    resolve('missing');
+                    return;
+                }
+                if (info.get_file_type() !== Gio.FileType.REGULAR) {
+                    resolve('not-a-program');
+                    return;
+                }
+                if (!info.get_attribute_boolean('access::can-execute')) {
+                    resolve('not-executable');
+                    return;
+                }
+                readStartAsync(f, ELF_READ_BYTES, cancellable).then((head) => {
+                    const size = info.get_size();
+                    if (isElf(head, size)) resolve(null);
+                    else resolve(elfHeader(head, size) && hostElfHeader() ? 'other-machine' : 'not-a-program');
+                });
+            });
+    });
+}
+
+// Run the file at `path` as a program, through the Core (Core1.RunFile). Every
+// way to spawn it from here (setsid, systemd-run, GLib) goes through glibc's
+// execvp, which runs a file the kernel refuses (ENOEXEC) with /bin/sh. The Core
+// checks the file again and runs it through execv, which never does. When the
+// Core can't be asked, nothing runs and the user is told. `extraEnv` may carry
+// the launch's activation token (XDG_ACTIVATION_TOKEN, DESKTOP_STARTUP_ID);
+// the Core drops anything else. Resolves to the started process's pid, or 0
+// when nothing started (a file the Core refused, it notifies about itself).
+// `origin` is the connector of the screen the launch came from (see noteLaunch).
+export function runFileOnCore(path, name = GLib.path_get_basename(path), extraEnv = [], origin = launchOrigin) {
+    const env = (Array.isArray(extraEnv) ? extraEnv : []).filter((e) => typeof e === 'string');
+    log(`runFileOnCore: ${name} -> the Core`);
+    return new Promise((resolve) => {
+        try {
+            Gio.DBus.session.call('org.theshell.Core', '/org/theshell/Core', 'org.theshell.Core1',
+                'RunFile', new GLib.Variant('(sas)', [path, env]), null,
+                Gio.DBusCallFlags.NO_AUTO_START, 10000, null, (c, r) => {
+                    try {
+                        const [pid] = c.call_finish(r).deepUnpack();
+                        noteLaunch(pid, origin);
+                        resolve(Number.isInteger(pid) && pid > 0 ? pid : 0);
+                    } catch (e) {
+                        log(`runFileOnCore: the Core did not take ${name}: ${e.message}`);
+                        notifyUser(`Could not start ${name}`,
+                            'The shell could not start it. Programs and AppImages start through the compositor, which did not answer.');
+                        resolve(0);
+                    }
+                });
+        } catch (e) {
+            notifyUser(`Could not start ${name}`, 'The shell could not start it.');
+            resolve(0);
+        }
+    });
+}
+
+export function isAppImageName(name) {
+    return typeof name === 'string' && name.length > 9 && /\.appimage$/i.test(name);
+}
+
+// One trailing architecture, OS, release or version token of an AppImage file
+// name ("-x86_64", "-linux", "-3.0.2", "_v1.4").
+const NAME_SUFFIX = /[-_ .](?:x86[-_]64|amd64|aarch64|arm64|armhf|armv7l|i[3-6]86|x64|linux|stable|v?\d+(?:\.\d+)+[a-z0-9]*|v\d+)$/i;
+
+// The name an AppImage is listed under: the file name without its extension,
+// trailing architecture and version tokens, or a "(2)" download copy suffix
+// ("Affinity-3.0.2-x86_64.AppImage" lists as "Affinity"). Control characters
+// become spaces. The file itself is never run or opened to find a better name.
+export function appImageDisplayName(fileName) {
+    const full = appImageFullName(fileName);
+    let n = full;
+    for (let i = 0; i < 8; i++) {
+        const next = n.replace(/\s*\(\d+\)$/, '').replace(NAME_SUFFIX, '');
+        if (next === n) break;
+        n = next;
+    }
+    n = n.trim();
+    return n || full.trim() || String(fileName);
+}
+
+// The file name without ".AppImage", control characters as spaces. Listed in
+// place of the short name when two AppImages would share one (two versions of
+// Krita), so they can be told apart.
+export function appImageFullName(fileName) {
+    return String(fileName).replace(/\.appimage$/i, '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+        || String(fileName);
+}
+
+// `path` with every symlink followed, in the folders above it too, and `.`/`..`
+// collapsed, without opening the file. Used to tell whether two paths name the
+// same AppImage. A `..` goes up from where the links before it led, as the
+// kernel does (`jump/..` with `jump` a link is not where `jump` sits). At most
+// 40 links are followed, so a loop ends; a dangling or unreadable link stops
+// there and the rest of the path is kept as written.
+export function resolveLinks(path) {
+    const abs = GLib.path_is_absolute(path) ? path : GLib.build_filenamev([GLib.get_current_dir(), path]);
+    let parts = abs.split('/').filter(Boolean);
+    let cur = '/';
+    let hops = 0;
+    while (parts.length) {
+        const part = parts.shift();
+        if (part === '.') continue;
+        if (part === '..') {
+            cur = GLib.path_get_dirname(cur);
+            continue;
+        }
+        const next = cur === '/' ? `/${part}` : `${cur}/${part}`;
+        let target = null;
+        if (hops < 40) {
+            try {
+                const info = Gio.File.new_for_path(next).query_info(
+                    'standard::is-symlink,standard::symlink-target',
+                    Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                if (info.get_is_symlink()) target = info.get_symlink_target();
+            } catch (e) {
+                // Missing or unreadable: keep the name as it is.
+            }
+        }
+        if (target) {
+            hops += 1;
+            parts = target.split('/').filter(Boolean).concat(parts);
+            if (GLib.path_is_absolute(target)) cur = '/';
+            continue;
+        }
+        cur = next;
+    }
+    return cur;
+}
+
+// The program an Exec line's words start: the first word, after `env` and its
+// NAME=value words, and after `appimage-run` (NixOS). A later argument is a file
+// the program opens, not a program. The same rule as the-core's exec_target.
+function execTarget(argv) {
+    let i = 0;
+    if (GLib.path_get_basename(argv[i] ?? '') === 'env') {
+        i += 1;
+        while (i < argv.length && argv[i].includes('=') && !argv[i].startsWith('/')) i += 1;
+    }
+    if (GLib.path_get_basename(argv[i] ?? '') === 'appimage-run') i += 1;
+    return argv[i];
+}
+
+// The AppImages a desktop entry starts: an absolute `*.AppImage` path as the
+// program of its Exec (execTarget), or its TryExec (AppImageLauncher and Gear
+// Lever write such entries). Those files are already listed through the entry
+// and must not show up a second time.
+export function appImageTargetsOf(info) {
+    const out = [];
+    const add = (arg) => {
+        if (typeof arg === 'string' && GLib.path_is_absolute(arg)
+            && isAppImageName(GLib.path_get_basename(arg))) out.push(arg);
+    };
+    const cmd = info.get_commandline?.();
+    if (cmd && /appimage/i.test(cmd)) {
+        try {
+            add(execTarget(parseExec(cmd, {}).argv));
+        } catch (e) {
+            // An Exec we can't split launches nothing either; nothing to hide.
+        }
+    }
+    try {
+        add(info.get_string?.('TryExec'));
+    } catch (e) { /* no TryExec */ }
+    return out;
+}
+
+// Whether `path` is a regular file we may execute. Asked again at launch, not
+// trusted from the scan: the bit may have changed since.
+export function canExecute(path) {
+    try {
+        const info = Gio.File.new_for_path(path).query_info(
+            'standard::type,access::can-execute', Gio.FileQueryInfoFlags.NONE, null);
+        return info.get_file_type() === Gio.FileType.REGULAR
+            && info.get_attribute_boolean('access::can-execute');
+    } catch (e) {
+        return false;
+    }
+}
+
+// A desktop notification from the shell, fire and forget. Used when a click
+// cannot do what it was asked to, so it does not fail silently.
+function notifyUser(summary, body) {
+    try {
+        Gio.DBus.session.call(
+            'org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+            'org.freedesktop.Notifications', 'Notify',
+            new GLib.Variant('(susssasa{sv}i)', ['Workspace', 0, 'dialog-warning', summary, body, [], {}, 6000]),
+            null, Gio.DBusCallFlags.NONE, -1, null, (c, r) => {
+                try { c.call_finish(r); } catch (e) { /* no notification daemon */ }
+            });
+    } catch (e) { /* no session bus: the log line stands */ }
+}
+
+// Start the AppImage at `path`. It must already be executable: this never sets
+// the exec bit for the user. It must also be an ELF program for this machine
+// (see isElf). It runs through the Core (runFileOnCore), never through a
+// spawn here. When a check fails, the user gets a notification that says so.
+// The checks are asynchronous, so a file on a hung mount never freezes the
+// caller. Resolves to the started process's pid, or 0 when nothing started.
+export async function launchAppImage(path, name = GLib.path_get_basename(path), extraEnv = []) {
+    // Read before the first await: launchingFrom() has reset it by the time
+    // the check below finishes.
+    const origin = launchOrigin;
+    const why = await whyNotRunnable(path);
+    if (why === 'not-executable') {
+        notifyUser(`Could not start ${name}`,
+            'The AppImage is not marked as executable. In Files, open its Properties and allow it to run as a program.');
+        return 0;
+    }
+    if (why) {
+        notifyUser(`Could not start ${name}`, {
+            'missing': 'The file was moved or deleted.',
+            'other-machine': 'It is built for another kind of computer.',
+        }[why] || 'The file is not an AppImage program.');
+        return 0;
+    }
+    return runFileOnCore(path, name, extraEnv, origin);
+}
+
+// The AppImages in `dirs` (top level only), as { path, name, mtime }. Skips
+// anything that is not a regular file once symlinks are followed, files named in
+// `skip` (resolved paths, see resolveLinks), and a file reached twice through
+// links. Reads at most `maxEntries` entries per folder and returns at most `max`
+// AppImages. A missing or unreadable folder is skipped. Nothing here opens or
+// runs an AppImage.
+export function scanAppImageDirs(dirs, {
+    skip = new Set(), maxEntries = APPIMAGE_SCAN_MAX_ENTRIES, max = APPIMAGE_MAX,
+} = {}) {
+    const out = [];
+    const seen = new Set(skip);
+    for (const dir of dirs) {
+        if (out.length >= max) break;
+        let en = null;
+        try {
+            // Not following links here: an entry that is not an AppImage then
+            // costs no stat of whatever its link points at.
+            en = Gio.File.new_for_path(dir).enumerate_children(
+                'standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            let read = 0;
+            let fi;
+            while (out.length < max && read < maxEntries && (fi = en.next_file(null)) !== null) {
+                read += 1;
+                try {
+                    const fileName = fi.get_name();
+                    if (!isAppImageName(fileName)) continue;
+                    const path = GLib.build_filenamev([dir, fileName]);
+                    // Followed through symlinks: a FIFO, socket, device or folder
+                    // named *.AppImage is not one, and a dangling link is nothing.
+                    const target = Gio.File.new_for_path(path).query_info(
+                        'standard::type,time::modified', Gio.FileQueryInfoFlags.NONE, null);
+                    if (target.get_file_type() !== Gio.FileType.REGULAR) continue;
+                    const real = resolveLinks(path);
+                    if (seen.has(real) || seen.has(path)) continue;
+                    seen.add(real);
+                    out.push({
+                        path,
+                        fileName,
+                        name: appImageDisplayName(fileName),
+                        mtime: target.get_attribute_uint64('time::modified') || 0,
+                    });
+                } catch (e) {
+                    // One odd entry (a name GLib can't convert) skips that entry.
+                }
+            }
+        } catch (e) {
+            // Missing or unreadable folder: no AppImages from it.
+        } finally {
+            if (en) {
+                try { en.close(null); } catch (e) { /* already closed */ }
+            }
+        }
+    }
+    return out;
+}
+
+// The search fields (app-search.js) of a desktop app: its localised and plain
+// Name, GenericName, Keywords and Comment, the program it runs, its Categories
+// and its desktop id. One broken entry gives just its name.
+export function searchFieldsOfInfo(info) {
+    const str = (key) => {
+        try {
+            return typeof info.get_string === 'function' ? info.get_string(key) : null;
+        } catch (e) {
+            return null;
+        }
+    };
+    const call = (fn) => {
+        try {
+            return typeof info[fn] === 'function' ? info[fn]() : null;
+        } catch (e) {
+            return null;
+        }
+    };
+    const split = (v) => (typeof v === 'string' ? v.split(';') : []);
+    const keywords = call('get_keywords');
+    return searchFields({
+        name: [call('get_name'), str('Name')],
+        id: call('get_id'),
+        generic: [call('get_generic_name'), str('GenericName')],
+        keywords: [...(Array.isArray(keywords) ? keywords : []), ...split(str('Keywords'))],
+        exec: str('Exec') ?? call('get_commandline'),
+        categories: split(call('get_categories')),
+        comment: [call('get_description'), str('Comment')],
+    });
+}
+
 // All XDG-visible apps + AppImages. Sorted A→Z by default (the launcher's list
 // behaviour); the grid re-sorts per its mode.
 export function discoverApps() {
     const apps = [];
+    // AppImages a desktop entry already starts, by resolved path.
+    const integrated = new Set();
 
     for (const info of Gio.AppInfo.get_all()) {
         if (!info.should_show()) continue; // honours NoDisplay / Hidden / OnlyShowIn
         const cmd = info.get_commandline();
         const desktopPath = typeof info.get_filename === 'function' ? info.get_filename() : null;
+        const images = appImageTargetsOf(info).map(resolveLinks);
+        for (const target of images) integrated.add(target);
+        let fields = null;
         apps.push({
             id: `desktop:${info.get_id()}`,
             name: info.get_name() || info.get_id(),
@@ -410,93 +965,59 @@ export function discoverApps() {
             icon: info.get_icon(),
             mtime: mtimeOf(desktopPath),
             info,
+            images,
+            // Built on the first search, not on every discovery (about 5 ms for
+            // 200 apps).
+            get search() {
+                fields ??= searchFieldsOfInfo(info);
+                return fields;
+            },
             launch: (extraEnv = [], ctx = null) => spawnOnCore(info, [], [], extraEnv, ctx),
         });
     }
 
-    // Degrade gracefully on an unreadable ~/Applications: keep the XDG apps.
-    try {
-        scanAppImages(apps);
-    } catch (e) {
-        logError(e, 'apps: AppImage scan failed; listing XDG apps only');
-    }
-
-    // De-dupe by name+kind (a native and a Flatpak build of the same app both stay).
-    const seen = new Set();
-    return apps
-        .filter((a) => {
-            const key = `${a.name}\0${a.kind}`;
-            return seen.has(key) ? false : (seen.add(key), true);
-        })
-        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    scanAppImages(apps, { skip: integrated });
+    return dedupeApps(apps).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
-// Append AppImages found in ~/Applications. Throws on an unreadable dir; the caller
-// treats that as "no AppImages".
-export function scanAppImages(apps) {
-    const home = GLib.get_home_dir();
-    const appsDir = Gio.File.new_for_path(`${home}/Applications`);
-    if (!appsDir.query_exists(null)) return;
-    const en = appsDir.enumerate_children(
-        'standard::name,standard::type',
-        Gio.FileQueryInfoFlags.NONE,
-        null
-    );
-    try {
-        let fi;
-        while ((fi = en.next_file(null)) !== null) {
-            if (fi.get_file_type() === Gio.FileType.DIRECTORY) continue;
-            const name = fi.get_name();
-            // Only actual AppImages — not every executable in the folder.
-            if (!name.toLowerCase().endsWith('.appimage')) continue;
-            const path = `${home}/Applications/${name}`;
-            apps.push({
-                id: `appimage:${path}`,
-                name: name.replace(/\.AppImage$/i, ''),
-                kind: 'appimage',
-                icon: null, // no icon source without unpacking; callers use a fallback
-                mtime: mtimeOf(path),
-                launch: (extraEnv = []) => {
-                    // chmod synchronously and CHECK it, so a failure throws here and
-                    // the caller keeps its UI open instead of closing on a no-op.
-                    const [, , , status] = GLib.spawn_sync(
-                        null,
-                        ['chmod', '+x', path],
-                        childEnv(),
-                        GLib.SpawnFlags.SEARCH_PATH,
-                        null
-                    );
-                    GLib.spawn_check_exit_status(status);
-                    // APP SURVIVAL: same app.slice wrap as the .desktop path — without
-                    // it an AppImage stays a descendant of this launcher inside the
-                    // compositor's cgroup and dies with a compositor crash/restart
-                    // (Greptile on PR #160). Under systemd-run the returned pid is
-                    // systemd-run itself (it waits for the scope); reap() still
-                    // applies — it exits with the app and must not linger as a zombie.
-                    const [, pid] = GLib.spawn_async(
-                        null,
-                        appSliceArgv([path]),
-                        withExtraEnv(extraEnv),
-                        // Detached stdio, same reason as the .desktop path above: an
-                        // AppImage is a user app wrapped in app.slice, so an inherited
-                        // fd on session.log outlives the compositor and grows forever.
-                        GLib.SpawnFlags.DO_NOT_REAP_CHILD
-                            | GLib.SpawnFlags.SEARCH_PATH
-                            | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
-                            | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
-                        null
-                    );
-                    reap(pid); // no zombies in a resident process
-                    if (!usesAppSlice()) recordLaunchedApp(pid);
-                    return Number.isInteger(pid) && pid > 0 ? pid : 0;
-                },
-            });
-        }
-    } finally {
-        try {
-            en.close(null); // don't leak the dir fd
-        } catch (e) {
-            logError(e, 'apps: closing AppImage dir enumerator failed');
-        }
+// De-dupe desktop entries by name+kind (a native and a Flatpak build of the same
+// app both stay). An AppImage found in a folder is its own file: the scan already
+// dropped second paths to it, so it is never dropped for its name.
+export function dedupeApps(apps) {
+    const seen = new Set();
+    return apps.filter((a) => {
+        if (a.kind === 'appimage' && a.path) return true;
+        // Two entries that start different AppImage files (two versions of
+        // Krita, each integrated) are two apps.
+        const key = `${a.name}\0${a.kind}\0${(a.images || []).join('\0')}`;
+        return seen.has(key) ? false : (seen.add(key), true);
+    });
+}
+
+// Append the AppImages from appImageDirs() to `apps`, minus the resolved paths in
+// `skip`. Each gets a generic AppImage icon: the real one lives inside the image,
+// and reading it would mean mounting or running the file.
+export function scanAppImages(apps, { skip = new Set(), dirs = appImageDirs() } = {}) {
+    const found = scanAppImageDirs(dirs, { skip });
+    // A short name two AppImages would share (with each other or an AppImage's
+    // desktop entry) gives way to the full file name, for the found ones only.
+    const count = new Map();
+    for (const n of [...apps.filter((a) => a.kind === 'appimage').map((a) => a.name), ...found.map((f) => f.name)]) {
+        count.set(n, (count.get(n) || 0) + 1);
+    }
+    for (const f of found) {
+        const { path, mtime } = f;
+        const name = count.get(f.name) > 1 ? appImageFullName(f.fileName) : f.name;
+        apps.push({
+            id: `appimage:${path}`,
+            name,
+            kind: 'appimage',
+            icon: Gio.ThemedIcon.new_from_names(['application-vnd.appimage', 'application-x-executable']),
+            mtime,
+            path,
+            // The file name finds it too, as in the overview.
+            search: searchFields({ name, alias: f.fileName.replace(/\.appimage$/i, '') }),
+            launch: (extraEnv = []) => launchAppImage(path, name, extraEnv),
+        });
     }
 }

@@ -8,9 +8,9 @@
 // Pure, so tests/shape.test.js can run it without GTK.
 
 /** Icon sizes tried, largest first: GNOME's 96 px down to 48. */
-export const ICON_SIZES = [96, 80, 64, 48];
+const ICON_SIZES = [96, 80, 64, 48];
 /** Smaller sizes for a screen that has no room for 6 x 3 at 48 px. */
-export const SMALL_ICON_SIZES = [40, 32];
+const SMALL_ICON_SIZES = [40, 32];
 
 const PAD = 12; // .grid-cell padding, each side
 const LABEL_H = 18; // one line of .grid-label

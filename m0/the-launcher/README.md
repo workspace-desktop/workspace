@@ -9,22 +9,34 @@ It lists:
 - **Native** `.desktop` apps,
 - **Flatpak** and **Snap** apps (these export `.desktop` files into `XDG_DATA_DIRS`,
   so `Gio.AppInfo` enumerates them automatically),
-- **AppImages** dropped in `~/Applications` (these have no `.desktop`, so they're
-  scanned for directly).
+- **AppImages** in `~/Applications`, `~/AppImages` and `~/.local/bin`, top level
+  only. They have no `.desktop`, so these folders are scanned directly, up to 2000
+  entries per folder. An AppImage that a `.desktop` entry already starts
+  (AppImageLauncher, Gear Lever) is listed once, through that entry. The file is
+  never run or unpacked to find a name or an icon: the name comes from the file
+  name without its version and architecture, and the icon is a generic one.
+
+Snap apps need `/var/lib/snapd/desktop` in `XDG_DATA_DIRS`. Login shells get it
+from snapd's `/etc/profile.d` script; the Workspace session scripts add it when
+snapd is installed, because the session's services do not start from a login
+shell.
 
 ## Run
 
-The Core **pre-warms** one launcher at startup (`--start-hidden`) and toggles it
-with **Super+Space** (it sends the resident process `SIGUSR1`). Because the gjs +
-GTK + app-discovery cost is paid once at startup, showing/hiding is instant. Esc or
-launching an app hides it; the process stays resident for the next Super+Space.
+The Core starts the launcher on the first **Super+Space**, shown. While it runs,
+Super+Space sends it `SIGUSR1` to hide the window when it is on screen and
+`SIGUSR2` to show it when it is not, without a new process. Esc or launching an
+app hides it. The process then keeps running, so the next Super+Space is
+instant. In low memory mode (`shell.lowMemory`, see [CONFIG.md](../CONFIG.md))
+it exits after 60 seconds hidden to free its memory, and the next Super+Space
+starts a new one, which pays the gjs, GTK and app discovery cost again. The
+timeouts are in [`the-theme/idle-exit.js`](../the-theme/idle-exit.js).
 
 To run one by hand inside the Core (overlay layer-shell surface, takes keyboard
 focus), from the repository root:
 
 ```sh
 CORE_WAYLAND_DISPLAY=theshell-0 bash m0/the-launcher/run-launcher.sh
-CORE_WAYLAND_DISPLAY=theshell-0 bash m0/the-launcher/run-launcher.sh --start-hidden
 ```
 
 `run-launcher.sh` points at the Core's socket (`CORE_WAYLAND_DISPLAY`, default
@@ -49,7 +61,15 @@ the Core. We avoid `Gio.AppInfo.launch()` for these because, for DBus-activatabl
 apps, it hands the launch to the host session bus / systemd, which would start
 them with the host's `WAYLAND_DISPLAY` (on the host compositor). Apps whose
 `.desktop` omits `Exec` (DBusActivatable) fall back to `Gio.AppInfo.launch()`.
-AppImages are made executable and spawned directly. The resident launcher hides after launching.
+An AppImage with a desktop entry (AppImageLauncher, Gear Lever) starts through
+that entry like any other app. One found only in an AppImage folder
+(`~/Applications`, `~/AppImages`, `~/.local/bin`) starts through the Core: the
+launcher checks that the file is executable and an ELF program for this
+computer, then calls `Core1.RunFile`, and the Core checks it again and starts it
+with no `/bin/sh` fallback. Without a running Core nothing starts, and a
+notification says so. The launcher never sets the exec bit. Clicking a file
+without it shows a notification that says how to allow it. The launcher
+hides after launching.
 
 ### Known limitation when nested under another compositor (e.g. GNOME)
 

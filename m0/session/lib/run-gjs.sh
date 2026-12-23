@@ -11,17 +11,28 @@ else
     # Fall back to the soname; ld.so resolves it from the default search path.
     export LD_PRELOAD="${soname}${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
-# GL by default. A renderer the user set wins. THESHELL_DEFAULT_GSK_RENDERER marks
-# the value as ours, so apps these components open do not inherit it (apps.js
-# sanitizeChildEnv) and pick their own renderer.
+# GL by default. The wallpaper, the widgets and the notification toasts draw mostly still
+# surfaces, so they use Cairo and hold no resident Mesa GL context. A renderer
+# the user set wins. THESHELL_DEFAULT_GSK_RENDERER marks the value as ours, so
+# apps these components open do not inherit it (apps.js sanitizeChildEnv) and
+# pick their own renderer.
 if [ -z "${GSK_RENDERER:-}" ]; then
-    export GSK_RENDERER=gl
-    export THESHELL_DEFAULT_GSK_RENDERER=gl
+    component="${1:-}"
+    case "${component##*/}" in
+        wallpaper.js | notifications.js | widgets.js)
+            export GSK_RENDERER=cairo
+            export THESHELL_DEFAULT_GSK_RENDERER=cairo
+            ;;
+        *)
+            export GSK_RENDERER=gl
+            export THESHELL_DEFAULT_GSK_RENDERER=gl
+            ;;
+    esac
 fi
 # Return large temporary image and Cairo buffers to the kernel rather than
-# pinning them in glibc arenas across long-running GJS daemons. A value the user
-# set wins, and the marker keeps ours away from the apps. run-grid.sh sets the
-# same; tests/run-gjs.test.sh keeps the two equal.
+# pinning them in glibc arenas across long-running GJS daemons. The same string
+# is DEFAULT_GJS_GLIBC_TUNABLES in the-core's state.rs, which applies it to the
+# helpers the compositor spawns; a test there keeps the two equal.
 if [ -z "${GLIBC_TUNABLES:-}" ]; then
     export GLIBC_TUNABLES="glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2"
     export THESHELL_DEFAULT_GLIBC_TUNABLES=1

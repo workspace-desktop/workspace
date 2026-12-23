@@ -62,24 +62,24 @@ asked_with_timeout "[--timeout=2]" || fail "busctl was asked without --timeout=2
 rm "$TMP/bin/busctl"
 [ "$(run)" = "GTK_A11Y=unset" ] || fail "with no way to ask, accessibility was turned off"
 
-# The renderer and malloc defaults, with the markers that tell apps.js that the
-# values are the shell's own. GTK_A11Y is set, so the script asks nobody.
-printf '#!/bin/sh\necho "$GSK_RENDERER $GLIBC_TUNABLES ${THESHELL_DEFAULT_GSK_RENDERER-unset} ${THESHELL_DEFAULT_GLIBC_TUNABLES-unset}"\n' >"$TMP/bin/gjs"
-for tool in dirname readlink; do ln -sf "$(command -v "$tool")" "$TMP/bin/$tool"; done
-defaults() { # script, extra env assignments...
-    local script="$1"
+# Renderer and malloc defaults, with the markers that tell apps.js the values
+# are the shell's own. GTK_A11Y is set so nothing is probed.
+printf '#!/bin/sh\necho "GSK=${GSK_RENDERER-unset} GMARK=${THESHELL_DEFAULT_GSK_RENDERER-unset} TMARK=${THESHELL_DEFAULT_GLIBC_TUNABLES-unset}"\n' >"$TMP/bin/gjs"
+renv() { # module, extra env assignments...
+    local module="$1"
     shift
-    env -i PATH="$TMP/bin" CALLS="$TMP/calls" GTK_A11Y=none "$@" "$BASH_BIN" "$script" /x/module.js 2>/dev/null
+    env -i PATH="$TMP/bin" CALLS="$TMP/calls" GTK_A11Y=none "$@" "$BASH_BIN" "$SCRIPT" "$module" 2>/dev/null
 }
-OURS="gl glibc.malloc.mmap_threshold=1048576:glibc.malloc.arena_max=2 gl 1"
-for script in "$SCRIPT" "$HERE/../../the-grid/run-grid.sh"; do
-    got="$(defaults "$script")"
-    [ "$got" = "$OURS" ] || fail "$script: defaults '$got', not '$OURS'"
-    got="$(defaults "$script" GSK_RENDERER=vulkan GLIBC_TUNABLES=glibc.malloc.tcache_count=0)"
-    [ "$got" = "vulkan glibc.malloc.tcache_count=0 unset unset" ] || fail "$script: the user's values became '$got'"
-done
-got="$(defaults "$HERE/../../the-launcher/run-launcher.sh")"
-[ "$got" = "gl  gl unset" ] || fail "run-launcher.sh: '$got'"
+[ "$(renv /x/the-bar/bar.js)" = "GSK=gl GMARK=gl TMARK=1" ] || fail "bar defaults: $(renv /x/the-bar/bar.js)"
+[ "$(renv /x/the-wallpaper/wallpaper.js)" = "GSK=cairo GMARK=cairo TMARK=1" ] \
+    || fail "wallpaper defaults: $(renv /x/the-wallpaper/wallpaper.js)"
+[ "$(renv /x/the-notifications/notifications.js)" = "GSK=cairo GMARK=cairo TMARK=1" ] \
+    || fail "notifications defaults: $(renv /x/the-notifications/notifications.js)"
+[ "$(renv /x/the-wallpaper/wallpaper.js GSK_RENDERER=vulkan GLIBC_TUNABLES=glibc.malloc.tcache_count=0)" \
+    = "GSK=vulkan GMARK=unset TMARK=unset" ] || fail "a user's renderer or tunables were replaced or marked"
+# With no module argument the script must not trip over `set -u`.
+noarg="$(env -i PATH="$TMP/bin" CALLS="$TMP/calls" GTK_A11Y=none "$BASH_BIN" "$SCRIPT" 2>"$TMP/stderr")"
+[ "$noarg" = "GSK=gl GMARK=gl TMARK=1" ] || fail "no module argument: '$noarg' ($(stderr))"
 
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS failure(s)" >&2

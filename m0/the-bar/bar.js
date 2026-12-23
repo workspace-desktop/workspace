@@ -19,6 +19,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme, translucencyState } from '../the-theme/theme.js';
+import { reportLaunchScreens } from '../the-launcher/apps.js';
 import { watchConfig as watchSharedConfig } from '../the-theme/config-path.js';
 import { barAlpha, barAlphaClass, barHasOverride } from '../the-theme/translucency.js';
 import { instanceKey, orphanedScreens, resolveHomes } from './homes.js';
@@ -80,6 +81,9 @@ const WorkspacesIface = `
 const CoreProxy = Gio.DBusProxy.makeProxyWrapper(CoreIface);
 const WorkspacesProxy = Gio.DBusProxy.makeProxyWrapper(WorkspacesIface);
 
+// A click on a bar or dock button tells the Core about the launch, so the app
+// opens on that bar's screen and the Core knows whether it showed a window.
+reportLaunchScreens();
 const app = new Gtk.Application({ application_id: 'org.theshell.Bar' });
 
 // GTK's 'activate' fires on EVERY org.gtk.Application.Activate D-Bus call — which any
