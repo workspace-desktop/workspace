@@ -226,7 +226,7 @@ export function writeState(id, state) {
     return true;
 }
 /**
- * The last content: { tree, at, next, version, error }, or null. `at` and `next` are in
+ * The last content: { tree, size, at, next, version, error }, or null. `at` and `next` are in
  * milliseconds. A damaged tree is null and a damaged time is left out, because a
  * timer or a clock made from one would never rest.
  */

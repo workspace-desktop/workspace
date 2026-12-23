@@ -260,11 +260,17 @@ class Desk {
         this.at = last?.at ?? 0;
         if (last?.error) this.#showError(last.error);
         const every = manifest.refreshMinutes;
-        // A file that changed, a new setting or the menu asks for a refresh now.
-        const now = name !== null || !last?.tree || last.version !== this.version();
+        // A file that changed, a new setting or the menu asks for a refresh now, and so
+        // does a tree made for another size, for example on the screen it came from.
+        const now = name !== null || !last?.tree || last.version !== this.version() || String(last.size) !== String(this.cells());
         this.due = now ? Date.now() : every ? (last.next ?? last.at + minutes(every)) : 0;
         this.next = name ?? 'refresh';
         host.schedule();
+    }
+
+    /** Its size in cells, as widget.js gets it. */
+    cells() {
+        return [this.spot?.columns ?? 3, this.spot?.rows ?? 2];
     }
 
     version() {
@@ -370,22 +376,23 @@ class Desk {
                 const commandsEvery = minutes(manifest.refreshMinutes ?? 60);
                 const refreshCommands = byUser || !end || Date.now() - this.commandsAt >= commandsEvery;
                 if (!byUser && refreshCommands) this.commandsAt = Date.now();
+                const size = this.cells();
                 const r = await runWidget(widget, {
-                    event, byUser, settings, state: store.readState(this.id), size: [this.spot?.columns ?? 3, this.spot?.rows ?? 2], perform: doing,
+                    event, byUser, settings, state: store.readState(this.id), size, perform: doing,
                     refreshCommands,
                 });
                 // The files, the answer or the place changed while it ran.
                 if (this.dead || widget !== this.widget || !this.ready) continue;
                 store.addToLog(this.id, r.log);
                 if (!r.error) store.writeState(this.id, r.state);
-                this.#done(r, manifest, settings);
+                this.#done(r, manifest, settings, size);
             }
         } finally {
             this.running = false;
         }
     }
 
-    #done(r, manifest, settings) {
+    #done(r, manifest, settings, size) {
         const now = Date.now();
         const before = store.readLast(this.id);
         const every = manifest.refreshMinutes;
@@ -394,7 +401,7 @@ class Desk {
             this.at = now;
             if (this.fired.size > 20) this.fired = new Set([...this.fired].slice(-20));
             this.due = every ? now + minutes(every) : 0;
-            store.writeLast(this.id, { tree: r.tree, at: now, next: this.due, version: this.version(), error: null });
+            store.writeLast(this.id, { tree: r.tree, size, at: now, next: this.due, version: this.version(), error: null });
             if (!this.card) return;
             this.card.settings = settings;
             this.card.stale(null);
@@ -404,7 +411,7 @@ class Desk {
             const wait = RETRY_MINUTES[Math.min(this.fails, RETRY_MINUTES.length - 1)];
             this.fails++;
             this.due = r.error.key || !every ? 0 : now + minutes(Math.min(wait, Math.max(every, 1) * 4));
-            store.writeLast(this.id, { tree: before?.tree ?? null, at: before?.at ?? 0, next: this.due, version: this.version(), error: r.error });
+            store.writeLast(this.id, { tree: before?.tree ?? null, size: before?.size, at: before?.at ?? 0, next: this.due, version: this.version(), error: r.error });
             if (this.card) this.#showError(r.error);
         }
         collectLater();

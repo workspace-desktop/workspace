@@ -342,7 +342,7 @@ export default function (ctx) {
     const { name, value } = ctx.event;
     let items = ctx.state.items ?? [];
     // A list has at most 100 entries and a label at most 300 characters.
-    if (name === 'add') items = [...items, value.slice(0, 300)];
+    if (name === 'add' && items.length < 100) items = [...items, value.slice(0, 300)];
     if (name.startsWith('got.')) items = items.filter((_item, i) => `got.${i}` !== name);
     ctx.state.items = items;
     return {
