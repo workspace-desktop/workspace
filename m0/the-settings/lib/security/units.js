@@ -10,9 +10,9 @@ const MANAGER_PATH = '/org/freedesktop/systemd1';
 const MANAGER = `${SYSTEMD}.Manager`;
 const PROPS = 'org.freedesktop.DBus.Properties';
 
-export const READ_MS = 8_000;
+const READ_MS = 8_000;
 // A polkit prompt waits for a person, so a change gets minutes, not seconds.
-export const PROMPT_MS = 300_000;
+const PROMPT_MS = 300_000;
 
 /**
  * One D-Bus call as a promise. `interactive` lets the service ask for permission.
@@ -87,12 +87,12 @@ const getSome = (bus, path, iface, names) => call(bus, {
  * The state of one unit: { unit, exists, active, failed, busy, startsAtBoot, type }.
  * `type` holds the properties of the Service or Timer interface.
  */
-export async function readUnit(bus, unit, { details = false } = {}) {
+export async function readUnit(bus, unit, { details = false, calendarOnly = false } = {}) {
     const [path] = await manager(bus, 'LoadUnit', new GLib.Variant('(s)', [unit]));
     const u = await getSome(bus, path, `${SYSTEMD}.Unit`, ['LoadState', 'ActiveState', 'UnitFileState']);
     const exists = u.LoadState === 'loaded' || u.LoadState === 'masked';
     const [kind, names] = unit.endsWith('.timer')
-        ? ['Timer', ['TimersCalendar', 'NextElapseUSecRealtime']] : ['Service', ['ExecStart']];
+        ? ['Timer', calendarOnly ? ['TimersCalendar'] : ['TimersCalendar', 'NextElapseUSecRealtime']] : ['Service', ['ExecStart']];
     return {
         unit,
         exists,
@@ -101,7 +101,7 @@ export async function readUnit(bus, unit, { details = false } = {}) {
         failed: u.ActiveState === 'failed',
         busy: u.ActiveState === 'activating' || u.ActiveState === 'deactivating',
         startsAtBoot: /^enabled/.test(u.UnitFileState || ''),
-        type: details && exists ? await getSome(bus, path, `${SYSTEMD}.${kind}`, names) : {},
+        type: (details || calendarOnly) && exists ? await getSome(bus, path, `${SYSTEMD}.${kind}`, names) : {},
     };
 }
 

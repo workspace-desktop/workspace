@@ -32,7 +32,7 @@ export const SNAP_ROOT = GLib.build_filenamev([
     GLib.get_user_state_dir(), 'workspace', 'snapshots',
 ]);
 /** The four files that ARE the arrangement, the same set session/lib/snapshot.sh keeps. */
-export const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
+const SNAP_FILES = ['config.json', 'displays.json', 'theme.css', 'workspaces.json'];
 
 /** Restore points on disk, newest first. */
 export function listSnapshots() {
@@ -59,31 +59,6 @@ export function listSnapshots() {
         // No snapshots directory yet: the first is taken once a session has stayed up.
     }
     return out.sort((a, b) => b.name.localeCompare(a.name));
-}
-
-/**
- * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
- * in UTC, because that sorts, but nobody thinks in UTC stamps.
- */
-export function snapshotLabel(snap) {
-    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
-    let when = snap.name;
-    if (m) {
-        const utc = GLib.DateTime.new_utc(
-            Number(m[1]), Number(m[2]), Number(m[3]),
-            Number(m[4]), Number(m[5]), Number(m[6]));
-        const local = utc && utc.to_local();
-        if (local) when = local.format('%e %b, %H:%M').trim();
-    }
-    const why = {
-        good: 'after a session that stayed up',
-        manual: 'saved by hand',
-        'pre-restore': 'replaced by a restore',
-        'pre-profile': 'before a pre-made workspace',
-        'pre-theme': 'before a theme',
-        'pre-plan9': 'before the Plan 9 look',
-    }[snap.reason] || snap.reason || '';
-    return why ? `${when}, ${why}` : when;
 }
 
 // The rename applySnapshot uses. Tests pass their own to make one replacement fail,
@@ -379,12 +354,6 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune
     }
 }
 
-/** Whether any arrangement file exists: then a restore point can be taken, and a
- * failure to take one is an error rather than "nothing to keep". */
-export function snapshotPossible() {
-    return SNAP_FILES.some((f) => GLib.file_test(snapTarget(f), GLib.FileTest.EXISTS));
-}
-
 /** Follow a symlink at `path` (one level, relative links resolved) so a restore
  * writes through it; a plain file or a missing one is returned as is. */
 export function resolveLink(path) {
@@ -426,11 +395,36 @@ export function removeSnapshotDir(dir) {
  * `protect` directories are never removed (the point just taken, and the one a
  * restore is about to put back). */
 export const KEEP_SNAPSHOTS = 10;
-export function pruneSnapshots(protect = []) {
+function pruneSnapshots(protect = []) {
     const keep = new Set(Array.isArray(protect) ? protect : [protect]);
     const all = listSnapshots().sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const snap of all.slice(KEEP_SNAPSHOTS)) {
         if (keep.has(snap.dir)) continue;
         removeSnapshotDir(snap.dir);
     }
+}
+
+/**
+ * How a snapshot's name reads to a person. The directory is `YYYYMMDD-HHMMSS-reason`,
+ * in UTC, because that sorts, but nobody thinks in UTC stamps.
+ */
+export function snapshotLabel(snap) {
+    const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(snap.name);
+    let when = snap.name;
+    if (m) {
+        const utc = GLib.DateTime.new_utc(
+            Number(m[1]), Number(m[2]), Number(m[3]),
+            Number(m[4]), Number(m[5]), Number(m[6]));
+        const local = utc && utc.to_local();
+        if (local) when = local.format('%e %b, %H:%M').trim();
+    }
+    const why = {
+        good: 'after a session that stayed up',
+        manual: 'saved by hand',
+        'pre-restore': 'replaced by a restore',
+        'pre-profile': 'before a pre-made workspace',
+        'pre-theme': 'before a theme',
+        'pre-plan9': 'before the Plan 9 look',
+    }[snap.reason] || snap.reason || '';
+    return why ? `${when}, ${why}` : when;
 }

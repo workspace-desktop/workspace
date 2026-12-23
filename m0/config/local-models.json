@@ -1,0 +1,45 @@
+{
+  "_comment": "Settings offers tested builds that fit the computer. It offers small models where no larger one runs fast. On 2026-12-16 we tested 40 supported desktop commands once per model with Ollama, a 2048-token context and reasoning off. We scored tool selection before local command matching. The picture results use 10 questions from 2026-12-15 with Ollama 0.40.22, asked twice for the larger model.",
+  "voiceTests": {
+    "commands": 40,
+    "correct": {
+      "granite4.1:8b": 37,
+      "granite4.1:3b": 37,
+      "granite4.2:8b": 35,
+      "ministral-3:8b": 35,
+      "qwen3.5:4b": 36
+    }
+  },
+  "models": [
+    {
+      "name": "granite4.1:8b",
+      "title": "Granite 4.1 8B",
+      "good": "Voice commands",
+      "tested": "Chose the right action for 37 of 40 desktop commands. It confused switching to an app with opening it.",
+      "bytes": 5347933017
+    },
+    {
+      "name": "ministral-3:8b",
+      "title": "Ministral 3 8B",
+      "good": "Can look at pictures",
+      "tested": "Got 18 of 20 questions about pictures right.",
+      "bytes": 6022236616
+    },
+    {
+      "name": "granite4.1:3b",
+      "title": "Granite 4.1 3B",
+      "good": "Voice commands with less memory",
+      "tested": "Chose the right action for 37 of 40 desktop commands. It chose the wrong action three times.",
+      "bytes": 2099520281,
+      "small": true
+    },
+    {
+      "name": "ministral-3:3b",
+      "title": "Ministral 3 3B",
+      "good": "Pictures with less memory",
+      "tested": "Got 8 of 10 questions about pictures right.",
+      "bytes": 2953840808,
+      "small": true
+    }
+  ]
+}

@@ -3,12 +3,13 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import System from 'system';
 
 import { fileSystemOf } from './snapper.js';
 
 const path = (...parts) => GLib.build_filenamev(parts);
 export const HOME = GLib.get_home_dir();
-export const CONFIG_PATH = path(GLib.get_user_config_dir(), 'theshell', 'virus-scan.json');
+const CONFIG_PATH = path(GLib.get_user_config_dir(), 'theshell', 'virus-scan.json');
 export const STATE_DIR = path(GLib.get_user_state_dir(), 'workspace', 'virus-scan');
 export const RESULT_PATH = path(STATE_DIR, 'last-scan.json');
 // Progress changes every second while a scan runs, so it stays in memory (tmpfs).
@@ -176,6 +177,24 @@ export function parseLine(line) {
     if (/: .*(ERROR|[Ff]ailed to open|[Aa]ccess denied|[Pp]ermission denied|No such file|Can't access)/.test(line))
         return { kind: 'unreadable' };
     return null;
+}
+
+const PIECE = 4096;
+const READS_BEFORE_CLEANUP = 2000;
+
+/** Pass everything from `stream` to `onBytes`. A scan gets millions of short
+ * replies. GJS does not see the memory behind them, so without the cleanup
+ * here a scan of a home folder grew to several GB. */
+export async function readAll(stream, onBytes) {
+    for (let reads = 1; ; reads += 1) {
+        const bytes = await new Promise((resolve, reject) => stream.read_bytes_async(
+            PIECE, GLib.PRIORITY_DEFAULT, null, (s, res) => {
+                try { resolve(s.read_bytes_finish(res)); } catch (e) { reject(e); }
+            }));
+        if (bytes.get_size() === 0) return;
+        onBytes(bytes);
+        if (reads % READS_BEFORE_CLEANUP === 0) System.gc();
+    }
 }
 
 /** Splits output that arrives in pieces into lines, on bytes, so a character that

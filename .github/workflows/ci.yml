@@ -412,6 +412,13 @@ jobs:
           $AS_RUNNER node m0/the-agent/tests/transcript.test.js
           $AS_RUNNER node m0/the-wallpaper/tests/texture-cache.test.js
           $AS_RUNNER node m0/the-widgets/tests/parts.mjs
+          $AS_RUNNER node m0/the-bar/tests/dash-model.test.js
+          $AS_RUNNER node m0/the-settings/tests/dash-size.test.js
+          $AS_RUNNER node m0/the-settings/tests/gestures-model.test.js
+          $AS_RUNNER node m0/the-settings/tests/models.test.js
+          $AS_RUNNER node m0/the-settings/tests/usage.test.js
+          $AS_RUNNER node m0/the-settings/tests/tmp-folder.test.js
+          $AS_RUNNER node --test m0/the-settings/tests/shortcuts.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -471,6 +478,22 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/pins.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-wallpaper/tests/desktop-menu.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-widgets/tests/time.mjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/drive-health.test.gjs
+          $AS_RUNNER dbus-run-session -- sh -c 'WORKSPACE_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-settings/tests/bluetooth-pairing.test.gjs'
+          settings_tests=m0/the-settings/tests
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" gjs -m "$settings_tests/users-privacy.test.gjs"
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" gjs -m "$settings_tests/avatar.test.gjs"
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" python3 -B "$settings_tests/change-password.test.py"
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" python3 -B "$settings_tests/trash-cleanup.test.py"
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/restore-points.test.js
+          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-settings/tests/power-profiles.test.gjs'
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/instruction-block.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/scratch-instructions.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/github-runners.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/screenshots.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/icon-file.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/agent-instructions.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/dialog.test.gjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

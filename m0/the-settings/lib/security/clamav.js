@@ -8,9 +8,9 @@ import { execQuote, pickUnit } from './units.js';
 
 // Unit names by job, across distributions. clamd@scan is Fedora, clamd.service and
 // the freshclam timer are openSUSE, the rest are the names ClamAV itself ships.
-export const SCANNER_UNITS = ['clamav-daemon.service', 'clamd@scan.service', 'clamd.service'];
-export const UPDATE_UNITS = ['clamav-freshclam.service', 'freshclam.timer', 'clamav-freshclam-once.timer'];
-export const ON_ACCESS_UNITS = ['clamav-clamonacc.service', 'clamonacc.service'];
+const SCANNER_UNITS = ['clamav-daemon.service', 'clamd@scan.service', 'clamd.service'];
+const UPDATE_UNITS = ['clamav-freshclam.service', 'freshclam.timer', 'clamav-freshclam-once.timer'];
+const ON_ACCESS_UNITS = ['clamav-clamonacc.service', 'clamonacc.service'];
 export const ALL_UNITS = [...SCANNER_UNITS, ...UPDATE_UNITS, ...ON_ACCESS_UNITS];
 
 const CONF_FOR = {
@@ -22,7 +22,7 @@ const CONF_FOR = {
 export const DB_DIR = '/var/lib/clamav';
 export const DAILY_FILES = ['daily.cld', 'daily.cvd'];
 /** ClamAV itself warns when its definitions are more than 7 days old. */
-export const OLD_AFTER_DAYS = 7;
+const OLD_AFTER_DAYS = 7;
 
 /** The socket that starts the scanner again on the next scan has to stop with it. */
 export const scannerSockets = (unit) => (unit === 'clamav-daemon.service' ? ['clamav-daemon.socket'] : []);
@@ -51,7 +51,7 @@ const readStart = (path, bytes) => new Promise((resolve) => {
 });
 
 /** The daily definitions on disk, or null when there are none. */
-export async function readDefinitions(dir = DB_DIR) {
+async function readDefinitions(dir = DB_DIR) {
     const found = [];
     for (const name of DAILY_FILES)
         found.push(parseDefinitionsHeader(await readStart(GLib.build_filenamev([dir, name]), 512)));
@@ -86,7 +86,7 @@ const userId = (name) => {
 };
 
 /** The command line of a service from systemd's ExecStart property. */
-export const execArgs = (unit) => unit?.type?.ExecStart?.[0]?.[1] || [];
+const execArgs = (unit) => unit?.type?.ExecStart?.[0]?.[1] || [];
 
 /**
  * Can continuous monitoring work as it is set up now? ClamAV watches nothing until

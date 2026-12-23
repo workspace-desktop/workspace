@@ -1,0 +1,37 @@
+## Scratch space: Builds
+
+Folder: /home/alex/Scratch/builds
+
+Use it for build output, compiler caches and package caches. Never put anything here that is not saved somewhere else, such as source code, uncommitted changes, notes, results or keys.
+
+Make one folder for each task. Run this before you build, with your own name instead of my-build:
+
+```sh
+SCRATCH=/home/alex/Scratch/builds/my-build
+mkdir -p -- "$SCRATCH"
+export CARGO_TARGET_DIR="$SCRATCH/target"
+export GOCACHE="$SCRATCH/go-cache"
+export npm_config_cache="$SCRATCH/npm-cache"
+export PIP_CACHE_DIR="$SCRATCH/pip-cache"
+export CCACHE_DIR="$SCRATCH/ccache"
+```
+
+For CMake, run `cmake -B "$SCRATCH/cmake"`.
+
+When you no longer need an item, mark it. Add delete-me-- to the start of its name and leave it where it is. Never overwrite an existing name. For example:
+
+```sh
+mv -nT -- /home/alex/Scratch/builds/my-build /home/alex/Scratch/builds/delete-me--my-build
+```
+
+To undo, rename it back before the cleanup:
+
+```sh
+mv -nT -- /home/alex/Scratch/builds/delete-me--my-build /home/alex/Scratch/builds/my-build
+```
+
+Automatic cleanup is off. The user starts each cleanup in Settings. A cleanup deletes marked items that nothing has changed for 1 hour. The rename starts the wait again. Unmarked items stay.
+
+Mark only what you made. Never mark the scratch folder itself. Do not use rm.
+
+Workspace keeps a marked item while a program uses it. It also keeps Git clones, and worktrees with work that no other branch or remote has. Stop your programs before you mark their files.

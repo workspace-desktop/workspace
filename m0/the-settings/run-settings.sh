@@ -2,6 +2,9 @@
 # Open Workspace Settings inside the running Core.
 set -euo pipefail
 
+# Settings handles passwords. Keep them out of crash dumps.
+ulimit -c 0
+
 # CORE_WAYLAND_DISPLAY (nested dev Core) wins; otherwise keep the session's own
 # display and only fall back to the nested default when nothing is set at all.
 export WAYLAND_DISPLAY="${CORE_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-wayland-1}}"
