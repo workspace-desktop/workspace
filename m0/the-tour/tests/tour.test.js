@@ -82,7 +82,7 @@ test('what an earlier lesson could not put back stays noted', () => {
     // Another lesson: its own setting comes to the notes.
     assert.deepEqual(noted(left, ['scheme'], value), { ...left, scheme: { was: 'default', now: 'default' } });
     // The same setting again: the value from before the first lesson counts.
-    assert.deepEqual(noted(left, ['accent'], value).accent, { was: '#111111', now: '#222222' });
+    assert.deepEqual(noted(left, ['accent'], value).accent, { was: '#111111', now: '#222222', left: true });
     // The person chose another one since. That is what goes back then.
     values.accent = '#333333';
     assert.deepEqual(noted(left, ['accent'], value).accent, { was: '#333333', now: '#333333' });
@@ -91,6 +91,9 @@ test('what an earlier lesson could not put back stays noted', () => {
     assert.deepEqual(unnoted(left, ['accent']), { theme: left.theme });
     assert.equal(unnoted(left, ['accent', 'theme']), null);
     assert.equal(unnoted(null, ['accent']), null);
+    // Also when that lesson has the setting and did not touch it.
+    const both = noted({ theme: left.theme }, ['theme', 'accent'], value);
+    assert.deepEqual(unnoted(both, ['theme', 'accent']), { theme: { ...left.theme, left: true } });
 });
 
 test('a lesson looks at its own windows', () => {

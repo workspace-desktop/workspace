@@ -43,6 +43,33 @@ async function run() {
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
 
+    // A letter that arrives after its room closed, also behind the next room's letter.
+    const replies = [];
+    const closed = [];
+    const { Gio } = imports.gi;
+    const real = Gio.DBus.session.call;
+    Gio.DBus.session.call = (...a) => {
+        if (a[3] === 'Notify') replies.push(a.at(-1));
+        else closed.push(a[4].deepUnpack()[0]);
+    };
+    const reply = (at, id) => replies[at]({ call_finish: () => { if (!id) throw Error('no answer'); return new GLib.Variant('(u)', [id]); } }, null);
+    world.sendLetter('one', '', 'Open');
+    world.stop();
+    world.sendLetter('two', '', 'Open');
+    reply(1, 22);
+    reply(0, 11);
+    check(world.letterId === 22 && `${closed}` === '11', 'only the late letter closes');
+    world.stop();
+    check(world.letterId === 0 && `${closed}` === '11,22', 'leaving closes the other');
+    world.sendLetter('three', '', 'Open');
+    world.stop();
+    world.sendLetter('four', '', 'Open');
+    reply(3, 44);
+    reply(2, 0);
+    check(world.letterId === 44, 'a late error leaves the new letter');
+    world.letterId = 0;
+    Gio.DBus.session.call = real;
+
     // Everybody who asks for the windows waits for the read that is under way.
     let reads = 0;
     const { readWindows } = world;

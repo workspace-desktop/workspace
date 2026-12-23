@@ -35,19 +35,20 @@ export const owed = (v, now, live) => now !== v.was && (live || now === v.now ||
 /**
  * The notes for a lesson that changes `keys`, whose values now are value(key). What an
  * earlier lesson could not put back stays noted, with the value from before that one.
+ * It is marked `left` until this lesson changes it too.
  */
 export function noted(undo, keys, value) {
     const next = { ...undo };
     for (const k of keys) {
         const now = value(k);
-        next[k] = { was: undo?.[k] && owed(undo[k], now, false) ? undo[k].was : now, now };
+        next[k] = undo?.[k] && owed(undo[k], now, false) ? { was: undo[k].was, now, left: true } : { was: now, now };
     }
     return next;
 }
 
-/** The notes without `keys`, or null when none are left. */
+/** The notes without what a lesson that has `keys` changed, or null when none are left. */
 export function unnoted(undo, keys) {
-    const left = Object.entries(undo ?? {}).filter(([k]) => !keys.includes(k));
+    const left = Object.entries(undo ?? {}).filter(([k, v]) => v.left || !keys.includes(k));
     return left.length ? Object.fromEntries(left) : null;
 }
 

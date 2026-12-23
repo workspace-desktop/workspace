@@ -286,10 +286,12 @@ export class World {
             new GLib.Variant('(susssasa{sv}i)', ['Workspace tour', 0, 'mail-unread-symbolic', summary, body, ['default', action, 'open', action], {}, 20000]),
             null, Gio.DBusCallFlags.NONE, 4000, null, (c, res) => {
                 try {
-                    [this.letterId] = c.call_finish(res).recursiveUnpack();
-                    // The person has left the room in the meantime.
-                    if (turn !== this.turn) this.closeLetter();
+                    const [id] = c.call_finish(res).recursiveUnpack();
+                    // The person has left the room in the meantime, and may be in the next one.
+                    if (turn !== this.turn) this.closeLetter(id);
+                    else this.letterId = id;
                 } catch (e) {
+                    if (turn !== this.turn) return;
                     this.letterId = 0;
                     this.onFlag('letter-lost');
                 }
@@ -307,9 +309,8 @@ export class World {
         }
     }
 
-    closeLetter() {
-        const id = this.letterId;
-        this.letterId = 0;
+    closeLetter(id = this.letterId) {
+        if (id === this.letterId) this.letterId = 0;
         if (id) Gio.DBus.session.call(...NOTIFY, 'CloseNotification', new GLib.Variant('(u)', [id]), null, Gio.DBusCallFlags.NONE, 1000, null, null);
     }
 

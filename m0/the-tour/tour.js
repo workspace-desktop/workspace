@@ -671,6 +671,7 @@ class Tour {
                 const now = this.world.value(k);
                 if (undo[k] && undo[k].now !== now) {
                     undo[k].now = now;
+                    delete undo[k].left;
                     if (undo[k].next === now) delete undo[k].next;
                     moved = true;
                 }
@@ -856,6 +857,7 @@ class Tour {
         const { undo } = this.state;
         if (!undo?.[key] || this.undoing) return true;
         undo[key].next = value;
+        delete undo[key].left;
         return this.save({ undo });
     }
 
