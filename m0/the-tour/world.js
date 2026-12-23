@@ -156,6 +156,19 @@ export class World {
         return layouts === null || !all ? null : { layouts: list(layouts), windows: all };
     }
 
+    /**
+     * Wait until workspace `ws` has the layout `mode`: the Core answers before it has done
+     * it. False when it does not answer any more, or after a second.
+     */
+    async arranged(ws, mode) {
+        for (let i = 0; ; i++) {
+            const now = await this.workspaces();
+            if (now?.layouts[ws] === mode) return true;
+            if (!now || i === 20) return false;
+            await new Promise((done) => { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => { done(); return GLib.SOURCE_REMOVE; }); });
+        }
+    }
+
     /** Read the list again. Signals that arrive meanwhile lead to one more read, and everybody waits for that. */
     windows() {
         this.again = true;
@@ -224,8 +237,9 @@ export class World {
         case 'layout': {
             // Only where nothing but the practice windows is, wherever the person is now.
             const fit = s.windows.filter((w) => w.sample && s.windows.every((o) => o.sample || o.workspace !== w.workspace));
-            // The person may have moved one of them, so the workspace of the note comes first.
-            const at = fit.find((w) => w.workspace === this.practice?.()) ?? fit[0];
+            // The person may have moved one of them. The workspace of the note counts as long as one is there.
+            const home = s.windows.find((w) => w.sample && w.workspace === this.practice?.());
+            const at = home ? fit.find((w) => w.workspace === home.workspace) : fit[0];
             if (!at) throw new Error('no workspace with only practice windows');
             if (this.noteLayout?.(at.workspace, a[0]) === false) throw new Error('the layout could not be noted');
             // Leaving an empty workspace gives those after it new numbers, so arrange before going there.

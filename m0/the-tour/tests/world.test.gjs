@@ -47,6 +47,11 @@ async function run() {
     world.practice = () => 0;
     check(await show(1, [[0, false], [1, true]]) === '[[1,"tiled"]]', 'a new number');
     noted.length = 0;
+    world.practice = () => 1;
+    let kept = false;
+    try { await show(1, [[1, true], [1, false], [2, true]]); } catch { kept = true; }
+    check(kept && !calls.length && !noted.length, 'somebody else\'s window joined: the note stays with that workspace');
+    world.practice = null;
     let refused = false;
     try { await show(0, [[0, false], [0, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'without such a workspace nothing moves');
@@ -56,6 +61,18 @@ async function run() {
     room = refused = false;
     try { await show(1, [[1, true]]); } catch { refused = true; }
     check(refused && !calls.length, 'no note, no layout');
+
+    // The note of a layout goes only when the layout is back.
+    const { workspaces } = world;
+    let asked = 0;
+    const answers = (f) => { asked = 0; world.workspaces = async () => { const mode = f(asked++); return mode && { layouts: ['floating', mode], windows: [] }; }; };
+    answers((i) => (i < 3 ? 'floating' : 'tiled'));
+    check(await world.arranged(1, 'tiled') && asked === 4, 'it waits until the layout is there');
+    answers(() => null);
+    check(!await world.arranged(1, 'tiled') && asked === 1, 'no answer ends the wait');
+    answers(() => 'floating');
+    check(!await world.arranged(1, 'tiled') && asked === 21, 'a layout that does not come ends it too');
+    world.workspaces = workspaces;
 
     // A letter that arrives after its room closed, also behind the next room's letter.
     const replies = [];

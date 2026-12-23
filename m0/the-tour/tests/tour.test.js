@@ -137,6 +137,10 @@ test('a lesson looks at its own windows', () => {
     const c = { start: at(0, ['tiled', 'floating']), flags: new Set() };
     assert.equal(tile.done(at(0, ['tiled', 'floating']), c), false, 'the tiled workspace is somebody else\'s');
     assert.equal(tile.done(at(0, ['floating', 'tiled']), c), true);
+    // The first window was moved to workspace 2, and Show me arranged the practice workspace.
+    const moved = { ...at(1, ['floating', 'tiled', 'floating'], [w('Notes', { workspace: 2 }), w('Postcard', { workspace: 1 })]), practice: 1 };
+    assert.equal(tile.done(moved, c), true);
+    assert.equal(tile.done({ ...moved, practice: 0 }, c), false, 'a number without practice windows says nothing');
     const settings = { app_id: 'org.theshell.Settings', workspace: 0, states: [], geometry: { x: 0, y: 0, width: 9, height: 9 } };
     for (const id of ['snapshots', 'scratch']) {
         const [step] = lesson(id, env()).steps;
