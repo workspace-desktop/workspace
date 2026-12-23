@@ -111,6 +111,11 @@ check('a file that is no pin list is kept when a pin is added', () => {
     eq(addPins(odd, [pin]), 1);
     eq(readPins(odd), [pin]);
     eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old`)[1]), '[{"kind":"app","app":"krita"},');
+    // A second one does not replace the first, and neither do pins of a newer version.
+    GLib.file_set_contents(odd, '[{"kind":"later"}]');
+    eq(addPins(odd, [pin]), 1);
+    eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old`)[1]), '[{"kind":"app","app":"krita"},');
+    eq(new TextDecoder().decode(GLib.file_get_contents(`${odd}.old-2`)[1]), '[{"kind":"later"}]');
     // An empty file and an empty list hold nothing to keep.
     for (const [name, text] of [['empty', ''], ['none', '[]']]) {
         const path = `${root}/state/${name}.json`;

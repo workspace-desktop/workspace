@@ -654,6 +654,7 @@ class Host {
         const px = from.x + move.x + dx;
         const py = from.y + move.y + dy;
         let screen = spot.screen;
+        const taken = () => this.#taken(desk, screen);
         let to;
         let rect;
         if (move.resize) {
@@ -662,12 +663,14 @@ class Host {
             const [w, h] = [Math.max(grid.cell, from.width + dx), Math.max(grid.cell, from.height + dy)];
             const [columns, rows] = allowedSize(desk.size, [Math.round((w + grid.gap) / step), Math.round((h + grid.gap) / step)]);
             const want = { column: spot.column, row: spot.row, columns: Math.min(columns, grid.columns - spot.column), rows: Math.min(rows, grid.rows - spot.row) };
-            to = this.#taken(desk, screen).some((t) => meets(want, t)) ? this.target?.to ?? spot : want;
+            to = taken().some((t) => meets(want, t)) ? this.target?.to ?? spot : want;
             rect = { x: from.x, y: from.y, width: w, height: h };
         } else {
             screen = this.screens.find((s) => px >= s.x && px < s.x + s.usable.x + s.usable.width + 1 && py >= s.y && py < s.y + s.usable.y + s.usable.height + 1) ?? this.target?.screen ?? screen;
             const at = cellAt(screen.grid, from.x + dx - screen.x - screen.usable.x, from.y + dy - screen.y - screen.usable.y);
-            to = freeSpot(screen.grid, fit(screen.grid, { ...at, columns: spot.columns, rows: spot.rows }), this.#taken(desk, screen));
+            to = freeSpot(screen.grid, fit(screen.grid, { ...at, columns: spot.columns, rows: spot.rows }), taken());
+            // Another screen may have no room for it. Then it stays where it was last.
+            if (taken().some((t) => meets(to, t))) ({ screen, to } = this.target ?? { screen: spot.screen, to: spot });
             rect = { x: from.x + dx, y: from.y + dy, width: from.width, height: from.height };
         }
         this.target = { screen, to };

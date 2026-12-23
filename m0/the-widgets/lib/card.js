@@ -42,9 +42,10 @@ const timeText = (at) => GLib.DateTime.new_from_unix_local(Math.floor(at / 1000)
 
 export class Card {
     /** `act(action)` runs for a click. Null makes a picture that does nothing. */
-    constructor(widget, { act = null, note = () => {}, pictureScale = null } = {}) {
+    constructor(widget, { act = null, note = () => {}, pictureScale = null, test = false } = {}) {
         style();
         this.act = act;
+        this.test = test;
         this.note = note;
         this.drawn = null;
         this.text = null;
@@ -201,7 +202,7 @@ export class Card {
             // A refresh draws the same pictures again, so the last ones stay.
             if (!this.pictures.has(key)) {
                 this.bytes.set(key, p.w * p.h * 4);
-                const loading = loadPicture(this.widget, this.settings, p.src, p.w, p.h, p.cover)
+                const loading = loadPicture(this.widget, this.settings, p.src, p.w, p.h, p.cover, this.test)
                     .then((r) => {
                         if (this.pictures.get(key) === loading) {
                             this.bytes.set(key, r.bytes.length);

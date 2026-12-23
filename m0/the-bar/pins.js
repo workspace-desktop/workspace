@@ -120,7 +120,7 @@ export function writePins(path, list) {
     }
 }
 
-// Move a file that is there but holds no pin list out of the way, so that writing
+// Move a file that is there but holds no pins this version knows out of the way, so that writing
 // a new list loses nothing the user may still want to look at.
 function setAside(path) {
     const file = Gio.File.new_for_path(path);
@@ -128,13 +128,16 @@ function setAside(path) {
         const info = file.query_info('standard::type,standard::size', Gio.FileQueryInfoFlags.NONE, null);
         if (info.get_file_type() === Gio.FileType.REGULAR && info.get_size() <= MAX_FILE_BYTES) {
             const [, bytes] = GLib.file_get_contents(path);
-            if (bytes.length === 0 || Array.isArray(JSON.parse(new TextDecoder().decode(bytes)))) return true;
+            if (bytes.length === 0 || JSON.parse(new TextDecoder().decode(bytes)).length === 0) return true;
         }
     } catch (e) {
         if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) return true;
     }
     try {
-        return file.move(Gio.File.new_for_path(`${path}.old`), Gio.FileCopyFlags.OVERWRITE | Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
+        // Never over an older one.
+        let to = `${path}.old`;
+        for (let n = 2; GLib.file_test(to, GLib.FileTest.EXISTS); n++) to = `${path}.old-${n}`;
+        return file.move(Gio.File.new_for_path(to), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
     } catch (e) {
         return false;
     }

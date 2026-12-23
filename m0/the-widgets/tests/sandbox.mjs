@@ -281,23 +281,29 @@ return { type: 'text', text: out.join() };`);
     const cc = GLib.find_program_in_path('cc');
     if (cc && GLib.spawn_sync(null, [cc, '-shared', '-fPIC', '-O1', '-o', so, `${here}/native/escape.c`], null, 0, null)[3] === 0) {
         const enc = (t) => new TextEncoder().encode(t);
+        // The processes of a sandbox that did not end by itself, noted before its end.
+        let ours = [];
         const inside = async (mode) => {
             const proc = startInSandbox('boot.js', { data: [['/widget/mode', enc(mode)], ['/widget/libescape.so', GLib.file_get_contents(so)[1]],
                 ['/widget/widget.js', enc("import Gio from 'gi://Gio';\nGio.io_modules_load_all_in_directory('/widget');\nexport default () => 'x';")]] });
             proc.get_stdin_pipe().write_all(enc('{"event":{"name":"refresh"},"settings":{},"state":{},"system":{},"size":{"columns":3,"rows":2},"locale":"en"}\n'), null);
-            let stop = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => { stop = 0; proc.force_exit(); return GLib.SOURCE_REMOVE; });
+            let stop = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+                stop = 0;
+                ours = running('kit/boot.js').filter((p) => { try { return mine(p); } catch (e) { return false; } });
+                proc.force_exit();
+                return GLib.SOURCE_REMOVE;
+            });
             const text = await readAll(proc.get_stdout_pipe(), 65536);
             if (stop) GLib.source_remove(stop);
             proc.force_exit();
             return text;
         };
-        const before = running('kit/boot.js');
         is('native code cannot turn off its end with the sandbox', /pdeathsig -1/.test(await inside('stay')));
-        // One that got away has another parent, so this looks at every new process.
-        // It would wait a minute. A widget of the user ends within seconds.
-        const left = () => running('kit/boot.js').filter((p) => !before.includes(p));
-        for (let i = 0; i < 100 && left().length > 0; i++) await pause(100);
-        is('nothing stays behind the sandbox', left().length === 0, left());
+        // One that got away has another parent, so this looks for the same numbers.
+        const stayed = ours;
+        const left = () => running('kit/boot.js').filter((p) => stayed.includes(p));
+        for (let i = 0; i < 20 && left().length > 0; i++) await pause(100);
+        is('nothing stays behind the sandbox', stayed.length > 0 && left().length === 0, { stayed, left: left() });
         is('shared memory without a file is refused', /shared 0\b/.test(await inside('shared')));
         is('and memory that grows down', /down 0\b/.test(await inside('down')));
         is('and semaphores and message queues', /queues -1 -1/.test(await inside('queues')));

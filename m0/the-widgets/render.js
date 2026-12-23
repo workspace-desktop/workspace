@@ -1,6 +1,6 @@
 // Draws pictures of one widget, away from the desktop. cli.js starts it on a
 // display of its own. stdin is one JSON text:
-//   { id, dir, settings, scheme, font, theme, textSize, jobs: [{ tree, size, out, error }] }
+//   { id, dir, live, settings, scheme, font, theme, textSize, jobs: [{ tree, size, out, error }] }
 // stdout is one JSON text per job: { overflow: { x, y }, notes, width, height }.
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
@@ -40,7 +40,7 @@ function background(snapshot, w, h, dark) {
 
 async function picture(window, spec, widget, { tree, size, out, error }) {
     const notes = [];
-    const card = new Card(widget, { note: (t) => notes.push(t), pictureScale: SCALE });
+    const card = new Card(widget, { note: (t) => notes.push(t), pictureScale: SCALE, test: !spec.live });
     card.settings = spec.settings;
     card.setSize(size, spec.textSize);
     if (tree) card.show(tree);

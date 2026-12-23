@@ -71,10 +71,12 @@ function writer(stream) {
 
 /**
  * The web requests of one run or one set of pictures, through one web.js process.
- * `close()` ends it. `request(r)` resolves to { status, type, text }.
+ * `close()` ends it. `request(r)` resolves to { status, type, text }. `test` is for
+ * check and preview: no request and no redirect then reaches the local network.
  */
-export function webProcess(widget, settings) {
+export function webProcess(widget, settings, test = false) {
     const web = webHosts(widget.manifest, settings);
+    const reach = test ? web.filter((w) => !w.local) : web;
     let proc = null;
     let write = null;
     let calls = 0;
@@ -104,7 +106,7 @@ export function webProcess(widget, settings) {
             const call = ++calls;
             return new Promise((resolve, reject) => {
                 waiting.set(call, { resolve, reject });
-                write({ ...r, call, web, keys: widget.manifest.permissions.keys, widget: widget.id }).catch(reject);
+                write({ ...r, call, web: reach, keys: widget.manifest.permissions.keys, widget: widget.id }).catch(reject);
             });
         },
         close() { proc?.get_stdin_pipe().close(null); },
@@ -184,7 +186,7 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
         return done({ error: { message: `The closed-off space for widgets did not start. ${e.message}` } });
     }
     const write = writer(proc.get_stdin_pipe());
-    const web = webProcess(widget, settings);
+    const web = webProcess(widget, settings, samples !== null);
     const used = { fetch: 0, command: 0, open: 0 };
     let last = null;
     let hostError = null;

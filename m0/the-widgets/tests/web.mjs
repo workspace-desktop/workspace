@@ -187,6 +187,15 @@ runMain(async () => {
     seen.length = 0;
     await loadPicture(w, {}, 'https://public.test/svg', 16, 16);
     is('comes from the cache the second time', seen.length === 0);
+    // check and preview run before the user said yes.
+    const near = make('near-pic', 'return "x";', { web: ['public.test', { host: 'lan.test', local: true }] });
+    const load = (url, test) => { seen.length = 0; return loadPicture(near, {}, url, 16, 16, false, test).then(() => 'loaded', (e) => e.message); };
+    let got = await load('http://lan.test/svg?1', true);
+    is('a test run loads no picture from the local network', /loads no picture from lan.test/.test(got) && seen.length === 0, got);
+    got = await load('https://public.test/to-lan', true);
+    is('nor over a redirect', got !== 'loaded' && seen.length === 1, { got, seen });
+    got = await load('http://lan.test/svg?1', false);
+    is('an allowed widget does', got === 'loaded' && seen.length === 1, got);
     is('an unlisted picture is refused', await loadPicture(w, {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('a widget with a key loads no picture from another host', await loadPicture(findWidget('keyed'), {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('the question says where the key may go', permissionSentences(findWidget('keyed').manifest).some((t) => t === 'It can reach no other address than public.test, and public.test receives what it sends.')

@@ -21,7 +21,9 @@ function desktopSettings() {
 
 /**
  * Draw `jobs` ([{ tree, size, out }]). `look` is { dark, theme, textSize }, each
- * the user's own when it is missing. `theme` is a file, or "none". Returns the
+ * the user's own when it is missing. `theme` is a file, or "none". `live` is
+ * for a widget the user allowed: only then its pictures may come from the local
+ * network. Returns the
  * answer for each job. Throws when this computer cannot draw.
  */
 export async function render(widget, settings, jobs, look = {}) {
@@ -30,7 +32,7 @@ export async function render(widget, settings, jobs, look = {}) {
     const dir = GLib.Dir.make_tmp('widget-picture-XXXXXX');
     const own = desktopSettings();
     const spec = {
-        id: widget.id, dir: widget.dir, settings, jobs, font: own.font, icons: own.icons,
+        id: widget.id, dir: widget.dir, live: look.live === true, settings, jobs, font: own.font, icons: own.icons,
         scheme: (look.dark ?? own.dark ?? false) ? 'dark' : 'light', textSize: look.textSize ?? own.textSize ?? 1,
     };
     const launcher = new Gio.SubprocessLauncher({ flags: PIPE });

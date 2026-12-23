@@ -7,7 +7,7 @@
   "permissions": {
     "commands": {
       "merged": {
-        "run": ["gh", "search", "prs", "--author=@me", "--merged", "--sort=updated", "--limit=100", "--json", "closedAt,repository,title,url"],
+        "run": ["gh", "search", "prs", "--author=@me", "--merged", "--sort=updated", "--limit=100", "--json", "closedAt,repository,title,updatedAt,url"],
         "when": "refresh"
       }
     },

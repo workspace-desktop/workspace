@@ -266,7 +266,7 @@ const COMMANDS = {
         const cells = flags.size ? size(flags.size) : widget.manifest.size.default;
         const textSize = flags['text-size'] === undefined ? undefined : Number(flags['text-size']);
         if (textSize !== undefined && !(textSize >= 0.5 && textSize <= 3)) throw new Use('"--text-size" is a number from 0.5 to 3');
-        const look = { dark: flags.dark ? true : flags.light ? false : undefined, theme: theme(flags.theme), textSize };
+        const look = { dark: flags.dark ? true : flags.light ? false : undefined, theme: theme(flags.theme), textSize, live: Boolean(flags.live) && store.isAllowed(widget) };
         const samples = readSamples(widget);
         let run;
         if (flags.live && flags.event) throw new Use('"--live" and "--event" do not go together');
