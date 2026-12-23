@@ -650,7 +650,8 @@ impl Layout for Chill {
     }
 
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
-        self.inner.arrange(space, area);
+        // Not the arrange of the floating layout: it would centre the windows
+        // that wait here for their place in the group.
         if !self.joining.is_empty() {
             self.place_joining(space, area);
         }

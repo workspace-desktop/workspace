@@ -235,6 +235,8 @@ impl CompositorHandler for TheCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
+                        // It now has a size, which its layout needs to place it.
+                        stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }

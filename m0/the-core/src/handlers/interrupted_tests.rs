@@ -183,6 +183,13 @@ impl Desk {
 
     /// Open a window. It takes the size it is asked for, else 300 by 200.
     fn open(&mut self) -> (usize, Window) {
+        let (slot, window) = self.create();
+        self.draw(slot);
+        (slot, window)
+    }
+
+    /// A window that has not drawn anything yet.
+    fn create(&mut self) -> (usize, Window) {
         let slot = self.windows.len();
         let q = self.queue.handle();
         let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
@@ -201,7 +208,6 @@ impl Desk {
             .find(|w| !known.contains(w))
             .unwrap()
             .clone();
-        self.draw(slot);
         (slot, window)
     }
 
@@ -945,4 +951,48 @@ fn a_tile_swept_with_rio_floats_and_leaves_no_hole() {
     ws.clear_layouts();
     ws.kind = LayoutKind::Rio;
     assert!(desk.state().window_floats(&b));
+}
+
+#[test]
+fn a_new_floating_window_opens_in_the_middle() {
+    let mut desk = Desk::new("floating");
+    let area = desk.state().work_area_for("DP-1").rect;
+    let middle = area.loc + Point::from(((area.size.w - 300) / 2, (area.size.h - 200) / 2));
+    let (slot, w) = desk.open();
+    assert_eq!(desk.at(&w), Some(middle));
+    // From then on it stays where the user puts it.
+    let put = Point::from((40, 60));
+    desk.state().space.map_element(w.clone(), put, false);
+    desk.draw(slot);
+    desk.state().arrange_all();
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), Some(put));
+
+    // The app names the parent after it drew the dialog.
+    let (dialog, d) = desk.open();
+    assert_eq!(desk.at(&d), Some(middle));
+    let parent = desk.windows[slot].2.clone();
+    desk.windows[dialog].2.set_parent(Some(&parent));
+    desk.draw(dialog);
+    assert_eq!(desk.at(&d), Some(put));
+
+    // The user goes to another workspace before the window has drawn.
+    let (slot, w) = desk.create();
+    desk.state().activate_workspace(1);
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), None);
+    desk.state().activate_workspace(0);
+    assert_eq!(desk.at(&w), Some(middle));
+
+    // It opens maximised, and gets its place when it no longer is.
+    let (slot, w) = desk.create();
+    desk.windows[slot].2.set_maximized();
+    desk.pump();
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), Some(area.loc));
+    desk.windows[slot].2.unset_maximized();
+    desk.pump();
+    desk.app.sizes.insert(slot, (300, 200));
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), Some(middle));
 }
