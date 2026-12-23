@@ -1,7 +1,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { read, runIsolated, script, sleep, write } from '../../the-settings/tests/ai-fixture.js';
-import { t3Connection, listThreads } from '../t3.js';
+import { cachedThreads, freshThreads, t3Connection, listThreads } from '../t3.js';
 import { folder, savePicture } from '../magic-store.js';
 
 function check(value, why) { if (!value) throw Error(why); }
@@ -126,6 +126,17 @@ esac`;
         try { await listThreads(path, new Gio.Cancellable(), 40); } catch { failed = true; }
         check(failed, 'failure or timeout');
     }
+    // A folder that answers replaces what was saved for it. Its root stays open.
+    const row = (id, projectId) => ({ threadId: id, projectId, title: id, link: 't3code://threads/env/' + id,
+        status: 'completed', waitingForInput: false, updatedAt: new Date().toISOString() });
+    fake(`echo '${JSON.stringify([row('n1', 'new')])}'`);
+    const both = await freshThreads(['/a', '/a/b'], new Gio.Cancellable(), 2000);
+    check(both.flat().length === 1 && both.flat()[0].root === null, 'one project behind two folders');
+    check(cachedThreads().filter(t => t.id === 'n1').length === 1, 'saved once');
+    fake("echo '[]'");
+    const kept = cachedThreads().length;
+    await freshThreads(['/a', '/a/b'], new Gio.Cancellable(), 2000);
+    check(cachedThreads().length === kept - 1 && !cachedThreads().some(t => t.id === 'n1'), 'an empty answer clears the saved ones');
     fake('exit 1');
     const offline = t3Connection();
     offline.listTargets(v => { cached = v; });

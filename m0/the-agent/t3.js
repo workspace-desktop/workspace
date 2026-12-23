@@ -168,9 +168,17 @@ export function cachedThreads() {
 /** The threads of these projects as they are now. Null for a project that did not answer. */
 export async function freshThreads(paths, cancel, timeout) {
     const found = await Promise.all(paths.map(path => lookup(path, cancel, timeout).catch(() => null)));
-    const items = found.flatMap((f, i) => f?.threads.map(t => ({ ...t, root: paths[i] })) ?? []);
-    const rest = cachedThreads().filter(t => !items.some(i => i.id === t.id || i.projectId === t.projectId));
-    if (items.length && !cancel.is_cancelled() && !settings().localOnly) {
+    const saved = cachedThreads();
+    // Only refresh() can tell whether a folder is the root of its project.
+    const root = (id, path) => saved.find(t => t.projectId === id && t.root &&
+        (path === t.root || path.startsWith(t.root + '/')))?.root ?? null;
+    // Two folders can belong to one project.
+    const items = [...new Map(found.flatMap((f, i) => f?.threads.map(t =>
+        [t.id, { ...t, root: root(t.projectId, paths[i]) }]) ?? [])).values()];
+    const answered = paths.filter((_, i) => found[i]);
+    const rest = saved.filter(t => !answered.includes(t.path) &&
+        !items.some(i => i.id === t.id || i.projectId === t.projectId));
+    if (answered.length && !cancel.is_cancelled() && !settings().localOnly) {
         try { writeJson(cacheName, [...items, ...rest].sort(newest).slice(0, 32)); } catch { /* The cache is optional. */ }
     }
     return found.map((f, i) => f && items.filter(t => t.path === paths[i]).sort(newest));

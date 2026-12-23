@@ -323,7 +323,8 @@ export function browse(dir, bots, choose, back, { other = false, query = '', cho
             return;
         }
         lastSig = nextSig;
-        const focus = widget.get_root()?.get_focus()?._target;
+        const focused = widget.get_root()?.get_focus();
+        const inRows = focused?.is_ancestor(rows), focus = focused?._target;
         clear(rows);
         for (const item of items) {
             let row;
@@ -355,6 +356,8 @@ export function browse(dir, bots, choose, back, { other = false, query = '', cho
             rows.append(row);
             if (focus && row._target === focus) row.grab_focus();
         }
+        // "More threads" is gone after a press on it.
+        if (inRows && !rows.get_focus_child()) search.grab_focus();
     }
     search.connect('changed', () => { limit = 32; choices = null; draw(true); });
     if (!other) dir.start();

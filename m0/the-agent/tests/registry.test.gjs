@@ -49,6 +49,14 @@ async function run() {
     check(Object.values(found).filter((a) => !a.sendsAway).length === 1, 'apps and tools count as sending data away');
     check(found['claude-code'].handOff === null && handOffUri(found['claude-code'], 'hi') === null, 'no link without a handler');
 
+    // Grok installs itself as cursor-agent too.
+    script(`${home}/.grok/downloads/agent-host-2.0.9-linux-x86_64`, 'exit 1');
+    link(`${home}/.grok/bin/cursor-agent`, '../downloads/agent-host-2.0.9-linux-x86_64');
+    check(!(await scan())['cursor-agent'].installed, 'another name of Grok');
+    script(`${home}/.local/share/cursor-agent/versions/2025.10.01-abc/cursor-agent`, 'exit 1');
+    link(`${home}/.local/bin/cursor-agent`, '../share/cursor-agent/versions/2025.10.01-abc/cursor-agent');
+    check((await scan())['cursor-agent'].path === `${home}/.local/bin/cursor-agent`, 'the real one');
+
     const user = `${home}/user`;
     const local = `${user}/.local/bin`;
     const linked = (id) => findAgent(id, { home: user, dirs: [local], apps });
@@ -93,6 +101,10 @@ async function run() {
     check(!found['lm-studio'].installed, 'a broken entry does not count');
     check(found.chatgpt.installed && found.chatgpt.kind === 'app' && found.chatgpt.handOff === null, 'a website app has no link');
     check(found['claude-desktop'].installed, 'system folder');
+    tools.entry('chrome-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default.desktop', { name: 'Claude' });
+    const native = (await scan())['claude-desktop'];
+    check(native.path.startsWith(`${home}/system/`) && native.handOff, 'the app goes before its website');
+    GLib.unlink(`${home}/.local/share/applications/chrome-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default.desktop`);
     const text = 'a&b=c #1 {prompt} $& \u{1F600}\n';
     check(handOffUri(found['t3-code'], text) === `t3code://new?prompt=${encodeURIComponent(text)}`, 'the question is encoded');
     check(handOffUri(found['t3-code'], 'x'.repeat(8001)) === null, 'a question that is too long');

@@ -75,6 +75,6 @@ export function preserveBroken(name) {
     if (info.get_file_type() !== Gio.FileType.REGULAR) throw Error('Expected a file');
     let backup = name + '.broken';
     if (dir.get_child(backup).query_exists(null)) backup += '-' + GLib.uuid_string_random();
-    file.move(dir.get_child(backup), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
+    file.copy(dir.get_child(backup), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
     return backup;
 }

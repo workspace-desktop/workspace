@@ -25,7 +25,11 @@ export function loadPresets(recover = false) {
         b?.kind === 'bot' && safe(b.title, 32) && typeof b.id === 'string' && idPattern.test(b.id)) : [];
     let backup;
     if (recover && (!Array.isArray(saved?.presets) || !Array.isArray(saved?.bots) ||
-        saved.presets.length !== presets.length || saved.bots.length !== bots.length)) backup = preserveBroken(file);
+        saved.presets.length !== presets.length || saved.bots.length !== bots.length)) {
+        backup = preserveBroken(file);
+        // Keep the good ones where the sheet reads them.
+        if (backup) writeJson(file, { presets, bots }, true);
+    }
     return { presets, bots, backup };
 }
 
@@ -55,11 +59,17 @@ export function editor(dir, done) {
     const explain = 'In Grok Bot, choose the bot name, then Share and Copy link.';
     let picker, updateDestination;
     const fail = why => { error.label = why; error.visible = true; };
-    function save() {
+    function save(change) {
+        const before = [[...presets], [...bots]];
+        change();
         try {
             writeJson(file, { presets, bots }, true);
             showList();
-        } catch { fail('Could not save your presets.'); }
+        } catch {
+            presets.splice(0, Infinity, ...before[0]);
+            bots.splice(0, Infinity, ...before[1]);
+            fail('Could not save your presets.');
+        }
     }
     function edit(current = null, bot = false) {
         picker = updateDestination = null;
@@ -119,15 +129,16 @@ export function editor(dir, done) {
             if (!current && items.length >= (bot ? 16 : 32)) return fail('Delete an item before adding another.');
             const item = bot ? { kind: 'bot', id, title } : { kind: 'preset', title, text: value, destination, projectPath };
             if (bot && current && current.id !== id) return fail('Add a new bot to use a different link.');
-            if (bot && current) {
-                const automatic = presets.find(p => p.destination === key(current) && p.title === 'Send to ' + current.title);
-                if (automatic) automatic.title = 'Send to ' + title;
-            }
-            if (current) items[items.indexOf(current)] = item;
-            else items.push(item);
-            if (bot && !current && presets.length < 32)
-                presets.push({ kind: 'preset', title: 'Send to ' + title, text: 'What is this?', destination: key(item) });
-            save();
+            save(() => {
+                if (bot && current) {
+                    const i = presets.findIndex(p => p.destination === key(current) && p.title === 'Send to ' + current.title);
+                    if (i >= 0) presets[i] = { ...presets[i], title: 'Send to ' + title };
+                }
+                if (current) items[items.indexOf(current)] = item;
+                else items.push(item);
+                if (bot && !current && presets.length < 32)
+                    presets.push({ kind: 'preset', title: 'Send to ' + title, text: 'What is this?', destination: key(item) });
+            });
         };
         actions.append(button('Save', submit, 'send'));
         actions.append(button('Back', showList));
@@ -135,13 +146,14 @@ export function editor(dir, done) {
         name.grab_focus();
     }
     function remove(item) {
-        const items = item.kind === 'bot' ? bots : presets;
-        items.splice(items.indexOf(item), 1);
-        if (item.kind === 'bot') {
-            const i = presets.findIndex(p => p.destination === key(item) && p.title === 'Send to ' + item.title);
-            if (i >= 0) presets.splice(i, 1);
-        }
-        save();
+        save(() => {
+            const items = item.kind === 'bot' ? bots : presets;
+            items.splice(items.indexOf(item), 1);
+            if (item.kind === 'bot') {
+                const i = presets.findIndex(p => p.destination === key(item) && p.title === 'Send to ' + item.title);
+                if (i >= 0) presets.splice(i, 1);
+            }
+        });
     }
     function deleteButton(item) {
         const btn = button('', () => remove(item), 'flat');
@@ -165,10 +177,8 @@ export function editor(dir, done) {
             for (const step of [-1, 1]) {
                 const at = i + step;
                 if (!presets[at]) continue;
-                const move = button(step < 0 ? '↑' : '↓', () => {
-                    [presets[i], presets[at]] = [presets[at], presets[i]];
-                    save();
-                });
+                const move = button(step < 0 ? '↑' : '↓',
+                    () => save(() => { [presets[i], presets[at]] = [presets[at], presets[i]]; }));
                 move.tooltip_text = step < 0 ? 'Move up' : 'Move down';
                 row.append(move);
             }

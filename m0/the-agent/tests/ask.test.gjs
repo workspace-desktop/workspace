@@ -72,11 +72,16 @@ echo '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"!"}}}
 test "$XDG_CONFIG_HOME" = "$PWD"
 test "$XDG_DATA_HOME" = "$PWD/data"
 test "$OPENCODE_DISABLE_PROJECT_CONFIG" = 1
+test -z "\${OPENCODE_DB:-}"
+mkdir -p data/log && echo question > data/log/one && ln -s "${root}" data/link && pwd > "${called}.dir"
 case "$OPENCODE_CONFIG_CONTENT" in *'"effect":"deny"'*) ;; *) exit 1;; esac
 case "$*" in *--standalone*--format*json*) ;; *) exit 1;; esac
 cat >/dev/null
 echo '{"type":"text","part":{"text":"Hello!"}}'`);
+    GLib.setenv('OPENCODE_DB', root + '/db', true);
     check((await ask({ agent: findAgent('opencode', script), prompt })).text === 'Hello!', 'OpenCode stream');
+    const used = new TextDecoder().decode(GLib.file_get_contents(called + '.dir')[1]).trim();
+    check(used.startsWith(root) && !exists(used) && exists(script), 'the request is gone, and nothing behind a link');
     make(`cat >/dev/null
 echo '{"type":"text","part":{"text":"Partial"}}'
 echo '{"type":"error"}'`);

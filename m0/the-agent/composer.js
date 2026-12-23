@@ -196,11 +196,14 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
     }
     function transcribe(text, prefix = '') {
         if (!widget.get_mapped() || panel) return;
-        if (text.length > LONGEST) {
-            heard.label = 'Try a shorter recording.';
-            heard.visible = true;
-            return;
+        // The field cuts what does not fit. A long recording never gets lost whole.
+        function tooLong(message) {
+            clearCorrection();
+            fill(message);
+            heard.label = 'The message is too long, so its end is missing.';
+            back();
         }
+        if (text.length > LONGEST) return void tooLong(prefix ? prefix + ' ' + text : text);
         const draft = resolveTranscript(text, [...targets(), ...data.presets]);
         const before = entry.text, wasAutomatic = automatic, lastHeard = heard.label;
         const shown = key(target || (!fixed && before.trim() && dir.saved));
@@ -210,11 +213,7 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
         const content = draft.remainder ?? draft.message;
         const spoken = keep ? text.trim() : content || (draft.target?.kind === 'preset' ? draft.target.text : '');
         const message = prefix && spoken ? prefix + ' ' + spoken : prefix || spoken;
-        if (Array.from(message).length > entry.max_length) {
-            heard.label = 'The message is too long. Shorten it and try again.';
-            heard.visible = true;
-            return;
-        }
+        if (Array.from(message).length > entry.max_length) return void tooLong(message);
         clearCorrection();
         heard.label = '"' + text + '"';
         const newThread = draft.target?.kind === 'project' && /\b(new|neuen) thread\b/i.test(text);
@@ -254,8 +253,7 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
             GLib.timeout_add(0, 700, () => {
                 if (reviewing === token) {
                     reviewing = null;
-                    send.tooltip_text = null;
-                    send.sensitive = !problem;
+                    refresh();
                 }
                 return GLib.SOURCE_REMOVE;
             });
@@ -503,7 +501,11 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
         if (fixed && !target) target = targets().find(t => key(t) === fixed);
         if (target?.kind === 'thread') {
             const fresh = dir.threads.find(t => key(t) === key(target));
-            if (fresh && fresh.title === target.title) target = fresh;
+            if (fresh && fresh.title === target.title) {
+                // From here on the message would be an answer to a question.
+                if (fresh.waiting && !target.waiting && ready && widget.get_mapped()) protectReview();
+                target = fresh;
+            }
         }
         if (menu.visible) drawMenu();
         panel?.draw?.();

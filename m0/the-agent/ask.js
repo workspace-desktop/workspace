@@ -39,6 +39,17 @@ export function privateFolder() {
     return dir;
 }
 
+function remove(file) {
+    const flags = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
+    if (file.query_file_type(flags, null) === Gio.FileType.DIRECTORY) {
+        const files = file.enumerate_children('standard::name', flags, null);
+        try {
+            for (let f; (f = files.next_file(null));) remove(file.get_child(f.get_name()));
+        } finally { files.close(null); }
+    }
+    file.delete(null);
+}
+
 function read(stream, cancel) {
     return new Promise((resolve, reject) => {
         stream.read_bytes_async(16384, 0, cancel, (s, res) => {
@@ -169,7 +180,7 @@ async function cli(options, cancel, emit) {
     // folder of nvm or fnm that only a terminal has in its PATH.
     launcher.setenv('PATH', [...new Set([GLib.path_get_dirname(options.agent.path),
         ...(GLib.getenv('PATH') ?? '').split(':').filter(d => d.startsWith('/')), ...programDirs()])].join(':'), true);
-    for (const key of ['LD_PRELOAD', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'WAYLAND_DISPLAY', 'DISPLAY',
+    for (const key of ['LD_PRELOAD', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_DB', 'WAYLAND_DISPLAY', 'DISPLAY',
         'DBUS_SESSION_BUS_ADDRESS', 'CORE_WAYLAND_DISPLAY', 'THESHELL_CONFIG',
         'GSK_RENDERER', 'GDK_DISABLE', 'GJS_DISABLE_JIT', 'THESHELL_MAGIC_DIR', 'THESHELL_MAGIC_CORE']) launcher.unsetenv(key);
     try {
@@ -209,7 +220,8 @@ async function cli(options, cancel, emit) {
             throw e;
         } finally { cancel.disconnect(handler); }
     } finally {
-        try { Gio.File.new_for_path(dir).delete(null); } catch { /* The CLI wrote its own files. */ }
+        // OpenCode writes the question and the picture into its own files here.
+        try { remove(Gio.File.new_for_path(dir)); } catch (e) { logError(e, 'the-agent: could not delete a request'); }
     }
 }
 

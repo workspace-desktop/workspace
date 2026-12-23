@@ -70,7 +70,10 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
     let thread = null, several = 0;
     if (!name) {
         const places = [...new Set(threads.length ? threads.map(t => t.path) : paths())].slice(0, 3);
-        const now = (await fresh(places)).flat().filter(Boolean);
+        const answers = await fresh(places);
+        const now = answers.flat().filter(Boolean);
+        // A project that answered has no other threads than these.
+        threads = threads.filter(t => !answers[places.indexOf(t.path)]);
         thread = (now.length ? now : threads).sort(newest)[0];
     } else {
         // "The Workspace thread" is the newest one of that project.
@@ -78,6 +81,7 @@ export async function answer({ want, name = '', message = '' }, { cached, paths,
         if (path) {
             const [now] = await fresh([path]);
             thread = (now ?? threads.filter(t => t.path === path)).sort(newest)[0];
+            if (now) threads = threads.filter(t => t.path !== path);
         }
         if (!thread) {
             let found = findThreads(name, threads);

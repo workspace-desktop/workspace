@@ -73,6 +73,8 @@ export function needsApp(agent) {
 export function recipient(agent) {
     if (agent.kind === 'web') return 'Opens ' + agent.host;
     if (agent.kind === 'local') return 'Stays on this computer';
+    // The sheet starts it in an empty folder, without its login and settings.
+    if (agent.id === 'opencode') return 'Goes to a model OpenCode picks, not your default';
     const name = { 'claude-code': 'Anthropic', codex: 'OpenAI', 'gemini-cli': 'Google', antigravity: 'Google' }[agent.id] ?? agent.name;
     return 'Goes to ' + name;
 }

@@ -74,11 +74,14 @@ function systemSound(path) {
             /^[\w.-]+$/.test(part) && part !== '.' && part !== '..');
 }
 
-export function soundRequest({ name, file, identity, alertSound }) {
+const present = (path) => GLib.file_test(path, GLib.FileTest.IS_REGULAR);
+
+// A file that is gone never makes an alert silent.
+export function soundRequest({ name, file, identity, alertSound }, exists = present) {
     // A sandbox cannot ask a host player to open files outside the system themes.
-    if (localSound(file) && (identity === 'host' || systemSound(file))) return { file };
+    if (localSound(file) && (identity === 'host' || systemSound(file)) && exists(file)) return { file };
     if (typeof name === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(name)) return { name };
-    if (localSound(alertSound)) return { file: alertSound };
+    if (localSound(alertSound) && exists(alertSound)) return { file: alertSound };
     return { file: OWN_SOUND };
 }
 

@@ -358,9 +358,11 @@ function* cliPaths(tool, dirs, homePrefix, realHome) {
         for (const dir of dirs) {
             const path = `${dir}/${name}`;
             if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR) || !GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE)) continue;
-            if (tool.real || tool.id === 'grok') {
+            if (tool.real || tool.id === 'grok' || tool.id === 'cursor-agent') {
                 const real = realPath(path);
                 if (!real) continue;
+                // Grok also installs itself under this name.
+                if (tool.id === 'cursor-agent' && /\/\.grok\/|\/agent-host[^/]*$/.test(real)) continue;
                 // Homebrew also ships unrelated commands named amp, grok and goose.
                 if (/\/(?:Cellar|Caskroom)\/(?:amp|grok|goose)\//.test(real)) continue;
                 const unrelated = /\/(\.cargo|go)\/bin\//;
@@ -377,7 +379,8 @@ function* cliPaths(tool, dirs, homePrefix, realHome) {
 /** All matching launchers, in the same order as listAgents. */
 export function installedPaths(tool, home = GLib.get_home_dir()) {
     if (tool.kind === 'app') {
-        return applicationDirs().map((d) => findApps([d]).found.get(tool.id)?.path).filter(Boolean);
+        const dirs = applicationDirs();
+        return [...new Set([dirs, ...dirs.map((d) => [d])].map((d) => findApps(d).found.get(tool.id)?.path).filter(Boolean))];
     }
     return [...cliPaths(tool, programDirs(), `${home}/`, `${realPath(home) ?? home}/`)];
 }
@@ -441,9 +444,10 @@ function findApps(dirs) {
             const owner = app ?? (web ? byWebName.get(entry.name) ?? null : null);
             if (!owner) continue;
             const before = found.get(owner.id);
-            // Prefer the entry the app list shows, then one with an icon, over a bare link handler.
-            const worth = (e) => (e.hidden ? 0 : 2) + (e.icon ? 1 : 0);
-            if (!before || worth(entry) > worth(before)) found.set(owner.id, { ...entry, web });
+            // Prefer the entry the app list shows, then a real app over a website, then one with an icon.
+            const worth = (e) => (e.hidden ? 0 : 4) + (e.web ? 0 : 2) + (e.icon ? 1 : 0);
+            const next = { ...entry, web };
+            if (!before || worth(next) > worth(before)) found.set(owner.id, next);
         }
     }
     return { found, schemes };

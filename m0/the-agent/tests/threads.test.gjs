@@ -39,6 +39,10 @@ async function run() {
     check((await ask('open', '')).link.endsWith('Loginpage'), 'the newest of all');
     r = await answer({ want: 'open' }, { ...found, cached: () => [] });
     check(r.say === 'Opened "Login page".', 'the newest of all with an empty cache: ' + r.say);
+    for (const name of ['', 'workspace', 'launch trailer']) {
+        r = await answer({ want: 'open', name }, { ...found, fresh: async list => list.map(() => []) });
+        check(name === 'launch trailer' ? r.link : !r.link, 'no old thread of a project that answered: ' + name + r.say);
+    }
     r = await ask('tell', 'gtk', 'Fix & test "it"?');
     check(r.link === 't3code://threads/env/ReplaceGTKWithRustUI?prompt=Fix%20%26%20test%20%22it%22%3F' && r.say.includes('Press Enter'), r.link);
     r = await ask('open', 'shopping list');
@@ -76,6 +80,10 @@ async function run() {
     check(r.opened && r.say === 'Your message is in "First". Press Enter to send it.', JSON.stringify(r));
     for (let i = 0; i < 100 && !read(home + '/links'); i++) await sleep(10);
     check(read(home + '/links') === 't3code://threads/env/abc?prompt=Run%20the%20tests\n', read(home + '/links'));
+    write(home + '/.config/mimeapps.list', '');
+    GLib.unlink(home + '/.local/share/applications/t3.desktop');
+    r = await open({ want: 'open', name: 'demo' });
+    check(!r.opened && r.say === 'No app on this computer opens T3 Code links.', JSON.stringify(r));
     write(GLib.getenv('THESHELL_CONFIG'), JSON.stringify({ agent: { localOnly: true } }));
     r = await open({ want: 'open', name: 'demo' });
     check(!r.opened && read(home + '/links').split('\n').length === 2, 'local only opens nothing');

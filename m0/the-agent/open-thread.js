@@ -16,9 +16,11 @@ let reply = { say: 'Voice opens no threads while the assistant is set to work on
 if (!settings().localOnly) {
     reply = await answer(request, { cached: cachedThreads, paths: projects, repo,
         fresh: paths => freshThreads(paths, new Gio.Cancellable(), 4000) });
+    const app = Gio.AppInfo.get_default_for_uri_scheme('t3code');
+    if (reply.link && !app) reply = { say: 'No app on this computer opens T3 Code links.' };
     if (reply.link) {
         const { spawnOnCore } = await import('../the-launcher/apps.js');
-        spawnOnCore(Gio.AppInfo.get_default_for_uri_scheme('t3code'), [], [reply.link]);
+        spawnOnCore(app, [], [reply.link]);
     }
 }
 print(JSON.stringify({ say: reply.say, opened: !!reply.link }));

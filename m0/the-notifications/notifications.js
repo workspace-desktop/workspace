@@ -642,7 +642,8 @@ function closeToasts(pick, reason) {
 // `wasShown`: n replaces a toast that was on screen. It then goes ahead of
 // the toasts waiting for room, so an update does not hide the toast it
 // updates. Where everything fits, that is the bottom of the stack, as before.
-function showToast(n, wasShown = false) {
+// `next`: the toast after a waiting one that n replaces. n waits in its place.
+function showToast(n, { wasShown = false, next } = {}) {
     const critical = n.urgency === URGENCY_CRITICAL;
     // Cap the toasts, waiting ones included: the oldest NON-critical toast
     // yields; a critical alert is only evicted when all of them are critical.
@@ -742,12 +743,12 @@ function showToast(n, wasShown = false) {
         ? 0 // sticky
         : (n.expireMs > 0 ? n.expireMs : DEFAULT_TIMEOUT_MS);
     const entry = { widget: card, appKey: n.appKey, timer: 0, critical, shown: false, remainingMs: timeout, since: 0 };
-    if (wasShown && !critical) {
+    if ((wasShown || liveToasts.has(next)) && !critical) {
         // Rebuilt in order with the new entry before the first waiting one.
         const old = [...liveToasts];
         liveToasts.clear();
         for (const [k, t] of old) {
-            if (!liveToasts.has(n.id) && !t.critical && !t.shown) liveToasts.set(n.id, entry);
+            if (!liveToasts.has(n.id) && (wasShown ? !t.critical && !t.shown : k === next)) liveToasts.set(n.id, entry);
             liveToasts.set(k, t);
         }
     }
@@ -894,7 +895,10 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     const app = clampText(appName, MAX_APP_NAME);
     const known = mayReplaceId(replacesId, caller, app);
     const id = known ? replacesId : ids.allocate(idInUse);
-    const wasShown = known && liveToasts.get(id)?.shown === true;
+    const old = known ? liveToasts.get(id) : undefined;
+    const waiting = [...liveToasts.keys()];
+    // What an updated toast goes ahead of, see showToast.
+    const place = { wasShown: old?.shown === true, next: old && waiting[waiting.indexOf(id) + 1] };
     // The stack is fitted again by showToast, or here when there is no toast.
     if (known) removeToast(id, false);
 
@@ -947,7 +951,7 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     const transient = (() => {
         try { return hints.transient?.deep_unpack?.() === true; } catch (e) { return false; }
     })();
-    if (delivery.banner) showToast(n, wasShown);
+    if (delivery.banner) showToast(n, place);
     else if (known) fitToasts();
     if (delivery.sound) {
         soundPlayer.play(soundRequest({

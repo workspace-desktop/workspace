@@ -342,7 +342,35 @@ async function run() {
         entry.faintFrom(null);
         entry.buffer.insert(entry.buffer.get_end_iter(), 'x'.repeat(entry.max_length), -1);
         check(Array.from(entry.text).length === entry.max_length, 'typing stops at the limit');
+        const full = entry.text;
+        entry.buffer.insert(entry.buffer.get_start_iter(), 'new', -1);
+        check(entry.text === full, 'a full field takes nothing more');
+        entry.text = 'end';
+        entry.buffer.insert(entry.buffer.get_start_iter(), '👋'.repeat(entry.max_length), -1);
+        check(entry.text.endsWith('👋end') && Array.from(entry.text).length === entry.max_length, 'a paste loses its own end');
+        entry.text = 'Before';
+        draft.transcribe('word '.repeat(12000), 'Before');
+        check(entry.text.startsWith('Before word word') && Array.from(entry.text).length === entry.max_length &&
+            says('its end is missing'), 'a very long recording keeps what fits');
         entry.text = was;
+    }
+    // The first choice asks a question while the user writes.
+    {
+        const was = draft.entry.text;
+        draft.reset();
+        draft.entry.text = 'Test';
+        const at = dir.threads.findIndex(t => says(t.title) && !t.waiting), before = dir.threads[at];
+        for (let i = 0; i < 80 && !find('Send')?.sensitive; i++) await sleep(50);
+        check(before && find('Send').sensitive, 'a first choice');
+        dir.threads[at] = { ...before, waiting: true };
+        dir.changed();
+        check(find('Answer') && !find('Answer').sensitive, 'an answer needs a look first');
+        draft.entry.text = '';
+        await sleep(1500);
+        check(!widgets().some(w => w instanceof Gtk.Button && w.has_css_class('send') && w.sensitive), 'nothing to send after the wait');
+        dir.threads[at] = before;
+        draft.reset();
+        draft.entry.text = was;
     }
     // Minutes of talking arrive in pieces, and each one stays.
     speech.press(Gdk.KEY_F9, 0);
@@ -417,6 +445,21 @@ async function run() {
     fill('Recovered', 'Check this');
     click('Save');
     check(read(file + '.broken') === 'not JSON' && loadPresets().presets.at(-1).title === 'Recovered', 'preserve recovery copy');
+    // A file with one bad entry keeps the good ones.
+    write(file, JSON.stringify({ presets: [{ kind: 'preset', title: 'Mine', text: 'Hi', destination: '' }, 7], bots: [] }));
+    check(loadPresets(true).backup && loadPresets().presets.map(p => p.title).join() === 'Mine', 'good presets stay');
+    write(file, JSON.stringify({ presets: ['A', 'B', 'C'].map(title => ({ kind: 'preset', title, text: title, destination: '' })), bots: [] }));
+    click('Done');
+    clickAdd();
+    const trash = name => widgets().find(w => w instanceof Gtk.Button && w.tooltip_text === 'Delete ' + name).emit('clicked');
+    const where = folder(true);
+    const mode = m => GLib.spawn_sync(null, ['/usr/bin/chmod', m, where], null, 0, null);
+    mode('500');
+    trash('A');
+    check(says('Could not save your presets.'), 'a failed save');
+    mode('700');
+    trash('A');
+    check(loadPresets().presets.map(p => p.title).join() === 'B,C', 'a second try deletes the same one');
     win.destroy();
 
     check(botId('grokbot://app/v1/prompt?id=abc-123') === 'abc-123' &&

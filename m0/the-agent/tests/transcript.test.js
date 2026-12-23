@@ -47,6 +47,7 @@ const ordinary = [
     'Die Website lädt nicht', 'Der Login ist kaputt', 'Meine Notizen sind weg', 'Max hat das schon erledigt',
     'Mia ist im Urlaub', 'Das Menü ist zu groß', 'This bug makes the app crash', 'The design is hard to read',
     'Copy the text from this second picture', 'Why is this button red?', 'My music stopped playing',
+    'Give it to me straight', 'Thread safety is missing here', 'Bot answers come too late',
     'Send a notification when the login finishes', 'This is a test', 'Can you show me the website?',
     'Claude and Mia disagree', 'Send this to Hal and Mia', 'This login', 'The website', 'Das Menü',
 ];
@@ -84,7 +85,7 @@ assert(build.target && !build.explicit && build.message === 'Fix the build');
 // An ordinary sentence can have the form of an address. Never cut it.
 for (const said of ['In this screenshot the main thread is stuck, can you fix it',
     'To me it looks like the render thread blocks here', 'Ask me three questions about this thread',
-    'Ask the team if the project is late']) {
+    'Ask the team if the project is late', 'Get this to work', 'Get it to compile again']) {
     const draft = resolveTranscript(said, targets);
     assert(!draft.target && !draft.explicit && draft.message === said && draft.remainder === undefined, said);
 }

@@ -815,6 +815,8 @@ keys.connect('key-pressed', (_, key, code, mods) => {
     if (!choosing) return false;
     if (!(mods & (Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK))) return false;
     if (focus?.is_ancestor(destination) && !focus.is_ancestor(draft.entry)) return false;
+    // Shift and an arrow select words in the message. With Alt they resize.
+    if (typing && !(mods & Gdk.ModifierType.ALT_MASK)) return false;
     const i = [Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Up, Gdk.KEY_Down].indexOf(key);
     if (i < 0) return false;
     touched = true;

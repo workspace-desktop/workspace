@@ -59,15 +59,19 @@ export const Field = GObject.registerClass({
             if (late) GLib.source_remove(late);
             late = 0;
         });
-        this.buffer.connect('changed', () => {
-            if (this.filling || changing) return;
-            const end = this.buffer.get_end_iter();
-            if (this.buffer.get_char_count() > this.max_length) {
-                changing = true;
-                this.buffer.delete(this.buffer.get_iter_at_offset(this.max_length), end);
-                changing = false;
-            }
+        // Cut what goes in, never the words that are there.
+        this.buffer.connect('insert-text', (buffer, at, text) => {
+            const room = this.max_length - buffer.get_char_count();
+            if (this.filling || changing || count(text) <= room) return;
+            GObject.signal_stop_emission_by_name(buffer, 'insert-text');
+            if (room <= 0) return;
+            changing = true;
+            buffer.insert(at, Array.from(text).slice(0, room).join(''), -1);
+            changing = false;
             this.#changed();
+        });
+        this.buffer.connect('changed', () => {
+            if (!this.filling && !changing) this.#changed();
         });
         // Enter also ends a word that an input method still composes.
         let composing = false;

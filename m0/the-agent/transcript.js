@@ -53,7 +53,12 @@ function resolve(raw, targets) {
     // "Ask me three questions" is a message. "Ask Hal" names someone.
     const asked = targets.flatMap(t => ['', 'the ', 'my '].flatMap(a =>
         ['ask ', 'please ask '].map(ask => ask + a + fold(t.title))));
-    const explicit = /^(?:please |bitte )?(?:(?:send|get|give) (?:this |that |it )?to |(?:sende|schick|schicke) (?:das |es |dies )?an |gib (?:das |es )?mein|(?:in |im |an (?:meinen )?)?(?:thread|grok ?bot|bot|preset|vorlage) )/.test(intro) ||
+    // "Get this to work" and "Thread safety is missing" need a known name.
+    const noun = '(?:thread|project|projekt|grok ?bot|bot|preset|vorlage)';
+    const named = () => new RegExp(' ' + noun + ' ').test(intro) || new RegExp('^.{1,40}? ' + noun + '\\b').test(addressed) ||
+        targets.some(t => (addressed + ' ').startsWith(fold(t.title) + ' ')) || resembles(addressed.split(' ').slice(0, 3).join(' '));
+    const explicit = new RegExp('^(?:please |bitte )?(?:send (?:this |that |it )?to |(?:sende|schick|schicke) (?:das |es |dies )?an |gib (?:das |es )?mein|(?:in |im |an (?:meinen )?)' + noun.replace('project|projekt|', '') + ' )').test(intro) ||
+        (/^(?:please |bitte )?(?:(?:get|give) (?:this |that |it )?to |(?:thread|grok ?bot|bot|preset|vorlage) )/.test(intro) && named()) ||
         asked.some(name => (' ' + text + ' ').startsWith(' ' + name + ' ')) ||
         resembles(text.match(/^(?:please )?(?:to |in )(?:my |the )?(.+?) thread\b/)?.[1]) ||
         /^(?:in (?:einem )?)?(?:new|neuen) thread\b/.test(text);

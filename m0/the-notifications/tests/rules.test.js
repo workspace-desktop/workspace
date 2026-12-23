@@ -48,9 +48,13 @@ check('the default sound is our own',
 check('app sound name takes precedence over the configured default',
     soundRequest({ name: 'new-mail', alertSound: '/tmp/default.ogg' }).name === 'new-mail');
 check('a host app can request a local sound file',
-    soundRequest({ name: 'new-mail', file: '/tmp/mail.ogg', identity: 'host' }).file === '/tmp/mail.ogg');
+    soundRequest({ name: 'new-mail', file: '/tmp/mail.ogg', identity: 'host' }, () => true).file === '/tmp/mail.ogg');
 check('a sandbox can request an installed sound file',
-    soundRequest({ file: '/usr/share/sounds/freedesktop/stereo/message-new-instant.oga', identity: 'flatpak:org.example.Mail' }).file);
+    soundRequest({ file: '/usr/share/sounds/freedesktop/stereo/message-new-instant.oga', identity: 'flatpak:org.example.Mail' }, () => true).file ===
+    '/usr/share/sounds/freedesktop/stereo/message-new-instant.oga');
+check('a sound file that is gone falls back to the name, then to our own sound',
+    soundRequest({ name: 'new-mail', file: '/gone.ogg', identity: 'host' }).name === 'new-mail' &&
+    soundRequest({ alertSound: '/gone.ogg' }).file === OWN_SOUND);
 check('unverified paths and non-theme sound names fall back',
     soundRequest({ name: '../new-mail', file: '/tmp/mail.ogg', identity: 'unknown' }).file === OWN_SOUND &&
     soundRequest({ file: '/usr/share/sounds/../../../tmp/mail.ogg', identity: 'unknown' }).file === OWN_SOUND);
