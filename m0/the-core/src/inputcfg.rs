@@ -110,12 +110,11 @@ impl DeviceCfg {
             .map(|v| v.clamp(SCROLL_SPEED_RANGE.0, SCROLL_SPEED_RANGE.1))
             .unwrap_or(1.0)
     }
-    /// The action bound to `code` (a linux button code), if any. An unknown
-    /// action name is `None`, i.e. passthrough: a typo costs one binding.
-    pub fn button_action(&self, code: u32) -> Option<ButtonAction> {
+    /// What the config binds to `code` (a linux button code).
+    fn binding(&self, code: u32) -> Option<&str> {
         let by_name = button_name(code).and_then(|n| self.buttons.get(n));
-        let by_code = self.buttons.get(&code.to_string());
-        by_name.or(by_code).and_then(|a| ButtonAction::parse(a))
+        let by_code = || self.buttons.get(&code.to_string());
+        by_name.or_else(by_code).map(String::as_str)
     }
 }
 
@@ -293,11 +292,13 @@ impl InputCfg {
             .unwrap_or(self.class(pointer.touchpad))
             .scroll_multiplier()
     }
-    /// The action bound to `code` on this device, see [`DeviceCfg::button_action`].
+    /// The action bound to `code` (a linux button code) on this device, if any. An
+    /// unknown action name is `None`, i.e. passthrough: a typo costs one binding.
     pub fn button_action(&self, pointer: &Pointer, code: u32) -> Option<ButtonAction> {
         self.own(pointer)
-            .and_then(|own| own.button_action(code))
-            .or_else(|| self.class(pointer.touchpad).button_action(code))
+            .and_then(|own| own.binding(code))
+            .or_else(|| self.class(pointer.touchpad).binding(code))
+            .and_then(ButtonAction::parse)
     }
 }
 
@@ -643,7 +644,8 @@ fn summary(seen: impl IntoIterator<Item = Seen>, cfg: &InputCfg) -> InputState {
         repeat_rate: cfg.keyboard.repeat_rate,
         ..Default::default()
     };
-    for s in seen.into_iter().filter(|s| s.clicks) {
+    // A touchpad stays without a button: tapping is enough for it.
+    for s in seen.into_iter().filter(|s| s.clicks || s.pointer.touchpad) {
         let class = if s.pointer.touchpad {
             &mut state.touchpad
         } else {
@@ -837,10 +839,15 @@ mod tests {
         d.buttons.insert("0x115".into(), "overview".into()); // not decimal: ignored
         d.buttons.insert("279".into(), "minimise".into()); // BTN_TASK by code
         d.buttons.insert("side".into(), "fly".into()); // unknown action: passthrough
-        assert_eq!(d.button_action(0x116), Some(ButtonAction::WorkspacePrev));
-        assert_eq!(d.button_action(0x115), None);
-        assert_eq!(d.button_action(0x117), Some(ButtonAction::Minimize));
-        assert_eq!(d.button_action(0x113), None);
+        let cfg = InputCfg {
+            mouse: d,
+            ..Default::default()
+        };
+        let action = |code| cfg.button_action(&UNKNOWN_POINTER, code);
+        assert_eq!(action(0x116), Some(ButtonAction::WorkspacePrev));
+        assert_eq!(action(0x115), None);
+        assert_eq!(action(0x117), Some(ButtonAction::Minimize));
+        assert_eq!(action(0x113), None);
         assert_eq!(button_name(0x110), None, "the main three have no name");
         for n in ButtonAction::NAMES {
             assert!(ButtonAction::parse(n).is_some(), "{n} must round-trip");
@@ -936,6 +943,10 @@ mod tests {
             Some(ButtonAction::Overview)
         );
         assert_eq!(cfg.button_action(&own, 0x113), Some(ButtonAction::Launcher));
+        // A typo passes the click on, it does not bring the class's action back.
+        let model = cfg.models.mouse.get_mut("1b1c:2b2a").unwrap();
+        model.buttons.insert("side".into(), "fly".into());
+        assert_eq!(cfg.button_action(&own, 0x113), None);
     }
 
     #[test]
@@ -989,7 +1000,7 @@ mod tests {
                 seen(false, Some("046d:c31c"), "Keyboard", false, Some(0.0)),
                 seen(false, None, "Virtual mouse", true, Some(0.5)),
                 seen(false, Some("3285:0f03"), "Nacon GM-420", true, Some(0.5)),
-                seen(true, corsair, "Pad", true, Some(0.1)),
+                seen(true, corsair, "Pad", false, Some(0.1)),
             ],
             &cfg,
         );
