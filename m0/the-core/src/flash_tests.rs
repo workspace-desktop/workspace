@@ -818,6 +818,39 @@ fn a_change_of_style_is_plain_without_motion_and_behind_the_lock() {
     assert_eq!(desk.data.state.style_fade.covered(), 0);
 }
 
+/// The new style is there and its wallpaper comes late: it fades in too.
+#[test]
+fn a_late_wallpaper_gets_a_fade_of_its_own() {
+    let Some(mut desk) = Desk::new("chill") else {
+        return;
+    };
+    desk.data.state.overview.dark = false;
+    let ready = desk.data.state.switch_style(true);
+    let start = Instant::now();
+    while ready.try_recv().is_err() {
+        assert!(start.elapsed() < Duration::from_millis(900));
+        desk.styled();
+    }
+    while desk.data.state.style_fade.holds() {
+        assert!(start.elapsed() < Duration::from_millis(900));
+        desk.styled();
+    }
+    let (reply, ready) = async_channel::bounded(1);
+    desk.data.state.fade_wallpaper_for(reply);
+    assert!(ready.try_recv().is_err(), "the copies come first");
+    let start = Instant::now();
+    while ready.is_empty() {
+        assert!(start.elapsed() < Duration::from_millis(300));
+        desk.styled();
+    }
+    assert_eq!(desk.data.state.style_fade.covered(), 3);
+    assert_eq!(
+        desk.data.state.style_fade.hold_limits(),
+        Some((Duration::from_millis(110), Duration::from_millis(250)))
+    );
+    assert!(desk.data.state.overview.dark, "the style stays");
+}
+
 /// A new accent color: the style stays, and the copies stay until the shell has
 /// read config.json again.
 #[test]

@@ -13,6 +13,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { fadeWallpaper } from '../the-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../the-theme/theme.js';
 import { resolveConfigPath, userConfigPath, watchConfig } from '../the-theme/config-path.js';
 
@@ -724,15 +725,21 @@ function scheduleRebuild(reason) {
     });
 }
 
-// The other of the two pictures, in place and at once: the Core holds every
-// screen still for a quarter of a second while the desktop changes its style.
+// The other of the two pictures, in place and on every screen at once. The Core
+// holds the screens still for this long at least while the desktop changes its
+// style. A big picture takes longer to load, and then fades in on its own.
+const HOLD_MS = 100;
+let _restyles = 0;
 function restyle(wp, theme) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
+    const turn = ++_restyles;
+    const start = GLib.get_monotonic_time();
     const used = new Set();
+    const swaps = [];
     _activeBuildKeys = used;
     try {
-        for (const w of _windows) w.restyle(wp, theme);
+        for (const w of _windows) swaps.push(w.restyle(wp, theme));
     } catch (e) {
         logError(e, 'the-wallpaper: could not change the style in place');
         scheduleRebuild('system colour scheme changed');
@@ -742,6 +749,11 @@ function restyle(wp, theme) {
     }
     dropStaleTextures(wp, theme, normalizeMode(wp.mode), _windows, used);
     _lastTheme = theme;
+    const show = () => {
+        for (const swap of swaps) swap(turn === _restyles);
+    };
+    if (GLib.get_monotonic_time() - start < HOLD_MS * 1000) show();
+    else fadeWallpaper({ Gio, GLib }).then(show).catch(e => logError(e, 'the-wallpaper: no new picture'));
 }
 
 function buildAll() {
@@ -918,14 +930,16 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
 
     let curContent = null;
     let curKey = null;
+    let closed = false;
     let iconsWidget = null; // set below; must stay ABOVE every content swap
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
     const applyWorkspace = (wsIdx) => {
         const key = contentKey(wp, theme, connector, wsIdx);
-        if (key === curKey) return;
+        if (key !== curKey) show(key, makeContent(wp, theme, mode, connector, wsIdx, target));
+    };
+    const show = (key, next) => {
         curKey = key;
-        const next = makeContent(wp, theme, mode, connector, wsIdx, target);
         if (next) overlay.add_overlay(next); // on top, BEFORE removing the old → no flash
         if (curContent) {
             if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
@@ -968,6 +982,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // In-place reload path: stop this surface's timers BEFORE destroying it,
     // or a removed slideshow keeps ticking on a dead stack.
     const teardown = () => {
+        closed = true;
         if (curContent && curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
         curContent = null;
         win.destroy();
@@ -975,8 +990,19 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     const restyle = (nextWp, nextTheme) => {
         wp = nextWp;
         theme = nextTheme;
-        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light'];
-        applyWorkspace(activeWs);
+        const key = contentKey(wp, theme, connector, activeWs);
+        const next = key === curKey ? null : makeContent(wp, theme, mode, connector, activeWs, target);
+        return (wanted) => {
+            if (wanted && !closed) {
+                base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light'];
+                // A workspace switch in the meantime showed its own picture.
+                if (key !== curKey && key === contentKey(wp, theme, connector, activeWs)) {
+                    show(key, next);
+                    return;
+                }
+            }
+            if (next?._slideTimer) GLib.source_remove(next._slideTimer);
+        };
     };
     _windows.push({ win, connector, target, applyWorkspace, restyle, teardown });
 }

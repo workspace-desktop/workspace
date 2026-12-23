@@ -1356,6 +1356,7 @@ impl TheCore {
                             data.state.switch_style_for(dark, reply)
                         }
                         DbusCmd::FadeLook { reply } => data.state.fade_look_for(reply),
+                        DbusCmd::FadeWallpaper { reply } => data.state.fade_wallpaper_for(reply),
                         DbusCmd::ForceClose { reply } => data.state.force_close_start(Some(reply)),
                         DbusCmd::ForceCloseFound(id, found) => {
                             data.state.force_close_found(id, found)
