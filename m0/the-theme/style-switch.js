@@ -47,6 +47,9 @@ export async function switchStyle(gi, settings, value) {
     return false;
 }
 
+/** Resolves when a wallpaper that missed the fade of its style may show, with a fade of its own. */
+export const fadeWallpaper = gi => ask(gi, 'FadeWallpaper', null);
+
 let looks = 0;
 
 /**

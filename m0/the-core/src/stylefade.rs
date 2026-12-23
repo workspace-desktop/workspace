@@ -193,8 +193,14 @@ impl TheCore {
     /// The accent color is about to change in config.json, the style stays.
     /// `reply` hears once the copies are taken: write the file then.
     pub(crate) fn fade_look_for(&mut self, reply: async_channel::Sender<()>) {
-        self.style_fade.calls.push(reply);
         self.style_fade.look = true;
+        self.fade_wallpaper_for(reply);
+    }
+
+    /// The new style is there, and now its wallpaper. `reply` hears once the copies
+    /// are taken: show it then.
+    pub(crate) fn fade_wallpaper_for(&mut self, reply: async_channel::Sender<()>) {
+        self.style_fade.calls.push(reply);
         if self.style_fade.next.is_none() {
             self.take_style_copies(self.overview.dark);
         }

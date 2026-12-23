@@ -258,6 +258,10 @@ writes the key gets the same fade once the desktop portal reports the change.
 A new accent color fades the same way. `changeLook({ Gio, GLib }, write)` calls
 `org.theshell.Core1.FadeLook` and then `write`, which saves `shell.accent`.
 
+The wallpaper loads its other picture when the style changes. When that takes
+longer than the Core holds the screens still, it asks for a fade of its own with
+`org.theshell.Core1.FadeWallpaper`. Only the wallpaper may call this.
+
 ## Sharing a theme
 
 A theme is the one file. Copy it, publish it, drop a friend's into place.

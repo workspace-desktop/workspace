@@ -41,6 +41,9 @@ use std::sync::{Arc, OnceLock};
 struct Allowlist {
     /// Component scripts (canonicalized) reachable via the strict gjs path.
     scripts: HashSet<PathBuf>,
+    /// The wallpaper's script (canonicalized). It is no caller of the privileged
+    /// methods, only of those made for [`WALLPAPER_SCRIPT`].
+    wallpaper: HashSet<PathBuf>,
     /// gjs interpreter binaries by (st_dev, st_ino), found on PATH + standard
     /// dirs at startup. Inode comparison survives symlinks and is not fooled
     /// by a same-named binary elsewhere (e.g. a flatpak runtime's gjs).
@@ -54,6 +57,9 @@ fn allowlist() -> &'static Allowlist {
     static ALLOW: OnceLock<Allowlist> = OnceLock::new();
     ALLOW.get_or_init(|| {
         let mut scripts = HashSet::new();
+        let mut wallpaper = HashSet::new();
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/../the-wallpaper/wallpaper.js");
+        wallpaper.extend(std::fs::canonicalize(own));
         for path in [
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-bar/bar.js"),
             concat!(env!("CARGO_MANIFEST_DIR"), "/../the-grid/grid.js"),
@@ -89,6 +95,7 @@ fn allowlist() -> &'static Allowlist {
         if let Some(root) = std::env::var_os("THESHELL_ROOT") {
             let root = PathBuf::from(root);
             if root.is_absolute() {
+                wallpaper.extend(std::fs::canonicalize(root.join(WALLPAPER_SCRIPT)));
                 for rel in [
                     "the-bar/bar.js",
                     "the-grid/grid.js",
@@ -152,6 +159,7 @@ fn allowlist() -> &'static Allowlist {
         }
         Allowlist {
             scripts,
+            wallpaper,
             interpreters,
             extra,
         }
@@ -178,12 +186,22 @@ fn script_arg(args: &[&[u8]], cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Strict check: real gjs interpreter executing an allowlisted component.
-fn strict_allowed(exe_ids: Option<(u64, u64)>, script: Option<PathBuf>, al: &Allowlist) -> bool {
+fn strict_allowed(
+    exe_ids: Option<(u64, u64)>,
+    script: Option<PathBuf>,
+    only: Option<&str>,
+    al: &Allowlist,
+) -> bool {
     let Some(ids) = exe_ids else { return false };
     if !al.interpreters.contains(&ids) {
         return false;
     }
-    script.is_some_and(|s| al.scripts.contains(&s))
+    let known = if only == Some(WALLPAPER_SCRIPT) {
+        &al.wallpaper
+    } else {
+        &al.scripts
+    };
+    script.is_some_and(|s| script_is(&s, only) && known.contains(&s))
 }
 
 /// Loose dev/test argv match: any argv element canonicalizes to a
@@ -213,6 +231,8 @@ fn extra_argv_allowed(args: &[&[u8]], cwd: &Path, al: &Allowlist) -> bool {
 /// The Settings app's script, relative to the shell root, for methods only it
 /// may call ([`pid_allowed_as`]).
 pub const SETTINGS_SCRIPT: &str = "the-settings/settings.js";
+/// The wallpaper's, for `Core1.FadeWallpaper`. It may call nothing else.
+pub const WALLPAPER_SCRIPT: &str = "the-wallpaper/wallpaper.js";
 
 /// Is process `pid` a known shell component (or an opted-in dev/test caller)?
 /// Fails CLOSED: any read error (process raced exit, /proc unavailable) denies.
@@ -276,9 +296,7 @@ pub fn pid_allowed_as(pid: u32, only: Option<&str>) -> bool {
     // The path is read in the Core's view of the files. A process with a view of its
     // own can have another script at that path, so it is no component.
     let strict = exe_is_gjs && same_mount_ns(pid) && {
-        let script = script_arg(&args, &cwd);
-        let named = script.as_deref().is_some_and(|s| script_is(s, only));
-        named && strict_allowed(exe_ids, script, al)
+        strict_allowed(exe_ids, script_arg(&args, &cwd), only, al)
     };
     strict || extra_argv_allowed(&args, &cwd, al)
 }
@@ -784,12 +802,32 @@ mod tests {
             scripts: [std::fs::canonicalize(&script).unwrap()]
                 .into_iter()
                 .collect(),
+            wallpaper: HashSet::new(),
             interpreters: [(gjs_meta.dev(), gjs_meta.ino())].into_iter().collect(),
             extra: [std::fs::canonicalize(&extra_bin).unwrap()]
                 .into_iter()
                 .collect(),
         };
         (dir, al)
+    }
+
+    #[test]
+    fn the_wallpaper_may_call_its_own_method_only() {
+        let (dir, mut al) = fixture("wallpaper");
+        let ids = al.interpreters.iter().next().copied();
+        std::fs::create_dir_all(dir.join("the-wallpaper")).unwrap();
+        let script = dir.join(WALLPAPER_SCRIPT);
+        std::fs::write(&script, "// test").unwrap();
+        let script = std::fs::canonicalize(script).unwrap();
+        al.wallpaper.insert(script.clone());
+        let own = Some(WALLPAPER_SCRIPT);
+        assert!(strict_allowed(ids, Some(script.clone()), own, &al));
+        for only in [None, Some(SETTINGS_SCRIPT)] {
+            assert!(!strict_allowed(ids, Some(script.clone()), only, &al));
+        }
+        let bar = al.scripts.iter().next().cloned();
+        assert!(!strict_allowed(ids, bar, own, &al));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -801,16 +839,31 @@ mod tests {
 
         // gjs -m /abs/bar.js → allowed.
         let args: Vec<&[u8]> = vec![b"gjs".as_slice(), b"-m", script_bytes];
-        assert!(strict_allowed(Some(gjs_ids), script_arg(&args, &dir), &al));
+        assert!(strict_allowed(
+            Some(gjs_ids),
+            script_arg(&args, &dir),
+            None,
+            &al
+        ));
 
         // Relative script resolves against the CHILD's cwd.
         let rel: Vec<&[u8]> = vec![b"gjs".as_slice(), b"-m", b"bar.js"];
-        assert!(strict_allowed(Some(gjs_ids), script_arg(&rel, &dir), &al));
+        assert!(strict_allowed(
+            Some(gjs_ids),
+            script_arg(&rel, &dir),
+            None,
+            &al
+        ));
 
         // BYPASS ATTEMPT: allowlisted path as a DUMMY argument of a non-gjs
         // process (no -m, wrong exe) → denied.
         let fake: Vec<&[u8]> = vec![b"evil".as_slice(), script_bytes];
-        assert!(!strict_allowed(Some((1, 2)), script_arg(&fake, &dir), &al));
+        assert!(!strict_allowed(
+            Some((1, 2)),
+            script_arg(&fake, &dir),
+            None,
+            &al
+        ));
         assert!(script_arg(&fake, &dir).is_none());
 
         // BYPASS ATTEMPT: real gjs exe, but the allowlisted path is a trailing
@@ -827,6 +880,7 @@ mod tests {
         assert!(!strict_allowed(
             Some(gjs_ids),
             script_arg(&trick, &dir),
+            None,
             &al
         ));
 
@@ -843,6 +897,7 @@ mod tests {
         assert!(!strict_allowed(
             Some(gjs_ids),
             script_arg(&positional, &dir),
+            None,
             &al
         ));
 
@@ -856,6 +911,7 @@ mod tests {
         assert!(!strict_allowed(
             Some(gjs_ids),
             script_arg(&missing, &dir),
+            None,
             &al
         ));
 
@@ -864,6 +920,7 @@ mod tests {
         assert!(!strict_allowed(
             Some(gjs_ids),
             script_arg(&empty, &dir),
+            None,
             &al
         ));
 
@@ -1238,6 +1295,7 @@ mod tests {
         // Empty extra set denies everything.
         let bare = Allowlist {
             scripts: HashSet::new(),
+            wallpaper: HashSet::new(),
             interpreters: HashSet::new(),
             extra: HashSet::new(),
         };

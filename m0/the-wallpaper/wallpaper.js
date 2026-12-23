@@ -13,7 +13,9 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { fadeWallpaper } from '../the-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../the-theme/theme.js';
+import { swapTogether, windowSwap } from './swap.js';
 import { resolveConfigPath, userConfigPath, watchConfig } from '../the-theme/config-path.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
@@ -724,15 +726,18 @@ function scheduleRebuild(reason) {
     });
 }
 
-// The other of the two pictures, in place and at once: the Core holds every
-// screen still for a quarter of a second while the desktop changes its style.
+// The other of the two pictures, in place and on every screen at once. The Core
+// holds the screens still while the desktop changes its style. A big picture
+// takes longer to load, and then fades in on its own (swap.js).
 function restyle(wp, theme) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
     const used = new Set();
     _activeBuildKeys = used;
     try {
-        for (const w of _windows) w.restyle(wp, theme);
+        swapTogether(_windows, w => w.restyle(wp, theme),
+            () => GLib.get_monotonic_time() / 1000, () => fadeWallpaper({ Gio, GLib }))
+            .catch(e => logError(e, 'the-wallpaper: no new picture'));
     } catch (e) {
         logError(e, 'the-wallpaper: could not change the style in place');
         scheduleRebuild('system colour scheme changed');
@@ -918,14 +923,16 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
 
     let curContent = null;
     let curKey = null;
+    let closed = false;
     let iconsWidget = null; // set below; must stay ABOVE every content swap
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
     const applyWorkspace = (wsIdx) => {
         const key = contentKey(wp, theme, connector, wsIdx);
-        if (key === curKey) return;
+        if (key !== curKey) show(key, makeContent(wp, theme, mode, connector, wsIdx, target));
+    };
+    const show = (key, next) => {
         curKey = key;
-        const next = makeContent(wp, theme, mode, connector, wsIdx, target);
         if (next) overlay.add_overlay(next); // on top, BEFORE removing the old → no flash
         if (curContent) {
             if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
@@ -968,6 +975,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // In-place reload path: stop this surface's timers BEFORE destroying it,
     // or a removed slideshow keeps ticking on a dead stack.
     const teardown = () => {
+        closed = true;
         if (curContent && curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
         curContent = null;
         win.destroy();
@@ -975,8 +983,16 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     const restyle = (nextWp, nextTheme) => {
         wp = nextWp;
         theme = nextTheme;
-        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light'];
-        applyWorkspace(activeWs);
+        const key = contentKey(wp, theme, connector, activeWs);
+        const next = key === curKey ? null : makeContent(wp, theme, mode, connector, activeWs, target);
+        return windowSwap({
+            get closed() { return closed; },
+            get current() { return curKey; },
+            due: () => contentKey(wp, theme, connector, activeWs),
+            look: () => { base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light']; },
+            show,
+            drop: content => { if (content?._slideTimer) GLib.source_remove(content._slideTimer); },
+        }, key, next);
     };
     _windows.push({ win, connector, target, applyWorkspace, restyle, teardown });
 }

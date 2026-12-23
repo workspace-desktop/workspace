@@ -187,6 +187,10 @@ pub enum DbusCmd {
         dark: bool,
         reply: async_channel::Sender<()>,
     },
+    /// `Core1.FadeWallpaper()`: the same for a wallpaper that comes late.
+    FadeWallpaper {
+        reply: async_channel::Sender<()>,
+    },
     /// `Core1.FadeLook()`: the same for a new accent color.
     FadeLook {
         reply: async_channel::Sender<()>,
@@ -1078,6 +1082,25 @@ impl Core1 {
         let (reply, ready) = async_channel::bounded(1);
         self.cmd_tx
             .send(DbusCmd::FadeLook { reply })
+            .map_err(to_fdo)?;
+        // A locked session drops the command, and with it the sender.
+        let _ = ready.recv().await;
+        Ok(())
+    }
+
+    /// `FadeWallpaper()`: the wallpaper of the new style took longer than the fade.
+    /// Returns as `SwitchStyle` does. Show it right after.
+    ///
+    /// PRIVILEGED: the wallpaper only.
+    async fn fade_wallpaper(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<()> {
+        authorize_component_as(&header, conn, Some(crate::authz::WALLPAPER_SCRIPT)).await?;
+        let (reply, ready) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::FadeWallpaper { reply })
             .map_err(to_fdo)?;
         // A locked session drops the command, and with it the sender.
         let _ = ready.recv().await;

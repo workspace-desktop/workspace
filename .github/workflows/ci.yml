@@ -410,6 +410,7 @@ jobs:
           $AS_RUNNER node m0/the-agent/tests/magic.test.js
           $AS_RUNNER node m0/the-agent/tests/menu.test.js
           $AS_RUNNER node m0/the-agent/tests/transcript.test.js
+          $AS_RUNNER node m0/the-wallpaper/tests/swap.test.js
           $AS_RUNNER node m0/the-wallpaper/tests/texture-cache.test.js
           $AS_RUNNER node m0/the-widgets/tests/parts.mjs
           $AS_RUNNER node m0/the-bar/tests/dash-model.test.js

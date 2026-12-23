@@ -3,7 +3,7 @@
 // Run: dbus-run-session -- gjs -m m0/the-theme/tests/style-switch.test.gjs
 import Gio from 'gi://Gio?version=2.0';
 import GLib from 'gi://GLib?version=2.0';
-import { changeLook, switchStyle } from '../style-switch.js';
+import { changeLook, fadeWallpaper, switchStyle } from '../style-switch.js';
 
 const loop = new GLib.MainLoop(null, false);
 let failed = 0;
@@ -24,7 +24,7 @@ async function run() {
     style = 'default';
     log.length = 0;
     let delay = 40, coreDark = false;
-    const node = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.theshell.Core1"><method name="SwitchStyle"><arg type="b" direction="in"/></method><method name="FadeLook"/></interface></node>');
+    const node = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.theshell.Core1"><method name="SwitchStyle"><arg type="b" direction="in"/></method><method name="FadeLook"/><method name="FadeWallpaper"/></interface></node>');
     Gio.DBus.session.register_object('/org/theshell/Core', node.interfaces[0], (_c, _s, _p, _i, method, params, call) => {
         if (method === 'SwitchStyle') coreDark = params.deepUnpack()[0];
         log.push(method === 'SwitchStyle' ? 'core ' + coreDark : method);
@@ -70,6 +70,10 @@ async function run() {
     log.length = 0;
     await Promise.all(['red', 'green', 'blue'].map((c) => changeLook({ Gio, GLib }, () => log.push(c))));
     check('only the last of several colors is written', log.filter((l) => /red|green|blue/.test(l)).join() === 'blue');
+
+    log.length = 0;
+    await fadeWallpaper({ Gio, GLib });
+    check('a late wallpaper waits for the copies', log.join() === 'FadeWallpaper,answer');
 
     // A Core that does not answer holds nothing up for long.
     accepts = true; delay = 2000;
