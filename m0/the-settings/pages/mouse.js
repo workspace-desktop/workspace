@@ -3,6 +3,10 @@
 // the whole section to every libinput device the compositor owns. Dragging the
 // speed slider moves the real pointer while you drag it.
 //
+// The first row picks what the controls are for: all mice and touchpads, or one
+// connected model. What the user sets for one model goes into `inputDevices`. The
+// rest of its settings follow `input`.
+//
 // UNSET IS NOT A VALUE. A control the user has never touched leaves its key out
 // of the file entirely, and the Core then puts that device on its OWN libinput
 // default — which differs per device (tap-to-click ships on for some touchpads,
@@ -18,10 +22,11 @@
 
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
 
 import {
     page, group, row, dim, switchRow, buttonRow, comboRow, clearCard,
-    inputConfig, inputState, setInputOption, clearInputOptions, activeConfig,
+    inputConfig, inputState, setInputOption, clearInputOptions, watchInputDevices, activeConfig,
 } from '../lib/widgets.js';
 import { readList } from '../lib/gestures.js';
 import { buildGestures } from './gestures.js';
@@ -100,6 +105,29 @@ function attachButtonListFactory(dd) {
     dd.set_list_factory(listFactory);
 }
 
+// The connected models from the Core's answer, each with a name of its own.
+function modelsIn(state) {
+    const list = (Array.isArray(state?.devices) ? state.devices : [])
+        .filter((d) => d && ['mouse', 'touchpad'].includes(d.kind) && typeof d.id === 'string')
+        .map((d) => ({ ...d, name: d.name || (d.kind === 'mouse' ? 'Mouse' : 'Touchpad') }));
+    for (const d of list) {
+        d.label = list.some((o) => o !== d && o.name === d.name)
+            ? `${d.name} (${list.some((o) => o !== d && o.name === d.name && o.kind === d.kind) ? d.id : d.kind})`
+            : d.name;
+    }
+    return list;
+}
+
+// The closed button cuts a long device name. The open list shows all of it.
+function shortNames(dd) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect('setup', (_f, item) => item.set_child(new Gtk.Label({
+        xalign: 0, ellipsize: Pango.EllipsizeMode.END, max_width_chars: 26,
+    })));
+    factory.connect('bind', (_f, item) => item.get_child().set_label(item.get_item().get_string()));
+    dd.set_factory(factory);
+}
+
 // A speed slider bound to one device class. -1 .. 1 is libinput's own
 // normalized range; the tick at 0 is the hardware's neutral speed.
 function speedRow(title, current, onCancel, onSet) {
@@ -171,7 +199,7 @@ function gesturesRow(onOpen) {
 
 function build(ctx) {
     const { widget: mainPage, box } = page('Mouse & touchpad',
-        'Applies to all mice or all touchpads right away.');
+        'Changes apply right away.');
 
     // Mouse & touchpad and the pages it opens, one at a time.
     const widget = new Gtk.Stack({
@@ -200,16 +228,25 @@ function build(ctx) {
     let live = null;           // what the hardware reports (null until it answers)
     let destroyed = false;
 
+    let models = [];           // the connected models
+    let target = null;         // the one the controls are for, or null for all
+
+    const kindName = (m) => (m.kind === 'mouse' ? 'mice' : 'touchpads');
+    // What the user set for one model alone.
+    const ownOf = (m) => cfg.models[m.kind][m.id] ?? {};
     // The file wins where it has an opinion; otherwise show what the device is
     // really doing; only if the compositor never answered do we fall back to a
     // guess — and then the page says so rather than pretending.
     const valueOf = (cls, key) => {
         // A value of the wrong type in config.json counts as none, as in the Core.
-        const chosen = cfg[cls][key];
-        if (typeof chosen === typeof FALLBACK[cls][key]) return chosen;
-        const reported = live?.[cls]?.present ? live[cls][key] : undefined;
+        const right = (v) => (typeof v === typeof FALLBACK[cls][key] ? v : undefined);
+        const chosen = (target ? right(ownOf(target)[key]) : undefined) ?? right(cfg[cls][key]);
+        if (chosen !== undefined) return chosen;
+        const reported = target ? target[key] : live?.[cls]?.present ? live[cls][key] : undefined;
         return reported ?? FALLBACK[cls][key];
     };
+    // Not every device has every setting. The Core reports null for those.
+    const has = (key) => !target || (target[key] ?? null) !== null;
 
     let pendingRebuild = 0;
     let reads = 0; // only the newest read may redraw the page
@@ -236,12 +273,17 @@ function build(ctx) {
         const read = ++reads;
         const reported = await inputState();
         if (destroyed || read !== reads) return;
-        if (reported) live = reported;
+        if (reported) {
+            live = reported;
+            models = modelsIn(live);
+            target = models.find((m) => target && m.kind === target.kind && m.id === target.id) ?? null;
+        }
+        rebuildPicker();
         rebuild();
     };
 
     const set = (cls, key, value) => {
-        if (!setInputOption(cls, key, value)) {
+        if (!setInputOption(cls, key, value, target?.id ?? null)) {
             ctx.oops('Could not save pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
             // Put the control back to the value still in force. Never from inside
             // the signal handler of the widget we're about to destroy.
@@ -252,12 +294,43 @@ function build(ctx) {
         // under the user's hand: a slider drag would end, a switch would lose focus.
         cfg = inputConfig();
         resetRow?._subtitle.set_label(customizedText());
+        pickerRow?._subtitle.set_label(pickerText());
     };
 
     let resetRow = null;
+    const keys = (...parts) => parts.reduce((n, part) => n + Object.keys(part).length, 0);
     const customizedText = () => {
-        const n = Object.keys(cfg.mouse).length + Object.keys(cfg.touchpad).length;
-        return n ? `${n} setting${n === 1 ? '' : 's'} customized` : 'All devices use hardware defaults';
+        const single = target ? keys(ownOf(target))
+            : keys(...Object.values(cfg.models.mouse), ...Object.values(cfg.models.touchpad));
+        const n = target ? single : keys(cfg.mouse, cfg.touchpad) + single;
+        const count = `${n} setting${n === 1 ? '' : 's'}`;
+        if (target) return n ? `${count} of its own` : 'No settings of its own';
+        if (!n) return 'All devices use hardware defaults';
+        return single ? `${count} customized, ${single} of them for single devices` : `${count} customized`;
+    };
+
+    // The row that picks a device. It is not part of the content: picking redraws
+    // that, and a list must not go away while it reports the pick.
+    let pickerRow = null;
+    const picker = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+    box.append(picker);
+    const pickerText = () => {
+        const own = models.filter((m) => keys(ownOf(m))).map((m) => m.label);
+        return own.length ? `Own settings: ${own.join(', ')}` : 'Pick one to give it its own settings';
+    };
+    const rebuildPicker = () => {
+        clearCard(picker);
+        pickerRow = null;
+        if (!models.length) return;
+        const names = ['All mice and touchpads', ...models.map((m) => m.label)];
+        pickerRow = comboRow('Device', pickerText(), names, models.indexOf(target) + 1, (i) => {
+            target = models[i - 1] ?? null;
+            rebuild();
+        });
+        shortNames(pickerRow._dropdown);
+        attachButtonListFactory(pickerRow._dropdown);
+        pickerRow._dropdown.add_css_class('settings-dark-dropdown');
+        picker.append(group(null, [pickerRow]));
     };
 
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
@@ -276,57 +349,59 @@ function build(ctx) {
         clearCard(content);
     };
 
-    function rebuild() {
-        clear();
-        content.set_sensitive(true);
+    const mouseGroup = () => group('Mouse', [
+        has('speed') && speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
+            (v) => set('mouse', 'speed', v)),
+        has('accel') && switchRow('Mouse acceleration', 'Turn off for a flat 1:1 pointer profile.',
+            valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
+        has('naturalScroll') && switchRow('Natural scrolling', 'Content follows the wheel',
+            valueOf('mouse', 'naturalScroll'), (on) => set('mouse', 'naturalScroll', on)),
+        scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (c) => cancels.push(c),
+            (v) => set('mouse', 'scrollSpeed', v)),
+        has('leftHanded') && switchRow('Left-handed', 'Swap primary and secondary buttons',
+            valueOf('mouse', 'leftHanded'), (on) => set('mouse', 'leftHanded', on)),
+        has('middleEmulation') && switchRow('Middle-click emulation', 'Press left and right together to middle-click',
+            valueOf('mouse', 'middleEmulation'), (on) => set('mouse', 'middleEmulation', on)),
+    ].filter(Boolean));
 
-        content.append(group('Mouse', [
-            speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
-                (v) => set('mouse', 'speed', v)),
-            switchRow('Mouse acceleration', 'Turn off for a flat 1:1 pointer profile.',
-                valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
-            switchRow('Natural scrolling', 'Content follows the wheel',
-                valueOf('mouse', 'naturalScroll'), (on) => set('mouse', 'naturalScroll', on)),
-            scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (c) => cancels.push(c),
-                (v) => set('mouse', 'scrollSpeed', v)),
-            switchRow('Left-handed', 'Swap primary and secondary buttons',
-                valueOf('mouse', 'leftHanded'), (on) => set('mouse', 'leftHanded', on)),
-            switchRow('Middle-click emulation', 'Press left and right together to middle-click',
-                valueOf('mouse', 'middleEmulation'), (on) => set('mouse', 'middleEmulation', on)),
-        ]));
+    const touchpadGroup = () => group('Touchpad', [
+        has('speed') && speedRow('Touchpad speed', valueOf('touchpad', 'speed'), (c) => cancels.push(c),
+            (v) => set('touchpad', 'speed', v)),
+        has('accel') && switchRow('Touchpad acceleration', null,
+            valueOf('touchpad', 'accel'), (on) => set('touchpad', 'accel', on)),
+        has('naturalScroll') && switchRow('Natural scrolling', 'Content follows your fingers',
+            valueOf('touchpad', 'naturalScroll'), (on) => set('touchpad', 'naturalScroll', on)),
+        scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (c) => cancels.push(c),
+            (v) => set('touchpad', 'scrollSpeed', v)),
+        has('tapToClick') && switchRow('Tap to click', 'Tap the touchpad to click',
+            valueOf('touchpad', 'tapToClick'), (on) => set('touchpad', 'tapToClick', on)),
+        has('twoFingerScroll') && switchRow('Two-finger scrolling', 'Turn off to scroll along the right edge instead',
+            valueOf('touchpad', 'twoFingerScroll'), (on) => set('touchpad', 'twoFingerScroll', on)),
+        has('disableWhileTyping') && switchRow('Disable while typing', 'Ignore touchpad input briefly while typing',
+            valueOf('touchpad', 'disableWhileTyping'), (on) => set('touchpad', 'disableWhileTyping', on)),
+        // Gestures are the same on every touchpad.
+        !target && (gestureRow = gesturesRow(openGestures)),
+    ].filter(Boolean));
 
-        content.append(group('Touchpad', [
-            speedRow('Touchpad speed', valueOf('touchpad', 'speed'), (c) => cancels.push(c),
-                (v) => set('touchpad', 'speed', v)),
-            switchRow('Touchpad acceleration', null,
-                valueOf('touchpad', 'accel'), (on) => set('touchpad', 'accel', on)),
-            switchRow('Natural scrolling', 'Content follows your fingers',
-                valueOf('touchpad', 'naturalScroll'), (on) => set('touchpad', 'naturalScroll', on)),
-            scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (c) => cancels.push(c),
-                (v) => set('touchpad', 'scrollSpeed', v)),
-            switchRow('Tap to click', 'Tap the touchpad to click',
-                valueOf('touchpad', 'tapToClick'), (on) => set('touchpad', 'tapToClick', on)),
-            switchRow('Two-finger scrolling', 'Turn off to scroll along the right edge instead',
-                valueOf('touchpad', 'twoFingerScroll'), (on) => set('touchpad', 'twoFingerScroll', on)),
-            switchRow('Disable while typing', 'Ignore touchpad input briefly while typing',
-                valueOf('touchpad', 'disableWhileTyping'), (on) => set('touchpad', 'disableWhileTyping', on)),
-            (gestureRow = gesturesRow(openGestures)),
-        ]));
-
-        // Extra buttons: one row per button name the Core recognizes. A binding
-        // writes into mouse.buttons; Send to app removes it.
-        const bound = cfg.mouse.buttons && typeof cfg.mouse.buttons === 'object' ? cfg.mouse.buttons : {};
-        content.append(group(
+    // Extra buttons: one row per button name the Core recognizes. A binding
+    // writes into the `buttons` of the mouse section; Send to app removes it. For
+    // one mouse it is written down when the setting for all mice says otherwise.
+    const buttonsGroup = () => {
+        const plain = (v) => (v && typeof v === 'object' ? v : {});
+        const all = plain(cfg.mouse.buttons);
+        const bound = target ? { ...all, ...plain(ownOf(target).buttons) } : all;
+        return group(
             'Extra mouse buttons',
             EXTRA_BUTTONS.map(([name, label]) => {
                 const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
                 const r = comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
                     // Read the file as it is now, not the render-time snapshot,
                     // so two picks in a row do not undo each other.
-                    const latest = inputConfig().mouse.buttons;
-                    const next = { ...(latest && typeof latest === 'object' ? latest : {}) };
-                    if (BUTTON_ACTIONS[i][0] === 'none') delete next[name];
-                    else next[name] = BUTTON_ACTIONS[i][0];
+                    const latest = inputConfig();
+                    const next = { ...plain((target ? latest.models.mouse[target.id] : latest.mouse)?.buttons) };
+                    const action = BUTTON_ACTIONS[i][0];
+                    if (action === 'none' && !(target && plain(latest.mouse.buttons)[name])) delete next[name];
+                    else next[name] = action;
                     set('mouse', 'buttons', next);
                 });
                 attachButtonListFactory(r._dropdown);
@@ -334,18 +409,31 @@ function build(ctx) {
                 return r;
             }),
             'Most mice with side buttons report them as Back and Forward. Bound buttons do not reach apps.',
-        ));
-        resetRow = buttonRow('Reset to hardware defaults', customizedText(), 'Reset', () => {
+        );
+    };
+
+    function rebuild() {
+        clear();
+        content.set_sensitive(true);
+
+        gestureRow = null;
+        if (target?.kind !== 'touchpad') content.append(mouseGroup());
+        if (target?.kind !== 'mouse') content.append(touchpadGroup());
+        if (target?.kind !== 'touchpad') content.append(buttonsGroup());
+
+        const reset = () => {
             // A slider save still waiting for its debounce would undo the reset.
             for (const cancel of cancels) cancel();
-            // Only the two pointer classes: this page doesn't own key repeat.
-            if (!clearInputOptions(['mouse', 'touchpad'])) {
+            // Only the pointer classes: this page doesn't own key repeat.
+            if (!clearInputOptions(target ? [target.kind] : ['mouse', 'touchpad'], target?.id ?? null)) {
                 ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
             }
             // An edit made before the redraw would be dropped with its slider.
             content.set_sensitive(false);
             rebuildSoon();
-        });
+        };
+        resetRow = buttonRow('Reset to hardware defaults', customizedText(), 'Reset', reset);
+        if (target) resetRow._title.set_label(`Use the settings for all ${kindName(target)}`);
         content.append(group(null, [resetRow]));
 
         if (!live) {
@@ -353,13 +441,14 @@ function build(ctx) {
         } else if (!live.mouse.present && !live.touchpad.present) {
             content.append(dim('No pointing device is connected. Settings saved here apply once one connects.'));
         }
-        content.append(dim('Settings apply to all mice or all touchpads. Per-device settings are not supported yet.'));
     }
 
     rebuild();
     refresh();
+    const unwatch = watchInputDevices(rebuildSoon);
     ctx.onTeardown(() => {
         destroyed = true;
+        unwatch();
         gestures?.teardown();
         cancelPending();
         if (pendingRebuild) GLib.source_remove(pendingRebuild);
@@ -375,6 +464,7 @@ export default {
     group: 'Hardware',
     keywords: ['pointer', 'cursor', 'touchpad', 'scroll', 'speed', 'tap', 'left-handed', 'acceleration', 'gestures'],
     sections: [
+        { title: "Device", keywords: ["each mouse", "per device", "several mice"] },
         { title: "Pointer speed", label: "Mouse", keywords: ["sensitivity", "dpi"] },
         { title: "Mouse acceleration", keywords: ["accel", "profile", "flat"] },
         { title: "Natural scrolling", keywords: ["scroll direction", "reverse"] },

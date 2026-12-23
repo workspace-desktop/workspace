@@ -57,6 +57,7 @@ identified below. Do not assume every interface uses the same record format.
 | `ScreenshotArea` | `(i x, i y, i width, i height, s name) → s` | Development-only region capture |
 | `ScreenshotWindow` | `(u id, s name) → s` | Development-only window capture |
 | signal `Ready` | `()` | Bus service startup |
+| signal `InputDevicesChanged` | `()` | A mouse or touchpad came or went; `GetInputState` has the new list in `devices` |
 
 Screenshot names must be nonempty bare filenames without `/` or `..`. A returned
 path does not prove capture succeeded; poll with a timeout and inspect the log on

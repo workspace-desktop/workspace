@@ -1195,6 +1195,14 @@ export const PAGE_META = [
     ],
     "sections": [
       {
+        "title": "Device",
+        "keywords": [
+          "each mouse",
+          "per device",
+          "several mice"
+        ]
+      },
+      {
         "title": "Pointer speed",
         "label": "Mouse",
         "keywords": [

@@ -463,9 +463,9 @@ pub struct TheCore {
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
     pub minimized: Vec<crate::layout::Minimized>,
-    /// Sysnames of the libinput devices that are touchpads, so a scroll or button
-    /// event is charged to the right class's settings (mouse vs touchpad).
-    pub touchpad_ids: std::collections::HashSet<String>,
+    /// The libinput devices by sysname, so a scroll or button event follows the
+    /// settings of the device it came from.
+    pub pointers: std::collections::HashMap<String, crate::inputcfg::Pointer>,
     /// Extra-button presses an action consumed; the matching release is swallowed
     /// too so no client ever sees a bare mouse-up.
     pub swallowed_buttons: std::collections::HashSet<(String, u32)>,
@@ -1130,7 +1130,7 @@ impl TheCore {
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
             minimized: Vec::new(),
-            touchpad_ids: std::collections::HashSet::new(),
+            pointers: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
             scroll_v120_carry: std::collections::HashMap::new(),
             workspace_invariant_running: false,
@@ -4955,17 +4955,28 @@ exit 0"#;
         self.shared.set_input_state_json(json);
     }
 
+    /// [`publish_input_state`](Self::publish_input_state) after a device came or
+    /// went, with a signal when that changed anything: an open settings page lists
+    /// the devices.
+    fn publish_input_devices(&self) {
+        let before = self.shared.input_state_json();
+        self.publish_input_state();
+        if self.shared.input_state_json() == before {
+            return;
+        }
+        if let Some(tx) = &self.bus_signal_tx {
+            let _ = tx.send(crate::bus::BusSignal::InputDevicesChanged);
+        }
+    }
+
     /// A libinput device appeared (TTY backend): configure it before its first
     /// event and remember it for later reloads.
     pub fn input_device_added(&mut self, mut device: smithay::reexports::input::Device) {
         let cfg = self.input_cfg.clone();
         crate::inputcfg::apply_to_device(&mut device, &cfg);
         let id = smithay::backend::input::Device::id(&device);
-        if crate::inputcfg::is_touchpad(&device) {
-            self.touchpad_ids.insert(id);
-        } else {
-            self.touchpad_ids.remove(&id);
-        }
+        self.pointers
+            .insert(id, crate::inputcfg::Pointer::of(&device));
         // Replug of a device we already track (libinput can re-add after a
         // suspend/VT cycle): replace rather than accumulate duplicates.
         if let Some(slot) = self.input_devices.iter_mut().find(|d| **d == device) {
@@ -4973,17 +4984,16 @@ exit 0"#;
         } else {
             self.input_devices.push(device);
         }
-        self.publish_input_state();
+        self.publish_input_devices();
     }
 
     /// A libinput device went away: stop holding a reference to it.
     pub fn input_device_removed(&mut self, device: &smithay::reexports::input::Device) {
         self.input_devices.retain(|d| d != device);
-        self.touchpad_ids
-            .remove(&smithay::backend::input::Device::id(device));
         // A release we were waiting to swallow will never come from a device that
         // is gone; a stale entry would swallow a real click of that code later.
         let gone = smithay::backend::input::Device::id(device);
+        self.pointers.remove(&gone);
         self.gesture_device_removed(&gone);
         self.swallowed_buttons.retain(|(dev, _)| *dev != gone);
         self.lock.held_buttons.retain(|(dev, _)| *dev != gone);
@@ -4997,7 +5007,7 @@ exit 0"#;
             self.cancel_switcher();
         }
         self.scroll_v120_carry.retain(|(dev, _), _| *dev != gone);
-        self.publish_input_state();
+        self.publish_input_devices();
     }
 
     pub(crate) fn finish_shutdown(&mut self) {

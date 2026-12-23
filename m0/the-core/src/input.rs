@@ -106,18 +106,18 @@ impl TheCore {
         let y = (cy + (pos.y - cy) / s).clamp(g.loc.y, g.loc.y + g.size.h - 1.0);
         (x, y).into()
     }
-    /// The scroll multiplier for the device class `device_id` (a libinput sysname)
-    /// belongs to: touchpads and mice have their own.
+    /// Which settings the device `device_id` (a libinput sysname) takes.
+    fn pointer(&self, device_id: &str) -> &crate::inputcfg::Pointer {
+        let known = self.pointers.get(device_id);
+        known.unwrap_or(&crate::inputcfg::UNKNOWN_POINTER)
+    }
+    /// The scroll multiplier for one device.
     fn scroll_multiplier_for(&self, device_id: &str) -> f64 {
         if device_id.starts_with(crate::gamepad::backend::ID_PREFIX) {
             // It has its own speed setting.
             return 1.0;
         }
-        if self.touchpad_ids.contains(device_id) {
-            self.input_cfg.touchpad.scroll_multiplier()
-        } else {
-            self.input_cfg.mouse.scroll_multiplier()
-        }
+        self.input_cfg.scroll_multiplier(self.pointer(device_id))
     }
     /// A scaled v120 delta as the whole number the wire carries, keeping the
     /// fraction for the next event on the same device and axis (0 = horizontal,
@@ -172,12 +172,8 @@ impl TheCore {
         if self.switcher.is_open() {
             return false;
         }
-        let cfg = if self.touchpad_ids.contains(device_id) {
-            &self.input_cfg.touchpad
-        } else {
-            &self.input_cfg.mouse
-        };
-        let Some(action) = cfg.button_action(button) else {
+        let pointer = self.pointer(device_id);
+        let Some(action) = self.input_cfg.button_action(pointer, button) else {
             return false;
         };
         if action == crate::inputcfg::ButtonAction::Passthrough {

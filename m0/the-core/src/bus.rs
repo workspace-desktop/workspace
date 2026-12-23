@@ -371,6 +371,8 @@ pub enum BusSignal {
     NightLightChanged,
     /// `PropertiesChanged` for `Core1.Gamepads`.
     GamepadsChanged,
+    /// `Core1.InputDevicesChanged`: a mouse or touchpad came or went.
+    InputDevicesChanged,
     /// `PropertiesChanged` for `Core1.Voice`.
     VoiceChanged,
     IdleStatusChanged,
@@ -1186,18 +1188,19 @@ impl Core1 {
     /// from this so its switches show the real per-device defaults instead of
     /// guessing at a universal one that doesn't exist.
     ///
-    /// Unprivileged: it reveals only the user's own pointer preferences, which
-    /// any peer that can read `~/.config` already has.
+    /// Unprivileged: it reveals the user's own pointer preferences, which any
+    /// peer that can read `~/.config` already has, and the names and numbers of
+    /// the connected mice and touchpads, which `/sys/class/input` shows anyway.
     #[zbus(name = "GetInputState")]
     async fn get_input_state(&self) -> String {
         self.shared.input_state_json()
     }
 
-    /// `ReloadInput()` — re-read the `input` section of config.json and apply it
-    /// to the pointing devices and the keyboard's repeat info. The settings app
-    /// calls this after every write so a slider drag is felt immediately; the
-    /// Core re-reads the file itself rather than trusting a payload, so the file
-    /// on disk stays the single source of truth.
+    /// `ReloadInput()` — re-read the `input` and `inputDevices` sections of
+    /// config.json and apply them to the pointing devices and the keyboard's
+    /// repeat info. The settings app calls this after every write so a slider
+    /// drag is felt immediately; the Core re-reads the file itself rather than
+    /// trusting a payload, so the file on disk stays the single source of truth.
     ///
     /// PRIVILEGED: shell components only. An arbitrary bus peer must not be able
     /// to make the compositor do file I/O in a loop, and — since the settings it
@@ -1651,6 +1654,10 @@ impl Core1 {
     /// Emitted once the Core's bus is up and serving.
     #[zbus(signal)]
     async fn ready(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// A mouse or touchpad came or went. `GetInputState` has the new list.
+    #[zbus(signal)]
+    async fn input_devices_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 //
@@ -2533,6 +2540,10 @@ pub(crate) fn emit_signal(conn: &Connection, sig: &BusSignal) -> zbus::Result<()
         BusSignal::AgentsChanged => {
             let iface = server.interface::<_, crate::agent::Service>(crate::agent::PATH)?;
             zbus::block_on(crate::agent::Service::changed(iface.signal_emitter()))
+        }
+        BusSignal::InputDevicesChanged => {
+            let iface = server.interface::<_, Core1>(CORE_PATH)?;
+            zbus::block_on(Core1::input_devices_changed(iface.signal_emitter()))
         }
         BusSignal::OutputsChanged => {
             let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH)?;

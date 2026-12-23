@@ -28,8 +28,8 @@ function layoutForProfile(current, incoming) {
     return layout;
 }
 
-// Top-level config keys a profile must NOT carry. `input` is pointer, touchpad
-// and key-repeat tuning: that belongs to the person using the machine, not to
+// Top-level config keys a profile must NOT carry. `input` and `inputDevices` are
+// pointer, touchpad and key-repeat tuning: that belongs to the person using the machine, not to
 // the desktop arrangement, and it is often hardware-specific — a profile moved
 // to another machine must not impose the old machine's touchpad settings.
 // Same reasoning that keeps display layouts out of profiles entirely.
@@ -40,7 +40,7 @@ function layoutForProfile(current, incoming) {
 // what Voice may see and use, and whether answers may leave this machine.
 // `voiceAnswers` can send everything that is said in the room to a model. `labs`
 // is each person's own choice of unfinished features, and `usage` records people.
-export const PERSONAL_KEYS = ['input', 'screenshots', 'notifications', 'agentWorkspaces', 'voiceMemory', 'voiceAnswers', 'agent', 'labs', 'usage'];
+export const PERSONAL_KEYS = ['input', 'inputDevices', 'screenshots', 'notifications', 'agentWorkspaces', 'voiceMemory', 'voiceAnswers', 'agent', 'labs', 'usage'];
 
 // The document applyProfile writes: the profile's arrangement over the current
 // config, with personal settings carried over.

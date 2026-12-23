@@ -1870,6 +1870,15 @@
    ],
    "rows": [
     {
+     "id": "device",
+     "title": "Device",
+     "keywords": [
+      "each mouse",
+      "per device",
+      "several mice"
+     ]
+    },
+    {
      "id": "pointer-speed",
      "title": "Pointer speed",
      "keywords": [
