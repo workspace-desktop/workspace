@@ -19,19 +19,27 @@ if command -v nmcli > /dev/null 2>&1; then
         for id in $profiles; do
             servers=$(get ipv4.dns "$id") || { failed="$failed $id"; continue; }
             uses "$servers" || continue
+            name=$(get connection.id "$id")
             set -- -ipv4.dns "$ADDRESS"
             # Settings also turned the network's own servers off. With another server
             # in the list somebody changed the profile since, so the rest is theirs.
             if [ "$servers" = "$ADDRESS" ]; then
                 set -- "$@" ipv4.ignore-auto-dns no
                 six=$(get ipv6.dns "$id") || { failed="$failed $id"; continue; }
-                [ -n "$six" ] || set -- "$@" ipv6.ignore-auto-dns no
+                if [ -z "$six" ]; then
+                    set -- "$@" ipv6.ignore-auto-dns no
+                    # Nothing gives a fixed address new servers. Settings saved the old ones.
+                    if [ -n "$on" ] && [ "$(get ipv4.method "$id")" = manual ]; then
+                        echo "$name has a fixed address and no other DNS server. Settings puts its old ones back."
+                        failed="$failed $id"
+                        continue
+                    fi
+                fi
             fi
             nmcli connection modify uuid "$id" "$@" || { failed="$failed $id"; continue; }
             changed=1
-            name=$(get connection.id "$id")
             echo "$name no longer uses the DNS resolver of Workspace."
-            if [ "$servers" = "$ADDRESS" ] && [ "$(get ipv4.method "$id")" = manual ]; then
+            if [ "$servers" = "$ADDRESS" ] && [ -z "$six" ] && [ "$(get ipv4.method "$id")" = manual ]; then
                 echo "$name has a fixed address and now no DNS server. Add one in your network settings."
             fi
         done

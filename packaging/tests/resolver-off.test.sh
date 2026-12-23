@@ -60,7 +60,7 @@ on() { [ -e "$DB/on" ] && echo on || echo off; }
 
 fresh used
 profile ours 127.0.0.60 yes '' yes auto
-profile fixed 127.0.0.60 yes '' yes manual
+profile fixed 127.0.0.60 yes 2620:fe::fe yes manual
 profile mixed '127.0.0.60, 9.9.9.9' yes 2620:fe::fe yes auto
 profile four '127.0.0.60,9.9.9.9' yes '' yes auto
 profile own 1.1.1.1 yes '' yes auto
@@ -79,8 +79,8 @@ is 'its IPv6 server stays the only one too' yes "$(now mixed ipv6.ignore-auto-dn
 is 'nor does one without an IPv6 server ask the network' '9.9.9.9 yes yes' "$(now four ipv4.dns) $(now four ipv4.ignore-auto-dns) $(now four ipv6.ignore-auto-dns)"
 is "somebody's own server stays" '1.1.1.1 yes yes' "$(now own ipv4.dns) $(now own ipv4.ignore-auto-dns) $(now own ipv6.ignore-auto-dns)"
 is 'a longer address is another one' 127.0.0.601 "$(now near ipv4.dns)"
-is 'a fixed address without a server is named' 1 "$(grep -c 'name-fixed has a fixed address' <<< "$OUT")"
-is 'only that one' 1 "$(grep -c 'has a fixed address' <<< "$OUT")"
+is 'a fixed address with an IPv6 server can do without ours' '|2620:fe::fe' "$(now fixed ipv4.dns)|$(now fixed ipv6.dns)"
+is 'without a word about a missing one' 0 "$(grep -c 'has a fixed address' <<< "$OUT" || true)"
 is 'no other call' '' "$(cat "$DB/unexpected" 2> /dev/null || true)"
 
 fresh refused
@@ -91,6 +91,16 @@ run
 is 'a profile that cannot change keeps the package' 1 "$code"
 is 'and the resolver' on "$(on)"
 is 'and is named' 1 "$(grep -c 'still use.* stuck' <<< "$OUT")"
+
+fresh fixed
+profile only 127.0.0.60 yes '' yes manual
+run
+is 'a fixed address without another server keeps the package' '1 on' "$code $(on)"
+is 'and its profile' '127.0.0.60 yes yes' "$(now only ipv4.dns) $(now only ipv4.ignore-auto-dns) $(now only ipv6.ignore-auto-dns)"
+is 'and is named' 1 "$(grep -c 'name-only has a fixed address' <<< "$OUT")"
+rm "$DB/on"
+run
+is 'with the resolver off it is freed and told to get a server' '0 | 1' "$code $(now only ipv4.dns)| $(grep -c 'Add one in your network settings' <<< "$OUT")"
 
 fresh busy
 profile ours 127.0.0.60 yes '' yes auto

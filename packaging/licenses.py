@@ -100,8 +100,9 @@ def texts(package):
     folder = Path(package['manifest_path']).parent
     found = sorted(p for p in folder.rglob('*') if p.is_file() and LICENSE_FILE.match(p.name))
     names = [p for p in found if p.parent == folder]
-    if not names and package['license_file']:
-        names = [folder / package['license_file']]
+    declared = package['license_file'] and folder / package['license_file']
+    if declared and declared not in names:
+        names.append(declared)
     if ' AND ' not in license and re.search(r'\bMIT\b', license):
         names = [p for p in names if 'mit' in p.name.lower()] or names
     # Code from elsewhere has its own text beside it. Fonts for tests don't ship.
