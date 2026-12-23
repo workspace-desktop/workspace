@@ -36,13 +36,11 @@ function topLevelAwait(text) {
             if (AWAIT.test(line)) return true;
             block = /^(?:\} *)?(?:(?:if|else|try|catch|finally|for|while|do|switch)\b.*)?\{$/.test(line);
             inner = null;
-        } else if (block && line) {
+        } else if (block && line.trim()) {
             const indent = line.search(/\S/);
             if (inner !== null && indent > inner) continue;
-            inner = null;
-            if (!/\basync\b|\bfunction\b/.test(line)) {
-                if (AWAIT.test(line)) return true;
-            } else if (/[{(]$/.test(line)) inner = indent;
+            inner = /\basync\b|\bfunction\b/.test(line) ? indent : null;
+            if (AWAIT.test(line)) return true;
         }
     }
     return false;
@@ -62,6 +60,9 @@ for (const [text, want] of [
     ['const f = async () => {\n    await b();\n};', false], ['b.connect(async () => { await c(); });', false],
     ['if (a) {\n    b(async () => {\n        await c();\n    });\n}', false],
     ['if (a) {\n    b(async () => { await c(); });\n}', false],
+    ['if (a) {\n    await each(async (x) => x);\n}', true],
+    ['if (a) {\n    b(async () =>\n        await c());\n}', false],
+    ['if (a) {\n    b(async () => {\n  \n        await c();\n    });\n}', false],
     ['if (a) {\n    b(async () => { await c(); });\n    await d();\n}', true],
     ['if (a) {\n    b(async () => {\n        await c();\n    });\n    await d();\n}', true],
 ]) {
