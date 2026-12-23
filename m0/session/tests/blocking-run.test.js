@@ -24,8 +24,24 @@ const source = (file) => {
 };
 const imports = (file) => [...source(file).matchAll(/(?:^|\n)(?:import|export)\s[^;]*?['"](\.[^'"]+)['"]|(?:^|\n)[^\s][^\n]*\bawait import\(['"](\.[^'"]+)['"]/g)]
     .map((m) => join(dirname(file), m[1] ?? m[2]));
-// A statement at the start of a line is at the top level in this repository.
-const awaits = (file) => source(file).split('\n').some((line) => /^[a-z(][^\n]*\bawait\b/.test(line) && !/runAsync|\basync\b|^(async )?function/.test(line));
+// An await belongs to the module when no `async` stands before it: on a line of its
+// own at the start of a line, or indented in a block (if, try, a loop) that starts there.
+// `await app.runAsync()` is what this test wants.
+const AWAIT = /^(?:(?!\basync\b).)*?\bawait\b(?!\s+\w+\.runAsync\()/;
+function topLevelAwait(text) {
+    let block = false;
+    for (const line of text.split('\n')) {
+        if (/^\S/.test(line)) {
+            if (AWAIT.test(line)) return true;
+            block = /^(?:\} *)?(?:(?:if|else|try|catch|finally|for|while|do|switch)\b.*)?\{$/.test(line);
+        } else if (block) {
+            if (/\basync\b|\bfunction\b/.test(line)) block = false; // its awaits are its own
+            else if (AWAIT.test(line)) return true;
+        }
+    }
+    return false;
+}
+const awaits = (file) => topLevelAwait(source(file));
 
 const programs = readdirSync(root, { recursive: true, withFileTypes: true })
     .filter((e) => e.isFile() && e.name.endsWith('.js') && !/\/(tests|node_modules)(\/|$)|--/.test(e.parentPath))
@@ -33,6 +49,17 @@ const programs = readdirSync(root, { recursive: true, withFileTypes: true })
     .filter((file) => /\b(app|loop)\.run\(/.test(source(file)));
 
 let failed = 0;
+for (const [text, want] of [
+    ['await start();', true], ["const x = await import('./x.js');", true], ['await each(async (x) => { await x; });', true],
+    ['if (a) {\n    await b();\n}', true], ['try {\n    x = await b();\n} catch (e) {}', true],
+    ['await app.runAsync([]);', false], ['async function f() {\n    await b();\n}', false],
+    ['const f = async () => {\n    await b();\n};', false], ['b.connect(async () => { await c(); });', false],
+    ['if (a) {\n    b(async () => {\n        await c();\n    });\n}', false],
+]) {
+    if (topLevelAwait(text) === want) continue;
+    failed++;
+    console.log(`FAIL - ${want ? 'missed' : 'wrongly found'}: ${text}`);
+}
 for (const program of programs) {
     const seen = new Set([program]);
     for (const file of seen) imports(file).forEach((f) => seen.add(f));

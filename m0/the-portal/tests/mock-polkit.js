@@ -46,6 +46,14 @@ PolkitAgent.Session.new = (identity, cookie) => {
         cancel() { finish(false); },
         response(value) {
             if (value === 'error-test-only') throw new Error(value);
+            if (value === 'talk-test-only') {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    for (let i = 0; i < 4; i++) emit('show-info', this, '秘'.repeat(600));
+                    emit('request', this, 'Second code:', false);
+                    return GLib.SOURCE_REMOVE;
+                });
+                return;
+            }
             const success = value === 'test-only-秘密';
             if (!success) emit('show-error', this, 'Wrong password');
             finish(success);

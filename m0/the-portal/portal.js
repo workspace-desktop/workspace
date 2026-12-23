@@ -210,17 +210,14 @@ const gnomeString = (id, key) => gnomeValue(id, key, (st, k) => st.get_string(k)
 const gnomeBool = (id, key) => gnomeValue(id, key, (st, k) => st.get_boolean(k));
 
 // The shell's appearance from config.json. A file that does not parse (an editor
-// mid-save) keeps the last one that did, so apps never flash to the defaults.
+// mid-save) or that is gone for a moment keeps the last one that did, so apps never
+// flash to the defaults.
 let shellLook = shellAppearance(null);
 let appStyles = appStyleSwitches(null);
 let configParsedOnce = false;
 function readShellLook() {
     const path = resolveConfigPath();
-    if (!path) {
-        shellLook = shellAppearance(null);
-        appStyles = appStyleSwitches(null);
-        return;
-    }
+    if (!path) return; // the values before, at first the defaults
     let cfg;
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
@@ -296,8 +293,9 @@ async function syncStyles() {
     };
     const key = JSON.stringify(want);
     if (key === appStylesLast) return; // config.json is saved for many other reasons
-    appStylesLast = key;
-    appStylesIo.syncAppStyles({ ...want, settings: iface?.settings ?? null });
+    // A style that could not be written is tried again at the next change of any setting.
+    const written = appStylesIo.syncAppStyles({ ...want, settings: iface?.settings ?? null });
+    appStylesLast = written ? key : '';
     // What sandboxed apps hear about the theme needs this module (computeServed).
     refreshServed(settingsObj);
 }
@@ -639,7 +637,7 @@ async function requestInput(record, title, prompt, echoOn) {
     try {
         const kind = echoOn ? 'AUTH_ECHO' : 'AUTH';
         const safeTitle = capUtf8(title, 256);
-        const safePrompt = capUtf8(prompt, 2200);
+        const safePrompt = capUtf8(prompt, PROMPT_BYTES);
         const reply = await controlRequest(
             `${kind} ${b64(safeTitle)} ${b64(safePrompt)}`,
             () => {
@@ -713,6 +711,16 @@ function authenticationContext(action, details, identity) {
     ].join('\n');
 }
 
+// What the dialog says. The question comes last, so what PAM said before it gets only
+// the room that is left.
+const PROMPT_BYTES = 2200;
+const bytesOf = (text) => new TextEncoder().encode(text).length;
+function promptBody(context, messages, request) {
+    const question = capUtf8(request, 512);
+    const room = PROMPT_BYTES - bytesOf(context) - bytesOf(question) - 4;
+    return [context, capUtf8(messages.join('\n\n'), room), question].filter(Boolean).join('\n\n');
+}
+
 function runAuthSession(identity, cookie, title, context) {
     return new Promise((resolve) => {
         const session = PolkitAgent.Session.new(identity, cookie);
@@ -750,7 +758,7 @@ function runAuthSession(identity, cookie, title, context) {
                 return;
             }
             record.promptPending = true;
-            const body = [context, ...record.messages, request].filter(Boolean).join('\n\n');
+            const body = promptBody(context, record.messages, request);
             record.messages.length = 0;
             requestInput(record, title, body, echoOn)
                 .then((response) => {

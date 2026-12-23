@@ -3,6 +3,7 @@ import base64
 import os
 from pathlib import Path
 import pwd
+import select
 import socket
 import subprocess
 import tempfile
@@ -168,6 +169,19 @@ class AgentTest(unittest.TestCase):
         self.control.sendall(b'OK SECRET:' + base64.b64encode('test-only-秘密'.encode()) + b'\n')
         self.assertEqual(self.finish_request(), ())
 
+    def test_long_messages_leave_room_for_the_question(self):
+        self.start_request()
+        self.control.sendall(b'OK SECRET:' + base64.b64encode(b'talk-test-only') + b'\n')
+        kind, _title, body = self.reader.readline().split()
+        self.assertEqual(kind, b'AUTH')
+        text = base64.b64decode(body).decode()
+        self.assertTrue(text.startswith('Action: org.example.edit\n'))
+        self.assertTrue(text.endswith('秘\n\nSecond code:'), text[-40:])
+        self.assertLessEqual(len(text.encode()), 2200)
+        self.control.sendall(b'OK cancel\n')
+        with self.assertRaisesRegex(GLib.Error, 'PolicyKit1.Error.Cancelled'):
+            self.finish_request()
+
     def test_wrong_password(self):
         self.start_request()
         self.control.sendall(b'OK SECRET:' + base64.b64encode(b'wrong-test-only') + b'\n')
@@ -235,7 +249,10 @@ class AgentTest(unittest.TestCase):
 
         def ask():
             def complete(conn, result):
-                answers.append(conn.call_finish(result).unpack())
+                try:
+                    answers.append(conn.call_finish(result).unpack())
+                except GLib.Error as error:
+                    answers.append(error.message)
                 self.loop.quit()
 
             self.conn.call(PORTAL, '/org/freedesktop/portal/desktop', 'org.freedesktop.impl.portal.Screenshot',
@@ -246,7 +263,8 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(self.reader.readline().startswith(b'CONFIRM '))
         ask()
         self.loop.run()
-        self.assertEqual(answers, [(2, {})])  # refused, and no second line for Core
+        self.assertEqual(answers, [(2, {})])  # refused
+        self.assertEqual(select.select([self.control], [], [], 0.3)[0], [], 'a second line for Core')
         self.control.sendall(b'OK cancel\n')
         self.loop.run()
         self.assertEqual(answers[1:], [(1, {})])
@@ -254,6 +272,7 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(self.reader.readline().startswith(b'CONFIRM '))
         self.control.sendall(b'OK cancel\n')
         self.loop.run()
+        self.assertEqual(answers[2:], [(1, {})])
 
     def test_user_cancel(self):
         self.start_request(program=None)

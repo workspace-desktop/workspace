@@ -30,4 +30,12 @@ timeout 20 gst-launch-1.0 -q filesrc location="$file" ! matroskademux name=in \
 # 48 kHz, one channel).
 [ "$(wc -c <"$TMP/picture")" -eq $((160 * 120 * 3 / 2 * 30)) ] || fail "not 30 pictures: $(wc -c <"$TMP/picture") bytes"
 [ "$(wc -c <"$TMP/sound")" -ge 48000 ] || fail "too little sound: $(wc -c <"$TMP/sound") bytes"
+
+# Without GStreamer's introspection data (here a file that is none) it leaves the frames
+# alone and exits with 2, and run-recorder.sh records them without sound.
+mkdir "$TMP/typelibs"
+echo none >"$TMP/typelibs/Gst-1.0.typelib"
+left="$(echo frames | { GI_TYPELIB_PATH="$TMP/typelibs" timeout 20 gjs -m "$HERE/../rec-pipeline.js" 1 x 2>"$TMP/log"; echo "$?"; cat; })"
+[ "$left" = "2
+frames" ] || fail "without the introspection data: $left"
 echo "rec-pipeline.js: all checks passed"

@@ -327,6 +327,7 @@ export const stylesInPlace = (paths = stylePaths()) => exists(paths.record);
  * Bring the files in line with the switches. `settings` is the
  * org.gnome.desktop.interface Gio.Settings, or null without that schema. Each
  * half stands alone: a failure in one is logged and does not stop the other.
+ * Returns false after a failure.
  */
 export function syncAppStyles({ gtk, qt, themeCss, dark, accent, settings = null, paths = stylePaths() }) {
     const palettes = {
@@ -335,6 +336,7 @@ export function syncAppStyles({ gtk, qt, themeCss, dark, accent, settings = null
     };
     const record = readRecord(paths);
     if (!Array.isArray(record.made)) record.made = [];
+    let ok = true;
     for (const [name, run] of [
         ['GTK', () => (gtk ? applyGtk(paths, record, palettes, dark, settings) : removeGtk(paths, record, settings))],
         ['Qt', () => (qt ? applyQt(paths, record, palettes[dark ? 'dark' : 'light'], settings) : removeQt(paths, record))],
@@ -342,9 +344,11 @@ export function syncAppStyles({ gtk, qt, themeCss, dark, accent, settings = null
         try {
             run();
         } catch (e) {
+            ok = false;
             logError(e, `the styles for ${name} apps could not be ${(name === 'GTK' ? gtk : qt) ? 'written' : 'removed'}`);
         }
     }
+    return ok;
 }
 
 /** The gtk-theme an app in a sandbox should hear about: the user's, never ours, whose files it cannot see. */

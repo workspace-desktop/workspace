@@ -10,9 +10,9 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/../run-recorder.sh"
 
-FAILS=0
-fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 TMP="$(mktemp -d)"
+# In a file: many checks run in a subshell.
+fail() { echo "FAIL: $*" >&2; echo x >>"$TMP/fails"; }
 trap 'rm -rf "$TMP"' EXIT
 
 BASH_BIN="$(command -v bash)"
@@ -285,8 +285,8 @@ mkdir -p "$TMP/shut/Videos/Screencasts"
 chmod 555 "$TMP/shut/Videos/Screencasts"
 [ -w "$TMP/shut/Videos/Screencasts" ] || ends "no file" HOME="$TMP/shut"
 
-if [ "$FAILS" -gt 0 ]; then
-    echo "$FAILS check(s) failed" >&2
+if [ -s "$TMP/fails" ]; then
+    echo "$(wc -l <"$TMP/fails") check(s) failed" >&2
     exit 1
 fi
 echo "run-recorder.sh: all checks passed"

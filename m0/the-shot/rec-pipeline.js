@@ -23,14 +23,23 @@
 // reason is printed as "sound-lost: <reason>" on stdout and the exit code stays 0.
 
 import GLib from 'gi://GLib';
-import Gst from 'gi://Gst?version=1.0';
 import System from 'system';
+import gi from 'gi';
 
 const SOUND_SOURCES = ['audio-desktop', 'audio-mic'];
 
 function fail(code, why) {
     printerr(`rec-pipeline: ${why}`);
     System.exit(code);
+}
+
+// GStreamer's introspection data is a package of its own on some systems. Without it
+// run-recorder.sh records without sound.
+let Gst;
+try {
+    Gst = gi.require('Gst', '1.0');
+} catch (e) {
+    fail(2, e.message);
 }
 
 const [startArg, desc] = ARGV;

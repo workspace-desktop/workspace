@@ -496,7 +496,11 @@ function cancelIdleExit() {
 function scheduleIdleExit() {
     ensureClipboardWatch();
     cancelIdleExit();
-    if (open || closing || reopenWanted || recording || !channel.ready || ownsClipboard()) return;
+    if (open || closing || reopenWanted || recording || ownsClipboard()) return;
+    if (!channel.ready) {
+        quitSoon(); // it can do nothing more (see there)
+        return;
+    }
     idleExitId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, IDLE_EXIT_MS, () => {
         idleExitId = 0;
         if (open || closing || reopenWanted || recording) return GLib.SOURCE_REMOVE;
@@ -1902,7 +1906,8 @@ function startRecording(o) {
             else quitSoon();
             return;
         }
-        showIndicator();
+        // Stopped before this answer came: the Core has the stop already.
+        if (recording) showIndicator();
     }, { landing: false });
 }
 

@@ -35,7 +35,8 @@ export function clean(value, max = 80) {
 const PART = '[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}';
 // The same characters and length as `voice.model` and `agent.localModel`.
 const NAME = new RegExp(`^(?:(hf\\.co|huggingface\\.co)/(${PART})/(${PART})|(?:([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})/)?(${PART}))(?::(${PART}))?$`);
-const ANY = new RegExp(`^${PART}(?:/${PART}){0,3}(?::${PART})?$`);
+// The host in front may have a port.
+const ANY = new RegExp(`^(?:${PART}:\\d{1,5}/)?${PART}(?:/${PART}){0,3}(?::${PART})?$`);
 
 const isCloudName = (name) => /[:-]cloud$/.test(name);
 

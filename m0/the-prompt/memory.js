@@ -88,7 +88,7 @@ export function show(win, input, send, close, ns) {
     let pointerAt = Infinity;
     let selected = null;
     let busy = false;
-    let pending = null;
+    let waiting = []; // presses on Stop while a request is on its way, in order
     let rows = [];
     let snapshot = null;
     const ready = () => GLib.get_monotonic_time() >= readyAt;
@@ -131,8 +131,8 @@ export function show(win, input, send, close, ns) {
             button.connect('clicked', () => {
                 if (!ready()) return;
                 const command = `${item.force ? 'FORCE' : 'STOP'} ${item.id}`;
-                if (busy === 'MEMORY') pending = command;
-                else request(command);
+                if (!busy) request(command);
+                else if (busy !== command && !waiting.includes(command)) waiting.push(command);
             });
             slot.append(button);
         }
@@ -168,10 +168,9 @@ export function show(win, input, send, close, ns) {
             pointerAt = GLib.get_monotonic_time() + 750000;
             // A press during this request still counts when the app offers the same thing.
             const verb = (r) => `${r.force ? 'FORCE' : 'STOP'} ${r.id}`;
-            if (pending && !data.rows.some((r) => r.stop && verb(r) === pending)) {
-                pending = null;
-                hint.set_label('The list has changed. Try again.');
-            }
+            const still = waiting.filter((w) => data.rows.some((r) => r.stop && verb(r) === w));
+            if (still.length < waiting.length) hint.set_label('The list has changed. Try again.');
+            waiting = still;
         }
         snapshot = data;
         rows.forEach((row, i) => row.value.set_label(size(data.rows[i].bytes)));
@@ -203,14 +202,8 @@ export function show(win, input, send, close, ns) {
                 logError(e, 'Memory warning');
                 return close();
             } finally { busy = false; }
-            if (command === 'MEMORY') {
-                later(1500, poll);
-                if (pending) {
-                    const next = pending;
-                    pending = null;
-                    request(next);
-                }
-            }
+            if (command === 'MEMORY') later(1500, poll);
+            if (waiting.length) request(waiting.shift());
         });
     }
     function poll() {
