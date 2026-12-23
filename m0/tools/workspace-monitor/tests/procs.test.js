@@ -11,6 +11,8 @@ const bar = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/the-bar
 check('the bar is JS, named by component dir', bar?.kind === 'js' && bar.name === 'the-bar' && bar.role === 'component');
 const grid = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/the-grid/grid.js', '--start-hidden'], 'gjs');
 check('a pre-warmed grid is flagged', grid?.name === 'the-grid' && grid.role === 'pre-warmed');
+const prewarmed = classify(['gjs', '-m', '/home/test-user/.local/lib/workspace/the-grid/grid.js', '--prewarm'], 'gjs');
+check('a grid the overview started with --prewarm is flagged', prewarmed?.role === 'pre-warmed');
 check('xwayland-satellite by truncated comm, in our unit', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { unit: 'workspace-xwayland.service' })?.kind === 'x11');
 check('xwayland-satellite as the Core\'s child (dev supervisor)', classify(['/usr/bin/xwayland-satellite', ':12'], 'xwayland-satell', { parentComm: 'the-core' })?.kind === 'x11');
 check('a host desktop\'s satellite is not ours', classify(['/usr/bin/xwayland-satellite', ':1'], 'xwayland-satell', { unit: 'app-foo.scope', parentComm: 'systemd' }) === null);

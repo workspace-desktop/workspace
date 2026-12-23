@@ -14,8 +14,24 @@ set -u
 # progress): starting a component then would pull the compositor up through
 # its Requires= from the wrong place.
 systemctl --user is-active --quiet workspace-compositor.service 2>/dev/null || exit 0
+
+# xdpw can exit cleanly when its Wayland connection closes. Restart=on-failure
+# misses that case, and the desktop portal keeps reporting zero sources.
+# Leave an absent or masked backend alone. Never restart a running share.
+portal=xdg-desktop-portal-wlr.service
+state="$(systemctl --user show -p LoadState -p ActiveState -p Result "$portal" 2>/dev/null)"
+if [[ $state == *LoadState=loaded* ]] &&
+   [[ $state == *ActiveState=inactive* || ( $state == *ActiveState=failed* && $state == *Result=start-limit-hit* ) ]] &&
+   systemctl --user is-active --quiet xdg-desktop-portal.service 2>/dev/null; then
+    if [[ $state == *Result=start-limit-hit* ]]; then
+        systemctl --user reset-failed "$portal" 2>/dev/null || true
+    fi
+    systemctl --user start --no-block "$portal" || true
+fi
+
 for u in workspace-bar.service workspace-wallpaper.service \
-         workspace-notifications.service workspace-xwayland.service; do
+         workspace-notifications.service workspace-widgets.service \
+         workspace-xwayland.service; do
     result="$(systemctl --user show -p Result --value "$u" 2>/dev/null)"
     [ "$result" = start-limit-hit ] || continue
     # A command that could not be run at all (127: not found, 126: not
@@ -31,3 +47,9 @@ for u in workspace-bar.service workspace-wallpaper.service \
     systemctl --user reset-failed "$u" 2>/dev/null || true
     systemctl --user start "$u" 2>/dev/null || true
 done
+# The unit that waits for the first widget gives up together with the widgets.
+if [ "$(systemctl --user show -p ActiveState --value workspace-widgets.path 2>/dev/null)" = failed ]; then
+    echo "[recover] workspace-widgets.path gave up; it watches again"
+    systemctl --user reset-failed workspace-widgets.path 2>/dev/null || true
+    systemctl --user start workspace-widgets.path 2>/dev/null || true
+fi

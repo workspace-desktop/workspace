@@ -9,6 +9,12 @@
 # to THESHELL_HOME). Re-run after moving the repo.
 set -euo pipefail
 
+if [ $# -gt 0 ]; then
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    echo "It takes no options." >&2
+    exit 2
+fi
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
 M0="$(cd "$HERE/.." && pwd)"
 
@@ -43,13 +49,18 @@ EXEC_Q=$(printf '%s' "$M0/the-settings/run-settings.sh" | sed 's/\\/\\\\/g; s/"/
 # Verified with GLib's loader: spaces, & | ( ) [ ] $ ' and \ in the prefix launch the
 # exact script; a prefix containing " or % is rejected by GLib itself (its binary-token
 # scan cannot read \" or %%) — a GLib limit, not this writer's.
-# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the checkout path would be sed syntax (review).
+# awk + ENVIRON, not a sed replacement: `&`, `|` and `\` in the checkout path would be sed syntax.
 EXEC_LINE="Exec=\"$EXEC_Q\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$M0/the-settings/org.theshell.Settings.desktop" > "$APPS_DIR/org.theshell.Settings.desktop"
 # The monitor too, straight from the checkout (mirrors the systemd installer).
 EXEC_M=$(printf '%s' "$M0/tools/workspace-monitor/run-monitor.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 EXEC_LINE="Exec=\"$EXEC_M\"" awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } { print }' \
     "$M0/tools/workspace-monitor/org.theshell.Monitor.desktop" > "$APPS_DIR/org.theshell.Monitor.desktop"
+# The tour as well, with the icon that lives beside it.
+EXEC_T=$(printf '%s' "$M0/the-tour/run-tour.sh" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+EXEC_LINE="Exec=\"$EXEC_T\"" ICON_LINE="Icon=$M0/the-tour/org.theshell.Tour.svg" \
+    awk '/^Exec=/ { print ENVIRON["EXEC_LINE"]; next } /^Icon=/ { print ENVIRON["ICON_LINE"]; next } { print }' \
+    "$M0/the-tour/org.theshell.Tour.desktop" > "$APPS_DIR/org.theshell.Tour.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 echo "Installed: /usr/local/bin/theshell-session (THESHELL_HOME=$M0)"

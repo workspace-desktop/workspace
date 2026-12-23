@@ -26,11 +26,18 @@ import { LogsView } from './lib/logs.js';
 import { StateView } from './lib/state.js';
 
 const SELF_DIR = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
+// The user's theme.css, when installed alongside the shell (the-theme lives two
+// directories up in both the payload and the source tree). Loaded before the
+// window, because an import started under a running app could finish late or
+// never, and the window then kept the built-in look.
+// A real file URI: `#` or `?` in a checkout path would otherwise be read as
+// fragment/query and the theme silently not load.
 const THEME_JS = GLib.build_filenamev([SELF_DIR, '..', '..', 'the-theme', 'theme.js']);
+const theme = await import(GLib.filename_to_uri(THEME_JS, null)).catch(() => null);
 
 const KIND_LABEL = { rust: 'Rust', js: 'JS', x11: 'X11', other: 'Helper' };
 // Every kind the totals carry: the graphs must agree with the tiles and the table,
-// helpers included (review).
+// helpers included.
 const KINDS = ['rust', 'js', 'x11', 'other'];
 const COMPACT = 340; // the floating square's side, logical px
 
@@ -39,7 +46,7 @@ const ProcRow = GObject.registerClass({ Signals: { changed: {} } },
     class ProcRow extends GObject.Object {
         _init(p) { super._init(); Object.assign(this, p); }
         /** New sample for a live pid: the bound cells listen for `changed` and
-         *  re-render — mutating fields alone never reaches a ColumnView (review). */
+         *  re-render — mutating fields alone never reaches a ColumnView. */
         update(p) { Object.assign(this, p); this.emit('changed'); }
     });
 
@@ -108,7 +115,7 @@ class ProcessesPage {
         };
         const text = (fn) => ({ bind: (w, p) => w.set_label(fn(p)) });
         // A comparator's result is coerced to an integer Gtk.Ordering: a fractional
-        // difference (0.1% vs 0.9%) would become 0 — return the sign only (review).
+        // difference (0.1% vs 0.9%) would become 0 — return the sign only.
         const num = (get) => (a, b) => Math.sign(get(b) - get(a)) || 0;
         col('Component', 170, text((p) => p.name), (a, b) => a.name.localeCompare(b.name));
         col('Kind', 70, { setup: () => new Gtk.Box({}), bind: (w, p) => { for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c); w.append(badge(p.kind)); } }, (a, b) => a.kind.localeCompare(b.kind));
@@ -121,7 +128,7 @@ class ProcessesPage {
         col('Role', 110, text((p) => p.role));
         col('Unit', 220, text((p) => p.unit)).set_expand(true); // the last column takes the rest: no bare strip beside the rows
         // Default sort: CPU descending — click any header to change. Selected
-        // explicitly: an unset column sorter keeps insertion order (review).
+        // explicitly: an unset column sorter keeps insertion order.
         this.sorted = new Gtk.SortListModel({ model: this.store, sorter: view.get_sorter() });
         selection.set_model(this.sorted);
         view.sort_by_column(cpuCol, Gtk.SortType.ASCENDING); // the comparator is descending by value
@@ -195,7 +202,7 @@ class ProcessesPage {
         const item = this.selection.get_selected_item();
         if (!item) {
             // The selected process exited (autoselect is off): its pid, title and
-            // last graphs must not stay up as if it were alive (review).
+            // last graphs must not stay up as if it were alive.
             this.selTitle.set_label('Select a row for its own graphs');
             this.selCpu.setSeries([]);
             this.selMem.setSeries([]);
@@ -263,11 +270,7 @@ app.connect('activate', () => {
         provider.load_from_path(GLib.build_filenamev([SELF_DIR, 'style.css']));
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     } catch (e) { logError(e, 'workspace-monitor: style.css failed to load'); }
-    // The user's theme.css, when installed alongside the shell (the-theme lives two
-    // directories up in both the payload and the source tree).
-    // A real file URI: `#` or `?` in a checkout path would otherwise be read as
-    // fragment/query and the theme silently not load (review).
-    import(GLib.filename_to_uri(THEME_JS, null)).then((m) => m.installUserTheme({ Gtk, Gdk, Gio, GLib })).catch(() => {});
+    win._themeWatches = theme?.installUserTheme({ Gtk, Gdk, Gio, GLib });
 
     const sampler = new Sampler({ history: 120 });
     const procs = new ProcessesPage(sampler);
@@ -339,6 +342,7 @@ app.connect('activate', () => {
     // Sampling
     const tick = () => {
         const sample = sampler.tick();
+        logs.recolour();
         procs.update(sample);
         compact.update(sample, procs.hist);
         return GLib.SOURCE_CONTINUE;
@@ -377,4 +381,5 @@ app.connect('activate', () => {
     }
 });
 
-app.run([system.programInvocationName]); // our flags come from the ARGV global; GApplication must not parse them
+// Not run(): after a top-level await it would block every later promise.
+await app.runAsync([system.programInvocationName]); // our flags come from the ARGV global; GApplication must not parse them

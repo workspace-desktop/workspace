@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the Workspace Trash for expired items
+PartOf=workspace-session.target
+
+[Timer]
+OnActiveSec=10min
+OnUnitActiveSec=1d
+AccuracySec=5min

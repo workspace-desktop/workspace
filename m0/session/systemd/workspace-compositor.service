@@ -16,7 +16,12 @@ PartOf=workspace-session.target
 # component) restarts them WITH it when the session script relaunches it. The
 # recovery timer re-tries any component that hit its start limit (see
 # lib/recover-components.sh).
-Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service workspace-xwayland.service workspace-recover.timer
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service workspace-widgets.path workspace-xwayland.service workspace-recover.timer
+# The desktop portal can outlive the Wayland connection. It then reports zero
+# capture sources until the wlr backend owns its bus name again. OBS checks
+# that property before it makes a request that could activate the backend.
+# The backend is optional and starts after graphical-session.target.
+Wants=xdg-desktop-portal-wlr.service
 
 [Service]
 # session.slice, NOT the user manager's default app.slice: logout stops app.slice

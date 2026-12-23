@@ -427,6 +427,9 @@ jobs:
           $AS_RUNNER node m0/the-bar/tests/winlist.test.js
           $AS_RUNNER node m0/the-theme/tests/night-light.test.js
           $AS_RUNNER node m0/the-theme/tests/corners.test.js
+          $AS_RUNNER node m0/the-setup/tests/answers.test.js
+          $AS_RUNNER node --test m0/the-tour/tests/tour.test.js
+          $AS_RUNNER node m0/the-theme/tests/accent-sources.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -547,6 +550,8 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
           $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/widgets.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/security-pages.test.gjs"
+          $AS_RUNNER dbus-run-session -- bash m0/the-setup/tests/undo.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m m0/the-tour/tests/world.test.gjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -627,6 +632,10 @@ jobs:
           $AS_RUNNER bash m0/the-launcher/tests/run-launcher.test.sh
           $AS_RUNNER bash m0/the-grid/tests/run-grid.test.sh
           $AS_RUNNER bash m0/the-shot/tests/run-recorder.test.sh
+          $AS_RUNNER bash m0/session/tests/session-wrapper.test.sh
+          $AS_RUNNER bash m0/session/tests/recover-components.test.sh
+          $AS_RUNNER bash m0/session/tests/dev-supervisor-relaunch.test.sh
+          $AS_RUNNER bash m0/session/tests/x11-bridge.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

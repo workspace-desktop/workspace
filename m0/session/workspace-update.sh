@@ -14,7 +14,7 @@
 #   3. the root-owned files, but ONLY when they actually changed — otherwise no
 #      sudo prompt at all; if a prompt is impossible (no terminal) it leaves a
 #      script under ~/.local/share/workspace to run later
-#   4. restarts the GJS services whose payload changed (bar, wallpaper,
+#   4. restarts the GJS services whose payload changed (bar, wallpaper, widgets,
 #      notifications) if a Workspace session is running
 #   5. tells you whether the compositor binary changed, which needs a log-out
 #      (it never ends the session for you)
@@ -57,6 +57,17 @@ resolve_tree() {
 HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "$TREE" ] && [ -s "$SOURCE_RECORD" ]; then
     TREE="$(cat "$SOURCE_RECORD")"
+    # A folder under /tmp can be gone by now, and another user can have made a new one there,
+    # or a link to any folder. So the folder behind it has to be ours, and only that one is used.
+    if ! real="$(cd -- "$TREE" 2>/dev/null && pwd -P)"; then
+        echo "workspace-update: '$TREE' is not there any more. Pass your checkout: workspace-update /path/to/Workspace" >&2
+        exit 1
+    fi
+    if [ "$(stat -c %u -- "$real" 2>/dev/null)" != "$(id -u)" ]; then
+        echo "workspace-update: '$TREE' belongs to another user now. Pass your own checkout: workspace-update /path/to/Workspace" >&2
+        exit 1
+    fi
+    TREE="$real"
 fi
 if [ -z "$TREE" ]; then
     TREE="$HERE/.."
@@ -132,7 +143,7 @@ if [ "$BUILD" = 1 ]; then
     t0=$(date +%s)
     # nice: a full-core build on the machine running the shell starves the shell's
     # own callbacks, and its watchdogs used to blame extensions for that.
-    for crate in the-core the-resolver the-voice; do
+    for crate in the-core the-resolver the-scratch the-storage the-usage the-voice; do
         if [ "$crate" = the-voice ] && [ ! -f "$M0/$crate/Cargo.toml" ]; then continue; fi
         ( cd "$M0/$crate" && nice -n 19 cargo build --release --locked )
     done
@@ -155,7 +166,7 @@ deps_of() {
         | sed -E "s|.*\.\./([A-Za-z0-9_-]+)/|\1|" | sort -u || true
 }
 changed=()
-for c in the-bar the-wallpaper the-notifications; do
+for c in the-bar the-wallpaper the-widgets the-notifications; do
     hit=""
     tree_differs "$c" && hit="$c"
     if [ -z "$hit" ]; then
@@ -200,7 +211,7 @@ fi
 # ---- 5. summary -------------------------------------------------------------
 say "Done"
 if [ "${#changed[@]}" = 0 ]; then
-    echo "    bar, wallpaper, notifications: unchanged"
+    echo "    bar, wallpaper, widgets, notifications: unchanged"
 fi
 if [ "${#restarted[@]}" -gt 0 ]; then
     echo "    restarted: ${restarted[*]}"

@@ -450,10 +450,11 @@ timeout 5 busctl --system --quiet call org.gnome.DisplayManager \
 # Backgrounded and display-gated on purpose. The session must come up whether or not the
 # wizard runs, and the wizard needs a compositor to draw on, so it waits for the display
 # socket rather than racing it. It writes its own marker when finished OR skipped, so
-# this reappears only if that marker is deleted.
-_marker="${XDG_STATE_HOME:-$HOME/.local/state}/workspace/first-run-done"
+# this reappears only if that marker is deleted. If a session ended while the wizard
+# showed a preview, it also starts to put the settings from before back.
+_state="${XDG_STATE_HOME:-$HOME/.local/state}/workspace"
 _setup="$_lib/the-setup/run-setup.sh"
-if [ ! -e "$_marker" ] && [ -x "$_setup" ]; then
+if { [ ! -e "$_state/first-run-done" ] || [ -e "$_state/setup-undo.json" ]; } && [ -x "$_setup" ]; then
     (
         _sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}"
         for _ in $(seq 1 60); do
@@ -466,7 +467,7 @@ if [ ! -e "$_marker" ] && [ -x "$_setup" ]; then
         [ -S "$_sock" ] && "$_setup" || true
     ) &
 fi
-unset _marker _setup
+unset _state _setup
 
 # Compositor supervision loop. `start --wait` returns each time the compositor
 # stops; we then decide:

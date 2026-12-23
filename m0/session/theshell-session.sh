@@ -25,6 +25,9 @@ export GDK_BACKEND=wayland
 # "wayland" — with xcb second it lands on the X11 bridge instead (app-compat
 # sweep: baka-mplayer SIGABRT -> works).
 export QT_QPA_PLATFORM="wayland;xcb"
+# Qt's generic theme ignores the settings portal and stays light; this one reads
+# dark or light from it. A theme the user set (qt6ct, Kvantum) wins.
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-xdgdesktopportal}"
 
 # Keyboard layout: the-core reads XKB_DEFAULT_* (falling back to hardcoded "us").
 # Seed them from the system configuration so the session types what the user expects
@@ -43,6 +46,21 @@ if { [ -z "${XKB_DEFAULT_LAYOUT:-}" ] || [ -z "${XKB_DEFAULT_VARIANT:-}" ]; } \
     fi
     unset _localectl_status _xkb_layout _xkb_variant
 fi
+
+# Snap apps: their .desktop files and icons live under /var/lib/snapd/desktop. A
+# login shell gets that folder into XDG_DATA_DIRS from /etc/profile.d; a display
+# manager that starts this script without one does not. Added at the end, only
+# when snapd is installed.
+_snap_desktop="${THESHELL_SNAP_DESKTOP_DIR:-/var/lib/snapd/desktop}"
+if [ -d "$_snap_desktop" ]; then
+    _dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    case ":$_dirs:" in
+        *":$_snap_desktop:"* | *":$_snap_desktop/:"*) ;;
+        *) export XDG_DATA_DIRS="$_dirs:$_snap_desktop" ;;
+    esac
+    unset _dirs
+fi
+unset _snap_desktop
 
 # Pick the backend from the environment: a display-manager login has no host compositor
 # to nest in (TTY); a terminal inside an existing desktop does (winit).

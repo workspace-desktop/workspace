@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# recover-components.sh against a fake systemctl: only the unit sitting in
-# start-limit-hit is reset and started; a failed-for-another-reason unit, a
-# healthy one, and a start-limited unit whose command cannot run (exit 127 —
-# the optional Xwayland bridge on a machine without it) are left alone.
+# A fake systemctl reports the state of the shell components and the
+# screencast backend. Check which units the recovery timer starts.
 #
 #   bash m0/session/tests/recover-components.test.sh
 set -eu
@@ -12,17 +10,26 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 cat > "$T/bin/systemctl" <<'FAKE'
 #!/usr/bin/env bash
-# `show -p Result --value <unit>` answers from RESULTS; everything else is recorded.
 echo "$*" >> "$CALLS"
 if [ "$1" = --user ] && [ "$2" = is-active ]; then
-    exit 0 # the compositor is up
+    case "$4" in
+        workspace-compositor.service) exit "${CORE_RC:-0}" ;;
+        xdg-desktop-portal.service) exit "${FRONT_RC:-0}" ;;
+    esac
 fi
 if [ "$1" = --user ] && [ "$2" = show ]; then
     unit="${@: -1}"
+    if [ "$unit" = xdg-desktop-portal-wlr.service ]; then
+        echo "LoadState=${LOAD:-loaded}"
+        echo "ActiveState=${BACKEND:-active}"
+        echo "Result=${RESULT:-success}"
+        exit 0
+    fi
     case "$4:$unit" in
         Result:workspace-bar.service) echo start-limit-hit ;;
         Result:workspace-wallpaper.service) echo exit-code ;;
         Result:workspace-xwayland.service) echo start-limit-hit ;;
+        ActiveState:workspace-widgets.path) echo "${WIDGETS:-active}" ;;
         Result:*) echo success ;;
         ExecMainStatus:workspace-xwayland.service) echo 127 ;;
         ExecMainStatus:*) echo 1 ;;
@@ -46,5 +53,26 @@ nocheck "reset-failed only for the limited one" "reset-failed workspace-wallpape
 nocheck "a command that cannot run is not retried" "start workspace-xwayland.service" "$CALLS"
 nocheck "nor reset"                           "reset-failed workspace-xwayland" "$CALLS"
 nocheck "a healthy unit is not reset either"  "reset-failed workspace-notifications" "$CALLS"
+portal=xdg-desktop-portal-wlr.service
+nocheck "a running share is left alone" "start.*$portal" "$CALLS"
+recover() {
+    : > "$CALLS"
+    env PATH="$T/bin:$PATH" "$@" bash "$HERE/../lib/recover-components.sh" > "$T/out"
+}
+nocheck "a watching widgets unit is left alone" "workspace-widgets.path\$" <(grep -v show "$CALLS")
+recover WIDGETS=failed
+check "a widgets unit that gave up watches again" "--user start workspace-widgets.path" "$CALLS"
+recover BACKEND=inactive
+check "the backend starts again after a clean exit" "start --no-block $portal" "$CALLS"
+nocheck "a clean exit keeps its restart budget" "reset-failed $portal" "$CALLS"
+recover BACKEND=failed RESULT=start-limit-hit
+check "a start-limited backend gets another try" "reset-failed $portal" "$CALLS"
+check "the backend starts after the reset" "start --no-block $portal" "$CALLS"
+recover BACKEND=failed RESULT=exit-code
+nocheck "an unrelated backend failure keeps its restart policy" "start.*$portal" "$CALLS"
+for condition in LOAD=not-found LOAD=masked BACKEND=activating BACKEND=deactivating FRONT_RC=3 CORE_RC=3; do
+    recover BACKEND=inactive "$condition"
+    nocheck "skip backend recovery with $condition" "start.*$portal" "$CALLS"
+done
 [ "$fail" = 0 ] && echo "recover-components.test.sh: all passed"
 exit $fail

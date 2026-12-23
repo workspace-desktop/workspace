@@ -64,7 +64,7 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -136,12 +136,12 @@ jobs:
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config zstd \
             libwayland-dev libxkbcommon-dev libpixman-1-dev \
-            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libpipewire-0.3-dev libclang-dev
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+            libdrm-dev libgbm-dev libinput-dev libseat-dev libudev-dev libpipewire-0.3-dev libsqlite3-dev libclang-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master, 2026-09
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-09
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Drop root for repository code
@@ -168,7 +168,10 @@ jobs:
       - name: Build release binaries
         run: |
           $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-storage/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-usage/Cargo.toml
           $AS_RUNNER cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-scratch/Cargo.toml
           if [ -f m0/the-voice/Cargo.toml ]; then
             $AS_RUNNER cargo build --release --locked --manifest-path m0/the-voice/Cargo.toml
           fi
@@ -205,7 +208,7 @@ jobs:
             echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1), $(uname -m). The binaries need that glibc or newer."
             echo 'See `m0/RUNNING-AS-A-SESSION.md` for runtime dependencies. CI does not replace desktop testing.'
           } > dist/notes.md
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ needs.source.outputs.sha }}
           path: dist/*
@@ -244,7 +247,7 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates gh
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ needs.source.outputs.sha }}
           path: dist

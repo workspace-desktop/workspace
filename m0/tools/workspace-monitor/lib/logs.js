@@ -18,7 +18,7 @@ const MAX_LINE = 4096; // one shown line never holds more than this — the boun
 /**
  * The systemd session appends to $XDG_STATE_HOME/workspace/session.log; a
  * checkout-based session to …/theshell/session.log. Tail whichever of the TWO
- * was written to last — never an unrelated app's session.log (review) — and the
+ * was written to last — never an unrelated app's session.log — and the
  * systemd one when neither exists yet.
  */
 export function logPath() {
@@ -44,6 +44,10 @@ export function classifyLine(line) {
     if (/=== workspace session start/.test(line)) return 'session';
     return 'other';
 }
+
+// Line colours for light text on a dark background, and the other way round.
+export const ON_DARK = { error: '#ff6b6b', warn: '#f5c451', core: '#9fc7ff', js: '#9fe3a8' };
+export const ON_LIGHT = { error: '#b3261e', warn: '#8a5a00', core: '#1a5fb4', js: '#26733a' };
 
 export const LogsView = GObject.registerClass(
     class LogsView extends Gtk.Box {
@@ -86,15 +90,9 @@ export const LogsView = GObject.registerClass(
             // binding: construct the tags and add them to the table ourselves.
             this.tags = {};
             const table = this.buffer.get_tag_table();
-            for (const [name, props] of [
-                ['error', { foreground: '#ff6b6b' }],
-                ['warn', { foreground: '#f5c451' }],
-                ['core', { foreground: '#9fc7ff' }],
-                ['js', { foreground: '#9fe3a8' }],
-                ['session', { foreground: '#ffffff', weight: 700 }],
-                ['other', { foreground: '#c9c7d0' }],
-            ]) {
-                const tag = new Gtk.TextTag({ name, ...props });
+            // The other two have the theme's own text colour.
+            for (const name of [...Object.keys(ON_DARK), 'session', 'other']) {
+                const tag = new Gtk.TextTag({ name, ...(name === 'session' ? { weight: 700 } : {}) });
                 table.add(tag);
                 this.tags[name] = tag;
             }
@@ -111,7 +109,7 @@ export const LogsView = GObject.registerClass(
             try {
                 this.monitor = this.file.monitor_file(Gio.FileMonitorFlags.NONE, null);
                 this.monitor.connect('changed', (_m, _f, _o, ev) => {
-                    // An exception here would wedge the tailer for good (review): log it, go on.
+                    // An exception here would wedge the tailer for good: log it, go on.
                     // The monitor watches the NAME, so a file removed or renamed under us
                     // resets the view and its recreation arrives as CREATED.
                     try {
@@ -133,7 +131,7 @@ export const LogsView = GObject.registerClass(
         }
 
         /** The file shrank (truncated or replaced): forget everything shown, not just
-         *  the line array — a stale buffer under fresh lines is worse than empty (review). */
+         *  the line array — a stale buffer under fresh lines is worse than empty. */
         resetView() {
             this.offset = 0;
             this.lines = [];
@@ -145,7 +143,7 @@ export const LogsView = GObject.registerClass(
 
         /** Compile the filter ONCE per edit, not per line per append: `re:` becomes one
          *  RegExp; an invalid one matches nothing and says so, instead of flashing
-         *  every line (review). */
+         *  every line. */
         setFilter(text) {
             this.filter = text;
             this.filterRe = null;
@@ -165,8 +163,8 @@ export const LogsView = GObject.registerClass(
             if (size < this.offset) { this.resetView(); skipPartialFirst = false; } // truncated/rotated
             if (size === this.offset) return;
             // A flood (or a long pause) can leave hundreds of MB unread: never decode
-            // more than the tail window at once — skip to it and drop the partial line
-            // (review). What was skipped is noted in the status line.
+            // more than the tail window at once — skip to it and drop the partial line.
+            // What was skipped is noted in the status line.
             if (size - this.offset > TAIL_BYTES) {
                 this.skipped = (this.skipped ?? 0) + (size - this.offset - TAIL_BYTES);
                 this.offset = size - TAIL_BYTES;
@@ -191,7 +189,7 @@ export const LogsView = GObject.registerClass(
             if (skipPartialFirst) parts.shift();
             // A flood WITHOUT newlines must not grow the fragment forever: past the cap
             // it becomes a line of its own — and like every line it is then cut to
-            // MAX_LINE, so 6000 entries can never hold gigabytes (review).
+            // MAX_LINE, so 6000 entries can never hold gigabytes.
             if (this.pending.length > MAX_PENDING) { parts.push(this.pending); this.pending = ''; }
             const added = [];
             for (const raw of parts) {
@@ -202,14 +200,23 @@ export const LogsView = GObject.registerClass(
             }
             if (!added.length) return;
             // Only the last MAX_LINES can ever be shown; and no spread — a 512 KB chunk of
-            // tiny lines is more arguments than a call may take (review).
+            // tiny lines is more arguments than a call may take.
             if (added.length > MAX_LINES) added.splice(0, added.length - MAX_LINES);
             for (const l of added) this.lines.push(l);
             // Records aging out of the tail take their rendered lines with them, even
-            // when nothing in this batch is shown (review): count the evicted matches.
+            // when nothing in this batch is shown: count the evicted matches.
             let dropShown = 0;
             if (this.lines.length > MAX_LINES) for (const l of this.lines.splice(0, this.lines.length - MAX_LINES)) if (this.matches(l)) dropShown++;
             this.appendToBuffer(added, dropShown);
+        }
+
+        /** The theme can change while the window is open. GTK tells nobody, so this looks. */
+        recolour() {
+            const c = this.view.get_color();
+            const light = 0.299 * c.red + 0.587 * c.green + 0.114 * c.blue > 0.5;
+            if (light === this.lightText) return;
+            this.lightText = light;
+            for (const [name, hex] of Object.entries(light ? ON_DARK : ON_LIGHT)) this.tags[name].foreground = hex;
         }
 
         matches(l) {
@@ -221,6 +228,7 @@ export const LogsView = GObject.registerClass(
         }
 
         appendToBuffer(added, dropShown = 0) {
+            this.recolour();
             if (dropShown > 0) {
                 const [, it] = this.buffer.get_iter_at_line(Math.min(dropShown, Math.max(0, this.buffer.get_line_count() - 1)));
                 this.buffer.delete(this.buffer.get_start_iter(), it);
@@ -261,7 +269,7 @@ export const LogsView = GObject.registerClass(
             });
         }
 
-        /** The window is closing: no source may outlive the widgets it touches (review). */
+        /** The window is closing: no source may outlive the widgets it touches. */
         teardown() {
             this.torn = true;
             if (this.scrollIdle) { GLib.source_remove(this.scrollIdle); this.scrollIdle = 0; }

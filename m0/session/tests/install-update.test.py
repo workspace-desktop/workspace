@@ -70,7 +70,9 @@ if name == 'cargo':
     target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release'
     target.mkdir(parents=True, exist_ok=True)
     binaries = ([crate, crate + '-ctl'] if crate == 'the-resolver'
-                else [crate] if crate == 'the-voice'
+                else ['workspace-scratch'] if crate == 'the-scratch'
+                else ['workspace-storage'] if crate == 'the-storage'
+                else ['workspace-usage'] if crate == 'the-usage'
                 else [crate, 'workspace-xsettings', 'workspace-agent', 'the-lock'])
     for binary in binaries:
         p = target / binary; p.write_text('#!/bin/sh\n# freshly built ' + binary + '\n'); p.chmod(0o755)
@@ -129,8 +131,9 @@ class InstallUpdateTests(unittest.TestCase):
         (self.root / 'calls').write_text('')
 
     def test_an_unknown_option_changes_nothing(self):
-        result = self.run_script('install-systemd-session.sh', '--nobuild', ok=False)
-        self.assertEqual(result.returncode, 2, result.stderr)
+        for name, option in [('install-systemd-session.sh', '--nobuild'), ('install-session.sh', '--help')]:
+            result = self.run_script(name, option, ok=False)
+            self.assertEqual(result.returncode, 2, result.stderr)
         result = self.run_script('install-systemd-session.sh', '--help')
         self.assertIn('--no-build', result.stdout)
         self.assertEqual(self.calls(), '')
@@ -139,6 +142,11 @@ class InstallUpdateTests(unittest.TestCase):
     def test_installer_builds_both_and_unchanged_install_needs_no_sudo(self):
         self.run_script('install-systemd-session.sh')
         self.assertIn('the-core cargo build --release --locked', self.calls())
+        self.assertIn('the-scratch cargo build --release --locked', self.calls())
+        self.assertTrue(os.access(self.home / '.local/lib/workspace/workspace-scratch', os.X_OK))
+        self.assertFalse((self.home / '.config/systemd/user/workspace-scratch.timer').exists())
+        self.assertIn('the-storage cargo build --release --locked', self.calls())
+        self.assertTrue(os.access(self.home / '.local/lib/workspace/workspace-storage', os.X_OK))
         locker = self.home / '.local/lib/workspace/the-lock'
         self.assertEqual(locker.stat().st_mode & 0o777, 0o755)
         self.assertIn('freshly built the-lock', locker.read_text())
@@ -148,6 +156,24 @@ class InstallUpdateTests(unittest.TestCase):
         self.run_script('install-systemd-session.sh', '--no-build')
         self.assertNotIn('sudo ', self.calls())
         self.assertNotIn('cargo ', self.calls())
+
+    def test_storage_retirement_and_rollback_without_an_old_helper(self):
+        self.run_script('install-systemd-session.sh')
+        prefix = self.home / '.local/lib/workspace'
+        storage = prefix / 'workspace-storage'
+        binary = self.tree / 'm0/the-storage/target/release/workspace-storage'
+        binary.rename(binary.with_suffix('.absent'))
+        result = self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertEqual(result.stdout.count('Retired workspace-storage'), 1)
+        self.assertFalse(storage.exists())
+        shim = self.bin / 'mv'
+        shim.write_text(COMMAND)
+        shim.chmod(0o755)
+        self.env['FAIL_MV'] = '.the-shot.new.'
+        result = self.run_script('install-systemd-session.sh', ok=False)
+        self.assertIn('the previous installation is back in place', result.stderr)
+        self.assertNotIn('has no workspace-storage', result.stderr)
+        self.assertFalse(storage.exists())
 
     def test_voice_helper_is_optional_and_updates_with_core(self):
         manifest = self.tree / 'm0/the-voice/Cargo.toml'
@@ -208,9 +234,78 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('sudo systemctl daemon-reload', pending.read_text())
         self.assertEqual(self.calls().count('sudo '), 1)  # noninteractive credential probe only
         self.env.pop('DENY_SUDO')
+        # The files wait in a private folder. By now the tree can be gone, or be someone else's.
+        [files] = pending.parent.glob('pending-root-files*')
+        self.assertEqual(files.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn(str(self.tree), pending.read_text())
+        self.tree.rename(self.root / 'moved')
         result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'system/usr/lib/workspace/the-resolver').exists())
+        # Nothing is left once an installer could do it by itself.
+        (self.root / 'moved').rename(self.tree)
+        self.run_script('install-systemd-session.sh', '--no-build')
+        self.assertFalse(pending.exists() or files.exists())
+
+    def test_deferred_root_step_keeps_working_until_the_next_one_is_there(self):
+        self.env['DENY_SUDO'] = '1'
+        self.run_script('install-systemd-session.sh')
+        data = self.home / '.local/share/workspace'
+        pending = data / 'pending-root-step.sh'
+        before, [files] = pending.read_text(), data.glob('pending-root-files*')
+        # The second install stops when it would put its own script there.
+        fake = self.bin / 'mv'
+        fake.write_text(f'#!/bin/sh\ncase "$*" in *pending-root*) exit 1 ;; esac\nexec {shutil.which("mv")} "$@"\n')
+        fake.chmod(0o755)
+        self.run_script('install-systemd-session.sh', '--no-build', ok=False)
+        self.assertEqual(pending.read_text(), before)
+        self.assertEqual(list(data.glob('pending-root-files*')), [files])
+        fake.unlink()
+        self.run_script('install-systemd-session.sh', '--no-build')
+        [now] = data.glob('pending-root-files*')
+        self.assertNotEqual(now, files)
+        self.env.pop('DENY_SUDO')
+        result = subprocess.run(['bash', str(pending)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_installs_the_extension_tool_by_name(self):
+        self.run_script('install-systemd-session.sh')
+        tool = self.home / '.local/bin/workspace-ext'
+        self.assertFalse(tool.is_symlink())
+        self.assertTrue(os.access(tool, os.X_OK))
+        self.assertIn(str(self.home / '.local/lib/workspace/tools/workspace-ext/workspace-ext'), tool.read_text())
+
+    def test_updater_refuses_a_recorded_tree_of_another_user(self):
+        self.run_script('install-systemd-session.sh')
+        record = self.home / '.local/share/workspace/source-tree'
+        # A stat that names another owner stands in for a folder that changed hands.
+        fake = self.bin / 'stat'
+        real = fake.resolve() if fake.exists() else Path(shutil.which('stat'))
+        if fake.is_symlink() or fake.exists(): fake.unlink()
+        fake.write_text(f'#!/bin/sh\nfor a; do [ "$a" = "{record.read_text().strip()}" ] && {{ echo 54321; exit 0; }}; done\nexec {real} "$@"\n')
+        fake.chmod(0o755)
+        self.clear_calls()
+        result = self.run_script('workspace-update.sh', '--no-build', '--no-restart', ok=False)
+        self.assertIn('belongs to another user now', result.stderr)
+        self.assertEqual(self.calls(), '')
+
+    def test_updater_refuses_a_link_in_place_of_the_recorded_tree(self):
+        self.run_script('install-systemd-session.sh')
+        record = self.home / '.local/share/workspace/source-tree'
+        # The checkout is gone, and somebody put a link there. /tmp belongs to root, and everyone can write in it.
+        link = self.root / 'gone'
+        record.write_text(f'{link}\n')
+        for target, message in [('/tmp', 'belongs to another user now'), ('/nonexistent', 'is not there any more')]:
+            link.symlink_to(target)
+            self.clear_calls()
+            result = self.run_script('workspace-update.sh', '--no-build', '--no-restart', ok=False)
+            self.assertIn(message, result.stderr)
+            self.assertEqual(self.calls(), '')
+            link.unlink()
+        # A link of our own to our own checkout stays fine.
+        link.symlink_to(self.tree)
+        result = self.run_script('workspace-update.sh', '--no-build', '--no-restart')
+        self.assertIn('Checkout:', result.stdout)
 
     def test_deferred_root_step_replaces_an_untrusted_file(self):
         data = self.home / '.local/share/workspace'
@@ -536,8 +631,26 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertTrue((self.home / '.local/lib/workspace/workspace-xsettings').is_file())
         self.assertIn('Wants=workspace-xsettings.service', (units / 'workspace-xwayland.service').read_text())
         self.assertIn('After=workspace-xwayland.service', (units / 'workspace-xsettings.service').read_text())
+        # A surviving desktop portal won't activate xdpw just to read its source types.
+        self.assertIn('Wants=xdg-desktop-portal-wlr.service', compositor)
+        self.assertNotIn('Requires=xdg-desktop-portal-wlr.service', compositor)
+        chooser = (self.home / '.config/xdg-desktop-portal-wlr/Workspace').read_text().splitlines()
+        self.assertIn('chooser_type=simple', chooser)
+        picker = self.home / '.local/lib/workspace/the-shot/run-output-chooser.sh'
+        self.assertIn(f'chooser_cmd={picker}', chooser)
+        self.assertTrue(os.access(picker, os.X_OK))
         helper = self.home / '.local/lib/workspace/x11-bridge.sh'
         self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+
+    def test_trash_cleanup_installs_with_the_session(self):
+        self.run_script('install-systemd-session.sh')
+        units = self.home / '.config/systemd/user'
+        service = units / 'workspace-trash-cleanup.service'
+        timer = units / 'workspace-trash-cleanup.timer'
+        self.assertIn('PartOf=workspace-session.target', service.read_text())
+        self.assertIn('PartOf=workspace-session.target', timer.read_text())
+        self.assertIn('workspace-trash-cleanup.timer', (units / 'workspace-session.target').read_text())
+        self.assertTrue((self.home / '.local/lib/workspace/the-settings/clean-trash.js').exists())
 
     def test_failed_install_leaves_previous_payload_whole(self):
         self.run_script('install-systemd-session.sh')
@@ -683,7 +796,7 @@ class PackagingTests(unittest.TestCase):
     def test_nightly_archive_without_arch_environment(self):
         with tempfile.TemporaryDirectory(prefix='workspace-package-test-') as directory:
             root = Path(directory)
-            for name in ['README.md', 'LICENSE', 'NOTICE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md', 'docs/development.md', 'docs/archive/old.md', 'm0/README.md', 'm0/the-voice/Cargo.toml']:
+            for name in ['README.md', 'LICENSE', 'LICENSES.md', 'CONTRIBUTING.md', 'SECURITY.md', 'AGENTS.md', 'docs/development.md', 'docs/archive/old.md', 'm0/README.md', 'm0/the-voice/Cargo.toml']:
                 p = root / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('fixture\n')
@@ -695,6 +808,8 @@ class PackagingTests(unittest.TestCase):
             for crate, binary in [('the-core', 'the-core'), ('the-core', 'workspace-xsettings'),
                                   ('the-core', 'the-lock'),
                                   ('the-core', 'workspace-agent'),
+                                  ('the-scratch', 'workspace-scratch'),
+                                  ('the-storage', 'workspace-storage'), ('the-storage', 'workspace-tmp'), ('the-usage', 'workspace-usage'),
                                   ('the-voice', 'the-voice'),
                                   ('the-resolver', 'the-resolver'),
                                   ('the-resolver', 'the-resolver-ctl')]:
@@ -720,7 +835,11 @@ class PackagingTests(unittest.TestCase):
                     members = subprocess.check_output(['tar', '--zstd', '-tf', str(archive)], text=True).splitlines()
                     self.assertIn('workspace-test-fixture/docs/development.md', members)
                     self.assertIn('workspace-test-fixture/AGENTS.md', members)
+                    self.assertIn('workspace-test-fixture/LICENSES.md', members)
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-agent', members)
+                    self.assertIn('workspace-test-fixture/m0/the-scratch/target/release/workspace-scratch', members)
+                    self.assertIn('workspace-test-fixture/m0/the-storage/target/release/workspace-storage', members)
+                    self.assertIn('workspace-test-fixture/m0/the-usage/target/release/workspace-usage', members)
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/workspace-xsettings', members)
                     self.assertIn('workspace-test-fixture/m0/the-core/target/release/the-lock', members)
                     self.assertIn('workspace-test-fixture/m0/the-voice/target/release/the-voice', members)
