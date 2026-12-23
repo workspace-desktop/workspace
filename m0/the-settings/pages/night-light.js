@@ -48,13 +48,18 @@ function timePicker(value, onChange, connect) {
     box.append(new Gtk.Label({ label: ':' }));
     box.append(minutes);
     let syncing = false;
+    let shown = value;
     const changed = () => {
-        if (syncing) return;
-        onChange(`${String(hours.get_value_as_int()).padStart(2, '0')}:${String(minutes.get_value_as_int()).padStart(2, '0')}`);
+        const now = [hours, minutes].map((s) => String(s.get_value_as_int()).padStart(2, '0')).join(':');
+        // Set back after a failed save, a field reports that once more.
+        if (syncing || now === shown) return;
+        shown = now;
+        onChange(now);
     };
     connect(hours, 'value-changed', changed);
     connect(minutes, 'value-changed', changed);
     const set = (v) => {
+        shown = v;
         const [hh, mm] = v.split(':').map(Number);
         syncing = true;
         hours.set_value(hh);
@@ -121,8 +126,8 @@ function later(ms) {
     return run;
 }
 
-/** The Night light card. `onTeardown(fn)` registers cleanup. */
-export function nightLightGroup(onTeardown = () => {}) {
+/** The Night light card. `onTeardown(fn)` registers cleanup, `oops(text)` shows an error. */
+export function nightLightGroup(onTeardown = () => {}, oops = () => {}) {
     const cfgNow = () => {
         const c = activeConfig();
         return normalizeNightLight(c === 'corrupt' ? {} : c.nightLight);
@@ -156,7 +161,8 @@ export function nightLightGroup(onTeardown = () => {}) {
     showKelvin(cfg.temperature);
 
     const scheduleDd = Gtk.DropDown.new_from_strings(SCHEDULE_LABELS);
-    scheduleDd.set_selected(Math.max(0, SCHEDULES.indexOf(cfg.schedule)));
+    let shownSchedule = Math.max(0, SCHEDULES.indexOf(cfg.schedule));
+    scheduleDd.set_selected(shownSchedule);
     const scheduleRow = row('Schedule', null, scheduleDd);
 
     let fromPicker = null;
@@ -165,10 +171,10 @@ export function nightLightGroup(onTeardown = () => {}) {
     const toRow = row('Turns off at', null, null);
     const ensurePickers = () => {
         if (fromPicker) return;
-        fromPicker = timePicker(cfg.from, (v) => save({ from: v }), connect);
+        fromPicker = timePicker(cfg.from, (v) => keep({ from: v }), connect);
         fromPicker.widget.valign = Gtk.Align.CENTER;
         fromRow.append(fromPicker.widget);
-        toPicker = timePicker(cfg.to, (v) => save({ to: v }), connect);
+        toPicker = timePicker(cfg.to, (v) => keep({ to: v }), connect);
         toPicker.widget.valign = Gtk.Align.CENTER;
         toRow.append(toPicker.widget);
     };
@@ -184,7 +190,8 @@ export function nightLightGroup(onTeardown = () => {}) {
         enabledSw.set_active(cfg.enabled);
         if (!dragging) scale.set_value(flip(Math.min(WARMTH.max, Math.max(WARMTH.min, cfg.temperature))));
         showKelvin(dragging ? sliderKelvin() : cfg.temperature);
-        scheduleDd.set_selected(Math.max(0, SCHEDULES.indexOf(cfg.schedule)));
+        shownSchedule = Math.max(0, SCHEDULES.indexOf(cfg.schedule));
+        scheduleDd.set_selected(shownSchedule);
         const manual = cfg.schedule === 'manual';
         if (manual) {
             ensurePickers();
@@ -201,29 +208,41 @@ export function nightLightGroup(onTeardown = () => {}) {
         syncing = false;
     };
 
+    // Save `patch`, or put every control back and say so.
+    const keep = (patch) => {
+        if (save(patch)) return;
+        stopPreview();
+        sync();
+        oops('Could not save night light. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
+    };
     connect(enabledSw, 'notify::active', answerOnce(enabledSw, (enabled) => {
-        if (!syncing && !save({ enabled })) sync();
+        if (!syncing) keep({ enabled });
     }));
     connect(scheduleDd, 'notify::selected', () => {
-        if (syncing) return;
-        save({ schedule: SCHEDULES[scheduleDd.get_selected()] ?? 'sunset' });
+        // GTK reports the way back after a failed save only once `syncing` is over.
+        const picked = scheduleDd.get_selected();
+        if (syncing || picked === shownSchedule) return;
+        shownSchedule = picked;
+        keep({ schedule: SCHEDULES[picked] ?? 'sunset' });
     });
 
     const sendPreview = throttlePreview(PREVIEW_STEP_MS, preview);
     const saveWarmth = later(400);
     const endPreview = later(1500);
+    const stopPreview = () => {
+        endPreview.cancel();
+        sendPreview.cancel();
+        if (dragging) preview(0);
+        dragging = false;
+    };
     connect(scale, 'value-changed', () => {
         if (syncing) return;
         const k = sliderKelvin();
         dragging = true;
         showKelvin(k);
         sendPreview(k);
-        saveWarmth(() => save({ temperature: k }));
-        endPreview(() => {
-            dragging = false;
-            sendPreview.cancel();
-            preview(0);
-        });
+        saveWarmth(() => keep({ temperature: k }));
+        endPreview(stopPreview);
     });
 
     const take = (next) => {
@@ -243,12 +262,7 @@ export function nightLightGroup(onTeardown = () => {}) {
         readCancel.cancel();
         unwatch();
         saveWarmth.cancel();
-        endPreview.cancel();
-        sendPreview.cancel();
-        if (dragging) {
-            dragging = false;
-            preview(0);
-        }
+        stopPreview();
         // Disconnect all signal closures and drop the dropdown model so GObject <-> JS
         // cycles and internal list models are released on page teardown.
         for (const [obj, id] of conns) obj.disconnect(id);

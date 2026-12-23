@@ -427,7 +427,7 @@ function buildPanel(ctx) {
     content.append(revertGroup);
 
     // --- Night light: needs no screen list, so it shows from the start ---------
-    const nightCard = nightLightGroup((fn) => ctx?.onTeardown?.(fn));
+    const nightCard = nightLightGroup((fn) => ctx?.onTeardown?.(fn), (text) => ctx?.oops?.(text));
     box.append(nightCard);
 
     const markDirty = () => {

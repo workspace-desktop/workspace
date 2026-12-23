@@ -205,6 +205,45 @@ async function runChild() {
         assert(previewCalls.at(-1) === 0, 'teardown mid-drag must end preview with 0');
     }
 
+    // 5. Nothing can be saved: every control goes back, says so once, and the
+    // screens keep no preview.
+    {
+        const config = `${GLib.get_user_config_dir()}/theshell/config.json`;
+        GLib.file_set_contents(config, '{ "bars": ');
+        nlState.schedule = 'manual';
+        const tds = [];
+        const errors = [];
+        const card = nightLightGroup((fn) => tds.push(fn), (text) => errors.push(text));
+        win.set_child(card);
+        await wait(60);
+        const { scheduleDd, scale, fromRow, enabledSw } = card._nightLight;
+        const shown = () => [enabledSw.active, scheduleDd.get_selected(), scale.get_value(), hour.get_value_as_int()].join();
+        let hour = null;
+        const walk = (w) => {
+            if (w instanceof Gtk.SpinButton) hour ??= w;
+            for (let c = w.get_first_child(); c; c = c.get_next_sibling()) walk(c);
+        };
+        walk(fromRow);
+        const before = shown();
+        const tries = {
+            schedule: () => scheduleDd.set_selected(2),
+            time: () => hour.set_value(3),
+            warmth: () => scale.set_value(3000),
+            switch: () => enabledSw.set_active(!enabledSw.active),
+        };
+        for (const [name, change] of Object.entries(tries)) {
+            errors.length = 0;
+            previewCalls.length = 0;
+            change();
+            await wait(name === 'warmth' ? 500 : 60);
+            assert(errors.length === 1, `${name}: ${errors.length} errors shown`);
+            assert(shown() === before, `${name}: ${shown()} instead of ${before}`);
+            if (name === 'warmth') assert(previewCalls.at(-1) === 0, `the preview stays: ${previewCalls}`);
+        }
+        for (const fn of tds) fn();
+        win.set_child(null);
+    }
+
     win.destroy();
     print('night-light.test.gjs: all assertions passed');
 }
