@@ -4535,8 +4535,8 @@ export function enable(ctx) {
                         if (!privacy) {
                             // A capture stream is open and nobody can say what it
                             // records: show the icon until a read works again.
-                            if (hasVideo) camIcon.set_visible(true);
-                            if (hasAudio && !micIcon.get_visible()) {
+                            if (hasVideo && indicators.camera) camIcon.set_visible(true);
+                            if (hasAudio && indicators.microphone && !micIcon.get_visible()) {
                                 micIcon.set_visible(true);
                                 micIcon.set_tooltip_text('Microphone may be in use');
                             }

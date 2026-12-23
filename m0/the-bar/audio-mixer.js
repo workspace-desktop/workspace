@@ -319,6 +319,10 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
     content.set_visible(false);
 
     const rows = new Map();
+    // The changes on their way, by control. They outlive the rows, so a panel
+    // that opens again waits for the change before it.
+    const batches = new Map();
+    const batchKey = (r, field) => `${field} ${r.key}`;
     const display = Gdk.Display.get_default();
     const theme = display ? Gtk.IconTheme.get_for_display(display) : null;
     let session = null;
@@ -579,13 +583,13 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
         r.syncing = true;
         const now = GLib.get_monotonic_time() / 1000;
         const targetVolume = Math.min(100, g.volume);
-        if (!r.volumeWrite && !session.pendingVolumes.has(r.key)) {
+        if (!batches.has(batchKey(r, 'volumeWrite')) && !session.pendingVolumes.has(r.key)) {
             if (Math.round(r.scale.get_value()) !== targetVolume) {
                 if (writeHeld(now, r.lastVolumeWrite, WRITE_HOLD_MS)) session.reconcile();
                 else r.scale.set_value(targetVolume);
             }
         }
-        if (!r.muteWrite) {
+        if (!batches.has(batchKey(r, 'muteWrite'))) {
             if (r.mute.get_active() !== g.mute) r.mute.set_active(g.mute);
             setMuteLook(r, g.mute);
         }
@@ -595,26 +599,31 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
 
     // Keep one write batch per control in flight. A newer edit replaces the queued one.
     function write(r, field, argvs) {
-        const current = session;
-        if (!current || !argvs.length) return;
-        current.invalidateStreams();
-        if (r[field]) {
-            r[field].next = argvs;
-            return;
-        }
+        if (!session || !argvs.length) return;
+        const key = batchKey(r, field);
+        const batch = batches.get(key);
+        if (batch) {
+            session.invalidateStreams();
+            batch.next = argvs;
+        } else send(r.key, key, argvs);
+    }
+
+    // The newest change goes out even when the panel closed in the meantime.
+    function send(row, key, argvs) {
+        session?.invalidateStreams();
         const batch = { next: null };
-        r[field] = batch;
+        batches.set(key, batch);
         let left = argvs.length;
         for (const argv of argvs) {
             spawnBounded(writeCtx, writes, argv, 0, () => {
-                if (--left > 0 || rows.get(r.key) !== r) return;
-                r[field] = null;
-                if (batch.next) write(r, field, batch.next);
-                else {
+                if (--left > 0) return;
+                batches.delete(key);
+                if (batch.next) send(row, key, batch.next);
+                else if (session && rows.has(row)) {
                     // A change that failed leaves the listing as it was, and the
                     // control must still go back.
-                    current.invalidateStreams();
-                    current.refreshStreams();
+                    session.invalidateStreams();
+                    session.refreshStreams();
                 }
             });
         }

@@ -28,7 +28,7 @@ if (!GLib.getenv(CHILD)) {
         display = `:${40 + Math.floor(Math.random() * 400)}`;
         const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
         // The socket's name counts one up from the display's.
-        const socket = `${scratch}/broadway${Number(display.slice(1)) + 1}.socket`;
+        const socket = `${runtime}/broadway${Number(display.slice(1)) + 1}.socket`;
         for (let n = 0; n < 50 && !GLib.file_test(socket, GLib.FileTest.EXISTS); n++) GLib.usleep(20 * 1000);
         while (GLib.MainContext.default().iteration(false)) { /* notice an exit */ }
         if (s.get_identifier() !== null) server = s;
