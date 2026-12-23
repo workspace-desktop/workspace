@@ -1398,11 +1398,11 @@ impl TheCore {
     ///
     /// Many programs pass no token on, and the other app then asks for itself (a button
     /// that opens a log in the editor). That is taken as the answer to a click or Enter
-    /// of the last moments, but not in front of a fullscreen window. A new window may do
-    /// more: it always gets the focus. Once the user types or presses something else,
+    /// of the last moments, once, and not in front of a fullscreen window. A new window
+    /// may do more: it always gets the focus. Once the user types or presses something else,
     /// only the app that got it may bring a window forward.
     fn window_asked_for(
-        &self,
+        &mut self,
         token: &smithay::wayland::xdg_activation::XdgActivationTokenData,
         surface: &WlSurface,
     ) -> Option<u32> {
@@ -1438,7 +1438,13 @@ impl TheCore {
             .is_some_and(|c| self.recent_inputs.owns_recent(c, now));
         let answers = self.recent_inputs.expects_answer(now)
             && !front.as_ref().is_some_and(crate::layout::is_fullscreen);
-        ((asked && !other_x11) || answers).then_some(id)
+        if asked && !other_x11 {
+            return Some(id);
+        }
+        if answers {
+            self.recent_inputs.answered();
+        }
+        answers.then_some(id)
     }
 
     /// Is this the client that speaks for the X11 apps?

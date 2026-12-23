@@ -120,6 +120,11 @@ impl<C: PartialEq> RecentInputs<C> {
         self.clicked = Some(now);
     }
 
+    /// The answer came. Another one needs another press.
+    pub fn answered(&mut self) {
+        self.clicked = None;
+    }
+
     /// Is the latest press a click or Enter from a moment ago? A program that opens
     /// something in another one often passes no token on (`xdg-open`), so the window
     /// that comes then is taken as the answer.

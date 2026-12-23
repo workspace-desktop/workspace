@@ -388,6 +388,15 @@ fn another_app_answers_a_click() {
     desk.activate(&mut editor, token, &log);
     assert_eq!(desk.front(), Some(log_id));
 
+    // One click has one answer.
+    desk.click(tool_id);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    desk.data.state.focus_window_by_id(tool_id);
+    let token = desk.token(&mut editor);
+    desk.activate(&mut editor, token, &log);
+    assert_eq!(desk.front(), Some(tool_id));
+
     // Not once the user types on in the tool.
     desk.click(tool_id);
     desk.data.state.recent_inputs.begin_event(true);
