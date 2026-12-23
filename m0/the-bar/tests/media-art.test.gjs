@@ -8,7 +8,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
-import { artLoader, ART_MAX_BYTES, ART_MAX_PIXELS } from '../extensions/system-control@theshell/extension.js';
+import { artLoader, artRedirect, ART_MAX_BYTES, ART_MAX_PIXELS } from '../extensions/system-control@theshell/extension.js';
 
 const check = (c, m) => {
     if (!c) {
@@ -89,6 +89,8 @@ const redirect = (to) => (m) => {
     m.set_status(302, null);
 };
 serve('/moved.png', (m) => redirect('/a.png')(m));
+serve('/loop.png', (m) => redirect('/loop.png')(m));
+serve('/to-proxied.png', (m) => redirect(`http://localhost:${port}/a.png`)(m));
 serve('/to-userinfo.png', (m) => redirect(`http://user:pw@127.0.0.1:${port}/a.png`)(m));
 serve('/svg.png', (m) => reply(m, 200, new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'image/svg+xml'));
 server.listen_local(0, Soup.ServerListenOptions.IPV4_ONLY);
@@ -220,6 +222,20 @@ const seenProxy = requests.length;
 check(viaLoader(proxied, http('/a.png')) === null, 'a proxied URL is refused');
 check(requests.length === seenProxy, 'and sends nothing');
 check(viaLoader(direct, http('/a.png')) instanceof Gdk.Texture && requests.length === seenProxy + 1, 'a direct URL loads');
+
+// Each hop asks for its own route: 127.0.0.1 goes direct here, localhost does not.
+const mixed = artLoader(ctx, life, { proxyResolver: Gio.SimpleProxyResolver.new('http://127.0.0.1:9', ['127.0.0.1']) });
+const sent = () => requests.filter((r) => r.path === '/a.png').length;
+const seenMixed = sent();
+check(viaLoader(mixed, http('/moved.png')) instanceof Gdk.Texture && sent() === seenMixed + 1, 'a redirect that stays direct loads');
+check(viaLoader(mixed, http('/to-proxied.png')) === null, 'a redirect to a proxied host is refused');
+check(sent() === seenMixed + 1, 'and sends that host nothing');
+check(viaLoader(direct, http('/to-proxied.png')) instanceof Gdk.Texture, 'the same redirect loads without a proxy');
+fails(http('/loop.png'), 'a redirect loop');
+check(requests.filter((r) => r.path === '/loop.png').length === 6, 'which stops after five hops');
+check(artRedirect(GLib, 'https://a.example/x/y.png?q', '../z.png') === 'https://a.example/z.png', 'a relative redirect');
+for (const bad of ['http://a.example/z.png', 'file:///etc/passwd', 'https://u:p@a.example/z.png', '', null])
+    check(artRedirect(GLib, 'https://a.example/y.png', bad) === null, `no redirect from https to ${bad}`);
 
 // A cancelled load never answers and is not cached.
 const c = load(uri('a.png'), 64);

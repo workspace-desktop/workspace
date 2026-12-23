@@ -30,6 +30,7 @@ import {
 import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
 import { idKey, indicatorKey, makeRefresher, runningByApp as runningOf, sameRunning } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
+import { readThumbnail } from '../../thumbs.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, setMagnifyEdge } from '../../magnify.js';
 import {
     MAX_DROP, addPins, fileAction, isElf, isPinned, needsHead, pinForPath, pinIdentity, readHead, removePin,
@@ -152,15 +153,24 @@ export function enable(ctx) {
         iconWaiters.set(p.path, apply);
         if (asked) return;
         Gio.File.new_for_path(p.path).query_info_async(
-            'standard::icon,thumbnail::path,thumbnail::is-valid,standard::type,standard::content-type,standard::size,access::can-execute',
+            'standard::icon,thumbnail::*,standard::type,standard::content-type,standard::size,access::can-execute',
             Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, iconCancel, (f, res) => {
-                const applier = iconWaiters.get(p.path);
-                iconWaiters.delete(p.path);
+                const pinned = () => pins.some((q) => q.kind === 'file' && q.path === p.path);
+                const show = (icon) => {
+                    const applier = iconWaiters.get(p.path);
+                    iconWaiters.delete(p.path);
+                    if (disposed || !pinned()) return;
+                    fileIcons.set(p.path, icon);
+                    if (applier) applier(icon);
+                };
                 if (disposed) return;
                 let icon = genericFileIcon(p);
-                const pinned = () => pins.some((q) => q.kind === 'file' && q.path === p.path);
                 // Unpinned while the query ran: nothing to paint or keep.
-                if (!pinned()) return;
+                if (!pinned()) {
+                    iconWaiters.delete(p.path);
+                    return;
+                }
+                let thumb = null;
                 try {
                     const info = f.query_info_finish(res);
                     const facts = fileFacts(info, p.path);
@@ -171,17 +181,15 @@ export function enable(ctx) {
                     } else {
                         fileActions.set(p.path, fileAction(facts));
                     }
-                    const thumb = info.get_attribute_byte_string('thumbnail::path');
-                    if (thumb && info.get_attribute_boolean('thumbnail::is-valid')) {
-                        icon = Gio.FileIcon.new(Gio.File.new_for_path(thumb));
-                    } else {
-                        icon = info.get_icon() || icon;
-                    }
+                    const kind = ['large', 'x-large', 'normal'].find(
+                        (k) => info.get_attribute_boolean(`thumbnail::is-valid-${k}`));
+                    if (kind) thumb = info.get_attribute_byte_string(`thumbnail::path-${kind}`);
+                    icon = info.get_icon() || icon;
                 } catch (e) {
                     // Gone or unreadable: the generic icon stays.
                 }
-                fileIcons.set(p.path, icon);
-                if (applier) applier(icon);
+                if (thumb) readThumbnail(Gio.File.new_for_path(thumb), iconCancel, (texture) => show(texture ?? icon));
+                else show(icon);
             });
     };
     const iconOf = (p) => (p.kind === 'app' ? appIcon(p.app) : genericFileIcon(p));

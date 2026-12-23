@@ -73,6 +73,69 @@ const stampOf = (info) => `${info.get_attribute_uint64('time::modified')}:`
 // The whole seconds, which is all a cached thumbnail's Thumb::MTime records.
 const mtimeOfStamp = (stamp) => stamp.slice(0, stamp.indexOf(':'));
 
+/**
+ * Read a PNG from the thumbnail cache: checked for size first, then read whole and
+ * decoded with GTK's loader. The read stops at the limit, so a file that grew or was
+ * replaced after the check costs no more than one that was turned down.
+ * `done(texture, error)` is called once, texture null for no thumbnail.
+ */
+export function readThumbnail(thumb, cancel, done) {
+    let stream = null;
+    let total = 0;
+    const chunks = [];
+    const end = (texture, e = null) => {
+        stream?.close_async(GLib.PRIORITY_LOW, null, null);
+        done(texture, e);
+    };
+    const read = () => stream.read_bytes_async(CHUNK, GLib.PRIORITY_LOW, cancel, (_s, res) => {
+        let texture = null;
+        try {
+            const bytes = stream.read_bytes_finish(res);
+            total += bytes.get_size();
+            if (total <= MAX_CACHED_BYTES) {
+                if (bytes.get_size() > 0) {
+                    chunks.push(bytes);
+                    read();
+                    return;
+                }
+                const png = concat(chunks);
+                const dims = pngSize(png.subarray(0, 24));
+                if (dims && dims.width > 0 && dims.height > 0
+                    && dims.width <= MAX_CACHED_PX && dims.height <= MAX_CACHED_PX)
+                    texture = Gdk.Texture.new_from_bytes(new GLib.Bytes(png));
+            }
+        } catch (e) {
+            end(null, e);
+            return;
+        }
+        end(texture);
+    });
+    thumb.query_info_async('standard::size,standard::type', Gio.FileQueryInfoFlags.NONE,
+        GLib.PRIORITY_LOW, cancel, (_t, res) => {
+            let info;
+            try {
+                info = thumb.query_info_finish(res);
+            } catch (e) {
+                end(null);
+                return;
+            }
+            const size = info.get_size();
+            if (info.get_file_type() !== Gio.FileType.REGULAR || size <= 0 || size > MAX_CACHED_BYTES) {
+                end(null);
+                return;
+            }
+            thumb.read_async(GLib.PRIORITY_LOW, cancel, (_t2, res2) => {
+                try {
+                    stream = thumb.read_finish(res2);
+                } catch (e) {
+                    end(null, e);
+                    return;
+                }
+                read();
+            });
+        });
+}
+
 export class Thumbnails {
     /**
      * @param opts.budget   new decodes per Dash open
@@ -214,68 +277,11 @@ export class Thumbnails {
         });
     }
 
-    // A cached thumbnail: checked for size first, then read whole and decoded
-    // with GTK's loader. The read stops at the limit, so a file that grew or was
-    // replaced after the check costs no more than one that was turned down.
     _loadCached(uri, thumb, cancel, stamp) {
-        thumb.query_info_async('standard::size,standard::type', Gio.FileQueryInfoFlags.NONE,
-            GLib.PRIORITY_LOW, cancel, (_t, res) => {
-                let info;
-                try {
-                    info = thumb.query_info_finish(res);
-                } catch (e) {
-                    this._resolve(uri, null, cancel);
-                    return;
-                }
-                const size = info.get_size();
-                if (info.get_file_type() !== Gio.FileType.REGULAR || size <= 0 || size > MAX_CACHED_BYTES) {
-                    this._resolve(uri, null, cancel);
-                    return;
-                }
-                let stream = null;
-                let total = 0;
-                const chunks = [];
-                const end = (texture, e = null) => {
-                    stream?.close_async(GLib.PRIORITY_LOW, null, null);
-                    if (e && !cancel.is_cancelled()) this._log(e, `dash: bad cached thumbnail ${thumb.get_path()}`);
-                    this._resolve(uri, texture, cancel, stamp);
-                };
-                const read = () => stream.read_bytes_async(CHUNK, GLib.PRIORITY_LOW, cancel, (_s, res3) => {
-                    let texture = null;
-                    try {
-                        const bytes = stream.read_bytes_finish(res3);
-                        total += bytes.get_size();
-                        if (total > MAX_CACHED_BYTES) {
-                            end(null);
-                            return;
-                        }
-                        if (bytes.get_size() > 0) {
-                            chunks.push(bytes);
-                            read();
-                            return;
-                        }
-                        const png = concat(chunks);
-                        const dims = pngSize(png.subarray(0, 24));
-                        if (dims && dims.width > 0 && dims.height > 0
-                            && dims.width <= MAX_CACHED_PX && dims.height <= MAX_CACHED_PX) {
-                            texture = Gdk.Texture.new_from_bytes(new GLib.Bytes(png));
-                        }
-                    } catch (e) {
-                        end(null, e);
-                        return;
-                    }
-                    end(texture);
-                });
-                thumb.read_async(GLib.PRIORITY_LOW, cancel, (_t2, res2) => {
-                    try {
-                        stream = thumb.read_finish(res2);
-                    } catch (e) {
-                        end(null, e);
-                        return;
-                    }
-                    read();
-                });
-            });
+        readThumbnail(thumb, cancel, (texture, e) => {
+            if (e && !cancel.is_cancelled()) this._log(e, `dash: bad cached thumbnail ${thumb.get_path()}`);
+            this._resolve(uri, texture, cancel, stamp);
+        });
     }
 
     // An audio file: the cover image in its folder, previewed like any image.

@@ -25,6 +25,12 @@ if (!GLib.getenv(CHILD)) {
         System.exit(77);
     } else {
         const scratch = GLib.dir_make_tmp('theshell-taskbar-test-XXXXXX');
+        const runtime = `${scratch}/runtime`;
+        GLib.mkdir_with_parents(runtime, 0o700);
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        launcher.setenv('XDG_RUNTIME_DIR', runtime, true);
         // A display number another broadwayd already holds makes ours exit at once:
         // try a few.
         let display = null;
@@ -33,9 +39,10 @@ if (!GLib.getenv(CHILD)) {
             display = `:${40 + Math.floor(Math.random() * 400)}`;
             // --unixsocket replaces the HTTP listener, which otherwise binds port
             // 8080+N on every interface while the test runs.
-            const s = Gio.Subprocess.new([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-            GLib.usleep(300 * 1000); // broadwayd listens within a few ms
+            const s = launcher.spawnv([broadwayd, '--unixsocket', `${scratch}/http-${i}.sock`, display]);
+            // The socket's name counts one up from the display's.
+            const socket = `${runtime}/broadway${Number(display.slice(1)) + 1}.socket`;
+            for (let n = 0; n < 50 && !GLib.file_test(socket, GLib.FileTest.EXISTS); n++) GLib.usleep(20 * 1000);
             // Let GSubprocess notice an exit (its child watch runs on the main context).
             while (GLib.MainContext.default().iteration(false)) { /* drain */ }
             if (s.get_identifier() !== null) server = s; // still running
@@ -46,7 +53,8 @@ if (!GLib.getenv(CHILD)) {
             let env = GLib.get_environ();
             for (const [k, v] of [
                 [CHILD, '1'], ['XDG_STATE_HOME', scratch], ['GIO_USE_VFS', 'local'],
-                ['XDG_DATA_HOME', `${scratch}/data`],
+                ['XDG_DATA_HOME', `${scratch}/data`], ['XDG_CACHE_HOME', `${scratch}/cache`],
+                ['XDG_RUNTIME_DIR', runtime],
                 ['GDK_BACKEND', 'broadway'], ['BROADWAY_DISPLAY', display],
             ]) env = GLib.environ_setenv(env, k, v, true);
             env = GLib.environ_unsetenv(env, 'WAYLAND_DISPLAY');
@@ -266,6 +274,47 @@ async function runChild() {
         await emit(1);
         await wait(200);
         assert(dockBox.get_first_child() === pin, 'its app closing keeps the pin button');
+
+        // A pinned file shows its cached thumbnail, but not one with too many pixels.
+        {
+            const { default: GdkPixbuf } = await import('gi://GdkPixbuf?version=2.0');
+            const cache = GLib.build_filenamev([GLib.get_user_cache_dir(), 'thumbnails', 'large']);
+            assert(cache.startsWith(state), `scratch cache: ${cache}`);
+            GLib.mkdir_with_parents(cache, 0o700);
+            const files = [['small', 200], ['huge', 2000]].map(([name, px]) => {
+                const path = GLib.build_filenamev([state, `${name}.pdf`]);
+                GLib.file_set_contents(path, name);
+                const file = Gio.File.new_for_path(path);
+                const mtime = file.query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+                    .get_attribute_uint64('time::modified');
+                const picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, px, px);
+                picture.fill(0x3584e4ff);
+                picture.savev(GLib.build_filenamev([cache,
+                    `${GLib.compute_checksum_for_string(GLib.ChecksumType.MD5, file.get_uri(), -1)}.png`]),
+                'png', ['tEXt::Thumb::URI', 'tEXt::Thumb::MTime'], [file.get_uri(), `${mtime}`]);
+                const known = file.query_info('thumbnail::*', Gio.FileQueryInfoFlags.NONE, null);
+                assert(known.get_attribute_boolean('thumbnail::is-valid-large'), `${name}: a valid thumbnail`);
+                return { kind: 'file', path };
+            });
+            const dir = GLib.build_filenamev([state, 'dock-files']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([dir, 'pins.json']), JSON.stringify(files));
+            const { widget: row } = dock.enable({ ...ctx, dataDir: dir });
+            const image = (w) => {
+                if (w instanceof Gtk.Image) return w;
+                for (let c = w.get_first_child(); c; c = c.get_next_sibling()) {
+                    const found = image(c);
+                    if (found) return found;
+                }
+                return null;
+            };
+            const icons = () => [row.get_first_child(), row.get_last_child()].map((b) => image(b).get_gicon());
+            for (let i = 0; i < 40 && !(icons()[0] instanceof Gdk.Texture); i++) await wait(50);
+            await wait(200);
+            const [small, huge] = icons();
+            assert(small instanceof Gdk.Texture && small.get_width() === 200, `the thumbnail: ${small}`);
+            assert(huge instanceof Gio.ThemedIcon, `too large, so the icon of its type: ${huge}`);
+        }
 
         // The two on one bar: the same marks, also when the dock's own file has old
         // ones, and a choice in the taskbar's menu counts for both.

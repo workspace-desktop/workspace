@@ -1258,6 +1258,8 @@ export const ART_MAX_PIXELS = 3000 * 3000;
 // runs (see decodeQueued).
 const ART_GC_BUDGET_PIXELS = 8 * 1000 * 1000;
 const ART_DEADLINE_MS = 15000;
+const ART_MAX_REDIRECTS = 5;
+const ART_REDIRECTS = [301, 302, 303, 307, 308];
 // File reads that may run at once. A FIFO pins its slot (see readFileGated).
 const ART_FILE_SLOTS = 2;
 // Decodes that may still run past their deadline before no new one starts.
@@ -1299,6 +1301,19 @@ export function artUrlScheme(url) {
         return (m[2] === '' || m[2].toLowerCase() === 'localhost') && m[3].startsWith('/') ? 'file' : null;
     if (scheme === 'http' || scheme === 'https') return m[2] !== '' ? 'http' : null;
     return null;
+}
+
+// The URL a redirect from `url` leads to, or null: it passes the same check as the
+// first URL, and https never goes back to http.
+export function artRedirect(GLib, url, location) {
+    if (!location) return null;
+    try {
+        const next = GLib.Uri.resolve_relative(url, location, GLib.UriFlags.ENCODED);
+        if (artUrlScheme(next) !== 'http') return null;
+        return /^https:/i.test(url) && !/^https:/i.test(next) ? null : next;
+    } catch (e) {
+        return null;
+    }
 }
 
 // 'blocked', 'local' or 'public' for an IP address string. Blocked: unspecified,
@@ -2261,33 +2276,6 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
     const readHttp = async (url, cancel, fail) => {
         const s = await getSession();
         if (!s) return null;
-        // Behind a proxy the connection check below would see the proxy's
-        // address, not the origin's, and going around the proxy would leak
-        // the user's address to the art host. So a URL the system would send
-        // through a proxy is not fetched at all. A redirect to a host the
-        // system would proxy is still fetched directly, since the check here
-        // cannot run for each hop.
-        const resolver = proxyResolver ?? Gio.ProxyResolver.get_default();
-        const via = await gio((cb) => resolver.lookup_async(url, cancel, cb((r, res) => r.lookup_finish(res))));
-        if (!Array.isArray(via) || via.length === 0 || !via.every((v) => v === 'direct://') || !life.alive()) return null;
-        const msg = Soup.Message.new('GET', url);
-        if (!msg) return null;
-        msg.get_request_headers().append('Accept', 'image/*');
-        // Every redirect target is http or https and passes the same URL check
-        // as the first URL, and https never goes back to http.
-        let secure = /^https:/i.test(url);
-        msg.connect('restarted', (m) => {
-            try {
-                const uri = m.get_uri();
-                const scheme = uri.get_scheme()?.toLowerCase();
-                if ((scheme !== 'http' && scheme !== 'https') || (secure && scheme === 'http') ||
-                    artUrlScheme(uri.to_string()) !== 'http')
-                    fail();
-                secure = scheme === 'https';
-            } catch (e) {
-                fail();
-            }
-        });
         // Every connection is checked where it landed: never a link-local,
         // unspecified or multicast address, and a loopback or private one only
         // when the first URL named the local network itself (a LAN server). A
@@ -2295,24 +2283,44 @@ export function artLoader(ctx, life, { remoteConnectable = null, proxyResolver =
         // The session uses no proxy, so this is the origin's address. A new
         // connection per hop, since a reused one sends no network-event.
         const lanOk = artUrlHostIsLocal(url);
-        msg.set_flags(msg.get_flags() | Soup.MessageFlags.NEW_CONNECTION);
-        msg.connect('network-event', (_m, event, conn) => {
-            if (event !== Gio.SocketClientEvent.CONNECTED) return;
+        for (let hop = 0; hop <= ART_MAX_REDIRECTS; hop++) {
+            // Behind a proxy the connection check would see the proxy's address,
+            // not the origin's, and going around the proxy would leak the user's
+            // address to the art host. So a URL the system would send through a
+            // proxy is not fetched at all, and neither is such a redirect.
+            const resolver = proxyResolver ?? Gio.ProxyResolver.get_default();
+            const target = url;
+            const via = await gio((cb) => resolver.lookup_async(target, cancel, cb((r, res) => r.lookup_finish(res))));
+            if (!Array.isArray(via) || via.length === 0 || !via.every((v) => v === 'direct://') || !life.alive()) return null;
+            const msg = Soup.Message.new('GET', url);
+            if (!msg) return null;
+            msg.get_request_headers().append('Accept', 'image/*');
+            msg.set_flags(msg.get_flags() | Soup.MessageFlags.NEW_CONNECTION | Soup.MessageFlags.NO_REDIRECT);
+            msg.connect('network-event', (_m, event, conn) => {
+                if (event !== Gio.SocketClientEvent.CONNECTED) return;
+                try {
+                    const kind = artAddressClass(conn.get_remote_address().get_address().to_string());
+                    if (kind === 'blocked' || (kind === 'local' && !lanOk)) fail();
+                } catch (e) {
+                    fail();
+                }
+            });
+            const stream = await gio((cb) => s.send_async(msg, GLib.PRIORITY_LOW, cancel, cb((ss, r) => ss.send_finish(r))));
             try {
-                const kind = artAddressClass(conn.get_remote_address().get_address().to_string());
-                if (kind === 'blocked' || (kind === 'local' && !lanOk)) fail();
-            } catch (e) {
-                fail();
+                const headers = msg.get_response_headers();
+                if (ART_REDIRECTS.includes(msg.get_status())) {
+                    url = artRedirect(GLib, url, headers.get_one('Location'));
+                    if (!url) return null;
+                    continue;
+                }
+                if (msg.get_status() !== Soup.Status.OK) return null;
+                if (headers.get_content_length() > ART_MAX_BYTES) return null;
+                return await readCapped(stream, cancel);
+            } finally {
+                closeQuietly(stream);
             }
-        });
-        const stream = await gio((cb) => s.send_async(msg, GLib.PRIORITY_LOW, cancel, cb((ss, r) => ss.send_finish(r))));
-        try {
-            if (msg.get_status() !== Soup.Status.OK) return null;
-            if (msg.get_response_headers().get_content_length() > ART_MAX_BYTES) return null;
-            return await readCapped(stream, cancel);
-        } finally {
-            closeQuietly(stream);
         }
+        return null;
     };
     // `dims` is sniffImageSize(bytes), read once by the caller.
     const decode = async (bytes, dims, px, cancel) => {
