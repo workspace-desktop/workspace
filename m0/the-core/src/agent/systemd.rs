@@ -59,9 +59,9 @@ pub(super) fn stop(slice: &str) -> zbus::Result<()> {
     bounded(async {
         let manager = manager().await?;
         // A short job can finish before StopUnit returns its object path.
-        let mut jobs = manager
-            .receive_signal_with_args("JobRemoved", &[(2, slice)])
-            .await?;
+        // dbus-broker 36 delivers nothing if the match rule names the unit,
+        // because the arguments before it are no strings.
+        let mut jobs = manager.receive_signal("JobRemoved").await?;
         manager.call::<_, _, ()>("Subscribe", &()).await?;
         // Frozen apps cannot act on the request to end. Others answer with an error.
         let _ = manager.call::<_, _, ()>("ThawUnit", &(slice,)).await;

@@ -10,6 +10,9 @@ pub(crate) struct OwnedRun {
 impl Drop for OwnedRun {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.manager.slot.lock() {
+            if slot.user.as_ref() == Some(&self.id) {
+                Manager::end_user(&mut slot);
+            }
             if let Some(run) = slot.runs.get_mut(&self.id).filter(|r| r.phase.active()) {
                 if !run.keep() {
                     run.revoke(None);
@@ -193,4 +196,29 @@ fn firefox_has_reclaim_room_before_the_hard_limit() {
         .unwrap();
     assert!(cmd.get_args().any(|a| a == "--property=MemoryHigh=1536M"));
     assert!(cmd.get_args().any(|a| a == "--property=MemoryMax=2G"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_voice_drops_gives_the_input_back() {
+        for out in [0, 1] {
+            let manager = Arc::new(Manager::default());
+            let id = "a".repeat(32);
+            manager.test_live_run(&id, 1);
+            let (ours, _worker) = UnixDatagram::pair().unwrap();
+            let mut slot = manager.slot.lock().unwrap();
+            let desk = &mut slot.runs.get_mut(&id).unwrap().desk;
+            (desk.socket, desk.out) = (Some(ours), out);
+            drop(slot);
+            manager.take(&id, Default::default()).unwrap();
+            drop(OwnedRun {
+                id,
+                manager: manager.clone(),
+            });
+            assert_eq!(manager.taken(), None);
+        }
+    }
 }

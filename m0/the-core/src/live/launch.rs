@@ -290,12 +290,25 @@ pub(super) fn hidden(
                 let _ = tx.try_send(Err("Unavailable"));
                 return;
             }
-            if let Some(exe) = offline {
-                if !std::path::Path::new(exe).is_file() {
-                    let _ = tx.try_send(Err("Unavailable"));
-                    return;
+            // An app joins the accessibility bus as it starts. If that bus comes
+            // up after its window, a browser needs seconds to join, and Core
+            // gives up on its page before that.
+            let ready = std::thread::scope(|s| {
+                let access = || {
+                    if let Some(p) = proxy.upgrade() {
+                        p.access(&run, &dir);
+                    }
+                };
+                let name = "live-access".into();
+                let _ = std::thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(s, access);
+                match offline {
+                    Some(exe) => std::path::Path::new(exe).is_file(),
+                    None => proxy.upgrade().is_some_and(|p| p.ready(&run, &dir)),
                 }
-            } else if !proxy.upgrade().is_some_and(|p| p.ready(&run, &dir)) {
+            });
+            if !ready {
                 let _ = tx.try_send(Err("Unavailable"));
                 return;
             }

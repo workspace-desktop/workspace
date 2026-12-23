@@ -1113,7 +1113,10 @@ impl Scene {
                 }
             }
             Event::Wanted { mime, fd } => {
-                let _ = request_data_device_client_selection(&self.seat, mime, fd);
+                // Asked for before the desktop took another copy.
+                if desk.source.is_some() {
+                    let _ = request_data_device_client_selection(&self.seat, mime, fd);
+                }
             }
             Event::Blur(_) | Event::Focus(_) => (),
         }

@@ -772,6 +772,13 @@ pub(in crate::live) mod fake {
             }
         }
 
+        /// The frame does not show, as that of a tab in the background.
+        pub fn hide_frame(&self) {
+            let mut page = self.page.lock().unwrap();
+            let frame = page.iter_mut().find(|c| c.path == "/frame");
+            frame.unwrap().bits = 0;
+        }
+
         /// A popup that the browser draws into its window, as a dialog of
         /// its own beside the window. None is one without a page.
         pub fn bubble(&self, url: Option<&'static str>) {
@@ -923,6 +930,13 @@ pub(in crate::live) mod fake {
             let mut page = self.page.lock().unwrap();
             page.retain(|c| c.path != control.path);
             page.push(control);
+        }
+
+        /// The window gets another title, as it does when a page loads.
+        pub fn rename(&self, title: &'static str) {
+            let mut page = self.page.lock().unwrap();
+            let window = page.iter_mut().find(|c| c.path == "/window");
+            window.unwrap().name = title;
         }
 
         /// The app quits, as a browser does when its last window closes.

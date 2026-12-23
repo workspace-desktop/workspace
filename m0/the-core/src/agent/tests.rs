@@ -565,12 +565,25 @@ fn a_game_locks_until_it_closes_or_the_user_unlocks() {
     manager.set_lock(false);
     manager.set_game(game());
     // Without the option a game does nothing.
-    manager.configure(AgentWorkspacesCfg {
-        enabled: true,
-        lock_for_games: false,
-        ..Default::default()
-    });
+    let set = |lock_for_games| {
+        manager.configure(AgentWorkspacesCfg {
+            enabled: true,
+            lock_for_games,
+            ..Default::default()
+        })
+    };
+    set(false);
     assert_eq!(state(), (false, false, None));
+    // Turning it on takes the hidden screen from the user too.
+    let id = "a".repeat(32);
+    manager.test_live_run(&id, 1);
+    let mut slot = manager.slot.lock().unwrap();
+    slot.runs.get_mut(&id).unwrap().feed.owned = false;
+    slot.user = Some(id);
+    drop(slot);
+    set(true);
+    assert_eq!(state(), (true, false, game()));
+    assert_eq!(manager.taken(), None);
 }
 
 #[test]

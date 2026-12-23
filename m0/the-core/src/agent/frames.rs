@@ -337,7 +337,7 @@ impl Manager {
         let frame = slot
             .runs
             .get(id)
-            .filter(|r| r.phase.active())
+            .filter(|r| r.open())
             .and_then(|r| r.feed.small.as_ref())
             .ok_or("Unavailable")?;
         Ok(Payload::Sealed(
@@ -562,7 +562,8 @@ impl Stream {
         let mut slot = manager.slot.lock().unwrap();
         let watching = slot.watch.is_some() || slot.overview || self.token & MODE_MASK == LIVE;
         let current = slot.epoch == self.epoch;
-        let feed = &mut slot.runs.get_mut(id).unwrap().feed;
+        let run = slot.runs.get_mut(id).unwrap();
+        let (open, feed) = (run.open(), &mut run.feed);
         for (socket, event) in readers.iter().zip(&events[1..]) {
             if event.revents().is_empty() {
                 continue;
@@ -582,7 +583,9 @@ impl Stream {
         if let Some((token, mut frame)) = frame {
             if current && token == self.token && self.pending {
                 self.pending = false;
-                if token & 3 == LIVE {
+                if !open {
+                    // On its way when the run was stopped. Nobody may see it.
+                } else if token & 3 == LIVE {
                     if feed.live.is_some() && self.live_id == feed.live_id {
                         // The watch view can use this same sealed BGRA buffer
                         // without another render or another copy of its pixels.
@@ -760,6 +763,8 @@ mod tests {
         assert!(manager.live_watch(&id, watch));
         let (_app, web) = manager.live_lifetime(&id).unwrap();
         assert!(manager.live_services(&id).is_some());
+        manager.take(&id, Default::default()).unwrap();
+        manager.give();
 
         let mut slot = manager.slot.lock().unwrap();
         assert!(slot.runs.get_mut(&id).unwrap().keep());
@@ -776,6 +781,33 @@ mod tests {
         assert!(matches!(manager.live_frame(&id, true), Ok(None)));
         assert!(manager.live_services(&id).is_none());
         assert!(manager.live_lifetime(&id).is_none());
+        assert_eq!(manager.take(&id, Default::default()), Err("UnknownRun"));
+        assert_eq!(manager.pull(&id, None), Err("UnknownRun"));
+        // A picture that was on its way at the stop, and one from before it.
+        let (server, worker) = UnixDatagram::pair().unwrap();
+        let picture = || seal_bytes(&[0; HEADER + 4]).unwrap();
+        send(&worker, SMALL, picture()).unwrap();
+        let mut stream = Stream {
+            token: SMALL,
+            pending: true,
+            ..Default::default()
+        };
+        let mut events = [PollFd::new(&server, PollFlags::IN)];
+        smithay::reexports::rustix::event::poll(&mut events, None).unwrap();
+        stream
+            .dispatch(&manager, &id, (1, 1), &server, &[], &events)
+            .unwrap();
+        let mut slot = manager.slot.lock().unwrap();
+        let feed = &mut slot.runs.get_mut(&id).unwrap().feed;
+        assert!(!stream.pending && feed.small.is_none());
+        feed.small = Some(Arc::new(Frame {
+            size: (1, 1),
+            fd: picture(),
+            offset: HEADER,
+            live: None,
+        }));
+        drop(slot);
+        assert!(matches!(manager.preview(&id), Err("Unavailable")));
         let enter = input::Input {
             control_frame: None,
             window: format!("{id}-1"),

@@ -480,12 +480,25 @@ impl Session {
         let Some(l) = &self.look else {
             return Ok(());
         };
+        let renamed = matches!(l.why, Why::Pictures)
+            && self.waiting.front().is_some_and(|w| {
+                let w = &w.picture;
+                w.windows
+                    .iter()
+                    .any(|i| key(&w.place, i.window) == l.window && self.renamed(core, &w.place, i))
+            });
         let page = match l.result.try_recv() {
             Ok(page) => page,
-            Err(async_channel::TryRecvError::Empty) if Instant::now() < l.until => return Ok(()),
+            Err(async_channel::TryRecvError::Empty) if !renamed && Instant::now() < l.until => {
+                return Ok(())
+            }
             Err(_) => Default::default(),
         };
         let l = self.look.take().ok_or(())?;
+        if renamed && page.urls.is_none() {
+            // Nobody has to answer for a title that is gone.
+            return Ok(());
+        }
         // A busy app gets another chance. Until then no picture leaves.
         let busy = !page.answered && core.live.sites.told(&l.window, &l.title, l.asked);
         if l.address && !busy {
@@ -503,6 +516,27 @@ impl Session {
                 done
             }
         }
+    }
+
+    /// This window of a browser has another title by now. The app knows it only
+    /// by that one, so no look at this picture could find its page.
+    fn renamed(&self, core: &TheCore, place: &Place, w: &WindowInfo) -> bool {
+        if !core.live.sites.web(&w.app) {
+            return false;
+        }
+        let now = if matches!(place, Place::Hidden { .. }) {
+            // A newer picture says it.
+            let mut newer = self.waiting.iter().rev().map(|n| &n.picture);
+            newer.find(|p| p.place == *place).and_then(|p| {
+                let same = p.windows.iter().find(|i| i.window == w.window)?;
+                Some(same.title.clone())
+            })
+        } else {
+            let id = w.window.try_into().ok();
+            id.and_then(|id| core.window_by_id(id))
+                .map(|(win, _)| eyes::title_of(&crate::overview::window_metadata(&win).0))
+        };
+        now.is_some_and(|title| title != w.title)
     }
 
     /// Pictures that wait until Core knows what they show. Only this sends a
@@ -525,6 +559,12 @@ impl Session {
                 .iter()
                 .map(|i| (i.clone(), core.live_gate_since(&place, i, w.at_ns)))
                 .collect();
+            let old = gates
+                .iter()
+                .any(|(i, _)| core.live_moved(&place, i, w.at_ns) || self.renamed(core, &place, i));
+            let read = gates
+                .iter()
+                .find(|(i, g)| *g == Gate::Read && !self.renamed(core, &place, i));
             if let Some((shown, _)) = gates.iter().find(|(_, g)| *g == Gate::Never) {
                 // A task that worked in this window ends. Every other one
                 // gets a picture without it.
@@ -540,7 +580,7 @@ impl Session {
                         self.retry(&[task]);
                     }
                 }
-            } else if let Some((i, _)) = gates.iter().find(|(_, g)| *g == Gate::Read) {
+            } else if let Some((i, _)) = read {
                 let window = key(&place, i.window);
                 // Say why Voice gets no picture while a tab preview shows.
                 let preview = core.live.sites.holds(&window);
@@ -563,10 +603,7 @@ impl Session {
                 if self.blocked {
                     break;
                 }
-            } else if gates
-                .iter()
-                .any(|(i, _)| core.live_moved(&place, i, w.at_ns))
-            {
+            } else if old {
                 // It can show the page before this one. Take another.
                 for task in &w.tasks {
                     if let Some(g) = self.grants.get_mut(task) {

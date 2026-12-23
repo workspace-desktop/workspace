@@ -1822,6 +1822,79 @@ fn a_frame_that_shows_for_a_moment_closes_the_window() {
     assert!(b.stream(2000) > 0, "no picture after an open frame");
 }
 
+// A page that loads gives its window another title. No look at a picture with
+// the old one can find the page, so Core takes a new picture and asks nothing.
+#[test]
+fn a_page_that_loads_gives_a_new_picture() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    // The app says it first.
+    a.app.rename("Basket");
+    a.stream(400);
+    a._keep.1.set_title("Basket".into());
+    assert!(a.stream(900) > 0, "no picture with the new title");
+    assert_eq!(a.w.question(), None);
+}
+
+// On a hidden screen a newer picture tells about the title.
+#[test]
+fn a_newer_picture_of_a_hidden_screen_has_the_title() {
+    let mut w = World::new();
+    let mut h = w.live();
+    let run = "1".repeat(32);
+    let place = Place::Hidden { run: run.clone() };
+    w.data.state.shared.agents.test_live_run(&run, 1);
+    let mut watch = watch(1);
+    if let ToCore::Watch { place: p, .. } = &mut watch {
+        *p = place.clone();
+    }
+    w.handle(watch, true);
+    assert_eq!(result(&mut h), Outcome::Done);
+    let core = &mut w.data.state;
+    let mut s = core.live.session.take().unwrap();
+    let mut next = |core: &mut TheCore| {
+        core.shared.agents.test_live_picture(&run);
+        s.hidden_frames(core, &mut Instant::now()).unwrap();
+        s.waiting.pop_back().unwrap()
+    };
+    let (old, mut new) = (next(core), next(core));
+    new.picture.windows[0].title = "Basket".into();
+    s.waiting = VecDeque::from([old, new]);
+    s.check_waiting(core).unwrap();
+    core.shared.agents.clear_test_runs();
+    let pictures = &s.grants[&TaskId(1)].pictures;
+    let titles: Vec<_> = pictures.iter().map(|p| &p.windows[0].title).collect();
+    assert_eq!(titles, ["Basket"]);
+}
+
+// A browser has no address while a page loads, and its window is called
+// something else for a moment.
+#[test]
+fn a_look_waits_for_a_page_that_loads() {
+    let app = fake::App::start((500, 400));
+    app.show(&[fake::button("Photos", AREA)]);
+    let wanted = controls::bus::page::Wanted {
+        pid: std::process::id(),
+        title: "Page".into(),
+        address: true,
+        browser: true,
+        patience: 2500,
+        ..Default::default()
+    };
+    let page = std::thread::scope(|s| {
+        let look = s.spawn(|| controls::bus::page::look(&app.socket, &wanted, || false));
+        std::thread::sleep(Duration::from_millis(200));
+        app.rename("Basket");
+        std::thread::sleep(Duration::from_millis(300));
+        app.browse(SHOP, &[]);
+        look.join().unwrap()
+    });
+    assert_eq!(page.urls, Some(vec![SHOP.into()]));
+}
+
 impl Attack {
     /// The last picture, as one that still has to go out.
     fn waiting(&self) -> eyes::Waiting {
@@ -1963,6 +2036,36 @@ fn a_listener_that_hears_nothing_is_unsure() {
             assert_eq!(next(), Heard::Gone);
         }
         drop(stop);
+    }
+}
+
+// Firefox loads the page for the next new tab in a frame that does not show.
+#[test]
+fn a_frame_that_does_not_show_may_load_for_longer() {
+    use controls::bus::page::Heard;
+    for shows in [false, true] {
+        let app = fake::App::start((500, 400));
+        app.browse("https://shop.example/", &[]);
+        app.frames(&[None], true);
+        if !shows {
+            app.hide_frame();
+        }
+        let socket = app.socket.clone();
+        let (tell, heard) = std::sync::mpsc::channel();
+        let found = move |h| h == Heard::Ready || tell.send(h).is_ok();
+        let socket = Box::new(move || Some(socket));
+        let _stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
+        assert!(app.added("/page", "/frame"), "nobody listened");
+        if shows {
+            let next = heard.recv_timeout(Duration::from_secs(5));
+            assert_eq!(next, Ok(Heard::Unsure));
+            continue;
+        }
+        let early = heard.recv_timeout(Duration::from_secs(1));
+        assert!(early.is_err(), "{early:?}");
+        app.frames(&[Some("about:newtab")], true);
+        let next = heard.recv_timeout(Duration::from_secs(5));
+        assert_eq!(next, Ok(Heard::Sites(vec!["about:newtab".into()])));
     }
 }
 

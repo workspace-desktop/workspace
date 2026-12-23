@@ -1038,7 +1038,12 @@ mod tests {
         };
         frame(1, 1);
         // The picture and two repeats.
-        let mut out: Vec<u8> = written.iter().take(6).flatten().collect();
+        let next = || {
+            written
+                .recv_timeout(Duration::from_secs(30))
+                .expect("no repeat")
+        };
+        let mut out: Vec<u8> = (0..6).flat_map(|_| next()).collect();
         frame(2, 2); // taken before the last repeat, and late
         drop(tx);
         writer.join().unwrap();
@@ -1046,9 +1051,10 @@ mod tests {
         let p = packets(&out);
         assert!(p.len() >= 4, "{} pictures", p.len());
         assert!(p.windows(2).all(|w| w[0].1 < w[1].1), "time goes back");
-        let (old, new) = p.split_at(p.len() - 1);
-        assert!(old.iter().all(|f| f.2 == vec![1; 16]));
-        assert_eq!(new[0].2, vec![2; 16]);
+        // The second picture may have been repeated too.
+        let (old, new) = p.split_at(p.partition_point(|f| f.2 == vec![1; 16]));
+        assert!(old.len() >= 3 && !new.is_empty());
+        assert!(new.iter().all(|f| f.2 == vec![2; 16]));
     }
 
     #[test]
