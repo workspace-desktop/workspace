@@ -1,8 +1,8 @@
 @define-color theshell_panel_fg #eceaf0;
 @define-color theshell_panel_tint #141418;
 @define-color theshell_backdrop_tint #19191d;
-@define-color theshell_accent #3584e4;
-@define-color theshell_accent_fg #ffffff;
+@define-color theshell_accent @theme_selected_bg_color;
+@define-color theshell_accent_fg @theme_selected_fg_color;
 /* workspace-monitor — app stylesheet (APPLICATION priority). The user's theme.css
  * (USER priority) can override any class here. Same dark language as the-settings. */
 
