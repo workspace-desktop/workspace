@@ -15,6 +15,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { fadeWallpaper } from '../the-theme/style-switch.js';
 import { installUserTheme, readReducedAnimations } from '../the-theme/theme.js';
+import { swapTogether, windowSwap } from './swap.js';
 import { resolveConfigPath, userConfigPath, watchConfig } from '../the-theme/config-path.js';
 
 let _themeMonitor = null; // keeps the theme file watch alive
@@ -726,20 +727,17 @@ function scheduleRebuild(reason) {
 }
 
 // The other of the two pictures, in place and on every screen at once. The Core
-// holds the screens still for this long at least while the desktop changes its
-// style. A big picture takes longer to load, and then fades in on its own.
-const HOLD_MS = 100;
-let _restyles = 0;
+// holds the screens still while the desktop changes its style. A big picture
+// takes longer to load, and then fades in on its own (swap.js).
 function restyle(wp, theme) {
     // A rebuild is due anyway and reads the style itself.
     if (_rebuildPending) return;
-    const turn = ++_restyles;
-    const start = GLib.get_monotonic_time();
     const used = new Set();
-    const swaps = [];
     _activeBuildKeys = used;
     try {
-        for (const w of _windows) swaps.push(w.restyle(wp, theme));
+        swapTogether(() => _windows.map(w => w.restyle(wp, theme)),
+            () => GLib.get_monotonic_time() / 1000, () => fadeWallpaper({ Gio, GLib }))
+            .catch(e => logError(e, 'the-wallpaper: no new picture'));
     } catch (e) {
         logError(e, 'the-wallpaper: could not change the style in place');
         scheduleRebuild('system colour scheme changed');
@@ -749,11 +747,6 @@ function restyle(wp, theme) {
     }
     dropStaleTextures(wp, theme, normalizeMode(wp.mode), _windows, used);
     _lastTheme = theme;
-    const show = () => {
-        for (const swap of swaps) swap(turn === _restyles);
-    };
-    if (GLib.get_monotonic_time() - start < HOLD_MS * 1000) show();
-    else fadeWallpaper({ Gio, GLib }).then(show).catch(e => logError(e, 'the-wallpaper: no new picture'));
 }
 
 function buildAll() {
@@ -992,17 +985,14 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
         theme = nextTheme;
         const key = contentKey(wp, theme, connector, activeWs);
         const next = key === curKey ? null : makeContent(wp, theme, mode, connector, activeWs, target);
-        return (wanted) => {
-            if (wanted && !closed) {
-                base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light'];
-                // A workspace switch in the meantime showed its own picture.
-                if (key !== curKey && key === contentKey(wp, theme, connector, activeWs)) {
-                    show(key, next);
-                    return;
-                }
-            }
-            if (next?._slideTimer) GLib.source_remove(next._slideTimer);
-        };
+        return windowSwap({
+            get closed() { return closed; },
+            get current() { return curKey; },
+            due: () => contentKey(wp, theme, connector, activeWs),
+            look: () => { base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light']; },
+            show,
+            drop: content => { if (content?._slideTimer) GLib.source_remove(content._slideTimer); },
+        }, key, next);
     };
     _windows.push({ win, connector, target, applyWorkspace, restyle, teardown });
 }
