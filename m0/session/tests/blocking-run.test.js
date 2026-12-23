@@ -30,13 +30,19 @@ const imports = (file) => [...source(file).matchAll(/(?:^|\n)(?:import|export)\s
 const AWAIT = /^(?:(?!\basync\b).)*?\bawait\b(?!\s+\w+\.runAsync\()/;
 function topLevelAwait(text) {
     let block = false;
+    let inner = null; // the indent of a line that opened a function: its awaits are its own
     for (const line of text.split('\n')) {
         if (/^\S/.test(line)) {
             if (AWAIT.test(line)) return true;
             block = /^(?:\} *)?(?:(?:if|else|try|catch|finally|for|while|do|switch)\b.*)?\{$/.test(line);
-        } else if (block) {
-            if (/\basync\b|\bfunction\b/.test(line)) block = false; // its awaits are its own
-            else if (AWAIT.test(line)) return true;
+            inner = null;
+        } else if (block && line) {
+            const indent = line.search(/\S/);
+            if (inner !== null && indent > inner) continue;
+            inner = null;
+            if (!/\basync\b|\bfunction\b/.test(line)) {
+                if (AWAIT.test(line)) return true;
+            } else if (/[{(]$/.test(line)) inner = indent;
         }
     }
     return false;
@@ -55,6 +61,9 @@ for (const [text, want] of [
     ['await app.runAsync([]);', false], ['async function f() {\n    await b();\n}', false],
     ['const f = async () => {\n    await b();\n};', false], ['b.connect(async () => { await c(); });', false],
     ['if (a) {\n    b(async () => {\n        await c();\n    });\n}', false],
+    ['if (a) {\n    b(async () => { await c(); });\n}', false],
+    ['if (a) {\n    b(async () => { await c(); });\n    await d();\n}', true],
+    ['if (a) {\n    b(async () => {\n        await c();\n    });\n    await d();\n}', true],
 ]) {
     if (topLevelAwait(text) === want) continue;
     failed++;

@@ -2570,6 +2570,7 @@ function buildAudioButton() {
     });
     keys.connect('key-released', () => { walking = false; });
     menu.add_controller(keys);
+    menu.connect('closed', () => { walking = false; }); // Escape's release goes elsewhere
     const rows = new Map(); // choice id -> { check, why }
     let syncing = false; // show() sets the checks; that is not a pick
     let group = null;
