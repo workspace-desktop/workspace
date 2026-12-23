@@ -334,6 +334,8 @@ async function runOne(widget, { event = { name: 'refresh' }, byUser = false, set
         return done({ error: { message: `The content has a mistake. ${problems[0]}` }, problems });
     }
     const next = last.state !== null && typeof last.state === 'object' && !Array.isArray(last.state) ? last.state : state;
-    if (JSON.stringify(next).length > STATE_BYTES) return done({ error: { message: 'ctx.state is larger than 64 KB' } });
+    let bytes;
+    try { bytes = JSON.stringify(next).length; } catch (e) { return done({ error: { message: 'ctx.state is nested too deep' } }); }
+    if (bytes > STATE_BYTES) return done({ error: { message: 'ctx.state is larger than 64 KB' } });
     return done({ tree, state: next, nodes });
 }

@@ -342,14 +342,14 @@ export default function (ctx) {
     const { name, value } = ctx.event;
     let items = ctx.state.items ?? [];
     // A list has at most 100 entries and a label at most 300 characters.
-    if (name === 'add') items = [...items, value.slice(0, 300)].slice(0, 100);
+    if (name === 'add') items = [...items, value.slice(0, 300)];
     if (name.startsWith('got.')) items = items.filter((_item, i) => `got.${i}` !== name);
     ctx.state.items = items;
     return {
         type: 'column', children: [
             { type: 'text', text: items.length ? `${items.length} to buy` : 'Nothing to buy', size: 'title', lines: 1 },
             { type: 'list', grow: true, empty: 'Write the first one below.', children: items.map((item, i) => ({ type: 'switch', look: 'tick', id: `got.${i}`, label: item, on: false })) },
-            { type: 'input', id: 'add', label: 'New task', button: 'Add' },
+            items.length < 100 ? { type: 'input', id: 'add', label: 'New task', button: 'Add' } : 'The list is full.',
         ],
     };
 }

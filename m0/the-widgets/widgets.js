@@ -110,7 +110,6 @@ class Desk {
         LayerShell.set_anchor(window, LayerShell.Edge.LEFT, true);
         // The keyboard, for a text field, and for a copy, which Wayland only allows with it.
         LayerShell.set_keyboard_mode(window, LayerShell.KeyboardMode.ON_DEMAND);
-        this.copies = p?.copy ?? false;
         this.frame = new Gtk.Overlay({ child: this.card.root });
         this.chrome = null;
         this.popover = null;
@@ -457,7 +456,10 @@ class Host {
             if (desk?.ready) { desk.fails = 0; desk.begin('settings'); }
         });
         GLib.mkdir_with_parents(GLib.path_get_dirname(EDIT_FLAG), 0o700);
-        this.#watchFolder(GLib.path_get_dirname(EDIT_FLAG), () => {
+        // Only this file: the bar writes others into that folder all the time.
+        const flag = Gio.File.new_for_path(EDIT_FLAG).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        this.keep.push(flag);
+        flag.connect('changed', () => {
             const on = editing();
             if (on === this.editing) return;
             this.editing = on;
@@ -515,7 +517,9 @@ class Host {
     }
 
     arrange() {
-        const widgets = [...this.desks.values()].map((d) => ({ id: d.id, place: store.readPlace(d.id) ?? {}, size: d.size }));
+        // One without a file was just taken off, and sync() ends it in a moment. A place
+        // written for it here would bring it back.
+        const widgets = [...this.desks.values()].map((d) => ({ id: d.id, place: store.readPlace(d.id), size: d.size })).filter((w) => w.place !== null);
         const spots = layOut(widgets, this.screens);
         for (const { id, place } of widgets) {
             const desk = this.desks.get(id);

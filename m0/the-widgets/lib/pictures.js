@@ -83,7 +83,9 @@ const readExactly = (stream, n) => new Promise((resolve, reject) => {
 /**
  * The picture `src` of a widget, at most `width` by `height` pixels, or filling
  * them with `cover`: { width, height, stride, bytes } in RGBA. Throws a plain text.
- * `test` is for check and preview, which ask nothing of the local network.
+ * `test` is for check and preview, which ask nothing of the local network. The
+ * caller sets `job.gone` when nobody shows the picture any more. One that still
+ * waits then never starts, so slow pictures cannot pile up behind each other.
  * Every picture is a sandbox with PICTURE_MEMORY, and lib/turns.js lets one
  * decode at a time.
  */
@@ -107,7 +109,8 @@ function ownFile(dir, src) {
     });
 }
 
-async function load(widget, settings, src, width, height, cover, test = false) {
+async function load(widget, settings, src, width, height, cover, test = false, job = null) {
+    if (job?.gone) throw new Error('Nobody shows this picture any more');
     const k = Math.min(1, Math.sqrt(PIXELS / (width * height)));
     const [boxW, boxH] = [Math.max(1, Math.round(width * k)), Math.max(1, Math.round(height * k))];
     const own = !/^https?:/i.test(src);

@@ -119,6 +119,10 @@ async function main() {
     is('state is kept', r.state.n === 5 && r.tree.text === '5', r);
     r = await run(fn('ctx.state.n = "x".repeat(70000); return { type: "text", text: "a" };'));
     is('state has a limit', /64 KB/.test(r.error?.message), r.error);
+    // Written past the kit, which could not make this text itself.
+    r = await run(fn(`print('\\x1e{"tree":"x","state":{"a":' + '['.repeat(400000) + ']'.repeat(400000) + '}}'); const s = (await import('system')).default; GLib.timeout_add(0, 100, () => s.exit(0)); await new Promise(() => {});`))
+        .catch((e) => ({ error: { message: `threw ${e.message}` } }));
+    is('a state nested without end is an error of the run', /nested too deep/.test(r.error?.message), r.error);
     r = await run(fn('return { type: "colum", children: [] };'));
     is('a broken tree is refused', r.tree === null && r.problems.length === 1, r);
     r = await run(fn('console.log("note"); return { type: "text", text: "a" };'));
@@ -326,6 +330,11 @@ return { type: 'text', text: out.join() };`);
     const count = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 15, () => { most = Math.max(most, processes('/kit/picture.js', true)); return GLib.SOURCE_CONTINUE; });
     const six = await Promise.all([0, 1, 2, 3, 4, 5].map((i) => loadPicture(w, {}, `p${i}.svg`, 20, 20)));
     GLib.source_remove(count);
+    const [stays, goes] = [{ gone: false }, { gone: false }];
+    const three = [loadPicture(w, {}, 'p0.svg', 20, 20), loadPicture(w, {}, 'p1.svg', 20, 20, false, false, goes), loadPicture(w, {}, 'p2.svg', 20, 20, false, false, stays)];
+    goes.gone = true;
+    const ends = await Promise.allSettled(three);
+    is('one that nobody shows any more never starts', ends.map((x) => x.status[0]).join('') === 'frf' && /Nobody shows/.test(ends[1].reason.message), ends[1].reason?.message);
     is('pictures load one at a time', six.length === 6 && most === 1, `${most} at once`);
     // A picture that would not fit in its sandbox's memory is refused from its
     // header, before decoding (review 4, nit 5).

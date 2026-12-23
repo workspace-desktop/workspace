@@ -2,7 +2,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Soup from 'gi://Soup?version=3.0';
-import { findWidget, WIDGETS_DIR, KIT_DIR, readText } from '../lib/store.js';
+import { CACHE_DIR, findWidget, WIDGETS_DIR, KIT_DIR, readText } from '../lib/store.js';
 import { permissionSentences } from '../lib/manifest.js';
 import { runWidget } from '../lib/run.js';
 import { loadPicture } from '../lib/pictures.js';
@@ -198,6 +198,11 @@ runMain(async () => {
     is('an allowed widget does', got === 'loaded' && seen.length === 1, got);
     got = await load('http://lan.test/svg?1', true);
     is('and a test run does not take that one from the cache', /loads no picture from lan.test/.test(got), got);
+    // Two days old, the picture an allowed widget still shows when the download fails.
+    const kept = Gio.File.new_for_path(`${CACHE_DIR}/near-pic/${GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, 'http://lan.test/svg?1', -1)}`);
+    kept.set_attribute_uint64('time::modified', Math.floor(Date.now() / 1000) - 2 * 86400, Gio.FileQueryInfoFlags.NONE, null);
+    got = await load('http://lan.test/svg?1', true);
+    is('nor an old one', /loads no picture from lan.test/.test(got) && seen.length === 0, got);
     is('an unlisted picture is refused', await loadPicture(w, {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('a widget with a key loads no picture from another host', await loadPicture(findWidget('keyed'), {}, 'https://other.test/svg', 16, 16).then(() => false, (e) => /permissions.web/.test(e.message)));
     is('the question says where the key may go', permissionSentences(findWidget('keyed').manifest).some((t) => t === 'It can reach no other address than public.test, and public.test receives what it sends.')

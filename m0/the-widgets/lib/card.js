@@ -61,6 +61,8 @@ export class Card {
         this.root.append(this.foot);
         this.root.update_property([Gtk.AccessibleProperty.LABEL], [widget.manifest?.name ?? widget.id]);
         this.pictures = new Map();
+        // The job behind each picture, see loadPicture().
+        this.jobs = new Map();
         // Bytes each picture takes: what the plan allows while it loads, then what came.
         this.bytes = new Map();
         // When each picture from the web was loaded. Its address may show a new one by now.
@@ -80,13 +82,18 @@ export class Card {
     close() {
         held.delete(this);
         if (this.pictures.size > 0) collectLater();
-        this.pictures.clear();
-        this.bytes.clear();
-        this.since.clear();
+        for (const key of [...this.pictures.keys()]) this.#drop(key);
+    }
+
+    // The shown tree has no use for this picture.
+    #drop(key) {
+        this.jobs.get(key).gone = true;
+        this.#forget(key);
     }
 
     #forget(key) {
         this.pictures.delete(key);
+        this.jobs.delete(key);
         this.bytes.delete(key);
         this.since.delete(key);
     }
@@ -186,7 +193,7 @@ export class Card {
         // Pictures the new tree does not use go now, and so do old ones.
         for (const key of [...this.pictures.keys()]) {
             if (wanted.has(key) && !tooMuch && !this.#isOld(key)) continue;
-            this.#forget(key);
+            this.#drop(key);
             collectLater();
         }
         this.#count();
@@ -202,7 +209,8 @@ export class Card {
             // A refresh draws the same pictures again, so the last ones stay.
             if (!this.pictures.has(key)) {
                 this.bytes.set(key, p.w * p.h * 4);
-                const loading = loadPicture(this.widget, this.settings, p.src, p.w, p.h, p.cover, this.test)
+                const job = { gone: false };
+                const loading = loadPicture(this.widget, this.settings, p.src, p.w, p.h, p.cover, this.test, job)
                     .then((r) => {
                         if (this.pictures.get(key) === loading) {
                             this.bytes.set(key, r.bytes.length);
@@ -213,6 +221,7 @@ export class Card {
                         return Gdk.MemoryTexture.new(r.width, r.height, Gdk.MemoryFormat.R8G8B8A8, new GLib.Bytes(r.bytes), r.stride);
                     });
                 this.pictures.set(key, loading);
+                this.jobs.set(key, job);
                 if (/^https?:/i.test(p.src)) this.since.set(key, Date.now());
                 this.waiting.add(loading);
                 loading.catch(() => {
@@ -223,7 +232,9 @@ export class Card {
                 }).finally(() => this.waiting.delete(loading));
             }
             const loading = this.pictures.get(key);
-            for (const i of p.asked) loading.then(asked[i].resolve, asked[i].reject);
+            const job = this.jobs.get(key);
+            // One that was dropped says nothing, so it leaves no line in the log.
+            for (const i of p.asked) loading.then(asked[i].resolve, (e) => { if (!job.gone) asked[i].reject(e); });
         }
         this.#count();
     }
