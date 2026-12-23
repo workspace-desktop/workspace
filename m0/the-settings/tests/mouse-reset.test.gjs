@@ -197,7 +197,7 @@ async function runChild() {
     holding = false;
     devices = [mouse('1b1c:2b2a', 'Sabre'), mouse('3285:0f03', 'GM-420', { middleEmulation: null })];
     GLib.file_set_contents(configPath, JSON.stringify({
-        bars: [], input: { mouse: { leftHanded: false, buttons: { back: 'overview' } }, keyboard: { repeatRate: 40 } },
+        bars: [], input: { mouse: { leftHanded: false, buttons: { back: 'overview', 276: 'close' } }, keyboard: { repeatRate: 40 } },
     }));
     openPage();
     await until(() => labels().includes('Device'), 'the page lists the devices');
@@ -216,12 +216,19 @@ async function runChild() {
     control('Side button', Gtk.DropDown).set_selected(0);
     assert(!('side' in saved().inputDevices.mouse['1b1c:2b2a'].buttons), 'but not when all mice do that already');
 
+    assert(control('Extra button', Gtk.DropDown).get_selected() === 7, 'a button given by its number');
+    control('Extra button', Gtk.DropDown).set_selected(0);
+    assert(saved().inputDevices.mouse['1b1c:2b2a'].buttons.extra === 'none', 'Send to app counts for it too');
+
     pick(2);
     assert(!control('Left-handed', Gtk.Switch).get_active(), 'another mouse has its own page');
     assert(!labels().includes('Middle-click emulation'), 'a setting that this mouse does not have');
     pick(0);
     assert(!control('Left-handed', Gtk.Switch).get_active() && labels().includes('Touchpad'), 'all mice');
     assert(labels().includes('4 settings customized, 2 of them for single devices'), 'the count');
+
+    control('Extra button', Gtk.DropDown).set_selected(0);
+    assert(Object.keys(saved().input.mouse.buttons).join() === 'back', 'and on all mice');
 
     // A new mouse shows up in the open page, and one that goes away leaves it.
     pick(1);
@@ -237,7 +244,23 @@ async function runChild() {
     core.emit_signal('InputDevicesChanged', null);
     await until(() => names().length === 4, 'it is back');
 
+    // A slider value that still waits to be saved survives a redraw.
+    const speeds = () => Object.entries(saved().inputDevices.mouse).map(([id, own]) => `${id} ${own.scrollSpeed}`);
     pick(1);
+    control('Scroll speed', Gtk.Scale).set_value(2);
+    pick(2);
+    assert(speeds().join() === '1b1c:2b2a 2', `another device picked: ${speeds()}`);
+    pick(1);
+    holding = true;
+    core.emit_signal('InputDevicesChanged', null);
+    await until(() => held.length === 1, 'the page reads the devices again');
+    control('Scroll speed', Gtk.Scale).set_value(3);
+    held.shift()();
+    holding = false;
+    await wait(300);
+    assert(speeds().join() === '1b1c:2b2a 3', `the list of devices redrawn: ${speeds()}`);
+    assert(control('Scroll speed', Gtk.Scale).get_value() === 3, 'and the slider shows it');
+
     assert(control('Left-handed', Gtk.Switch).get_active(), 'with the settings it had');
     reset();
     await until(() => labels().includes('No settings of its own'), 'its settings are gone');

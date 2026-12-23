@@ -48,11 +48,11 @@ const FALLBACK = {
 // Core's config uses them) and what they can be told to do. The main three are
 // deliberately not here: rebinding them would take the pointer away from every app.
 const EXTRA_BUTTONS = [
-    ['back', 'Back button'],
-    ['forward', 'Forward button'],
-    ['side', 'Side button'],
-    ['extra', 'Extra button'],
-    ['task', 'Task button'],
+    ['back', 'Back button', 278],
+    ['forward', 'Forward button', 277],
+    ['side', 'Side button', 275],
+    ['extra', 'Extra button', 276],
+    ['task', 'Task button', 279],
 ];
 const BUTTON_ACTIONS = [
     ['none', 'Send to app', 'Send to app (default)'],
@@ -128,52 +128,52 @@ function shortNames(dd) {
     dd.set_factory(factory);
 }
 
+// Coalesce a drag: a `value-changed` per pixel would be a config write and a bus
+// round-trip per pixel. 120 ms after the last move is still "instant" to a hand on
+// a slider. The page takes over what still waits when it replaces the scale: it
+// calls the function given to `onPending`, with true to save the value now, else to
+// drop it. (Gtk.Widget::destroy can't do this job. In GJS it is emitted from
+// dispose, which the JS wrapper's own reference postpones.)
+function saveLater(scale, onPending, onSet) {
+    let pending = 0;
+    const save = () => onSet(Math.round(scale.get_value() * 100) / 100);
+    scale.connect('value-changed', () => {
+        if (pending) GLib.source_remove(pending);
+        pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            pending = 0;
+            save();
+            return GLib.SOURCE_REMOVE;
+        });
+    });
+    onPending((keep) => {
+        if (!pending) return;
+        GLib.source_remove(pending);
+        pending = 0;
+        if (keep) save();
+    });
+}
+
 // A speed slider bound to one device class. -1 .. 1 is libinput's own
 // normalized range; the tick at 0 is the hardware's neutral speed.
-function speedRow(title, current, onCancel, onSet) {
+function speedRow(title, current, onPending, onSet) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1, 1, 0.05);
     scale.set_size_request(220, -1);
     scale.set_draw_value(false);
     scale.add_mark(0, Gtk.PositionType.BOTTOM, null);
     scale.set_value(current);
-    // Coalesce the drag: a `value-changed` per pixel would be a config write
-    // and a bus round-trip per pixel. 120 ms after the last move is still
-    // "instant" to a hand on a slider.
-    let pending = 0;
-    scale.connect('value-changed', () => {
-        if (pending) GLib.source_remove(pending);
-        pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-            pending = 0;
-            onSet(Math.round(scale.get_value() * 100) / 100);
-            return GLib.SOURCE_REMOVE;
-        });
-    });
-    // The page owns the cancel: a rebuild replaces this scale while its debounce
-    // is still pending, and letting that fire would write a value the user has
-    // already moved past. (Gtk.Widget::destroy can't do this job — in GJS it is
-    // emitted from dispose, which the JS wrapper's own reference postpones.)
-    onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
+    saveLater(scale, onPending, onSet);
     return row(title, 'Left is slower, right is faster', scale);
 }
 // Scroll distance per notch / per finger-length, as a multiplier on what the
 // device reports. libinput has no such setting — the compositor scales the
 // events — so this is the one GNOME famously cannot offer. 1.0 = as reported.
-function scrollRow(title, current, onCancel, onSet) {
+function scrollRow(title, current, onPending, onSet) {
     const scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.25, 4, 0.05);
     scale.set_size_request(220, -1);
     scale.set_draw_value(false);
     scale.add_mark(1, Gtk.PositionType.BOTTOM, null);
     scale.set_value(Number.isFinite(current) ? current : 1);
-    let pending = 0;
-    scale.connect('value-changed', () => {
-        if (pending) GLib.source_remove(pending);
-        pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-            pending = 0;
-            onSet(Math.round(scale.get_value() * 100) / 100);
-            return GLib.SOURCE_REMOVE;
-        });
-    });
-    onCancel(() => { if (pending) GLib.source_remove(pending); pending = 0; });
+    saveLater(scale, onPending, onSet);
     return row(title, 'Left is shorter, right is further per scroll step', scale);
 }
 
@@ -273,6 +273,7 @@ function build(ctx) {
         const read = ++reads;
         const reported = await inputState();
         if (destroyed || read !== reads) return;
+        settle(true); // while `target` is still the device it was for
         if (reported) {
             live = reported;
             models = modelsIn(live);
@@ -324,6 +325,7 @@ function build(ctx) {
         if (!models.length) return;
         const names = ['All mice and touchpads', ...models.map((m) => m.label)];
         pickerRow = comboRow('Device', pickerText(), names, models.indexOf(target) + 1, (i) => {
+            settle(true);
             target = models[i - 1] ?? null;
             rebuild();
         });
@@ -336,27 +338,26 @@ function build(ctx) {
     const content = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 14 });
     box.append(content);
 
-    // Debounce cancels for the sliders currently on screen; dropped and rebuilt
-    // with them.
-    let cancels = [];
-    const cancelPending = () => {
-        for (const fn of cancels) fn();
-        cancels = [];
+    // The sliders on screen that may still have a value to save, see saveLater().
+    let sliders = [];
+    const settle = (save) => {
+        for (const fn of sliders) fn(save);
     };
 
     const clear = () => {
-        cancelPending();
+        settle(false);
+        sliders = [];
         clearCard(content);
     };
 
     const mouseGroup = () => group('Mouse', [
-        has('speed') && speedRow('Pointer speed', valueOf('mouse', 'speed'), (c) => cancels.push(c),
+        has('speed') && speedRow('Pointer speed', valueOf('mouse', 'speed'), (fn) => sliders.push(fn),
             (v) => set('mouse', 'speed', v)),
         has('accel') && switchRow('Mouse acceleration', 'Turn off for a flat 1:1 pointer profile.',
             valueOf('mouse', 'accel'), (on) => set('mouse', 'accel', on)),
         has('naturalScroll') && switchRow('Natural scrolling', 'Content follows the wheel',
             valueOf('mouse', 'naturalScroll'), (on) => set('mouse', 'naturalScroll', on)),
-        scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (c) => cancels.push(c),
+        scrollRow('Scroll speed', valueOf('mouse', 'scrollSpeed'), (fn) => sliders.push(fn),
             (v) => set('mouse', 'scrollSpeed', v)),
         has('leftHanded') && switchRow('Left-handed', 'Swap primary and secondary buttons',
             valueOf('mouse', 'leftHanded'), (on) => set('mouse', 'leftHanded', on)),
@@ -365,13 +366,13 @@ function build(ctx) {
     ].filter(Boolean));
 
     const touchpadGroup = () => group('Touchpad', [
-        has('speed') && speedRow('Touchpad speed', valueOf('touchpad', 'speed'), (c) => cancels.push(c),
+        has('speed') && speedRow('Touchpad speed', valueOf('touchpad', 'speed'), (fn) => sliders.push(fn),
             (v) => set('touchpad', 'speed', v)),
         has('accel') && switchRow('Touchpad acceleration', null,
             valueOf('touchpad', 'accel'), (on) => set('touchpad', 'accel', on)),
         has('naturalScroll') && switchRow('Natural scrolling', 'Content follows your fingers',
             valueOf('touchpad', 'naturalScroll'), (on) => set('touchpad', 'naturalScroll', on)),
-        scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (c) => cancels.push(c),
+        scrollRow('Scroll speed', valueOf('touchpad', 'scrollSpeed'), (fn) => sliders.push(fn),
             (v) => set('touchpad', 'scrollSpeed', v)),
         has('tapToClick') && switchRow('Tap to click', 'Tap the touchpad to click',
             valueOf('touchpad', 'tapToClick'), (on) => set('touchpad', 'tapToClick', on)),
@@ -388,19 +389,22 @@ function build(ctx) {
     // one mouse it is written down when the setting for all mice says otherwise.
     const buttonsGroup = () => {
         const plain = (v) => (v && typeof v === 'object' ? v : {});
-        const all = plain(cfg.mouse.buttons);
-        const bound = target ? { ...all, ...plain(ownOf(target).buttons) } : all;
+        // The Core also takes a button's number for its name.
+        const bound = (buttons, name, code) => plain(buttons)[name] ?? plain(buttons)[code];
         return group(
             'Extra mouse buttons',
-            EXTRA_BUTTONS.map(([name, label]) => {
-                const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (bound[name] || 'none'));
+            EXTRA_BUTTONS.map(([name, label, code]) => {
+                const now = (target && bound(ownOf(target).buttons, name, code))
+                    ?? bound(cfg.mouse.buttons, name, code);
+                const cur = BUTTON_ACTIONS.findIndex(([a]) => a === (now || 'none'));
                 const r = comboRow(label, null, BUTTON_ACTIONS.map(([, l]) => l), Math.max(0, cur), (i) => {
                     // Read the file as it is now, not the render-time snapshot,
                     // so two picks in a row do not undo each other.
                     const latest = inputConfig();
                     const next = { ...plain((target ? latest.models.mouse[target.id] : latest.mouse)?.buttons) };
                     const action = BUTTON_ACTIONS[i][0];
-                    if (action === 'none' && !(target && plain(latest.mouse.buttons)[name])) delete next[name];
+                    delete next[code];
+                    if (action === 'none' && !(target && bound(latest.mouse.buttons, name, code))) delete next[name];
                     else next[name] = action;
                     set('mouse', 'buttons', next);
                 });
@@ -423,7 +427,7 @@ function build(ctx) {
 
         const reset = () => {
             // A slider save still waiting for its debounce would undo the reset.
-            for (const cancel of cancels) cancel();
+            settle(false);
             // Only the pointer classes: this page doesn't own key repeat.
             if (!clearInputOptions(target ? [target.kind] : ['mouse', 'touchpad'], target?.id ?? null)) {
                 ctx.oops('Could not reset pointer settings. config.json is unreadable, unwritable, invalid, or was changed elsewhere. Try again.');
@@ -450,7 +454,7 @@ function build(ctx) {
         destroyed = true;
         unwatch();
         gestures?.teardown();
-        cancelPending();
+        settle(false);
         if (pendingRebuild) GLib.source_remove(pendingRebuild);
         pendingRebuild = 0;
     });
