@@ -41,7 +41,7 @@ export function folders({ settings, areas }) {
     const { folder, drive, skip = {} } = settings;
     if (!drive) return [{ path: folder, shared: false }];
     const on = areas?.filter(a => a.enabled)
-        ?? Object.entries(drive).filter(([name, key]) => key && !(name in skip)).map(([name, key]) => ({ name, shared: key.startsWith('shared:') }));
+        ?? Object.entries(drive).filter(([name, key]) => key && !Object.hasOwn(skip, name)).map(([name, key]) => ({ name, shared: key.startsWith('shared:') }));
     return on.map(a => ({ path: `${folder}/${a.name}`, shared: a.shared }));
 }
 

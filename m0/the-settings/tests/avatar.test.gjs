@@ -63,5 +63,10 @@ let ranCancelled = false;
 try { await loadAvatar(path('source.jpg'), cancelled); ranCancelled = true; }
 catch { /* expected */ }
 check('avatar load honors a cancelled cancellable', !ranCancelled);
+// A camera held upright stores the picture lying down, with a note to turn it.
+const note = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+GLib.file_set_contents(path('turned.jpg'), new Uint8Array([...data.subarray(0, 2), ...note, ...data.subarray(2)]));
+const turned = await loadAvatar(path('turned.jpg'));
+check('a picture with a note to turn it stands upright', turned.get_width() === 32 && turned.get_height() === 64);
 const preview = await loadAvatar(path('source.jpg'));
 check('preview uses the bounded loader and fits within 64 pixels', preview.get_width() === 64 && preview.get_height() === 32);

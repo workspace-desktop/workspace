@@ -142,9 +142,11 @@ def move(name, source, new_name, target):
 
 
 def put_back(slot, token, files, info):
-    """Move an entry and its record back to the Trash, under the token if the old name is taken.
+    """Move an entry and its record back to the Trash.
 
-    A run can stop after any of the moves. The next one must then choose the same name.
+    Both get the token as their name, which nobody else uses. So neither move can meet
+    another file, and a run that stops after the first one leaves the second to the next
+    run. File managers show and restore the name in the record.
     """
     # On overlayfs a folder that is already open does not list what came in later.
     with directory(".", slot) as fresh:
@@ -152,24 +154,16 @@ def put_back(slot, token, files, info):
     if not names:
         return
     # The entry comes in first and goes out last, so what is alone here is the entry.
-    name, record = names[0], names[1] if len(names) > 1 else None
-    renamed = not record and exists(info, f"{token}.trashinfo")
-    for new_name in (token,) if renamed else (name, token):
-        if exists(files, new_name):
-            continue
+    name = names[0]
+    if len(names) > 1:
+        move(names[1], slot, f"{token}.trashinfo", info)
+    elif not exists(info, f"{token}.trashinfo"):
+        # Its record never came in, so it still has the old name.
         try:
-            if record:
-                move(record, slot, f"{new_name}.trashinfo", info)
-            try:
-                move(name, slot, new_name, files)
-            except FileExistsError:
-                if record:
-                    move(f"{new_name}.trashinfo", info, record, slot)
-                raise
-            return
+            return move(name, slot, name, files)
         except FileExistsError:
-            continue
-    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+            pass
+    move(name, slot, token, files)
 
 
 def finish(work, files, info, device):
@@ -205,14 +199,18 @@ def remove_expired(work, files, info, name, saved, device):
             moved, written = entry_stat(slot, name), entry_stat(slot, record)
             if (moved.st_ino, written.st_ino, written.st_mtime_ns) == (entry.st_ino, saved[1], saved[3]):
                 os.rename(folder, f"expired-{token}", src_dir_fd=work, dst_dir_fd=work)
+                folder = f"expired-{token}"
                 try:
                     remove_entry(slot, name, moved, device)
-                    os.unlink(record, dir_fd=slot)
-                finally:
+                except BaseException:
                     # What could not be deleted goes back, also when a later run has to do it.
-                    os.rename(f"expired-{token}", folder, src_dir_fd=work, dst_dir_fd=work)
+                    os.rename(folder, f"new-{token}", src_dir_fd=work, dst_dir_fd=work)
+                    folder = f"new-{token}"
+                    raise
+                os.unlink(record, dir_fd=slot)
         finally:
-            put_back(slot, token, files, info)
+            if folder.startswith("new-"):
+                put_back(slot, token, files, info)
             os.rmdir(folder, dir_fd=work)
 
 

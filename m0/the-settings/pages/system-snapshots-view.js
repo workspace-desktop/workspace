@@ -237,14 +237,16 @@ export function mount(ctx, widget, box) {
     const stops = [];
     // Settings keeps pages alive in a stack. Recheck installed tools on return.
     let tools;
+    let visit = 0;
     let system;
     let previous = '';
     let optional = false;
     const reader = refresher(ctx, reading, async (closed) => {
         if (!widget.get_mapped()) return;
         if (!tools) {
+            const mine = visit;
             const found = await Snap.discover(btrfs, options.root);
-            if (closed() || !widget.get_mapped()) return;
+            if (closed() || !widget.get_mapped() || mine !== visit) return;
             tools = found;
             if (tools.units?.length) {
                 system = Gio.DBus.system;
@@ -292,6 +294,7 @@ export function mount(ctx, widget, box) {
     const stop = () => {
         for (const unsubscribe of stops.splice(0)) unsubscribe();
         tools = null;
+        visit++;
     };
     const map = widget.connect('map', () => reader.run());
     const unmap = widget.connect('unmap', stop);

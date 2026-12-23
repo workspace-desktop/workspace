@@ -15,6 +15,7 @@ SPEC.loader.exec_module(PASSWORD)
 MOCK = r"""
 import sys
 import termios
+import time
 
 def hide_input():
     fd = sys.stdin.fileno()
@@ -23,6 +24,11 @@ def hide_input():
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
 
 def read(prompt, expected):
+    if "split" in sys.argv[1]:
+        sys.stdout.write(prompt[:-1])
+        sys.stdout.flush()
+        time.sleep(0.1)
+        prompt = " "
     sys.stdout.write(prompt)
     sys.stdout.flush()
     value = sys.stdin.buffer.readline()
@@ -41,7 +47,7 @@ bad_prompt = {
 if bad_prompt:
     read(bad_prompt, b"")
     sys.exit(1)
-if mode != "no-current":
+if not mode.startswith("no-current"):
     read("(current) UNIX password: ", b"current secret")
 if mode == "bad-current":
     sys.exit(1)
@@ -56,6 +62,11 @@ class PasswordTest(unittest.TestCase):
     def converse(self, mode, current=b"current secret", timeout=3):
         argv = (sys.executable, "-I", "-c", MOCK, mode)
         return PASSWORD.converse(argv, current, "new secret ä".encode(), timeout)
+
+    def test_the_space_after_a_prompt_can_come_later(self):
+        for mode in ("split", "no-current split"):
+            current = b"" if mode.startswith("no") else b"current secret"
+            self.assertEqual(self.converse(mode, current), 0)
 
     def test_password_change_uses_three_prompts_without_echo(self):
         self.assertEqual(self.converse("normal"), 0)

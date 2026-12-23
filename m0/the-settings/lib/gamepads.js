@@ -191,12 +191,15 @@ export function watchGamepads(update) {
     const cancel = new Gio.Cancellable();
     const subs = [];
     let bus = null;
+    // An answer that a signal overtook is older than what the signal said.
+    let turn = 0;
     const fetch = () => {
+        const mine = ++turn;
         bus.call('org.theshell.Core', '/org/theshell/Core', 'org.freedesktop.DBus.Properties', 'Get',
             new GLib.Variant('(ss)', ['org.theshell.Core1', 'Gamepads']),
             new GLib.VariantType('(v)'), Gio.DBusCallFlags.NO_AUTO_START, 2000, cancel,
             (c, res) => {
-                if (cancel.is_cancelled()) return;
+                if (cancel.is_cancelled() || mine !== turn) return;
                 try {
                     update(parsePads(c.call_finish(res).get_child_value(0).get_variant().deepUnpack()));
                 } catch {
@@ -217,12 +220,15 @@ export function watchGamepads(update) {
             Gio.DBusSignalFlags.NONE, (_c, _s2, _p, _i, _m, params) => {
                 if (cancel.is_cancelled()) return;
                 const val = params.get_child_value(1).lookup_value('Gamepads', null);
-                if (val) update(parsePads(val.deepUnpack()));
+                if (!val) return;
+                turn++;
+                update(parsePads(val.deepUnpack()));
             }));
         subs.push(bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
             'NameOwnerChanged', '/org/freedesktop/DBus', 'org.theshell.Core',
             Gio.DBusSignalFlags.NONE, (_c, _s2, _p, _i, _m, params) => {
                 if (cancel.is_cancelled()) return;
+                turn++;
                 if (params.get_child_value(2).get_string()[0]) fetch();
                 else update(null);
             }));

@@ -45,7 +45,7 @@ export function mountOf(path, mountinfo) {
 
 /**
  * The drives under a mounted folder, and how trim gets there:
- * { names, top, blocked, encrypted, mount } or null for a network drive.
+ * { names, mount, blocked: drive -> layer that holds trim back } or null for a network drive.
  */
 export function below(path, files = FILES) {
     const mount = mountOf(path, files.text('/proc/self/mountinfo') ?? '');
@@ -61,23 +61,26 @@ export function below(path, files = FILES) {
             if (devices.includes(top)) starts = devices;
         }
     }
-    const names = new Set();
-    let blocked = null;
-    const visit = (name, depth = 0) => {
+    const layers = new Map(); // drive -> the layer that holds trim back, or null
+    const visit = (start, depth = 0, layer = null) => {
+        // A partition has nothing under it. What it is on, such as a RAID, can.
+        const name = files.number(`${BLOCK}/${start}/partition`) === null ? start : parent(start);
         const under = files.list(`${BLOCK}/${name}/slaves`);
         if (depth < 8 && under.length) {
-            for (const next of under) visit(next, depth + 1);
-            if (!passes(name) && under.some(passes)) blocked ??= name;
-        } else names.add(files.number(`${BLOCK}/${name}/partition`) === null ? name : parent(name));
+            const held = !passes(name) && under.some(passes) ? name : layer;
+            for (const next of under) visit(next, depth + 1, held);
+        } else layers.set(name, layers.get(name) ?? layer);
     };
     for (const name of starts) visit(name);
-    const uuid = files.text(`${BLOCK}/${blocked}/dm/uuid`) ?? '';
-    const layer = blocked && {
-        name: files.text(`${BLOCK}/${blocked}/dm/name`) ?? blocked,
-        // The setting that lets trim through is kept in the header of LUKS 2.
-        encrypted: uuid.startsWith('CRYPT-'), luks2: uuid.startsWith('CRYPT-LUKS2-'),
+    const about = (name) => {
+        const uuid = files.text(`${BLOCK}/${name}/dm/uuid`) ?? '';
+        return {
+            name: files.text(`${BLOCK}/${name}/dm/name`) ?? name,
+            // The setting that lets trim through is kept in the header of LUKS 2.
+            encrypted: uuid.startsWith('CRYPT-'), luks2: uuid.startsWith('CRYPT-LUKS2-'),
+        };
     };
-    return { names: [...names], mount, blocked: layer };
+    return { names: [...layers.keys()], mount, blocked: new Map([...layers].filter(([, l]) => l).map(([drive, l]) => [drive, about(l)])) };
 }
 
 /** Is this folder in the list that the weekly trim goes through? */
@@ -85,7 +88,9 @@ export function inFstab(path, fstab) {
     const lines = (fstab ?? '').split('\n').map((l) => l.trim().split(/\s+/)).filter((l) => l[1] && !l[0].startsWith('#'));
     // Without any entry, fstrim takes every mounted file system.
     if (!lines.length) return true;
+    const root = path.replace(/\/+$/, '') === '';
     const entry = lines.find((l) => plain(l[1]).replace(/\/+$/, '') === path.replace(/\/+$/, ''));
+    if (root && !entry) return true; // fstrim adds the root on its own.
     return !!entry && !(entry[3] ?? '').split(',').includes('X-fstrim.notrim');
 }
 
@@ -159,7 +164,7 @@ export function fromAta(p, table) {
     const life = table.find(([, name, , value]) => LIFE.includes(name) && value >= 0 && value <= 100);
     // udisks: 2 is milliseconds, 3 sectors, 4 thousandths of a kelvin.
     const unit = (v, kind) => (kind === 3 ? `${v} sectors` : kind === 2 ? `${Math.round(v / 3600000)} hours`
-        : kind === 4 ? `${kelvin(v / 1000)} °C` : String(v));
+        : kind === 4 ? `${kelvin(v / 1000)} °C` : kind === 1 ? String(v) : null); // 0: the number has no meaning.
     return {
         warnings: p.SmartFailing || p.SmartNumAttributesFailing > 0 ? ['failing'] : [],
         used: life ? 100 - life[3] : null,
@@ -171,7 +176,7 @@ export function fromAta(p, table) {
         test: p.SmartSelftestStatus ?? '', left: p.SmartSelftestPercentRemaining ?? -1,
         values: table.map(([id, name, , value, worst, limit, pretty, kind]) => ({
             name: `${id} ${name.replaceAll('-', ' ')}`,
-            value: unit(pretty, kind),
+            value: unit(pretty, kind) ?? 'Not known',
             detail: value < 0 ? null : `Score ${value}, lowest ${worst}, fails at ${limit}`,
         })),
     };
@@ -263,10 +268,11 @@ export async function read(path, { fresh = false, cancel = null, files = FILES, 
         timerPromise,
         Promise.all(under.names.map((name) => {
             if (!cache) return readOne(name);
-            let pending = cache.get(name);
+            let pending = fresh ? null : cache.get(name);
             if (!pending) {
                 pending = readOne(name);
                 cache.set(name, pending);
+                pending.catch(() => { if (cache.get(name) === pending) cache.delete(name); });
             }
             return pending;
         })),
@@ -280,13 +286,13 @@ export async function read(path, { fresh = false, cancel = null, files = FILES, 
                 state: trimState({
                     rotational: d.rotational,
                     supported: (files.number(`${block}/queue/discard_max_bytes`) ?? 0) > 0,
-                    blocked: !!under.blocked,
+                    blocked: under.blocked.has(d.name),
                     options: under.mount.options,
                     timer: timer.on,
                     listed,
                 }),
                 timer,
-                layer: under.blocked,
+                layer: under.blocked.get(d.name) ?? null,
                 // Sectors the kernel told the drive to forget since the computer started.
                 bytes: Number((files.text(`${block}/stat`) ?? '').split(/\s+/)[13] ?? 0) * 512,
             };
@@ -310,7 +316,8 @@ export async function trimNow(cancel) {
         if (cancel?.is_cancelled()) return;
         const state = await property(bus, SYSTEMD, unit, `${SYSTEMD}.Unit`, 'ActiveState', { cancel });
         if (state === 'failed') throw new Error('The trim did not finish.');
-        if (state === 'inactive') return;
+        // A job that still waits for another unit leaves the state at inactive.
+        if (state === 'inactive' && !(await property(bus, SYSTEMD, unit, `${SYSTEMD}.Unit`, 'Job', { cancel }))[0]) return;
     }
 }
 

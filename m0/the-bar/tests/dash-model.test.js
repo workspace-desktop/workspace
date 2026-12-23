@@ -178,6 +178,10 @@ import {
     assert.equal(c.set('huge', 500), false);
     assert.ok(!c.has('huge') && c.has('y') && c.has('z'));
     assert.equal(c.total, 80);
+    // So is a new value for a key that is there, and the old value stays.
+    assert.equal(c.set('y', 500), false);
+    assert.equal(c.get('y'), 30);
+    assert.equal(c.total, 80);
     assert.equal(c.set('fits', 100), true);
     assert.equal(c.size, 1);
     assert.equal(c.total, 100);

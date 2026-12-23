@@ -631,6 +631,8 @@ export function watchBluezState(onChange, {
         });
         subscribe(BLUEZ, PROPS_IFACE, 'PropertiesChanged', null, DEVICE_IFACE, (objPath, params) => {
             const props = params.get_child_value(1);
+            // The signal has only what changed. Read a device that is not in the list as a whole.
+            if (ready && !devices.has(objPath) && (lookupBool(props, 'Paired') || lookupBool(props, 'Connected'))) sync();
             recordAndApply((_a, d) => applyDeviceProps(d, objPath, props, maxDevices));
         });
         subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',

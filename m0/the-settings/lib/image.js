@@ -4,7 +4,8 @@ import GLib from 'gi://GLib';
 const worker = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('image-worker.js').get_path();
 
 // One fixed-size RGBA frame per child. Closing the page must stop the
-// decoder too, so cancel the process as well as the read.
+// decoder too, so cancel the process as well as the read. Without `maxDecode`
+// one more byte says whether the picture was turned to height x width.
 export function imagePixels(path, width, height, cancellable, maxDecode = 0) {
     return new Promise((resolve, reject) => {
         const cancelled = () => Object.assign(new Error('cancelled'), { cancelled: true });
@@ -32,7 +33,7 @@ export function imagePixels(path, width, height, cancellable, maxDecode = 0) {
             try {
                 const [, bytes] = p.communicate_finish(result);
                 if (cancellable?.is_cancelled()) throw cancelled();
-                if (!p.get_successful() || bytes.get_size() !== width * height * 4)
+                if (!p.get_successful() || bytes.get_size() !== width * height * 4 + (maxDecode ? 0 : 1))
                     throw new Error('Could not decode image');
                 resolve(bytes);
             } catch (e) {

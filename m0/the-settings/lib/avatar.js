@@ -62,7 +62,8 @@ async function withAvatar(source, size, use, cancellable = null) {
         const w = Math.max(1, Math.round(width * scale));
         const h = Math.max(1, Math.round(height * scale));
         const pixels = await imagePixels(imagePath, w, h, cancellable);
-        const image = GdkPixbuf.Pixbuf.new_from_bytes(pixels, GdkPixbuf.Colorspace.RGB, true, 8, w, h, w * 4);
+        const [across, down] = pixels.get_data()[w * h * 4] ? [h, w] : [w, h];
+        const image = GdkPixbuf.Pixbuf.new_from_bytes(pixels, GdkPixbuf.Colorspace.RGB, true, 8, across, down, across * 4);
         if (cancellable?.is_cancelled()) throw new Error('Avatar load cancelled');
         return await use(image, png);
     } finally {

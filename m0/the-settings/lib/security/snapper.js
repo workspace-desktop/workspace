@@ -224,12 +224,10 @@ async function updateHook(root, executable) {
     if (!files.length) return dnf4;
     const actions = settings(await read(`${dnf}/actions.conf`), 'main');
     if (!yes(actions.enabled)) return dnf4;
-    for (const file of files) {
-        const text = (await readConfig(file))?.replaceAll('\\ ', ' ');
-        if (/^pre_transaction:.*\bsnapper create\b/m.test(text)
-            && /^post_transaction:.*\bsnapper create\b/m.test(text)) return 'DNF 5';
-    }
-    return dnf4;
+    // The two lines may stand in two files.
+    const text = (await Promise.all(files.map(readConfig))).join('\n').replaceAll('\\ ', ' ');
+    return /^pre_transaction:.*\bsnapper create\b/m.test(text)
+        && /^post_transaction:.*\bsnapper create\b/m.test(text) ? 'DNF 5' : dnf4;
 }
 
 // Check the tools once per page visit. An installed program alone tells us
@@ -247,8 +245,9 @@ export async function discover(btrfs, root = '') {
     const ts = file('/etc/timeshift/timeshift.json') ? '/etc/timeshift/timeshift.json' : '/etc/timeshift.json';
     // Main.vala cron_job_update uses one hourly check for every interval
     // except startup. The startup job has its own file.
-    const hourly = file('/etc/cron.d/timeshift-hourly');
-    const boot = file('/etc/cron.d/timeshift-boot');
+    // An empty file, or one with only comments, starts nothing.
+    const cron = async (path) => file(path) && /^[^#\n]*\btimeshift\b/m.test(await read(path) ?? 'timeshift');
+    const [hourly, boot] = await Promise.all(['/etc/cron.d/timeshift-hourly', '/etc/cron.d/timeshift-boot'].map(cron));
     const timeshift = file(ts) || hourly || boot
         ? { config: timeshiftConfig(await read(ts)), app: app('Timeshift', 'timeshift-gtk'), hourly, boot } : null;
     const snapper = btrfs && executable('/usr/bin/snapper');

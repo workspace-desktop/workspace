@@ -62,6 +62,7 @@ export function watchPowerProfiles({ Gio, GLib }, cancellable, listeners, done) 
                 let owner = name;
                 let cache = initial;
                 let refreshCancel = null;
+                let ownerNews = false; // A newer refresh must not swallow this.
                 let propsSub = 0;
                 let ownerSub = 0;
 
@@ -78,7 +79,10 @@ export function watchPowerProfiles({ Gio, GLib }, cancellable, listeners, done) 
                         if (refreshCancel === myCancel) refreshCancel = null;
                         if (closed || myCancel.is_cancelled()) return;
                         if (fresh) cache = fresh;
-                        notify();
+                        const news = ownerNews;
+                        ownerNews = false;
+                        notify?.();
+                        if (news) listeners?.onOwnerChanged?.(owner);
                     });
                 };
 
@@ -114,12 +118,14 @@ export function watchPowerProfiles({ Gio, GLib }, cancellable, listeners, done) 
                         if (!newOwner) {
                             cancelRefresh();
                             owner = null;
+                            ownerNews = false;
                             cache.clear();
                             listeners?.onOwnerChanged?.(null);
                             return;
                         }
                         owner = newOwner;
-                        refresh(() => listeners?.onOwnerChanged?.(owner));
+                        ownerNews = true;
+                        refresh();
                     });
 
                 done({

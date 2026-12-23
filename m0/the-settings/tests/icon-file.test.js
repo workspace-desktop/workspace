@@ -36,9 +36,6 @@ is('nothing', false, '');
 is('a format whose size is not read', false, 'GIF89a\xff\xff\xff\xff');
 is('more than 2 MB', false, new Uint8Array(2 * 1024 * 1024 + 1).fill(60));
 is('an XPM', true, '/* XPM */\nstatic char *x[] = {"1 1 1 1", "a c #fff", "a"};');
-is('an XPM with comments', true, '/* XPM */\nstatic char * x[] = {\n/* columns rows colors */\n"16 16 2 1 ",');
-is('a huge XPM', false, '/* XPM */\nstatic char *x[] = {"30000 30000 1 1", "a c #fff", "a"};');
-is('an XPM with its size hidden', false, '/* XPM */\n/***/ {"1 1 1 1"} */ x = {"30000 30000 1 1", "a c #fff"};');
 
 is('an SVG', true, svg('<path d="M0 0h1v1z"/>', '<?xml version="1.0" encoding="UTF-8"?>\n'));
 is('an SVG with plain entities', true, svg('<g/>', '<!DOCTYPE svg [<!ENTITY ns "http://example.org/">]>\n'));

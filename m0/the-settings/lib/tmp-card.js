@@ -26,17 +26,22 @@ export function tmpCard(ctx, io = run) {
     card.visible = false;
     let closed = false, asking = false, busy = false, turn = 0;
 
-    async function change(args) {
+    /** One command, or several in a row. Nothing else can be changed until the card is drawn again. */
+    async function change(...commands) {
         busy = true;
         card.sensitive = false;
-        const result = await io(args).catch((e) => ({ ok: false, stderr: String(e.message ?? e) }));
-        busy = false;
-        if (closed) return;
-        card.sensitive = true;
-        // Closing the password question is an answer, not a failure.
-        if (!result?.ok && !/Request dismissed/.test(result?.stderr ?? ''))
-            ctx.oops((result?.stderr ?? '').trim().replace(/^workspace-tmp: /, ''), 'Could not change /tmp');
+        for (const args of commands) {
+            const result = await io(args).catch((e) => ({ ok: false, stderr: String(e.message ?? e) }));
+            if (closed) return;
+            if (result?.ok) continue;
+            // Closing the password question is an answer, not a failure.
+            if (!/Request dismissed/.test(result?.stderr ?? ''))
+                ctx.oops((result?.stderr ?? '').trim().replace(/^workspace-tmp: /, ''), 'Could not change /tmp');
+            break;
+        }
         await load();
+        busy = false;
+        if (!closed) card.sensitive = true;
     }
 
     function askFirst(message, detail, action, args) {
@@ -70,10 +75,8 @@ export function tmpCard(ctx, io = run) {
         }));
         if (status.restart) addRow(card._card, row('Restart to finish', `After the next restart /tmp is ${placeText(status.next).replace(/^./, (c) => c.toLowerCase())}.`));
         if (status.by === 'workspace' || status.ownRule) {
-            addRow(card._card, buttonRow('Go back to the system setup', 'Takes away what Settings changed for /tmp.', 'Undo', async () => {
-                if (busy) return;
-                if (status.by === 'workspace') await change(['place', 'default']);
-                if (!closed && status.ownRule) await change(['clean', 'default']);
+            addRow(card._card, buttonRow('Go back to the system setup', 'Takes away what Settings changed for /tmp.', 'Undo', () => {
+                if (!busy) change(...(status.by === 'workspace' ? [['place', 'default']] : []), ...(status.ownRule ? [['clean', 'default']] : []));
             }));
         }
         card.visible = true;

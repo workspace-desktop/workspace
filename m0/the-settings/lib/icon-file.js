@@ -42,15 +42,11 @@ function embedded(svg) {
     return sum;
 }
 
-// The size in an XPM is the first string of the array. GTK takes it as it is,
-// also when the rows are missing.
-const XPM = /^\/\* XPM \*\/(?:[^{"/]|\/\*[^*]*\*\/)*\{(?:\s|\/\*[^*]*\*\/)*"\s*(\d+)\s+(\d+)\s/;
-
 /**
  * A regular file of at most 2 MB that is a PNG or JPEG of at most 4 million
- * pixels, an SVG whose pictures keep to the same limit, or an XPM of that size.
- * A directory, a device such as /dev/zero or a FIFO would hand GTK something it
- * cannot load or never finishes reading. Size 0 also rules out procfs files.
+ * pixels, an SVG whose pictures keep to the same limit, or an XPM. A directory,
+ * a device such as /dev/zero or a FIFO would hand GTK something it cannot load
+ * or never finishes reading. Size 0 also rules out procfs files.
  */
 export function iconFileUsable(path) {
     let stream = null;
@@ -65,10 +61,8 @@ export function iconFileUsable(path) {
         if (image) return pixels(image) <= MAX_PIXELS;
         const text = new TextDecoder();
         const start = text.decode(head.subarray(0, 256)).trimStart();
-        if (start.startsWith('/* XPM */')) {
-            const [, width, height] = XPM.exec(text.decode(head).trimStart()) ?? [];
-            return pixels({ width, height }) <= MAX_PIXELS;
-        }
+        // Text with a letter or more for each pixel. The loaders refuse one with missing rows.
+        if (start.startsWith('/* XPM */')) return true;
         if (!start.startsWith('<')) return false;
         const rest = stream.read_bytes(MAX_BYTES, null).toArray();
         const all = new Uint8Array(head.length + rest.length);

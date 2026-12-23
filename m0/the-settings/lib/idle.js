@@ -59,12 +59,15 @@ function subscribeIdle(update) {
     let bus = null;
     let propSub = 0;
     let ownerSub = 0;
+    // An answer that a signal overtook is older than what the signal said.
+    let turn = 0;
     const fetch = (conn) => {
+        const mine = ++turn;
         conn.call('org.theshell.Core', '/org/theshell/Core', 'org.freedesktop.DBus.Properties', 'Get',
             new GLib.Variant('(ss)', ['org.theshell.Core1', 'IdleStatus']),
             new GLib.VariantType('(v)'), Gio.DBusCallFlags.NO_AUTO_START, 2000, cancel,
             (c, res) => {
-                if (cancel.is_cancelled()) return;
+                if (cancel.is_cancelled() || mine !== turn) return;
                 try {
                     update(...c.call_finish(res).get_child_value(0).get_variant().deepUnpack());
                 } catch {
@@ -86,6 +89,7 @@ function subscribeIdle(update) {
                 if (cancel.is_cancelled()) return;
                 const val = params.get_child_value(1).lookup_value('IdleStatus', null);
                 if (val) {
+                    turn++;
                     update(...val.deepUnpack());
                     return;
                 }
@@ -102,6 +106,7 @@ function subscribeIdle(update) {
             Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _m, params) => {
                 if (cancel.is_cancelled()) return;
                 const newOwner = params.get_child_value(2).get_string()[0];
+                turn++;
                 if (newOwner) fetch(bus);
                 else update();
             });

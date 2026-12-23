@@ -32,7 +32,7 @@ def converse(argv, current, new, timeout=30):
     deadline = time.monotonic() + timeout
     stage = 0 if current else 1
     pending = b""
-    reaped = False
+    reaped = asked = False
     try:
         while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
             try:
@@ -45,6 +45,10 @@ def converse(argv, current, new, timeout=30):
                 break
             lines = (pending + chunk).splitlines(keepends=True)
             pending = b""
+            if lines and asked:
+                # The space after the last prompt can come in a read of its own.
+                lines[0] = lines[0].lstrip(b" ")
+                asked = not lines[0]
             for line in lines:
                 if line.endswith((b"\r", b"\n")):
                     if PROMPT_END.search(line.rstrip(b"\r\n")):
@@ -63,6 +67,7 @@ def converse(argv, current, new, timeout=30):
             if os.write(fd, secret + b"\n") != len(secret) + 1:
                 return 3
             pending = b""
+            asked = True
             stage += 1
             if time.monotonic() >= deadline:
                 return 3

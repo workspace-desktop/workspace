@@ -133,11 +133,12 @@ async function runChild() {
     const path = GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
     const write = (text) => GLib.file_set_contents(path, text);
     const read = () => new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+    let leave;
     const trial = (end) => {
         let reverted = 0;
         const problems = [];
         write('{"bars":[]}');
-        const err = trialApply({ oops: (m) => problems.push(m) }, {
+        const err = trialApply({ oops: (m) => problems.push(m), onTeardown: (fn) => { leave = fn; } }, {
             reason: 'pre-profile', what: 'the "Work" profile', onRevert: () => { reverted++; },
             apply: () => { write('{"bars":[1]}'); return null; },
         });
@@ -149,7 +150,7 @@ async function runChild() {
         return [read(), reverted];
     };
     same(trial(() => press('Keep')), ['{"bars":[1]}', 0], 'Keep keeps');
-    for (const [how, end] of [['Go back', () => press('Go back')], ['Escape', escape], ['closing it', () => question().close()]])
+    for (const [how, end] of [['Go back', () => press('Go back')], ['Escape', escape], ['closing it', () => question().close()], ['closing Settings', () => leave()]])
         same(trial(end), ['{"bars":[]}', 1], how);
 
     print('dialog.test.gjs: all assertions passed');

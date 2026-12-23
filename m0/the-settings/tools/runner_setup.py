@@ -176,7 +176,7 @@ def configure(folder, options):
     except (OSError, subprocess.TimeoutExpired):
         raise SetupError("Setup could not finish. Check the runner files and your connection.")
     if proc.returncode:
-        if b"already exists" in output or b"already been added" in output:
+        if any(s in output for s in (b"already exists", b"already been added", b"exists with the same name")):
             raise SetupError("That name is taken. Choose another runner name and try again.")
         if any(s in output for s in (b"libicu", b"dependencies", b"shared libraries", b"not found: lib")):
             raise SetupError("System libraries are missing. Check GitHub's Linux runner requirements.")

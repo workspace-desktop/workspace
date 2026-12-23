@@ -22,7 +22,7 @@ export function fakeServer(route) {
     service.connect('incoming', (_s, connection) => {
         const input = connection.get_input_stream();
         const output = connection.get_output_stream();
-        let text = '';
+        let got = new Uint8Array(0);
         // Writes queue up: the client runs on this same loop, so a blocking
         // write of more than the socket holds would never end.
         const queue = [];
@@ -61,14 +61,18 @@ export function fakeServer(route) {
             let chunk;
             try { chunk = i.read_bytes_finish(res).toArray(); } catch (e) { c.closed = true; return; }
             if (!chunk.length) { c.closed = true; return; }
-            text += new TextDecoder().decode(chunk);
-            const at = text.indexOf('\r\n\r\n');
-            const length = at < 0 ? 0 : Number(/content-length: (\d+)/i.exec(text.slice(0, at))?.[1] ?? 0);
-            if (at >= 0 && text.length >= at + 4 + length && !c.request) {
-                const [method, path] = text.split(' ', 2);
+            const more = new Uint8Array(got.length + chunk.length);
+            more.set(got);
+            more.set(chunk, got.length);
+            got = more;
+            const head = new TextDecoder('latin1').decode(got); // one letter for each byte
+            const at = head.indexOf('\r\n\r\n');
+            const length = at < 0 ? 0 : Number(/content-length: (\d+)/i.exec(head.slice(0, at))?.[1] ?? 0);
+            if (at >= 0 && got.length >= at + 4 + length && !c.request) {
+                const [method, path] = head.split(' ', 2);
                 let body = null;
-                try { body = JSON.parse(text.slice(at + 4)); } catch { /* no body */ }
-                c.request = { method, path, body, head: text.slice(0, at) };
+                try { body = JSON.parse(new TextDecoder().decode(got.subarray(at + 4))); } catch { /* no body */ }
+                c.request = { method, path, body, head: head.slice(0, at) };
                 requests.push(c.request);
                 route(c.request, c);
             }

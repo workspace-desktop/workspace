@@ -120,6 +120,7 @@ export async function exportMocks(username = GLib.get_user_name()) {
     const store = exportObject(session, PERMISSION_STORE, PERMISSION_PATH, [
         property('version', 'u'), method('List', ['s'], ['as']),
         method('Lookup', ['s', 's'], ['a{sas}', 'v']), method('DeletePermission', ['s', 's', 's']),
+        method('SetPermission', ['s', 'b', 's', 's', 'as']),
         `<signal name="Changed"><arg type="s"/><arg type="s"/><arg type="v"/><arg type="a{sas}"/></signal>`,
     ], {
         version: 2,
@@ -128,6 +129,10 @@ export async function exportMocks(username = GLib.get_user_name()) {
         DeletePermission(table, id, app) {
             events.push(['DeletePermission', [table, id, app]]);
             delete mockData[table][id][app];
+        },
+        SetPermission(table, _create, id, app, values) {
+            events.push(['SetPermission', [table, id, app, values]]);
+            (mockData[table] ??= {})[id] = { ...mockData[table][id], [app]: values };
         },
     });
 

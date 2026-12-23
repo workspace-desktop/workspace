@@ -99,9 +99,8 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
         bar.set_fraction(left() / TRIAL_SECONDS);
         return GLib.SOURCE_CONTINUE;
     });
-    // Settings quitting must not leave the timer ticking on disposed widgets or the
-    // trial guard set forever.
-    if (typeof ctx?.onTeardown === 'function') ctx.onTeardown(end);
+    // Closing Settings is no answer, so the old setup comes back, as the text says.
+    if (typeof ctx?.onTeardown === 'function') ctx.onTeardown(revert);
     win.present();
     win._buttons[1].grab_focus();
 }

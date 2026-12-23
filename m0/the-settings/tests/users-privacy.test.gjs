@@ -96,6 +96,9 @@ check('revocation calls DeletePermission for one application and record',
 check('revocation leaves the other applications and decisions',
     (await store.read()).grants.map(({ app }) => app),
     ['org.example.Backup', 'org.example.Browser', 'org.example.Maps', 'org.example.Recorder']);
+await store.revoke({ table: 'notifications', id: 'notification', app: 'org.example.Chat' });
+check('notifications are refused, because the portal allows an app without a decision',
+    mock.events.at(-1), ['SetPermission', ['notifications', 'notification', 'org.example.Chat', ['no']]]);
 check('capture indicators default on', captureIndicators(null), { camera: true, microphone: true });
 check('a camera indicator opt-out does not disable the microphone indicator',
     captureIndicators({ privacy: { cameraIndicator: false } }), { camera: false, microphone: true });

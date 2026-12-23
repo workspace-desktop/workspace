@@ -60,7 +60,11 @@ export function accountWidget({ binary, selection, select, window, privacy, loca
         render();
         const call = (op, key) => command(binary(), op, key, cancel);
         let reply = await call(next, id);
-        if (job !== cancel) return;
+        if (job !== cancel) {
+            // Signing out goes on when the page closes. What a new visit read may be older.
+            if (next === 'logout' && ['', 'status'].includes(action) && box.get_mapped()) run('status');
+            return;
+        }
         if (reply.error) {
             error = reply.error;
             if (next !== 'status') reply = await call('status', null);
@@ -94,9 +98,9 @@ export function accountWidget({ binary, selection, select, window, privacy, loca
                 await ask(window(), "You're using your ChatGPT plan",
                     'Eligible requests use your plan or credits. You can manage usage and set limits in ChatGPT settings.', true, cancel);
                 if (job !== cancel) return;
-                await call('welcome', profile);
+                const seen = await call('welcome', profile);
                 if (job !== cancel) return;
-                current().welcomed = true;
+                current().welcomed = !seen.error;
             }
         }
         action = '';

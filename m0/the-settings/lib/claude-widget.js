@@ -43,7 +43,7 @@ function groupFamilies(dropdown, names) {
  */
 export function claudeWidget({ binary, selection, select, window, chosen, localOnly = () => false, changed = () => {}, command = claudeCommand, ask = confirm }) {
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
-    let job = null, action = '', error = '', asking = false;
+    let job = null, action = '', error = '', failed = '', asking = false;
     /** The last answer of the voice program. Null before the first one. */
     let account = null;
     let open = false;
@@ -64,9 +64,14 @@ export function claudeWidget({ binary, selection, select, window, chosen, localO
         error = '';
         render();
         const reply = await command(binary(), next, key, cancel);
-        if (job !== cancel) return;
+        if (job !== cancel) {
+            // Removing goes on when the page closes. What a new visit read may be older.
+            if (next === 'remove' && !asking && ['', 'status'].includes(action) && box.get_mapped()) run('status');
+            return;
+        }
         job = null;
         action = '';
+        failed = reply.error ? next : '';
         if (reply.error) error = reply.error;
         else account = reply;
         render();
@@ -160,7 +165,7 @@ export function claudeWidget({ binary, selection, select, window, chosen, localO
             if (paused) rows.push(row('Claude is paused', 'Only assistants on this computer may answer. You can change this in AI assistants.',
                 using ? button('Turn off Claude', () => { select(null); render(); }) : null));
             if (error && (error !== 'keyring' || locked)) rows.push(row('Could not use Claude', errors[error] || errors.unavailable,
-                account?.saved ? button('Try again', () => run('models')) : error === 'keyring' ? button('Try again', () => run('status')) : null));
+                account?.saved ? button('Try again', () => run(failed === 'remove' ? 'remove' : 'models')) : error === 'keyring' ? button('Try again', () => run('status')) : null));
             if (account?.saved) {
                 rows.push(row('API key saved', 'Your keyring keeps it. Settings cannot show it again.', button('Remove key', () => {
                     if (!using || select(null)) run('remove');

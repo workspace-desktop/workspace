@@ -924,7 +924,7 @@ function resolveAppGIcon(iconOrStr, img) {
     if (!theme.has_gicon(gicon)) return null;
     // A name can stand for a file of the user's own theme folder. Nothing is decoded here.
     const px = img.get_pixel_size() > 0 ? img.get_pixel_size() : 32;
-    const path = theme.lookup_by_gicon(gicon, px, img.get_scale_factor(), Gtk.TextDirection.NONE, 0)?.get_file()?.get_path();
+    const path = theme.lookup_by_gicon(gicon, px, img.get_scale_factor(), img.get_direction(), 0)?.get_file()?.get_path();
     return !path || iconFileUsable(path) ? gicon : null;
 }
 

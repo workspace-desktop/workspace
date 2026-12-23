@@ -34,17 +34,19 @@ const base = {
     [`${B}/dm-0/queue/discard_max_bytes`]: 0, [`${B}/dm-1/queue/discard_max_bytes`]: 100,
     [`${B}/dm-0/dm/name`]: 'luks-a', [`${B}/dm-0/dm/uuid`]: 'CRYPT-LUKS2-1234-luks-a',
 };
-same([below('/', files(base)).names, below('/', files(base)).blocked], [['nvme0n1'], { name: 'luks-a', encrypted: true, luks2: true }],
+same([below('/', files(base)).names, below('/', files(base)).blocked.get('nvme0n1')], [['nvme0n1'], { name: 'luks-a', encrypted: true, luks2: true }],
     'encryption that keeps trim from the drive');
-same([below('/mnt/my disk', files(base)).names, below('/mnt/my disk', files(base)).blocked], [['nvme1n1'], null], 'encryption that passes trim on');
+same([below('/mnt/my disk', files(base)).names, below('/mnt/my disk', files(base)).blocked.size], [['nvme1n1'], 0], 'encryption that passes trim on');
 same(below('/data', files(base)).names, ['sdb'], 'a plain partition');
 same(below('/nas', files(base)), null, 'a network drive has no health');
-same(below('/', files({ ...base, 'ls /sys/fs/btrfs': ['features', 'id'], 'ls /sys/fs/btrfs/id/devices': ['dm-0', 'dm-1'] })).names,
-    ['nvme0n1', 'nvme1n1'], 'btrfs on two drives');
+const two = below('/', files({ ...base, 'ls /sys/fs/btrfs': ['features', 'id'], 'ls /sys/fs/btrfs/id/devices': ['dm-0', 'dm-1'] }));
+same([two.names, [...two.blocked.keys()]], [['nvme0n1', 'nvme1n1'], ['nvme0n1']], 'btrfs on two drives, one of them without trim');
+same(below('/data', files({ ...base, [`-> ${B}/sdb1`]: '../../devices/virtual/md0/sdb1', [`ls ${B}/md0/slaves`]: ['nvme0n1p2', 'nvme1n1p1'] })).names,
+    ['nvme0n1', 'nvme1n1'], 'a partition of a RAID leads to its drives');
 
 const fstab = '# a comment\nUUID=1 / btrfs noatime 0 0\nUUID=2 /mnt/scratch/ xfs defaults,X-fstrim.notrim 0 0\n';
 same([inFstab('/my disk', 'UUID=1 /my\\040disk ext4 defaults 0 0')], [true], 'a folder with a space');
-same([inFstab('/', fstab), inFstab('/mnt/scratch', fstab), inFstab('/other', fstab), inFstab('/other', '')], [true, false, false, true],
+same([inFstab('/', fstab), inFstab('/mnt/scratch', fstab), inFstab('/other', fstab), inFstab('/other', ''), inFstab('/', 'UUID=2 /home ext4 defaults 0 0')], [true, false, false, true, true],
     'which folders the weekly trim takes');
 const trim = (o) => trimState({ rotational: false, supported: true, blocked: false, options: [], timer: true, listed: true, ...o });
 same([trim({}), trim({ rotational: true }), trim({ supported: false }), trim({ blocked: true }), trim({ options: ['discard=async'] }),

@@ -377,6 +377,10 @@ const actions = {
         'pre_transaction::::/usr/bin/sh -c echo\\ "tmp.pre=$(snapper\\ create\\ -t\\ pre)"\npost_transaction::::/usr/bin/snapper create -t post',
 };
 same((await discover('dnf5', actions)).hook, 'DNF 5', 'the DNF 5 actions example');
+const [plugin, both] = Object.keys(actions);
+const [first, second] = [/^pre.*$/m, /^post.*$/m].map((line) => actions[both].match(line)[0]);
+same((await discover('dnf5-two', { [plugin]: actions[plugin], '/etc/dnf/libdnf5-plugins/actions.d/10.actions': first, '/etc/dnf/libdnf5-plugins/actions.d/90.actions': second })).hook,
+    'DNF 5', 'the DNF 5 actions in two files');
 same((await discover('disabled-actions', { ...actions, '/etc/dnf/libdnf5-plugins/actions.conf': '[main]\nenabled = 0' })).hook,
     null, 'disabled DNF 5 actions');
 const apt = { '/etc/apt/apt.conf.d/80snapper': '  DPkg::Pre-Invoke { "snapper create -t pre"; };\nDPkg::Post-Invoke { "snapper create -t post"; };' };

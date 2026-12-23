@@ -79,8 +79,8 @@ export function runProbe(argv, { limit = MAX_REPLY, timeoutMs = 8000, env = null
             const pid = proc.get_identifier();
             const pipes = silence ? [] : [proc.get_stdout_pipe(), proc.get_stderr_pipe()];
             const stop = () => {
-                // GNU timeout exits with the launcher. Its children can still hold the pipes.
-                if (pid && pipes.some((pipe) => !pipe.is_closed())) runCmd(['/usr/bin/kill', '-KILL', '--', `-${pid}`]);
+                // GNU timeout exits with the launcher. Its children can still run and hold the pipes.
+                if (pid && (silence || pipes.some((pipe) => !pipe.is_closed()))) runCmd(['/usr/bin/kill', '-KILL', '--', `-${pid}`]);
                 proc.send_signal(15);
             };
             const failed = (e) => {
@@ -590,7 +590,10 @@ export function logText(path, most = 64 * 1024) {
  * to logFile(id), so an install finishes even when Settings closes. Cancelling
  * stops every process of the command.
  */
-export function runPlan(id, plan, cancel, { dirs = programDirs(), systemd = usesAppSlice(), seconds = JOB_SECONDS } = {}) {
+export async function runPlan(id, plan, cancel, { dirs = programDirs(), systemd = usesAppSlice(), seconds = JOB_SECONDS } = {}) {
+    // Another window's job keeps its log, and cancelling this one must not stop it.
+    if (systemd && (await runCmd(['systemctl', '--user', '--quiet', 'is-active', SCOPE])).ok)
+        return { ok: false, cancelled: cancel.is_cancelled(), busy: true, timedOut: false, code: -1 };
     return new Promise((resolve) => {
         const log = logFile(id);
         let proc;
@@ -615,13 +618,14 @@ export function runPlan(id, plan, cancel, { dirs = programDirs(), systemd = uses
         const pid = proc.get_identifier();
         let timedOut = false;
         let hard = 0;
+        let gone = null; // Runs once the group is empty, or after the hard stop.
         const stop = () => {
             if (systemd) runCmd(['systemctl', '--user', 'stop', SCOPE], { timeoutMs: 120_000 });
             else runCmd(['kill', '-TERM', '--', `-${pid}`]);
             hard ||= GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
                 hard = 0;
                 if (systemd) runCmd(['systemctl', '--user', 'kill', '--signal=KILL', SCOPE]);
-                else runCmd(['kill', '-KILL', '--', `-${pid}`]);
+                else runCmd(['kill', '-KILL', '--', `-${pid}`]).then(() => gone?.());
                 return GLib.SOURCE_REMOVE;
             });
         };
@@ -638,15 +642,30 @@ export function runPlan(id, plan, cancel, { dirs = programDirs(), systemd = uses
         }));
         proc.wait_async(null, (p, res) => {
             try { p.wait_finish(res); } catch { /* Read the exit state below. */ }
-            for (const t of [timer, hard]) if (t) GLib.source_remove(t);
+            if (timer) GLib.source_remove(timer);
+            timer = 0;
             if (asked) GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { cancel.disconnect(asked); return GLib.SOURCE_REMOVE; });
             const ok = p.get_successful();
-            const cancelled = cancel.is_cancelled();
-            resolve({
-                ok: ok && !cancelled && !timedOut, cancelled, timedOut,
-                busy: !ok && /workspace-ai-tools\.scope (was already|already exists)/.test(logText(log)),
-                code: p.get_if_exited() ? p.get_exit_status() : -1,
+            const finish = () => {
+                gone = null;
+                if (hard) GLib.source_remove(hard);
+                hard = 0;
+                const cancelled = cancel.is_cancelled();
+                resolve({
+                    ok: ok && !cancelled && !timedOut, cancelled, timedOut,
+                    busy: !ok && /workspace-ai-tools\.scope (was already|already exists)/.test(logText(log)),
+                    code: p.get_if_exited() ? p.get_exit_status() : -1,
+                });
+            };
+            if (!hard || systemd) { finish(); return; }
+            // The command is gone, but what it started may still run.
+            gone = finish;
+            const look = () => runCmd(['kill', '-0', '--', `-${pid}`]).then((left) => {
+                if (!gone) return;
+                if (left.ok) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => { look(); return GLib.SOURCE_REMOVE; });
+                else finish();
             });
+            look();
         });
     });
 }

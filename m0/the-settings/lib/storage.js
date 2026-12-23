@@ -136,18 +136,24 @@ function read(cached) {
     });
 }
 
+const REPORT = /^workspace-storage-[0-9a-f]{64}\.json$/;
+
 /** The biggest amount of build files in a saved report of the last week, or null. */
 export async function lastBuilds(folder = GLib.get_user_cache_dir()) {
     const names = await new Promise(resolve => {
         Gio.File.new_for_path(folder).enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, priority, null, (dir, res) => {
             const found = [];
-            try {
-                const all = dir.enumerate_children_finish(res);
-                for (let info; (info = all.next_file(null));)
-                    if (/^workspace-storage-[0-9a-f]{64}\.json$/.test(info.get_name())) found.push(info.get_name());
-                all.close(null);
-            } catch { /* Nothing measured yet. */ }
-            resolve(found.slice(0, 32));
+            let all;
+            try { all = dir.enumerate_children_finish(res); } catch { resolve(found); return; } // Nothing measured yet.
+            const more = () => all.next_files_async(256, priority, null, (_all, next) => {
+                let infos = [];
+                try { infos = all.next_files_finish(next); } catch { /* What was found so far counts. */ }
+                found.push(...infos.map(i => i.get_name()).filter(n => REPORT.test(n)));
+                if (infos.length) { more(); return; }
+                all.close_async(priority, null, null);
+                resolve(found);
+            });
+            more();
         });
     });
     let best = null;
@@ -236,13 +242,14 @@ export class Session {
         if (this.active >= 2 || !this.queue.length || this.stop.stopped) return;
         this.active++;
         const disk = this.queue.shift();
+        const run = disk.run = {};
         try {
             const args = ['scan', String(disk.id)];
             if (disk.remote) args.push('--network');
             const tags = disk.path === '/' ? this.io.models(this.stop).catch(() => []) : Promise.resolve([]);
             const snapper = disk.path === '/' && disk.kind === 'btrfs' ? this.io.snapshots?.(this.stop) : null;
             tags.then(names => {
-                if (!names.length || this.stop.stopped) return;
+                if (!names.length || this.stop.stopped || disk.run !== run) return;
                 disk.report ??= { categories: {} };
                 disk.report.models = names;
                 this.render();

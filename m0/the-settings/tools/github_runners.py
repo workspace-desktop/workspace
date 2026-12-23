@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-HOME = Path.home()
+HOME = Path(os.path.realpath(Path.home()))  # /proc shows the real path, such as /var/home.
 DATA = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "workspace/github-runners"
 UNITS = Path(os.getenv("XDG_CONFIG_HOME", HOME / ".config")) / "systemd/user"
 INDEX = DATA / "folders.json"
@@ -85,9 +85,9 @@ def states(names, user=True):
 
 
 def metadata(path):
-    if not (path / ".runner").is_file() or not (path / "config.sh").is_file() or path.is_symlink():
-        return None
     try:
+        if not (path / ".runner").is_file() or not (path / "config.sh").is_file() or path.is_symlink():
+            return None
         record = json.loads(read(path / ".runner"))
         name, url = record["agentName"], record["gitHubUrl"]
         if not isinstance(name, str) or not re.fullmatch(r"https://[a-zA-Z0-9._:/-]{1,512}", url):

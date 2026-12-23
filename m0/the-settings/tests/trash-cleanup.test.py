@@ -38,12 +38,21 @@ class CleanupTest(unittest.TestCase):
 
     def metadata(self, name, date=OLD):
         path = self.info / f"{name}.trashinfo"
-        path.write_text(f"[Trash Info]\nPath={self.sentinel}\nDeletionDate={date}\n")
+        path.write_text(f"[Trash Info]\nPath=/{name}\nDeletionDate={date}\n")
         return path
 
     def left(self):
         found = sorted(str(p.relative_to(self.trash)) for p in self.trash.rglob("*"))
         return [] if found == ["files", "info"] else found
+
+    def entries(self):
+        """What is in the Trash: the text of each entry with the name of its record."""
+        found = {}
+        for path in self.files.iterdir():
+            text = path.read_text() if path.is_file() else sorted(p.name for p in path.iterdir())[0]
+            record = self.info / f"{path.name}.trashinfo"
+            found[text] = record.read_text().splitlines()[1] if record.exists() else None
+        return found
 
     def cleanup(self, days=30):
         return CLEANER.cleanup(self.data, days, NOW)
@@ -166,27 +175,41 @@ class CleanupTest(unittest.TestCase):
 
         with patch.object(CLEANER.secrets, "token_hex", replace):
             self.assertEqual(self.cleanup(), 0)
-        self.assertEqual((self.files / "old").read_text(), "new file")
-        self.assertEqual(self.left(), ["files", "files/old", "info", "info/old.trashinfo"])
+        self.assertEqual(self.entries(), {"new file": "Path=/old"})
+        self.assertFalse((self.trash / CLEANER.WORK).exists())
 
     def test_an_entry_that_cannot_be_deleted_stays_in_the_trash(self):
         (self.files / "old").mkdir()
         (self.files / "old" / "a").touch()
         self.metadata("old")
-        (self.files / "taken").touch()
+        (self.files / "taken").write_text("mine")
         self.metadata("taken")
 
         def fail(parent, name, info, device):
-            (self.files / "taken").write_text("newer")
+            if name == "taken":
+                (self.files / "taken").write_text("newer")
             raise PermissionError("read-only")
 
         with patch.object(CLEANER, "remove_entry", fail):
             self.assertEqual(self.cleanup(), 2)
-        self.assertTrue((self.files / "old" / "a").exists())
-        self.assertTrue((self.info / "old.trashinfo").exists())
-        self.assertEqual((self.files / "taken").read_text(), "newer")
-        self.assertEqual(len(list(self.files.iterdir())), 3)
+        self.assertEqual(self.entries(), {"a": "Path=/old", "mine": "Path=/taken", "newer": None})
         self.assertFalse((self.trash / CLEANER.WORK).exists())
+
+    def test_a_record_that_cannot_be_deleted_is_no_entry(self):
+        (self.files / "old").touch()
+        self.metadata("old")
+        unlink = os.unlink
+
+        def fail(name, **kwargs):
+            if name == "old.trashinfo":
+                raise OSError(errno.EIO, "no")
+            unlink(name, **kwargs)
+
+        with patch.object(CLEANER.os, "unlink", fail):
+            self.assertEqual(self.cleanup(), 1)
+        self.assertEqual([*self.files.iterdir(), *self.info.iterdir()], [])
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(self.left(), [])
 
     def test_an_entry_whose_record_cannot_be_moved_keeps_its_name(self):
         (self.files / "old").touch()
@@ -238,7 +261,7 @@ class CleanupTest(unittest.TestCase):
         def newer(record):
             (self.files / "old").write_text("newer")
             if record:
-                (self.info / "old.trashinfo").write_text("newer")
+                (self.info / "old.trashinfo").write_text("[Trash Info]\nPath=/newer\n")
 
         def rollback(record):
             def fail(*args):
@@ -256,7 +279,19 @@ class CleanupTest(unittest.TestCase):
             newer(record)
             self.cleanup()
 
-        for step, record in product((rollback, recovery), (True, False)):
+        def contest(record):
+            """Another program takes the old name right before a move to it."""
+            move = CLEANER.move
+
+            def late(name, source, new_name, target):
+                if new_name == "old" and os.path.samestat(os.fstat(target), self.files.stat()):
+                    newer(record)
+                move(name, source, new_name, target)
+
+            with patch.object(CLEANER, "move", late), patch.object(CLEANER, "remove_entry", side_effect=PermissionError):
+                self.cleanup()
+
+        for step, record in product((rollback, recovery, contest), (True, False)):
             for moves in range(1, 9):
                 with self.subTest(step=step.__name__, record=record, moves=moves):
                     for path in (*self.files.iterdir(), *self.info.iterdir()):
@@ -265,11 +300,11 @@ class CleanupTest(unittest.TestCase):
                     self.metadata("old")
                     stopped = self.stopped_after(moves, lambda: step(record))
                     self.assertEqual(CLEANER.cleanup(self.data, 30, datetime(2026, 10, 2)), 0)
-                    entries = {p.read_text(): p.name for p in self.files.iterdir()}
-                    self.assertIn("Path=", (self.info / f"{entries['mine']}.trashinfo").read_text())
+                    entries = self.entries()
+                    self.assertEqual(entries["mine"], "Path=/old")
                     self.assertFalse((self.trash / CLEANER.WORK).exists())
                     if not stopped:
-                        self.assertEqual(sorted(entries), ["mine", "newer"])
+                        self.assertEqual(sorted(entries), ["mine"] if step is contest else ["mine", "newer"])
                         break
             else:
                 self.fail("the run never came to its end")
@@ -285,21 +320,16 @@ class CleanupTest(unittest.TestCase):
         work = self.trash / CLEANER.WORK
         for number, name in enumerate(("both", "alone", "taken")):
             (work / f"new-{number}").mkdir(parents=True)
-            (work / f"new-{number}" / name).write_text("from the work folder")
+            (work / f"new-{number}" / name).write_text(name)
             if name != "alone":
                 self.metadata(name, "2026-12-12T10:00:00").rename(work / f"new-{number}" / f"{name}.trashinfo")
+        self.metadata("alone", "2026-12-12T10:00:00")
         (work / "new-9").mkdir()
         (self.files / "taken").write_text("newer")
         self.assertEqual(self.cleanup(), 0)
         self.assertFalse(work.exists())
-        self.assertEqual((self.files / "taken").read_text(), "newer")
+        self.assertEqual(self.entries(), {"both": "Path=/both", "alone": "Path=/alone", "taken": "Path=/taken", "newer": None})
         self.assertTrue((self.files / "alone").exists())
-        self.assertTrue((self.info / "both.trashinfo").exists())
-        entries = {p.name for p in self.files.iterdir()}
-        self.assertEqual(len(entries), 4)
-        renamed = (entries - {"both", "alone", "taken"}).pop()
-        self.assertEqual((self.files / renamed).read_text(), "from the work folder")
-        self.assertTrue((self.info / f"{renamed}.trashinfo").exists())
 
     def test_a_move_never_replaces_a_file(self):
         (self.files / "a").write_text("a")

@@ -14,7 +14,7 @@ if (file.query_file_type(Gio.FileQueryInfoFlags.NONE, null) !== Gio.FileType.REG
     System.exit(1);
 
 const Pixbuf = GdkPixbuf.Pixbuf;
-let pixels;
+let pixels, turned = false;
 if (maxDecode) {
     // Scale straight into the crop. A very wide panorama must never need
     // an intermediate image as wide as the panorama at the target height.
@@ -27,9 +27,15 @@ if (maxDecode) {
         (width - src.width * scale) / 2, (height - src.height * scale) / 2,
         scale, scale, GdkPixbuf.InterpType.BILINEAR, 255);
 } else {
-    // The avatar caller already computed the fitted size. Keep transparency.
-    const src = Pixbuf.new_from_file_at_scale(path, width, height, false);
-    pixels = src.has_alpha ? src : src.add_alpha(false, 0, 0, 0);
+    // The avatar caller already computed the fitted size of the stored picture. A camera can
+    // store it lying down. Turn it, and say so in one more byte. Keep transparency.
+    const src = Pixbuf.new_from_file(path).apply_embedded_orientation();
+    turned = src.width !== src.height && width !== height && src.width > src.height !== width > height;
+    const fit = turned ? src.scale_simple(height, width, GdkPixbuf.InterpType.BILINEAR)
+        : src.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR);
+    pixels = fit.has_alpha ? fit : fit.add_alpha(false, 0, 0, 0);
 }
 const OutputStream = (await import('gi://GioUnix').catch(() => null))?.default.OutputStream ?? Gio.UnixOutputStream;
-OutputStream.new(1, false).write_all(pixels.get_pixels(), null);
+const out = OutputStream.new(1, false);
+out.write_all(pixels.get_pixels(), null);
+if (!maxDecode) out.write_all([turned ? 1 : 0], null);

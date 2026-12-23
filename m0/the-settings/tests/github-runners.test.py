@@ -276,6 +276,7 @@ tar xzf ./actions-runner-linux-x64-2.3.4.tar.gz
             (False, {"../escape": b"!"}, "unsafe"),
             (False, {"config.sh": b"#!/bin/sh\necho '401 FAKE_TOKEN'; exit 1"}, "expired"),
             (False, {"config.sh": b"#!/bin/sh\necho 'already exists'; exit 1"}, "name is taken"),
+            (False, {"config.sh": b"#!/bin/sh\necho 'A runner exists with the same name box.'; exit 1"}, "name is taken"),
             (False, {"config.sh": b"#!/bin/sh\necho 'libicu'; exit 1"}, "libraries"),
         ]:
             with self.subTest(message=message), releases(archive(files), bad), self.assertRaisesRegex(setup.SetupError, message):

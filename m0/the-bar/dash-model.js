@@ -397,7 +397,7 @@ export function pickCover(names) {
  * A map that keeps at most `cap` entries, and at most `maxCost` in total when
  * a `cost(value)` function is given, and drops the least recently used first.
  * An entry that alone costs more than `maxCost` is not kept: set() returns
- * false and leaves the other entries alone.
+ * false and changes nothing.
  */
 export class Lru {
     constructor(cap, { maxCost = Infinity, cost = null } = {}) {
@@ -421,9 +421,9 @@ export class Lru {
     }
 
     set(key, value) {
-        this.delete(key);
         const c = Math.max(0, Number(this.costOf(value)) || 0);
         if (c > this.maxCost) return false;
+        this.delete(key);
         this.map.set(key, { value, cost: c });
         this.total += c;
         while (this.map.size > 1 && (this.map.size > this.cap || this.total > this.maxCost)) {

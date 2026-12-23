@@ -57,6 +57,9 @@ export class PermissionStore {
 
     revoke({ table, id, app }) {
         if (!Object.hasOwn(TABLES, table) || !app) throw new Error('Invalid portal permission');
+        // The portal lets an app without a decision send notifications, and saves "yes" again.
+        if (table === 'notifications')
+            return this.request('SetPermission', '(sbssas)', [table, false, id, app, ['no']], '()');
         return this.request('DeletePermission', '(sss)', [table, id, app], '()');
     }
 
