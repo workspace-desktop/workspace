@@ -15,17 +15,37 @@ if [ "${DAEMON_TEST_INNER:-}" != 1 ]; then
 fi
 
 ROOT="$(mktemp -d)"
-trap 'kill $DAEMON 2>/dev/null || true; wait $DAEMON 2>/dev/null || true; rm -rf "$ROOT"' EXIT
+DAEMON=
+stop_daemon() {
+    if [ -n "$DAEMON" ]; then
+        kill "$DAEMON" 2>/dev/null || true
+        wait "$DAEMON" 2>/dev/null || true
+        DAEMON=
+    fi
+}
+trap 'stop_daemon; rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT/the-bar"
 cp "$HERE/daemon-caller.js" "$ROOT/the-bar/bar.js"
 
 # A private state dir: the daemon shows a crash notice when it finds a crash
 # marker there, and the user's real one must not be read or consumed.
-mkdir -p "$ROOT/state"
-XDG_STATE_HOME="$ROOT/state" THESHELL_ROOT="$ROOT" gjs -m "$HERE/../notifications.js" &
-DAEMON=$!
-gdbus wait --session --timeout 15 org.freedesktop.Notifications
-gdbus wait --session --timeout 15 org.theshell.Notifications
+mkdir -p "$ROOT/state" "$ROOT/config"
+printf '{}\n' > "$ROOT/config.json"
+start_daemon() {
+    XDG_STATE_HOME="$ROOT/state" XDG_CONFIG_HOME="$ROOT/config" THESHELL_ROOT="$ROOT" \
+        THESHELL_CONFIG="$ROOT/config.json" gjs -m "$HERE/../notifications.js" &
+    DAEMON=$!
+    gdbus wait --session --timeout 15 org.freedesktop.Notifications
+    for _ in $(seq 1 50); do
+        if busctl --user call org.theshell.Notifications /org/theshell/Notifications org.theshell.Notifications1 GetDnd >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.1
+    done
+    echo "Notification service did not export its shell interface" >&2
+    exit 1
+}
+start_daemon
 
 fail=0
 check() { if [[ "$3" == *"$2"* ]]; then echo "ok   $1"; else echo "FAIL $1: expected *$2*, got: $3"; fail=1; fi; }
@@ -126,5 +146,48 @@ before="$(ls /proc/$DAEMON/fd | wc -l)"
 for i in $(seq 1 40); do busn fds 0 "fd check $i" >/dev/null; done
 after="$(ls /proc/$DAEMON/fd | wc -l)"
 check "identity reads do not leak fds" "fd_leak=no" "fd_leak=$([ $((after - before)) -lt 10 ] && echo no || echo "yes ($before -> $after)")"
+check "app list refused for a non-component" "Access denied" \
+    "$(busctl --user call org.theshell.Notifications /org/theshell/Notifications org.theshell.Notifications1 GetApps 2>&1 || true)"
+apps="$(gjs -m "$ROOT/the-bar/bar.js" apps)"
+check "the app list includes apps that have posted" '"name":"bright"' "$apps"
+
+busn test 0 'old rule' >/dev/null
+hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
+key="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["notifications"][0]["appKey"])' <<<"$hist")"
+python3 - "$ROOT/config.next" "$key" <<'PYRULE'
+import json
+import sys
+with open(sys.argv[1], 'w') as f:
+    json.dump({'notifications': {'apps': {sys.argv[2]: {'lockScreen': False}}}}, f)
+PYRULE
+mv "$ROOT/config.next" "$ROOT/config.json"
+for _ in $(seq 1 25); do
+    hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
+    [[ "$hist" == *'"showOnLockScreen":false'* ]] && break
+    sleep 0.1
+done
+check "the lock screen policy is reloaded for existing history entries" '"showOnLockScreen":false' "$hist"
+sed 's/"lockScreen"/"allow"/' "$ROOT/config.json" > "$ROOT/config.next"
+mv "$ROOT/config.next" "$ROOT/config.json"
+for _ in $(seq 1 25); do
+    hist="$(gjs -m "$ROOT/the-bar/bar.js" history)"
+    [[ "$hist" != *'"showOnLockScreen":false'* ]] && break
+    sleep 0.1
+done
+busn test 0 'blocked by live rule' >/dev/null
+check_not "a live allow rule keeps a new notification out of history" "blocked by live rule" \
+    "$(gjs -m "$ROOT/the-bar/bar.js" history)"
+
+for _ in $(seq 1 25); do
+    [ -s "$ROOT/state/workspace/notification-apps.json" ] && break
+    sleep 0.1
+done
+stop_daemon
+start_daemon
+check "the app list survives a daemon restart" '"name":"bright"' "$(gjs -m "$ROOT/the-bar/bar.js" apps)"
+check "Do not disturb starts off after a restart" "b false" \
+    "$(busctl --user call org.theshell.Notifications /org/theshell/Notifications org.theshell.Notifications1 GetDnd)"
+busn test 0 'blocked after restart' >/dev/null
+check_not "the allow rule survives a daemon restart" "blocked after restart" "$(gjs -m "$ROOT/the-bar/bar.js" history)"
 [ "$fail" = 0 ] && echo "daemon.test.sh: all passed"
 exit $fail
