@@ -16,13 +16,12 @@ const screen = () => ({
     show(key, next) { this.current = key; this.log.push(`show ${next}`); },
     drop(next) { if (next) this.log.push(`drop ${next}`); },
 });
-const change = (screens, style, ms, fade) => swapTogether(() => {
-    clock += ms;
-    return screens.map(s => {
-        s.style = style;
-        const key = s.due();
-        return windowSwap(s, key, key === s.current ? null : `picture ${key}`);
-    });
+const change = (screens, style, ms, fade) => swapTogether(screens, s => {
+    if (s.broken) throw new Error('no picture');
+    if (s === screens[0]) clock += ms;
+    s.style = style;
+    const key = s.due();
+    return windowSwap(s, key, key === s.current ? null : `picture ${key}`);
 }, now, fade);
 // A Core that answers when the test says so.
 const core = () => {
@@ -81,6 +80,14 @@ const core = () => {
     c.answer();
     await settle();
     assert.deepEqual(s.log, ['drop picture dark 0']);
+}
+{
+    // One screen fails: the picture made for the other one goes, with its timer.
+    const [a, b, c] = [screen(), screen(), core()];
+    b.broken = true;
+    assert.throws(() => change([a, b], 'dark', 600, c.fade), /no picture/);
+    assert.equal(c.asked, 0);
+    assert.deepEqual(a.log, ['drop picture dark 0']);
 }
 {
     // One picture for both styles stays, and only the color behind it changes.

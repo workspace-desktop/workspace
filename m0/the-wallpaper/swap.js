@@ -8,16 +8,23 @@ export const HOLD_MS = 100;
 let turn = 0;
 
 /**
- * `prepare()` loads the pictures and returns one function per window that shows
- * them, or drops them when it is called with false. All are called together: at
+ * `prepare(win)` loads the picture of one window and returns the function that
+ * shows it, or drops it when it is called with false. All are called together: at
  * once when loading was fast enough for the fade that runs, or once `fade()`
  * has resolved, for pictures that need a fade of their own. By then a newer
- * change of style may have started, and only its pictures count.
+ * change of style may have started, and only its pictures count. When one window
+ * fails, the others drop theirs and the error goes to the caller.
  */
-export function swapTogether(prepare, now, fade) {
+export function swapTogether(windows, prepare, now, fade) {
     const mine = ++turn;
     const start = now();
-    const swaps = prepare();
+    const swaps = [];
+    try {
+        for (const win of windows) swaps.push(prepare(win));
+    } catch (e) {
+        for (const swap of swaps) swap(false);
+        throw e;
+    }
     const show = () => {
         for (const swap of swaps) swap(mine === turn);
     };

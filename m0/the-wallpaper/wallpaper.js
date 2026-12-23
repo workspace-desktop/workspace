@@ -735,7 +735,7 @@ function restyle(wp, theme) {
     const used = new Set();
     _activeBuildKeys = used;
     try {
-        swapTogether(() => _windows.map(w => w.restyle(wp, theme)),
+        swapTogether(_windows, w => w.restyle(wp, theme),
             () => GLib.get_monotonic_time() / 1000, () => fadeWallpaper({ Gio, GLib }))
             .catch(e => logError(e, 'the-wallpaper: no new picture'));
     } catch (e) {
