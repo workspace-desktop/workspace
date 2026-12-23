@@ -581,18 +581,21 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             r.media.set_visible(Boolean(g.media));
         }
         r.syncing = true;
+        // A new row takes what the listing says, also while a change is on its way.
+        const held = (field) => r.filled && batches.has(batchKey(r, field));
         const now = GLib.get_monotonic_time() / 1000;
         const targetVolume = Math.min(100, g.volume);
-        if (!batches.has(batchKey(r, 'volumeWrite')) && !session.pendingVolumes.has(r.key)) {
+        if (!held('volumeWrite') && !session.pendingVolumes.has(r.key)) {
             if (Math.round(r.scale.get_value()) !== targetVolume) {
                 if (writeHeld(now, r.lastVolumeWrite, WRITE_HOLD_MS)) session.reconcile();
                 else r.scale.set_value(targetVolume);
             }
         }
-        if (!batches.has(batchKey(r, 'muteWrite'))) {
+        if (!held('muteWrite')) {
             if (r.mute.get_active() !== g.mute) r.mute.set_active(g.mute);
             setMuteLook(r, g.mute);
         }
+        r.filled = true;
         updateOutput(r);
         r.syncing = false;
     }
