@@ -1,7 +1,9 @@
 """Remove expired entries from the user's freedesktop home Trash."""
 
 from contextlib import contextmanager, ExitStack
+import ctypes
 from datetime import datetime, timedelta
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -14,7 +16,10 @@ import sys
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 INFO_LIMIT = 16 * 1024
 # Entries are deleted in this folder of the Trash. Nobody can restore one from there halfway.
+# Each one is in a folder of its own, called "new" plus a number until it is checked, then
+# "expired" plus the number.
 WORK = ".workspace-cleanup"
+RENAME_NOREPLACE = 1
 DELETION_DATE = re.compile(rb"DeletionDate=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})")
 
 
@@ -124,36 +129,82 @@ def exists(parent, name):
         return False
 
 
-def put_back(work, token, files, info, name):
-    record = exists(work, f"{token}.trashinfo")
-    if exists(files, name) or (record and exists(info, f"{name}.trashinfo")):
-        name = token  # Something new has the old name by now.
-    if exists(work, token):
-        os.rename(token, name, src_dir_fd=work, dst_dir_fd=files)
-    if record:
-        os.rename(f"{token}.trashinfo", f"{name}.trashinfo", src_dir_fd=work, dst_dir_fd=info)
+def move(name, source, new_name, target):
+    """Rename without ever replacing something that has the new name."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(source, os.fsencode(name), target, os.fsencode(new_name), RENAME_NOREPLACE) == 0:
+        return
+    code = ctypes.get_errno()
+    # Some file systems, such as NFS, do not know the flag.
+    if code != errno.EINVAL:
+        raise OSError(code, os.strerror(code), name)
+    if exists(target, new_name):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), new_name)
+    os.rename(name, new_name, src_dir_fd=source, dst_dir_fd=target)
+
+
+def put_back(slot, files, info):
+    """Move an entry and its record back to the Trash, under a new name if the old one is taken."""
+    names = sorted(os.listdir(slot), key=len)
+    if not names:
+        return
+    # The entry comes in first and goes out last, so what is alone here is the entry.
+    name, record = names[0], names[1] if len(names) > 1 else None
+    for new_name in (name, secrets.token_hex(8)):
+        try:
+            if record:
+                move(record, slot, f"{new_name}.trashinfo", info)
+            try:
+                move(name, slot, new_name, files)
+            except FileExistsError:
+                if record:
+                    move(f"{new_name}.trashinfo", info, record, slot)
+                raise
+            return
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+
+
+def finish(work, files, info, device):
+    """What a run left behind that was stopped halfway."""
+    errors = 0
+    for name in os.listdir(work):
+        try:
+            if name.startswith("expired-"):
+                remove_entry(work, name, entry_stat(work, name), device)
+            else:
+                with directory(name, work) as slot:
+                    put_back(slot, files, info)
+                os.rmdir(name, dir_fd=work)
+        except (OSError, RecursionError):
+            errors += 1
+    return errors
 
 
 def remove_expired(work, files, info, name, saved, device):
     """Take an entry and its record out of the Trash, then delete both."""
-    metadata = f"{name}.trashinfo"
+    record = f"{name}.trashinfo"
     entry = entry_stat(files, name)
     if entry.st_dev != device:
         raise OSError("Refusing to cross a filesystem boundary")
     token = secrets.token_hex(8)
-    try:
-        os.rename(name, token, src_dir_fd=files, dst_dir_fd=work)
-        os.rename(metadata, f"{token}.trashinfo", src_dir_fd=info, dst_dir_fd=work)
-        # The move changes the ctime, and of a folder maybe the mtime, so this leaves them out.
-        moved, record = entry_stat(work, token), entry_stat(work, f"{token}.trashinfo")
-        if (moved.st_ino, record.st_ino, record.st_mtime_ns) != (entry.st_ino, saved[1], saved[3]):
-            put_back(work, token, files, info, name)
-            return
-        remove_entry(work, token, entry_stat(work, token), device)
-        os.unlink(f"{token}.trashinfo", dir_fd=work)
-    except (OSError, RecursionError):
-        put_back(work, token, files, info, name)
-        raise
+    folder = f"new-{token}"
+    os.mkdir(folder, 0o700, dir_fd=work)
+    with directory(folder, work) as slot:
+        try:
+            os.rename(name, name, src_dir_fd=files, dst_dir_fd=slot)
+            os.rename(record, record, src_dir_fd=info, dst_dir_fd=slot)
+            # The move changes the ctime, and of a folder maybe the mtime, so this leaves them out.
+            moved, written = entry_stat(slot, name), entry_stat(slot, record)
+            if (moved.st_ino, written.st_ino, written.st_mtime_ns) == (entry.st_ino, saved[1], saved[3]):
+                os.rename(folder, f"expired-{token}", src_dir_fd=work, dst_dir_fd=work)
+                folder = f"expired-{token}"
+                remove_entry(slot, name, moved, device)
+                os.unlink(record, dir_fd=slot)
+        finally:
+            put_back(slot, files, info)
+            os.rmdir(folder, dir_fd=work)
 
 
 def cleanup(data_home, days, now=None):
@@ -199,12 +250,7 @@ def cleanup(data_home, days, now=None):
         work = stack.enter_context(work_folder(trash))
         if work is None:
             return 0
-        # What a run left behind that was stopped halfway.
-        for name in os.listdir(work):
-            try:
-                remove_entry(work, name, entry_stat(work, name), device)
-            except (OSError, RecursionError):
-                errors += 1
+        errors += finish(work, files, info, device)
         for name, saved in expired:
             try:
                 if identity(entry_stat(info, f"{name}.trashinfo")) == saved:

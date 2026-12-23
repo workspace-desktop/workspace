@@ -156,8 +156,9 @@ class CleanupTest(unittest.TestCase):
         original = CLEANER.secrets.token_hex
 
         def replace(size):
-            (self.files / "new").write_text("new file")
-            (self.files / "new").rename(self.files / "old")
+            if (self.files / "old").exists() and (self.files / "old").read_text() == "old":
+                (self.files / "new").write_text("new file")
+                (self.files / "new").rename(self.files / "old")
             return original(size)
 
         with patch.object(CLEANER.secrets, "token_hex", replace):
@@ -200,10 +201,40 @@ class CleanupTest(unittest.TestCase):
 
     def test_an_interrupted_run_is_finished_by_the_next_one(self):
         work = self.trash / CLEANER.WORK
-        (work / "0123" / "b").mkdir(parents=True)
-        (work / "0123.trashinfo").touch()
+        (work / "expired-1" / "a" / "b").mkdir(parents=True)
+        (work / "expired-1" / "a.trashinfo").touch()
         self.assertEqual(self.cleanup(), 0)
         self.assertEqual(self.left(), [])
+
+    def test_what_an_interrupted_run_had_not_checked_goes_back(self):
+        work = self.trash / CLEANER.WORK
+        for number, name in enumerate(("both", "alone", "taken")):
+            (work / f"new-{number}").mkdir(parents=True)
+            (work / f"new-{number}" / name).write_text("from the work folder")
+            if name != "alone":
+                self.metadata(name, "2026-12-12T10:00:00").rename(work / f"new-{number}" / f"{name}.trashinfo")
+        (work / "new-9").mkdir()
+        (self.files / "taken").write_text("newer")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertFalse(work.exists())
+        self.assertEqual((self.files / "taken").read_text(), "newer")
+        self.assertTrue((self.files / "alone").exists())
+        self.assertTrue((self.info / "both.trashinfo").exists())
+        entries = {p.name for p in self.files.iterdir()}
+        self.assertEqual(len(entries), 4)
+        renamed = (entries - {"both", "alone", "taken"}).pop()
+        self.assertEqual((self.files / renamed).read_text(), "from the work folder")
+        self.assertTrue((self.info / f"{renamed}.trashinfo").exists())
+
+    def test_a_move_never_replaces_a_file(self):
+        (self.files / "a").write_text("a")
+        (self.info / "b").write_text("b")
+        with CLEANER.directory(self.files) as files, CLEANER.directory(self.info) as info:
+            with self.assertRaises(FileExistsError):
+                CLEANER.move("a", files, "b", info)
+            CLEANER.move("a", files, "c", info)
+        self.assertEqual((self.info / "b").read_text(), "b")
+        self.assertEqual((self.info / "c").read_text(), "a")
 
     def test_a_second_run_leaves_the_first_one_alone(self):
         (self.files / "old").touch()
