@@ -23,7 +23,7 @@ export const MAX_ACTION_LABEL = 64;
 export const MAX_ACTION_KEY = 128;
 // The body is cut to this before the tag strip runs, so the strip never sees
 // more than this much of a message however large it was.
-export const MAX_BODY_WORK = 16 * 1024;
+const MAX_BODY_WORK = 16 * 1024;
 
 // `s` as a string of at most `max` code units. A cut that lands between the two
 // halves of a surrogate pair drops the high half too, so the result never ends

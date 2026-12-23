@@ -8,7 +8,7 @@ const call = (method, args) => Gio.DBus.session.call_sync(
     method, args, null, Gio.DBusCallFlags.NONE, 5000, null);
 try {
     if (ARGV[0] === 'setdnd') { call('SetDnd', new GLib.Variant('(b)', [true])); print('ok'); }
-    else print(call('History', null).deep_unpack()[0]);
+    else print(call(ARGV[0] === 'apps' ? 'GetApps' : 'History', null).deep_unpack()[0]);
 } catch (e) {
     print(`denied:${e.message}`);
 }

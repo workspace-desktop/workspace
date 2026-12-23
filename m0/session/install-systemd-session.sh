@@ -137,7 +137,7 @@ fi
 # still finds a complete tree.
 for d in the-bar the-wallpaper the-notifications the-launcher the-settings \
          the-grid the-shot the-prompt the-portal the-theme the-setup the-intro \
-         the-placeholder the-search config tools; do
+         the-placeholder the-search the-agent config tools; do
     PAYLOAD+=("$d|$HERE/$d|")
 done
 # Splits one PAYLOAD entry into name, src, mode, stage and old. Per-run names as well

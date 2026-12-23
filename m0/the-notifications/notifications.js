@@ -12,7 +12,9 @@
 //    the default action (else dismisses), per-toast close button. A fullscreen
 //    window covers the TOP layer and the toasts on it. Critical toasts get
 //    their own surface on the OVERLAY layer, which shows over a fullscreen
-//    window too, and the other toasts stack below it.
+//    window too, and the other toasts stack below it. Only as many normal
+//    toasts show as fit above the bottom of the screen; the rest wait, with
+//    their expiry clock stopped, and show as room frees up (fitToasts).
 //  - History + DND live here and are served to the shell (the bar's bell
 //    widget, the settings page) over org.theshell.Notifications1: History()
 //    (JSON), Dismiss(id), ClearHistory(), DND get/set, signal Changed.
@@ -24,9 +26,10 @@
 //    method on it — and the history is not.
 //
 // Layer-surface lifecycle: the toast window is CREATED when the first toast
-// appears and DESTROYED when the last one goes — a mapped wlr-layer surface
-// must never be set_visible(false) (it tears down the process's Wayland
-// connection; see the-bar's dash notes).
+// appears and DESTROYED when the last one goes, and so is the fit probe. A
+// mapped wlr-layer surface must never be set_visible(false): it tears down
+// the process's Wayland connection (see the-bar's dash notes). A toast window
+// can exist unpresented while a fit measures its toasts.
 
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
@@ -34,6 +37,7 @@ import GdkPixbuf from 'gi://GdkPixbuf';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import LayerShell from 'gi://Gtk4LayerShell';
+import Cairo from 'cairo';
 import { installUserTheme } from '../the-theme/theme.js';
 import { isShellCaller } from './authz.js';
 import { spawnArgvOnCore } from '../the-launcher/apps.js';
@@ -41,6 +45,10 @@ import {
     MAX_APP_NAME, MAX_SUMMARY, MAX_BODY, clampText, stripTags, iconText, parseActions, IdAllocator,
 } from './limits.js';
 import { mayReplace, mayClose, IdentityCache } from './identity.js';
+import { normalToastsToShow } from './fit.js';
+import { notificationApp, ruleFor, soundsEnabled, deliveryFor } from './rules.js';
+import { SeenApps } from './seen-apps.js';
+import { SoundPlayer, soundRequest } from './sound.js';
 
 const FDO_XML = `
 <node>
@@ -78,7 +86,11 @@ const SHELL_XML = `
     <method name="ClearHistory"/>
     <method name="SetDnd"><arg type="b" direction="in" name="enabled"/></method>
     <method name="GetDnd"><arg type="b" direction="out" name="enabled"/></method>
+    <method name="GetApps"><arg type="s" direction="out" name="json"/></method>
     <signal name="Changed"/>
+    <signal name="AppsChanged"/>
+    <signal name="DndChanged"/>
+    <signal name="PreferencesChanged"/>
   </interface>
 </node>`;
 
@@ -91,11 +103,27 @@ const SHELL_NAME = 'org.theshell.Notifications';
 const SHELL_PATH = '/org/theshell/Notifications';
 
 const MAX_TOASTS = 3;
+// The text as one paragraph. Pango caps a label's lines per paragraph, not in
+// total, so line breaks a caller put in any field would make a toast as tall
+// as it likes. History keeps the text as it came. The set is every character
+// Pango breaks a paragraph or a line on.
+const flat = (s) => (typeof s === 'string' ? s.replace(/[\n\v\f\r\u0085\u2028\u2029]+/g, ' ') : '');
 // GNOME-style fixed toast width. Without a cap, a WRAPPING GtkLabel reports
 // its full unwrapped width as its natural width — a long body ballooned the
 // layer surface across the whole screen and the compositor clamped it at the
 // output edge, hard-clipping the text (seen on the PR screenshot).
-const TOAST_WIDTH = 360;
+const TOAST_WIDTH = 400;
+// The icon or image beside the text, in logical pixels. Decoded at this size,
+// so a bigger value costs memory per toast.
+const TOAST_ICON_SIZE = 40;
+// Line caps for the toast body. With Cantarell 11 and the title at its two
+// lines, a toast is 154 px tall with a three-line body and no actions, and
+// 191 px with a two-line body and an action row. Three stacked toasts with
+// actions take about 600 px of height, so a screen that is 614 logical px
+// tall (768 px at 125 %) has no room left for a bar; there the third one
+// waits until one of the first two goes (fitToasts).
+const BODY_LINES = 3;
+const BODY_LINES_ACTIONS = 2;
 const MAX_HISTORY = 50;
 const DEFAULT_TIMEOUT_MS = 5000;
 const URGENCY_CRITICAL = 2;
@@ -118,6 +146,29 @@ const history = []; // newest first: {id, app, summary, body, iconName, urgency,
 // can replace or close it.
 const owners = new Map();
 let dnd = false;
+let notificationConfig = {};
+let alertSound;
+let preferencesJson;
+let apps;
+const soundPlayer = new SoundPlayer({
+    soundTheme: () => {
+        try {
+            return Gtk.Settings.get_default()?.gtk_sound_theme_name || 'freedesktop';
+        } catch (e) {
+            return 'freedesktop';
+        }
+    },
+});
+
+function reloadNotificationConfig(doc) {
+    const next = JSON.stringify([doc.notifications, doc.shell?.alertSound]);
+    if (next === preferencesJson) return;
+    preferencesJson = next;
+    notificationConfig = doc.notifications ?? {};
+    alertSound = doc.shell?.alertSound;
+    if (!soundsEnabled(notificationConfig, alertSound)) soundPlayer.stop();
+    if (shellImpl?.get_connection()) shellImpl.emit_signal('PreferencesChanged', null);
+}
 
 let fdoImpl = null;
 let shellImpl = null;
@@ -131,14 +182,15 @@ const stacks = {
     normal: { win: null, box: null, layer: LayerShell.Layer.TOP },
     critical: { win: null, box: null, layer: LayerShell.Layer.OVERLAY },
 };
-const liveToasts = new Map(); // id -> { widget, timer, critical }
+// id -> { widget, timer, critical, shown, remainingMs, since }, in arrival
+// order. A toast is in here from Notify until it closes, whether it is on
+// screen (shown) or waiting for room (see fitToasts). remainingMs is what is
+// left of its expiry (0: sticky), counted only while it is shown; since is
+// when its timer last started.
+const liveToasts = new Map();
 
 const TOAST_MARGIN = 12;
 const TOAST_SPACING = 8;
-
-function stackFor(critical) {
-    return critical ? stacks.critical : stacks.normal;
-}
 
 function ensureToastWindow(stack) {
     if (stack.win) return;
@@ -154,32 +206,203 @@ function ensureToastWindow(stack) {
     win.add_css_class('theshell-toasts');
     stack.box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: TOAST_SPACING });
     win.set_child(stack.box);
+    // A theme or font change makes the toasts taller or shorter.
+    win.connect('realize', () => win.get_surface()?.connect('notify::height', scheduleFit));
     stack.win = win;
-    win.present();
+    // Presented by fitToasts once a toast is on it: the window is also where
+    // waiting toasts are measured, and it may turn out that none fits.
 }
 
 function maybeDropToastWindow(stack) {
     const critical = stack === stacks.critical;
-    if (!stack.win || [...liveToasts.values()].some((t) => t.critical === critical)) return;
+    if (!stack.win || [...liveToasts.values()].some((t) => t.shown && t.critical === critical)) return;
     const w = stack.win;
     stack.win = null;
     stack.box = null;
     w.destroy();
 }
 
+// The height the critical stack takes above the normal one, gap included.
+function criticalOffset() {
+    // A window whose last toast just closed is dropped later in the same fit:
+    // it takes no room now.
+    if (!stacks.critical.win || !stacks.critical.box?.get_first_child()) return 0;
+    // The surface gets its natural width (it is anchored to one side only),
+    // and its wrapped labels make the height depend on that width.
+    const win = stacks.critical.win;
+    const [, width] = win.measure(Gtk.Orientation.HORIZONTAL, -1);
+    const [, height] = win.measure(Gtk.Orientation.VERTICAL, width);
+    return height + TOAST_SPACING;
+}
+
 // The normal stack sits under the critical one, as one column.
 function placeNormalStack() {
-    if (!stacks.normal.win) return;
-    let top = TOAST_MARGIN;
-    if (stacks.critical.win) {
-        // The surface gets its natural width (it is anchored to one side only),
-        // and its wrapped labels make the height depend on that width.
-        const win = stacks.critical.win;
-        const [, width] = win.measure(Gtk.Orientation.HORIZONTAL, -1);
-        const [, height] = win.measure(Gtk.Orientation.VERTICAL, width);
-        top += height + TOAST_SPACING;
+    const win = stacks.normal.win;
+    if (!win) return;
+    const top = TOAST_MARGIN + criticalOffset();
+    if (LayerShell.get_margin(win, LayerShell.Edge.TOP) !== top) LayerShell.set_margin(win, LayerShell.Edge.TOP, top);
+}
+
+// ---- fitting the stack on screen -------------------------------------------------------
+//
+// A toast surface anchored to the top only never learns how much room there
+// is below it, and a stack taller than that runs off the bottom of the screen
+// (three toasts with actions on 1366x768 at 125 %). The probe is a second
+// layer surface, 1 px wide, transparent and on the BACKGROUND layer, anchored
+// to the top AND the bottom with the toasts' margins. The compositor sizes it to the
+// height left between the bars' exclusive zones on the toasts' screen, minus
+// those margins, and sends a new size whenever the screen or the bars change.
+// It lives while any toast is shown or waiting, so it is mapped next to the
+// toast surfaces and sees the same bars they do.
+const fitProbe = { win: null, height: 0 };
+
+function ensureFitProbe() {
+    if (fitProbe.win) return;
+    const win = new Gtk.Window({ application: app });
+    LayerShell.init_for_window(win);
+    LayerShell.set_namespace(win, 'theshell-notifications-fit');
+    LayerShell.set_layer(win, LayerShell.Layer.BACKGROUND);
+    LayerShell.set_anchor(win, LayerShell.Edge.TOP, true);
+    LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, true);
+    LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, true);
+    LayerShell.set_margin(win, LayerShell.Edge.TOP, TOAST_MARGIN);
+    LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, TOAST_MARGIN);
+    LayerShell.set_margin(win, LayerShell.Edge.RIGHT, TOAST_MARGIN);
+    LayerShell.set_exclusive_zone(win, 0); // the same zone the toasts get
+    win.add_css_class('theshell-toast-fit');
+    const area = new Gtk.DrawingArea({ width_request: 1, height_request: 1, can_target: false });
+    // No clicks on it: the desktop under that column keeps them. Set again
+    // after every layout, which runs after GTK's own allocation, because GTK
+    // sets the region to the whole window there (as in the-shot's badges).
+    win.connect('realize', () => {
+        const surface = win.get_surface();
+        if (!surface) return;
+        const passThrough = () => surface.set_input_region(new Cairo.Region());
+        passThrough();
+        surface.connect_after('layout', passThrough);
+    });
+    area.connect('resize', (_a, _w, h) => {
+        if (fitProbe.win !== win) return;
+        if (h === fitProbe.height) return;
+        fitProbe.height = h;
+        scheduleFit();
+    });
+    win.set_child(area);
+    fitProbe.win = win;
+    win.present();
+}
+
+function dropFitProbe() {
+    const w = fitProbe.win;
+    if (!w) return;
+    fitProbe.win = null;
+    fitProbe.height = 0;
+    w.destroy();
+}
+
+function startTimer(id, t) {
+    if (t.timer || t.remainingMs <= 0) return;
+    t.since = GLib.get_monotonic_time();
+    t.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, t.remainingMs, () => {
+        t.timer = 0;
+        closeToast(id, 1);
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+// Stops the expiry clock of a toast that goes back to waiting; it resumes
+// with what was left when the toast shows again.
+function pauseTimer(t) {
+    if (!t.timer) return;
+    GLib.source_remove(t.timer);
+    t.timer = 0;
+    const ranMs = (GLib.get_monotonic_time() - t.since) / 1000;
+    t.remainingMs = Math.max(1, Math.round(t.remainingMs - ranMs));
+}
+
+// Puts `t`'s card into its stack's box right after `after` (null: first).
+function placeCard(stack, t, after) {
+    ensureToastWindow(stack);
+    if (t.widget.get_parent() === stack.box) {
+        if (t.widget.get_prev_sibling() !== after) stack.box.reorder_child_after(t.widget, after);
+        return;
     }
-    LayerShell.set_margin(stacks.normal.win, LayerShell.Edge.TOP, top);
+    stack.box.insert_child_after(t.widget, after);
+}
+
+let fitIdle = 0;
+function scheduleFit() {
+    if (fitIdle) return;
+    fitIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        fitIdle = 0;
+        fitToasts();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+// Decides which toasts are on screen. Critical toasts always are. Normal
+// toasts show from the oldest on, as many as fit between the critical stack
+// and the bottom of the free height; when no critical toast is up, the first
+// normal one shows even if it alone is too tall. Runs when a toast arrives or
+// goes, and when the probe or a stack surface changes size.
+let fitting = false;
+let holdFit = false;
+function fitToasts() {
+    if (fitting || holdFit) return;
+    fitting = true;
+    try {
+        fitToastsNow();
+    } finally {
+        fitting = false;
+    }
+}
+
+function fitToastsNow() {
+    const entries = [...liveToasts];
+    let prev = null;
+    for (const [id, t] of entries) {
+        if (!t.critical) continue;
+        placeCard(stacks.critical, t, prev);
+        prev = t.widget;
+        t.shown = true;
+        startTimer(id, t);
+    }
+    const normals = entries.filter(([, t]) => !t.critical);
+    const keepOne = normals.length === entries.length;
+    const shownNow = normals.filter(([, t]) => t.shown).length;
+    const free = fitProbe.height > 0 ? fitProbe.height - criticalOffset() : null;
+    let heights = normals.map(() => 0);
+    if (free !== null && normals.length) {
+        // Measured in the stack's own box, where the theme applies.
+        prev = null;
+        for (const [, t] of normals) {
+            placeCard(stacks.normal, t, prev);
+            prev = t.widget;
+        }
+        const width = Math.max(...normals.map(([, t]) => t.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[1]));
+        heights = normals.map(([, t]) => t.widget.measure(Gtk.Orientation.VERTICAL, width)[1]);
+    }
+    const count = normalToastsToShow(heights, free, TOAST_SPACING, keepOne, shownNow);
+    prev = null;
+    normals.forEach(([id, t], i) => {
+        if (i < count) {
+            placeCard(stacks.normal, t, prev);
+            prev = t.widget;
+            t.shown = true;
+            startTimer(id, t);
+        } else {
+            if (t.shown) pauseTimer(t);
+            t.shown = false;
+            if (t.widget.get_parent()) t.widget.get_parent().remove(t.widget);
+        }
+    });
+    for (const stack of [stacks.critical, stacks.normal]) {
+        maybeDropToastWindow(stack);
+        if (stack.win && !stack.win.get_visible()) stack.win.present();
+    }
+    placeNormalStack();
+    if (liveToasts.size) ensureFitProbe();
+    else dropFitProbe();
 }
 
 // An image-path hint (or an absolute app_icon) is any caller's file. The
@@ -190,7 +413,7 @@ function placeNormalStack() {
 //
 // Everything is checked on the ONE descriptor the decode then reads from: a
 // path checked and then reopened by name could be swapped in between for a
-// FIFO, a device node or a huge image (review). The type and size come from
+// FIFO, a device node or a huge image. The type and size come from
 // the open stream; the dimensions and the format come from the decoder's own
 // header parse, where set_size also asks it to produce the icon size rather
 // than the full image.
@@ -201,17 +424,17 @@ const ICON_LOAD_TIMEOUT_MS = 3000;
 // frame into memory behind get_pixbuf(), so the dimension cap would bound one
 // frame and not the file; an SVG's outer size says nothing about the rasters
 // it embeds or the work it takes to render, and the render runs synchronously
-// in write_bytes (review). A notification icon has no use for either. The
+// in write_bytes. A notification icon has no use for either. The
 // format is read from the file's own first bytes, HERE, and the loader is
 // built for that one decoder: a loader left to sniff for itself has already
 // chosen (and may already be running) whichever decoder is installed before
-// it says which (review).
+// it says which.
 // The image's dimensions from its own header, before any decoder has run:
 // a PNG's IHDR is at a fixed offset; a JPEG's SOFn segment is found by walking
 // the marker segments in the first chunk. A file whose dimensions cannot be
 // read from that chunk is refused. The decoder's size-prepared stays as a
 // second opinion, but a decoder that allocates the full frame before scaling
-// would already have done so by then (review).
+// would already have done so by then.
 function headerDims(format, bytes) {
     const b = bytes.get_data();
     const u16 = (i) => (b[i] << 8) | b[i + 1];
@@ -250,7 +473,7 @@ function sniffIconFormat(bytes) {
 }
 // Failed loads name a caller-controlled path in the log. Trimmed, and no more
 // than a few a minute: a flood of bogus hints must not turn into a flood of
-// log lines (review).
+// log lines.
 let iconLogBudget = 5;
 let iconLogRefill = 0;
 function logIconFailure(path, reason) {
@@ -266,8 +489,7 @@ function logIconFailure(path, reason) {
 // generic icon. This is what bounds a flood of hostile image hints: GIO
 // workers (a blocked open(2) cannot be cancelled, so a FIFO swapped in between
 // the type check and the open pins one for good, and it keeps its slot), file
-// descriptors, decode memory and I/O all stay within four loads' worth
-// (review).
+// descriptors, decode memory and I/O all stay within four loads' worth.
 const MAX_PENDING_LOADS = 4;
 let pendingLoads = 0;
 Gio._promisify(Gio.File.prototype, 'query_info_async', 'query_info_finish');
@@ -276,7 +498,7 @@ Gio._promisify(Gio.FileInputStream.prototype, 'query_info_async', 'query_info_fi
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
 // Nothing here touches the file on the main loop: a stat, an open or a read on
 // a stalled network mount would otherwise hang the daemon with the deadline
-// unable to fire (review). The deadline settles the promise; the worker that
+// unable to fire. The deadline settles the promise; the worker that
 // is stuck stays stuck, which the pending-opens cap keeps bounded.
 function loadIconFile(path, size) {
     if (pendingLoads >= MAX_PENDING_LOADS) return Promise.reject(new Error(`${pendingLoads} image loads still in flight; skipping`));
@@ -357,7 +579,7 @@ async function readIconFile(path, size) {
 }
 
 function iconWidget(n) {
-    const img = new Gtk.Image({ pixel_size: 32 });
+    const img = new Gtk.Image({ pixel_size: TOAST_ICON_SIZE, valign: Gtk.Align.START });
     if (n.pixbuf) {
         img.set_from_pixbuf(n.pixbuf);
         return img;
@@ -367,7 +589,7 @@ function iconWidget(n) {
             // The generic icon shows first; the file replaces it when it has been
             // read and decoded, or never, if it turns out not to be an icon.
             img.set_from_icon_name('dialog-information-symbolic');
-            loadIconFile(n.iconName, 32)
+            loadIconFile(n.iconName, TOAST_ICON_SIZE)
                 .then((pb) => img.set_from_pixbuf(pb))
                 .catch((e) => logIconFailure(n.iconName, e.message));
             return img;
@@ -382,15 +604,16 @@ function iconWidget(n) {
 
 // Silent removal — no NotificationClosed. Used when a notification is
 // replaced (same id lives on) where a closed signal would confuse the client.
-function removeToast(id) {
+// A waiting toast leaves the queue the same way. `refit` false leaves the
+// stack as it is for a moment: a replacement is about to take the slot.
+function removeToast(id, refit = true) {
     const t = liveToasts.get(id);
     if (!t) return;
     if (t.timer) GLib.source_remove(t.timer);
+    t.timer = 0;
     liveToasts.delete(id);
-    const stack = stackFor(t.critical);
-    try { stack.box?.remove(t.widget); } catch (e) { /* already gone */ }
-    maybeDropToastWindow(stack);
-    placeNormalStack();
+    t.widget.get_parent()?.remove(t.widget);
+    if (refit) fitToasts();
 }
 
 function closeToast(id, reason) {
@@ -399,44 +622,28 @@ function closeToast(id, reason) {
     emitClosed(id, reason);
 }
 
-
-// --- event sound ------------------------------------------------------------
-// One short sound per toast (GNOME's message-new behavior), rate-limited so a
-// notification storm can't stack players. The alert file comes from
-// `shell.alertSound` in config.json ('none' silences; unset = GNOME's click) —
-// read fresh per toast so the Settings chooser applies without a restart.
-const ALERT_DEFAULT = '/usr/share/sounds/gnome/default/alerts/click.ogg';
-let _lastSound = 0;
-function alertSoundPath() {
+// Closes every toast `pick` selects, then fits the stack once, so no waiting
+// toast is put on screen only to be closed in the same pass.
+function closeToasts(pick, reason) {
+    holdFit = true;
     try {
-        const p = GLib.getenv('THESHELL_CONFIG')
-            || GLib.build_filenamev([GLib.get_user_config_dir(), 'theshell', 'config.json']);
-        const [ok, bytes] = GLib.file_get_contents(p);
-        if (ok) {
-            const cfg = JSON.parse(new TextDecoder().decode(bytes));
-            const v = cfg?.shell?.alertSound;
-            if (v === 'none') return null;
-            if (typeof v === 'string' && GLib.file_test(v, GLib.FileTest.EXISTS)) return v;
+        for (const [id, t] of [...liveToasts]) {
+            if (pick(t)) closeToast(id, reason);
         }
-    } catch (e) { /* unreadable config: default below */ }
-    return GLib.file_test(ALERT_DEFAULT, GLib.FileTest.EXISTS) ? ALERT_DEFAULT : null;
-}
-function playAlert() {
-    const now = GLib.get_monotonic_time();
-    if (now - _lastSound < 1_000_000) return; // 1s rate limit
-    _lastSound = now;
-    const file = alertSoundPath();
-    if (!file) return;
-    try {
-        Gio.Subprocess.new(['paplay', file], Gio.SubprocessFlags.STDERR_SILENCE);
-    } catch (e) { /* no paplay / no audio: silent is fine */ }
+    } finally {
+        holdFit = false;
+    }
+    fitToasts();
 }
 
-function showToast(n) {
-    playAlert();
+
+// `wasShown`: n replaces a toast that was on screen. It then goes ahead of
+// the toasts waiting for room, so an update does not hide the toast it
+// updates. Where everything fits, that is the bottom of the stack, as before.
+function showToast(n, wasShown = false) {
     const critical = n.urgency === URGENCY_CRITICAL;
-    // Cap the stack: the oldest NON-critical toast yields; a critical alert is
-    // only evicted when the whole stack is critical.
+    // Cap the toasts, waiting ones included: the oldest NON-critical toast
+    // yields; a critical alert is only evicted when all of them are critical.
     if (liveToasts.size >= MAX_TOASTS) {
         let victim = null;
         for (const [vid, t] of liveToasts) {
@@ -445,36 +652,70 @@ function showToast(n) {
         if (victim === null) victim = liveToasts.keys().next().value;
         closeToast(victim, 1);
     }
-    const card = new Gtk.Box({ orientation: Gtk.Orientation.HORIZONTAL, spacing: 10 });
+    // Layout: a header line with the app name and the close button, then the
+    // icon beside the title and body, then the action buttons across the
+    // full width.
+    const card = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 0 });
     card.add_css_class('toast');
     card.set_size_request(TOAST_WIDTH, -1);
-    if (n.urgency === URGENCY_CRITICAL) card.add_css_class('toast-critical');
-    card.append(iconWidget(n));
-    const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2, hexpand: true });
+    if (critical) card.add_css_class('toast-critical');
+
+    const head = new Gtk.Box({ spacing: 6 });
+    head.add_css_class('toast-head');
+    const appLabel = new Gtk.Label({ label: flat(n.app), xalign: 0, hexpand: true, max_width_chars: 30 });
+    appLabel.add_css_class('toast-app');
+    appLabel.set_ellipsize?.(3);
+    head.append(appLabel);
+    const x = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.CENTER });
+    x.add_css_class('toast-close');
+    x.set_tooltip_text('Dismiss');
+    x.connect('clicked', () => closeToast(n.id, 2));
+    head.append(x);
+    card.append(head);
+
+    // Action buttons, excluding "default", which the body click covers.
+    const btnActions = n.actions.filter((a) => a.key !== 'default').slice(0, 3);
+
+    const content = new Gtk.Box({ spacing: 12 });
+    content.append(iconWidget(n));
+    const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3, hexpand: true });
     // max_width_chars keeps each label's NATURAL width small so the card's
     // fixed width wins; wrap_mode 2 (WORD_CHAR) lets unbreakable words
     // ("Donaudampfschifffahrts…") wrap instead of forcing the card wider.
-    const s = new Gtk.Label({ label: n.summary, xalign: 0, wrap: true, max_width_chars: 28 });
+    const s = new Gtk.Label({ label: flat(n.summary), xalign: 0, wrap: true, max_width_chars: 28 });
     s.add_css_class('toast-summary');
     s.set_wrap_mode?.(2);
     s.set_ellipsize?.(3);
     s.set_lines?.(2);
     v.append(s);
     if (n.body) {
-        const b = new Gtk.Label({ label: n.body, xalign: 0, wrap: true, max_width_chars: 28 });
+        const b = new Gtk.Label({ label: flat(n.body), xalign: 0, wrap: true, max_width_chars: 28 });
         b.add_css_class('toast-body');
         b.set_wrap_mode?.(2);
         b.set_ellipsize?.(3);
-        b.set_lines?.(3);
+        // Two lines when an action row follows, three without one (see
+        // BODY_LINES). A critical toast keeps three: it stays until closed and
+        // sits on its own stack, and the session's crash notice puts its
+        // unsaved-work warning on the third line.
+        b.set_lines?.(critical || !btnActions.length ? BODY_LINES : BODY_LINES_ACTIONS);
         v.append(b);
     }
-    // Action buttons (excluding "default", which the body click covers).
-    const btnActions = n.actions.filter((a) => a.key !== 'default');
+    content.append(v);
+    card.append(content);
+
+    // Each action button takes an equal share of the row. The label cap
+    // depends on how many share it: the row sits outside the capped text
+    // column, so long labels would otherwise widen the card past TOAST_WIDTH.
     if (btnActions.length) {
-        const rowB = new Gtk.Box({ spacing: 6 });
-        for (const a of btnActions.slice(0, 3)) {
-            const ab = new Gtk.Button({ label: a.label });
-            ab.add_css_class('flat');
+        const rowB = new Gtk.Box({ spacing: 8, homogeneous: true });
+        rowB.add_css_class('toast-actions');
+        const labelChars = [30, 15, 9][btnActions.length - 1];
+        for (const a of btnActions) {
+            const ab = new Gtk.Button({ hexpand: true });
+            const al = new Gtk.Label({ label: flat(a.label), max_width_chars: labelChars });
+            al.set_ellipsize?.(3);
+            ab.set_child(al);
+            ab.add_css_class('toast-action');
             ab.connect('clicked', () => {
                 if (n.onAction) n.onAction(a.key);
                 else emitAction(n.id, a.key);
@@ -482,13 +723,8 @@ function showToast(n) {
             });
             rowB.append(ab);
         }
-        v.append(rowB);
+        card.append(rowB);
     }
-    card.append(v);
-    const x = new Gtk.Button({ icon_name: 'window-close-symbolic', valign: Gtk.Align.START });
-    x.add_css_class('flat');
-    x.connect('clicked', () => closeToast(n.id, 2));
-    card.append(x);
 
     const click = new Gtk.GestureClick();
     click.connect('released', () => {
@@ -500,22 +736,21 @@ function showToast(n) {
     });
     card.add_controller(click);
 
-    const stack = stackFor(critical);
-    ensureToastWindow(stack);
-    stack.box.append(card);
-    const entry = { widget: card, timer: 0, critical };
-    liveToasts.set(n.id, entry);
-    placeNormalStack();
     const timeout = n.expireMs === 0 || n.urgency === URGENCY_CRITICAL
         ? 0 // sticky
         : (n.expireMs > 0 ? n.expireMs : DEFAULT_TIMEOUT_MS);
-    if (timeout > 0) {
-        entry.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeout, () => {
-            entry.timer = 0;
-            closeToast(n.id, 1);
-            return GLib.SOURCE_REMOVE;
-        });
+    const entry = { widget: card, timer: 0, critical, shown: false, remainingMs: timeout, since: 0 };
+    if (wasShown && !critical) {
+        // Rebuilt in order with the new entry before the first waiting one.
+        const old = [...liveToasts];
+        liveToasts.clear();
+        for (const [k, t] of old) {
+            if (!liveToasts.has(n.id) && !t.critical && !t.shown) liveToasts.set(n.id, entry);
+            liveToasts.set(k, t);
+        }
     }
+    if (!liveToasts.has(n.id)) liveToasts.set(n.id, entry);
+    fitToasts();
 }
 
 // ---- fd.o service ----------------------------------------------------------------------
@@ -536,16 +771,27 @@ function emitChanged() {
     });
 }
 
+let appsChangedTimer = 0;
+function emitAppsChanged() {
+    if (appsChangedTimer) return;
+    appsChangedTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CHANGED_COALESCE_MS, () => {
+        appsChangedTimer = 0;
+        shellImpl?.emit_signal('AppsChanged', null);
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
 /**
  * The largest `image-data` payload we will even unpack.
  *
- * The result is scaled to 32x32 immediately, so nothing above a couple of hundred
- * pixels was ever going to be seen. The cap is not about fidelity, it is about what an
- * app can make this process allocate: `image-data` arrives over the session bus from
- * ANY application that can post a notification, and the geometry checks below used to
- * run AFTER deep_unpack() had already materialised the whole byte array in JS — and
- * then GLib.Bytes copied it a second time. At the old 4096x4096 ceiling that is 64 MB
- * unpacked plus 64 MB copied, per notification, from a caller that only had to ask.
+ * The result is scaled to TOAST_ICON_SIZE (40x40) immediately, so nothing above a
+ * couple of hundred pixels was ever going to be seen. The cap is not about fidelity,
+ * it is about what an app can make this process allocate: `image-data` arrives over
+ * the session bus from ANY application that can post a notification, and the geometry
+ * checks below used to run AFTER deep_unpack() had already materialised the whole byte
+ * array in JS — and then GLib.Bytes copied it a second time. At the old 4096x4096
+ * ceiling that is 64 MB unpacked plus 64 MB copied, per notification, from a caller
+ * that only had to ask.
  *
  * 1024x1024x4 = 4 MB is far past any real icon and bounds the damage.
  */
@@ -582,9 +828,12 @@ function pixbufFromImageData(v) {
         // alpha would be read 4 bytes/px past the validated length.
         if (channels !== (hasAlpha === true ? 4 : 3)) return null;
         if (!data || data.length < declared) return null;
+        // Scaled to fit the icon square with its aspect ratio kept.
+        const k = TOAST_ICON_SIZE / Math.max(w, h);
         return GdkPixbuf.Pixbuf.new_from_bytes(
             new GLib.Bytes(data), GdkPixbuf.Colorspace.RGB, hasAlpha, bps, w, h, rowstride)
-            .scale_simple(32, 32, GdkPixbuf.InterpType.BILINEAR);
+            .scale_simple(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)),
+                GdkPixbuf.InterpType.BILINEAR);
     } catch (e) {
         return null;
     }
@@ -617,8 +866,8 @@ function mayCloseId(id, caller) {
 function hintString(hints, ...names) {
     for (const name of names) {
         try {
-            const v = hints[name]?.deep_unpack?.();
-            if (typeof v === 'string') return v;
+            const value = hints[name];
+            if (value?.get_type_string() === 's') return value.get_string()[0];
         } catch (e) { /* malformed: try the next spelling */ }
     }
     return '';
@@ -643,23 +892,45 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     const app = clampText(appName, MAX_APP_NAME);
     const known = mayReplaceId(replacesId, caller, app);
     const id = known ? replacesId : ids.allocate(idInUse);
-    if (known) removeToast(id);
+    const wasShown = known && liveToasts.get(id)?.shown === true;
+    // The stack is fitted again by showToast, or here when there is no toast.
+    if (known) removeToast(id, false);
 
-    const urgency = urgencyOf(hints);
-    const shown = !dnd || urgency === URGENCY_CRITICAL;
-    // image-data (and its deprecated spellings) → a small pixbuf.
+    const desktopEntry = hintString(hints, 'desktop-entry');
+    const source = notificationApp(caller.identity, desktopEntry, app);
+    if (apps.remember(source, (key) => Object.hasOwn(notificationConfig.apps ?? {}, key)))
+        emitAppsChanged();
+    const rule = ruleFor(notificationConfig, source.key);
+    const suppress = hints['suppress-sound'];
+    const delivery = deliveryFor(rule, urgencyOf(hints), {
+        dnd,
+        sounds: soundsEnabled(notificationConfig, alertSound),
+        suppressSound: suppress?.get_type_string() === 'b' && suppress.get_boolean(),
+    });
+    const prev = history.findIndex((e) => e.id === id);
+    if (prev >= 0) history.splice(prev, 1);
+    if (!delivery.history) {
+        if (known) {
+            owners.delete(id);
+            fitToasts();
+            if (prev >= 0) emitChanged();
+        }
+        return { id, shown: false };
+    }
+
+    // image-data (and its deprecated spellings) can supply a small pixbuf.
     const imgHint = hints['image-data'] || hints.image_data || hints.icon_data;
     const pathStr = iconText(hintString(hints, 'image-path', 'image_path'));
-    const desktopEntry = hintString(hints, 'desktop-entry');
     const n = {
         id,
-        app: app || clampText(desktopEntry, MAX_APP_NAME),
+        app: app || source.name,
+        appKey: source.key,
         summary: clampText(summary, MAX_SUMMARY),
         body: stripTags(body, MAX_BODY), // we don't claim body-markup
         iconName: iconText(appIcon) || pathStr || iconText(desktopEntry),
         // Decoded only for a toast: history does not keep it.
-        pixbuf: shown && imgHint ? pixbufFromImageData(imgHint) : null,
-        urgency,
+        pixbuf: delivery.banner && imgHint ? pixbufFromImageData(imgHint) : null,
+        urgency: delivery.urgency,
         expireMs: expireTimeout,
         actions: parseActions(actions),
         when: GLib.DateTime.new_now_local().format('%H:%M'),
@@ -668,23 +939,28 @@ function notify(caller, appName, replacesId, appIcon, summary, body, actions, hi
     // The latest poster becomes the owner: after `notify-send -r`, the process
     // that replaced it is the one that may close it.
     owners.set(id, { sender: caller.sender, identity: caller.identity, app });
-    // History first (DND still records), then maybe a toast. A replaced
-    // notification's old entry goes away — the update moves to the top.
-    const prev = history.findIndex((e) => e.id === id);
-    if (prev >= 0) history.splice(prev, 1);
+    // A replacement moves to the top of history.
     history.unshift({ ...n, pixbuf: undefined });
     if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
     const transient = (() => {
         try { return hints.transient?.deep_unpack?.() === true; } catch (e) { return false; }
     })();
-    if (shown) showToast(n);
-    else emitClosed(id, 1); // suppressed: report expired so apps don't wait
+    if (delivery.banner) showToast(n, wasShown);
+    else if (known) fitToasts();
+    if (delivery.sound) {
+        soundPlayer.play(soundRequest({
+            name: hintString(hints, 'sound-name'),
+            file: hintString(hints, 'sound-file'),
+            identity: caller.identity,
+            alertSound,
+        }));
+    }
     if (transient) {
         const idx = history.findIndex((e) => e.id === id);
         if (idx >= 0) history.splice(idx, 1);
     }
     emitChanged();
-    return id;
+    return { id, shown: delivery.banner };
 }
 
 // Calls `then` with the caller ({sender, identity}) of `invocation`. Calls
@@ -699,15 +975,17 @@ function withCaller(invocation, then) {
 const fdoService = {
     NotifyAsync(params, invocation) {
         withCaller(invocation, (caller) => {
-            let id;
+            let result;
             try {
-                id = notify(caller, ...params);
+                result = notify(caller, ...params);
             } catch (e) {
                 logError(e, 'the-notifications: Notify failed');
                 invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'the notification could not be shown');
                 return;
             }
-            invocation.return_value(new GLib.Variant('(u)', [id]));
+            invocation.return_value(new GLib.Variant('(u)', [result.id]));
+            // No toast will expire later. Give the app its id before closing it.
+            if (!result.shown) emitClosed(result.id, 1);
         });
     },
     CloseNotificationAsync(params, invocation) {
@@ -738,7 +1016,9 @@ const fdoService = {
         else close({ sender, identity: null });
     },
     GetCapabilities() {
-        return ['body', 'actions', 'persistence', 'icon-static'];
+        const capabilities = ['body', 'actions', 'persistence', 'icon-static'];
+        if (soundPlayer.available) capabilities.push('sound');
+        return capabilities;
     },
     GetServerInformation() {
         return ['the-notifications', 'theshell', '1', '1.2'];
@@ -768,7 +1048,14 @@ function guard(invocation, method) {
 const shellService = {
     HistoryAsync(params, invocation) {
         if (!guard(invocation, 'History')) return;
-        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({ dnd, notifications: history })]));
+        const notifications = history.map((entry) => ({
+            ...entry, showOnLockScreen: ruleFor(notificationConfig, entry.appKey).lockScreen,
+        }));
+        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({ dnd, notifications })]));
+    },
+    GetAppsAsync(_params, invocation) {
+        if (!guard(invocation, 'GetApps')) return;
+        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify(apps.list())]));
     },
     DismissAsync(params, invocation) {
         if (!guard(invocation, 'Dismiss')) return;
@@ -792,14 +1079,24 @@ const shellService = {
     ClearHistoryAsync(params, invocation) {
         if (!guard(invocation, 'ClearHistory')) return;
         history.length = 0;
-        for (const id of [...liveToasts.keys()]) closeToast(id, 2);
+        closeToasts(() => true, 2);
         emitChanged();
         invocation.return_value(null);
     },
     SetDndAsync(params, invocation) {
         if (!guard(invocation, 'SetDnd')) return;
         const [enabled] = params;
-        dnd = !!enabled;
+        if (dnd !== enabled) {
+            dnd = enabled;
+            shellImpl?.emit_signal('DndChanged', null);
+        }
+        // Toasts still waiting for room would show after DND went on, so they
+        // go now, reported as expired like the ones DND holds back. They stay
+        // in history. Toasts on screen stay, as before.
+        if (dnd) {
+            soundPlayer.stop();
+            closeToasts((t) => !t.shown && !t.critical, 1);
+        }
         emitChanged();
         invocation.return_value(null);
     },
@@ -819,18 +1116,30 @@ let _themeMonitor = null;
 let _holdOn = null;
 
 app.connect('startup', () => {
-    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
+    _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, {
+        translucent: true, onConfig: reloadNotificationConfig,
+    });
     // Built-in toast styling (theme.css overrides at USER priority). The card
     // takes the shared panel color and transparency from the-theme.
     const css = new Gtk.CssProvider();
     css.load_from_string(
-        '.theshell-toasts { background: transparent; }' +
-        '.toast { background: @theshell_panel_bg; color: @theshell_panel_fg; border-radius: 14px; padding: 12px 14px; border: 1px solid rgba(255,255,255,0.09); min-width: 300px; }' +
-        '.toast-critical { border-color: rgba(230,90,80,0.7); }' +
-        '.toast-summary { font-weight: 700; }' +
-        '.toast-body { opacity: 0.8; font-size: 0.92em; }' +
-        '.toast button { background: transparent; border: none; color: inherit; border-radius: 8px; }' +
-        '.toast button:hover { background: alpha(currentColor, 0.12); }');
+        '.theshell-toasts, .theshell-toast-fit { background: transparent; }' +
+        // Colors come from the panel tint and currentColor only, so a theme
+        // with a light panel (dark panel_fg) keeps every line readable.
+        '.toast { background: @theshell_panel_bg; color: @theshell_panel_fg; border-radius: 18px; padding: 12px 16px 16px 16px; border: 1px solid alpha(currentColor, 0.1); }' +
+        '.toast-critical { border-color: rgba(230,90,80,0.85); box-shadow: inset 0 0 0 1px rgba(230,90,80,0.85); }' +
+        '.toast-head { margin-bottom: 6px; }' +
+        '.toast-app { font-size: 0.9em; font-weight: 600; opacity: 0.7; }' +
+        '.toast-critical .toast-app { opacity: 1; font-weight: 700; }' +
+        '.toast-summary { font-weight: 700; font-size: 1.07em; }' +
+        '.toast-body { opacity: 0.86; }' +
+        '.toast button { background: transparent; border: none; box-shadow: none; color: inherit; }' +
+        '.toast .toast-close { min-width: 24px; min-height: 24px; padding: 2px; margin: -2px -6px -2px 0; border-radius: 99px; opacity: 0.7; }' +
+        '.toast .toast-close:hover { opacity: 1; background: alpha(currentColor, 0.14); }' +
+        '.toast-actions { margin-top: 14px; }' +
+        '.toast .toast-action { background: alpha(currentColor, 0.12); border-radius: 10px; padding: 8px 12px; font-weight: 600; }' +
+        '.toast .toast-action:hover { background: alpha(currentColor, 0.2); }' +
+        '.toast .toast-action:active { background: alpha(currentColor, 0.28); }');
     const display = Gdk.Display.get_default();
     if (display) Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
 
@@ -840,6 +1149,7 @@ app.connect('startup', () => {
         Gio.BusType.SESSION, 'org.freedesktop.Notifications', Gio.BusNameOwnerFlags.NONE,
         (conn) => {
             try {
+                apps = new SeenApps();
                 fdoImpl.export(conn, '/org/freedesktop/Notifications');
                 log('the-notifications: serving org.freedesktop.Notifications');
             } catch (e) {
@@ -939,6 +1249,8 @@ function maybeShowCrashNotice() {
         if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
         emitChanged();
         showToast(n);
+        if (!dnd && soundsEnabled(notificationConfig, alertSound))
+            soundPlayer.play(soundRequest({ alertSound }));
         log('the-notifications: showed crash-recovery notice');
         void info; // reserved for a future details view
     } catch (e) {
