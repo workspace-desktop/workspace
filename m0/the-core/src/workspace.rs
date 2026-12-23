@@ -1817,12 +1817,39 @@ impl TheCore {
         }
     }
 
+    /// The workspace made for window `id`, while the window is on it.
+    fn home_index(&self, id: layout::WinId) -> Option<usize> {
+        let is = |w: &Window| layout::window_state(w).is_some_and(|s| s.id == id);
+        self.workspaces.iter().enumerate().position(|(i, ws)| {
+            ws.fullscreen_home
+                && (ws.stashed.iter().any(|(w, _)| is(w))
+                    || i == self.active_workspace && self.space.elements().any(is))
+        })
+    }
+
+    /// Put the empty workspace window `id` came from back in the row, just before
+    /// the window's own one. The window returns to it or is about to close.
+    pub(crate) fn unpark_origin(&mut self, id: layout::WinId) {
+        let Some(origin) = self.fullscreen_origins.get(&id) else {
+            return;
+        };
+        let parked = |w: &layout::Workspace| w.stable_id == *origin;
+        let Some(at) = self.parked_origins.iter().position(parked) else {
+            return;
+        };
+        let origin = self.parked_origins.remove(at);
+        let at = self.home_index(id).unwrap_or(self.active_workspace);
+        self.workspaces.insert(at, origin);
+        self.active_workspace += usize::from(at <= self.active_workspace);
+    }
+
     /// Enforce the workspace-counting policy. Idempotent and cheap; called
     /// after anything that changes the window population or the active index.
     ///
     /// Dynamic: empty workspaces collapse, except the ACTIVE one (it collapses
     /// when left) and one trailing empty. While the active one is empty it is
-    /// that one, and the next appears once a window opens on it. A
+    /// that one, and the next appears once a window opens on it. The empty origin
+    /// of a maximised or fullscreen window waits outside the row. A
     /// [`Workspace::fullscreen_home`] that lost its window collapses even at
     /// the tail. Fixed(n): exactly n workspaces, and the homes on top of them;
     /// shrinking folds the removed workspaces' windows into the last kept one.
@@ -1923,10 +1950,17 @@ impl TheCore {
                 }
             }
             crate::workspace::WorkspacePolicy::Dynamic => {
-                // A fullscreened window must be able to come HOME: workspaces
-                // referenced as fullscreen origins are pinned even while empty.
-                let pinned: std::collections::HashSet<u64> =
+                // A fullscreened window must be able to come HOME. Its empty origin
+                // leaves the row and waits for it, or stays while the window is on no
+                // home that could show its place.
+                let origins: std::collections::HashSet<u64> =
                     self.fullscreen_origins.values().copied().collect();
+                let pinned: std::collections::HashSet<u64> = self
+                    .fullscreen_origins
+                    .iter()
+                    .filter(|(id, _)| self.home_index(**id).is_none())
+                    .map(|(_, origin)| *origin)
+                    .collect();
                 // Occupancy snapshot first (mutation below shifts indexes).
                 let occupied: Vec<bool> = (0..self.workspaces.len())
                     .map(|i| self.workspace_occupied(i))
@@ -1954,8 +1988,15 @@ impl TheCore {
                                 || pinned.contains(&ws.stable_id)),
                     );
                 }
-                let mut it = keep.iter();
-                self.workspaces.retain(|_| *it.next().expect("lockstep"));
+                self.parked_origins
+                    .retain(|w| origins.contains(&w.stable_id));
+                for (ws, keep) in std::mem::take(&mut self.workspaces).into_iter().zip(keep) {
+                    if keep {
+                        self.workspaces.push(ws);
+                    } else if origins.contains(&ws.stable_id) {
+                        self.parked_origins.push(ws);
+                    }
+                }
                 if self.workspaces.is_empty() {
                     self.workspaces.push(crate::layout::Workspace::new_of(
                         crate::state::layout_config().new_workspaces,
@@ -2383,6 +2424,7 @@ impl TheCore {
             return false;
         };
         self.maximize_homes.remove(&st.id);
+        self.unpark_origin(st.id);
         let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
             return false;
         };
@@ -2394,7 +2436,7 @@ impl TheCore {
             .workspaces
             .iter()
             .position(|w| w.stable_id == origin_id)
-            .unwrap_or(0); // origins are pinned; 0 is a never-panic fallback
+            .unwrap_or(0); // origins are pinned or parked; 0 is a never-panic fallback
                            // Back as the tile or float it left as, whatever its home made of it; decided
                            // again if that was only the mark of a workspace that floated everything.
         let left_as = layout::take_home_placement(window);

@@ -310,6 +310,75 @@ fn pump(
     queue.dispatch_pending(app).unwrap();
 }
 
+/// A window in fullscreen has a workspace of its own. The one it came from is not
+/// left empty in the middle of the row, and is back at its place after that.
+#[test]
+fn an_emptied_workspace_waits_outside_the_row() {
+    let mut desk = Desk::new("chill");
+    let mut slots = Vec::new();
+    for i in 0..3 {
+        desk.state().activate_workspace(i);
+        slots.push(desk.open().0);
+    }
+    let row = |desk: &Desk| -> Vec<u64> {
+        let all = desk.data.state.workspaces.iter();
+        all.map(|w| w.stable_id).collect()
+    };
+    let before = row(&desk);
+    assert_eq!(before.len(), 4, "three with windows and the spare one");
+    let top = |desk: &Desk, slot: usize| desk.windows[slot].2.clone();
+    desk.state().activate_workspace(1);
+    desk.state().set_workspace_layout(1, LayoutKind::Floating);
+    for closes in [false, true] {
+        top(&desk, slots[1]).set_fullscreen(None);
+        desk.pump();
+        desk.draw(slots[1]);
+        let now = row(&desk);
+        assert_eq!(now.len(), 4, "no empty one between the others");
+        assert_eq!((now[0], &now[2..]), (before[0], &before[2..]));
+        assert_eq!(desk.state().active_workspace, 1);
+        // It stays away while others show, and with one more change of the row.
+        desk.state().activate_workspace(0);
+        desk.state().activate_workspace(2);
+        assert_eq!(row(&desk), now);
+        desk.state().activate_workspace(1);
+        if closes {
+            let (surface, xdg, top) = desk.windows[slots[1]].clone();
+            top.destroy();
+            xdg.destroy();
+            surface.destroy();
+            desk.pump();
+        } else {
+            top(&desk, slots[1]).unset_fullscreen();
+            desk.pump();
+            desk.draw(slots[1]);
+        }
+        // Empty and shown, it is the spare one itself.
+        assert_eq!(row(&desk), before[..if closes { 3 } else { 4 }]);
+        assert_eq!(desk.state().active_workspace, 1);
+        assert_eq!(desk.state().workspaces[1].kind, LayoutKind::Floating);
+        assert!(desk.state().parked_origins.is_empty());
+    }
+    // It collapses like any other once it is left.
+    desk.state().activate_workspace(0);
+    assert_eq!(row(&desk)[..2], [before[0], before[2]]);
+    assert_eq!(row(&desk).len(), 3);
+}
+
+/// A second window keeps the workspace in the row.
+#[test]
+fn a_workspace_with_another_window_stays_in_the_row() {
+    let mut desk = Desk::new("chill");
+    desk.open();
+    let (slot, _) = desk.open();
+    let origin = desk.state().workspaces[0].stable_id;
+    desk.windows[slot].2.set_fullscreen(None);
+    desk.pump();
+    assert_eq!(desk.state().workspaces[0].stable_id, origin);
+    assert_eq!(desk.state().active_workspace, 1);
+    assert!(desk.state().parked_origins.is_empty());
+}
+
 #[test]
 fn a_prompt_puts_a_dragged_tile_back() {
     let mut desk = Desk::new("tiled");

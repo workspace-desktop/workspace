@@ -449,6 +449,9 @@ pub struct TheCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Origins that were left empty. They are out of the row until their window
+    /// comes back (see [`TheCore::unpark_origin`]).
+    pub parked_origins: Vec<crate::layout::Workspace>,
     /// Windows whose workspace of their own came from a maximise (not from
     /// fullscreen). Fullscreen and maximise share that one home; this says which
     /// state brought it, so clearing the other one does not take it away.
@@ -1118,6 +1121,7 @@ impl TheCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
             minimized: Vec::new(),
@@ -3621,6 +3625,7 @@ impl TheCore {
             .and_then(|origin| {
                 self.workspaces
                     .iter()
+                    .chain(&self.parked_origins)
                     .find(|w| w.stable_id == *origin && !w.fullscreen_home)
             })
             .map(|w| w.kind)
