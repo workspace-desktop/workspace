@@ -1,0 +1,44 @@
+# The release build of Workspace, from the archive that .github/workflows/nightly.yml makes.
+pkgname=workspace-desktop-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wayland desktop with a Rust compositor and a GTK shell'
+arch=(x86_64)
+url='https://github.com/SilasVogt/Workspace'
+license=(GPL-3.0-only)
+depends=(
+    bash coreutils curl dbus gawk gcc-libs gdk-pixbuf2 gjs glib2 glibc graphene grep
+    gtk4 gtk4-layer-shell hicolor-icon-theme libinput librsvg libseat.so libsecret libsoup3
+    libxkbcommon mesa pam pango pipewire pixman polkit procps-ng sed sqlite systemd
+    systemd-libs util-linux xdg-desktop-portal xdg-desktop-portal-gtk xdg-utils
+    xkeyboard-config
+)
+optdepends=(
+    'adwaita-icon-theme: icons'
+    'bluez-utils: Bluetooth settings'
+    'bubblewrap: desktop widgets'
+    'ddcutil: brightness of external monitors'
+    'gst-plugin-va: screen recording on the graphics card'
+    'gst-plugins-bad: screen recording'
+    'gst-plugins-good: screen recording and sounds in the welcome tour'
+    'networkmanager: network settings'
+    'pipewire-audio: alert and device sounds'
+    'python: emptying old trash, account pictures and GitHub runners in Settings'
+    'ttf-font: text in apps and the shell'
+    'wireplumber: sound'
+    'xdg-desktop-portal-wlr: screen sharing'
+    'xorg-xwayland: X11 apps'
+    'xwayland-satellite: X11 apps'
+)
+provides=(workspace-desktop)
+conflicts=(workspace-desktop)
+backup=(etc/pam.d/the-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
+options=(!debug)
+install=workspace-desktop.install
+source=("$url/releases/download/v$pkgver/workspace-v$pkgver-$CARCH.tar.zst")
+sha256sums=(SKIP)
+
+package() {
+    cd "workspace-v$pkgver"
+    packaging/stage.sh "$pkgdir" --pam arch
+}

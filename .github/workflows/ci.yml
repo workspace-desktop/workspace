@@ -219,6 +219,9 @@ jobs:
             $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
           done
 
+      - name: Licence texts match the Rust packages
+        run: $AS_RUNNER python3 -B packaging/licenses.py --check
+
       - name: Tests
         working-directory: m0/the-core
         run: $AS_RUNNER cargo test --locked

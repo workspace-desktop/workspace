@@ -29,3 +29,4 @@ stall-probe.jsonl
 # A release archive carries its own m0/BUILD-INFO (package-nightly.sh writes it). In a
 # checkout it would make every install from source claim that release's version.
 /m0/BUILD-INFO
+__pycache__/

@@ -1,0 +1,83 @@
+# Packages
+
+| system | recipe | tested on |
+| --- | --- | --- |
+| Arch, CachyOS | `arch/PKGBUILD` from a release archive, `arch/git/PKGBUILD` from source | Arch, December 2026 |
+| Fedora | `fedora/workspace-desktop.spec` | Fedora 44 |
+| openSUSE Tumbleweed | the same RPM recipe | December 2026 |
+| Ubuntu, Debian | `debian/build-deb.sh` | Ubuntu 26.04 |
+
+None of them is in a distribution or a public repository yet.
+
+All recipes call `stage.sh`, which puts the same files in the same places:
+
+| path | content |
+| --- | --- |
+| `/usr/lib/workspace` | programs and shell code |
+| `/usr/lib/systemd/user` | the session's units |
+| `/usr/bin/workspace-session` | started by the login screen |
+| `/usr/share/applications` | Settings, Workspace Monitor and the tour |
+| `/usr/share/wayland-sessions/workspace.desktop` | the entry on the login screen |
+| `/etc/pam.d/the-lock` | who may unlock the screen, from `pam/` |
+
+Nothing starts by itself. Log out and choose Workspace on the login screen.
+
+## Together with an install from the repository
+
+`m0/session/install-systemd-session.sh` installs into the home folder. Such an
+install wins over the package for that user, so a developer can keep both. To use
+the package instead, remove the home install as described in
+[Removal](../m0/RUNNING-AS-A-SESSION.md#removal). Take the `root.conf` files under
+`~/.config/systemd/user/workspace-*.service.d` away too. They also apply to the units
+of the package and would send it to the removed files.
+
+## Build
+
+Build the six crates in release mode, with Rust 1.89 or newer:
+
+```sh
+export CARGO_TARGET_DIR=$PWD/target
+for crate in the-core the-voice the-scratch the-storage the-usage the-resolver; do
+    cargo build --release --locked --manifest-path m0/$crate/Cargo.toml
+done
+```
+
+Then make the package for your system.
+
+Debian or Ubuntu, with `dpkg-dev`, `binutils`, and the libraries the programs use
+installed:
+
+```sh
+packaging/debian/build-deb.sh 0.1.0 dist --bin target/release
+```
+
+Fedora or openSUSE. The first command makes a source archive that holds every
+crate, so the second one needs no network. COPR and the openSUSE Build Service can
+use the same two files.
+
+```sh
+packaging/source.sh 0.1.0 "$(rpm --eval %_sourcedir)"
+rpmbuild -bb packaging/fedora/workspace-desktop.spec
+```
+
+`rpmbuild --with prebuilt` takes the programs from the archive instead of building
+them.
+
+openSUSE Leap has no `gtk4-layer-shell`. The source package from Tumbleweed builds
+there without changes, and has to be in the same repository.
+
+Arch:
+
+```sh
+cd packaging/arch/git && makepkg -si
+```
+
+A package runs only on systems whose C library is at least as new as the one it was
+built with. Build on the oldest system you want to support.
+
+## Not supported
+
+- NixOS keeps programs outside `/usr`. Workspace names some by their fixed path, so
+  that another program of the same name can't take their place.
+- The BSDs have no systemd and no logind, which start and watch the session.
+- Debian 13 ships Rust 1.85, which is too old to build Workspace.

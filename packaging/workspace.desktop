@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Workspace
+Comment=The Workspace desktop
+Exec=/usr/bin/workspace-session
+Type=Application
+DesktopNames=Workspace
+Keywords=workspace;tiling;wayland;

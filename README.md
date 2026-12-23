@@ -64,5 +64,5 @@ are not provided here.
 
 ## License
 
-Workspace uses GPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md)
+Workspace uses GPL-3.0-only. See [LICENSE](LICENSE) and [LICENSES.md](LICENSES.md)
 for the Smithay-derived code and third-party notices.
