@@ -1886,6 +1886,13 @@ impl TheCore {
                 // Workspaces of a maximised or fullscreen window come and go on
                 // top of the number the user chose.
                 let count = count.clamp(1, 16);
+                // Every origin counts here, and none comes back later on top.
+                if !self.parked_origins.is_empty() {
+                    let away: Vec<_> = self.fullscreen_origins.keys().copied().collect();
+                    for id in away {
+                        self.unpark_origin(id);
+                    }
+                }
                 let pinned: std::collections::HashSet<u64> =
                     self.fullscreen_origins.values().copied().collect();
                 for i in (0..self.workspaces.len()).rev() {

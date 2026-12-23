@@ -365,6 +365,45 @@ fn an_emptied_workspace_waits_outside_the_row() {
     assert_eq!(row(&desk).len(), 3);
 }
 
+/// A fixed number counts the workspace that waits outside, so nothing has to go
+/// when its window comes back.
+#[test]
+fn a_fixed_number_counts_the_workspace_outside_the_row() {
+    for count in [1, 2] {
+        let mut desk = Desk::new("chill");
+        let (first, _) = desk.open();
+        desk.state().activate_workspace(1);
+        desk.open();
+        desk.state().activate_workspace(0);
+        let ordinary = |desk: &Desk| -> Vec<u64> {
+            let all = desk.data.state.workspaces.iter();
+            let row = all.filter(|w| !w.fullscreen_home);
+            row.map(|w| w.stable_id).collect()
+        };
+        let before = ordinary(&desk);
+        desk.windows[first].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(first);
+        assert_eq!(desk.state().parked_origins.len(), 1);
+        let shown = |desk: &Desk| {
+            let state = &desk.data.state;
+            state.workspaces[state.active_workspace].stable_id
+        };
+        let home = shown(&desk);
+        desk.state()
+            .set_workspace_policy(WorkspacePolicy::Fixed { count });
+        assert_eq!(ordinary(&desk), before[..count]);
+        assert!(desk.state().parked_origins.is_empty());
+        assert_eq!(shown(&desk), home);
+        desk.windows[first].2.unset_fullscreen();
+        desk.pump();
+        desk.draw(first);
+        assert_eq!(ordinary(&desk), before[..count]);
+        assert_eq!(desk.state().workspaces.len(), count);
+        assert_eq!(desk.state().active_workspace, 0);
+    }
+}
+
 /// A second window keeps the workspace in the row.
 #[test]
 fn a_workspace_with_another_window_stays_in_the_row() {
