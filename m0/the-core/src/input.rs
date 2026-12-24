@@ -1149,6 +1149,8 @@ impl TheCore {
                     } else {
                         self.queue_redraw_cursor_move(from, to);
                     }
+                } else if self.drag_icon.is_some() {
+                    self.queue_redraw();
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
@@ -1259,6 +1261,8 @@ impl TheCore {
                     } else {
                         self.queue_redraw_cursor_move(from, to);
                     }
+                } else if self.drag_icon.is_some() {
+                    self.queue_redraw();
                 }
             }
             InputEvent::PointerButton { event, .. } => {

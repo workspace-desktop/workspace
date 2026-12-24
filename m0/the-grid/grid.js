@@ -1162,6 +1162,7 @@ function ensureWindow() {
         btn.add_css_class('flat');
         btn.add_css_class('grid-cell');
         const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+        let face;
         if (isFolder) {
             // Mini 2×2 preview of the folder's first apps.
             const mini = new Gtk.Grid({ row_spacing: 2, column_spacing: 2, halign: Gtk.Align.CENTER });
@@ -1170,10 +1171,11 @@ function ensureWindow() {
                 mini.attach(appIcon(m, folderMini()), i % 2, Math.floor(i / 2), 1, 1);
             });
             if (!members.length) mini.attach(Gtk.Image.new_from_icon_name('folder'), 0, 0, 1, 1);
-            v.append(mini);
+            face = mini;
         } else {
-            v.append(appIcon(a, ICON));
+            face = appIcon(a, ICON);
         }
+        v.append(face);
         const label = new Gtk.Label({
             label: isFolder ? layout.folders[fid].name : a.name,
             ellipsize: 3, // Pango.EllipsizeMode.END
@@ -1207,6 +1209,12 @@ function ensureWindow() {
         // enter folders / land on workspaces).
         const src = new Gtk.DragSource({ actions: Gdk.DragAction.MOVE });
         src.connect('prepare', () => Gdk.ContentProvider.new_for_value(token));
+        // Without a picture GTK shows the token itself under the pointer. This one
+        // stays when the page is built again during the drag.
+        src.connect('drag-begin', (drag) => {
+            const picture = new Gtk.WidgetPaintable({ widget: face }).get_current_image();
+            drag.set_icon(picture, face.get_width() / 2, face.get_height() / 2);
+        });
         btn.add_controller(src);
 
         // Drop target: reorder before this cell; app-on-app makes a folder; app-on-

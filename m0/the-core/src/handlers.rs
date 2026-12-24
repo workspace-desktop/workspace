@@ -19,7 +19,10 @@ use smithay::{
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
-            protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer, wl_data_source::WlDataSource, wl_output::WlOutput, wl_seat,
+                wl_surface::WlSurface,
+            },
             Client, Resource,
         },
     },
@@ -110,6 +113,14 @@ impl CompositorHandler for TheCore {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.dead_layer_surfaces.remove(&surface.id());
+        if self
+            .drag_icon
+            .as_ref()
+            .is_some_and(|i| i.surface == *surface)
+        {
+            self.drag_icon = None;
+            self.queue_redraw();
+        }
         self.mark_inhibitors_dirty();
     }
 
@@ -124,6 +135,10 @@ impl CompositorHandler for TheCore {
             return;
         }
         self.note_style_commit();
+        if let Some(icon) = self.drag_icon.as_mut().filter(|i| i.surface == *surface) {
+            icon.commit();
+            self.queue_redraw();
+        }
         // GTK changes its cursor image (arrow to hand, say) with wl_surface.offset
         // instead of a new set_cursor. The protocol moves the hotspot by that offset;
         // without it the picture sits beside the point that takes the click.
@@ -3327,7 +3342,29 @@ impl DataDeviceHandler for TheCore {
     }
 }
 
-impl ClientDndGrabHandler for TheCore {}
+impl ClientDndGrabHandler for TheCore {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.drags += 1;
+        self.drag_icon = icon.map(crate::cursor::DragIcon::new);
+        self.queue_redraw();
+    }
+
+    // Runs while smithay holds the pointer, so nothing here may ask for it.
+    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.drags = self.drags.saturating_sub(1);
+        if self.drags > 0 {
+            // The picture is already that of the next drag.
+            return;
+        }
+        self.drag_icon = None;
+        self.queue_redraw();
+    }
+}
 impl ServerDndGrabHandler for TheCore {}
 
 delegate_data_device!(TheCore);

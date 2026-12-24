@@ -2130,13 +2130,11 @@ fn paint_surface(
     // Only from the output the pointer is actually ON (mirroring cursor_elements):
     // callbacks from the other output would pace the client at the wrong vblank and
     // accumulate phantom damage.
-    let cursor_surface = match &state.cursor_status {
-        smithay::input::pointer::CursorImageStatus::Surface(s)
-            if output_geo.to_f64().contains(pointer_location) =>
-        {
-            Some(s.clone())
-        }
-        _ => None,
+    // The same goes for what the user drags.
+    let pointer_surfaces = if output_geo.to_f64().contains(pointer_location) {
+        state.pointer_surfaces()
+    } else {
+        vec![]
     };
     // All elements are composed in the VIEW output's coordinate space (for a
     // mirror: the source's), at ITS scale; the mirror wrapper below rescales
@@ -2617,9 +2615,9 @@ fn paint_surface(
             }
             layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
-        if let Some(cursor) = &cursor_surface {
+        for surface in &pointer_surfaces {
             smithay::desktop::utils::send_frames_surface_tree(
-                cursor,
+                surface,
                 output,
                 now,
                 throttle,
@@ -2877,9 +2875,9 @@ fn paint_surface(
             }
             layer.send_frame(output, now, throttle, |_, _| Some(output.clone()));
         }
-        if let Some(cursor) = &cursor_surface {
+        for surface in &pointer_surfaces {
             smithay::desktop::utils::send_frames_surface_tree(
-                cursor,
+                surface,
                 output,
                 now,
                 throttle,
