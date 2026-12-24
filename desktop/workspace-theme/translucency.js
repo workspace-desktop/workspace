@@ -185,7 +185,7 @@ export function mergeShell(current, patch) {
 
 /**
  * `shell.transparencyFromProfile`: present while `shell.transparency` is a
- * value a profile or the Plan 9 look set rather than the user. It holds
+ * value a profile or the River look set rather than the user. It holds
  * `{ name, previous }`, where `previous` is the user's own value (null for
  * none), so a later profile without a transparency of its own gives it back.
  */

@@ -497,7 +497,7 @@ export const THEMES = [
     { id: 'sunset', name: 'Sunset', desc: 'Warm gradients', always: 'dark', file: 'config/themes/sunset.css', sw: ['#2a1a2e', '#ff7e79', '#ffe8d6'] },
     { id: 'mono', name: 'Mono', desc: 'Near black', always: 'dark', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
     { id: 'example', name: 'Starter', desc: 'Starter CSS', always: 'dark', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
-    { id: 'plan9', name: 'Plan 9', desc: 'Yellow and teal', always: 'light', file: 'config/themes/plan9.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
+    { id: 'river', name: 'River', desc: 'Yellow and teal', always: 'light', file: 'config/themes/river.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
 ];
 const _themeSourceCache = new Map();
 const themeSource = (t) => {
@@ -566,7 +566,7 @@ function drawTheme(cr, w, h, t, themePreview) {
     const colors = themePreview.dark && t.dark ? t.dark : t.sw;
     const [bg, accent, fg] = colors.map(c => hex(c ?? themePreview.accent));
     const glass = t.id === 'workspace';
-    const radius = t.id === 'plan9' ? 0 : t.id === 'garden' ? 7 : 4;
+    const radius = t.id === 'river' ? 0 : t.id === 'garden' ? 7 : 4;
     const rect = (x, y, width, height, r, color, alpha = 1) => {
         if (r) {
             cr.newSubPath();

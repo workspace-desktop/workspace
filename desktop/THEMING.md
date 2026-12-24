@@ -14,7 +14,7 @@ stays inside the contract keeps working if the toolkit changes.
 Create `~/.config/workspace/theme.css` (or point `$WORKSPACE_THEME` at a file) and
 save. Edits apply **live** to every running component, no restarts. Delete the
 file to go back to stock. A starter theme ships at `config/theme.example.css`. Settings → Appearance offers
-Workspace, Garden, Nord, Sunset, Mono and Plan 9 from `config/themes/`. Workspace
+Workspace, Garden, Nord, Sunset, Mono and River from `config/themes/`. Workspace
 is the default: a new user's first login copies it to `theme.css`. It uses panes
 of glass and was called Bouncepad until December 2026. A copy of Bouncepad you
 never edited loads as Workspace. Garden uses flat panels and pill buttons.
@@ -184,7 +184,7 @@ the screenshot tool the same tokens have a higher minimum, see CONFIG.md.
 has a gradient.
 
 `--workspace-panel-fg` (default `#eceaf0`) is the text color on the panel tint. A
-theme with a light panel tint sets a dark one, as Plan 9 does.
+theme with a light panel tint sets a dark one, as River does.
 `--workspace-accent` is the accent color from Settings (`shell.accent`, default
 `#3584e4`). A theme can read it. `--workspace-accent-fg` is the text color on the
 accent for controls at 3:1 contrast. For small labels set
@@ -230,8 +230,8 @@ A token has no fallback form: write `var(--workspace-panel-bg)`, not
 Set a `-bg` token to pin your own alpha (`:root { --workspace-panel-bg: #1c1c22; }`
 makes popovers opaque). A theme that sets `background` on a surface to a plain
 color replaces the tint for that surface and with it the transparency. The
-shipped themes set tints, so they stay translucent. The Plan 9 look offered
-with Rio mode and the Plan 9 preset also set `shell.transparency` to 0, since
+shipped themes set tints, so they stay translucent. The River look offered
+with Rio mode and the River preset also set `shell.transparency` to 0, since
 rio draws opaque surfaces.
 
 A theme that pins a `-bg` token to an opaque color hides the blur but does not stop

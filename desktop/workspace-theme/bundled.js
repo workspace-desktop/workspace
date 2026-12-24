@@ -28,9 +28,10 @@ export const BUNDLED = {
         '9684969a57454abe58515f466b43578bb82d6e4a8f5f839059a742b8b4c122b7',
         '36a23dfe632d6090a8f8b5dc8db5ca848bc6c205a1ea8aff5a58498c3a015baa',
     ],
-    'themes/plan9.css': [
+    'themes/river.css': [
         '0a9e2884190d3088e71b82dc2e9e3d929ef62b57c1f93b54b3dc301af43b4ee4',
         'e34b505ec41d5da5a03dcc6e67e4e9c2ab7479a83475c26c80246e73ef4dc5b7',
+        '5ae00ebd88e3a1e58db3a218fd89c6c9613c5921fa5d728dd47a24ffa9b6f703',
     ],
     'themes/sunset.css': [
         '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',

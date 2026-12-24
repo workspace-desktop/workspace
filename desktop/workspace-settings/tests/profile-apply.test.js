@@ -99,16 +99,16 @@ const outOwn = arrangementToApply(ownAgents, { ...clone(preset), agentWorkspaces
 check('a profile cannot change the AI workspaces settings',
     outOwn.agentWorkspaces.enabled === true && outOwn.agentWorkspaces.count === 3);
 
-// A preset that sets one `shell` key (Plan 9: transparency 0) keeps the accent.
+// A preset that sets one `shell` key (River: transparency 0) keeps the accent.
 const opaque = { ...clone(preset), shell: { transparency: 0 } };
-const out2b = arrangementToApply(current, opaque, 'Plan 9');
+const out2b = arrangementToApply(current, opaque, 'River');
 check('a preset shell key applies', out2b.shell.transparency === 0);
 check('the accent survives a preset shell key', out2b.shell.accent === '#ed5b00');
 check('the preset shell object is not mutated', JSON.stringify(opaque.shell) === '{"transparency":0}');
-// After Plan 9, a preset with no `shell` gives the user's own transparency back.
+// After River, a preset with no `shell` gives the user's own transparency back.
 const withOwn = { ...clone(current), shell: { accent: '#ed5b00', transparency: 0.4 } };
-const afterPlan9 = arrangementToApply(withOwn, opaque, 'Plan 9');
-const afterNext = arrangementToApply(afterPlan9, preset, 'Asthma');
+const afterRiver = arrangementToApply(withOwn, opaque, 'River');
+const afterNext = arrangementToApply(afterRiver, preset, 'Asthma');
 check('the next preset restores the user transparency', afterNext.shell.transparency === 0.4
     && afterNext.shell.transparencyFromProfile === undefined && afterNext.shell.accent === '#ed5b00');
 const ownZero = { ...clone(current), shell: { accent: '#ed5b00', transparency: 0 } };

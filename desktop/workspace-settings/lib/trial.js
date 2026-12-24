@@ -1,6 +1,6 @@
 // Trial apply: save a restore point, apply a change, then ask whether to keep it.
 //
-// A pre-made workspace, a theme, or the Plan 9 look offered with Rio mode can
+// A pre-made workspace, a theme, or the River look offered with Rio mode can
 // leave the desktop looking wrong with no obvious way back. So every one of them
 // goes through here: the four arrangement files are snapshotted first (the same
 // restore points the session keeps), the change is applied, and a small window

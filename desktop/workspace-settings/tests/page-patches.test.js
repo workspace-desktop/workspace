@@ -14,7 +14,7 @@ import {
 } from '../pages/appearance.js';
 import { withPick } from '../lib/mode-pick.js';
 import {
-    layoutSpacing, plan9LookInPlace, restoringPick, edgeSnapOn, snapGapOn, maximizeGapOn,
+    layoutSpacing, riverLookInPlace, restoringPick, edgeSnapOn, snapGapOn, maximizeGapOn,
     hotCornerSection, hotCornerActions, withHotCornerAction, hotCornerNeighbours, hotCornerMeetsText,
 } from '../pages/multitasking.js';
 import { resolverRouting, resolverStatusText } from '../pages/dns.js';
@@ -103,19 +103,19 @@ function withDeadline(promise, ms) {
     check('a junk bars value gives no statuses', barStatuses('x').length === 0);
 }
 
-// --- Plan 9 look trial revert ---
+// --- River look trial revert ---
 {
     const before = { accent: '#ed5b00', transparency: 0.4 };
-    const set = { accent: '#ed5b00', transparency: 0, transparencyFromProfile: { name: 'Plan 9 look', previous: 0.4 } };
-    check('the trial value is recognized', plan9LookInPlace(set, before));
-    check('a transparency changed meanwhile is not reverted', !plan9LookInPlace({ ...set, transparency: 0.3 }, before));
+    const set = { accent: '#ed5b00', transparency: 0, transparencyFromProfile: { name: 'River look', previous: 0.4 } };
+    check('the trial value is recognized', riverLookInPlace(set, before));
+    check('a transparency changed meanwhile is not reverted', !riverLookInPlace({ ...set, transparency: 0.3 }, before));
     check('a Settings edit (no marker) is not reverted',
-        !plan9LookInPlace({ accent: '#ed5b00', transparency: 0 }, before));
+        !riverLookInPlace({ accent: '#ed5b00', transparency: 0 }, before));
     check('a profile applied meanwhile is not reverted',
-        !plan9LookInPlace({ ...set, transparencyFromProfile: { name: 'Plan 9', previous: 0.4 } }, before));
+        !riverLookInPlace({ ...set, transparencyFromProfile: { name: 'River', previous: 0.4 } }, before));
     check('no user value before: null matches',
-        plan9LookInPlace({ transparency: 0, transparencyFromProfile: { name: 'Plan 9 look', previous: null } }, {}));
-    check('junk shell is not ours', !plan9LookInPlace('junk', before) && !plan9LookInPlace([0], before));
+        riverLookInPlace({ transparency: 0, transparencyFromProfile: { name: 'River look', previous: null } }, {}));
+    check('junk shell is not ours', !riverLookInPlace('junk', before) && !riverLookInPlace([0], before));
 }
 
 // --- DNS status line ---

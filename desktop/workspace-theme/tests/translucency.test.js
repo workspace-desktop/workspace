@@ -157,21 +157,21 @@ import {
 {
     // A transparency a profile sets is marked; the next profile without one
     // gives the user's own value back; the user's own choices are never undone.
-    const plan9 = { transparency: 0 };
+    const river = { transparency: 0 };
     const user = { accent: '#ed5b00', transparency: 0.4 };
-    const opaque = shellForProfile(user, plan9, 'Plan 9');
+    const opaque = shellForProfile(user, river, 'River');
     assert.equal(opaque.transparency, 0);
     assert.equal(opaque.accent, '#ed5b00', 'the accent stays');
-    assert.deepEqual(opaque[TRANSPARENCY_MARK], { name: 'Plan 9', previous: 0.4 });
+    assert.deepEqual(opaque[TRANSPARENCY_MARK], { name: 'River', previous: 0.4 });
     const back = shellForProfile(opaque, undefined, 'Asthma');
     assert.deepEqual(back, { accent: '#ed5b00', transparency: 0.4 }, 'a preset without shell gives 0.4 back');
     const backToo = shellForProfile(opaque, { accent: '#3584e4' }, 'Work');
     assert.equal(backToo.transparency, 0.4, 'a profile with shell but no transparency gives it back too');
 
-    const twice = shellForProfile(opaque, plan9, 'Plan 9');
+    const twice = shellForProfile(opaque, river, 'River');
     assert.equal(twice[TRANSPARENCY_MARK].previous, 0.4, 'a second profile value keeps the user value');
 
-    const none = shellForProfile(shellForProfile({}, plan9, 'Plan 9'), undefined, 'Asthma');
+    const none = shellForProfile(shellForProfile({}, river, 'River'), undefined, 'Asthma');
     assert.deepEqual(none, {}, 'no user value: the key goes away, the default applies');
 
     assert.deepEqual(shellForProfile({ transparency: 0 }, undefined, 'Asthma'), { transparency: 0 },

@@ -93,32 +93,32 @@ export function maximizeGapOn(layout) {
 }
 
 /**
- * True when `shell` still holds what the Plan 9 look trial set over `before`
+ * True when `shell` still holds what the River look trial set over `before`
  * (transparency 0, marked as the look's, remembering the same user value),
  * so a revert may undo it. Exported for tests.
  */
-export function plan9LookInPlace(shell, before) {
+export function riverLookInPlace(shell, before) {
     const s = shell && typeof shell === 'object' && !Array.isArray(shell) ? shell : null;
     const mark = s ? s[TRANSPARENCY_MARK] : null;
     return !!s && s.transparency === 0 && !!mark && typeof mark === 'object'
-        && mark.name === 'Plan 9 look' && (mark.previous ?? null) === userTransparency(before);
+        && mark.name === 'River look' && (mark.previous ?? null) === userTransparency(before);
 }
 
-// Rio mode was just chosen: offer the Plan 9 look with it. The theme goes on
+// Rio mode was just chosen: offer the River look with it. The theme goes on
 // through the trial countdown, so a look that does not suit reverts on its own.
-let plan9Declined = false; // asked once per Settings run; a "Not now" is remembered
-function offerPlan9Look(ctx) {
-    const plan9 = THEMES.find((t) => t.id === 'plan9');
-    if (!plan9 || plan9Declined || currentThemeId() === 'plan9') return;
+let riverDeclined = false; // asked once per Settings run; a "Not now" is remembered
+function offerRiverLook(ctx) {
+    const river = THEMES.find((t) => t.id === 'river');
+    if (!river || riverDeclined || currentThemeId() === 'river') return;
     confirmDialog(ctx.getWindow(), {
-        message: 'Switch to the Plan 9 look too?',
-        detail: 'Rio works with any theme. The Plan 9 theme uses pale yellow and grey-green for bars and menus. You have 30 seconds to keep or revert it, and you can also find it in Appearance.',
+        message: 'Switch to the River look too?',
+        detail: 'Rio works with any theme. The River theme uses pale yellow and grey-green for bars and menus. You have 30 seconds to keep or revert it, and you can also find it in Appearance.',
         cancel: 'Not now',
         action: 'Switch',
         defaultAction: true,
     }).then((yes) => {
         if (!yes) {
-            plan9Declined = true;
+            riverDeclined = true;
             return;
         }
         // rio draws opaque surfaces, so the look sets the transparency to 0,
@@ -133,15 +133,15 @@ function offerPlan9Look(ctx) {
             [TRANSPARENCY_MARK]: before[TRANSPARENCY_MARK] ?? null,
         };
         const err = trialApply(ctx, {
-            reason: 'pre-plan9',
-            what: 'the Plan 9 look',
+            reason: 'pre-river',
+            what: 'the River look',
             apply: () => {
                 const set = patchShell({
                     transparency: 0,
-                    [TRANSPARENCY_MARK]: { name: 'Plan 9 look', previous: userTransparency(before) },
+                    [TRANSPARENCY_MARK]: { name: 'River look', previous: userTransparency(before) },
                 });
                 if (!set) return 'Could not write config.json. Check permissions and disk space.';
-                if (applyTheme(plan9)) return null;
+                if (applyTheme(river)) return null;
                 patchShell(undo); // nothing half-applied
                 return 'Could not write theme.css. Check permissions and disk space.';
             },
@@ -149,7 +149,7 @@ function offerPlan9Look(ctx) {
             // changed elsewhere during the countdown stays. Checked and
             // written inside the race guard.
             onRevert: () => mutateConfig((cfg) => {
-                if (!plan9LookInPlace(cfg.shell, before)) return false;
+                if (!riverLookInPlace(cfg.shell, before)) return false;
                 cfg.shell = mergeShell(cfg.shell, undo);
                 return true;
             }),
@@ -384,7 +384,7 @@ function build(ctx) {
             // Only meaningful while "new workspaces tile" is ON; remembered either way.
             const ok = patchLayout({ newWorkspaces: tilingDefaultOn() ? LAYOUTS[idx] : 'floating', tilingMode: LAYOUTS[idx] });
             if (!saved(ok, () => dd.set_selected(shownModeIndex(layoutNow())))) return;
-            if (LAYOUTS[idx] === 'rio' && tilingDefaultOn()) offerPlan9Look(ctx);
+            if (LAYOUTS[idx] === 'rio' && tilingDefaultOn()) offerRiverLook(ctx);
         });
     // The stored preference for WHICH tiling mode, independent of the on/off switch.
     const storedTilingMode = () => {
@@ -694,7 +694,7 @@ function build(ctx) {
                             p.call_finish(res);
                             // Only for the pick still shown: a later pick may have
                             // moved the workspace on before this reply came back.
-                            if (mode === 'rio' && dd.get_selected() === idx) offerPlan9Look(ctx);
+                            if (mode === 'rio' && dd.get_selected() === idx) offerRiverLook(ctx);
                         } catch (e) {
                             status.set_label(`Could not set layout: ${e.message}`);
                         }
