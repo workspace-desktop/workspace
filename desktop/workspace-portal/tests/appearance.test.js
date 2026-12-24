@@ -69,11 +69,11 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42, '#3584e4;
 // What the config asks for: the sync is on unless it is exactly false, and the
 // accent is always a valid color.
 {
-    assert.deepEqual(shellAppearance(null), { sync: true, accent: DEFAULT_ACCENT });
-    assert.deepEqual(shellAppearance([]), { sync: true, accent: DEFAULT_ACCENT });
-    assert.deepEqual(shellAppearance({ shell: 'x' }), { sync: true, accent: DEFAULT_ACCENT });
-    assert.deepEqual(shellAppearance({ shell: { accent: '#ED5B00' } }), { sync: true, accent: '#ed5b00' });
-    assert.deepEqual(shellAppearance({ shell: { accent: 'red' } }), { sync: true, accent: DEFAULT_ACCENT });
+    assert.deepEqual(shellAppearance(null), { sync: true, accent: DEFAULT_ACCENT, chosen: false });
+    assert.deepEqual(shellAppearance([]), { sync: true, accent: DEFAULT_ACCENT, chosen: false });
+    assert.deepEqual(shellAppearance({ shell: 'x' }), { sync: true, accent: DEFAULT_ACCENT, chosen: false });
+    assert.deepEqual(shellAppearance({ shell: { accent: '#ED5B00' } }), { sync: true, accent: '#ed5b00', chosen: true });
+    assert.deepEqual(shellAppearance({ shell: { accent: 'red' } }), { sync: true, accent: DEFAULT_ACCENT, chosen: false });
     assert.equal(shellAppearance({ shell: { applyAppearanceToApps: false } }).sync, false);
     for (const notFalse of [true, 0, '', null, 'false', undefined]) {
         assert.equal(shellAppearance({ shell: { applyAppearanceToApps: notFalse } }).sync, true, String(notFalse));
@@ -113,6 +113,12 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42, '#3584e4;
 {
     const look = (accent, applyAppearanceToApps) => shellAppearance({ shell: { accent, applyAppearanceToApps } });
     assert.equal(syncNeeded(null, look('#ed5b00')), true);
+    // Nobody chose an accent yet, so GNOME keeps its own. Going back to the
+    // default from a chosen one is a change like any other.
+    assert.equal(syncNeeded(null, look(undefined)), false);
+    assert.equal(syncNeeded(null, shellAppearance(null)), false);
+    assert.equal(syncNeeded(null, look('no color')), false);
+    assert.equal(syncNeeded(look('#ed5b00'), look(undefined)), true);
     assert.equal(syncNeeded(look('#ed5b00'), look('#ed5b00')), false);
     assert.equal(syncNeeded(look('#ed5b00'), look('#e66100')), false); // still orange
     assert.equal(syncNeeded(look('#ed5b00'), look('#9141ac')), true);

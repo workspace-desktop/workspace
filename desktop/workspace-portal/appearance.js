@@ -90,13 +90,16 @@ const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
  * What the shell asks apps to look like, from a parsed config.json (or anything
  * else, which reads as the defaults): `sync` is false only when
  * `shell.applyAppearanceToApps` is exactly false, and `accent` is always a valid
- * #rrggbb, the shell's default when the config has none.
+ * #rrggbb, the shell's default when the config has none. `chosen` is whether the
+ * config has one.
  */
 export function shellAppearance(config) {
     const shell = isObject(config) && isObject(config.shell) ? config.shell : {};
+    const accent = parseHex(shell.accent);
     return {
         sync: shell.applyAppearanceToApps !== false,
-        accent: parseHex(shell.accent) || DEFAULT_ACCENT,
+        accent: accent || DEFAULT_ACCENT,
+        chosen: Boolean(accent),
     };
 }
 
@@ -126,13 +129,15 @@ export function gnomeWrites(appearance, current, keys) {
 /**
  * Whether the shell's appearance changed in a way GNOME settings should hear
  * about: the first look (`prev` null, at start), the switch, or the accent's
- * GNOME name. config.json is written for many other reasons (the bar saves its
- * layout there), and a write that leaves these alone must not put the shell's
- * accent back over one the user just set by hand in GNOME settings.
+ * GNOME name. The first look counts only when the user chose an accent, so somebody
+ * who just tries Workspace keeps the one they have in GNOME. config.json is written
+ * for many other reasons (the bar saves its layout there), and a write that leaves
+ * these alone must not put the shell's accent back over one the user just set by
+ * hand in GNOME settings.
  */
 export function syncNeeded(prev, next) {
     if (!next) return false;
-    if (!prev) return true;
+    if (!prev) return next.chosen;
     if (prev.sync !== next.sync) return true;
     return nearestGnomeAccent(prev.accent) !== nearestGnomeAccent(next.accent);
 }

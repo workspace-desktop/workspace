@@ -42,8 +42,8 @@ way to build it yourself, and the way back.
 
 Then log out and choose Workspace on the login screen. Your other desktop stays installed.
 GNOME and Workspace share the dark or light style and the fonts, so a change in one shows
-in the other. Workspace also writes its accent color into GNOME's settings, each time it
-starts and when you pick another one. "Apply appearance to apps" on the Appearance page in
+in the other. Once you pick an accent color in Workspace, GNOME gets the same one, and
+again each time Workspace starts. "Apply appearance to apps" on the Appearance page in
 Settings turns that off.
 
 ## Try it in a window

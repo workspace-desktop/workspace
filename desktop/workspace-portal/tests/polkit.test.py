@@ -242,6 +242,46 @@ class AgentTest(unittest.TestCase):
                     written.append(saved.exists())
         self.assertEqual(written, [False, True])
 
+    @unittest.skipUnless('accent-color' in GNOME_KEYS, 'needs the GNOME desktop schemas with an accent color')
+    def test_gnome_keeps_its_accent_until_one_is_chosen(self):
+        self.start_portal()
+        self.stop_portal()
+
+        def owned():
+            return self.conn.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                                       'NameHasOwner', GLib.Variant('(s)', (PORTAL,)), None, 0, 3000, None).unpack()[0]
+
+        def wait(done):
+            until = time.monotonic() + 10
+            while time.monotonic() < until and not done():
+                time.sleep(0.05)
+            return done()
+
+        self.assertTrue(wait(lambda: not owned()))
+        with tempfile.TemporaryDirectory() as home:
+            config = Path(home, 'workspace/config.json')
+            config.parent.mkdir()
+            config.write_text('{"shell": {}}')
+            saved = Path(home, 'glib-2.0/settings/keyfile')
+            saved.parent.mkdir(parents=True)
+            saved.write_text("[org/gnome/desktop/interface]\naccent-color='green'\n")
+            mine, child = socket.socketpair()
+            with mine, child:
+                env = dict(self.portal_env, WORKSPACE_CONTROL_FD=str(child.fileno()), GSETTINGS_BACKEND='keyfile',
+                           XDG_CONFIG_HOME=home, XDG_STATE_HOME=home, XDG_DATA_HOME=home)
+                portal = subprocess.Popen(
+                    ['gjs', '-m', Path(__file__).with_name('run-mock-portal.js')], env=env,
+                    pass_fds=(child.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    self.assertTrue(wait(owned))
+                    time.sleep(1)  # it writes right after it gets the name
+                    self.assertIn("accent-color='green'", saved.read_text())
+                    config.write_text('{"shell": {"accent": "#ff0000"}}')
+                    self.assertTrue(wait(lambda: "accent-color='red'" in saved.read_text()))
+                finally:
+                    portal.terminate()
+                    portal.wait(timeout=4)
+
     def test_one_screenshot_question_at_a_time(self):
         self.start_portal()
         self.loop = GLib.MainLoop()

@@ -1761,10 +1761,11 @@ Settings shows the key as "Apply appearance to apps" on the Appearance page.
   name with the nearest hue (greys go to slate).
 
 The key is written at login and when the accent or the switch changes, and only
-when its stored value differs. It is never read back into `config.json`, and a
-`config.json` save that leaves the accent alone does not rewrite it, so a GNOME
-accent set by hand stays until the shell's accent changes. With the switch off,
-workspace-portal writes nothing and serves GNOME's own accent.
+when its stored value differs. Login writes nothing while `shell.accent` is not
+set, so GNOME keeps its accent until you pick one here. The key is never read back
+into `config.json`, and a `config.json` save that leaves the accent alone does not
+rewrite it, so a GNOME accent set by hand stays until the shell's accent changes.
+With the switch off, workspace-portal writes nothing and serves GNOME's own accent.
 
 Dark or light, the fonts and the text size already live in GNOME settings
 (`org.gnome.desktop.interface`): the Appearance and Fonts pages and the quick
