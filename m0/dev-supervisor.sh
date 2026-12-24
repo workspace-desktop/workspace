@@ -240,8 +240,8 @@ export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
 # The shell root, so components/extensions can locate sibling tools (e.g. the gear opening
 # the-wallpaper/settings.js) without hardcoding the repo layout.
 export THESHELL_ROOT="$HERE"
-# A compositor panic without a stack is an unreportable bug (pre-release audit
-# S6): every session runs with backtraces on.
+# Nobody can report a compositor panic without a stack, so every session runs
+# with backtraces on.
 export RUST_BACKTRACE=1
 
 # GTK4 client requirements when running nested under the Core:

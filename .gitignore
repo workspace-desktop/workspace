@@ -18,7 +18,7 @@ session.log*
 stall-probe.jsonl
 
 # Generated wallpapers and other large local artefacts. Anything meant to ship is
-# committed deliberately under m0/config or m0/docs.
+# committed deliberately under m0/config.
 /scratch/
 
 # Wallpapers are not shipped in the repository (the ones used for testing were AI

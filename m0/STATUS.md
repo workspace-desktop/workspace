@@ -34,5 +34,4 @@ These are not finished. They stay hidden until you turn them on in Settings > Sy
 | Welcome tour | Fifteen short lessons | Some lessons need a feature that you have to turn on first |
 
 See [configuration](CONFIG.md), [installation](RUNNING-AS-A-SESSION.md), and the
-[dated application sweep](APP-COMPATIBILITY.md) for details. Historical milestone
-plans and audits are linked from the [documentation index](../docs/README.md).
+[dated application sweep](APP-COMPATIBILITY.md) for details.

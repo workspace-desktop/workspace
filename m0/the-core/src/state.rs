@@ -6635,9 +6635,9 @@ fn grid_exit_action(
 }
 
 /// Resolve a shell component's launch script: an explicit per-component env
-/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
-/// for the pre-release audit's "five components vanish on install"); else the
-/// in-tree dev path baked at build time.
+/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix, without
+/// which an installed session finds none of them); else the in-tree dev path
+/// baked at build time.
 pub(crate) fn component_script(env_var: &str, rel: &str) -> OsString {
     if let Some(explicit) = std::env::var_os(env_var) {
         if !explicit.is_empty() {

@@ -478,9 +478,7 @@ impl Drop for SignalReceiver {
     }
 }
 
-/// One toplevel's Windows1 record. `output`/`states` are additive fields
-/// the snapshot doesn't carry yet (single output; no maximize/minimize tracking) —
-/// the property serializer emits them with today's constants.
+/// One toplevel's Windows1 record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinRecord {
     pub id: u32,
