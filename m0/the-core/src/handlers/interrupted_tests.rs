@@ -955,6 +955,7 @@ fn a_tile_swept_with_rio_floats_and_leaves_no_hole() {
 
 #[test]
 fn a_new_floating_window_opens_in_the_middle() {
+    use smithay::wayland::shell::xdg::XdgShellHandler;
     let mut desk = Desk::new("floating");
     let area = desk.state().work_area_for("DP-1").rect;
     let middle = area.loc + Point::from(((area.size.w - 300) / 2, (area.size.h - 200) / 2));
@@ -1000,6 +1001,26 @@ fn a_new_floating_window_opens_in_the_middle() {
     desk.state().arrange_all();
     assert_eq!(desk.at(&d), Some(middle));
     desk.state().activate_workspace(0);
+
+    // It opens maximised and goes to the other screen, where it stays.
+    let (slot, w) = desk.create();
+    desk.windows[slot].2.set_maximized();
+    desk.pump();
+    desk.draw(slot);
+    let top = w.toplevel().unwrap().clone();
+    let there = Point::from((1280 + 90, 120));
+    desk.state().unmaximize_request(top.clone());
+    desk.state().space.map_element(w.clone(), there, true);
+    desk.state().end_floating_move(&w, Some("DP-1"));
+    desk.state().maximize_request(top);
+    desk.pump();
+    desk.draw(slot);
+    assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
+    desk.windows[slot].2.unset_maximized();
+    desk.pump();
+    desk.app.sizes.insert(slot, (300, 200));
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), Some(there));
 
     // It opens maximised, and gets its place when it no longer is.
     let (slot, w) = desk.create();

@@ -23,6 +23,17 @@ pub struct Floating {
     awaiting_parent: HashSet<WinId>,
 }
 
+/// Whether `window` is on the screen that `area` belongs to.
+fn on_screen_of(space: &Space<Window>, area: LayoutArea, window: &Window) -> bool {
+    let Some(at) = space.element_location(window) else {
+        return false;
+    };
+    space
+        .outputs()
+        .filter_map(|o| space.output_geometry(o))
+        .any(|screen| screen.contains(area.rect.loc) && screen.contains(at))
+}
+
 impl Floating {
     /// Place the windows that got their size while nothing here could place
     /// them: on a hidden workspace, or while the user dragged something.
@@ -158,6 +169,11 @@ impl Layout for Floating {
         let new = self.awaiting_size.contains(&id);
         let dialog = window.toplevel().is_some_and(|t| t.parent().is_some());
         let waits = new || dialog && self.awaiting_parent.contains(&id);
+        if waits && !on_screen_of(space, area, window) {
+            // It went to another screen while it was maximised.
+            self.cancel_recenter(id);
+            return false;
+        }
         if !waits || !Mixed::has_size(window) || Mixed::is_fullscreen_or_maximized(window) {
             return false;
         }

@@ -584,8 +584,7 @@ impl Layout for Chill {
             if is_dialog && Mixed::has_size(window) {
                 self.awaiting.remove(&id);
             }
-            // A dialog centres over its parent, as in the floating layout, which
-            // keeps waiting for a parent that is not mapped yet.
+            // A dialog centres over its parent, as in the floating layout.
             return self.inner.settle_recenter(space, area, window);
         }
         if is_fullscreen_or_maximized(window) {

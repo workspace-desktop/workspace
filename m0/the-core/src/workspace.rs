@@ -391,9 +391,8 @@ impl TheCore {
             }
         }
 
-        // Let the target workspace's layout reflow on entry. Floating's arrange is
-        // a no-op (clients own their geometry), so this is behaviour-neutral today;
-        // tiling/rows modes re-flow here in later phases.
+        // Let the target workspace's layout reflow on entry. Floating places the
+        // windows that drew for the first time while hidden.
         self.active_workspace = target;
         self.arrange_all();
 
@@ -1734,9 +1733,9 @@ impl TheCore {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned();
         if let Some(window) = window {
-            // Let the active layout forget it (Floating: no-op), then unmap from the
+            // Let the active layout forget it, then unmap from the
             // authoritative Space, then re-arrange so the survivors fill the freed
-            // space (tiled reflow; Floating's arrange is a no-op).
+            // space.
             self.forget_window_everywhere(&window);
             self.space.unmap_elem(&window);
             self.arrange_all();
