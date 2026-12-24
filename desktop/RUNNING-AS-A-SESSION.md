@@ -123,7 +123,7 @@ that terminal. Nested components use your normal shell configuration, and the ho
 and nested desktop can share D-Bus services. Single-instance applications already
 running on the host may open their windows there. The host may also intercept
 Super shortcuts. In that case, right-click the wallpaper, choose **Edit desktop layout**, click
-a plus in the bar, add **Overview** or **App grid** and use that button instead.
+a plus in the bar, add **Overview** or **App grid**, click **Done** and use that button instead.
 
 ## Install a hardware login session
 
