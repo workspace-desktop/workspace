@@ -118,6 +118,9 @@ pub struct TheCore {
     pub cursor_status: smithay::input::pointer::CursorImageStatus,
     /// What an app shows under the pointer while the user drags.
     pub(crate) drag_icon: Option<crate::cursor::DragIcon>,
+    /// Drags that started and did not end yet. When an app starts another one,
+    /// smithay reports it before the end of the first.
+    pub(crate) drags: u32,
     pub(crate) cursors: crate::cursor::CursorCache,
     #[allow(dead_code)] // Kept alive to hold the Wayland protocol global.
     pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
@@ -1030,6 +1033,7 @@ impl TheCore {
             needs_pointer_refresh: false,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             drag_icon: None,
+            drags: 0,
             cursors: crate::cursor::CursorCache::from_env(),
             cursor_shape_state,
             cursor_redraw_queued: false,

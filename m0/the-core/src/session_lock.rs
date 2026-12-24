@@ -1368,8 +1368,12 @@ mod tests {
         motion(&mut world.1.state, &start);
         let serial = button(&mut world.1.state, 0x110, ButtonState::Pressed);
         assert!(world.1.state.drag_icon.is_none());
+        // The app starts another drag at once, which replaces the first.
+        let first = peer.2.compositor.as_ref().unwrap().create_surface(&q, ());
+        device.start_drag(None, &origin, Some(&first), serial.into());
         device.start_drag(Some(&source), &origin, Some(&icon), serial.into());
         world.pump(&mut peer);
+        assert_eq!(world.1.state.drags, 1);
         let place = |state: &TheCore| state.drag_icon.as_ref().map(|i| (i.offset.x, i.offset.y));
         assert_eq!(place(&world.1.state), Some((0., 0.)));
         for _ in 0..2 {
@@ -1396,6 +1400,7 @@ mod tests {
         let events = peer.2.pointer_events;
         world.1.state.cover_session();
         assert!(world.1.state.drag_icon.is_none());
+        assert_eq!(world.1.state.drags, 0);
         assert!(!world.1.state.pointer_surfaces().contains(&picture));
         world.pump(&mut peer);
         // Smithay drops a drag whose window died, before the screen is locked.

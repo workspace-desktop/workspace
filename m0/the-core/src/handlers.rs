@@ -3350,12 +3350,18 @@ impl ClientDndGrabHandler for TheCore {
         icon: Option<WlSurface>,
         _seat: Seat<Self>,
     ) {
+        self.drags += 1;
         self.drag_icon = icon.map(crate::cursor::DragIcon::new);
         self.queue_redraw();
     }
 
     // Runs while smithay holds the pointer, so nothing here may ask for it.
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.drags = self.drags.saturating_sub(1);
+        if self.drags > 0 {
+            // The picture is already that of the next drag.
+            return;
+        }
         self.drag_icon = None;
         self.queue_redraw();
     }
