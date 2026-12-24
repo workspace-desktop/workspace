@@ -852,6 +852,8 @@ impl Run<'_> {
                 matches!(self.uses, Some(Ok(_))),
                 "Could not check which files are open.",
             )?;
+            // The new list also has the programs that started to use the folder itself.
+            self.safe(&fs::fstat(fd)?)?;
         }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
