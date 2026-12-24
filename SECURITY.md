@@ -14,8 +14,8 @@ are not guaranteed. Credit and disclosure timing will be discussed with the repo
 
 Workspace runs as the logged-in user. The compositor checks identity for privileged
 D-Bus calls, passes private control channels to capture and prompt components,
-and restricts screencopy clients. Relevant implementations are
-`m0/the-core/src/authz.rs`, `control.rs`, and `screencopy.rs`.
+and restricts screen capture clients. Relevant implementations are
+`m0/the-core/src/authz.rs`, `control.rs`, `screencopy.rs`, and `imagecopy.rs`.
 
 Report issues such as:
 
@@ -32,14 +32,43 @@ Bar extensions run in the bar process with the user's privileges. A compromised
 unsandboxed process, root access, or malicious installed extension is outside the
 ordinary-client isolation model; report any additional privilege boundary crossed.
 
-Screen locking is not implemented. Do not rely on Workspace to protect an
-unattended session. Development overrides can relax bus authorization or expose
-capture methods and must not be enabled for a normal login session.
+Development overrides can relax bus authorization or expose capture methods.
+Leave them disabled for a normal login session.
 
 A client crashing only itself is generally an application bug. Resource exhaustion
 that prevents the compositor from serving other clients is relevant. Scanner
 findings should explain a plausible path to impact, even if a complete exploit is
 not available.
+
+## Screen lock
+
+The compositor covers every output, including newly connected displays. It
+offers `ext-session-lock-v1` only on the private Wayland connection it passes
+to `the-lock`. Ordinary Wayland clients cannot take the lock, receive password
+keystrokes, draw over the lock or capture the screen while locked. The bar and
+its extensions can request a lock. The locker checks the session user's
+password and account with Linux-PAM.
+
+The hardware compositor also accepts Unlock from logind on its own session
+object on the system bus. This lets you recover from a broken locker or PAM
+policy with `loginctl unlock-session ID` on a text console. Logind controls
+who can request that signal. A native process running as the same user can
+request it and is already outside the lock's protection. Flatpak apps have
+no general system bus access by default. Workspace exposes no unlock command
+on its session bus or shell control sockets.
+
+An application with a mapped surface can inhibit automatic locking. It cannot
+inhibit Super+L or a logind lock request. An app can imitate a password prompt
+on an unlocked desktop. Press Super+L yourself before typing a password.
+Locking stops recording and rejects new captures. It cannot revoke frames or
+data already delivered to clients.
+
+If the locker disconnects, the compositor keeps the screen covered and restarts
+the locker. The supervised hardware session starts a replacement compositor
+locked after a crash. A nested session protects only its own window. The lock
+depends on the kernel, display driver, compositor, locker, PAM policy and the
+integrity of the user's installation. A process that can change those programs
+or the user's files is outside this boundary.
 
 ## Supported versions
 

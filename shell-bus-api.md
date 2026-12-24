@@ -46,12 +46,25 @@ identified below. Do not assume every interface uses the same record format.
 | --- | --- | --- |
 | property `ReducedAnimations` | `b` | Whether components should reduce animation |
 | property `BlurActive` | `b` | Whether the compositor blurs behind shell surfaces: `shell.blur` is on, the frame-time guard has not turned blur off, a screen drew a blurred backdrop, and no screen cannot (software GL, failed shaders, a failed blur draw, or a shell surface whose buffer cannot be masked); emits `PropertiesChanged`. Clients that cannot read it treat it as false |
-| property `ScreencastActive` | `b` | Whether the screencast portal reads the screen through wlr-screencopy: true while a screencopy frame exists and for 2 seconds after the last one goes away; emits `PropertiesChanged` only when it changes. The bar shows a recording dot next to the clock while it is true |
+| property `IntroActive` | `b` | Whether the session intro covers the screens (`shell.intro`, see CONFIG.md). True from the start unless the intro is off or animations are reduced, and turns false once when it ends; emits `PropertiesChanged`. The bars start their login slide when it turns false, and slide in anyway if it never does |
+| property `Panels` | `as` | The desktop's own panels that are open: `launcher`, `magic` (Magic Cursor), `screenshot`, `edit-bars` and `bar-menu` (quick settings or any other menu of a bar). Sorted, each name once; emits `PropertiesChanged` when it changes |
+| property `ScreencastActive` | `b` | Whether the screencast portal reads the screen: true while an ext-image-copy-capture session runs, and while a wlr-screencopy frame exists and for 2 seconds after the last one goes away; emits `PropertiesChanged` only when it changes. The bar shows a recording dot next to the clock while it is true |
+| property `Voice` | `s` | Whether a conversation keeps the microphone on: `off`, `on`, `muted`, or `unavailable` while Voice is turned off. Never what was heard. Emits `PropertiesChanged` when it changes |
+| property `NightLight` | `s` | Night light as JSON: the `nightLight` settings (`enabled`, `temperature`, `schedule`, `from`, `to`), `warm` (the screens show the warmth now), `nextChange` (local "HH:MM" of the next schedule change, or null), today's `sunrise` and `sunset` estimated from the time zone, `polar` ("day" or "night" when the sun does not set or rise today), `zone`, `located` (the zone has coordinates), `usingManualTimes` (the sunset schedule fell back to `from`/`to`) and `supported` (some screen takes a gamma ramp; null in a nested session or before a screen is up). Emits `PropertiesChanged` when it changes |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
 | `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |
+| `PreviewNightLight` | `(u kelvin) → ()` | Authorized; show `kelvin` (clamped to 1700 to 6500) on every screen at once, with no fade, for a warmth slider. `0` ends the preview and fades back to what the schedule says. A preview ends by itself 4 s after its last call |
+| `ToggleVoice` | `() → ()` | Authorized; start a conversation with Voice or end it, for quick settings. The Core asks for consent itself once per login, and the microphone opens only when its label is on every screen |
+| `VoiceAllowed` | `() → as` | Authorized; the shipped entries of `lib/voice-limits.json` that the owner opened to Voice |
+| `AllowVoice` | `(s entry, b allow) → b` | Authorized; open a shipped entry to Voice or close it again. Opening needs a yes to a question that the Core writes itself. Password managers and code apps stay closed. `false` if the user said no |
 | `Quit` | `() → ()` | Authorized; request a clean session exit |
+| `RecordGesture` | `(u timeout_ms) → s` | Settings app only; wait for the next touchpad gesture and return its shape as JSON (`{"type":"pinch","fingers":5,"direction":"in"}`, no `direction` for a hold), or `""` when cancelled, replaced by a newer call, or out of time (at most 30 s). While it waits, gestures reach neither apps nor the custom bindings (`gestures` in CONFIG.md) |
+| `CancelGestureRecording` | `() → ()` | Settings app only; end a `RecordGesture` wait, which then returns `""` |
+| `InjectGesture` | `(s shape) → ()` | Development-only (`THESHELL_DEV_GESTURES=1`) and authorized; act as if the touchpad made a gesture of this shape, for sessions without one |
 | `OpenScreenshotUI` | `() → ()` | Authorized; launch screenshot UI with private control access |
+| `RunFile` | `(s path, as env) → (u pid)` | Authorized; run a file as a program on the Core's display. The Core checks it is an ELF program for this machine and runs it through `execv`, never through a shell. `env` passes only `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Returns the started process's pid, or 0 when the Core refused the file (it notifies the user why) |
+| `NoteLaunch` | `(u pid, s output) → ()` | Authorized; the shell started process `pid` from screen `output` (a connector name such as `DP-1`). For 10 seconds that process's windows, and those of its descendants, open on that screen. An empty or unknown `output` means the screen under the pointer at the time of the call |
 | `Confirm` | `(s title, s body) → s` | Authorized by default; `confirm`, `cancel`, or `timeout` |
 | `Screenshot` | `(s name) → s` | Development-only; return the future output path |
 | `ScreenshotArea` | `(i x, i y, i width, i height, s name) → s` | Development-only region capture |
@@ -82,7 +95,7 @@ Workspace indices can change when dynamic workspaces collapse. Do not retain an
 index as a permanent identity. `SetLayout` accepts the modes and aliases defined
 by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`,
 `rows`, `monocle`, `spiral`, `dwindle`, `mixed`, `mixed-rows`, `smeary`, `smeary-vertical`,
-and `rio`.
+`rio` and `chill`.
 
 ## Overview1
 
@@ -111,12 +124,16 @@ stage motion, so the client needs no animation progress.
 | `Close` | `(u id) → ()` | Authorized; request close, not process termination |
 | `MoveToWorkspace` | `(u id, u ws) → ()` | Authorized; compositor validates current workspace state |
 | `ReplaceWhenMapped` | `(u placeholder, s token, s app_id, u pid) → ()` | Authorized; the caller's window `placeholder` stands in for an app launched with xdg-activation `token` (fallback: desktop or app id `app_id`, accepted only from process `pid` or a descendant of it; `pid` 0 means token only; strings capped at 256 bytes). Calling again for the same placeholder updates the entry. The app's first toplevel takes the placeholder's place and the placeholder is asked to close; the request lapses after 60 s |
-| `SetState` | `(u id, s state, b value) → ()` | Authorized; minimized, maximized, or fullscreen |
+| `SetState` | `(u id, s state, b value) → ()` | Authorized; minimized, maximized, fullscreen, or compositor-fullscreen (the window fills its screen on a workspace of its own and the app is not told; `fullscreen` off ends either kind); `snapped-left` and `snapped-right` on snap the window to that half of its screen, off does nothing |
 | signal `Changed` | `()` | Re-read Windows |
 | signal `FocusChanged` | `(u id)` | Focus changed; 0 means none |
 
 Each window dictionary contains `id`, `title`, `app_id`, `workspace`, `output`,
-`focused`, `states`, `geometry`, and `pid`. `geometry` contains logical x/y/width/height;
+`focused`, `states`, `geometry`, and `pid`. `states` lists `minimized`, `maximized`,
+`fullscreen`, `compositor-fullscreen`, `floating`, `tiled` and `snapped` as they apply; a
+window in compositor full screen lists both `fullscreen` and `compositor-fullscreen`,
+and `snapped` is there until the window moves or resizes away from its half or quarter.
+`geometry` contains logical x/y/width/height;
 `pid` is 0 when unknown. Records are metadata, not pixel buffers.
 
 ## Outputs1

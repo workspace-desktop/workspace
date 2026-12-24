@@ -18,8 +18,10 @@ It includes multi-monitor configuration, fractional scaling, dynamic workspaces,
 notifications, screenshot UI, portal integration, and an optional DNS resolver.
 The [feature status](m0/STATUS.md) lists current limitations.
 
-**There is no screen lock.** This is development software: crashes can end a
-session and lose unsaved work. Start nested, and keep another desktop installed
+Press Super+L to lock Workspace. [Check your PAM setup](m0/RUNNING-AS-A-SESSION.md#screen-lock)
+before relying on the lock. A nested lock covers only the Workspace window.
+
+Crashes can end a session and lose unsaved work. Start nested, and keep another desktop installed
 before trying a login session. Application processes are launched in separate
 systemd scopes in the installed session; this is not a guarantee that applications
 recover their Wayland connections or unsaved work after a compositor crash.
@@ -59,10 +61,10 @@ The directory name `m0/` comes from the first milestone; it contains the current
 The nightly workflow builds source-and-binary tarballs on a daily schedule or by
 manual request.
 See the [nightly release](https://github.com/SilasVogt/Workspace/releases/tag/nightly)
-for available artifacts and their build environment. Native distribution packages
-are not provided here.
+for available artifacts and their build environment. Recipes for Arch, Fedora,
+openSUSE and Ubuntu packages are in [packaging](packaging/README.md).
 
 ## License
 
-Workspace uses GPL-3.0-only. See [LICENSE](LICENSE) and [LICENSES.md](LICENSES.md)
-for the Smithay-derived code and third-party notices.
+Workspace uses GPL-3.0-only. See [LICENSE](LICENSE), and [LICENSES.md](LICENSES.md)
+for the work by other people in it.

@@ -2,7 +2,8 @@ You are working on Workspace. A highly modular, new window manager for Linux. Lo
 The hardware being aimed at minimum is a 4 core cpu from 2017 or newer with 8gb of ram and dedicated graphics capable of 3D acceleration. Frame render time must be below 16ms. There is a Workspace Monitor GTK app which can provide part of this information, at least in screenshots. 
 
 ## Rules
-- While working on Workspace do not try to hot reload or kill the active Workspace session. You must not shut down the session you are running inside of. Never kill by pattern. Only terminate test processes you started, using verified PIDs or isolated process groups. Run GTK tests using dbus-run-session -- <test command>. 
+- Never change the corner radius of a button, row or tile between its states. Chosen, pressed and hovered look different through color only. `m0/the-theme/tests/corners.test.js` checks this.
+- While working on Workspace do not try to hot reload or kill the active Workspace session. You must not shut down the session you are running inside of. Never kill by pattern. Only terminate test processes you started, using verified PIDs or isolated process groups. Run GTK tests using dbus-run-session --config-file="$PWD/m0/the-core/src/agent/bus.conf" -- <test command>, from the root of the repository. Without that file, a GTK program starts a second document portal, and open Flatpak apps can no longer read files. 
 - Always write using the Unslop rules, which will be listed shortly. This goes for user facing text in the project, code comments, and interactions on github.
 - When the user asks for changes to be made, grill the user to get rid of anything ambiguous. This should not prevent you from working autonomously, but get you and the user on the same page. Before you start in depth work and it turns out wrong or having unintended consequences.
 - Before starting any work, check that your repo is actually up to date with the remote.

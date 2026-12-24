@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn reach_is_a_quarter_of_a_big_screen_and_stays_on_it() {
-        // His primary: 2048 by 1152 logical at 1080,1080, a 400 px dock in the
+        // The primary screen: 2048 by 1152 logical at 1080,1080, a 400 px dock in the
         // middle of its left edge. A quarter of 1152 is 288.
         let screen = rect(1080, 1080, 2048, 1152);
         let dock = rect(1086, 1456, 60, 400);
@@ -972,7 +972,7 @@ mod tests {
         assert!(!s.suppresses_frame());
     }
 
-    /// His three screens: the portrait one left of the primary touches the
+    /// Three screens: the portrait one left of the primary touches the
     /// primary's whole left edge, and the dock sits in the middle of that edge.
     fn his_screens() -> [Rect; 3] {
         [
@@ -983,7 +983,7 @@ mod tests {
     }
 
     /// Relative motion events `(ms, dx, dy)` from `start` through the edge and
-    /// the slide of his dock, which a window hides. Between events the slide's
+    /// the slide of a dock that a window hides. Between events the slide's
     /// timer fires as the event loop would. Returns where the pointer ended and
     /// the millisecond the dock began to show.
     fn push(

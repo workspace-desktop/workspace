@@ -1,8 +1,8 @@
 # Running and installing Workspace
 
 Workspace can run nested inside another desktop or as a hardware login session.
-Start nested. Hardware sessions are experimental, and **screen locking is not
-implemented**. Keep another desktop available for recovery.
+Start nested. Hardware sessions are experimental. Keep another desktop
+available for recovery.
 
 All commands below start at the repository root unless stated otherwise.
 
@@ -11,6 +11,8 @@ All commands below start at the repository root unless stated otherwise.
 The compositor declares Rust 1.89 and the resolver Rust 1.88; CI uses Rust 1.96.0
 and the committed lockfiles. Building the compositor also needs a C toolchain, pkg-config, and
 Wayland, xkbcommon, Pixman, DRM, GBM, libinput, libseat, and udev development files.
+Voice needs PipeWire's development files and libclang, and the usage history needs
+SQLite's. The installer stops before it changes anything when one is missing.
 The [CI workflow](../.github/workflows/ci.yml) records the Ubuntu build packages.
 
 To run the shell, install:
@@ -18,6 +20,7 @@ To run the shell, install:
 - GJS, GTK4, and gtk4-layer-shell, including their GObject introspection typelibs.
 - Wayland/EGL/GLES runtime libraries, XKB keyboard data, icon themes, and a font.
 - D-Bus, systemd user services, and a usable logind/libseat session for the hardware backend.
+- Linux-PAM with `libpam.so.0` and a compatible [screen lock policy](#screen-lock).
 - xdg-desktop-portal, its GTK fallback backend, and Polkit/PolkitAgent typelibs for the portal process.
 - Bash and GNU command-line utilities; util-linux supplies `flock` and `setsid`.
 
@@ -26,6 +29,22 @@ DNS settings, BlueZ for Bluetooth, PipeWire/PulseAudio tools for audio,
 xdg-desktop-portal-wlr for screencasting, and xwayland-satellite 0.7 or newer plus
 Xwayland for X11 applications. Extension downloads use curl and archive tools; see
 [the extension reference](the-bar/EXTENSIONS.md).
+
+For screen sharing, run PipeWire with a session manager such as WirePlumber.
+Workspace starts `xdg-desktop-portal-wlr.service` with the compositor. The
+backend asks which screen to share, even with one monitor. In OBS, add
+"Screen Capture (PipeWire)". Window capture through the portal is unavailable.
+
+If OBS omits that source, check what the desktop portal advertises.
+
+```sh
+busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.ScreenCast AvailableSourceTypes
+```
+
+`u 1` means the portal offers screen capture. If you see `u 0` after login,
+check `systemctl --user status xdg-desktop-portal-wlr.service`. Workspace
+checks for an inactive backend about every 30 seconds. Reopen OBS after
+the portal reports a screen source.
 
 X11 applications use display `:12`. At login, `workspace-x11.socket` binds both `:12`
 sockets in the user manager and keeps them until logout; `DISPLAY=:12` is set only
@@ -47,6 +66,42 @@ Package names and availability differ by distribution. The
 they are not a current release support matrix. `m0/vm-bootstrap.sh` is an Ubuntu
 VM helper that installs packages and a toolchain; inspect it before running it.
 It is not a general cross-distribution installer.
+
+## Screen lock
+
+The compositor starts `the-lock` from its own directory. Press Super+L, search
+for Lock or choose Lock in the power menu. Type your password and press Enter.
+Escape clears the field. The default idle lock and blanking delays are both
+five minutes. Change them under Privacy and Power in Settings.
+
+The locker uses the first installed service in `/etc/pam.d` in this order,
+`the-lock`, `vlock`, `system-local-login`, then `login`. It checks both
+authentication and account status for the real user ID. It supports a single
+hidden password prompt. Policies that require multiple prompts or a password
+change can prevent unlocking. Missing or failing PAM services leave the
+session locked. Test your distribution's policy in a nested window first.
+
+If the locker fails to start or cannot check your password, press Ctrl+Alt+F3
+and sign in on the text console. Run `loginctl` to find the graphical session
+ID. Run `loginctl unlock-session ID` with that ID, then switch back to the
+graphical session. Without the ID, loginctl targets the text console.
+
+Workspace accepts logind's Unlock signal for its own hardware session so you
+can recover without losing open work. Native processes running as your user
+can also request this and are outside the lock's protection. Flatpak apps
+have no general system bus access by default. A nested window does not
+listen for the host's Unlock signal.
+
+Distribution packages should ship `the-lock` beside `the-core`, depend on
+Linux-PAM and provide a `the-lock` PAM service with the distribution's
+interactive authentication and account rules. For example, on Debian the
+service can include `@include common-auth` and `@include common-account` on
+separate lines. The Workspace installer leaves the system PAM files alone.
+
+Hardware sessions request a delay inhibitor from logind. On a sleep request,
+the compositor holds it until each output has presented the lock cover or
+powered off. Logind can deny the inhibitor or enforce its own time limit.
+A nested session never inhibits the host's sleep or locks the host desktop.
 
 ## Nested development
 
@@ -73,18 +128,23 @@ menu and use that button instead.
 
 ## Install a hardware login session
 
+There are two ways. A [package](../packaging/README.md) installs Workspace for all
+users under `/usr/lib/workspace`, and the package manager updates and removes it.
+The installer below builds a checkout and installs it for your user. If both are
+there, your own install is the one that starts.
+
 ```sh
 bash m0/session/install-systemd-session.sh
 ```
 
-The installer builds both Rust crates in release mode. It copies the UI and
+The installer builds the six Rust crates in release mode. It copies the UI and
 compositor into a user-local prefix, installs systemd user units, and asks for sudo
 for changed system files. The DNS resolver is installed but not enabled.
 
 | Location | Installed files |
 | --- | --- |
 | `~/.local/lib/workspace/` | Compositor, UI components, tools, config defaults, update and restore scripts |
-| `~/.config/systemd/user/` | `workspace-*.service`, session target, Wayland socket, recovery timer, and four component `root.conf` drop-ins |
+| `~/.config/systemd/user/` | `workspace-*.service`, session target, Wayland socket, recovery timer, and the components' `root.conf` drop-ins |
 | `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
 | `~/.local/bin/workspace-update` | Symlink to the updater |
 | `~/.local/share/applications/` | `org.theshell.Settings.desktop` and `org.theshell.Monitor.desktop` |
@@ -124,15 +184,16 @@ workspace-update --pull
 workspace-update /path/to/another/checkout
 ```
 
-Ensure `~/.local/bin` is on PATH. The updater builds both crates, installs changed
-files, and restarts changed bar, wallpaper, and notification services when active.
+Ensure `~/.local/bin` is on PATH. The updater builds the six Rust crates, installs
+changed files, and restarts the bar, wallpaper, widget, and notification services that
+changed and are active.
 It reports compositor changes; log out and back in to run the new compositor.
 Resolver binary changes require a separate resolver restart if it is in use. The
 installer does not activate DNS or restart a running resolver for you.
 
 `--no-build` reuses existing release binaries; `--no-restart` leaves running UI
-services alone. `CARGO_TARGET_DIR` applies to both crates. Relative target paths
-resolve within each crate, while an absolute path can hold both builds.
+services alone. `CARGO_TARGET_DIR` applies to every crate. Relative target paths
+resolve within each crate, while an absolute path can hold all builds.
 
 For a [nightly archive](https://github.com/SilasVogt/Workspace/releases/tag/nightly),
 verify its published checksum, extract it, enter the extracted directory, and run:

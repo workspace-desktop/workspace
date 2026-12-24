@@ -200,7 +200,7 @@ mod tests {
         assert!(parse(&[]).is_none());
         assert!(parse(&[0xFF; 12]).is_none());
         assert!(parse(&[0xAB; 128]).is_none()); // wrong header
-                                                    // Truncated-but-headered: short of 128 bytes → None, no slice panic.
+                                                // Truncated-but-headered: short of 128 bytes → None, no slice panic.
         let mut short = vec![0u8; 64];
         short[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
         assert!(parse(&short).is_none());

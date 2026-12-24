@@ -8,7 +8,7 @@ start at the repository root unless a section specifies another directory.
 - [Installation, nested development, and recovery](../m0/RUNNING-AS-A-SESSION.md)
 - [Current feature status and limitations](../m0/STATUS.md)
 - [Configuration](../m0/CONFIG.md)
-- [GTK themes](../m0/THEMING.md)
+- [Themes](../m0/THEMING.md)
 - [DNS resolver](../m0/RESOLVER.md)
 - [Application compatibility observations](../m0/APP-COMPATIBILITY.md)
 - [Workspace Monitor](../m0/tools/workspace-monitor/README.md)
@@ -21,6 +21,7 @@ start at the repository root unless a section specifies another directory.
 - [Publication preparation](publication.md)
 - [Implemented Shell Bus API](../shell-bus-api.md)
 - [Bar extension API](../m0/the-bar/EXTENSIONS.md)
+- [Desktop widgets: the guide for writing one](../m0/the-widgets/WIDGETS.md)
 - [Extension registry format](../m0/docs/extension-registry.md)
 
 The root [AGENTS.md](../AGENTS.md) is reserved for maintainer-written agent instructions.
