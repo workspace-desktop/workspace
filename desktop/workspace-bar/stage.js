@@ -186,11 +186,22 @@ export const Room = GObject.registerClass({ GTypeName: 'WorkspaceBarRoom' }, cla
     }
 });
 
+// The plus sign is small, the place to click it is not. It takes half of the
+// space to the parts next to it, and the whole thickness of the bar.
+const Plus = GObject.registerClass({ GTypeName: 'WorkspaceBarPlus' }, class extends Gtk.Button {
+    vfunc_contains(x, y) {
+        const [w, h] = [this.get_width(), this.get_height()];
+        const [dx, dy] = this.across ? [5, 24] : [24, 5];
+        return x >= -dx && y >= -dy && x < w + dx && y < h + dy;
+    }
+});
+
 /** A plus sign between two parts, with the space it takes. */
 export const Gap = GObject.registerClass({ GTypeName: 'WorkspaceBarGap' }, class extends Length {
     _init(horizontal, onClick) {
         const image = new Gtk.Image({ icon_name: 'list-add-symbolic' });
-        const button = new Gtk.Button({ child: image, focusable: false });
+        const button = new Plus({ child: image, focusable: false });
+        button.across = horizontal;
         button.add_css_class('bar-insert-point');
         super._init(horizontal, button);
         this.button = button;

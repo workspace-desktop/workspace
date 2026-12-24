@@ -388,6 +388,7 @@ jobs:
         run: |
           $AS_RUNNER node desktop/workspace-bar/tests/homes.test.js
           $AS_RUNNER node desktop/workspace-bar/tests/items.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/motion.test.js
           $AS_RUNNER node desktop/workspace-bar/tests/menuentry.test.js
           $AS_RUNNER node desktop/workspace-bar/tests/surface.test.js
           $AS_RUNNER node desktop/workspace-launcher/tests/app-search.test.js

@@ -4,6 +4,9 @@
 use crate::state::WorkspaceCore;
 use smithay::desktop::{layer_map_for_output, PopupManager};
 
+/// The panel of edit mode. While it is open, every bar shows ([`crate::reveal`]).
+const EDIT_BARS: &str = "edit-bars";
+
 /// The published name of the panel behind a layer surface, if it is one that
 /// opens and closes.
 fn panel_name(namespace: &str) -> Option<&'static str> {
@@ -11,7 +14,7 @@ fn panel_name(namespace: &str) -> Option<&'static str> {
         "workspace-launcher" => Some("launcher"),
         "workspace-magic" => Some("magic"),
         "workspace-shot" => Some("screenshot"),
-        "workspace-edit-hud" => Some("edit-bars"),
+        "workspace-edit-hud" => Some(EDIT_BARS),
         _ => None,
     }
 }
@@ -37,6 +40,11 @@ impl WorkspaceCore {
         }
         open.sort_unstable();
         open.dedup();
+        let editing = open.iter().any(|name| name == EDIT_BARS);
+        if editing != std::mem::replace(&mut self.reveal.editing, editing) {
+            self.reveal.input_changed = true;
+            self.reconcile_dash_layers();
+        }
         if self.shared.set_panels(open) {
             if let Some(tx) = self.bus_signal_tx.as_ref() {
                 let _ = tx.send(crate::bus::BusSignal::PanelsChanged);

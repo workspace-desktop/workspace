@@ -217,7 +217,8 @@ export function attachCarry(bar) {
     // Dropped where no bar is: the part goes.
     function letGo() {
         const entry = host.listExtensions().find((e) => e.uuid === held.uuid);
-        if (held.over || held.blocked || !entry) return back();
+        // Edit mode can end during a drag. That removes nothing.
+        if (held.over || held.blocked || !entry || !bar.showing()) return back();
         const { uuid } = held;
         held.done = true;
         if (!bar.apply(extHide(bar.getItems(), entry))) return back();

@@ -157,17 +157,28 @@ function cancelEdit() {
     return true;
 }
 
+// A bar opens its tray of parts towards the middle of the screen. The panel goes
+// to the end of the screen without a bar, or to the middle between two of them.
+function panelSide() {
+    let edges = [];
+    try {
+        edges = JSON.parse(readFile(userConfigPath())).bars.filter((b) => b.enabled !== false).map((b) => b.edge ?? 'top');
+    } catch (e) { /* no bars, no trays */ }
+    if (!edges.includes('bottom')) return 'BOTTOM';
+    return edges.includes('top') ? null : 'TOP';
+}
+
 function buildHud(app) {
     const win = new Gtk.Window({ application: app ?? null, decorated: false, resizable: false });
     win.add_css_class('workspace-edit-hud');
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, 'workspace-edit-hud');
     LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-    // BOTTOM-center, floating well above any dock: top bars own the top edge and
-    // their popovers (the add-picker) open downward — a top-anchored HUD sat
-    // exactly in their way (user report: "wrong layering").
-    LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, true);
-    LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 96);
+    const side = panelSide();
+    if (side) {
+        LayerShell.set_anchor(win, LayerShell.Edge[side], true);
+        LayerShell.set_margin(win, LayerShell.Edge[side], 96); // clear of a dock
+    }
     // On-demand keyboard: the profile-name entry needs typing; everything else
     // must not steal the seat from the session.
     LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
@@ -184,7 +195,10 @@ function buildHud(app) {
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Click a plus on a bar to add a part. Drag a part to move it, or off the bar to remove it. Widgets move the same way.',
+        label: 'Click a plus on a bar to add a part.\nDrag a part to move it, or off the bar to remove it. Widgets move the same way.',
+        wrap: true,
+        justify: Gtk.Justification.CENTER,
+        max_width_chars: 80,
     });
     hint.add_css_class('dim-label');
     box.append(hint);

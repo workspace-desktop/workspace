@@ -31,6 +31,7 @@ const SHADOW = 40;
 const SPARE = 160; // the window's room for a bar that gets thicker
 const WIDTH = 2 * PAD + COLUMNS * TILE[0] + (COLUMNS - 1) * TILE_GAP;
 const HEIGHT = Math.round(HEAD + ROWS * TILE[1] + 2 * TILE_GAP + 8);
+const LARGEST = 1.6; // how far the sheet grows with the text size
 const LOAD_LIMIT = 4; // seconds a picture waits on the bar for its part
 
 export const TRAY_CSS =
@@ -38,11 +39,11 @@ export const TRAY_CSS =
     + 'popover.bar-tray, popover.bar-tray:backdrop { background: none; border: none; box-shadow: none; padding: 0; margin: 0; }'
     + 'popover.bar-tray > contents { padding: 0; margin: 0; min-width: 0; min-height: 0; }'
     + '.bar-tray .tray-title { font-weight: 700; font-size: 15px; }'
-    + '.bar-tray button.tray-done { padding: 0 14px; min-height: 32px; font-weight: 700; border-radius: 10px; }'
+    + '.bar-tray button.tray-done { padding: 0 14px; min-height: 32px; font-size: 14.5px; font-weight: 700; border-radius: 10px; }'
     + '.bar-tray button.part-tile { padding: 0; margin: 0; min-width: 0; min-height: 0; border-radius: 13px; background: alpha(currentColor, 0.055); transition: background-color 120ms; }'
     + '.bar-tray button.part-tile:hover { background: alpha(currentColor, 0.12); }'
     + '.bar-tray button.part-tile:active { background: alpha(currentColor, 0.18); }'
-    + '.bar-tray button.part-tile:disabled { background: alpha(currentColor, 0.055); opacity: 1; }'
+    + '.bar-tray button.part-tile.used { background: alpha(currentColor, 0.055); }'
     + '.bar-tray button.part-tile:focus-visible { outline: 2px solid alpha(@workspace_accent, 0.8); outline-offset: -2px; }'
     + '.bar-tray .part-name { font-size: 13px; font-weight: 400; }'
     + '.part-check { min-width: 19px; min-height: 19px; border-radius: 99px; background: @workspace_accent; color: @workspace_accent_fg; }'
@@ -69,6 +70,8 @@ export class Tray {
     #tiles = new Map();
     #flights = new Set();
     #size; // of the window
+    #large; // the text size, 1 is normal
+    #sheet; // [width, height] on the screen
     #from; // the window's top left on the screen
     #x = new Spring(0, { hz: 1.9, damping: 0.8 });
     #far = new Spring(0, { hz: 2.2, damping: 0.8 }); // from the screen's edge over the bar
@@ -85,7 +88,10 @@ export class Tray {
     constructor(options) {
         this.#o = options;
         const { LayerShell, edge, screen, at, still } = options;
-        const across = this.horizontal ? HEIGHT : WIDTH;
+        // The sheet has fixed sizes and grows as a whole for larger text.
+        this.#large = Math.min(LARGEST, Math.max(1, (Gtk.Settings.get_default()?.gtk_xft_dpi ?? 0) / 1024 / 96));
+        this.#sheet = [WIDTH * this.#large, HEIGHT * this.#large];
+        const across = this.#sheet[this.horizontal ? 1 : 0];
         this.#far.jump(this.#reach());
         const depth = this.#far.value + SPARE + AWAY + across + SHADOW;
         this.#size = this.horizontal ? [screen.width, Math.min(screen.height, depth)]
@@ -212,6 +218,8 @@ export class Tray {
         const here = t.used ? 0.3 : 1;
         for (const p of t.picture.pieces) p.set_opacity(t.away ? 0 : here);
         t.name.set_opacity(t.used && !t.away ? 0.55 : 1);
+        if (t.used) t.button.add_css_class('used');
+        else t.button.remove_css_class('used');
         t.button.set_tooltip_text(t.held && !t.used ? 'Turned off after it failed several times. Adding it starts it again.' : null);
     }
 
@@ -239,13 +247,13 @@ export class Tray {
     /** The sheet's middle along the bar, kept on the screen. */
     #along(at) {
         const { screen } = this.#o;
-        const [length, half] = this.horizontal ? [screen.width, WIDTH / 2] : [screen.height, HEIGHT / 2];
+        const [length, half] = this.horizontal ? [screen.width, this.#sheet[0] / 2] : [screen.height, this.#sheet[1] / 2];
         return Math.min(length - half - 8, Math.max(half + 8, at));
     }
 
     /** Moves the sheet next to another plus sign, if that is not next to it already. */
     aim(at) {
-        const half = (this.horizontal ? WIDTH : HEIGHT) / 2;
+        const half = this.#sheet[this.horizontal ? 0 : 1] / 2;
         if (Math.abs(at - this.#x.to) < half - 30) return;
         this.motion.spring(this.#x.go(this.#along(at)), () => this.#place());
     }
@@ -266,7 +274,7 @@ export class Tray {
     #rest() {
         const { edge, screen } = this.#o;
         const along = this.#x.value;
-        const out = this.#far.value + AWAY + (this.horizontal ? HEIGHT : WIDTH) / 2;
+        const out = this.#far.value + AWAY + this.#sheet[this.horizontal ? 1 : 0] / 2;
         return {
             top: { x: along, y: out },
             bottom: { x: along, y: screen.height - out },
@@ -284,13 +292,13 @@ export class Tray {
         const p = this.#here(this.#rest());
         const s = 0.62 + 0.38 * this.#pop.value;
         // It grows out of its edge next to the bar.
-        const [w, h] = [WIDTH * (1 - s) / 2, HEIGHT * (1 - s) / 2];
+        const [w, h] = this.#sheet.map((v) => v * (1 - s) / 2);
         const { edge } = this.#o;
         if (edge === 'top') p.y -= h;
         else if (edge === 'bottom') p.y += h;
         else if (edge === 'left') p.x -= w;
         else p.x += w;
-        this.#stage.put(this.#card, { ...p, scale: s });
+        this.#stage.put(this.#card, { ...p, scale: s * this.#large });
         this.#card.set_opacity(this.#shown);
         this.#clicks();
     }
@@ -299,7 +307,8 @@ export class Tray {
         const region = new Cairo.Region();
         if (!this.#closing) {
             const p = this.#here(this.#rest());
-            region.unionRectangle({ x: Math.round(p.x - WIDTH / 2), y: Math.round(p.y - HEIGHT / 2), width: WIDTH, height: HEIGHT });
+            const [width, height] = this.#sheet.map(Math.round);
+            region.unionRectangle({ x: Math.round(p.x - width / 2), y: Math.round(p.y - height / 2), width, height });
         }
         this.#win.get_surface()?.set_input_region(region);
     }
@@ -318,7 +327,7 @@ export class Tray {
         const pieces = t.picture.pieces.map((piece, i) => {
             const from = middle(piece, this.#stage);
             const image = t.images[i].get_current_image();
-            return from && { from, image, w: piece.get_width(), h: piece.get_height() };
+            return from && { from, image, w: piece.get_width() * this.#large, h: piece.get_height() * this.#large };
         }).filter(Boolean);
         if (!pieces.length || this.motion.still) {
             landed();

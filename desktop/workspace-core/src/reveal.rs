@@ -371,6 +371,9 @@ pub(crate) struct Reveal {
     pub panels_changed: bool,
     pub input_changed: bool,
     pub logo_held: bool,
+    /// The layout is being edited: bars that hide stay out, and those of the
+    /// overview show on the desktop too.
+    pub editing: bool,
     timer: Option<(RegistrationToken, Instant)>,
     moving: bool,
 }
@@ -544,13 +547,13 @@ impl WorkspaceCore {
 
     // Run after dispatch, outside seat grabs and the layer map mutex.
     pub(crate) fn update_bars(&mut self) {
-        let input = std::mem::take(&mut self.reveal.input_changed);
-        let layers = std::mem::take(&mut self.reveal.layers_changed);
-        let windows = std::mem::take(&mut self.reveal.windows_changed);
         let popups = std::mem::take(&mut self.reveal.popups_changed);
         if std::mem::take(&mut self.reveal.panels_changed) || popups {
             self.publish_panels();
         }
+        let input = std::mem::take(&mut self.reveal.input_changed);
+        let layers = std::mem::take(&mut self.reveal.layers_changed);
+        let windows = std::mem::take(&mut self.reveal.windows_changed);
         if layers {
             self.sync_bars();
             self.sync_hidden_agent_bars();
@@ -573,7 +576,7 @@ impl WorkspaceCore {
             .get_keyboard()
             .is_some_and(|k| k.modifier_state().logo);
         self.reveal.logo_held = logo;
-        let held = self.overview_showing() || logo;
+        let held = self.overview_showing() || logo || self.reveal.editing;
         let point = self.seat.get_pointer().map(|p| p.current_location());
         let mut earliest = None;
         let mut redraw = Vec::new();
