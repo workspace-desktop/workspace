@@ -32,9 +32,10 @@ import System from 'system';
 
 import { Lru, imageHeader, pickCover, pngSize } from './dash-model.js';
 
+// Smallest first. GLib writes xlarge for the folder x-large (512 px).
+const THUMB_SIZES = ['normal', 'large', 'xlarge'];
 const THUMB_ATTRS = [
-    'thumbnail::path-normal', 'thumbnail::is-valid-normal',
-    'thumbnail::path-large', 'thumbnail::is-valid-large',
+    ...THUMB_SIZES.flatMap((s) => [`thumbnail::path-${s}`, `thumbnail::is-valid-${s}`]),
     'standard::size', 'standard::type', 'time::modified', 'time::modified-usec',
 ].join(',');
 // A cached 256 px PNG is well under this; a bigger file is not a thumbnail.
@@ -255,12 +256,9 @@ export class Thumbnails {
             }
             // An untrusted thumbnail is skipped: the file is decoded, or keeps its type icon.
             const trusted = !this._untrusted.has(`${uri}|${stamp}`);
-            let path = null;
-            if (trusted && info.get_attribute_boolean('thumbnail::is-valid-normal')) {
-                path = info.get_attribute_byte_string('thumbnail::path-normal');
-            } else if (trusted && info.get_attribute_boolean('thumbnail::is-valid-large')) {
-                path = info.get_attribute_byte_string('thumbnail::path-large');
-            }
+            const size = trusted
+                && THUMB_SIZES.find((s) => info.get_attribute_boolean(`thumbnail::is-valid-${s}`));
+            const path = size ? info.get_attribute_byte_string(`thumbnail::path-${size}`) : null;
             if (path) {
                 this._loadCached(uri, Gio.File.new_for_path(path), cancel, stamp);
             } else if (mime.startsWith('image/')

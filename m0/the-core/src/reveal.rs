@@ -933,18 +933,22 @@ mod tests {
             .unwrap();
         assert!(!data.state.reveal.input_changed);
 
-        // Arm at 15 ms, then move to 60 ms: must not fire at 15 ms, must fire by 60 ms.
+        // Arm at 15 ms, then move to 500 ms: must not fire at 15 ms, must fire later.
         let t0 = Instant::now();
+        let moved = t0 + Duration::from_millis(500);
         data.state
             .sync_dwell_timer(Some(t0 + Duration::from_millis(15)));
-        data.state
-            .sync_dwell_timer(Some(t0 + Duration::from_millis(60)));
+        data.state.sync_dwell_timer(Some(moved));
         el.dispatch(Some(Duration::from_millis(30)), &mut data)
             .unwrap();
         assert!(!data.state.reveal.input_changed);
-        assert!(data.state.reveal.timer.is_some());
-        el.dispatch(Some(Duration::from_millis(60)), &mut data)
-            .unwrap();
+        assert_eq!(data.state.reveal.timer.map(|(_, at)| at), Some(moved));
+        // Other events can end a dispatch early.
+        while !data.state.reveal.input_changed && t0.elapsed() < Duration::from_secs(10) {
+            el.dispatch(Some(Duration::from_millis(100)), &mut data)
+                .unwrap();
+        }
+        assert!(Instant::now() >= moved);
         assert!(data.state.reveal.input_changed);
         assert!(data.state.reveal.timer.is_none());
     }

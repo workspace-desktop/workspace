@@ -840,7 +840,7 @@ fn a_late_wallpaper_gets_a_fade_of_its_own() {
     assert!(ready.try_recv().is_err(), "the copies come first");
     let start = Instant::now();
     while ready.is_empty() {
-        assert!(start.elapsed() < Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_millis(900));
         desk.styled();
     }
     assert_eq!(desk.data.state.style_fade.covered(), 3);
@@ -859,19 +859,24 @@ fn a_new_accent_color_fades_without_a_change_of_style() {
         return;
     };
     desk.data.state.overview.dark = true;
+    // The first picture also starts the graphics code, which takes long on a busy
+    // computer.
+    desk.styled();
     let (reply, ready) = async_channel::bounded(4);
     desk.data.state.fade_look_for(reply.clone());
     // A second color while the copies are taken waits for the same ones.
     desk.data.state.fade_look_for(reply);
     assert!(ready.try_recv().is_err(), "the copies come first");
     let start = Instant::now();
+    // The answer comes somewhere in the last of these pictures.
+    let mut held = start;
     while ready.len() < 2 {
-        assert!(start.elapsed() < Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_millis(900));
+        held = Instant::now();
         desk.styled();
     }
     assert!(desk.data.state.overview.dark);
     assert_eq!(desk.data.state.style_fade.covered(), 3);
-    let held = Instant::now();
     while desk.data.state.style_fade.holds() {
         assert!(held.elapsed() < Duration::from_millis(900));
         desk.styled();

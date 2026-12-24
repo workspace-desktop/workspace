@@ -5,7 +5,8 @@ import GLib from 'gi://GLib';
 
 export const write = (path, text, mode = 0o644) => {
     GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
-    GLib.file_set_contents_full(path, text, GLib.FileSetContentsFlags.NONE, mode);
+    // In one step: the fake programs wait for a file and read it at once.
+    GLib.file_set_contents_full(path, text, GLib.FileSetContentsFlags.CONSISTENT, mode);
 };
 // The tests keep /usr/bin out of the tools' PATH, so real tools are never in reach.
 export const script = (path, body) => write(path, `#!/bin/sh\nPATH=$PATH:/usr/bin:/bin\n${body}\n`, 0o755);

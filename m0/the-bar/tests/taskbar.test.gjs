@@ -278,10 +278,12 @@ async function runChild() {
         // A pinned file shows its cached thumbnail, but not one with too many pixels.
         {
             const { default: GdkPixbuf } = await import('gi://GdkPixbuf?version=2.0');
-            const cache = GLib.build_filenamev([GLib.get_user_cache_dir(), 'thumbnails', 'large']);
-            assert(cache.startsWith(state), `scratch cache: ${cache}`);
-            GLib.mkdir_with_parents(cache, 0o700);
-            const files = [['small', 200], ['huge', 2000]].map(([name, px]) => {
+            const files = [
+                ['small', 200, 'large'], ['only-512', 512, 'x-large'], ['huge', 2000, 'large'],
+            ].map(([name, px, folder]) => {
+                const cache = GLib.build_filenamev([GLib.get_user_cache_dir(), 'thumbnails', folder]);
+                assert(cache.startsWith(state), `scratch cache: ${cache}`);
+                GLib.mkdir_with_parents(cache, 0o700);
                 const path = GLib.build_filenamev([state, `${name}.pdf`]);
                 GLib.file_set_contents(path, name);
                 const file = Gio.File.new_for_path(path);
@@ -293,7 +295,7 @@ async function runChild() {
                     `${GLib.compute_checksum_for_string(GLib.ChecksumType.MD5, file.get_uri(), -1)}.png`]),
                 'png', ['tEXt::Thumb::URI', 'tEXt::Thumb::MTime'], [file.get_uri(), `${mtime}`]);
                 const known = file.query_info('thumbnail::*', Gio.FileQueryInfoFlags.NONE, null);
-                assert(known.get_attribute_boolean('thumbnail::is-valid-large'), `${name}: a valid thumbnail`);
+                assert(known.get_attribute_boolean(`thumbnail::is-valid-${folder.replace('-', '')}`), `${name}: a valid thumbnail`);
                 return { kind: 'file', path };
             });
             const dir = GLib.build_filenamev([state, 'dock-files']);
@@ -308,12 +310,46 @@ async function runChild() {
                 }
                 return null;
             };
-            const icons = () => [row.get_first_child(), row.get_last_child()].map((b) => image(b).get_gicon());
-            for (let i = 0; i < 40 && !(icons()[0] instanceof Gdk.Texture); i++) await wait(50);
-            await wait(200);
-            const [small, huge] = icons();
+            const icons = () => {
+                const all = [];
+                for (let b = row.get_first_child(); b; b = b.get_next_sibling()) all.push(image(b)?.get_gicon());
+                return all;
+            };
+            for (let i = 0; i < 60 && !icons().slice(0, 2).every((g) => g instanceof Gdk.Texture); i++) await wait(50);
+            await wait(200); // the third one must not come
+            const [small, only512, huge] = icons();
             assert(small instanceof Gdk.Texture && small.get_width() === 200, `the thumbnail: ${small}`);
+            assert(only512 instanceof Gdk.Texture && only512.get_width() === 512, `the 512 px one: ${only512}`);
             assert(huge instanceof Gio.ThemedIcon, `too large, so the icon of its type: ${huge}`);
+
+            // Unpinned and pinned again while the question about the file runs: the
+            // new pin asks again, and the old answer paints nothing.
+            const ask = Gio._LocalFilePrototype.query_info_async;
+            const answers = [];
+            Gio._LocalFilePrototype.query_info_async = function (what, flags, priority, cancel, done) {
+                const held = this.get_path() === files[0].path;
+                ask.call(this, what, flags, priority, cancel,
+                    held ? (f, res) => answers.push(() => done(f, res)) : done);
+            };
+            const until = async (ready, what) => {
+                for (let i = 0; i < 60 && !ready(); i++) await wait(50);
+                assert(ready(), what);
+            };
+            const pinsFile = GLib.build_filenamev([dir, 'pins.json']);
+            GLib.file_set_contents(pinsFile, '[]');
+            await until(() => !row.get_first_child(), 'no pins left');
+            GLib.file_set_contents(pinsFile, JSON.stringify([files[0]]));
+            await until(() => answers.length === 1, 'the first question');
+            GLib.file_set_contents(pinsFile, '[]');
+            await until(() => !row.get_first_child(), 'unpinned');
+            GLib.file_set_contents(pinsFile, JSON.stringify([files[0]]));
+            await until(() => answers.length === 2, 'the new pin asks again');
+            answers[0]();
+            await wait(200);
+            assert(icons()[0] instanceof Gio.ThemedIcon, `the old answer painted ${icons()[0]}`);
+            answers[1]();
+            await until(() => icons()[0] instanceof Gdk.Texture, 'the new answer paints');
+            Gio._LocalFilePrototype.query_info_async = ask;
         }
 
         // The two on one bar: the same marks, also when the dock's own file has old

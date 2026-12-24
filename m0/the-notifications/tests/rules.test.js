@@ -85,8 +85,10 @@ check('remembered apps are bounded and prefer to keep apps with rules',
 
 const loop = new GLib.MainLoop(null, false);
 let retries = 0;
+// The file is there before its content is.
+const written = () => file.query_exists(null) && new SeenApps(file).list().length === seen.list().length;
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
-    if (!file.query_exists(null) && retries++ < 150) return GLib.SOURCE_CONTINUE;
+    if (!written() && retries++ < 500) return GLib.SOURCE_CONTINUE;
     loop.quit();
     return GLib.SOURCE_REMOVE;
 });

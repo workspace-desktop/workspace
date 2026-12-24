@@ -13,7 +13,7 @@ function textOf(parts, size) {
 
 // JSON.parse() needs about 280 bytes for every level and about 100 for every list, so
 // 4 MB of brackets would cost the host half a gigabyte. A tree and a state are far
-// below both limits, which keep one line under 15 MB.
+// below both limits, which keep what JSON.parse() takes for one line under 15 MB.
 const LEVELS = 64;
 const VALUES = 100000;
 
