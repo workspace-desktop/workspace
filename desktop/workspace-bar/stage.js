@@ -2,6 +2,7 @@
 // any place and size (Stage), and things in the bar that grow and shrink (Gap,
 // Room). `Motion` moves them on the frame clock and stops when all of them rest.
 
+import Cairo from 'cairo';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Graphene from 'gi://Graphene';
@@ -130,6 +131,52 @@ export const TrayStage = GObject.registerClass(
     { GTypeName: 'WorkspaceBarTrayStage', CssName: 'popover' }, class extends Stage {});
 export const TrayCard = GObject.registerClass(
     { GTypeName: 'WorkspaceBarTrayCard', CssName: 'contents' }, class extends Gtk.Box {});
+
+const FADE = { top: 26, bottom: 50 }; // px in which the scrolled content goes
+const SHADE = 16; // px of shadow at an edge with more behind it
+
+// Holds a scrolled window. Where it has more to show, the content fades out
+// instead of ending in a hard cut, and a small shadow lies on that edge.
+export const ScrollFade = GObject.registerClass({ GTypeName: 'WorkspaceBarScrollFade' }, class extends Gtk.Widget {
+    _init(scroll) {
+        super._init({ layout_manager: new Gtk.BinLayout(), vexpand: true });
+        this._scroll = scroll;
+        scroll.set_parent(this);
+        this._at = scroll.get_vadjustment();
+        for (const change of ['changed', 'value-changed']) this._at.connect(change, () => this.queue_draw());
+    }
+
+    /** GTK wants a widget to be empty before it goes. */
+    clear() {
+        this._scroll?.unparent();
+        this._scroll = null;
+    }
+
+    vfunc_snapshot(snapshot) {
+        if (!this._scroll) return;
+        const [w, h] = [this.get_width(), this.get_height()];
+        const { value, upper, page_size: page } = this._at;
+        // How much of each effect: all of it once a third of a row is hidden.
+        const [above, below] = [value, upper - page - value].map((v) => Math.min(1, Math.max(0, v / 30)));
+        if (above <= 0 && below <= 0) return this.snapshot_child(this._scroll, snapshot);
+        const area = new Graphene.Rect();
+        area.init(0, 0, w, h);
+        const paint = (stops) => {
+            const cr = snapshot.append_cairo(area);
+            const fill = new Cairo.LinearGradient(0, 0, 0, h);
+            for (const [at, alpha] of stops) fill.addColorStopRGBA(at / h, 0, 0, 0, alpha);
+            cr.setSource(fill);
+            cr.paint();
+            cr.$dispose();
+        };
+        snapshot.push_mask(Gsk.MaskMode.ALPHA);
+        paint([[0, 1 - above], [FADE.top, 1], [h - FADE.bottom, 1], [h - 7, 1 - below]]);
+        snapshot.pop();
+        this.snapshot_child(this._scroll, snapshot);
+        snapshot.pop();
+        paint([[0, 0.11 * above], [SHADE, 0], [h - SHADE, 0], [h, 0.13 * below]]);
+    }
+});
 
 // Something in a slot whose length along the bar is set from outside. Its one
 // child sits in the middle at its own size and may be larger than the length.

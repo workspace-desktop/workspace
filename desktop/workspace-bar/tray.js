@@ -18,19 +18,19 @@ import Graphene from 'gi://Graphene';
 
 import { FLY, FLY_APART, Spring, easeOut, flight } from './motion.js';
 import { SPACER, partPicture } from './parts.js';
-import { Motion, Stage, TrayCard, TrayStage } from './stage.js';
+import { Motion, ScrollFade, Stage, TrayCard, TrayStage } from './stage.js';
 
 const COLUMNS = 4;
 const TILE = [112, 92];
 const TILE_GAP = 10;
 const PAD = 16;
 const HEAD = 62; // from the sheet's top to the first row
-const ROWS = 2.62; // the third row is cut, which shows that there is more
+const ROWS = 3; // that show as a whole
+const PEEK = 50; // of the next one, which fades out
 const AWAY = 16; // between the bar and the sheet
 const SHADOW = 40;
 const SPARE = 160; // the window's room for a bar that gets thicker
 const WIDTH = 2 * PAD + COLUMNS * TILE[0] + (COLUMNS - 1) * TILE_GAP;
-const HEIGHT = Math.round(HEAD + ROWS * TILE[1] + 2 * TILE_GAP + 8);
 const LARGEST = 1.6; // how far the sheet grows with the text size
 const LOAD_LIMIT = 4; // seconds a picture waits on the bar for its part
 
@@ -67,10 +67,12 @@ export class Tray {
     #stage;
     #card;
     #grid;
+    #scroll;
     #tiles = new Map();
     #flights = new Set();
     #size; // of the window
     #large; // the text size, 1 is normal
+    #high; // the sheet's height at that size
     #sheet; // [width, height] on the screen
     #from; // the window's top left on the screen
     #x = new Spring(0, { hz: 1.9, damping: 0.8 });
@@ -90,9 +92,10 @@ export class Tray {
         const { LayerShell, edge, screen, at, still } = options;
         // The sheet has fixed sizes and grows as a whole for larger text.
         this.#large = Math.min(LARGEST, Math.max(1, (Gtk.Settings.get_default()?.gtk_xft_dpi ?? 0) / 1024 / 96));
-        this.#sheet = [WIDTH * this.#large, HEIGHT * this.#large];
-        const across = this.#sheet[this.horizontal ? 1 : 0];
         this.#far.jump(this.#reach());
+        this.#high = this.#fit(screen.height - (this.horizontal ? this.#far.value + AWAY : 8) - 8);
+        this.#sheet = [WIDTH * this.#large, this.#high * this.#large];
+        const across = this.#sheet[this.horizontal ? 1 : 0];
         const depth = this.#far.value + SPARE + AWAY + across + SHADOW;
         this.#size = this.horizontal ? [screen.width, Math.min(screen.height, depth)]
             : [Math.min(screen.width, depth), screen.height];
@@ -147,9 +150,23 @@ export class Tray {
 
     // --- the sheet ------------------------------------------------------------
 
+    /**
+     * The height for whole rows, and a bit of the next one if there are more.
+     * Where the "Edit layout" panel is at the other end of the screen, a sheet
+     * with fewer rows, but at least two, keeps clear of it.
+     */
+    #fit(room) {
+        const all = Math.ceil(this.#o.parts.length / COLUMNS);
+        const line = TILE[1] + TILE_GAP;
+        const rows = (space) => Math.floor((space / this.#large - HEAD - PEEK) / line);
+        const free = this.horizontal ? Math.max(2, rows(room - 96 - 125 * this.#large)) : ROWS;
+        const n = Math.max(1, Math.min(ROWS, free, rows(room)));
+        return n < all ? HEAD + n * line + PEEK : HEAD + all * line - TILE_GAP + PAD;
+    }
+
     #build() {
-        const card = this.#card = new TrayCard({ orientation: Gtk.Orientation.VERTICAL });
-        card.set_size_request(WIDTH, HEIGHT);
+        const card = this.#card = new TrayCard({ orientation: Gtk.Orientation.VERTICAL, overflow: Gtk.Overflow.HIDDEN });
+        card.set_size_request(WIDTH, this.#high);
         const title = new Gtk.Label({ label: 'Add to bar', xalign: 0, hexpand: true });
         title.add_css_class('tray-title');
         const done = new Gtk.Button({ label: 'Done', valign: Gtk.Align.CENTER });
@@ -163,10 +180,11 @@ export class Tray {
 
         const rows = Math.ceil(this.#o.parts.length / COLUMNS);
         this.#grid = new Stage(WIDTH, rows * (TILE[1] + TILE_GAP) - TILE_GAP + PAD);
-        const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER, vexpand: true, child: this.#grid });
-        card.append(scroll);
+        const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER, child: this.#grid });
+        this.#scroll = new ScrollFade(scroll);
+        card.append(this.#scroll);
         this.#o.parts.forEach((part, i) => this.#addTile(part, i));
-        this.#stage.put(card, { x: 0, y: 0, width: WIDTH, height: HEIGHT });
+        this.#stage.put(card, { x: 0, y: 0, width: WIDTH, height: this.#high });
     }
 
     #addTile(part, i) {
@@ -427,6 +445,7 @@ export class Tray {
         this.motion.stop();
         for (const end of [...this.#flights]) end();
         this.#grid.clear();
+        this.#scroll.clear();
         this.#stage.clear();
         this.#win.destroy();
         this.#o.onGone?.();
