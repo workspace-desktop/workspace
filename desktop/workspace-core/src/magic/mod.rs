@@ -1541,6 +1541,7 @@ mod tests {
         let mut state = WorkspaceCore::new(&mut events, display);
         // Core turns animations off on a computer with only virtual graphics.
         state.reduced_animations = false;
+        state.shared.set_reduced_animations(false);
         state.intro.lift(Instant::now());
         let output = plug(
             &mut state,

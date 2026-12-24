@@ -1762,7 +1762,7 @@ Settings shows the key as "Apply appearance to apps" on the Appearance page.
 
 The key is written at login and when the accent or the switch changes, and only
 when its stored value differs. Login writes nothing while `shell.accent` is not
-set, so GNOME keeps its accent until you pick one here. The key is never read back
+set or not a color, so GNOME keeps its accent until you pick one here. The key is never read back
 into `config.json`, and a `config.json` save that leaves the accent alone does not
 rewrite it, so a GNOME accent set by hand stays until the shell's accent changes.
 With the switch off, workspace-portal writes nothing and serves GNOME's own accent.

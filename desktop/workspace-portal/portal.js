@@ -168,8 +168,8 @@ const SettingsIface = `
 // Dark or light lives in GNOME settings, where the Settings app and the quick
 // settings toggle write it. The accent lives in config.json (`shell.accent`), and
 // while `shell.applyAppearanceToApps` is on (the default) it is served as the
-// exact color and mirrored into GNOME's accent-color key. Each change goes out as
-// SettingChanged, only for the keys whose value really changed.
+// exact color, and a picked one goes into GNOME's accent-color key. Each change
+// goes out as SettingChanged, only for the keys whose value really changed.
 const APPEARANCE = 'org.freedesktop.appearance';
 const IFACE_SCHEMA = 'org.gnome.desktop.interface';
 
@@ -234,10 +234,11 @@ function readShellLook() {
     appStyles = appStyleSwitches(cfg);
 }
 
-// Mirror the shell's settings into GNOME's keys. Runs once at start and then
-// only when the shell's accent or the switch changes (syncNeeded), never on a
-// GNOME settings change. So it cannot loop, an unrelated config.json save does
-// not undo a hand-set GNOME accent, and only a key whose value differs is written.
+// Mirror the shell's settings into GNOME's keys. Runs at start if the user has
+// picked an accent, and then when the accent or the switch changes (syncNeeded),
+// never on a GNOME settings change. So it cannot loop, an unrelated config.json
+// save does not undo a hand-set GNOME accent, and only a key whose value differs
+// is written.
 let lastSyncedLook = null;
 function syncGnomeSettings() {
     if (!syncNeeded(lastSyncedLook, shellLook)) return;

@@ -86,7 +86,7 @@ barriers stay inside Xwayland and do not stop the Wayland pointer.
 ## Appearance in other apps
 
 workspace-portal is the session's settings portal backend. It serves the shell's
-accent and GNOME's appearance keys to apps, and writes the accent's nearest
+accent and GNOME's appearance keys to apps, and writes a picked accent's nearest
 GNOME name into `org.gnome.desktop.interface accent-color` (CONFIG.md, "The
 accent in other apps"). What each kind of app gets, checked 2026-12-12 in a
 nested session against GNOME Calculator 51 (libadwaita 1.10) and a PyQt6

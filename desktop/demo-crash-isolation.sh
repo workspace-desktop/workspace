@@ -85,5 +85,5 @@ echo "    snapshot after:  $after"
 case "$after" in *'"active_workspace" u 2'*) echo "    [PASS] state persisted (active_workspace=2)";;
                  *) echo "    [FAIL] state not persisted"; ok=0;; esac
 
-[ "$ok" = 1 ] && echo "==> criterion 7: PASS" || echo "==> criterion 7: FAIL"
+[ "$ok" = 1 ] && echo "==> crash isolation: PASS" || echo "==> crash isolation: FAIL"
 exit $(( ok == 1 ? 0 : 1 ))

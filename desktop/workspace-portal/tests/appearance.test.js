@@ -107,8 +107,8 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42, '#3584e4;
     }
 }
 
-// When GNOME settings hear from the shell: at start, and when the accent's GNOME
-// name or the switch changes. Not for an unrelated config save, so a GNOME
+// When GNOME settings hear from the shell: at start once an accent is picked, and
+// when the accent's GNOME name or the switch changes. Not for an unrelated config save, so a GNOME
 // accent set by hand stays until the shell's own accent changes.
 {
     const look = (accent, applyAppearanceToApps) => shellAppearance({ shell: { accent, applyAppearanceToApps } });
@@ -119,6 +119,8 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42, '#3584e4;
     assert.equal(syncNeeded(null, shellAppearance(null)), false);
     assert.equal(syncNeeded(null, look('no color')), false);
     assert.equal(syncNeeded(look('#ed5b00'), look(undefined)), true);
+    // Picked, but the switch is off: gnomeWrites writes nothing until it goes on.
+    assert.equal(syncNeeded(null, look('#ed5b00', false)), true);
     assert.equal(syncNeeded(look('#ed5b00'), look('#ed5b00')), false);
     assert.equal(syncNeeded(look('#ed5b00'), look('#e66100')), false); // still orange
     assert.equal(syncNeeded(look('#ed5b00'), look('#9141ac')), true);
