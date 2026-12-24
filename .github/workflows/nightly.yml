@@ -41,7 +41,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -93,7 +93,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 90
     steps:
       - name: System libraries the compositor links
@@ -180,7 +180,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 10
     permissions:
       contents: write

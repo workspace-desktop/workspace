@@ -31,7 +31,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 5
     steps:
       - name: Check integration and promotion branches

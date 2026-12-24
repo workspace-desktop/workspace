@@ -9,6 +9,8 @@
 # watcher's tests treat folders of root as trusted, so repository code runs as uid
 # 65532. That also keeps it away from the runner's command files (GITHUB_ENV,
 # GITHUB_PATH).
+# --init clears away dead processes. Without it, code that waits for a group of
+# processes to end waits for its time limit.
 name: CI
 
 on:
@@ -59,7 +61,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 5
     steps:
       - name: Python YAML parser for workflow command fixtures
@@ -90,7 +92,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     env:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 90
@@ -164,7 +166,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     env:
       CARGO_TARGET_DIR: /ci-target
     timeout-minutes: 30
@@ -213,7 +215,7 @@ jobs:
     container:
       # The oldest versions of GTK, GLib and GJS that a supported system has.
       image: debian:trixie
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 15
     steps:
       - name: GJS and the GObject introspection data the tests import
@@ -428,7 +430,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 10
     steps:
       - name: Fixture dependencies
@@ -488,7 +490,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
-      options: --security-opt=no-new-privileges
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 15
     strategy:
       fail-fast: false
