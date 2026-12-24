@@ -362,7 +362,8 @@ those checks separately.
   mount name and compares open files by device and inode. It skips nested
   mounts and folders mounted elsewhere inside a marked item. Recovery
   records the area identity, parent identity and original drive-relative
-  name. A changed drive, replaced area or disabled switch stops recovery.
+  name. A changed drive or a replaced area stops recovery. A disabled switch
+  does not, because restoring a name deletes nothing.
 
 ## Voice and doodle
 
@@ -1030,9 +1031,11 @@ Closing that window keeps the change.
 `~/.config/theshell/workspaces.json` (override: `$THESHELL_WORKSPACES`) stores the
 counting policy: `{"policy":"dynamic"}` (GNOME-style: grows as used, one always
 empty at the end, empties collapse when left; the default) or
-`{"policy":"fixed","count":4}`. Under both, a fullscreen window, and a maximised one
-with `layout.maximize`, gets a workspace of its own, macOS-style, and goes back when it
-leaves. These come on top of the fixed number.
+`{"policy":"fixed","count":4}`. Under both, a fullscreen window gets a workspace of its
+own, macOS-style, and goes back when it leaves, unless `layout.fullscreenToNewWorkspace`
+is `false`. `layout.maximize` decides when a maximised window gets one. Both stay in
+place on a screen without workspaces, such as the other screens with
+`workspacesOnlyOnPrimary`. These workspaces come on top of the fixed number.
 
 ## Display configuration (`displays.json`)
 

@@ -76,16 +76,17 @@ five minutes. Change them under Privacy and Power in Settings.
 
 The locker uses the first installed service in this order, `the-lock`, `vlock`,
 `system-local-login`, then `login`. It looks in `/etc/pam.d`, `/usr/lib/pam.d` and
-`/usr/etc/pam.d`. It checks both
-authentication and account status for the real user ID. It supports a single
-hidden password prompt. Policies that require multiple prompts or a password
-change can prevent unlocking. Missing or failing PAM services leave the
-session locked. Test your distribution's policy in a nested window first.
+`/usr/etc/pam.d`. It checks both authentication and account status for the real
+user ID. It supports a single hidden password prompt. Policies that require
+multiple prompts or a password change can prevent unlocking. Missing or failing
+PAM services leave the session locked. Test your distribution's policy in a nested window first.
 
-If the locker fails to start or cannot check your password, press Ctrl+Alt+F3
-and sign in on the text console. Run `loginctl` to find the graphical session
-ID. Run `loginctl unlock-session ID` with that ID, then switch back to the
-graphical session. Without the ID, loginctl targets the text console.
+If the locker fails to start or cannot check your password in a real login
+session, press Ctrl+Alt+F3 and sign in on the text console. Run `loginctl` to
+find the graphical session ID. Run `loginctl unlock-session ID` with that ID,
+then switch back to the graphical session. Without the ID, loginctl targets the
+text console. In a nested window, close the window instead. That ends the nested
+session, and unsaved work in it is lost.
 
 Workspace accepts logind's Unlock signal for its own hardware session so you
 can recover without losing open work. Native processes running as your user
