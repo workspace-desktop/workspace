@@ -70,15 +70,22 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         return kids;
     };
 
+    // The part that `room` waits for, while that has not loaded yet.
+    const waiting = (room) => [...rooms].find(([uuid, r]) => r.room === room && !host.extensionWidget(uuid))?.[0];
+
+    const orderOf = (uuid) => getItems().find((it) => it?.uuid === uuid)?.order;
+
     function seatRoom(uuid, r) {
-        const order = getItems().find((it) => it?.uuid === uuid)?.order;
+        const order = orderOf(uuid);
         if (!Number.isInteger(order)) return;
         const box = slots[r.slot];
         const widget = host.extensionWidget(uuid);
         let after = null;
         for (const kid of kidsOf(box)) {
-            if (kid instanceof Gap || kid instanceof Room || kid === widget) continue;
-            if ((kid._barOrder ?? 0) < order) after = kid;
+            if (kid instanceof Gap || kid === r.room || kid === widget) continue;
+            const other = kid instanceof Room ? waiting(kid) : null;
+            if (kid instanceof Room && !other) continue;
+            if (((other ? orderOf(other) : kid._barOrder) ?? 0) < order) after = kid;
         }
         if (r.room.get_parent() !== box) return;
         // Behind the gap that belongs to the part before it.
@@ -285,9 +292,6 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const hit = picked ? host.identify(picked) : null;
         return hit && { ...hit, widget: hit.kind === 'extension' ? host.extensionWidget(hit.uuid) : picked };
     }
-
-    // The part that `room` waits for, while that has not loaded yet.
-    const waiting = (room) => [...rooms].find(([uuid, r]) => r.room === room && !host.extensionWidget(uuid))?.[0];
 
     // The host's sequence of a slot, with the parts that still load.
     function sequence(slot) {
