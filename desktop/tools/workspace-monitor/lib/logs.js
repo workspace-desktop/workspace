@@ -15,24 +15,9 @@ const TAIL_BYTES = 512 * 1024; // how much of an existing file to show at first
 const MAX_PENDING = 64 * 1024; // an unterminated fragment longer than this becomes a line
 const MAX_LINE = 4096; // one shown line never holds more than this — the bound is BYTES, not just lines
 
-/**
- * The systemd session appends to $XDG_STATE_HOME/workspace/session.log; a
- * checkout-based session to …/workspace/session.log. Tail whichever of the TWO
- * was written to last — never an unrelated app's session.log — and the
- * systemd one when neither exists yet.
- */
+/** Every kind of session appends to this one file. */
 export function logPath() {
-    const state = GLib.get_user_state_dir();
-    const candidates = ['workspace', 'workspace'].map((d) => GLib.build_filenamev([state, d, 'session.log']));
-    let best = candidates[0];
-    let bestMtime = -1;
-    for (const p of candidates) {
-        try {
-            const t = Gio.File.new_for_path(p).query_info('time::modified', 0, null).get_modification_date_time()?.to_unix() ?? 0;
-            if (t > bestMtime) { bestMtime = t; best = p; }
-        } catch (e) { /* absent */ }
-    }
-    return best;
+    return GLib.build_filenamev([GLib.get_user_state_dir(), 'workspace', 'session.log']);
 }
 
 /** Classify one line for colouring and level filters. */

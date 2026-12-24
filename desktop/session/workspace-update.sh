@@ -190,19 +190,19 @@ restarted=()
 skipped=()   # changed but not restarted, each with its reason
 if [ "${#changed[@]}" -gt 0 ]; then
     if [ "$RESTART" = 0 ]; then
-        for c in "${changed[@]}"; do skipped+=("${c#the-} (--no-restart)"); done
+        for c in "${changed[@]}"; do skipped+=("${c#workspace-} (--no-restart)"); done
     elif [ "$session_up" = 0 ]; then
-        for c in "${changed[@]}"; do skipped+=("${c#the-} (no Workspace session running; starts with the next one)"); done
+        for c in "${changed[@]}"; do skipped+=("${c#workspace-} (no Workspace session running; starts with the next one)"); done
     else
         say "Restarting changed components"
         for c in "${changed[@]}"; do
-            unit="workspace-${c#the-}.service"
+            unit="workspace-${c#workspace-}.service"
             if ! systemctl --user is-active --quiet "$unit" 2>/dev/null; then
-                skipped+=("${c#the-} (unit not active)")
+                skipped+=("${c#workspace-} (unit not active)")
             elif systemctl --user restart "$unit"; then
-                restarted+=("${c#the-}")
+                restarted+=("${c#workspace-}")
             else
-                skipped+=("${c#the-} (restart FAILED: journalctl --user -u $unit)")
+                skipped+=("${c#workspace-} (restart FAILED: journalctl --user -u $unit)")
             fi
         done
     fi

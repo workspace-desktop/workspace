@@ -56,7 +56,7 @@ if name in ('cmp', 'stat'):
     sys.exit(real(name, [mapped(a) for a in args]))
 if name == 'systemctl':
     with (root / 'calls').open('a') as f: f.write('systemctl ' + ' '.join(args) + '\n')
-    sys.exit(1 if 'is-active' in args else 0)
+    sys.exit(1 if 'is-active' in args and os.environ.get('SESSION_RUNS') != '1' else 0)
 if name == 'cargo':
     if os.environ.get('CHECK_BUILD_LOCK') == '1':
         import fcntl
@@ -224,6 +224,17 @@ class InstallUpdateTests(unittest.TestCase):
         self.assertIn('freshly built workspace-resolver', installed.read_text())
         self.assertNotIn('sudo systemctl daemon-reload', self.calls())
         self.assertNotIn('systemctl restart', self.calls())
+
+    def test_updater_restarts_the_part_that_changed(self):
+        self.run_script('install-systemd-session.sh')
+        (self.tree / 'desktop/workspace-bar').mkdir(exist_ok=True)
+        (self.tree / 'desktop/workspace-bar/bar.js').write_text('// changed')
+        self.clear_calls()
+        self.env['SESSION_RUNS'] = '1'
+        result = self.run_script('workspace-update.sh', str(self.tree))
+        self.assertIn('systemctl --user restart workspace-bar.service', self.calls())
+        self.assertNotIn('restart workspace-notifications.service', self.calls())
+        self.assertIn('restarted: bar', result.stdout)
 
     def test_deferred_root_step_includes_resolver_and_reload(self):
         self.env['DENY_SUDO'] = '1'

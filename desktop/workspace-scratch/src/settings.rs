@@ -174,9 +174,7 @@ pub fn protected_folders() -> Vec<PathBuf> {
         ("XDG_DATA_HOME", ".local/share"),
     ] {
         for base in [xdg(name, fallback), user.join(fallback)] {
-            for app in ["workspace", "workspace"] {
-                paths.push(base.join(app));
-            }
+            paths.push(base.join("workspace"));
         }
     }
     paths
