@@ -40,9 +40,10 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 
 use serde::Deserialize;
-use smithay::reexports::input::{self, AccelProfile, DeviceCapability, ScrollMethod};
+use smithay::reexports::input::{self, AccelProfile, AsRaw, DeviceCapability, ScrollMethod};
 
 /// Tuning for all mice, for all touchpads, or for one model. A field absent from
 /// the file is `None`: a model then takes the setting of its class, and a class
@@ -482,7 +483,7 @@ pub fn apply_to_device(device: &mut input::Device, cfg: &InputCfg) {
         // doesn't offer: a pad with no edge zone keeps two-finger scrolling
         // instead of losing scroll entirely.
         None => tracing::debug!(
-            device = device.name(),
+            device = shown_name(raw_name(device)),
             "input: touchpad does not support the requested scroll method; left as-is"
         ),
     }
@@ -628,16 +629,26 @@ pub fn state_of_devices(devices: &[input::Device], cfg: &InputCfg) -> InputState
         .filter(|d| d.has_capability(DeviceCapability::Pointer))
         .map(|d| Seen {
             pointer: Pointer::of(d),
-            name: shown_name(d.name()),
+            name: shown_name(raw_name(d)),
             clicks: d.pointer_has_button(LEFT) == Ok(true),
             state: state_of(d),
         });
     summary(seen, cfg)
 }
 
+/// The name as the kernel gives it. `Device::name` panics when it is not UTF-8, and
+/// the kernel cuts long names in the middle of a character.
+fn raw_name(device: &input::Device) -> &CStr {
+    // SAFETY: libinput never returns null here, and the string lives as long as the
+    // device.
+    unsafe { CStr::from_ptr(input::ffi::libinput_device_get_name(device.as_raw_mut())) }
+}
+
 /// A device's name as a person would write it. Many repeat the maker or start with
 /// spaces, such as "Nacon Nacon GM-420".
-fn shown_name(name: &str) -> String {
+fn shown_name(name: &CStr) -> String {
+    let name = name.to_string_lossy();
+    let name = name.replace(char::REPLACEMENT_CHARACTER, "");
     let mut words: Vec<&str> = name.split_whitespace().collect();
     words.dedup();
     let name = words.join(" ");
@@ -996,10 +1007,13 @@ mod tests {
 
     #[test]
     fn names_are_tidied() {
-        assert_eq!(shown_name("Nacon Nacon GM-420"), "Nacon GM-420");
-        assert_eq!(shown_name("  Sabre v2  Pro\n"), "Sabre v2 Pro");
-        assert_eq!(shown_name("a\u{1b}[1mb"), "a[1mb");
-        assert_eq!(shown_name(&"ü".repeat(200)).chars().count(), 60);
+        assert_eq!(shown_name(c"Nacon Nacon GM-420"), "Nacon GM-420");
+        assert_eq!(shown_name(c"  Sabre v2  Pro\n"), "Sabre v2 Pro");
+        assert_eq!(shown_name(c"a\x1b[1mb"), "a[1mb");
+        let long = std::ffi::CString::new("ü".repeat(200)).unwrap();
+        assert_eq!(shown_name(&long).chars().count(), 60);
+        // The kernel cut the last character in half.
+        assert_eq!(shown_name(c"Mouse \xe9\xbc"), "Mouse");
     }
 
     #[test]
