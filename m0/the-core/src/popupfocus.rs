@@ -756,6 +756,32 @@ mod tests {
         }
 
         #[test]
+        fn a_window_with_an_open_menu_is_still_the_focused_window() {
+            let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new().unwrap();
+            let display: Display<TheCore> = Display::new().unwrap();
+            let display_handle = display.handle();
+            let state = TheCore::new(&mut event_loop, display);
+            let mut data = CalloopData {
+                state,
+                display_handle,
+            };
+            let mut app = ClientConn::connect(&mut data);
+            pump(&mut event_loop, &mut data, &mut [&mut app]);
+            let (surf, xdg, _top) = create_toplevel(&app);
+            pump(&mut event_loop, &mut data, &mut [&mut app]);
+            let server = app.server_surface(&data, &surf);
+            let keyboard = data.state.seat.get_keyboard().unwrap();
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(&mut data.state, Some(server.clone()), serial);
+            let id = data.state.focused_window_id();
+            assert!(id.is_some());
+
+            let _menu = open_grabbed_popup(&mut event_loop, &mut data, &mut app, &xdg, &mut []);
+            assert!(keyboard.current_focus().is_some_and(|f| f != server));
+            assert_eq!(data.state.focused_window_id(), id);
+        }
+
+        #[test]
         fn click_dismiss_and_self_close_send_only_necessary_keyboard_enter_leave_events() {
             let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new().unwrap();
             let display: Display<TheCore> = Display::new().unwrap();
