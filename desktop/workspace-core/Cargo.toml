@@ -14,7 +14,7 @@ default-run = "workspace-core"
 
 [dependencies]
 voice-protocol = { path = "../voice-protocol" }
-smithay-client-toolkit = "0.20"
+smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
 futures-lite = "2"
 zeroize = "1"
