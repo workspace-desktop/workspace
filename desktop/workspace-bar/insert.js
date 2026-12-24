@@ -286,6 +286,21 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         return hit && { ...hit, widget: hit.kind === 'extension' ? host.extensionWidget(hit.uuid) : picked };
     }
 
+    // The part that `room` waits for, while that has not loaded yet.
+    const waiting = (room) => [...rooms].find(([uuid, r]) => r.room === room && !host.extensionWidget(uuid))?.[0];
+
+    // The host's sequence of a slot, with the parts that still load.
+    function sequence(slot) {
+        const out = host.slotSequence(slot);
+        let at = 0;
+        for (const kid of kidsOf(slots[slot])) {
+            const uuid = waiting(kid);
+            if (uuid) out.splice(at, 0, { kind: 'extension', uuid });
+            if (uuid || host.identify(kid)) at++;
+        }
+        return out;
+    }
+
     /**
      * Where in its slot a gap is, counted in parts, but without the part
      * `except`. Read from the bar as it is now.
@@ -293,7 +308,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function positionOf(gap, except = null) {
         let at = 0;
         for (let c = gap.get_prev_sibling(); c; c = c.get_prev_sibling()) {
-            const hit = host.identify(c);
+            const uuid = waiting(c);
+            const hit = uuid ? { uuid } : host.identify(c);
             if (hit && !(except && hit.uuid === except)) at++;
         }
         return at;
@@ -415,6 +431,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         }
         const item = spacer ? { type: 'spacer', grow: !packed, size: 32 } : { type: 'extension', uuid: id };
         const at = positionOf(gap);
+        const order = sequence(slot);
         const before = new Set(gaps);
         let r = null;
         if (!spacer) {
@@ -430,7 +447,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         let items = getItems();
         const settings = spacer ? null : firstSettings(id);
         if (settings && !items.find((it) => it?.uuid === id)?.settings) items = upsertExt(items, id, { settings });
-        if (!apply(insertAt(items, host.slotSequence(slot), slot, at, item))) {
+        if (!apply(insertAt(items, order, slot, at, item))) {
             if (r) dropRoom(r.room);
             rooms.delete(id);
             sync();
@@ -442,6 +459,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             if (r && r.shown) return onScreen(host.extensionWidget(id) ?? r.room);
             return onScreen(r ? r.room : follow);
         };
+        const from = tray;
         tray.fly(id, {
             target: goal,
             size: thickness(),
@@ -455,8 +473,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                         return GLib.SOURCE_REMOVE;
                     });
                 }
-                if (tray) {
-                    if (gaps.includes(follow)) active = follow;
+                if (tray === from) {
+                    if (active === gap && gaps.includes(follow)) active = follow;
                     measure();
                     tray.keepAway();
                 }
@@ -592,6 +610,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const { uuid } = part;
         const slot = gap._slot;
         const at = positionOf(gap);
+        const order = sequence(slot);
         const room = carry.giveSpace();
         room._carry = false;
         room._key = `ext:${uuid}`;
@@ -600,7 +619,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const theirs = part.from.bar;
         const settings = theirs.getItems().find((it) => it?.uuid === uuid)?.settings;
         const items = settings ? upsertExt(getItems(), uuid, { settings }) : getItems();
-        if (!apply(insertAt(items, host.slotSequence(slot), slot, at, { type: 'extension', uuid }))) {
+        if (!apply(insertAt(items, order, slot, at, { type: 'extension', uuid }))) {
             rooms.delete(uuid);
             dropRoom(room);
             sync();
@@ -627,7 +646,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
 
     const carry = attachCarry({
         overlay, fx, slots, packed, motion, host, getBarCfg, getItems, apply,
-        horizontal, thickness, showing, middleOf, partAt, positionOf, sync, measure, ring, receive,
+        horizontal, thickness, showing, middleOf, partAt, positionOf, sequence, sync, measure, ring, receive,
         gaps: () => gaps,
         arriving: (uuid) => rooms.has(uuid),
         /** The part is at the pointer: no plus sign behind it, and no stand-in. */
@@ -658,8 +677,9 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             stopWatching();
             carry.destroy();
             if (openTray === closeTray) openTray = null;
-            tray?.destroy();
+            const last = tray;
             tray = null;
+            last?.destroy();
             motion.stop();
             for (const [, r] of rooms) dropRoom(r.room);
             rooms.clear();

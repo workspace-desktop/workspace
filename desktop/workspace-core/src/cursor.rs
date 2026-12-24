@@ -461,14 +461,15 @@ impl WorkspaceCore {
             self.drag_icon = None;
             return;
         }
+        let surface = self.drag_icon.as_ref().map(|i| i.surface.clone());
         let timer = Timer::from_duration(DROPPED);
-        let held = self.loop_handle.insert_source(timer, |_, _, data| {
+        let held = self.loop_handle.insert_source(timer, move |_, _, data| {
             // A new drag has its own picture by now.
             if data
                 .state
                 .drag_icon
                 .as_ref()
-                .is_some_and(|i| i.dropped.is_some())
+                .is_some_and(|i| i.dropped.is_some() && Some(&i.surface) == surface.as_ref())
             {
                 data.state.drag_icon = None;
                 data.state.queue_redraw();

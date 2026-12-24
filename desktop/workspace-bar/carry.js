@@ -194,8 +194,11 @@ export function attachCarry(bar) {
         // Pulled off so fast that the bar never sees it.
         leave();
     });
-    source.connect('drag-cancel', () => {
-        if (held?.from === api && !held.done) letGo();
+    source.connect('drag-cancel', (_s, _drag, reason) => {
+        if (held?.from === api && !held.done) {
+            if (reason === Gdk.DragCancelReason.USER_CANCELLED) back();
+            else letGo();
+        }
         return true; // no picture that flies back
     });
     source.connect('drag-end', () => {
@@ -336,7 +339,7 @@ export function attachCarry(bar) {
         if (moved) {
             const slot = spot._slot;
             const at = bar.positionOf(spot, uuid);
-            if (!bar.apply(moveTo(bar.getItems(), host.slotSequence(slot), slot, at, uuid))) return back();
+            if (!bar.apply(moveTo(bar.getItems(), bar.sequence(slot), slot, at, uuid))) return back();
         }
         const room = spaces.get(spot);
         glide(part, { x: x - grab.x, y: y - grab.y }, () => {
@@ -388,7 +391,9 @@ export function attachCarry(bar) {
         back,
         destroy() {
             cancelLeave();
-            if (held?.from === api || held?.over === api) held = null;
+            if (held?.from === api || (held?.over === api && held.done)) held = null;
+            // This bar went while a part of another one was over it. Let go now, that stays.
+            else if (held?.over === api) Object.assign(held, { over: null, blocked: true });
             for (const gap of [...spaces.keys()]) take(gap);
             spot = null;
         },

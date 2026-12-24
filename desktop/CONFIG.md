@@ -720,13 +720,12 @@ there. Populate it from its editor.
 its manifest slot/order UNLESS an item overrides it, so an absent `items`, a partial `items`,
 or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
 today's bar exactly). An item just tweaks one extension: `slot`/`order` **move/reorder** it,
-`enabled:false` **removes** it. Right-click the bar background → the **Extensions** section to
-add / remove / move / reorder live (no restart), plus **+ Add extension** to bring a removed one
-back. You can also edit **directly on the bar** in edit mode (right-click the desktop,
-**Edit desktop layout**). Every gap shows a plus. A click on one opens a tray with all extensions
-and a spacer, and what you pick lands in that gap. Drag a part to move it, also to another bar,
-or pull it off the bar to remove it. Its settings stay in `items[]` for the next time. A
-right-click on a part opens its context menu (move / nudge / remove).
+`enabled:false` **removes** it. You change this live (no restart) in edit mode: right-click the
+desktop, **Edit desktop layout**. Every gap in a bar then shows a plus. A click on one opens a
+tray with all extensions and a spacer, and what you pick lands in that gap. Drag a part to move
+it, also to another bar, or pull it off the bar to remove it. Its settings stay in `items[]` for
+the next time. A right-click on a part opens its context menu (move / nudge / remove), and one on
+the bar's background has **Edit bar…**, whose **Extensions** section lists the same parts.
 
 ### Spacers
 

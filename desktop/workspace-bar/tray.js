@@ -31,7 +31,7 @@ const AWAY = 16; // between the bar and the sheet
 const SHADOW = 40;
 const SPARE = 160; // the window's room for a bar that gets thicker
 const WIDTH = 2 * PAD + COLUMNS * TILE[0] + (COLUMNS - 1) * TILE_GAP;
-const LARGEST = 1.6; // how far the sheet grows with the text size
+const LARGEST = 1.5; // how far the sheet grows with the text size
 const LOAD_LIMIT = 4; // seconds a picture waits on the bar for its part
 
 export const TRAY_CSS =
@@ -90,9 +90,13 @@ export class Tray {
     constructor(options) {
         this.#o = options;
         const { LayerShell, edge, screen, at, still } = options;
-        // The sheet has fixed sizes and grows as a whole for larger text.
-        this.#large = Math.min(LARGEST, Math.max(1, (Gtk.Settings.get_default()?.gtk_xft_dpi ?? 0) / 1024 / 96));
         this.#far.jump(this.#reach());
+        // The sheet has fixed sizes and grows as a whole for larger text, as far
+        // as the screen is wide. In quarters, because GTK cuts off the tops of
+        // letters at sizes in between.
+        const wide = screen.width - 8 - (this.horizontal ? 8 : this.#far.value + AWAY);
+        const text = (Gtk.Settings.get_default()?.gtk_xft_dpi ?? 0) / 1024 / 96;
+        this.#large = Math.min(LARGEST, Math.floor(wide / WIDTH * 4) / 4, Math.max(1, Math.round(text * 4) / 4));
         this.#high = this.#fit(screen.height - (this.horizontal ? this.#far.value + AWAY : 8) - 8);
         this.#sheet = [WIDTH * this.#large, this.#high * this.#large];
         const across = this.#sheet[this.horizontal ? 1 : 0];
@@ -373,7 +377,18 @@ export class Tray {
         let arrived = false;
         let fade = 0;
         const all = [chip, ...pieces.map((p) => p.picture)].filter(Boolean);
+        const arrive = () => {
+            if (arrived) return;
+            arrived = true;
+            landed();
+            if (t.away) {
+                t.away = false;
+                t.used = true;
+                this.#tick(t);
+            }
+        };
         const end = () => {
+            arrive(); // also when the tray goes before the picture is there
             all.forEach((w) => this.#stage.take(w));
             this.#flights.delete(end);
         };
@@ -403,15 +418,7 @@ export class Tray {
                 });
             }
             if (time < length) return true;
-            if (!arrived) {
-                arrived = true;
-                landed();
-                if (t.away) {
-                    t.away = false;
-                    t.used = true;
-                    this.#tick(t);
-                }
-            }
+            arrive();
             if (!ready() && time < length + LOAD_LIMIT) return true;
             fade += dt / 0.12;
             for (const p of pieces) p.picture.set_opacity(Math.max(0, 1 - easeOut(fade)));
@@ -442,8 +449,8 @@ export class Tray {
     destroy() {
         if (this.#gone) return;
         this.#gone = this.#closing = true;
-        this.motion.stop();
         for (const end of [...this.#flights]) end();
+        this.motion.stop();
         this.#grid.clear();
         this.#scroll.clear();
         this.#stage.clear();

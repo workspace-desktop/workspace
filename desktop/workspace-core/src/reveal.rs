@@ -622,7 +622,7 @@ impl WorkspaceCore {
         let guarded = self.modal.as_ref().is_some_and(|s| s.alive())
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
             || self.overview.drag.as_ref().is_some_and(|d| d.started);
-        let overview = self.overview_showing();
+        let shown = self.overview_showing() || self.reveal.editing;
         // A fullscreen window keeps its screen's bars out of sight, so their
         // edges hold nothing. Only a motion that leaves a bar's screen asks.
         let fullscreen = self
@@ -640,7 +640,7 @@ impl WorkspaceCore {
             let Some(span) = reach(b.screen, b.rect, b.edge) else {
                 continue;
             };
-            let armed = !guarded && !overview && !fullscreen && b.should_hide && !b.has_popup;
+            let armed = !guarded && !shown && !fullscreen && b.should_hide && !b.has_popup;
             if pos != to {
                 // Another bar holds the pointer already.
                 b.barrier.reset();
