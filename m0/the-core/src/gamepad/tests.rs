@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
@@ -264,6 +264,20 @@ struct World {
 }
 
 impl World {
+    /// Wait until Core could read that a node was opened or closed. A program
+    /// that another test starts can hold a copy of a closed file for a moment.
+    fn wait_unread(&mut self) {
+        let opens = self.core().gamepads.opens.as_ref().unwrap();
+        let queue = opens.try_clone().unwrap();
+        let mut poll = libc::pollfd {
+            fd: queue.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid pollfd, and `queue` is open.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    }
+
     /// A desktop with one window of `app_id` in front and the controller ready.
     fn new(name: &str, app_id: &str) -> (Self, XdgToplevel) {
         let mut events = EventLoop::try_new().unwrap();
@@ -800,6 +814,7 @@ fn an_app_that_opens_the_controller_gets_it_at_once() {
     w.pump();
     assert_eq!(status(w.core()), Status::Checking);
     drop(look);
+    w.wait_unread();
     let pad = &w.core().gamepads.pads[0];
     let nobody = Msg::Holders(vec![(pad.id.clone(), pad.change, Vec::new())]);
     w.core().gamepad_message(nobody);

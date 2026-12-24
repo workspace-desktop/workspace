@@ -2810,7 +2810,7 @@ mod tests {
 
     #[test]
     fn a_window_alone_stays_where_it_was_dropped() {
-        // His primary less the edge margin, and a window almost as wide moved
+        // The primary screen less the edge margin, and a window almost as wide moved
         // right, clear of a dock that hides for it: it stays there, a part of
         // it past the screen's right edge, instead of going back over the dock.
         let room = rect(1088, 1130, 2032, 1094);

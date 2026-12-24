@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn reach_is_a_quarter_of_a_big_screen_and_stays_on_it() {
-        // His primary: 2048 by 1152 logical at 1080,1080, a 400 px dock in the
+        // The primary screen: 2048 by 1152 logical at 1080,1080, a 400 px dock in the
         // middle of its left edge. A quarter of 1152 is 288.
         let screen = rect(1080, 1080, 2048, 1152);
         let dock = rect(1086, 1456, 60, 400);
@@ -972,9 +972,9 @@ mod tests {
         assert!(!s.suppresses_frame());
     }
 
-    /// His three screens: the portrait one left of the primary touches the
+    /// Three screens: the portrait one left of the primary touches the
     /// primary's whole left edge, and the dock sits in the middle of that edge.
-    fn his_screens() -> [Rect; 3] {
+    fn three_screens() -> [Rect; 3] {
         [
             rect(0, 800, 1080, 1920),
             rect(1080, 0, 1920, 1080),
@@ -983,7 +983,7 @@ mod tests {
     }
 
     /// Relative motion events `(ms, dx, dy)` from `start` through the edge and
-    /// the slide of his dock, which a window hides. Between events the slide's
+    /// the slide of a dock that a window hides. Between events the slide's
     /// timer fires as the event loop would. Returns where the pointer ended and
     /// the millisecond the dock began to show.
     fn push(
@@ -992,7 +992,7 @@ mod tests {
         events: &[(u64, f64, f64)],
         until_ms: u64,
     ) -> (Point<f64, Logical>, Option<u64>) {
-        let screens = his_screens();
+        let screens = three_screens();
         let screen = screens[2];
         let dock = rect(1086, 1456, 60, 400);
         let span = reach(screen, dock, Anchor::LEFT).unwrap();
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn after_a_crossing_the_edge_holds_again_once_the_pointer_was_away() {
-        let screen = his_screens()[2];
+        let screen = three_screens()[2];
         let span = reach(screen, rect(1086, 1456, 60, 400), Anchor::LEFT).unwrap();
         let now = Instant::now();
         let mut b = Barrier::default();
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[test]
     fn a_hostile_delta_never_holds_the_pointer() {
-        let screen = his_screens()[2];
+        let screen = three_screens()[2];
         let span = reach(screen, rect(1086, 1456, 60, 400), Anchor::LEFT).unwrap();
         let mut b = Barrier::default();
         let from = Point::<f64, Logical>::from((1080.0, 1650.0));
