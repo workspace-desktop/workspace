@@ -565,6 +565,9 @@ impl Session {
                 .filter(|(i, _)| self.renamed(core, &place, i))
                 .map(|(i, _)| i.window)
                 .collect();
+            for window in &renamed {
+                core.live.sites.forget(&key(&place, *window));
+            }
             let old = !renamed.is_empty()
                 || gates
                     .iter()
@@ -612,9 +615,6 @@ impl Session {
                 }
             } else if old {
                 // It can show the page before this one. Take another.
-                for window in renamed {
-                    core.live.sites.forget(&key(&place, window));
-                }
                 for task in &w.tasks {
                     if let Some(g) = self.grants.get_mut(task) {
                         g.next = Instant::now();

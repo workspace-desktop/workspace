@@ -7,6 +7,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ const ZONE: &str = "test.workspace.";
 const HOST: &str = "hello.test.workspace.";
 const ANSWER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7); // TEST-NET-3
 
-/// Every test server binds here, not on 127.0.0.1. Clients connect from
+/// The fake servers bind here, not on 127.0.0.1. Clients connect from
 /// 127.0.0.1, and their closed TCP sockets linger in TIME_WAIT on ephemeral
 /// ports there. A server picking one of those ports on 127.0.0.1 would fail to
 /// bind TCP; on another loopback address the two never meet.
@@ -104,9 +105,8 @@ async fn ask(resolver_addr: SocketAddr, protocol: Protocol) -> Result<Vec<Ipv4Ad
 /// Write a config pointing at `upstream` and hand back its path.
 fn config_file(upstream: SocketAddr, listen: SocketAddr, strategy: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "theshell-resolver-test-{}-{}.json",
+        "theshell-resolver-test-{}-{listen}.json",
         std::process::id(),
-        listen.port()
     ));
     std::fs::write(
         &path,
@@ -121,10 +121,12 @@ fn config_file(upstream: SocketAddr, listen: SocketAddr, strategy: &str) -> std:
     path
 }
 
-/// An unused loopback port, released before we hand it over. Racy in principle;
-/// in a test binary that binds it microseconds later, fine in practice.
+/// An unused loopback port, released before we hand it over. Each call has an
+/// address of its own, so that no other test takes the port before it is used.
 async fn free_port() -> SocketAddr {
-    let socket = UdpSocket::bind(SERVERS).await.unwrap();
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    let ip = Ipv4Addr::new(127, 0, 1, NEXT.fetch_add(1, Ordering::Relaxed));
+    let socket = UdpSocket::bind((ip, 0)).await.unwrap();
     socket.local_addr().unwrap()
 }
 
