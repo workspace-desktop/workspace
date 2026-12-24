@@ -78,7 +78,10 @@ Widgets:
 | `.clock-stacked-line` | each line of the two-line clock |
 | `.dash-sheet` | the Dash (dash@workspace). It also wears `.bar-surface` and its bar's `.bar-alpha-<percent>`, so a theme's bar background paints it too and it reads as part of its bar. Beside a bar that floats it also has `.dash-floating` and `.bar-dock`, the bar's corner radius and a gap as wide as the bar's own. A `.workspace-menu` rule does not reach it |
 | `.dash-search` / `.dash-cell` / `.dash-lens` / `.dash-filter` | the Dash's search field, result tiles, lens bar buttons and filter buttons |
-| `.bar-insert-point` | edit-mode "+" markers |
+| `.bar-insert-point` / `.bar-insert-point.active` | the plus signs in edit mode; `.active` is the one whose gap gets the next part |
+| `.bar-tray` | edit mode's tray of parts. It also wears `.workspace-menu` |
+| `.part-tile` / `.part-check` | a tile in that tray, and the mark on one that is on the bar already |
+| `.bar-carry` / `.bar-carry-hint` | the chip under a part while it is dragged, and its "Remove" label |
 | `.bar-resize-handle` | edit-mode thickness handle |
 | `.grid-cell` / `.grid-label` | app grid cells and their labels |
 | `.row-zone` | the band over the app grid's workspace row; its `color` is the outline drawn around the workspace a dragged app would launch on |

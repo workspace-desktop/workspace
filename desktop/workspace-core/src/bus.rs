@@ -52,6 +52,10 @@ pub enum PromptMode {
     VisibleInput,
 }
 
+/// A bar's screen (its connector) and its place on it, in logical pixels:
+/// x, y, width and height.
+pub type BarPlace = (String, i32, i32, i32, i32);
+
 /// Commands the bus thread marshals to the compositor thread.
 #[derive(Debug, Clone)]
 pub enum DbusCmd {
@@ -245,6 +249,11 @@ pub enum DbusCmd {
         req: crate::recording::RecordRequest,
         owner: u64,
         reply: async_channel::Sender<String>,
+    },
+    /// `Outputs1.BarPlaces`: where the bars named `id` are, one entry per screen.
+    BarPlaces {
+        id: String,
+        reply: async_channel::Sender<Vec<BarPlace>>,
     },
     /// workspace-shot's `REC_STOP`: `OK stopped`, or `OK idle` when none ran.
     RecordStop {
@@ -2118,6 +2127,29 @@ impl Outputs1 {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// `BarPlaces(s id) → a(siiii)`: the connector and the place on that screen
+    /// of every bar with this id. The bar's edit mode needs it to fly a part
+    /// from its tray to a gap, because Wayland tells a window nothing about its
+    /// own position. Shell components only.
+    async fn bar_places(
+        &self,
+        id: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> zbus::fdo::Result<Vec<BarPlace>> {
+        authorize_component(&header, conn).await?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmd_tx
+            .send(DbusCmd::BarPlaces {
+                id: id.to_string(),
+                reply,
+            })
+            .map_err(to_fdo)?;
+        rx.recv()
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("compositor unavailable".into()))
     }
 
     /// `Apply(s config_json) → s` — reconfigure outputs. The payload is

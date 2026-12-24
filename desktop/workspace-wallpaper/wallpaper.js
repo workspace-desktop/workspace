@@ -967,7 +967,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // Pass the settings path only if it exists, so a missing settings.js greys the item out
     // instead of offering a click that silently fails.
     const settings = GLib.file_test(SETTINGS_PATH, GLib.FileTest.EXISTS) ? SETTINGS_PATH : null;
-    attachDesktopMenu(overlay, settings, appendBar, () => enterEditMode(win.get_application?.() ?? null));
+    attachDesktopMenu(overlay, settings, appendBar, () => enterEditMode(win.get_application?.() ?? null, monitor));
     win.present();
     // A wallpaper restart mid-edit (flag on tmpfs) must bring the HUD back, or
     // the session is stranded in edit mode with no way out.

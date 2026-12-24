@@ -22,15 +22,19 @@ export const BUNDLED = {
     ],
     'themes/mono.css': [
         'c7200b56987dd5ef8f303d0b39b02b6e5c5a8bcd17bd9e023ee97db19eb474a0',
+        '4e539370a240744812a57aa9b66ab20081247e2ba4341a628d267e0bb8fecb4a',
     ],
     'themes/nord.css': [
         '9684969a57454abe58515f466b43578bb82d6e4a8f5f839059a742b8b4c122b7',
+        '36a23dfe632d6090a8f8b5dc8db5ca848bc6c205a1ea8aff5a58498c3a015baa',
     ],
     'themes/plan9.css': [
         '0a9e2884190d3088e71b82dc2e9e3d929ef62b57c1f93b54b3dc301af43b4ee4',
+        'e34b505ec41d5da5a03dcc6e67e4e9c2ab7479a83475c26c80246e73ef4dc5b7',
     ],
     'themes/sunset.css': [
         '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',
+        '5f465fba008e007b43ab636a15069de6bae90fb47834f11688b397c816db4bc9',
     ],
 };
 

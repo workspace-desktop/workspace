@@ -241,21 +241,19 @@ enum ShellSurface<'a> {
 
 fn shell_surface(namespace: &str) -> Option<ShellSurface<'_>> {
     // As workspace-grid, workspace-launcher, workspace-notifications, workspace-wallpaper's edit mode
-    // (edit-mode.js) and the Magic Cursor sheet (workspace-assistant/sheet.js) set them.
+    // (edit-mode.js), the bar's tray of parts (workspace-bar/tray.js) and the Magic
+    // Cursor sheet (workspace-assistant/sheet.js) set them.
     // A process whose surface is not here must say so to the theme
     // (`unblurred` in theme.js), or its sheets stay see-through and sharp.
-    const OTHERS: [&str; 5] = [
+    const OTHERS: [&str; 6] = [
         "workspace-grid",
         "workspace-launcher",
         "workspace-notifications",
         "workspace-edit-hud",
+        "workspace-bar-tray",
         crate::magic::NAMESPACE,
     ];
-    if let Some(id) = namespace
-        .strip_prefix("workspace-bar:")
-        .or_else(|| namespace.strip_prefix("workspace-dash:"))
-        .or_else(|| crate::reveal::parse(namespace).map(|(_, _, id)| id))
-    {
+    if let Some(id) = crate::reveal::bar_id(namespace) {
         return Some(ShellSurface::Bar(id));
     }
     OTHERS.contains(&namespace).then_some(ShellSurface::Other)

@@ -10,6 +10,7 @@ import {
     extReorder,
     materializeSeq,
     insertAt,
+    moveTo,
     reorderSeq,
     removeSpacer,
     patchSpacer,
@@ -32,6 +33,24 @@ const spacer = (slot, order, extra = {}) => ({ type: 'spacer', slot, order, grow
     assert.deepEqual(out2[2], { type: 'extension', uuid: 'b', slot: 'end', order: 10 });
     // never touches the input
     assert.equal(items[0].order, 10);
+}
+
+// --- moveTo (dragging a part) --------------------------------------------------------------
+
+{
+    const items = [ext('a', 'start', 10), spacer('start', 20), ext('b', 'start', 30), ext('c', 'end', 10, { settings: { x: 1 } })];
+    const start = [{ kind: 'extension', uuid: 'a' }, { kind: 'spacer', spacerIndex: 0 }, { kind: 'extension', uuid: 'b' }];
+    const order = (out, slot) => out.filter((it) => it.slot === slot).sort((x, y) => x.order - y.order).map((it) => it.uuid ?? '_');
+    // Along its slot, past a spacer. `at` does not count the part itself.
+    assert.deepEqual(order(moveTo(items, start, 'start', 2, 'a'), 'start'), ['_', 'b', 'a']);
+    assert.deepEqual(order(moveTo(items, start, 'start', 0, 'b'), 'start'), ['b', 'a', '_']);
+    // From another slot, with its settings.
+    const over = moveTo(items, start, 'start', 1, 'c');
+    assert.deepEqual(order(over, 'start'), ['a', 'c', '_', 'b']);
+    assert.deepEqual(order(over, 'end'), []);
+    assert.deepEqual(over.find((it) => it.uuid === 'c').settings, { x: 1 });
+    // One that has no entry yet, because the bar put it there by itself.
+    assert.deepEqual(order(moveTo(items, start, 'end', 0, 'new'), 'end').includes('new'), true);
 }
 
 // --- insertAt (the "+" picker) -----------------------------------------------------------

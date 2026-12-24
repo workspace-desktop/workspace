@@ -2,9 +2,9 @@ import { barPopover, positionAway } from './popover.js';
 
 // In-bar editing chrome — the bar itself is an editor:
 //
-//  - INSERTION POINTS: while the popup editor is open (edit mode), a small "+" sits in
-//    every gap of every slot (ends included); it lights up blue on hover and opens a picker
-//    of addable things (removed extensions + a spacer) that inserts EXACTLY there.
+//  - PLUS SIGNS: while the layout is edited, a plus sits in every gap of every slot. A
+//    click opens the tray of parts, and the part you pick flies to exactly that gap
+//    (insert.js, tray.js).
 //  - ITEM CONTEXT MENU: right-click any mounted extension or spacer (edit mode or not) for
 //    a per-item menu: move to another slot, nudge earlier/later, spacer grow/size, remove.
 //
@@ -23,7 +23,6 @@ import Gio from 'gi://Gio';
 import Gdk from 'gi://Gdk?version=4.0';
 
 import {
-    insertAt,
     reorderSeq,
     removeSpacer,
     patchSpacer,
@@ -32,6 +31,8 @@ import {
 } from './items.js';
 import { makeChoiceRow } from './editor.js';
 import { menuItem, menuChoices, menuTitle, appendSeparator } from './menuitem.js';
+import { inEditMode } from './edit-flag.js';
+import { attachInsert } from './insert.js';
 import { spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 
 // Fixed-spacer stepper bounds — the same range the popup editor offers.
@@ -42,9 +43,10 @@ const SPACER_STEP = 8;
 // `overlay` = the Gtk.Overlay wrapping the bar (right-click target + popover parent).
 // `slots` = the { start, center, end } boxes; `host` = the ExtensionHost (identify /
 // slotSequence / listExtensions). `editor` = attachEditor's handle. `commitItems(items)`
-// persists an items[] edit when the editor is closed. Returns { sync } — call it whenever
-// the mounted content changes so the insertion points re-seat around it.
-export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitItems }) {
+// persists an items[] edit when the editor is closed. The rest is for the plus signs
+// (attachInsert). Returns { sync, closeTray, destroy }: call sync whenever the mounted
+// content changes so the plus signs re-seat around it.
+export function attachInbar({ app, LayerShell, window, overlay, slots, packed, still, host, getBarCfg, editor, commitItems, left }) {
     const edge = () => getBarCfg().edge || 'top';
     // The items[] baseline for a transform: the editor's previewed state while it's open
     // (so in-bar edits stack with unsaved popup edits), the saved config otherwise.
@@ -62,6 +64,14 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         }
         return commitItems(items) !== false;
     };
+
+    const insert = attachInsert({
+        app, LayerShell, window, overlay, slots, packed, still, host, getBarCfg,
+        getItems: currentItems,
+        apply,
+        busy: () => editor.isOpen(),
+        left,
+    });
 
     // --- right-click router (capture phase, ahead of the popup editor's bubble gesture) --
     // On a mounted item → claim + open its context menu; anywhere else (bar background,
@@ -84,7 +94,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 return;
             }
         }
-        const hit = picked ? host.identify(picked) : null;
+        const hit = insert.partAt(x, y);
         if (!hit) {
             if (editor.isOpen()) {
                 // Editor open: release to the popup editor's gesture (discard + close).
@@ -149,14 +159,6 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         }
         return _tm;
     }
-    // EDIT MODE: layout-editing chrome (add/move/remove/edit-bar) only shows while
-    // the session-wide edit flag exists ($XDG_RUNTIME_DIR/workspace/edit-mode, owned
-    // by the wallpaper's Enter Edit Mode flow). Checked per menu-open — menus are
-    // rebuilt on every right-click, so no watcher is needed.
-    const inEditMode = () => GLib.file_test(
-        GLib.build_filenamev([GLib.get_user_runtime_dir(), 'workspace', 'edit-mode']),
-        GLib.FileTest.EXISTS);
-
     function terminalArgv() {
         const has = (bin) => GLib.find_program_in_path(bin) !== null;
         const term = ['ptyxis', 'kgx', 'gnome-terminal', 'foot', 'konsole', 'alacritty', 'xterm'].find(has);
@@ -398,7 +400,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         nudgeRow.append(mkNudge(horiz ? '▶' : '▼', +1, 'Move later in slot'));
         box.append(nudgeRow);
 
-        box.append(makeAddHere(close, x, y));
+        if (!editor.isOpen()) box.append(makeAddHere(close, x, y));
 
         const rm = menuItem({ label: 'Remove from bar' }, { destructive: true });
         rm.connect('clicked', () => {
@@ -411,14 +413,12 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         return true;
     }
 
-    // 'Add here...' for the item menus: swap to the quick-add picker anchored at the same
-    // click, so adding next to an existing item works without hunting for bar background —
-    // the insert lands on whichever side of the item was clicked, nudging it aside.
+    // 'Add here...' opens the tray of parts for the plus sign nearest to the click.
     function makeAddHere(close, x, y) {
         const b = menuItem({ label: 'Add here\u2026' });
         b.connect('clicked', () => {
             close();
-            openBackgroundMenu(x, y);
+            insert.openAt(x, y);
         });
         return b;
     }
@@ -469,7 +469,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
                 box.append(row);
             }
 
-            box.append(makeAddHere(close, x, y));
+            if (!editor.isOpen()) box.append(makeAddHere(close, x, y));
 
             const rm = menuItem({ label: 'Remove' }, { destructive: true });
             rm.connect('clicked', () => {
@@ -482,39 +482,8 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         return true;
     }
 
-    // --- quick-add (background right-click, editor closed) -------------------------------
-
-    // Map a click (overlay coords) to the nearest insertion target: the slot under (or
-    // nearest to) the click along the bar's main axis, and the gap within it — items whose
-    // midpoint sits before the click stay before the insert. "Vaguely there": clicking just
-    // past the clock inserts just past the clock, clicking empty background inserts at that
-    // end of the nearest slot.
-    function insertTargetAt(x, y) {
-        const horiz = edge() === 'top' || edge() === 'bottom';
-        let best = null;
-        for (const slot of ['start', 'center', 'end']) {
-            const box = slots[slot];
-            if (!box) continue;
-            const [ok, sx, sy] = overlay.translate_coordinates(box, x, y);
-            if (!ok) continue;
-            const main = horiz ? sx : sy;
-            const extent = horiz ? box.get_width() : box.get_height();
-            const dist = main < 0 ? -main : main > extent ? main - extent : 0;
-            if (best && dist >= best.dist) continue;
-            let at = 0;
-            for (let ch = box.get_first_child(); ch; ch = ch.get_next_sibling()) {
-                if (!host.identify(ch)) continue;
-                const [ok2, mx, my] = ch.translate_coordinates(box, ch.get_width() / 2, ch.get_height() / 2);
-                if (ok2 && (horiz ? mx : my) <= main) at++;
-            }
-            best = { slot, at, dist };
-        }
-        return best; // null only with no slot boxes at all
-    }
-
-    // Background right-click menu: add any removed extension or a spacer at the click,
-    // plus the door into the full editor. The insert target is resolved at PICK time so
-    // the menu can sit open across a re-layout without going stale.
+    // Right-click on the bar's background: the system entries, or in edit mode the tray of
+    // parts for the plus sign next to the click and the full editor.
     function openBackgroundMenu(x, y) {
         const pop = transientPopover(x, y);
         const list = new Gtk.Box({
@@ -533,39 +502,7 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
             pop.popup();
             return;
         }
-        list.append(menuTitle('Add here'));
-        const add = (label, item, onBar = false) => {
-            if (onBar) {
-                const mounted = menuItem({ label, value: 'Added' });
-                mounted.set_sensitive(false);
-                mounted.set_tooltip_text('Already on this bar');
-                list.append(mounted);
-                return;
-            }
-            const b = menuItem({ label });
-            b.connect('clicked', () => {
-                // Re-resolve at click time — the menu can outlive external edits. An
-                // extension re-enabled elsewhere while the menu sat open must not be
-                // inserted a second time; that click just closes the menu.
-                if (item.type === 'extension') {
-                    const now = host.listExtensions().find((e) => e.uuid === item.uuid);
-                    if (!now || now.enabled) return pop.popdown();
-                }
-                const t = insertTargetAt(x, y);
-                // Close only when the edit TOOK: a failed persist keeps the menu open
-                // so the failure is visible (same contract as the item menus).
-                if (t && !apply(insertAt(currentItems(), host.slotSequence(t.slot), t.slot, t.at, item))) {
-                    return;
-                }
-                pop.popdown();
-            });
-            list.append(b);
-        };
-        for (const e of host.listExtensions()) {
-            add(e.name, { type: 'extension', uuid: e.uuid }, !!e.enabled);
-        }
-        add('Spacer', { type: 'spacer', grow: true, size: 32 });
-        list.append(new Gtk.Separator({ orientation: Gtk.Orientation.HORIZONTAL }));
+        list.append(makeAddHere(() => pop.popdown(), x, y));
         const edit = menuItem({ label: 'Edit bar\u2026' });
         edit.connect('clicked', () => {
             pop.popdown();
@@ -576,113 +513,5 @@ export function attachInbar({ overlay, slots, host, getBarCfg, editor, commitIte
         pop.popup();
     }
 
-    // --- insertion points (edit mode only) ----------------------------------------------
-
-    let markers = []; // [{ widget, box }] — the "+" buttons currently seated in the slots
-
-    function clearMarkers() {
-        for (const m of markers) {
-            try {
-                m.box.remove(m.widget);
-            } catch (e) {
-                // slot may be mid-rebuild; the widget is gone either way
-            }
-        }
-        markers = [];
-    }
-
-    // Re-seat the insertion points around the CURRENT slot content: one "+" before
-    // everything, one after each child. Runs on editor open/close, after every placement
-    // reconcile, and via host.onContentChanged whenever an ASYNC mount/teardown lands (a
-    // re-enabled extension mounts only after its dynamic import resolves — well after the
-    // reconcile-time sync). Insert positions never rely on these being fresh anyway
-    // (insertPosOf reads the live tree), so a missed sync costs looks, not correctness.
-    function sync() {
-        clearMarkers();
-        if (!editor.isOpen()) return;
-        for (const slot of ['start', 'center', 'end']) {
-            const box = slots[slot];
-            if (!box) continue;
-            const kids = [];
-            for (let c = box.get_first_child(); c; c = c.get_next_sibling()) kids.push(c);
-            const lead = makeMarker(slot);
-            box.prepend(lead);
-            markers.push({ widget: lead, box });
-            kids.forEach((kid) => {
-                const m = makeMarker(slot);
-                box.insert_child_after(m, kid);
-                markers.push({ widget: m, box });
-            });
-        }
-    }
-
-    function makeMarker(slot) {
-        const b = new Gtk.Button({ label: '+' });
-        b._isInsertPoint = true; // the right-click router swallows presses on markers
-        b.add_css_class('flat');
-        b.add_css_class('bar-insert-point');
-        b.set_tooltip_text('Add here');
-        b.connect('clicked', () => openInsertPicker(b, slot));
-        return b;
-    }
-
-    // The marker's insertion position, derived at CALL time from its live position among
-    // the slot's content — never a captured index: an async extension mount (a re-enable
-    // is a dynamic import) can land after the markers were seated, and a stale index
-    // would make later "+" clicks insert one gap early. If the marker was un-seated by a
-    // re-sync while its picker sat open, the walk sees no `btn` and falls back to the
-    // slot end — the least surprising place for a click that outlived its gap.
-    function insertPosOf(btn, slot) {
-        let at = 0;
-        for (let c = slots[slot].get_first_child(); c && c !== btn; c = c.get_next_sibling()) {
-            if (host.identify(c)) at++;
-        }
-        return at;
-    }
-
-    // The "+" picker: every removed extension + a spacer, inserted at exactly this gap.
-    function openInsertPicker(btn, slot) {
-        const [ok, bx, by] = btn.translate_coordinates(overlay, btn.get_width() / 2, btn.get_height() / 2);
-        const pop = transientPopover(ok ? bx : 0, ok ? by : 0);
-        const list = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 2,
-            margin_top: 2,
-            margin_bottom: 2,
-        });
-        const add = (label, item, onBar = false) => {
-            const b = menuItem({ label, value: onBar ? 'Added' : null });
-            if (onBar) {
-                // Listed but inert: hiding already-mounted extensions made the menu
-                // look arbitrarily different per bar (an auto-mount bar has most of
-                // the catalog mounted; a preset bar almost none — user report).
-                // Showing everything with a check makes the asymmetry legible.
-                b.set_sensitive(false);
-                b.set_tooltip_text('Already on this bar');
-            } else {
-                b.connect('clicked', () => {
-                    pop.popdown();
-                    // Revalidate at CLICK time (the state was read at open): an
-                    // extension that mounted meanwhile must not insert twice
-                    // (bot review — the background picker already rechecks).
-                    if (item.type === 'extension') {
-                        const now = host.listExtensions().find((e) => e.uuid === item.uuid);
-                        if (!now || now.enabled) return;
-                    }
-                    // Position + sequence read together, at pick time, so they can't diverge.
-                    const at = insertPosOf(btn, slot);
-                    apply(insertAt(currentItems(), host.slotSequence(slot), slot, at, item));
-                });
-            }
-            list.append(b);
-        };
-        for (const e of host.listExtensions()) {
-            add(e.name, { type: 'extension', uuid: e.uuid }, !!e.enabled);
-        }
-        add('Spacer', { type: 'spacer', grow: true, size: 32 });
-        pop.set_child(list);
-        pop.popup();
-    }
-
-    return { sync };
+    return { sync: insert.sync, closeTray: insert.closeTray, destroy: insert.destroy };
 }

@@ -66,6 +66,14 @@ pub(crate) fn parse(namespace: &str) -> Option<(bool, Anchor, &str)> {
     Some((dodge, anchor, id))
 }
 
+/// The id of the bar behind a layer surface, or `None` for anything else.
+pub(crate) fn bar_id(namespace: &str) -> Option<&str> {
+    namespace
+        .strip_prefix("workspace-bar:")
+        .or_else(|| namespace.strip_prefix("workspace-dash:"))
+        .or_else(|| parse(namespace).map(|(_, _, id)| id))
+}
+
 fn overlaps(screen: Rect, bar: Rect, window: Rect) -> bool {
     screen
         .intersection(bar)
@@ -363,6 +371,9 @@ pub(crate) struct Reveal {
     pub panels_changed: bool,
     pub input_changed: bool,
     pub logo_held: bool,
+    /// The layout is being edited: bars that hide stay out, and those of the
+    /// overview show on the desktop too.
+    pub editing: bool,
     timer: Option<(RegistrationToken, Instant)>,
     moving: bool,
 }
@@ -536,13 +547,13 @@ impl WorkspaceCore {
 
     // Run after dispatch, outside seat grabs and the layer map mutex.
     pub(crate) fn update_bars(&mut self) {
-        let input = std::mem::take(&mut self.reveal.input_changed);
-        let layers = std::mem::take(&mut self.reveal.layers_changed);
-        let windows = std::mem::take(&mut self.reveal.windows_changed);
         let popups = std::mem::take(&mut self.reveal.popups_changed);
         if std::mem::take(&mut self.reveal.panels_changed) || popups {
             self.publish_panels();
         }
+        let input = std::mem::take(&mut self.reveal.input_changed);
+        let layers = std::mem::take(&mut self.reveal.layers_changed);
+        let windows = std::mem::take(&mut self.reveal.windows_changed);
         if layers {
             self.sync_bars();
             self.sync_hidden_agent_bars();
@@ -565,7 +576,7 @@ impl WorkspaceCore {
             .get_keyboard()
             .is_some_and(|k| k.modifier_state().logo);
         self.reveal.logo_held = logo;
-        let held = self.overview_showing() || logo;
+        let held = self.overview_showing() || logo || self.reveal.editing;
         let point = self.seat.get_pointer().map(|p| p.current_location());
         let mut earliest = None;
         let mut redraw = Vec::new();
@@ -611,7 +622,7 @@ impl WorkspaceCore {
         let guarded = self.modal.as_ref().is_some_and(|s| s.alive())
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
             || self.overview.drag.as_ref().is_some_and(|d| d.started);
-        let overview = self.overview_showing();
+        let shown = self.overview_showing() || self.reveal.editing;
         // A fullscreen window keeps its screen's bars out of sight, so their
         // edges hold nothing. Only a motion that leaves a bar's screen asks.
         let fullscreen = self
@@ -629,7 +640,7 @@ impl WorkspaceCore {
             let Some(span) = reach(b.screen, b.rect, b.edge) else {
                 continue;
             };
-            let armed = !guarded && !overview && !fullscreen && b.should_hide && !b.has_popup;
+            let armed = !guarded && !shown && !fullscreen && b.should_hide && !b.has_popup;
             if pos != to {
                 // Another bar holds the pointer already.
                 b.barrier.reset();

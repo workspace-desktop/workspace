@@ -85,6 +85,24 @@ function saveProfile(name) {
 }
 
 let _hud = null; // the floating window while edit mode is on (one, ever)
+let _watch = null;
+
+// The bar's Done button ends edit mode by taking the flag away. That keeps
+// every change, like "Save and exit".
+function watchFlag() {
+    if (_watch) return;
+    _watch = Gio.File.new_for_path(FLAG).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+    _watch.connect('changed', () => {
+        if (_hud && !editModeActive()) clearState();
+    });
+}
+
+function showHud(app, monitor) {
+    if (!_hud) _hud = buildHud(app);
+    if (monitor) LayerShell.set_monitor(_hud, monitor); // where the user clicked
+    _hud.present();
+    watchFlag();
+}
 
 function closeHud() {
     if (_hud) {
@@ -140,17 +158,28 @@ function cancelEdit() {
     return true;
 }
 
+// A bar opens its tray of parts towards the middle of the screen. The panel goes
+// to the end of the screen without a bar, or to the middle between two of them.
+function panelSide() {
+    let edges = [];
+    try {
+        edges = JSON.parse(readFile(userConfigPath())).bars.filter((b) => b.enabled !== false).map((b) => b.edge ?? 'top');
+    } catch (e) { /* no bars, no trays */ }
+    if (!edges.includes('bottom')) return 'BOTTOM';
+    return edges.includes('top') ? null : 'TOP';
+}
+
 function buildHud(app) {
     const win = new Gtk.Window({ application: app ?? null, decorated: false, resizable: false });
     win.add_css_class('workspace-edit-hud');
     LayerShell.init_for_window(win);
     LayerShell.set_namespace(win, 'workspace-edit-hud');
     LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
-    // BOTTOM-center, floating well above any dock: top bars own the top edge and
-    // their popovers (the add-picker) open downward — a top-anchored HUD sat
-    // exactly in their way (user report: "wrong layering").
-    LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, true);
-    LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 96);
+    const side = panelSide();
+    if (side) {
+        LayerShell.set_anchor(win, LayerShell.Edge[side], true);
+        LayerShell.set_margin(win, LayerShell.Edge[side], 96); // clear of a dock
+    }
     // On-demand keyboard: the profile-name entry needs typing; everything else
     // must not steal the seat from the session.
     LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
@@ -167,7 +196,10 @@ function buildHud(app) {
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Right-click a bar to add, move, or remove items. Drag a widget to move it.',
+        label: 'Click a plus on a bar to add a part.\nDrag a part to move it, or off the bar to remove it. Widgets move the same way.',
+        wrap: true,
+        justify: Gtk.Justification.CENTER,
+        max_width_chars: 80,
     });
     hint.add_css_class('dim-label');
     box.append(hint);
@@ -227,7 +259,7 @@ function buildHud(app) {
 }
 
 // Enter edit mode (idempotent: re-entering while active just re-presents the HUD).
-export function enterEditMode(app = null) {
+export function enterEditMode(app = null, monitor = null) {
     try {
         GLib.mkdir_with_parents(RUNTIME_DIR, 0o700);
         // Snapshot FIRST: a flag without a snapshot could never cancel. Only on
@@ -247,15 +279,13 @@ export function enterEditMode(app = null) {
         logError(e, 'edit-mode: could not enter');
         return;
     }
-    if (!_hud) _hud = buildHud(app);
-    _hud.present();
+    showHud(app, monitor);
 }
 
 // Called once at wallpaper startup: a flag surviving a wallpaper restart (tmpfs)
 // means the session is still in edit mode with no HUD — bring it back.
 export function resumeEditModeIfActive(app = null) {
     if (editModeActive()) {
-        if (!_hud) _hud = buildHud(app);
-        _hud.present();
+        showHud(app);
     }
 }

@@ -1371,6 +1371,9 @@ impl WorkspaceCore {
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
                         }
+                        DbusCmd::BarPlaces { id, reply } => {
+                            let _ = reply.try_send(data.state.bar_places(&id));
+                        }
                         DbusCmd::GridLayout { reply } => {
                             // Bounded(1) with the caller parked on recv(): cannot block.
                             let _ = reply.send_blocking(data.state.grid_layout_info());
@@ -2025,12 +2028,12 @@ impl WorkspaceCore {
     /// Show/hide GNOME-dash layers (`reveal:overview` bars, `workspace-dash:*`) to match
     /// the overview: the bar keeps them mapped its side, but WE (un)map them from the
     /// output's LayerMap so they only draw AND only take input while the overview is
-    /// showing. workspace-bar can't hide a layer surface itself — `set_visible(false)` on a
+    /// showing, or while the layout is being edited. workspace-bar can't hide a layer surface itself — `set_visible(false)` on a
     /// mapped wlr-layer-shell toplevel drops its whole Wayland connection. Idempotent;
     /// safe to call on every overview toggle and on a dash's commit.
     pub fn reconcile_dash_layers(&mut self) {
         self.shared.agents.overview(self.overview.showing);
-        if self.overview.showing {
+        if self.overview.showing || self.reveal.editing {
             // Re-map every stashed dash. Skip any whose OUTPUT is no longer in
             // the space: layer_map_for_output would lazily CREATE a map on the
             // dead Output and map the dash into that orphan (invisible + leaks

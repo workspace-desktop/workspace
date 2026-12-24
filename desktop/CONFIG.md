@@ -657,12 +657,12 @@ Resolution per field: explicit value → mode preset → global default.
 
 ### `reveal` (visibility)
 
-Autohide and Dodge use the top layer and reserve no space, even while visible, so showing or hiding them never moves a window. Hold Super or open the overview to show them. Outside fullscreen, resting the pointer on the bar's screen edge for 100 ms also shows it. That works anywhere along the bar and in a band past each end of it, a quarter of the screen's side or at least 160 px. Where another screen continues past that edge, the edge holds the pointer: rest there or push gently to show the bar, or push on to cross to the other screen. The bar stays while the pointer is over it and slides away 300 ms after the pointer leaves. A menu keeps its bar open.
+Autohide and Dodge use the top layer and reserve no space, even while visible, so showing or hiding them never moves a window. Hold Super or open the overview to show them. Outside fullscreen, resting the pointer on the bar's screen edge for 100 ms also shows it. That works anywhere along the bar and in a band past each end of it, a quarter of the screen's side or at least 160 px. Where another screen continues past that edge, the edge holds the pointer: rest there or push gently to show the bar, or push on to cross to the other screen. The bar stays while the pointer is over it and slides away 300 ms after the pointer leaves. A menu keeps its bar open. While you edit the layout, every bar shows, also one with `overview`.
 
 - `always`: normal, always visible.
 - `autohide`: slides away when the pointer leaves.
 - `dodge`: slides away only when a window overlaps the bar.
-- `overview`: GNOME-dash style, hidden until the overview opens, shown while it is. Keep it on `"layer": "top"` (or `"overlay"`). The overview draws its backdrop **over** the Background/Bottom layers, so a `background` bar would be dimmed and buried behind it (and unclickable). A `top`/`overlay` bar renders above the backdrop and stays interactive. The bar stays a normal always-mapped surface (tagged `workspace-dash:<id>`, floating so it reserves no space); **the Core** maps it into the scene only while the overview is showing and unmaps it otherwise (workspace-bar can't hide a layer surface itself without crashing). Configure it by right-clicking it from within the overview, where it appears.
+- `overview`: GNOME-dash style, hidden until the overview opens, shown while it is. Keep it on `"layer": "top"` (or `"overlay"`). The overview draws its backdrop **over** the Background/Bottom layers, so a `background` bar would be dimmed and buried behind it (and unclickable). A `top`/`overlay` bar renders above the backdrop and stays interactive. The bar stays a normal always-mapped surface (tagged `workspace-dash:<id>`, floating so it reserves no space); **the Core** maps it into the scene only while the overview is showing and unmaps it otherwise (workspace-bar can't hide a layer surface itself without crashing). Configure it by right-clicking it in the overview, or in edit mode.
 
 A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` + `layer:top` + `reveal:overview` + `edge:bottom`.
 
@@ -720,11 +720,13 @@ there. Populate it from its editor.
 its manifest slot/order UNLESS an item overrides it, so an absent `items`, a partial `items`,
 or a spacer-only `items` never hides or moves an unlisted extension (an absent config reproduces
 today's bar exactly). An item just tweaks one extension: `slot`/`order` **move/reorder** it,
-`enabled:false` **removes** it. Right-click the bar background → the **Extensions** section to
-add / remove / move / reorder live (no restart), plus **+ Add extension** to bring a removed one
-back. You can also edit **directly on the bar**. Right-click any item for its context menu
-(move / nudge / remove), and while the editor is open every gap shows a **+** insertion point
-that adds a removed extension or a spacer exactly there.
+`enabled:false` **removes** it. You change this live (no restart) in edit mode: right-click the
+desktop, **Edit desktop layout**. Every gap in a bar then shows a plus. A click on one opens a
+tray with all extensions and a spacer, and what you pick lands in that gap. Drag a part to move
+it, also to another bar, or pull it off the bar to remove it. Its settings stay in `items[]` for
+the next time. A right-click on a part opens its context menu (move / nudge / remove), and one on
+the bar's background has **Edit bar…**, whose **Extensions** section lists the same parts.
+While that editor is open, its bar shows no plus signs and neither gives nor takes parts by dragging.
 
 ### Spacers
 

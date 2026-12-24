@@ -126,6 +126,12 @@ export function insertAt(items, seq, slot, at, item) {
     return materializeSeq(items, s2, slot);
 }
 
+// Move an extension to visual position `at` of `slot`, counted without the extension itself.
+export function moveTo(items, seq, slot, at, uuid) {
+    const rest = seq.filter((s) => s.uuid !== uuid);
+    return materializeSeq(items, [...rest.slice(0, at), { kind: 'extension', uuid }, ...rest.slice(at)], slot);
+}
+
 // Move the seq entry at `from` one step (dir = ±1) within its slot; null when it can't.
 export function reorderSeq(items, seq, slot, from, dir) {
     const to = from + dir;

@@ -153,6 +153,7 @@ and `snapped` is there until the window moves or resizes away from its half or q
 | --- | --- | --- |
 | property `FreeAreas` | `a{s(iiii)}` | What the bars leave free of each screen that is on, by connector. Emits `PropertiesChanged` |
 | `GetState` | `() → s` | JSON display state |
+| `BarPlaces` | `(s id) → a(siiii)` | Shell components only; for every bar with this id its screen's connector, and x, y, width and height on that screen in logical pixels |
 | `Apply` | `(s config_json) → s` | Authorized; `ok` or `error: …`; input capped at 64 KiB |
 | `Confirm` | `() → s` | Authorized; keep and persist a pending display change |
 | `Revert` | `() → s` | Authorized; revert a pending display change |

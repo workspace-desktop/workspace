@@ -3351,16 +3351,28 @@ impl ClientDndGrabHandler for WorkspaceCore {
         self.drags += 1;
         self.drag_icon = icon.map(crate::cursor::DragIcon::new);
         self.queue_redraw();
+        // Smithay looks for the window under a drag when the pointer moves next.
+        // Until then the app does not know whether the drag is still over the
+        // window it came from. Runs once the drag holds the pointer.
+        self.loop_handle.insert_idle(|data| {
+            if data.state.drags > 0 {
+                data.state.refresh_pointer_focus();
+            }
+        });
     }
 
     // Runs while smithay holds the pointer, so nothing here may ask for it.
-    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
         self.drags = self.drags.saturating_sub(1);
         if self.drags > 0 {
             // The picture is already that of the next drag.
             return;
         }
-        self.drag_icon = None;
+        if validated {
+            self.hold_drag_icon();
+        } else {
+            self.drag_icon = None;
+        }
         self.queue_redraw();
     }
 }

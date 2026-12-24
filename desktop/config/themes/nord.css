@@ -13,7 +13,7 @@
 .taskbar-active { border-bottom: 2px solid #88c0d0; }
 .taskbar-active-v { border-left: 2px solid #88c0d0; }
 .bar-insert-point { color: #88c0d0; background-color: rgba(136, 192, 208, 0.12); }
-.bar-insert-point:hover { background-color: #5e81ac; color: #eceff4; }
+.bar-insert-point:hover, .bar-insert-point.active { background-color: #5e81ac; color: #eceff4; }
 
 .workspace-menu {
   background: var(--workspace-panel-bg);
