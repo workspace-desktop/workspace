@@ -275,8 +275,13 @@ pub(in crate::live) fn look(socket: &Path, w: &Wanted, gone: impl Fn() -> bool) 
             Ok(urls)
         });
         if read.is_none() && page.answered {
-            // The time ran out. The answer before this one still counts.
-            break;
+            // The answer before this one still counts. A page that loads gives
+            // its window another title, and has no address until then.
+            if !(w.address && w.browser) || page.urls.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
         }
         page = found;
         page.answered = read.is_some();
@@ -379,6 +384,17 @@ const READ: Duration = Duration::from_millis(400);
 /// How long a frame may show without a page before the pages count as
 /// unsure. Firefox puts the page of another site in a frame a little later.
 const EMPTY: Duration = Duration::from_millis(300);
+/// The same for a frame that does not show, so that no picture has it. Firefox
+/// loads the page for the next new tab in one.
+const HIDDEN: Duration = Duration::from_secs(5);
+
+/// A frame that has no page yet.
+struct Pageless {
+    frame: String,
+    since: Instant,
+    /// When it showed first.
+    shown: Option<Instant>,
+}
 
 /// Firefox can show a frame for a moment, too short for any look to find it.
 /// It still tells about every frame it adds. So while a task sees the
@@ -466,7 +482,7 @@ async fn listen(
     let mut inbox = Inbox::default();
     let mut read_at = Instant::now();
     // Frames without a page yet, and since when.
-    let mut empty: Vec<(String, Instant)> = vec![];
+    let mut empty: Vec<Pageless> = vec![];
     // Additions in the second that began then.
     let (mut second, mut rate) = (Instant::now(), 0);
     loop {
@@ -576,8 +592,8 @@ async fn listen(
         let mut urls = vec![];
         let mut unsure = false;
         let again = std::mem::take(&mut empty);
-        let mut reads: Vec<(&str, Option<Instant>)> =
-            again.iter().map(|(f, t)| (f.as_str(), Some(*t))).collect();
+        let mut reads: Vec<(&str, Option<&Pageless>)> =
+            again.iter().map(|e| (e.frame.as_str(), Some(e))).collect();
         for (parent, children) in &added {
             // One addition is read by itself. Several are read from the
             // place they went into, which holds them all.
@@ -602,12 +618,21 @@ async fn listen(
                 Some(Ok((found, whole, pageless))) => {
                     urls.extend(found);
                     unsure |= !whole;
-                    for frame in pageless {
-                        let first = first.filter(|_| frame == what).unwrap_or_else(Instant::now);
-                        if first.elapsed() > EMPTY || empty.len() >= INSIDE {
+                    for (frame, shows) in pageless {
+                        let same = first.filter(|_| frame == what);
+                        let since = same.map_or_else(Instant::now, |e| e.since);
+                        let shown = same.and_then(|e| e.shown);
+                        let shown = shown.or_else(|| shows.then(Instant::now));
+                        let long = since.elapsed() > HIDDEN
+                            || shows && shown.is_some_and(|t| t.elapsed() > EMPTY);
+                        if long || empty.len() >= INSIDE {
                             unsure = true;
-                        } else if !empty.iter().any(|(f, _)| *f == frame) {
-                            empty.push((frame, first));
+                        } else if !empty.iter().any(|e| e.frame == frame) {
+                            empty.push(Pageless {
+                                frame,
+                                since,
+                                shown,
+                            });
                         }
                     }
                 }
@@ -701,10 +726,13 @@ impl Inbox {
     }
 }
 
+type Added = (Vec<String>, bool, Vec<(String, bool)>);
+
 impl Bus {
     /// The addresses of the pages in something that the app just added, at
-    /// every depth, and false if it holds more than Core reads.
-    async fn added(&self, peer: &str, path: &str) -> Result<(Vec<String>, bool, Vec<String>)> {
+    /// every depth, and false if it holds more than Core reads. Then the
+    /// frames without a page, and whether each of them shows.
+    async fn added(&self, peer: &str, path: &str) -> Result<Added> {
         let role: u32 = self.call(peer, path, ACCESS, "GetRole", &()).await?;
         let (mut frames, mut pages) = (vec![], vec![]);
         if PAGES.contains(&role) {
@@ -730,7 +758,9 @@ impl Bus {
             if f < frames.len() {
                 if let Ok(children) = self.children(peer, &frames[f]).await {
                     if children.is_empty() {
-                        pageless.push(frames[f].clone());
+                        let node = self.node(peer, &frames[f]).await;
+                        let shows = !node.is_ok_and(|n| !n.visible());
+                        pageless.push((frames[f].clone(), shows));
                     }
                     for child in children {
                         if !pages.contains(&child) {

@@ -674,6 +674,13 @@ impl Sites {
             .is_some_and(|(run, _)| self.private.contains(run))
     }
 
+    /// The window had another title for a moment, and no look found that page.
+    /// The next address counts as new, also when it is the one from before. A
+    /// picture from until then can still show the page between.
+    pub(super) fn forget(&mut self, window: &str) {
+        self.known.remove(window);
+    }
+
     /// The page was another one when this picture was taken.
     pub(super) fn moved(&self, window: &str, taken: u64) -> bool {
         self.known.get(window).is_some_and(|k| taken < k.since)

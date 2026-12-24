@@ -554,9 +554,7 @@ impl Manager {
             self.enabled.notify_one();
         }
         if before.lock_for_games != config.lock_for_games {
-            slot.lock.changes += 1;
-            self.changed();
-            Self::wake_all(&mut slot);
+            self.lock_changed(&mut slot);
         } else if fps(before) != fps(config) {
             Self::wake_all(&mut slot);
         }
@@ -570,14 +568,17 @@ impl Manager {
         let before = (slot.locked(), slot.by_game().map(str::to_owned));
         change(&mut slot.lock);
         if before != (slot.locked(), slot.by_game().map(str::to_owned)) {
-            slot.lock.changes += 1;
-            let id = slot.user.clone();
-            if id.is_some_and(|id| slot.holds(&id)) {
-                Self::end_user(&mut slot);
-            }
-            self.changed();
-            Self::wake_all(&mut slot);
+            self.lock_changed(&mut slot);
         }
+    }
+
+    fn lock_changed(&self, slot: &mut Slot) {
+        slot.lock.changes += 1;
+        if slot.user.as_ref().is_some_and(|id| slot.holds(id)) {
+            Self::end_user(slot);
+        }
+        self.changed();
+        Self::wake_all(slot);
     }
 
     pub(crate) fn set_lock(&self, on: bool) {

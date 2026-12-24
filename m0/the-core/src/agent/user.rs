@@ -178,6 +178,9 @@ impl Manager {
         if !slot.epoch.is_multiple_of(2) {
             return Err("Suspended");
         }
+        if !slot.runs.get(id).is_some_and(Run::open) {
+            return Err("UnknownRun");
+        }
         if slot.user.is_some() {
             return Err("Busy");
         }
@@ -285,6 +288,9 @@ impl Manager {
         }
         if !slot.epoch.is_multiple_of(2) {
             return Err("Suspended");
+        }
+        if !slot.runs.get(id).is_some_and(Run::open) {
+            return Err("UnknownRun");
         }
         Self::act(&mut slot, id, &Act::Out { at })?;
         if let Some(run) = slot.runs.get_mut(id) {

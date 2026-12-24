@@ -1112,8 +1112,11 @@ impl Scene {
                     self.offer_clipboard();
                 }
             }
-            Event::Wanted { mime, fd } => {
-                let _ = request_data_device_client_selection(&self.seat, mime, fd);
+            Event::Wanted { source, mime, fd } => {
+                // The desktop may have asked for a copy that is replaced by now.
+                if desk.source == Some(source) {
+                    let _ = request_data_device_client_selection(&self.seat, mime, fd);
+                }
             }
             Event::Blur(_) | Event::Focus(_) => (),
         }
