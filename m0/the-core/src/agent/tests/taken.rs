@@ -1033,6 +1033,8 @@ fn a_slow_worker_still_hears_that_the_user_left() {
     assert!(hear().is_empty());
     // A worker that is gone keeps nothing.
     run.desk.kept = false;
+    // A program that another test starts right now can hold a copy of the socket.
+    worker.shutdown(std::net::Shutdown::Both).unwrap();
     drop(worker);
     assert!(!run.keep());
 }
