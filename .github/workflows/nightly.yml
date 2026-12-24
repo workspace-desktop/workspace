@@ -2,9 +2,10 @@
 #
 # Every job runs in a fresh Ubuntu 24.04 container on a machine of its own. That keeps
 # the binaries on Ubuntu 24.04's glibc. The build uses no cache that a pull request can
-# write. That is also why the jobs below name GitHub's own machines: the ones of the
-# variable RUNNER in ci.yml may keep Docker images between jobs, where a pull request
-# could change them. Only the checks, which ci.yml runs, can land there.
+# write. That is also why all jobs of a release, the checks in ci.yml too, run on
+# GitHub's own machines. The ones of the variable RUNNER in ci.yml may keep Docker images
+# between jobs, where a pull request could change them, and every job of a run can
+# replace the files that the run publishes.
 name: Release builds
 
 on:

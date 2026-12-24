@@ -1,8 +1,8 @@
 # Runs on pull requests, integration branches, and release source commits.
 #
 # Every job gets a machine of its own that goes away afterwards. The repository
-# variable RUNNER names the kind of machine. Pull requests from forks do not see the
-# variable and run on GitHub's own machines.
+# variable RUNNER names the kind of machine, and without it a job runs on GitHub's own.
+# The checks of a release always run on GitHub's own; the header of nightly.yml says why.
 #
 # The jobs run in containers, Debian 13 for the shell tests and Ubuntu 24.04 for the
 # rest, so the versions of the libraries do not depend on the machine. The config
@@ -58,7 +58,7 @@ defaults:
 jobs:
   release-tools:
     name: release workflow tests
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -93,7 +93,7 @@ jobs:
 
   core:
     name: workspace-core · test + clippy
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -171,7 +171,7 @@ jobs:
 
   resolver:
     name: workspace-resolver · test + clippy
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -223,7 +223,7 @@ jobs:
 
   components:
     name: GJS components · headless tests
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       # The oldest versions of GTK, GLib and GJS that a supported system has.
       image: debian:trixie
@@ -443,7 +443,7 @@ jobs:
 
   install-package:
     name: Installer and nightly packaging fixtures
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -507,7 +507,7 @@ jobs:
   # container and goes away with it.
   deny:
     name: cargo-deny · ${{ matrix.crate }}
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.source_sha && vars.RUNNER || 'ubuntu-24.04' }}
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
