@@ -40,6 +40,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Backtraces keep their files and lines. With full debug info, the tests of
+  # workspace-core fill the disk of GitHub's own machines.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # Pinned rather than "stable": each clippy release adds lints, and a toolchain bump
   # should be a deliberate commit that also fixes what the new lints find, not a
   # surprise on an unrelated pull request. Keep in step with rust-version in the
