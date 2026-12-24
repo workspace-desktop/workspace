@@ -57,9 +57,10 @@ WORKSPACE_BACKEND=winit bash desktop/dev-supervisor.sh
 
 This builds the compositor and starts the desktop in a window. Press Super for the
 overview, double-tap it for the app grid, or press Super+Space for the launcher. Your
-current desktop may take these keys for itself. In that case, right-click the clock, choose
-"Add here" and add Overview or App grid. The lock screen covers only this window. Stop
-Workspace with Ctrl+C. It uses the same settings as an installed Workspace.
+current desktop may take these keys for itself. In that case, right-click the wallpaper,
+choose "Edit desktop layout", click a plus in the bar and add Overview or App grid. The
+lock screen covers only this window. Stop Workspace with Ctrl+C. It uses the same settings
+as an installed Workspace.
 
 ## When something goes wrong
 

@@ -66,8 +66,8 @@ package, and every Arch system has `openssl`.
 
 First undo three things in Settings, if you use them. Turn off the DNS server of Workspace.
 Turn off the styles under "Other apps" on the Appearance page, otherwise your apps keep
-them. Remove the GitHub runners, because their services need the package. Then log out and choose your old desktop. To remove Workspace, remove its
-package:
+them. Stop and remove the GitHub runners, because their services need the package. Then log
+out and choose your old desktop. To remove Workspace, remove its package:
 
 | system | command |
 | --- | --- |
@@ -80,4 +80,4 @@ A package you built from source on Arch is called `workspace-desktop-git`.
 
 Your settings stay in `~/.config/workspace`, logs and snapshots in
 `~/.local/state/workspace`, extensions and other downloads in `~/.local/share/workspace`,
-and a cache in `~/.cache/workspace`.
+and a cache in `~/.cache/workspace` and `~/.cache/workspace-storage-*.json`.
