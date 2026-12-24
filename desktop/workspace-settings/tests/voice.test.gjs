@@ -404,8 +404,14 @@ echo '{"ok":true,"id":"moonshine-small","status":"ready"}'
     await until(() => main._switch.get_sensitive(), 'the recommended model unlocks the switch');
     check(main._subtitle.get_label().includes('downloads a speech model'), 'download announced');
     check(radio('Granite 4.1 3B').active && subtitle('Granite 4.1 3B').includes('37 of 40'), 'recommended model shown');
-    click('Get');
-    check(offered.join() === 'local-models,recommended,granite4.1:8b', 'opens the matching download');
+    const { fit } = await import('../lib/models.js');
+    const { thisComputer } = await import('../lib/ollama.js');
+    if (fit(5347933017, await thisComputer()) === 'big') {
+        check(!find('Get'), 'no larger model for a computer with less than 12 GB of memory');
+    } else {
+        click('Get');
+        check(offered.join() === 'local-models,recommended,granite4.1:8b', 'opens the matching download');
+    }
     click('Try it');
     await until(() => test().includes('Works, answered in'), 'test works while Voice is off');
     const request = read(`${dir}/request`).voice;

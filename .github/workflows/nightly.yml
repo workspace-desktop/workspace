@@ -1,12 +1,11 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
 #
-# Every job runs on the self-hosted runner in a fresh Ubuntu 24.04 container, with the
-# same CPU, memory and process limits as ci.yml. That keeps the binaries on Ubuntu
-# 24.04's glibc. The build keeps its cargo home inside its container and uses no
-# volume or cache that pull request code can write, so files a pull request build
-# left on the runner cannot reach a release.
-# As in ci.yml, the build itself runs as uid 65532, not as root; the header of ci.yml
-# says why.
+# Every job runs in a fresh Ubuntu 24.04 container on a machine of its own. That keeps
+# the binaries on Ubuntu 24.04's glibc. The build uses no cache that a pull request can
+# write. That is also why all jobs of a release, the checks in ci.yml too, run on
+# GitHub's own machines. The ones of the variable RUNNER in ci.yml may keep Docker images
+# between jobs, where a pull request could change them, and every job of a run can
+# replace the files that the run publishes.
 name: Release builds
 
 on:
@@ -42,10 +41,10 @@ defaults:
 
 jobs:
   source:
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -55,11 +54,6 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       build: ${{ steps.source.outputs.build }}
     steps:
-      # Repository code from an earlier job may have written here, and the checkout
-      # below runs git in this directory as root.
-      - name: Start from an empty work directory
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
       - name: Git and Python for source selection
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -93,18 +87,6 @@ jobs:
             HOME=/tmp GITHUB_OUTPUT="$out" python3 .github/scripts/release-source.py
           cat "$out" >> "$GITHUB_OUTPUT"
 
-      # Post-job steps run git as root in this directory. A build script or test can
-      # leave a detached process behind, so stop every uid 65532 process, give the
-      # directory back to root, and only then empty it.
-      - name: Stop repository code and remove the checkout
-        if: always()
-        run: |
-          for _ in 1 2 3; do
-            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
-          done
-          chown -R 0:0 "$GITHUB_WORKSPACE"
-          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
   checks:
     needs: source
     if: needs.source.outputs.build == 'true'
@@ -114,22 +96,12 @@ jobs:
 
   build:
     needs: [source, checks]
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 90
     steps:
-      # Repository code from an earlier job may have written here, and the checkout
-      # below runs git in this directory as root.
-      - name: Start from an empty work directory
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
-      # Release builds before this change kept their cargo home here, owned by uid
-      # 65532 and so open to any later pull request job. The runner cannot delete it.
-      - name: Remove a cargo home an earlier release build left in the runner's temp
-        run: rm -rf "$RUNNER_TEMP/cargo-home"
-
       - name: System libraries the compositor links
         run: |
           apt-get -o Acquire::Retries=5 update
@@ -141,7 +113,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-09
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Drop root for repository code
@@ -150,8 +122,8 @@ jobs:
           # dbus-daemon, and anything else that asks, needs a passwd entry for it.
           groupadd --gid 65532 ci
           useradd --uid 65532 --gid 65532 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin ci 2>/dev/null
-          # The runner creates its command files as the host user, mode 644. Stop if
-          # that ever changes and repository code could write them.
+          # Stop if repository code could write the runner's command files, which a
+          # later root step reads.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
@@ -160,9 +132,6 @@ jobs:
             echo "::error::uid 65532 can write the Docker socket"; exit 1
           fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
-          # Inside the container, not under $RUNNER_TEMP: that is a host directory
-          # every later job mounts, where uid 65532 in a pull request job could plant
-          # cargo configuration or edit unpacked crates for the next release build.
           install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/cargo-home" >> "$GITHUB_ENV"
       - name: Build release binaries
@@ -215,34 +184,17 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      # Post-job steps run git as root in this directory. A build script or test can
-      # leave a detached process behind, so stop every uid 65532 process, give the
-      # directory back to root, and only then empty it.
-      - name: Stop repository code and remove the checkout
-        if: always()
-        run: |
-          for _ in 1 2 3; do
-            setpriv --reuid=65532 --regid=65532 --clear-groups -- bash -c 'kill -KILL -1' 2>/dev/null || true
-          done
-          chown -R 0:0 "$GITHUB_WORKSPACE"
-          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
   # Publication gets its own container and never checks out or runs build code.
   publish:
     needs: [source, build]
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
-      options: --cpu-shares=128 --memory=16g --memory-swap=16g --pids-limit=8192 --security-opt=no-new-privileges --dns-opt attempts:5
+      options: --init --security-opt=no-new-privileges
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      # Repository code from an earlier job may have written here, and the release
-      # is uploaded from files downloaded into this directory.
-      - name: Start from an empty work directory
-        run: find "$GITHUB_WORKSPACE" -mindepth 1 -delete
-
       - name: GitHub CLI
         run: |
           apt-get -o Acquire::Retries=5 update
