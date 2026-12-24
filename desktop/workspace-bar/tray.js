@@ -32,6 +32,7 @@ const SHADOW = 40;
 const SPARE = 160; // the window's room for a bar that gets thicker
 const WIDTH = 2 * PAD + COLUMNS * TILE[0] + (COLUMNS - 1) * TILE_GAP;
 const LARGEST = 1.5; // how far the sheet grows with the text size
+const SMALLEST = 0.5; // next to a free bar in the middle of a narrow screen
 const LOAD_LIMIT = 4; // seconds a picture waits on the bar for its part
 
 export const TRAY_CSS =
@@ -83,7 +84,7 @@ export class Tray {
     #gone = false;
 
     /**
-     * `edge`: the bar's; `screen`: { width, height, monitor }; `bar()`: { x, y,
+     * `edge`: of the screen, behind the bar; `screen`: { width, height, monitor }; `bar()`: { x, y,
      * width, height } on it; `at`: where along the bar the sheet opens;
      * `onPick(id)`, `onDone()`, `onEscape()`.
      */
@@ -96,7 +97,7 @@ export class Tray {
         // letters at sizes in between.
         const wide = screen.width - 8 - (this.horizontal ? 8 : this.#far.value + AWAY);
         const text = (Gtk.Settings.get_default()?.gtk_xft_dpi ?? 0) / 1024 / 96;
-        this.#large = Math.min(LARGEST, Math.floor(wide / WIDTH * 4) / 4, Math.max(1, Math.round(text * 4) / 4));
+        this.#large = Math.max(SMALLEST, Math.min(LARGEST, Math.floor(wide / WIDTH * 4) / 4, Math.max(1, Math.round(text * 4) / 4)));
         this.#high = this.#fit(screen.height - (this.horizontal ? this.#far.value + AWAY : 8) - 8);
         this.#sheet = [WIDTH * this.#large, this.#high * this.#large];
         const across = this.#sheet[this.horizontal ? 1 : 0];

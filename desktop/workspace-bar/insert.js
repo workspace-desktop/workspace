@@ -235,18 +235,20 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function measure(wait = 0) {
         const most = thickness();
         const alone = gaps.length === 1;
+        // Also while a part still loads: then sync() cannot take the gaps away yet.
+        const hide = leaving || !showing();
         for (const gap of gaps) {
             if (carry.holds(gap)) {
                 gap.size = gap.disc.jump(0).value;
                 gap.length = gap.spring.jump(0).value;
                 continue;
             }
-            const on = gap === active || (alone && !leaving);
-            const size = leaving ? 0 : Math.min(on ? ACTIVE : IDLE, most - (on ? 4 : 8));
-            const length = leaving ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
+            const on = !hide && (gap === active || alone);
+            const size = hide ? 0 : Math.min(on ? ACTIVE : IDLE, most - (on ? 4 : 8));
+            const length = hide ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
             if (on) gap.button.add_css_class('active');
             else gap.button.remove_css_class('active');
-            gap.button.set_tooltip_text(leaving ? null : 'Add a part here');
+            gap.button.set_tooltip_text(hide ? null : 'Add a part here');
             if (gap.disc.to !== size) motion.spring(gap.disc.go(size, wait), (v) => { gap.size = v; });
             if (gap.spring.to !== length) motion.spring(gap.spring.go(length, wait), (v) => { gap.length = v; });
         }
@@ -399,6 +401,16 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
 
     // --- the tray -------------------------------------------------------------
 
+    // The edge that the tray opens away from. A free bar can be anywhere, so
+    // that is the nearer one.
+    function trayEdge(on) {
+        const { mode, edge } = getBarCfg();
+        if (mode !== 'free') return edge || 'top';
+        const { x, y, width, height } = { ...origin(), ...depth() };
+        if (horizontal()) return y + height / 2 < on.height / 2 ? 'top' : 'bottom';
+        return x + width / 2 < on.width / 2 ? 'left' : 'right';
+    }
+
     // A click on a plus sign.
     function use(gap) {
         if (!showing()) return;
@@ -415,7 +427,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             place = found;
             tray = new Tray({
                 app, LayerShell, still, screen: on, bar: () => ({ ...origin(), ...depth() }), at: along(onScreen(gap)),
-                edge: getBarCfg().edge || 'top',
+                edge: trayEdge(on),
                 parts: parts(),
                 onPick: pick,
                 onEscape: closeTray,
