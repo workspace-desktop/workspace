@@ -40,7 +40,11 @@ Packages for Arch, Fedora, openSUSE and Ubuntu are files on the
 a distribution yet. The [install page](INSTALL.md) has the command for each system, the
 way to build it yourself, and the way back.
 
-Then log out and choose Workspace on the login screen. Your other desktop stays as it is.
+Then log out and choose Workspace on the login screen. Your other desktop stays installed.
+GNOME and Workspace share the dark or light style and the fonts, so a change in one shows
+in the other. Workspace also sets GNOME's accent color, at the first login and when you
+pick another one. "Apply appearance to apps" on the Appearance page in Settings turns
+that off.
 
 ## Try it in a window
 
@@ -52,16 +56,16 @@ WORKSPACE_BACKEND=winit bash desktop/dev-supervisor.sh
 ```
 
 This builds the compositor and starts the desktop in a window. Press Super for the
-overview, Super twice for the app grid, or Super+Space for the launcher. Your current
-desktop may take these keys for itself. Stop it with Ctrl+C. It uses the same settings
-as an installed Workspace.
+overview, double-tap it for the app grid, or press Super+Space for the launcher. Your
+current desktop may take these keys for itself. The lock screen covers only this window.
+Stop Workspace with Ctrl+C. It uses the same settings as an installed Workspace.
 
 ## When something goes wrong
 
-Ctrl+Alt+F3 opens a text console. The log of the last session is
-`~/.local/state/workspace/session.log`. Look through it before you attach it to an issue,
-because it can hold window titles and paths. Report security problems
-[in private](SECURITY.md).
+Ctrl+Alt+F3 opens a text console. The log is `~/.local/state/workspace/session.log`.
+Every login adds to it, after a line that starts with `=== workspace session start`. For an
+issue, copy only the part you need and read it first, because it can hold window titles
+and paths. Report security problems [in private](SECURITY.md).
 
 ## Data
 
@@ -70,11 +74,11 @@ internet in these cases:
 
 - The bar loads the album picture of the music that plays, from the address the player
   gives. It does not do that for Flatpak and Snap apps.
-- The AI tools page in Settings looks up the newest versions of the tools you have
+- The AI assistants page in Settings looks up the newest versions of the AI tools you have
   installed, for example at registry.npmjs.org, when you open it.
 - Things you turn on or start yourself: currency rates (European Central Bank),
-  extension and model downloads, widgets that load something, encrypted DNS, Voice,
-  the Magic Cursor and AI workspaces.
+  downloads of extensions, language models and AI tools, GitHub runners, widgets that load
+  something, encrypted DNS, Tailscale, Voice, the Magic Cursor and AI workspaces.
 
 ## Contributing
 

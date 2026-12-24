@@ -5,6 +5,7 @@
 | Arch, CachyOS | `arch/PKGBUILD` from a release archive, `arch/git/PKGBUILD` from source | Arch, December 2026 |
 | Fedora | `fedora/workspace-desktop.spec` | Fedora 44 |
 | openSUSE Tumbleweed | the same RPM recipe | December 2026 |
+| openSUSE Leap | the same RPM recipe | Leap 16.1 |
 | Ubuntu, Debian | `debian/build-deb.sh` | Ubuntu 26.04 |
 
 None of them is in a distribution or a public repository yet.
@@ -82,7 +83,8 @@ one from `source.sh` has none, so use the archive of a release for this. Save
 `workspace-v0.1.0-x86_64.tar.zst` as `workspace-v0.1.0.tar.zst` in the same folder.
 
 openSUSE Leap has no `gtk4-layer-shell`. The source package from Tumbleweed builds
-there without changes, and has to be in the same repository.
+there without changes. Add its `libgtk4-layer-shell0` and
+`typelib-1_0-Gtk4LayerShell-1_0` to the same release or repository.
 
 Arch:
 

@@ -79,10 +79,9 @@ feature branches. CodeRabbit is configured to review all three target branches;
 other review apps need equivalent repository access and branch coverage.
 
 Once the repository is public, GitHub offers branch protection for it. Protect
-`develop`, `preview`, and `main` against deletion and force pushes. Protect
-`v*` tags against updates and deletion
-as well; workflow checks cannot prevent a maintainer from moving an unprotected
-tag after publication. Require passing CI and resolved review
+`develop`, `preview`, and `main` against deletion and force pushes. Protect `v*`
+tags against updates and deletion as well; workflow checks cannot prevent a maintainer
+from moving an unprotected tag after publication. Require passing CI and resolved review
 conversations, and restrict release promotions to maintainers. The workflow's
 `PR target` check only reports violations until GitHub requires it for merging.
 Making the repository public is a separate maintainer decision.

@@ -13,10 +13,18 @@ There is no package repository yet, so a new version is a new download.
 | Arch, CachyOS | `sudo pacman -U ./workspace-desktop-*-x86_64.pkg.tar.zst` |
 | Fedora 44 | `sudo dnf install ./workspace-desktop-*.fc44.x86_64.rpm` |
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.tw.x86_64.rpm` |
-| openSUSE Leap 16.1 | `sudo zypper install --allow-unsigned-rpm ./*.lp161.x86_64.rpm`, with both files: Leap has no `gtk4-layer-shell` |
+| openSUSE Leap 16.1 | three files, see below |
 | Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb` |
 
 Each was tested in a virtual machine. Arch is also in daily use.
+
+Leap has no `gtk4-layer-shell`, so its two packages are on the releases page too. Download
+all three files and install them together:
+
+```sh
+sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.lp161.x86_64.rpm \
+    ./libgtk4-layer-shell0-*.rpm ./typelib-1_0-Gtk4LayerShell-*.rpm
+```
 
 Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
 Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
@@ -33,18 +41,38 @@ home folder instead.
 
 ## Extras
 
-The package manager offers these. Without one, only the part in the table is missing.
+Workspace starts without these. Without one, only the part in the table is missing.
 
 | package | for |
 | --- | --- |
 | `xwayland-satellite`, Xwayland | X11 apps |
-| `xdg-desktop-portal-wlr`, PipeWire, WirePlumber | screen sharing, sound |
+| `xdg-desktop-portal-wlr` | screen sharing |
+| PipeWire with `pipewire-pulse`, WirePlumber | sound |
+| the GStreamer plugins "good" and "bad" | screen recording |
 | NetworkManager, BlueZ | network and Bluetooth settings |
 | `bubblewrap` | desktop widgets |
+| `bsdtar` | extensions from the internet |
+| Python 3 | emptying old trash, account pictures |
 | `ddcutil` | brightness of external screens |
+
+dnf, zypper and apt install them with Workspace, except `ddcutil`. Ubuntu has no
+`xwayland-satellite`, so X11 apps do not start there yet. pacman installs none of them, but
+lists them with their Arch names after the installation.
 
 ## Go back
 
-Log out and choose your old desktop. To remove Workspace, turn its DNS server off in
-Settings first if you use it. Then remove the package `workspace-desktop`, for example
-with `sudo pacman -Rs workspace-desktop`. Your settings stay in `~/.config/workspace`.
+If you turned on the DNS server of Workspace, turn it off in Settings. Then log out and
+choose your old desktop. To remove Workspace, remove its package:
+
+| system | command |
+| --- | --- |
+| Arch, CachyOS | `sudo pacman -Rs workspace-desktop-bin` |
+| Fedora | `sudo dnf remove workspace-desktop` |
+| openSUSE | `sudo zypper remove workspace-desktop` |
+| Ubuntu | `sudo apt remove workspace-desktop` |
+
+A package you built from source on Arch is called `workspace-desktop-git`.
+
+Your settings stay in `~/.config/workspace`, logs and snapshots in
+`~/.local/state/workspace`, and extensions and other downloads in
+`~/.local/share/workspace`.
