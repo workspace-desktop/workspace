@@ -667,13 +667,22 @@ fn points() {
     hidden.app.buttons.clear();
     // Only Voice holds something down.
     manager.live_watch(&id, Some((640, 1)));
-    let hold = input(input::Gesture::Live(voice_protocol::live::Step::Hold {
-        keys: vec!["w".into()],
-        buttons: vec![voice_protocol::live::Button::Left],
-        look: None,
-        ms: 2000,
-    }));
-    let (reply, _cancel) = manager.live_input(&id, hold).unwrap();
+    let hold = || {
+        input(input::Gesture::Live(voice_protocol::live::Step::Hold {
+            keys: vec!["w".into()],
+            buttons: vec![voice_protocol::live::Button::Left],
+            look: None,
+            ms: 2000,
+        }))
+    };
+    // It refuses while the worker of the hidden screen holds the lock.
+    let end = Instant::now() + Duration::from_secs(5);
+    let (reply, _cancel) = loop {
+        match manager.live_input(&id, hold()) {
+            Err("Busy") if Instant::now() < end => std::thread::yield_now(),
+            asked => break asked.unwrap(),
+        }
+    };
     assert!(reply.recv_blocking().unwrap().is_ok());
     desk.until(&mut hidden, "the held button", |_, c| {
         !c.app.buttons.is_empty()
