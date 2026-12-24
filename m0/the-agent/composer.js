@@ -541,6 +541,13 @@ export function composer({ dir, cfg, width, submit, event, voiceButton, interact
         },
         resume(text) { fill(text); refresh(); },
         askMore(t = target) { target = t; guessed = false; entry.text = ''; back(); },
-        retry(t = target) { target = t; guessed = false; back(); },
+        // Without a destination, the sheet only comes back from the calendar form.
+        retry(t) {
+            if (t) {
+                target = t;
+                guessed = false;
+            }
+            back();
+        },
     };
 }

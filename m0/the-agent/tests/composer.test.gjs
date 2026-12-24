@@ -514,6 +514,10 @@ async function run() {
     click('Event');
     check(calendar && draft.entry.text === 'Draft', 'the form for a first choice');
     calendar = false;
+    draft.retry();
+    click('Event');
+    check(calendar && draft.entry.text === 'Draft', 'the form again after Back');
+    calendar = false;
     draft.openMenu();
     choose('Claude Code');
     click('Event');
