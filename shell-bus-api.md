@@ -15,6 +15,9 @@ not implemented.
 | `/org/theshell/Outputs` | `org.theshell.Outputs1` |
 | `/org/theshell/Diagnostics` | `org.theshell.Diagnostics1` |
 
+The name also serves `org.theshell.AgentWorkspaces1` at `/org/theshell/AgentWorkspaces`.
+The `workspace-agent` command talks to it, and `src/agent/mod.rs` defines it.
+
 ## Authorization and update semantics
 
 Properties and normal read methods are available to session-bus peers. Mutating
@@ -62,7 +65,7 @@ identified below. Do not assume every interface uses the same record format.
 | `ToggleVoice` | `() → ()` | Authorized; start a conversation with Voice or end it, for quick settings. The Core asks for consent itself once per login, and the microphone opens only when its label is on every screen |
 | `StopVoiceWork` | `() → ()` | Authorized; end all of Voice's work on the screens, as pressing Escape twice does |
 | `VoiceAllowed` | `() → as` | Authorized; the shipped entries of `lib/voice-limits.json` that the owner opened to Voice |
-| `AllowVoice` | `(s entry, b allow) → b` | Authorized; open a shipped entry to Voice or close it again. Opening needs a yes to a question that the Core writes itself. Password managers and code apps stay closed. `false` if the user said no |
+| `AllowVoice` | `(s entry, b allow) → b` | Authorized; open a shipped entry to Voice or close it again. Opening needs a yes to a question that the Core writes itself. Password managers and apps for sign-in codes stay closed. `false` if the user said no |
 | `SwitchStyle` | `(b dark) → ()` | Authorized; returns when every screen holds a copy of its picture. Write the color scheme right after, and the copies fade out |
 | `FadeLook` | `() → ()` | Authorized; the same for a new accent color |
 | `FadeWallpaper` | `() → ()` | Wallpaper only; the same for a wallpaper that took longer than the fade |

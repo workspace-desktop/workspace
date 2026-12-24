@@ -146,7 +146,7 @@ for changed system files. The DNS resolver is installed but not enabled.
 | Location | Installed files |
 | --- | --- |
 | `~/.local/lib/workspace/` | Compositor, UI components, tools, config defaults, update and restore scripts |
-| `~/.config/systemd/user/` | `workspace-*.service`, session target, Wayland socket, recovery timer, and the components' `root.conf` drop-ins |
+| `~/.config/systemd/user/` | `workspace-*` services, sockets, timers, the widgets path unit and the session target, and the components' `root.conf` drop-ins |
 | `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
 | `~/.local/bin/` | Links to `workspace-update`, `workspace-widget` and `workspace-agent`, and the start script `workspace-ext` |
 | `~/.local/share/applications/` | `org.theshell.Settings.desktop`, `org.theshell.Monitor.desktop` and `org.theshell.Tour.desktop` |

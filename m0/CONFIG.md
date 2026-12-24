@@ -139,8 +139,8 @@ it, and moves them back later. A shell profile never saves or changes `labs`.
 
 ## Search (`search`)
 
-What the launcher and the app grid search besides apps. Settings has it on the
-Search page.
+What the overview and the launcher search besides apps. The app grid searches apps
+only. Settings has the switches on the Search page.
 
 ```jsonc
 "search": {
@@ -1025,9 +1025,9 @@ Workspace keeps copies of the four files that make up your arrangement — `conf
 
 One is saved automatically when the compositor stops after running for at least two
 minutes, once per session. A configuration that lasted that long works. A power cut
-leaves no new one. **After three crashes in a row the
-session restores the newest of those by itself**, once per session, and says so in the
-log. A desktop that will not start cannot be repaired from the settings app that lives on
+leaves no new one. **After three crashes in a row, each within 30 seconds of the start,
+the session restores the newest of those by itself**, once per session, and says so in
+the log. A desktop that will not start cannot be repaired from the settings app that lives on
 it, so this does not wait to be asked.
 
 From the desktop: Settings → Shell Profiles → Restore points. From a TTY, when the
