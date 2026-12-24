@@ -553,6 +553,30 @@ impl Run<'_> {
         )
     }
 
+    /// Why a mount, an installed command or a service keeps this item, if one does.
+    fn used(&mut self, path: &Path, aliases: &[PathBuf]) -> Option<String> {
+        // Commands and services can change during a long run.
+        if self.uses_at.elapsed().as_secs() >= LIMIT {
+            self.uses = None;
+        }
+        let uses = self.uses.get_or_insert_with(|| {
+            self.uses_at = Instant::now();
+            Uses::snapshot(&self.cfg.folder, self.cfg.drive.is_some())
+        });
+        // An item without this list does not go, see `remove`.
+        let uses = uses.as_ref().ok()?;
+        self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
+        self.report.others = self.report.others.max(uses.others);
+        if uses.referenced(&self.cfg.folder.join(path), &self.cfg.marker)
+            || aliases
+                .iter()
+                .any(|alias| uses.referenced(alias, &self.cfg.marker))
+        {
+            return Some("An installed command or service refers to it.".into());
+        }
+        uses.mounted(path).err().map(|e| e.to_string())
+    }
+
     fn discover(&mut self, parent: &File, prefix: &Path, depth: u8) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         if settings::git_admin(parent)? {
@@ -680,26 +704,8 @@ impl Run<'_> {
                 {
                     item.reason = Some("Only you can remove a whole project.".into());
                 }
-                // Commands and services can change during a long run.
-                if self.uses_at.elapsed().as_secs() >= LIMIT {
-                    self.uses = None;
-                }
-                if let Ok(uses) = self.uses.get_or_insert_with(|| {
-                    self.uses_at = Instant::now();
-                    Uses::snapshot(&self.cfg.folder, self.cfg.drive.is_some())
-                }) {
-                    self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
-                    self.report.others = self.report.others.max(uses.others);
-                    if let Err(e) = uses.mounted(&path) {
-                        item.reason = Some(e.to_string());
-                    }
-                    if uses.referenced(&self.cfg.folder.join(&path), &self.cfg.marker)
-                        || aliases
-                            .iter()
-                            .any(|alias| uses.referenced(alias, &self.cfg.marker))
-                    {
-                        item.reason = Some("An installed command or service refers to it.".into());
-                    }
+                if let Some(reason) = self.used(&path, &aliases) {
+                    item.reason = Some(reason);
                 }
                 if let Err(e) = writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0)) {
                     self.report.skipped += 1;
@@ -836,6 +842,17 @@ impl Run<'_> {
             return Err(Error::other(reason));
         }
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
+        if self.uses_at.elapsed().as_secs() >= LIMIT {
+            // Checking a large item takes minutes, enough for a new reference to it.
+            let aliases = self.drive.as_ref().map(|drive| drive.aliases(path));
+            if let Some(reason) = self.used(path, &aliases.unwrap_or_default()) {
+                return Err(Error::other(reason));
+            }
+            check(
+                matches!(self.uses, Some(Ok(_))),
+                "Could not check which files are open.",
+            )?;
+        }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
             return Err(e);

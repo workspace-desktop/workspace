@@ -513,6 +513,16 @@ fn cases() {
     late.wait().unwrap();
     assert!(result.unwrap_err().to_string().contains("process"));
     assert!(folder.join(name).join(leaf).exists());
+    // An installed command that appears while a large item is checked keeps it.
+    let command = home.join(".local/bin/late");
+    symlink(folder.join(name).join(leaf), &command).unwrap();
+    let before = rustix::fs::fstat(&original).unwrap();
+    run.uses_at -= std::time::Duration::from_secs(111);
+    let result = run.remove(&fd, name, &original, &before, None, None);
+    fs::remove_file(&command).unwrap();
+    assert!(result.unwrap_err().to_string().contains("refers to it"));
+    assert!(folder.join(name).join(leaf).exists());
+    run.uses = Some(Uses::snapshot(&folder, false));
     let slot = run.prepare(&fd, name, &original, 0).unwrap();
     fs::rename(folder.join(name), folder.join(&slot)).unwrap();
     let inner = run
