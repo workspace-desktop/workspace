@@ -107,7 +107,8 @@ Widgets:
 | `.shot-dim` / `.shot-pill` / `.shot-region` / `.shot-hint` | screenshot overlay chrome |
 | `.shot-chosen` / `.shot-veil` | screenshot Screen mode on several screens: the frame around the chosen screen, the veil over the others |
 | `.identify-badge` / `.identify-number` / `.identify-name` | the numbered screen badges in Settings → Displays and the screenshot tool (`.shot-badge-chosen` marks the chosen screen's badge in the screenshot tool) |
-| `.wp-dark` / `.wp-light` | wallpaper fallback fills |
+| `.wp-dark` / `.wp-light` | the desktop beside an image that leaves margins, and the base under everything |
+| `.wp-none` | added to them while there is no image. It paints a gradient, which `background` on `.wp-dark` or `.wp-light` in a theme replaces |
 | `.toast` / `.toast-critical` | notification toasts; a critical one also gets the second class |
 | `.toast-app` / `.toast-summary` / `.toast-body` | a toast's app name, title and body |
 | `.toast-action` / `.toast-close` | a toast's action buttons and its close button |
