@@ -1,0 +1,144 @@
+/* Garden. Keep the desktop flat and reserve color for the current choice. */
+:root {
+  --workspace-surface-tint: light-dark(#f6f5f4, #181818);
+  --workspace-panel-tint: light-dark(#ffffff, #303030);
+  --workspace-panel-fg: light-dark(#191919, #ffffff);
+  --workspace-backdrop-tint: light-dark(#f6f5f4, #242424);
+  --workspace-accent-fg: var(--workspace-accent-text);
+}
+
+.bar-surface, .workspace-launcher {
+  background: var(--workspace-surface-bg);
+  color: var(--workspace-panel-fg);
+}
+.taskbar-item, .grid-cell, .start-cell, .start-tile, .kickoff-app, .placeholder-app { border-radius: 14px; }
+.taskbar-item:hover, .grid-cell:hover, .start-cell:hover, .start-tile:hover,
+.kickoff-app:hover, .start-list row:hover, .workspace-launcher row:not(:selected):hover {
+  background: alpha(var(--workspace-panel-fg), 0.1);
+}
+
+.magic .sheet, .shot-pill, .shot-audio-menu, .workspace-menu, .toast {
+  background: var(--workspace-panel-bg);
+  color: var(--workspace-panel-fg);
+  border-radius: 20px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+}
+.workspace-menu, .toast:not(.toast-critical) { border: 1px solid alpha(currentColor, 0.09); }
+.workspace-menu separator { background: alpha(var(--workspace-panel-fg), 0.12); }
+.quick-settings { padding: 16px; }
+.notif-row, .qs-sub { background: alpha(currentColor, 0.06); border-radius: 14px; }
+.qs-pill, .qs-chev, .qs-round, .toast-action, .notif-clear,
+.magic button:not(.row), .workspace-setup button, .settings-dialog button,
+.prompt-card button, .workspace-trial button, .settings-card button:not(.flat):not(.up):not(.down) {
+  border-radius: 99px;
+  font-weight: 600;
+}
+.qs-pill { min-height: 34px; padding: 7px 16px; }
+.qs-split-main { border-radius: 99px 0 0 99px; }
+.qs-chev { border-radius: 0 99px 99px 0; }
+.magic button:not(.flat):not(.send):not(:checked),
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action),
+.workspace-setup button:not(.flat):not(.suggested-action),
+.placeholder-app,
+.monitor-switcher button:not(:checked),
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter),
+.qs-pill:not(:checked), .qs-round, .toast-action, .notif-clear,
+.prompt-card button:not(.suggested-action), .settings-card button:not(.flat):not(.up):not(.down):not(:checked):not(.suggested-action):not(.destructive-action) {
+  background: alpha(currentColor, 0.09);
+  color: inherit;
+  border-color: transparent;
+  box-shadow: none;
+}
+.magic button:not(.flat):not(.send):not(:checked):hover,
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action):hover,
+.workspace-setup button:not(.flat):not(.suggested-action):hover,
+.placeholder-app:hover,
+.monitor-switcher button:not(:checked):hover,
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter):hover,
+.qs-pill:not(:checked):hover, .qs-round:hover, .toast-action:hover, .notif-clear:hover,
+.prompt-card button:not(.suggested-action):hover, .settings-card button:not(.flat):not(.up):not(.down):not(:checked):not(.suggested-action):not(.destructive-action):hover {
+  background: alpha(currentColor, 0.15);
+}
+.qs-pill:not(:checked):active, .qs-round:active, .toast-action:active, .notif-clear:active {
+  background: alpha(currentColor, 0.22);
+}
+.magic .send, .magic button:checked, .monitor-switcher button:checked,
+.shot-pill button.shot-on, .shot-pill button:checked,
+.qs-pill:checked, .qs-chev.on, .settings-segment:checked,
+.settings-choice button:checked, button.suggested-action, .day-number.today,
+.workspace-launcher row:selected {
+  background: var(--workspace-accent);
+  color: var(--workspace-accent-fg);
+}
+.qs-pill:checked:hover, .qs-chev.on:hover, button.suggested-action:hover, .settings-segment:checked:hover {
+  box-shadow: inset 0 0 0 2px alpha(currentColor, 0.25);
+}
+.qs-pill:checked:active, button.suggested-action:active { box-shadow: inset 0 0 0 3px alpha(currentColor, 0.4); }
+.day-number, .start-list row, .workspace-launcher row { border-radius: 12px; }
+.workspace-menu .day-name, .day-number.other-month, .toast-app, .notif-app, .notif-when { opacity: 0.8; }
+.quick-settings scale .scale-track, .settings-card scale .scale-track {
+  background: alpha(var(--workspace-panel-fg), 0.16);
+  border: none;
+}
+.quick-settings scale .scale-thumb, .settings-card scale .scale-thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.14);
+}
+.workspace-grid {
+  background: var(--workspace-backdrop-bg);
+  color: var(--workspace-panel-fg);
+  border-radius: 20px 20px 0 0;
+}
+.sort-bar button:not(.suggested-action), .folder-head button, .folder-head label {
+  color: var(--workspace-panel-fg);
+}
+.sort-bar button:not(.suggested-action), .folder-head button {
+  background: alpha(currentColor, 0.09);
+}
+.sort-bar button:not(.suggested-action):hover, .folder-head button:hover { background: alpha(currentColor, 0.16); }
+.page-dot { background: alpha(var(--workspace-panel-fg), 0.35); }
+.page-dot.current { background: var(--workspace-panel-fg); }
+.grid-label, .workspace-launcher list, .workspace-launcher row:not(:selected) { color: var(--workspace-panel-fg); }
+.workspace-launcher { border-radius: 16px; }
+
+.workspace-setup, .workspace-placeholder, .settings-dialog, .workspace-monitor,
+.workspace-settings, .workspace-trial, .prompt-card {
+  background: var(--workspace-backdrop-tint);
+  color: var(--workspace-panel-fg);
+}
+.prompt-card { border-radius: 20px; box-shadow: 0 5px 16px rgba(0,0,0,0.13); }
+.settings-sidebar { background: light-dark(#ebebeb, #2e2e2e); }
+.workspace-setup .titlebar, .workspace-placeholder .titlebar, .settings-dialog .titlebar,
+.workspace-monitor .titlebar, .workspace-settings .titlebar, .workspace-trial .titlebar, .settings-card, .monitor-tile, .workspace-setup .boxed-list {
+  background: var(--workspace-panel-tint);
+  color: var(--workspace-panel-fg);
+}
+.settings-nav-group, .settings-sidebar row label, .settings-nav-row image,
+.titlebar button image, .apps-category-icon, .prompt-title, .prompt-body { color: var(--workspace-panel-fg); }
+.settings-nav-group, .settings-row-subtitle, .dim-label, .search-header, .search-subtitle { opacity: 0.8; }
+.settings-sidebar row:selected { background: alpha(currentColor, 0.12); }
+.settings-badge, .settings-problem, .ts-notice-warning { color: light-dark(#674400, #f8d675); }
+.settings-badge-on { color: light-dark(#074f28, #8ff0a4); }
+.workspace-menu .menu-item-destructive { color: light-dark(#a30e23, #ff9999); }
+.settings-dialog entry, .magic entry, .workspace-settings entry, .workspace-placeholder entry,
+.settings-search, .workspace-menu entry, .workspace-launcher entry, .prompt-card entry, .start-search-field {
+  color: var(--workspace-panel-fg);
+  background: alpha(currentColor, 0.08);
+  border: 1px solid transparent;
+  border-radius: 99px;
+}
+
+.settings-row-sep, .settings-split-sep { background: alpha(var(--workspace-panel-fg), 0.1); }
+.settings-row, .settings-sidebar row, .workspace-setup row { border-radius: 10px; }
+.settings-row:hover, .settings-sidebar row:not(:selected):hover, .workspace-setup row:hover {
+  background: alpha(var(--workspace-panel-fg), 0.06);
+}
+.magic .dim-label, .shot-audio-menu image, .shot-hint, .monitor-level,
+.workspace-setup button.flat, .settings-dialog button.flat, .workspace-monitor button.flat, .workspace-trial button.flat,
+.workspace-setup list, .workspace-placeholder list { color: var(--workspace-panel-fg); }
+.shot-pill label, .shot-audio-menu label { color: inherit; }
+.workspace-placeholder list, .workspace-placeholder row { background: transparent; }
+.monitor-badge-rust { color: light-dark(#752500, #ffb08a); }
+.monitor-badge-js { color: light-dark(#063d70, #a8d1ff); }
+.monitor-badge-x11 { color: light-dark(#224e07, #c6f0aa); }
+.monitor-badge-stale { color: light-dark(#644200, #f8d675); }

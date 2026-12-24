@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /m0/the-core
+    directory: /desktop/workspace-core
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -12,7 +12,7 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: cargo
-    directory: /m0/the-resolver
+    directory: /desktop/workspace-resolver
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

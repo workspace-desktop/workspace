@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Workspace Shell
+Comment=From-scratch Wayland desktop shell
+Exec=/usr/local/bin/workspace-checkout-session
+Type=Application
+DesktopNames=Workspace

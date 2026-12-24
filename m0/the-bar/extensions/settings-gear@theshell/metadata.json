@@ -1,9 +1,0 @@
-{
-  "uuid": "settings-gear@theshell",
-  "name": "Windowing mode",
-  "description": "A gear menu to set the current workspace's windowing mode.",
-  "version": "1",
-  "position": "end",
-  "order": 100,
-  "api-version": 1
-}

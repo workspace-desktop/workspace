@@ -1,0 +1,10 @@
+{
+  "uuid": "app-grid@workspace",
+  "name": "App grid",
+  "description": "Button that opens the application grid.",
+  "version": "1",
+  "position": "start",
+  "order": 30,
+  "auto-mount": false,
+  "api-version": 1
+}

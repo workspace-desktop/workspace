@@ -1,0 +1,10 @@
+{
+  "uuid": "script-widget@workspace",
+  "name": "Script Widget",
+  "description": "Runs executable scripts from its folder and shows their output in the bar. Set the refresh interval in the filename, such as name.30s.sh.",
+  "version": "1",
+  "position": "end",
+  "order": 20,
+  "api-version": 1,
+  "auto-mount": false
+}

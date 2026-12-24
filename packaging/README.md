@@ -18,16 +18,16 @@ All recipes call `stage.sh`, which puts the same files in the same places:
 | `/usr/bin/workspace-session` | started by the login screen |
 | `/usr/share/applications` | Settings, Workspace Monitor and the tour |
 | `/usr/share/wayland-sessions/workspace.desktop` | the entry on the login screen |
-| `/etc/pam.d/the-lock` | who may unlock the screen, from `pam/` |
+| `/etc/pam.d/workspace-lock` | who may unlock the screen, from `pam/` |
 
 Nothing starts by itself. Log out and choose Workspace on the login screen.
 
 ## Together with an install from the repository
 
-`m0/session/install-systemd-session.sh` installs into the home folder. Such an
+`desktop/session/install-systemd-session.sh` installs into the home folder. Such an
 install wins over the package for that user, so a developer can keep both. To use
 the package instead, remove the home install as described in
-[Removal](../m0/RUNNING-AS-A-SESSION.md#removal). Take the `root.conf` files under
+[Removal](../desktop/RUNNING-AS-A-SESSION.md#removal). Take the `root.conf` files under
 `~/.config/systemd/user/workspace-*.service.d` away too. They also apply to the units
 of the package and would send it to the removed files.
 
@@ -50,8 +50,8 @@ Build the six crates in release mode, with Rust 1.89 or newer:
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target
-for crate in the-core the-voice the-scratch the-storage the-usage the-resolver; do
-    cargo build --release --locked --manifest-path m0/$crate/Cargo.toml
+for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver; do
+    cargo build --release --locked --manifest-path desktop/$crate/Cargo.toml
 done
 ```
 

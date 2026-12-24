@@ -14,7 +14,7 @@ supervisor terminal. Redact personal paths, window titles, and other private dat
 For display problems, include your monitor arrangement and, if the shell responds:
 
 ```sh
-busctl --user call org.theshell.Core /org/theshell/Outputs org.theshell.Outputs1 GetState
+busctl --user call org.workspacedesktop.Core /org/workspacedesktop/Outputs org.workspacedesktop.Outputs1 GetState
 ```
 
 Describe the task you want a feature to support and any relevant behavior in other

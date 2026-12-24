@@ -4,33 +4,33 @@
 
 | Path | Contents |
 | --- | --- |
-| `m0/the-core/` | Rust/Smithay compositor, rendering, input, layouts, workspaces, D-Bus, and private control channels |
-| `m0/the-bar/` | GJS/GTK4 bar host and its built-in extensions |
-| `m0/the-launcher/`, `m0/the-grid/` | Launcher and app grid, with shared application discovery |
-| `m0/the-search/` | Shared JavaScript module for search: sums, units, currencies, and actions |
-| `m0/the-wallpaper/` | Wallpaper and desktop UI |
-| `m0/the-widgets/` | Desktop widgets, which run in a sandbox, and the `workspace-widget` command |
-| `m0/the-placeholder/` | The window that asks what to open in a new place of a layout |
-| `m0/the-settings/` | Settings application |
-| `m0/the-notifications/` | Notification service and toast UI |
-| `m0/the-shot/`, `m0/the-prompt/`, `m0/the-portal/` | Capture UI, system prompts, and desktop portal integration |
-| `m0/the-intro/`, `m0/the-setup/` | Intro animation and first-run setup |
-| `m0/the-tour/` | Open House, the desktop tour; runs only while it is open |
-| `m0/the-theme/` | Shared JavaScript theme module, not a separate service |
-| `m0/the-voice/`, `m0/voice-protocol/` | Voice, a Rust program of its own, and the protocol it shares with the compositor |
-| `m0/live-tree/`, `m0/live-reflex/`, `m0/workspace-chatgpt/` | Rust libraries that only Voice uses |
-| `m0/the-agent/` | Magic Cursor and the windows for T3 Code threads |
-| `m0/the-scratch/`, `m0/the-storage/`, `m0/the-usage/` | Small Rust programs for scratch space clean-up, disk use, and the usage history |
-| `m0/the-resolver/` | Optional Rust DNS daemon and privileged configuration helper |
-| `m0/session/` | Installers, session wrappers, systemd units, update and recovery scripts |
-| `m0/config/` | Defaults, presets, and example themes |
-| `m0/tools/` | Extension CLI and Workspace Monitor |
+| `desktop/workspace-core/` | Rust/Smithay compositor, rendering, input, layouts, workspaces, D-Bus, and private control channels |
+| `desktop/workspace-bar/` | GJS/GTK4 bar host and its built-in extensions |
+| `desktop/workspace-launcher/`, `desktop/workspace-grid/` | Launcher and app grid, with shared application discovery |
+| `desktop/workspace-search/` | Shared JavaScript module for search: sums, units, currencies, and actions |
+| `desktop/workspace-wallpaper/` | Wallpaper and desktop UI |
+| `desktop/workspace-widgets/` | Desktop widgets, which run in a sandbox, and the `workspace-widget` command |
+| `desktop/workspace-placeholder/` | The window that asks what to open in a new place of a layout |
+| `desktop/workspace-settings/` | Settings application |
+| `desktop/workspace-notifications/` | Notification service and toast UI |
+| `desktop/workspace-shot/`, `desktop/workspace-prompt/`, `desktop/workspace-portal/` | Capture UI, system prompts, and desktop portal integration |
+| `desktop/workspace-intro/`, `desktop/workspace-setup/` | Intro animation and first-run setup |
+| `desktop/workspace-tour/` | Open House, the desktop tour; runs only while it is open |
+| `desktop/workspace-theme/` | Shared JavaScript theme module, not a separate service |
+| `desktop/workspace-voice/`, `desktop/voice-protocol/` | Voice, a Rust program of its own, and the protocol it shares with the compositor |
+| `desktop/live-tree/`, `desktop/live-reflex/`, `desktop/workspace-chatgpt/` | Rust libraries that only Voice uses |
+| `desktop/workspace-assistant/` | Magic Cursor and the windows for T3 Code threads |
+| `desktop/workspace-scratch/`, `desktop/workspace-storage/`, `desktop/workspace-usage/` | Small Rust programs for scratch space clean-up, disk use, and the usage history |
+| `desktop/workspace-resolver/` | Optional Rust DNS daemon and privileged configuration helper |
+| `desktop/session/` | Installers, session wrappers, systemd units, update and recovery scripts |
+| `desktop/config/` | Defaults, presets, and example themes |
+| `desktop/tools/` | Extension CLI and Workspace Monitor |
 | `packaging/` | Package recipes and the licence list |
 | `.github/` | CI, nightly packaging, and contribution templates |
-| `docs/`, `m0/docs/` | References |
+| `docs/`, `desktop/docs/` | References |
 
 The Rust crates have separate manifests and lockfiles. There is no root Cargo
-workspace. `m0/` is the current source directory, despite its milestone name.
+workspace. `desktop/` is the current source directory, despite its milestone name.
 Installed components live together under `~/.local/lib/workspace`; the resolver's
 privileged binaries live under `/usr/lib/workspace`.
 
@@ -50,7 +50,7 @@ The compositor renders the overview scene and some window chrome itself. GTK CSS
 styles GTK clients, not every pixel the compositor draws.
 
 Normal session-bus clients can read shell metadata. Privileged mutations check
-caller identity in `m0/the-core/src/authz.rs`. Capture and prompt control use
+caller identity in `desktop/workspace-core/src/authz.rs`. Capture and prompt control use
 private channels in `control.rs`; the screen capture protocols (wlr-screencopy and
 ext-image-copy-capture) have their own client authorization.
 These mechanisms do not isolate the desktop from a compromised unsandboxed process

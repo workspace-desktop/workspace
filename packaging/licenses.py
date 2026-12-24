@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes LICENSES.md: the credits from m0/the-settings/credits.json, then the
+"""Writes LICENSES.md: the credits from desktop/workspace-settings/credits.json, then the
 licence texts of every Rust package in the programs Workspace ships.
 
     packaging/licenses.py [--check]
@@ -16,8 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'LICENSES.md'
-CREDITS = 'm0/the-settings/credits.json'
-PROGRAMS = ['the-core', 'the-voice', 'the-scratch', 'the-storage', 'the-usage', 'the-resolver']
+CREDITS = 'desktop/workspace-settings/credits.json'
+PROGRAMS = ['workspace-core', 'workspace-voice', 'workspace-scratch', 'workspace-storage', 'workspace-usage', 'workspace-resolver']
 TARGETS = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
 MEDIA = re.compile(r'\.(ttf|otf|woff2?|ogg|oga|opus|wav|flac|mp3)$', re.I)
 LICENSE_FILE = re.compile(r'(licen[sc]e|copying|copyright|notice|unlicense)', re.I)
@@ -76,7 +76,7 @@ def packages():
         for target in TARGETS:
             meta = json.loads(subprocess.run(
                 ['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', target,
-                 '--manifest-path', str(ROOT / 'm0' / program / 'Cargo.toml')],
+                 '--manifest-path', str(ROOT / 'desktop' / program / 'Cargo.toml')],
                 check=True, stdout=subprocess.PIPE).stdout)
             by_id = {p['id']: p for p in meta['packages']}
             nodes = {n['id']: n for n in meta['resolve']['nodes']}

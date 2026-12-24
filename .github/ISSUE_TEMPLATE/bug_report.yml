@@ -41,8 +41,8 @@ body:
         For display or layout problems, describe your monitor arrangement.
         If the shell responds, paste the output of the command below.
       placeholder: |
-        busctl --user call org.theshell.Core /org/theshell/Outputs \
-          org.theshell.Outputs1 GetState
+        busctl --user call org.workspacedesktop.Core /org/workspacedesktop/Outputs \
+          org.workspacedesktop.Outputs1 GetState
       render: text
     validations:
       required: false

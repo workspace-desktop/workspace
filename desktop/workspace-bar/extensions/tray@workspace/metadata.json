@@ -1,0 +1,10 @@
+{
+  "uuid": "tray@workspace",
+  "name": "System tray",
+  "description": "System tray icons and menus for background apps.",
+  "version": "1",
+  "position": "end",
+  "order": 90,
+  "auto-mount": true,
+  "api-version": 1
+}

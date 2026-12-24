@@ -52,7 +52,7 @@ if command -v nmcli > /dev/null 2>&1; then
             echo "Reconnect $device to use its new DNS servers."
             failed="$failed $device"
         done
-        [ -z "$changed" ] || echo 'Your DNS servers from before are in ~/.local/state/theshell/dns-previous.json.'
+        [ -z "$changed" ] || echo 'Your DNS servers from before are in ~/.local/state/workspace/dns-previous.json.'
     else
         failed=' NetworkManager'
     fi

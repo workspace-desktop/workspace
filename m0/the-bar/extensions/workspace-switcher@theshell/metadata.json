@@ -1,9 +1,0 @@
-{
-  "uuid": "workspace-switcher@theshell",
-  "name": "Workspace switcher",
-  "description": "Shows the active workspace and a button to advance to the next.",
-  "version": "1",
-  "position": "start",
-  "order": 0,
-  "api-version": 1
-}

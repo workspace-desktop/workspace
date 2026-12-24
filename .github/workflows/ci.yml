@@ -146,7 +146,7 @@ jobs:
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
 
   core:
-    name: the-core · test + clippy
+    name: workspace-core · test + clippy
     # Skips Dependabot's action updates; see the header.
     if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
     runs-on: self-hosted
@@ -214,27 +214,27 @@ jobs:
           # A login gives every user such a folder. Tests take a lock in it.
           XDG_RUNTIME_DIR="$($AS_RUNNER mktemp -d)"
           export XDG_RUNTIME_DIR
-          for crate in voice-protocol live-reflex live-tree workspace-chatgpt the-voice; do
-            $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
-            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
+          for crate in voice-protocol live-reflex live-tree workspace-chatgpt workspace-voice; do
+            $AS_RUNNER cargo test --locked --manifest-path "desktop/$crate/Cargo.toml"
+            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "desktop/$crate/Cargo.toml" -- -D warnings
           done
 
       - name: Licence texts match the Rust packages
         run: $AS_RUNNER python3 -B packaging/licenses.py --check
 
       - name: Tests
-        working-directory: m0/the-core
+        working-directory: desktop/workspace-core
         run: $AS_RUNNER cargo test --locked
 
       - name: Clippy
-        working-directory: m0/the-core
+        working-directory: desktop/workspace-core
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
       - name: Scratch space, storage and usage helpers
         run: |
-          for crate in the-scratch the-storage the-usage; do
-            $AS_RUNNER cargo test --locked --manifest-path "m0/$crate/Cargo.toml"
-            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "m0/$crate/Cargo.toml" -- -D warnings
+          for crate in workspace-scratch workspace-storage workspace-usage; do
+            $AS_RUNNER cargo test --locked --manifest-path "desktop/$crate/Cargo.toml"
+            $AS_RUNNER cargo clippy --all-targets --locked --manifest-path "desktop/$crate/Cargo.toml" -- -D warnings
           done
 
       # Post-job steps run git as root in this directory. A build script or test can
@@ -251,7 +251,7 @@ jobs:
 
 
   resolver:
-    name: the-resolver · test + clippy
+    name: workspace-resolver · test + clippy
     # Skips Dependabot's action updates; see the header.
     if: ${{ !startsWith(github.head_ref, 'dependabot/github_actions/') }}
     runs-on: self-hosted
@@ -309,11 +309,11 @@ jobs:
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
 
       - name: Tests
-        working-directory: m0/the-resolver
+        working-directory: desktop/workspace-resolver
         run: $AS_RUNNER cargo test --locked
 
       - name: Clippy
-        working-directory: m0/the-resolver
+        working-directory: desktop/workspace-resolver
         run: $AS_RUNNER cargo clippy --all-targets --locked -- -D warnings
 
       # Post-job steps run git as root in this directory. A build script or test can
@@ -386,53 +386,53 @@ jobs:
 
       - name: Pure logic under node
         run: |
-          $AS_RUNNER node m0/the-bar/tests/homes.test.js
-          $AS_RUNNER node m0/the-bar/tests/items.test.js
-          $AS_RUNNER node m0/the-bar/tests/menuentry.test.js
-          $AS_RUNNER node m0/the-bar/tests/surface.test.js
-          $AS_RUNNER node m0/the-launcher/tests/app-search.test.js
-          $AS_RUNNER node m0/the-search/tests/calc.test.js
-          $AS_RUNNER node m0/the-search/tests/rates.test.js
-          $AS_RUNNER node m0/the-search/tests/providers.test.js
-          $AS_RUNNER node m0/the-theme/tests/accent.test.js
-          $AS_RUNNER node m0/the-theme/tests/app-styles.test.js
-          $AS_RUNNER node m0/the-theme/tests/bundled.test.js
-          $AS_RUNNER node m0/the-theme/tests/contract.test.js
-          $AS_RUNNER node m0/the-theme/tests/easing.test.js
-          $AS_RUNNER node m0/the-theme/tests/idle-exit.test.js
-          $AS_RUNNER node m0/the-theme/tests/search-field.test.js
-          $AS_RUNNER node m0/the-theme/tests/tooltip.test.js
-          $AS_RUNNER node m0/the-theme/tests/translucency.test.js
-          $AS_RUNNER node m0/the-grid/tests/lifecycle.test.js
-          $AS_RUNNER node m0/the-grid/tests/app-cache.test.js
-          $AS_RUNNER node m0/the-search/tests/actions.test.js
-          $AS_RUNNER node m0/the-settings/tests/labs.test.js
-          $AS_RUNNER node m0/session/tests/blocking-run.test.js
-          $AS_RUNNER node m0/the-portal/tests/appearance.test.js
-          $AS_RUNNER node m0/the-agent/tests/config.test.js
-          $AS_RUNNER node m0/the-agent/tests/magic.test.js
-          $AS_RUNNER node m0/the-agent/tests/menu.test.js
-          $AS_RUNNER node m0/the-agent/tests/transcript.test.js
-          $AS_RUNNER node m0/the-wallpaper/tests/swap.test.js
-          $AS_RUNNER node m0/the-wallpaper/tests/texture-cache.test.js
-          $AS_RUNNER node m0/the-widgets/tests/parts.mjs
-          $AS_RUNNER node m0/the-bar/tests/dash-model.test.js
-          $AS_RUNNER node m0/the-settings/tests/dash-size.test.js
-          $AS_RUNNER node m0/the-settings/tests/gestures-model.test.js
-          $AS_RUNNER node m0/the-settings/tests/models.test.js
-          $AS_RUNNER node m0/the-settings/tests/usage.test.js
-          $AS_RUNNER node m0/the-settings/tests/tmp-folder.test.js
-          $AS_RUNNER node --test m0/the-settings/tests/shortcuts.test.js
-          $AS_RUNNER node m0/the-bar/tests/fit.test.js
-          $AS_RUNNER node m0/the-bar/tests/ext-helpers.test.js
-          $AS_RUNNER node m0/the-bar/tests/mixer.test.js
-          $AS_RUNNER node m0/the-bar/tests/popover.test.js
-          $AS_RUNNER node m0/the-bar/tests/winlist.test.js
-          $AS_RUNNER node m0/the-theme/tests/night-light.test.js
-          $AS_RUNNER node m0/the-theme/tests/corners.test.js
-          $AS_RUNNER node m0/the-setup/tests/answers.test.js
-          $AS_RUNNER node --test m0/the-tour/tests/tour.test.js
-          $AS_RUNNER node m0/the-theme/tests/accent-sources.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/homes.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/items.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/menuentry.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/surface.test.js
+          $AS_RUNNER node desktop/workspace-launcher/tests/app-search.test.js
+          $AS_RUNNER node desktop/workspace-search/tests/calc.test.js
+          $AS_RUNNER node desktop/workspace-search/tests/rates.test.js
+          $AS_RUNNER node desktop/workspace-search/tests/providers.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/accent.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/app-styles.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/bundled.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/contract.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/easing.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/idle-exit.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/search-field.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/tooltip.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/translucency.test.js
+          $AS_RUNNER node desktop/workspace-grid/tests/lifecycle.test.js
+          $AS_RUNNER node desktop/workspace-grid/tests/app-cache.test.js
+          $AS_RUNNER node desktop/workspace-search/tests/actions.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/labs.test.js
+          $AS_RUNNER node desktop/session/tests/blocking-run.test.js
+          $AS_RUNNER node desktop/workspace-portal/tests/appearance.test.js
+          $AS_RUNNER node desktop/workspace-assistant/tests/config.test.js
+          $AS_RUNNER node desktop/workspace-assistant/tests/magic.test.js
+          $AS_RUNNER node desktop/workspace-assistant/tests/menu.test.js
+          $AS_RUNNER node desktop/workspace-assistant/tests/transcript.test.js
+          $AS_RUNNER node desktop/workspace-wallpaper/tests/swap.test.js
+          $AS_RUNNER node desktop/workspace-wallpaper/tests/texture-cache.test.js
+          $AS_RUNNER node desktop/workspace-widgets/tests/parts.mjs
+          $AS_RUNNER node desktop/workspace-bar/tests/dash-model.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/dash-size.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/gestures-model.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/models.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/usage.test.js
+          $AS_RUNNER node desktop/workspace-settings/tests/tmp-folder.test.js
+          $AS_RUNNER node --test desktop/workspace-settings/tests/shortcuts.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/fit.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/ext-helpers.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/mixer.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/popover.test.js
+          $AS_RUNNER node desktop/workspace-bar/tests/winlist.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/night-light.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/corners.test.js
+          $AS_RUNNER node desktop/workspace-setup/tests/answers.test.js
+          $AS_RUNNER node --test desktop/workspace-tour/tests/tour.test.js
+          $AS_RUNNER node desktop/workspace-theme/tests/accent-sources.test.js
 
       # Every GJS test runs on a private bus. notify.test.gjs claims the
       # org.freedesktop.Notifications name, which on a real session bus would hijack
@@ -440,121 +440,121 @@ jobs:
       # keep than two.
       - name: GJS modules on a private bus
         run: |
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/presets.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/filewatch.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/discovery.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
-          $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/security-model.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
-          $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m m0/the-theme/tests/app-styles-io.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/search-field.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-theme/tests/style-switch.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/apps.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/app-search-gio.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-search/tests/session.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-grid/tests/cache-io.test.js
-          $AS_RUNNER env XDG_CACHE_HOME=/tmp/grid-icon-test dbus-run-session -- gjs -m m0/the-grid/tests/icon-cache.test.js
-          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-bar/tests/bluetooth.test.gjs'
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/network.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-grid/tests/shape.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
-          $AS_RUNNER dbus-run-session -- bash m0/the-notifications/tests/authz.test.sh
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
-          $AS_RUNNER dbus-run-session -- bash m0/the-settings/tests/profile-apply.test.sh
-          $AS_RUNNER dbus-run-session -- bash m0/tools/workspace-ext/tests/cli.test.sh
-          $AS_RUNNER python3 -B m0/the-portal/tests/inhibit.test.py
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/selection.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/save.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/indicator.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-shot/tests/audio.test.js
-          $AS_RUNNER bash m0/the-shot/tests/rec-pipeline.test.sh
-          $AS_RUNNER python3 -B m0/the-portal/tests/polkit.test.py
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/rules.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-notifications/tests/fit.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/ask.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/registry.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/composer.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/destinations.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/t3.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-agent/tests/threads.test.gjs
-          $AS_RUNNER dbus-run-session -- bash m0/the-notifications/tests/daemon.test.sh
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/pins.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-wallpaper/tests/desktop-menu.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-widgets/tests/time.mjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/drive-health.test.gjs
-          $AS_RUNNER dbus-run-session -- sh -c 'WORKSPACE_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-settings/tests/bluetooth-pairing.test.gjs'
-          settings_tests=m0/the-settings/tests
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/config.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/presets.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/notify.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/screencast.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/filewatch.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/discovery.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/profile-apply.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/snapshot-restore.test.js
+          $AS_RUNNER dbus-run-session -- bash desktop/workspace-settings/tests/extensions-install.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/security-model.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/tools/workspace-monitor/tests/procs.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/about.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/screens.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/control.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/config-path.test.js
+          $AS_RUNNER env GSETTINGS_BACKEND=memory dbus-run-session -- gjs -m desktop/workspace-theme/tests/app-styles-io.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/search-field.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-theme/tests/style-switch.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/apps.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/app-search-gio.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-search/tests/session.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-grid/tests/cache-io.test.js
+          $AS_RUNNER env XDG_CACHE_HOME=/tmp/grid-icon-test dbus-run-session -- gjs -m desktop/workspace-grid/tests/icon-cache.test.js
+          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m desktop/workspace-bar/tests/bluetooth.test.gjs'
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/network.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-grid/tests/shape.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-launcher/tests/exec-line.test.js
+          $AS_RUNNER dbus-run-session -- bash desktop/workspace-notifications/tests/authz.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/identity.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/limits.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/mouse-reset.test.gjs
+          $AS_RUNNER dbus-run-session -- bash desktop/workspace-settings/tests/profile-apply.test.sh
+          $AS_RUNNER dbus-run-session -- bash desktop/tools/workspace-ext/tests/cli.test.sh
+          $AS_RUNNER python3 -B desktop/workspace-portal/tests/inhibit.test.py
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/selection.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/save.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/indicator.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-shot/tests/audio.test.js
+          $AS_RUNNER bash desktop/workspace-shot/tests/rec-pipeline.test.sh
+          $AS_RUNNER python3 -B desktop/workspace-portal/tests/polkit.test.py
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/rules.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-notifications/tests/fit.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/ask.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/registry.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/composer.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/destinations.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/t3.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-assistant/tests/threads.test.gjs
+          $AS_RUNNER dbus-run-session -- bash desktop/workspace-notifications/tests/daemon.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/pins.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-wallpaper/tests/desktop-menu.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-widgets/tests/time.mjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/drive-health.test.gjs
+          $AS_RUNNER dbus-run-session -- sh -c 'WORKSPACE_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m desktop/workspace-settings/tests/bluetooth-pairing.test.gjs'
+          settings_tests=desktop/workspace-settings/tests
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" gjs -m "$settings_tests/users-privacy.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" gjs -m "$settings_tests/avatar.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" python3 -B "$settings_tests/change-password.test.py"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" python3 -B "$settings_tests/trash-cleanup.test.py"
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/restore-points.test.js
-          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-settings/tests/power-profiles.test.gjs'
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/instruction-block.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/scratch-instructions.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/github-runners.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/screenshots.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/icon-file.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/agent-instructions.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/dialog.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/menu-logo.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/intro-wait.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/camera.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/microphone.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/mpris-cards.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/media-art.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/media-sandbox.test.gjs
-          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m m0/the-theme/tests/clicks.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/thumbs.test.gjs
-          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m m0/the-bar/tests/power-profiles.test.gjs'
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/agent-workspaces.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/night-light.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/quarantine.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/update.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-bar/tests/voice.test.gjs
-          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m m0/the-grid/tests/sort-bar.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/search-index.test.gjs
-          $AS_RUNNER python3 -B m0/the-settings/tests/private-buses.py --broadway gjs -m m0/the-settings/tests/storage.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/restore-points.test.js
+          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m desktop/workspace-settings/tests/power-profiles.test.gjs'
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/instruction-block.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/scratch-instructions.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/github-runners.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/screenshots.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/icon-file.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/agent-instructions.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/dialog.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/menu-logo.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/intro-wait.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/camera.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/microphone.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/mpris-cards.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/media-art.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/media-sandbox.test.gjs
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-theme/tests/clicks.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/thumbs.test.gjs
+          $AS_RUNNER dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m desktop/workspace-bar/tests/power-profiles.test.gjs'
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/agent-workspaces.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/faults.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/load-race.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/media.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/night-light.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/quarantine.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/taskbar.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/update.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/voice.test.gjs
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-grid/tests/sort-bar.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/search-index.test.gjs
+          $AS_RUNNER python3 -B desktop/workspace-settings/tests/private-buses.py --broadway gjs -m desktop/workspace-settings/tests/storage.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/themes.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/pages-build.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/controls.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/users-privacy-controls.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/idle-controls.test.gjs"
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/clock.test.gjs"
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/network-tailscale.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/intro-preview.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/voice.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/voice-memory.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/local-models.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/ai-tools.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/scratch.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/active-config.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/agent-workspaces.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/displays.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/gamepad.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/gestures-page.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/mouse-apps-startup.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/night-light.test.gjs
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-settings/tests/widgets.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/network-tailscale.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/intro-preview.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/voice.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/voice-memory.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/local-models.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/ai-tools.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/scratch.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/active-config.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/agent-workspaces.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/displays.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/gamepad.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/gestures-page.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/mouse-apps-startup.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/night-light.test.gjs
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/page-patches.test.js
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/widgets.test.gjs
           $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m "$settings_tests/security-pages.test.gjs"
-          $AS_RUNNER dbus-run-session -- bash m0/the-setup/tests/undo.test.sh
-          $AS_RUNNER dbus-run-session -- gjs -m m0/the-tour/tests/world.test.gjs
+          $AS_RUNNER dbus-run-session -- bash desktop/workspace-setup/tests/undo.test.sh
+          $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-tour/tests/world.test.gjs
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -622,24 +622,24 @@ jobs:
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
       - name: Isolated installer and packaging tests
-        run: $AS_RUNNER python3 m0/session/tests/install-update.test.py
+        run: $AS_RUNNER python3 desktop/session/tests/install-update.test.py
 
       - name: Session script tests
         run: |
           $AS_RUNNER bash packaging/tests/resolver-off.test.sh
-          $AS_RUNNER bash m0/session/tests/run-gjs.test.sh
-          $AS_RUNNER bash m0/session/tests/autostart-show-in.test.sh
-          $AS_RUNNER bash m0/the-shot/tests/run-output-chooser.test.sh
-          $AS_RUNNER bash m0/the-shot/tests/run-shot.test.sh
-          $AS_RUNNER bash m0/session/tests/dev-app-pids.test.sh
-          $AS_RUNNER bash m0/session/tests/dev-supervisor-log.test.sh
-          $AS_RUNNER bash m0/the-launcher/tests/run-launcher.test.sh
-          $AS_RUNNER bash m0/the-grid/tests/run-grid.test.sh
-          $AS_RUNNER bash m0/the-shot/tests/run-recorder.test.sh
-          $AS_RUNNER bash m0/session/tests/session-wrapper.test.sh
-          $AS_RUNNER bash m0/session/tests/recover-components.test.sh
-          $AS_RUNNER bash m0/session/tests/dev-supervisor-relaunch.test.sh
-          $AS_RUNNER bash m0/session/tests/x11-bridge.test.sh
+          $AS_RUNNER bash desktop/session/tests/run-gjs.test.sh
+          $AS_RUNNER bash desktop/session/tests/autostart-show-in.test.sh
+          $AS_RUNNER bash desktop/workspace-shot/tests/run-output-chooser.test.sh
+          $AS_RUNNER bash desktop/workspace-shot/tests/run-shot.test.sh
+          $AS_RUNNER bash desktop/session/tests/dev-app-pids.test.sh
+          $AS_RUNNER bash desktop/session/tests/dev-supervisor-log.test.sh
+          $AS_RUNNER bash desktop/workspace-launcher/tests/run-launcher.test.sh
+          $AS_RUNNER bash desktop/workspace-grid/tests/run-grid.test.sh
+          $AS_RUNNER bash desktop/workspace-shot/tests/run-recorder.test.sh
+          $AS_RUNNER bash desktop/session/tests/session-wrapper.test.sh
+          $AS_RUNNER bash desktop/session/tests/recover-components.test.sh
+          $AS_RUNNER bash desktop/session/tests/dev-supervisor-relaunch.test.sh
+          $AS_RUNNER bash desktop/session/tests/x11-bridge.test.sh
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the
@@ -672,7 +672,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [the-core, the-resolver, the-scratch, the-storage, the-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt, the-voice]
+        crate: [workspace-core, workspace-resolver, workspace-scratch, workspace-storage, workspace-usage, voice-protocol, live-reflex, live-tree, workspace-chatgpt, workspace-voice]
     steps:
       # Repository code from an earlier job may have written here, and the checkout
       # below runs git in this directory as root.
@@ -736,7 +736,7 @@ jobs:
       - name: cargo deny check
         env:
           CRATE: ${{ matrix.crate }}
-        run: $AS_RUNNER cargo deny --log-level warn --manifest-path "m0/$CRATE/Cargo.toml" --config deny.toml check
+        run: $AS_RUNNER cargo deny --log-level warn --manifest-path "desktop/$CRATE/Cargo.toml" --config deny.toml check
 
       # Post-job steps run git as root in this directory. A build script or test can
       # leave a detached process behind, so stop every uid 65532 process, give the

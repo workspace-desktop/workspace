@@ -1,0 +1,45 @@
+// Earlier versions of the themes Workspace ships.
+//
+// Picking a theme in Settings copies its file to the user's theme.css, so an
+// update of the bundled file does not reach that copy. A theme.css that is
+// still byte for byte one of the versions below was never edited. The theme
+// loader then uses the bundled file as it is now, and leaves the user's file
+// alone. An edited theme.css matches nothing here and loads as it is.
+//
+// After a change to a bundled theme, add its new SHA-256 to the end of its
+// list and keep the old ones (tests/bundled.test.js prints it). A renamed
+// theme keeps its list under the new file name.
+
+export const BUNDLED = {
+    'theme.example.css': [
+        'bc3e2e2a82c7bd1c2dd19ad9a1a8e19948d994f6afc7848be40a90e7cec4a7a2',
+    ],
+    'themes/workspace.css': [
+        '6a32bfcc9304b9ce33ddc81a98e025b7e89cff31410c56de7a4ece2ee7787503',
+    ],
+    'themes/garden.css': [
+        'f5481331f5ef36309e6a6506ee0e8192aef075c70a8b55a26501975faf502b25',
+    ],
+    'themes/mono.css': [
+        'c7200b56987dd5ef8f303d0b39b02b6e5c5a8bcd17bd9e023ee97db19eb474a0',
+    ],
+    'themes/nord.css': [
+        '9684969a57454abe58515f466b43578bb82d6e4a8f5f839059a742b8b4c122b7',
+    ],
+    'themes/plan9.css': [
+        '0a9e2884190d3088e71b82dc2e9e3d929ef62b57c1f93b54b3dc301af43b4ee4',
+    ],
+    'themes/sunset.css': [
+        '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',
+    ],
+};
+
+/**
+ * The file under desktop/config that `text` is an unedited copy of, in its present
+ * or an earlier version, or null. `sha256(text)` returns the hex digest.
+ */
+export function bundledThemeFile(text, sha256) {
+    if (!text) return null;
+    const sum = sha256(text);
+    return Object.keys(BUNDLED).find((file) => BUNDLED[file].includes(sum)) ?? null;
+}

@@ -1,0 +1,74 @@
+@define-color workspace_panel_fg #eceaf0;
+@define-color workspace_panel_tint #141418;
+@define-color workspace_backdrop_tint #19191d;
+@define-color workspace_accent @theme_selected_bg_color;
+@define-color workspace_accent_fg @theme_selected_fg_color;
+/* workspace-monitor — app stylesheet (APPLICATION priority). The user's theme.css
+ * (USER priority) can override any class here. Same dark language as workspace-settings. */
+
+window.workspace-monitor { background: #1e1e22; color: @workspace_panel_fg; }
+window.workspace-monitor headerbar, window.workspace-monitor .titlebar {
+  background: @workspace_backdrop_tint; color: @workspace_panel_fg;
+  border-bottom: 1px solid alpha(currentColor, 0.08); box-shadow: none; min-height: 42px;
+}
+/* Window controls as in workspace-settings: the disc is painted on the image, the
+ * button box stays clear in every state (themes like WhiteSur stretch it to the
+ * full header height), and close turns red with a white X under the pointer. */
+window.workspace-monitor headerbar windowcontrols button,
+window.workspace-monitor headerbar windowcontrols button:hover,
+window.workspace-monitor headerbar windowcontrols button:active,
+window.workspace-monitor headerbar windowcontrols button:checked,
+window.workspace-monitor headerbar windowcontrols button:backdrop {
+  color: @workspace_panel_fg; background: none; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 3px;
+}
+window.workspace-monitor headerbar windowcontrols button image {
+  -gtk-icon-size: 16px; color: @workspace_panel_fg; background: alpha(currentColor, 0.1); border-radius: 99px; padding: 4px;
+}
+window.workspace-monitor headerbar windowcontrols button:hover image { background: alpha(currentColor, 0.2); }
+window.workspace-monitor headerbar windowcontrols button:active image { background: alpha(currentColor, 0.3); }
+window.workspace-monitor headerbar windowcontrols button.close:hover image { background: #d6303a; color: #ffffff; }
+window.workspace-monitor headerbar windowcontrols button.close:active image { background: #a8232b; color: #ffffff; }
+
+/* View switcher pills in the header */
+.monitor-switcher button { background: alpha(currentColor, 0.08); color: @workspace_panel_fg; border: none; box-shadow: none; border-radius: 99px; padding: 4px 14px; min-height: 0; }
+.monitor-switcher button:checked { background: @workspace_accent; color: @workspace_accent_fg; }
+
+/* Summary tiles */
+.monitor-tile { background: alpha(currentColor, 0.06); border-radius: 14px; padding: 10px 14px; }
+.monitor-tile-value { font-size: 20px; font-weight: 700; }
+.monitor-tile-label { font-size: 11px; opacity: 0.7; }
+.monitor-badge-stale { background: alpha(#f5c451, 0.2); color: #f5c451; border-radius: 99px; padding: 2px 10px; font-size: 11px; font-weight: 600; }
+.monitor-badge-rust { background: alpha(#f57038, 0.22); color: #ffb08a; border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
+.monitor-badge-js { background: alpha(#73b8ff, 0.22); color: #a8d1ff; border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
+.monitor-badge-x11 { background: alpha(#99d973, 0.22); color: #c6f0aa; border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
+.monitor-badge-other { background: alpha(currentColor, 0.12); border-radius: 6px; padding: 1px 7px; font-size: 11px; }
+
+.monitor-chart { border-radius: 10px; }
+.monitor-legend-value { font-weight: 700; font-variant-numeric: tabular-nums; }
+.monitor-section { font-weight: 700; font-size: 13px; margin-top: 6px; }
+.monitor-th { font-weight: 600; font-size: 11px; }
+.monitor-table label { font-variant-numeric: tabular-nums; }
+
+/* Process table — the list, its header strip and the empty space below the rows are
+ * all ours: the theme's light view background must not show through anywhere. */
+.monitor-procs, .monitor-procs columnview, .monitor-procs columnview > listview { background: @workspace_panel_tint; color: @workspace_panel_fg; border-radius: 10px; }
+.monitor-procs columnview > header { background: @workspace_backdrop_tint; }
+.monitor-procs columnview > header > button { background: @workspace_backdrop_tint; color: @workspace_panel_fg; border: none; box-shadow: none; padding: 6px 8px; font-size: 11px; font-weight: 600; }
+.monitor-procs columnview > listview > row { padding: 2px 0; }
+.monitor-procs columnview > listview > row:selected { background: alpha(@workspace_accent, 0.35); color: inherit; }
+.monitor-procs label { font-variant-numeric: tabular-nums; }
+
+/* Logs */
+.monitor-log { background: @workspace_panel_tint; color: @workspace_panel_fg; font-size: 12px; }
+.monitor-log text { background: @workspace_panel_tint; }
+.monitor-level { padding: 2px 10px; min-height: 0; border-radius: 99px; background: alpha(currentColor, 0.08); border: none; box-shadow: none; color: @workspace_panel_fg; }
+.monitor-level:checked { background: alpha(currentColor, 0.2); }
+.monitor-level-error:checked { background: alpha(#ff6b6b, 0.35); }
+.monitor-level-warn:checked { background: alpha(#f5c451, 0.35); }
+.monitor-status { font-size: 11px; }
+
+/* Overlay (compact) mode */
+window.workspace-monitor.monitor-overlay { background: alpha(#1e1e22, 0.92); border-radius: 16px; }
+.monitor-overlay-handle { background: alpha(currentColor, 0.06); padding: 4px 8px; }
+.monitor-overlay-handle label { font-size: 11px; font-weight: 600; }
+.monitor-overlay-handle button { background: none; border: none; box-shadow: none; padding: 2px; min-height: 0; min-width: 0; }

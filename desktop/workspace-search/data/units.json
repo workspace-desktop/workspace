@@ -1,0 +1,921 @@
+{
+ "_comment": "Units for the search calculator. A value in the category's base unit is value * factor + offset. 'to' is the unit a bare quantity converts to. Names are matched in lowercase with spaces collapsed. Read by desktop/workspace-search/units.js and, at build time, by desktop/workspace-core/src/search/units.rs.",
+ "categories": {
+  "length": [
+   {
+    "id": "mm",
+    "symbol": "mm",
+    "factor": 0.001,
+    "offset": 0,
+    "to": "in",
+    "names": [
+     "mm",
+     "millimeter",
+     "millimeters",
+     "millimetre",
+     "millimetres"
+    ]
+   },
+   {
+    "id": "cm",
+    "symbol": "cm",
+    "factor": 0.01,
+    "offset": 0,
+    "to": "in",
+    "names": [
+     "cm",
+     "centimeter",
+     "centimeters",
+     "centimetre",
+     "centimetres"
+    ]
+   },
+   {
+    "id": "m",
+    "symbol": "m",
+    "factor": 1,
+    "offset": 0,
+    "to": "ft",
+    "names": [
+     "m",
+     "meter",
+     "meters",
+     "metre",
+     "metres"
+    ]
+   },
+   {
+    "id": "km",
+    "symbol": "km",
+    "factor": 1000,
+    "offset": 0,
+    "to": "mi",
+    "names": [
+     "km",
+     "kilometer",
+     "kilometers",
+     "kilometre",
+     "kilometres"
+    ]
+   },
+   {
+    "id": "in",
+    "symbol": "in",
+    "factor": 0.0254,
+    "offset": 0,
+    "to": "cm",
+    "names": [
+     "in",
+     "inch",
+     "inches",
+     "\""
+    ]
+   },
+   {
+    "id": "ft",
+    "symbol": "ft",
+    "factor": 0.3048,
+    "offset": 0,
+    "to": "m",
+    "names": [
+     "ft",
+     "foot",
+     "feet",
+     "'"
+    ]
+   },
+   {
+    "id": "yd",
+    "symbol": "yd",
+    "factor": 0.9144,
+    "offset": 0,
+    "to": "m",
+    "names": [
+     "yd",
+     "yard",
+     "yards"
+    ]
+   },
+   {
+    "id": "mi",
+    "symbol": "mi",
+    "factor": 1609.344,
+    "offset": 0,
+    "to": "km",
+    "names": [
+     "mi",
+     "mile",
+     "miles"
+    ]
+   },
+   {
+    "id": "nmi",
+    "symbol": "nmi",
+    "factor": 1852,
+    "offset": 0,
+    "to": "km",
+    "names": [
+     "nmi",
+     "nautical mile",
+     "nautical miles"
+    ]
+   }
+  ],
+  "mass": [
+   {
+    "id": "mg",
+    "symbol": "mg",
+    "factor": 1e-06,
+    "offset": 0,
+    "to": "g",
+    "names": [
+     "mg",
+     "milligram",
+     "milligrams"
+    ]
+   },
+   {
+    "id": "g",
+    "symbol": "g",
+    "factor": 0.001,
+    "offset": 0,
+    "to": "oz",
+    "names": [
+     "g",
+     "gram",
+     "grams",
+     "gramme",
+     "grammes"
+    ]
+   },
+   {
+    "id": "kg",
+    "symbol": "kg",
+    "factor": 1,
+    "offset": 0,
+    "to": "lb",
+    "names": [
+     "kg",
+     "kilo",
+     "kilos",
+     "kilogram",
+     "kilograms"
+    ]
+   },
+   {
+    "id": "t",
+    "symbol": "t",
+    "factor": 1000,
+    "offset": 0,
+    "to": "lb",
+    "names": [
+     "t",
+     "tonne",
+     "tonnes",
+     "metric ton",
+     "metric tons"
+    ]
+   },
+   {
+    "id": "oz",
+    "symbol": "oz",
+    "factor": 0.028349523125,
+    "offset": 0,
+    "to": "g",
+    "names": [
+     "oz",
+     "ounce",
+     "ounces"
+    ]
+   },
+   {
+    "id": "lb",
+    "symbol": "lb",
+    "factor": 0.45359237,
+    "offset": 0,
+    "to": "kg",
+    "names": [
+     "lb",
+     "lbs",
+     "pound",
+     "pounds"
+    ]
+   },
+   {
+    "id": "st",
+    "symbol": "st",
+    "factor": 6.35029318,
+    "offset": 0,
+    "to": "kg",
+    "names": [
+     "st",
+     "stone",
+     "stones"
+    ]
+   }
+  ],
+  "temperature": [
+   {
+    "id": "c",
+    "symbol": "°C",
+    "factor": 1,
+    "offset": 273.15,
+    "to": "f",
+    "names": [
+     "c",
+     "°c",
+     "degc",
+     "celsius",
+     "centigrade",
+     "degree celsius",
+     "degrees celsius"
+    ]
+   },
+   {
+    "id": "f",
+    "symbol": "°F",
+    "factor": 0.5555555555555556,
+    "offset": 255.37222222222223,
+    "to": "c",
+    "names": [
+     "f",
+     "°f",
+     "degf",
+     "fahrenheit",
+     "degree fahrenheit",
+     "degrees fahrenheit"
+    ]
+   },
+   {
+    "id": "k",
+    "symbol": "K",
+    "factor": 1,
+    "offset": 0,
+    "to": "c",
+    "names": [
+     "k",
+     "kelvin",
+     "kelvins"
+    ]
+   }
+  ],
+  "volume": [
+   {
+    "id": "ml",
+    "symbol": "ml",
+    "factor": 0.001,
+    "offset": 0,
+    "to": "floz",
+    "names": [
+     "ml",
+     "milliliter",
+     "milliliters",
+     "millilitre",
+     "millilitres"
+    ]
+   },
+   {
+    "id": "cl",
+    "symbol": "cl",
+    "factor": 0.01,
+    "offset": 0,
+    "to": "floz",
+    "names": [
+     "cl",
+     "centiliter",
+     "centiliters",
+     "centilitre",
+     "centilitres"
+    ]
+   },
+   {
+    "id": "dl",
+    "symbol": "dl",
+    "factor": 0.1,
+    "offset": 0,
+    "to": "cup",
+    "names": [
+     "dl",
+     "deciliter",
+     "deciliters",
+     "decilitre",
+     "decilitres"
+    ]
+   },
+   {
+    "id": "l",
+    "symbol": "l",
+    "factor": 1,
+    "offset": 0,
+    "to": "gal",
+    "names": [
+     "l",
+     "liter",
+     "liters",
+     "litre",
+     "litres"
+    ]
+   },
+   {
+    "id": "m3",
+    "symbol": "m³",
+    "factor": 1000,
+    "offset": 0,
+    "to": "ft3",
+    "names": [
+     "m3",
+     "cubic meter",
+     "cubic meters",
+     "cubic metre",
+     "cubic metres"
+    ]
+   },
+   {
+    "id": "ft3",
+    "symbol": "ft³",
+    "factor": 28.316846592,
+    "offset": 0,
+    "to": "l",
+    "names": [
+     "ft3",
+     "cubic foot",
+     "cubic feet"
+    ]
+   },
+   {
+    "id": "gal",
+    "symbol": "gal",
+    "factor": 3.785411784,
+    "offset": 0,
+    "to": "l",
+    "names": [
+     "gal",
+     "gallon",
+     "gallons"
+    ]
+   },
+   {
+    "id": "qt",
+    "symbol": "qt",
+    "factor": 0.946352946,
+    "offset": 0,
+    "to": "l",
+    "names": [
+     "qt",
+     "quart",
+     "quarts"
+    ]
+   },
+   {
+    "id": "pt",
+    "symbol": "pt",
+    "factor": 0.473176473,
+    "offset": 0,
+    "to": "ml",
+    "names": [
+     "pt",
+     "pint",
+     "pints"
+    ]
+   },
+   {
+    "id": "cup",
+    "symbol": "cup",
+    "factor": 0.2365882365,
+    "offset": 0,
+    "to": "ml",
+    "names": [
+     "cup",
+     "cups"
+    ]
+   },
+   {
+    "id": "floz",
+    "symbol": "fl oz",
+    "factor": 0.0295735295625,
+    "offset": 0,
+    "to": "ml",
+    "names": [
+     "floz",
+     "fl oz",
+     "fluid ounce",
+     "fluid ounces"
+    ]
+   },
+   {
+    "id": "tbsp",
+    "symbol": "tbsp",
+    "factor": 0.01478676478125,
+    "offset": 0,
+    "to": "ml",
+    "names": [
+     "tbsp",
+     "tablespoon",
+     "tablespoons"
+    ]
+   },
+   {
+    "id": "tsp",
+    "symbol": "tsp",
+    "factor": 0.00492892159375,
+    "offset": 0,
+    "to": "ml",
+    "names": [
+     "tsp",
+     "teaspoon",
+     "teaspoons"
+    ]
+   }
+  ],
+  "speed": [
+   {
+    "id": "mps",
+    "symbol": "m/s",
+    "factor": 1,
+    "offset": 0,
+    "to": "kmh",
+    "names": [
+     "m/s",
+     "mps",
+     "meters per second",
+     "metres per second"
+    ]
+   },
+   {
+    "id": "kmh",
+    "symbol": "km/h",
+    "factor": 0.2777777777777778,
+    "offset": 0,
+    "to": "mph",
+    "names": [
+     "km/h",
+     "kmh",
+     "kph",
+     "kmph",
+     "kilometers per hour",
+     "kilometres per hour"
+    ]
+   },
+   {
+    "id": "mph",
+    "symbol": "mph",
+    "factor": 0.44704,
+    "offset": 0,
+    "to": "kmh",
+    "names": [
+     "mph",
+     "mi/h",
+     "miles per hour"
+    ]
+   },
+   {
+    "id": "kn",
+    "symbol": "kn",
+    "factor": 0.5144444444444445,
+    "offset": 0,
+    "to": "kmh",
+    "names": [
+     "kn",
+     "kt",
+     "knot",
+     "knots"
+    ]
+   },
+   {
+    "id": "fps",
+    "symbol": "ft/s",
+    "factor": 0.3048,
+    "offset": 0,
+    "to": "mps",
+    "names": [
+     "ft/s",
+     "fps",
+     "feet per second"
+    ]
+   }
+  ],
+  "area": [
+   {
+    "id": "mm2",
+    "symbol": "mm²",
+    "factor": 1e-06,
+    "offset": 0,
+    "to": "in2",
+    "names": [
+     "mm2",
+     "square millimeter",
+     "square millimeters",
+     "square millimetre",
+     "square millimetres"
+    ]
+   },
+   {
+    "id": "cm2",
+    "symbol": "cm²",
+    "factor": 0.0001,
+    "offset": 0,
+    "to": "in2",
+    "names": [
+     "cm2",
+     "square centimeter",
+     "square centimeters",
+     "square centimetre",
+     "square centimetres"
+    ]
+   },
+   {
+    "id": "m2",
+    "symbol": "m²",
+    "factor": 1,
+    "offset": 0,
+    "to": "ft2",
+    "names": [
+     "m2",
+     "sqm",
+     "square meter",
+     "square meters",
+     "square metre",
+     "square metres"
+    ]
+   },
+   {
+    "id": "ha",
+    "symbol": "ha",
+    "factor": 10000,
+    "offset": 0,
+    "to": "ac",
+    "names": [
+     "ha",
+     "hectare",
+     "hectares"
+    ]
+   },
+   {
+    "id": "km2",
+    "symbol": "km²",
+    "factor": 1000000,
+    "offset": 0,
+    "to": "mi2",
+    "names": [
+     "km2",
+     "square kilometer",
+     "square kilometers",
+     "square kilometre",
+     "square kilometres"
+    ]
+   },
+   {
+    "id": "in2",
+    "symbol": "in²",
+    "factor": 0.00064516,
+    "offset": 0,
+    "to": "cm2",
+    "names": [
+     "in2",
+     "sq in",
+     "square inch",
+     "square inches"
+    ]
+   },
+   {
+    "id": "ft2",
+    "symbol": "ft²",
+    "factor": 0.09290304,
+    "offset": 0,
+    "to": "m2",
+    "names": [
+     "ft2",
+     "sq ft",
+     "sqft",
+     "square foot",
+     "square feet"
+    ]
+   },
+   {
+    "id": "yd2",
+    "symbol": "yd²",
+    "factor": 0.83612736,
+    "offset": 0,
+    "to": "m2",
+    "names": [
+     "yd2",
+     "sq yd",
+     "square yard",
+     "square yards"
+    ]
+   },
+   {
+    "id": "ac",
+    "symbol": "ac",
+    "factor": 4046.8564224,
+    "offset": 0,
+    "to": "ha",
+    "names": [
+     "ac",
+     "acre",
+     "acres"
+    ]
+   },
+   {
+    "id": "mi2",
+    "symbol": "mi²",
+    "factor": 2589988.110336,
+    "offset": 0,
+    "to": "km2",
+    "names": [
+     "mi2",
+     "sq mi",
+     "square mile",
+     "square miles"
+    ]
+   }
+  ],
+  "data": [
+   {
+    "id": "bit",
+    "symbol": "bit",
+    "factor": 0.125,
+    "offset": 0,
+    "to": "B",
+    "names": [
+     "bit",
+     "bits"
+    ]
+   },
+   {
+    "id": "B",
+    "symbol": "B",
+    "factor": 1,
+    "offset": 0,
+    "to": "bit",
+    "names": [
+     "b",
+     "byte",
+     "bytes"
+    ]
+   },
+   {
+    "id": "kbit",
+    "symbol": "kbit",
+    "factor": 125,
+    "offset": 0,
+    "to": "kB",
+    "names": [
+     "kbit",
+     "kbits",
+     "kilobit",
+     "kilobits"
+    ]
+   },
+   {
+    "id": "Mbit",
+    "symbol": "Mbit",
+    "factor": 125000,
+    "offset": 0,
+    "to": "MB",
+    "names": [
+     "mbit",
+     "mbits",
+     "megabit",
+     "megabits"
+    ]
+   },
+   {
+    "id": "Gbit",
+    "symbol": "Gbit",
+    "factor": 125000000,
+    "offset": 0,
+    "to": "GB",
+    "names": [
+     "gbit",
+     "gbits",
+     "gigabit",
+     "gigabits"
+    ]
+   },
+   {
+    "id": "kB",
+    "symbol": "kB",
+    "factor": 1000,
+    "offset": 0,
+    "to": "KiB",
+    "names": [
+     "kb",
+     "kilobyte",
+     "kilobytes"
+    ]
+   },
+   {
+    "id": "MB",
+    "symbol": "MB",
+    "factor": 1000000,
+    "offset": 0,
+    "to": "MiB",
+    "names": [
+     "mb",
+     "megabyte",
+     "megabytes"
+    ]
+   },
+   {
+    "id": "GB",
+    "symbol": "GB",
+    "factor": 1000000000,
+    "offset": 0,
+    "to": "GiB",
+    "names": [
+     "gb",
+     "gigabyte",
+     "gigabytes"
+    ]
+   },
+   {
+    "id": "TB",
+    "symbol": "TB",
+    "factor": 1000000000000,
+    "offset": 0,
+    "to": "TiB",
+    "names": [
+     "tb",
+     "terabyte",
+     "terabytes"
+    ]
+   },
+   {
+    "id": "PB",
+    "symbol": "PB",
+    "factor": 1000000000000000,
+    "offset": 0,
+    "to": "PiB",
+    "names": [
+     "pb",
+     "petabyte",
+     "petabytes"
+    ]
+   },
+   {
+    "id": "KiB",
+    "symbol": "KiB",
+    "factor": 1024,
+    "offset": 0,
+    "to": "kB",
+    "names": [
+     "kib",
+     "kibibyte",
+     "kibibytes"
+    ]
+   },
+   {
+    "id": "MiB",
+    "symbol": "MiB",
+    "factor": 1048576,
+    "offset": 0,
+    "to": "MB",
+    "names": [
+     "mib",
+     "mebibyte",
+     "mebibytes"
+    ]
+   },
+   {
+    "id": "GiB",
+    "symbol": "GiB",
+    "factor": 1073741824,
+    "offset": 0,
+    "to": "GB",
+    "names": [
+     "gib",
+     "gibibyte",
+     "gibibytes"
+    ]
+   },
+   {
+    "id": "TiB",
+    "symbol": "TiB",
+    "factor": 1099511627776,
+    "offset": 0,
+    "to": "TB",
+    "names": [
+     "tib",
+     "tebibyte",
+     "tebibytes"
+    ]
+   },
+   {
+    "id": "PiB",
+    "symbol": "PiB",
+    "factor": 1125899906842624,
+    "offset": 0,
+    "to": "PB",
+    "names": [
+     "pib",
+     "pebibyte",
+     "pebibytes"
+    ]
+   }
+  ],
+  "time": [
+   {
+    "id": "ms",
+    "symbol": "ms",
+    "factor": 0.001,
+    "offset": 0,
+    "to": "s",
+    "names": [
+     "ms",
+     "millisecond",
+     "milliseconds"
+    ]
+   },
+   {
+    "id": "s",
+    "symbol": "s",
+    "factor": 1,
+    "offset": 0,
+    "to": "min",
+    "names": [
+     "s",
+     "sec",
+     "secs",
+     "second",
+     "seconds"
+    ]
+   },
+   {
+    "id": "min",
+    "symbol": "min",
+    "factor": 60,
+    "offset": 0,
+    "to": "s",
+    "names": [
+     "min",
+     "mins",
+     "minute",
+     "minutes"
+    ]
+   },
+   {
+    "id": "h",
+    "symbol": "h",
+    "factor": 3600,
+    "offset": 0,
+    "to": "min",
+    "names": [
+     "h",
+     "hr",
+     "hrs",
+     "hour",
+     "hours"
+    ]
+   },
+   {
+    "id": "d",
+    "symbol": "d",
+    "factor": 86400,
+    "offset": 0,
+    "to": "h",
+    "names": [
+     "d",
+     "day",
+     "days"
+    ]
+   },
+   {
+    "id": "wk",
+    "symbol": "wk",
+    "factor": 604800,
+    "offset": 0,
+    "to": "d",
+    "names": [
+     "wk",
+     "week",
+     "weeks"
+    ]
+   },
+   {
+    "id": "mo",
+    "symbol": "mo",
+    "factor": 2629746,
+    "offset": 0,
+    "to": "d",
+    "names": [
+     "mo",
+     "month",
+     "months"
+    ]
+   },
+   {
+    "id": "yr",
+    "symbol": "yr",
+    "factor": 31556952,
+    "offset": 0,
+    "to": "d",
+    "names": [
+     "yr",
+     "year",
+     "years"
+    ]
+   }
+  ]
+ }
+}

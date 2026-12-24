@@ -1,0 +1,9 @@
+{
+  "uuid": "notifications@workspace",
+  "name": "Notifications",
+  "description": "Bell icon with an unread count. Click to view history, clear alerts, or toggle Do not disturb.",
+  "version": "1",
+  "position": "end",
+  "order": 2,
+  "api-version": 1
+}

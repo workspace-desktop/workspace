@@ -1,0 +1,10 @@
+{
+  "uuid": "github-runners@workspace",
+  "name": "GitHub runners",
+  "description": "Check GitHub Actions jobs and start or stop self-hosted runners.",
+  "version": "1",
+  "position": "end",
+  "order": 1,
+  "api-version": 1,
+  "auto-mount": false
+}

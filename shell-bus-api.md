@@ -1,19 +1,19 @@
 # Implemented Shell Bus API
 
-This reference describes `m0/the-core/src/bus.rs`. The compositor owns the session-bus
-name **`org.theshell.Core`** and exports all six interfaces below.
+This reference describes `desktop/workspace-core/src/bus.rs`. The compositor owns the session-bus
+name **`org.workspacedesktop.Core`** and exports all six interfaces below.
 
 | Object path | Interface |
 | --- | --- |
-| `/org/theshell/Core` | `org.theshell.Core1` |
-| `/org/theshell/Workspaces` | `org.theshell.Workspaces1` |
-| `/org/theshell/Overview` | `org.theshell.Overview1` |
-| `/org/theshell/Windows` | `org.theshell.Windows1` |
-| `/org/theshell/Outputs` | `org.theshell.Outputs1` |
-| `/org/theshell/Diagnostics` | `org.theshell.Diagnostics1` |
+| `/org/workspacedesktop/Core` | `org.workspacedesktop.Core1` |
+| `/org/workspacedesktop/Workspaces` | `org.workspacedesktop.Workspaces1` |
+| `/org/workspacedesktop/Overview` | `org.workspacedesktop.Overview1` |
+| `/org/workspacedesktop/Windows` | `org.workspacedesktop.Windows1` |
+| `/org/workspacedesktop/Outputs` | `org.workspacedesktop.Outputs1` |
+| `/org/workspacedesktop/Diagnostics` | `org.workspacedesktop.Diagnostics1` |
 
-The name also serves `org.theshell.AgentWorkspaces1` at `/org/theshell/AgentWorkspaces`.
-The `workspace-agent` command talks to it, and `m0/the-core/src/agent/mod.rs` defines it.
+The name also serves `org.workspacedesktop.AgentWorkspaces1` at `/org/workspacedesktop/AgentWorkspaces`.
+The `workspace-agent` command talks to it, and `desktop/workspace-core/src/agent/mod.rs` defines it.
 
 ## Authorization and update semantics
 
@@ -26,7 +26,7 @@ A normal `busctl` process cannot call these methods in a production session.
 
 Private control channels handle production capture and prompt interactions.
 The D-Bus screenshot methods below are development interfaces and fail unless the
-compositor starts with `THESHELL_DEV_BUS_SCREENSHOT` set. `THESHELL_DEV_BUS_CONFIRM`
+compositor starts with `WORKSPACE_DEV_BUS_SCREENSHOT` set. `WORKSPACE_DEV_BUS_CONFIRM`
 can bypass Confirm's caller authorization. These are development overrides, not
 settings to enable in a normal login session.
 
@@ -71,7 +71,7 @@ identified below. Do not assume every interface uses the same record format.
 | `Quit` | `() → ()` | Authorized; request a clean session exit |
 | `RecordGesture` | `(u timeout_ms) → s` | Settings app only; wait for the next touchpad gesture and return its shape as JSON (`{"type":"pinch","fingers":5,"direction":"in"}`, no `direction` for a hold), or `""` when cancelled, replaced by a newer call, or out of time (at most 30 s). While it waits, gestures reach neither apps nor the custom bindings (`gestures` in CONFIG.md) |
 | `CancelGestureRecording` | `() → ()` | Settings app only; end a `RecordGesture` wait, which then returns `""` |
-| `InjectGesture` | `(s shape) → ()` | Development-only (`THESHELL_DEV_GESTURES=1`) and authorized; act as if the touchpad made a gesture of this shape, for sessions without one |
+| `InjectGesture` | `(s shape) → ()` | Development-only (`WORKSPACE_DEV_GESTURES=1`) and authorized; act as if the touchpad made a gesture of this shape, for sessions without one |
 | `OpenScreenshotUI` | `() → ()` | Authorized; launch screenshot UI with private control access |
 | `RunFile` | `(s path, as env) → (u pid)` | Authorized; run a file as a program on the Core's display. The Core checks it is an ELF program for this machine and runs the file it checked, never through a shell. `env` passes only `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Returns the started process's pid, or 0 when the Core refused the file (it notifies the user why) |
 | `LaunchFailed` | `(s failure) → ()` | Authorized; an app the shell started failed within a minute. `failure` is JSON, see `src/launchfail.rs`. The Core tells the user, unless the app had shown a window |
@@ -119,7 +119,7 @@ by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`
 | `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height`; `cards` and `cardX<i>`, `cardY<i>`, `cardW<i>`, `cardH<i>` for each workspace card in the row; `animMs`, the length of a stage change; `dark`, 1 when the overview is dark and 0 when it is light |
 | signal `StateChanged` | `(u state, d progress)` | Stage update, one per change; progress is always 1.0 |
 
-The compositor owns this state. `the-grid` is a separate UI client coordinated
+The compositor owns this state. `workspace-grid` is a separate UI client coordinated
 through this interface, not a second owner of the service name. In the app grid
 the compositor draws the workspace row and the backdrop behind the grid's
 see-through window, and draws the grid's fade and slide itself in step with the
@@ -169,7 +169,7 @@ optional `mode` (`width`, `height`, `refresh_mhz`), `position: [x,y]`, `orientat
 With `confirm:true`, the compositor reverts after 30 seconds unless Confirm arrives;
 without it, a successful change is persisted immediately. The Settings UI also uses a
 30-second confirmation countdown. Applying output changes is unsupported on winit.
-See [display configuration](m0/CONFIG.md) for persistence and validation details.
+See [display configuration](desktop/CONFIG.md) for persistence and validation details.
 
 ## Diagnostics1
 
@@ -191,16 +191,16 @@ an unchanged snapshot alone does not prove the compositor has stalled.
 With Workspace running:
 
 ```sh
-busctl --user introspect org.theshell.Core /org/theshell/Workspaces
-busctl --user call org.theshell.Core /org/theshell/Core org.theshell.Core1 GetSnapshot
-busctl --user call org.theshell.Core /org/theshell/Outputs org.theshell.Outputs1 GetState
+busctl --user introspect org.workspacedesktop.Core /org/workspacedesktop/Workspaces
+busctl --user call org.workspacedesktop.Core /org/workspacedesktop/Core org.workspacedesktop.Core1 GetSnapshot
+busctl --user call org.workspacedesktop.Core /org/workspacedesktop/Outputs org.workspacedesktop.Outputs1 GetState
 ```
 
 For headless contract verification, use a private bus:
 
 ```sh
-dbus-run-session --config-file="$PWD/m0/the-core/src/agent/bus.conf" -- \
-  cargo test --locked --manifest-path m0/the-core/Cargo.toml --test bus_contract
+dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- \
+  cargo test --locked --manifest-path desktop/workspace-core/Cargo.toml --test bus_contract
 ```
 
 This test supplies its own authorized caller and service name. It tests bus

@@ -1,9 +1,0 @@
-{
-  "uuid": "agent-workspaces@theshell",
-  "name": "AI workspaces",
-  "description": "Preview each agent's screen. Click a preview to watch or stop the agent.",
-  "position": "start",
-  "order": 10,
-  "api-version": 1,
-  "auto-mount": false
-}
