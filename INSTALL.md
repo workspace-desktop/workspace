@@ -51,9 +51,9 @@ Workspace starts without these. Without one, only the part in the table is missi
 | PipeWire with `pipewire-pulse`, WirePlumber | sound |
 | the GStreamer plugins "good" and "bad" | screen recording |
 | NetworkManager, BlueZ | network and Bluetooth settings |
-| `bubblewrap` | desktop widgets |
+| `bubblewrap` | desktop widgets, and the apps Voice opens for itself |
 | `bsdtar` | extensions from the internet |
-| Python 3 | emptying old trash, account pictures, GitHub runners |
+| Python 3 | emptying old trash, passwords and account pictures, GitHub runners |
 | `openssl` | adding a user in Settings |
 | `ddcutil` | brightness of external screens |
 
@@ -64,10 +64,10 @@ package, and every Arch system has `openssl`.
 
 ## Go back
 
-First turn off two things in Settings, if you turned them on: the DNS server of Workspace,
-and the styles under "Other apps" on the Appearance page. Your apps would keep these styles
-otherwise. Then log out and choose your old desktop. To remove Workspace, remove its
-package:
+First undo three things in Settings, if you use them. Turn off the DNS server of Workspace.
+Turn off the styles under "Other apps" on the Appearance page, otherwise your apps keep
+them. Stop and remove the GitHub runners, because their services need the package. Then log
+out and choose your old desktop. To remove Workspace, remove its package:
 
 | system | command |
 | --- | --- |
@@ -79,5 +79,5 @@ package:
 A package you built from source on Arch is called `workspace-desktop-git`.
 
 Your settings stay in `~/.config/workspace`, logs and snapshots in
-`~/.local/state/workspace`, and extensions and other downloads in
-`~/.local/share/workspace`.
+`~/.local/state/workspace`, extensions and other downloads in `~/.local/share/workspace`,
+and a cache in `~/.cache/workspace` and `~/.cache/workspace-storage-*.json`.

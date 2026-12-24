@@ -45,7 +45,7 @@ fi
 #    Guard the --delete: canonicalize DST and refuse anything that doesn't look like a
 #    dedicated workspace copy (a typo'd WORKSPACE_VM_DST like "$HOME" must not have its
 #    contents deleted). Acceptable targets: nonexistent/empty dirs, or an existing sync
-#    destination (has desktop/).
+#    destination (has desktop/workspace-core).
 #    realpath -m, not readlink -f: -f fails on a missing intermediate component, and
 #    an unresolved fallback would let "new/../../etc"-shaped overrides dodge the
 #    checks below once mkdir -p creates the component. -m resolves regardless; a

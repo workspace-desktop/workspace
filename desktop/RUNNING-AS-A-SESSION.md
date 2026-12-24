@@ -122,8 +122,8 @@ Ctrl+C stops the supervisor and its supervised processes. Logs normally appear i
 that terminal. Nested components use your normal shell configuration, and the host
 and nested desktop can share D-Bus services. Single-instance applications already
 running on the host may open their windows there. The host may also intercept
-Super shortcuts; add **Overview** or **App grid** through the bar’s right-click **Add here**
-menu and use that button instead.
+Super shortcuts. In that case, right-click the wallpaper, choose **Edit desktop layout**, click
+a plus in the bar, add **Overview** or **App grid** and use that button instead.
 
 ## Install a hardware login session
 

@@ -2,8 +2,7 @@
 //!
 //! How many there are follows [`WorkspacePolicy`], and exactly one is active at a
 //! time. The active workspace's windows live in [`WorkspaceCore::space`]; switching stashes the active
-//! set and restores the target set, which is the observable effect behind
-//! acceptance criterion 6.
+//! set and restores the target set.
 
 use smithay::desktop::Window;
 use smithay::input::pointer::MotionEvent;

@@ -16,7 +16,7 @@ depends=(
 optdepends=(
     'adwaita-icon-theme: icons'
     'bluez-utils: Bluetooth settings'
-    'bubblewrap: desktop widgets'
+    'bubblewrap: desktop widgets, and the apps Voice opens for itself'
     'ddcutil: brightness of external monitors'
     'gst-plugin-va: screen recording on the graphics card'
     'gst-plugins-bad: screen recording'
@@ -25,7 +25,7 @@ optdepends=(
     'networkmanager: network settings'
     'pipewire-audio: alert and device sounds'
     'pipewire-pulse: volume in the bar'
-    'python: emptying old trash, account pictures and GitHub runners in Settings'
+    'python: emptying old trash, passwords, account pictures and GitHub runners in Settings'
     'ttf-font: text in apps and the shell'
     'wireplumber: sound'
     'xdg-desktop-portal-wlr: screen sharing'

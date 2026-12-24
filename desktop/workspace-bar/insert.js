@@ -665,8 +665,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             return;
         }
         const entry = theirs.host.listExtensions().find((e) => e.uuid === uuid);
-        const gone = entry && theirs.apply(extHide(theirs.getItems(), entry));
-        if (gone) {
+        const moved = entry && theirs.apply(extHide(theirs.getItems(), entry));
+        if (moved) {
             part.from.done();
             theirs.sync();
         } else {

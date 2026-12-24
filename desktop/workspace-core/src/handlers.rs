@@ -639,8 +639,8 @@ impl XdgShellHandler for WorkspaceCore {
             .insert_if_missing(|| FocusOnMap(std::cell::Cell::new(true)));
         // Place the new window inside the area not claimed by exclusive layer
         // surfaces (the bar), and advertise that area as its bounds, so it does
-        // not overlap the bar (acceptance criterion 3). The Floating layout's
-        // `map_new` reproduces exactly the old direct bounds + map_element.
+        // not overlap the bar. The Floating layout's `map_new` reproduces exactly
+        // the old direct bounds + map_element.
         let geo = self.non_exclusive_geometry();
         // Mint the stable WinId + per-window state on the toplevel surface's
         // UserDataMap (same with_states/RefCell mechanism as resize_grab.rs).

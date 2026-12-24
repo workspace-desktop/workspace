@@ -18,7 +18,7 @@ The `workspace-agent` command talks to it, and `desktop/workspace-core/src/agent
 ## Authorization and update semantics
 
 Properties and normal read methods are available to session-bus peers. Mutating
-methods marked **authorized** check the caller through `src/authz.rs`: a recognized
+methods marked **authorized** check the caller through `desktop/workspace-core/src/authz.rs`: a recognized
 GJS interpreter must execute an allowlisted bar, grid, settings, placeholder, launcher,
 tour or setup module. The wallpaper may call only `Core1.FadeWallpaper`. Runtime roots
 and explicit launcher-provided development exceptions affect this allowlist.
@@ -56,7 +56,7 @@ identified below. Do not assume every interface uses the same record format.
 | property `Gamepads` | `s` | Connected game controllers as JSON: `pads`, each with `name`, `kind`, `status`, `by` (the apps that have it open), `mouseMode` and `hid`. Emits `PropertiesChanged` |
 | property `NightLight` | `s` | Night light as JSON: the `nightLight` settings (`enabled`, `temperature`, `schedule`, `from`, `to`), `warm` (the screens show the warmth now), `nextChange` (local "HH:MM" of the next schedule change, or null), today's `sunrise` and `sunset` estimated from the time zone, `polar` ("day" or "night" when the sun does not set or rise today), `zone`, `located` (the zone has coordinates), `usingManualTimes` (the sunset schedule fell back to `from`/`to`) and `supported` (some screen takes a gamma ramp; null in a nested session or before a screen is up). Emits `PropertiesChanged` when it changes |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
-| `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
+| `GetInputState` | `() → s` | JSON input state; see `desktop/workspace-core/src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |
 | `PreviewNightLight` | `(u kelvin) → ()` | Authorized; show `kelvin` (clamped to 1700 to 6500) on every screen at once, with no fade, for a warmth slider. `0` ends the preview and fades back to what the schedule says. A preview ends by itself 4 s after its last call |
 | `ToggleVoice` | `() → ()` | Authorized; start a conversation with Voice or end it, for quick settings. The Core asks for consent itself once per login, and the microphone opens only when its label is on every screen |
@@ -74,7 +74,7 @@ identified below. Do not assume every interface uses the same record format.
 | `InjectGesture` | `(s shape) → ()` | Development-only (`WORKSPACE_DEV_GESTURES=1`) and authorized; act as if the touchpad made a gesture of this shape, for sessions without one |
 | `OpenScreenshotUI` | `() → ()` | Authorized; launch screenshot UI with private control access |
 | `RunFile` | `(s path, as env) → (u pid)` | Authorized; run a file as a program on the Core's display. The Core checks it is an ELF program for this machine and runs the file it checked, never through a shell. `env` passes only `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Returns the started process's pid, or 0 when the Core refused the file (it notifies the user why) |
-| `LaunchFailed` | `(s failure) → ()` | Authorized; an app the shell started failed within a minute. `failure` is JSON, see `src/launchfail.rs`. The Core tells the user, unless the app had shown a window |
+| `LaunchFailed` | `(s failure) → ()` | Authorized; an app the shell started failed within a minute. `failure` is JSON, see `desktop/workspace-core/src/launchfail.rs`. The Core tells the user, unless the app had shown a window |
 | `NoteLaunch` | `(u pid, s output) → ()` | Authorized; the shell started process `pid` from screen `output` (a connector name such as `DP-1`). For 10 seconds that process's windows, and those of its descendants, open on that screen. An empty or unknown `output` means the screen under the pointer at the time of the call |
 | `Confirm` | `(s title, s body) → s` | Authorized by default; `confirm`, `cancel`, or `timeout` |
 | `Screenshot` | `(s name) → s` | Development-only; return the future output path |
@@ -104,7 +104,7 @@ failure. Production applications should use desktop portals.
 
 Workspace indices can change when dynamic workspaces collapse. Do not retain an
 index as a permanent identity. `SetLayout` accepts the modes and aliases defined
-by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`,
+by `LayoutKind::from_mode` in `desktop/workspace-core/src/layout/mod.rs`, including `floating`, `tiled`,
 `rows`, `monocle`, `spiral`, `dwindle`, `mixed`, `mixed-rows`, `smeary`, `smeary-vertical`,
 `rio` and `chill`.
 
@@ -162,7 +162,7 @@ and `snapped` is there until the window moves or resizes away from its half or q
 `GetState` returns `backend` and `outputs`. Each output describes its name,
 EDID identity, geometry, current/available modes, orientation, enabled state,
 mirror source, primary status, physical size, and scale. The serialized definitions
-live in `src/displays.rs`.
+live in `desktop/workspace-core/src/displays.rs`.
 
 `Apply` accepts `{"confirm":true,"outputs":[...]}`. Output records use `name`,
 optional `mode` (`width`, `height`, `refresh_mhz`), `position: [x,y]`, `orientation`,

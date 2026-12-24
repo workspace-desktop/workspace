@@ -1,7 +1,7 @@
 //! Input handling: route winit keyboard/pointer events to the focused surface.
 //!
 //! Lifted from smallvil. Pointer-button press also raises + focuses the window
-//! under the cursor (click-to-focus), satisfying acceptance criterion 2.
+//! under the cursor (click-to-focus).
 
 use crate::overview::Dragged;
 use smithay::utils::{Logical, Point};
