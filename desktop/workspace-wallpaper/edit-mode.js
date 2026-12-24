@@ -97,8 +97,9 @@ function watchFlag() {
     });
 }
 
-function showHud(app) {
+function showHud(app, monitor) {
     if (!_hud) _hud = buildHud(app);
+    if (monitor) LayerShell.set_monitor(_hud, monitor); // where the user clicked
     _hud.present();
     watchFlag();
 }
@@ -258,7 +259,7 @@ function buildHud(app) {
 }
 
 // Enter edit mode (idempotent: re-entering while active just re-presents the HUD).
-export function enterEditMode(app = null) {
+export function enterEditMode(app = null, monitor = null) {
     try {
         GLib.mkdir_with_parents(RUNTIME_DIR, 0o700);
         // Snapshot FIRST: a flag without a snapshot could never cancel. Only on
@@ -278,7 +279,7 @@ export function enterEditMode(app = null) {
         logError(e, 'edit-mode: could not enter');
         return;
     }
-    showHud(app);
+    showHud(app, monitor);
 }
 
 // Called once at wallpaper startup: a flag surviving a wallpaper restart (tmpfs)
