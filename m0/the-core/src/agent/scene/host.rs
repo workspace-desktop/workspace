@@ -131,6 +131,7 @@ pub(super) enum Event {
     /// Another app took the clipboard.
     Lost,
     Wanted {
+        source: WlDataSource,
         mime: String,
         fd: OwnedFd,
     },
@@ -708,6 +709,7 @@ on!(WlDataOffer, (), |host, offer, event, _| {
 });
 on!(WlDataSource, (), |host, source, event, _| match event {
     wl_data_source::Event::Send { mime_type, fd } => host.events.push(Event::Wanted {
+        source: source.clone(),
         mime: mime_type,
         fd,
     }),

@@ -265,6 +265,10 @@ impl MockManager {
         {
             return Err(fdo::Error::Failed("StopUnit failed".into()));
         }
+        // Jobs of other units, more than zbus keeps for one reader.
+        for number in 100..300 {
+            job_removed(bus, "other.service", number, "done").await;
+        }
         self.stopped.send(unit.to_owned()).unwrap();
         if !self.manual {
             job_removed(bus, unit, 1, "done").await;

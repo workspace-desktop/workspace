@@ -1,7 +1,7 @@
 use super::DEADLINE;
 use futures_lite::{future, StreamExt};
 use std::future::Future;
-use zbus::{zvariant::OwnedObjectPath, Proxy};
+use zbus::{zvariant::OwnedObjectPath, Message, Proxy};
 
 async fn manager() -> zbus::Result<Proxy<'static>> {
     Proxy::new(
@@ -56,16 +56,34 @@ pub(super) fn thaw(slice: &str) -> zbus::Result<()> {
 }
 
 pub(super) fn stop(slice: &str) -> zbus::Result<()> {
+    // The path and the result of a job, if it was one of this slice.
+    let ours = |signal: Message| -> zbus::Result<Option<(OwnedObjectPath, String)>> {
+        let body = signal.body();
+        let (_, path, unit, result): (u32, OwnedObjectPath, &str, String) = body.deserialize()?;
+        Ok((unit == slice).then_some((path, result)))
+    };
+    let gone = || zbus::Error::Failure("Systemd disconnected".into());
     bounded(async {
         let manager = manager().await?;
-        // A short job can finish before StopUnit returns its object path.
         // dbus-broker 36 delivers nothing if the match rule names the unit,
         // because the arguments before it are no strings.
         let mut jobs = manager.receive_signal("JobRemoved").await?;
-        manager.call::<_, _, ()>("Subscribe", &()).await?;
-        // Frozen apps cannot act on the request to end. Others answer with an error.
-        let _ = manager.call::<_, _, ()>("ThawUnit", &(slice,)).await;
-        let job: OwnedObjectPath = match manager.call("StopUnit", &(slice, "replace")).await {
+        let mut ended = vec![];
+        let calls = async {
+            manager.call::<_, _, ()>("Subscribe", &()).await?;
+            // Frozen apps cannot act on the request to end. Others answer with an error.
+            let _ = manager.call::<_, _, ()>("ThawUnit", &(slice,)).await;
+            manager.call("StopUnit", &(slice, "replace")).await
+        };
+        // A short job can finish before StopUnit returns its object path. And zbus
+        // reads no answer while 64 signals wait, which other units can fill.
+        let read = async {
+            while let Some(signal) = jobs.next().await {
+                ended.extend(ours(signal)?);
+            }
+            Err(gone())
+        };
+        let job: OwnedObjectPath = match future::or(calls, read).await {
             Ok(job) => job,
             // The manager already collected all the scopes and the slice.
             Err(zbus::Error::MethodError(name, _, _))
@@ -75,17 +93,15 @@ pub(super) fn stop(slice: &str) -> zbus::Result<()> {
             }
             Err(error) => return Err(error),
         };
-        while let Some(signal) = jobs.next().await {
-            let body = signal.body();
-            let (_, path, unit, result): (u32, OwnedObjectPath, &str, &str) = body.deserialize()?;
-            if path == job && unit == slice {
-                return match result {
+        loop {
+            if let Some((_, result)) = ended.iter().find(|(path, _)| *path == job) {
+                return match result.as_str() {
                     "done" => Ok(()),
                     _ => Err(zbus::Error::Failure(format!("Agent slice stop {result}"))),
                 };
             }
+            ended.extend(ours(jobs.next().await.ok_or_else(gone)?)?);
         }
-        Err(zbus::Error::Failure("Systemd disconnected".into()))
     })
 }
 

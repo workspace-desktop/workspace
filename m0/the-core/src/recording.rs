@@ -1052,8 +1052,9 @@ mod tests {
         assert!(p.len() >= 4, "{} pictures", p.len());
         assert!(p.windows(2).all(|w| w[0].1 < w[1].1), "time goes back");
         // The second picture may have been repeated too.
-        let (old, new) = p.split_at(p.partition_point(|f| f.2 == vec![1; 16]));
-        assert!(old.len() >= 3 && !new.is_empty());
+        let first = p.iter().position(|f| f.2 != vec![1; 16]);
+        let (old, new) = p.split_at(first.expect("no second picture"));
+        assert!(old.len() >= 3);
         assert!(new.iter().all(|f| f.2 == vec![2; 16]));
     }
 
