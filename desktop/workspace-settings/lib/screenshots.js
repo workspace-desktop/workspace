@@ -1,5 +1,5 @@
 // The Screenshots rows' rules (config.json `screenshots`), kept apart from the
-// widgets so tests can run them without a window. The-shot reads the same keys
+// widgets so tests can run them without a window. workspace-shot reads the same keys
 // through workspace-shot/save.js shotOptions.
 
 /**

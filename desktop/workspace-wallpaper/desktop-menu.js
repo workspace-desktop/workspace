@@ -1,6 +1,6 @@
 // Desktop context menu — right-click the wallpaper for normal desktop actions. The clipboard
 // + terminal items are placeholders for now; "Edit Wallpaper…" launches the wallpaper
-// settings GUI. The-core routes pointer input to the BACKGROUND layer, so the wallpaper
+// settings GUI. workspace-core routes pointer input to the BACKGROUND layer, so the wallpaper
 // surface receives the right-click directly.
 
 import Gtk from 'gi://Gtk?version=4.0';

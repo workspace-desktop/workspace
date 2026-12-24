@@ -33,7 +33,7 @@
 //! ```
 //! For workspace-prompt the Core WRITES first — `NS <token>\n`, the secret namespace the client
 //! must map its surface with and echo back as `MODAL <token>` (see workspace-core's
-//! `spawn_prompt_ui`). The-shot never receives an `NS` line and never sends `MODAL`.
+//! `spawn_prompt_ui`). workspace-shot never receives an `NS` line and never sends `MODAL`.
 //! `<name>` is a bare filename (no `/`, no `..`, no whitespace) — the same validation
 //! the bus enforced. The reply path is where the file WILL land (the capture is
 //! fire-and-forget on the compositor thread); the caller polls for it, exactly as the

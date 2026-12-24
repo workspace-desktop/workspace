@@ -72,7 +72,7 @@ pub const MAX_FPS: u32 = 60;
 /// the writer, one the writer keeps as the last frame (repeated at the stop).
 const POOL: usize = 3;
 
-/// What a recording hears besides the picture. The-shot sends what the user picked
+/// What a recording hears besides the picture. workspace-shot sends what the user picked
 /// in its pill; nothing else can ask (the REC verbs exist only on its channel), so
 /// the microphone is never on unless the user chose it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

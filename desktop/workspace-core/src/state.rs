@@ -4006,7 +4006,7 @@ impl WorkspaceCore {
         // they were killed.
         self.dying_prompts
             .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
-        // The-prompt: reap it when it exits, and drop any modal role it never claimed so a
+        // workspace-prompt: reap it when it exits, and drop any modal role it never claimed so a
         // prompt that died before mapping its surface can't wedge every future confirm.
         if let Some(child) = self.prompt_child.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
@@ -4332,7 +4332,7 @@ impl WorkspaceCore {
         {
             command.env_remove("WORKSPACE_PROMPT_AUTO");
         }
-        // The-prompt is useless without the control fd (it refuses to show a spoofable
+        // workspace-prompt is useless without the control fd (it refuses to show a spoofable
         // dialog and quits), so bail BEFORE spawn if the socket couldn't be set up —
         // otherwise we'd spawn a doomed child that briefly holds the single-modal slot.
         let Some(control_pair) = self.attach_control_fd(&mut command) else {
@@ -4481,7 +4481,7 @@ impl WorkspaceCore {
         if self.shutdown_fade_started.is_some() {
             return; // logging out: no launch surface spawns or respawns
         }
-        // The screenshot key stops a running recording. The-shot itself may have
+        // The screenshot key stops a running recording. workspace-shot itself may have
         // exited by now and left the stop control to rec-indicator.js
         // (spawn_rec_indicator), so the Core does it. It counts as a trigger, so a
         // second press right after does not open the tool.
@@ -4556,7 +4556,7 @@ impl WorkspaceCore {
     }
 
     /// Spawn the recording's stop control (workspace-shot/run-indicator.sh): a small window
-    /// with the time and a stop button, in a process of its own. The-shot is a big
+    /// with the time and a stop button, in a process of its own. workspace-shot is a big
     /// process (its GL renderer alone is most of it), and with the stop control
     /// elsewhere it can exit while the recording runs. The child counts as one of
     /// workspace-shot's (`shot_children`), so its window stays out of the video

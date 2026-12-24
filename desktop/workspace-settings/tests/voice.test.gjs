@@ -407,7 +407,7 @@ echo '{"ok":true,"id":"moonshine-small","status":"ready"}'
     const { fit } = await import('../lib/models.js');
     const { thisComputer } = await import('../lib/ollama.js');
     if (fit(5347933017, await thisComputer()) === 'big') {
-        check(!find('Get'), 'no larger model for a computer with less than 12 GB of memory');
+        check(!find('Granite 4.1 8B'), 'the larger model is not offered to a computer that is too small for it');
     } else {
         click('Get');
         check(offered.join() === 'local-models,recommended,granite4.1:8b', 'opens the matching download');
