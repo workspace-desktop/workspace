@@ -2,9 +2,9 @@
 
 ## Reporting a vulnerability
 
-Contact the maintainer through the [private contact channels](CONTACT.md). Include
-the affected commit, reproduction steps, prerequisites, and what an attacker can
-do. A minimal reproducer is useful. Do not open a public issue containing an
+Use [Report a vulnerability](https://github.com/workspace-desktop/workspace/security/advisories/new)
+on GitHub or one of the [private contact channels](CONTACT.md). Include the affected
+commit, reproduction steps, prerequisites, and what an attacker can do. A minimal reproducer is useful. Do not open a public issue containing an
 exploit or another person's private information.
 
 The maintainer aims to acknowledge reports within a week. Response and fix times
