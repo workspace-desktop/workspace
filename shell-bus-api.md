@@ -13,7 +13,7 @@ name **`org.theshell.Core`** and exports all six interfaces below.
 | `/org/theshell/Diagnostics` | `org.theshell.Diagnostics1` |
 
 The name also serves `org.theshell.AgentWorkspaces1` at `/org/theshell/AgentWorkspaces`.
-The `workspace-agent` command talks to it, and `src/agent/mod.rs` defines it.
+The `workspace-agent` command talks to it, and `m0/the-core/src/agent/mod.rs` defines it.
 
 ## Authorization and update semantics
 
