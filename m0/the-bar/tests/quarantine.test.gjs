@@ -115,10 +115,13 @@ async function runChild() {
             return Number(new TextDecoder().decode(bytes).split(' ')[1]) / 1000 || 0;
         } catch { return 0; }
     };
-    const held = () => GLib.get_monotonic_time() - queued();
+    // A pause between the two reads may only make this longer. So the wait comes
+    // first at the start and last at the end.
     const hold = () => {
-        const end = held() + (SLOW_CALLBACK_MS + 100) * 1000;
-        while (held() < end) { /* hold the main loop */ }
+        const waited = queued();
+        const start = GLib.get_monotonic_time();
+        const held = () => GLib.get_monotonic_time() - start - (queued() - waited);
+        while (held() < (SLOW_CALLBACK_MS + 100) * 1000) { /* hold the main loop */ }
     };
     const stats = globalThis.__quarantineTest = {
         calls: 0, signalCalls: 0, barCalls: 0, cleaned: 0,
