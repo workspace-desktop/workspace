@@ -235,6 +235,8 @@ impl CompositorHandler for TheCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
+                        // It now has a size, which its layout needs to place it.
+                        stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }
@@ -1883,8 +1885,8 @@ impl TheCore {
     /// working on, not on whichever one the compositor enumerated first. Falls back to
     /// the layout output when the pointer is off every output.
     ///
-    /// Only [`Layout::map_new`] uses this: `Floating::arrange` is a no-op, so a floating
-    /// window STAYS where it is mapped. A tiled window is still pulled back into the
+    /// Only [`Layout::map_new`] uses this: a floating window STAYS on the
+    /// screen where it is mapped. A tiled window is still pulled back into the
     /// layout output by the next `arrange` — tiling is single-output until per-output
     /// layouts land, and placing it elsewhere would only make it jump.
     pub(crate) fn pointer_work_area(&self) -> Rectangle<i32, Logical> {
@@ -2138,8 +2140,11 @@ impl TheCore {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
-        let out = self.layout_output_for_window(window);
-        self.with_layout_on(&out, |layout, _space, _area| layout.cancel_recenter(id));
+        // The screen it opened on can be another one than where it is now.
+        let ws = &mut self.workspaces[self.active_workspace];
+        for layout in ws.layouts.values_mut() {
+            layout.cancel_recenter(id);
+        }
     }
 
     /// Queue `make_room_around` for a window whose move or resize ended, as `why`

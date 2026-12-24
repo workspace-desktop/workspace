@@ -1,20 +1,6 @@
-//! Floating layout — today's behaviour, behind the [`Layout`] trait.
-//!
-//! This is a pure refactor: it holds no extra state (the `Space` *is* the floating
-//! model), and every method reproduces what the compositor did directly before the
-//! trait existed:
-//!
-//! - [`map_new`](Floating::map_new) == the old `handlers::new_toplevel`: advertise
-//!   the non-exclusive area as the toplevel `bounds`, then `map_element` at the
-//!   area's origin.
-//! - [`arrange`](Floating::arrange) is a no-op — floating clients own their
-//!   geometry.
-//! - [`forget`](Floating::forget) is a no-op — the caller already unmaps from the
-//!   `Space` (and reaps stashes) exactly as `toplevel_destroyed` did before.
-//! - Move/resize keep flowing through the existing xdg `move_request`/
-//!   `resize_request` grabs; [`pointer_action`](Floating::pointer_action) just
-//!   resolves the window under the cursor so the input seam can exist without
-//!   changing observable behaviour.
+//! Floating layout. The [`Space`] is the model: apps choose their size, and a
+//! window stays where the user puts it. A new window opens in the middle of its
+//! screen, a dialog in the middle of its parent.
 
 use std::collections::HashSet;
 
@@ -27,12 +13,38 @@ use super::{
     PointerAction, WinId,
 };
 
-/// Today's behaviour behind the trait. The `Space` is the model; the only state
-/// kept here is which new windows still wait for their first sized commit, so a
-/// dialog among them can be centred over its parent then.
 #[derive(Default)]
 pub struct Floating {
+    /// New windows without a place: they get one on their first commit with a
+    /// size.
     awaiting_size: HashSet<WinId>,
+    /// Windows in the middle of the screen that may turn out to be dialogs: an
+    /// app can name the parent after the first buffer.
+    awaiting_parent: HashSet<WinId>,
+}
+
+/// Whether `window` is on the screen that `area` belongs to.
+fn on_screen_of(space: &Space<Window>, area: LayoutArea, window: &Window) -> bool {
+    let Some(at) = space.element_location(window) else {
+        return false;
+    };
+    space
+        .outputs()
+        .filter_map(|o| space.output_geometry(o))
+        .any(|screen| screen.contains(area.rect.loc) && screen.contains(at))
+}
+
+impl Floating {
+    /// Place the windows that got their size while nothing here could place
+    /// them: on a hidden workspace, or while the user dragged something.
+    fn place_waiting(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        let waits =
+            |w: &&Window| window_state(w).is_some_and(|s| self.awaiting_size.contains(&s.id));
+        let waiting: Vec<Window> = space.elements().filter(waits).cloned().collect();
+        for w in waiting {
+            self.settle_recenter(space, area, &w);
+        }
+    }
 }
 
 impl Layout for Floating {
@@ -105,9 +117,9 @@ impl Layout for Floating {
                 toplevel.send_pending_configure();
             }
         }
-        // A brand-new toplevel has not committed yet, so its parent (if it is a
-        // dialog) and its size are unknown. Remember it; settle_recenter centres it
-        // over its parent on the commit that brings its first buffer.
+        // A brand-new toplevel has not committed yet, so its size is unknown, and
+        // its parent if it is a dialog. settle_recenter centres it on the commit
+        // that brings its first buffer.
         if window
             .toplevel()
             .is_some_and(|t| !t.is_initial_configure_sent())
@@ -129,12 +141,17 @@ impl Layout for Floating {
         // The Space unmap (and inactive-workspace stash reaping) is done by the
         // caller, see TheCore::remove_window.
         if let Some(id) = window_state(window).map(|s| s.id) {
-            self.awaiting_size.remove(&id);
+            self.cancel_recenter(id);
         }
     }
 
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting_size.remove(&id);
+        self.awaiting_parent.remove(&id);
+    }
+
+    fn awaits_placement(&self, id: WinId) -> bool {
+        self.awaiting_size.contains(&id)
     }
 
     fn settle_recenter(
@@ -146,15 +163,25 @@ impl Layout for Floating {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return false;
         };
-        // One-shot, on the first commit that has a size and a parent mapped on this
-        // screen: a dialog moves over its parent then. A client may set the parent a
-        // commit after its first buffer, and the parent may sit on a hidden
-        // workspace, so until both hold the window keeps waiting; it never moves on
-        // its own. A user move or resize ends the wait (cancel_recenter).
-        if !Mixed::has_size(window)
-            || Mixed::parent_window(space, window).is_none()
-            || !self.awaiting_size.remove(&id)
-        {
+        // Once for a new window, and once more when the app names its parent. A
+        // window that opened maximised or fullscreen waits until it is a normal
+        // one. A user move or resize ends the wait (cancel_recenter).
+        let new = self.awaiting_size.contains(&id);
+        let dialog = window.toplevel().is_some_and(|t| t.parent().is_some());
+        let waits = new || dialog && self.awaiting_parent.contains(&id);
+        if waits && !on_screen_of(space, area, window) {
+            // It went to another screen while it was maximised.
+            self.cancel_recenter(id);
+            return false;
+        }
+        if !waits || !Mixed::has_size(window) || Mixed::is_fullscreen_or_maximized(window) {
+            return false;
+        }
+        self.cancel_recenter(id);
+        if !dialog {
+            self.awaiting_parent.insert(id);
+        } else if !new && Mixed::parent_window(space, window).is_none() {
+            // The parent is on a hidden workspace: stay in the middle.
             return false;
         }
         let before = space.element_location(window);
@@ -162,7 +189,10 @@ impl Layout for Floating {
         space.element_location(window) != before
     }
 
-    fn arrange(&mut self, _space: &mut Space<Window>, _area: LayoutArea) {
+    fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        if !self.awaiting_size.is_empty() && !crate::grabs::interactive_grab_held() {
+            self.place_waiting(space, area);
+        }
         // Floating windows are user-positioned; nothing to recompute. The tiled states
         // a window may still wear from a tiled tree (a layout switched to floating, a
         // tile unstashed here, the maximise home) are shed by `TheCore::arrange_all`,

@@ -584,8 +584,7 @@ impl Layout for Chill {
             if is_dialog && Mixed::has_size(window) {
                 self.awaiting.remove(&id);
             }
-            // A dialog centres over its parent, as in the floating layout, which
-            // keeps waiting for a parent that is not mapped yet.
+            // A dialog centres over its parent, as in the floating layout.
             return self.inner.settle_recenter(space, area, window);
         }
         if is_fullscreen_or_maximized(window) {
@@ -650,7 +649,8 @@ impl Layout for Chill {
     }
 
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
-        self.inner.arrange(space, area);
+        // Not the arrange of the floating layout: it would centre the windows
+        // that wait here for their place in the group.
         if !self.joining.is_empty() {
             self.place_joining(space, area);
         }

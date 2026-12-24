@@ -737,11 +737,12 @@ pub trait Layout {
         false
     }
 
-    /// One-shot: if `window` is a freshly-floated dialog still awaiting its centre,
-    /// centre it over its parent now that it has settled its natural size, and return
-    /// `true`. Cleared afterwards, so the dialog is then freely movable. Chill also
-    /// places a new window here, and returns `true` when that placement mapped
-    /// anything, even if only the other windows moved. The caller redraws and
+    /// One-shot: if `window` just began to float and still waits for its place,
+    /// centre it over its parent, or on the screen without one, now that it has
+    /// settled its natural size, and return `true`. Cleared afterwards, so the user
+    /// can move it freely. Chill places a new window in its group instead, and
+    /// returns `true` when that placement mapped anything, even if only the other
+    /// windows moved. The caller redraws and
     /// hit-tests the pointer on `true`. Default: no-op.
     fn settle_recenter(
         &mut self,

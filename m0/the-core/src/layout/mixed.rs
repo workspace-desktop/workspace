@@ -178,7 +178,7 @@ impl Mixed {
 
     /// Whether `window` is fullscreen or maximised, in its current or its pending
     /// (not yet acked) state.
-    fn is_fullscreen_or_maximized(window: &Window) -> bool {
+    pub(super) fn is_fullscreen_or_maximized(window: &Window) -> bool {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
         let Some(t) = window.toplevel() else {
             return false;
