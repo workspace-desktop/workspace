@@ -779,7 +779,7 @@ function emitAppsChanged() {
     if (appsChangedTimer) return;
     appsChangedTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CHANGED_COALESCE_MS, () => {
         appsChangedTimer = 0;
-        shellImpl?.emit_signal('AppsChanged', null);
+        try { shellImpl?.emit_signal('AppsChanged', null); } catch (e) { /* bus down */ }
         return GLib.SOURCE_REMOVE;
     });
 }

@@ -494,6 +494,34 @@ async function run() {
     mode('700');
     trash('A');
     check(loadPresets().presets.map(p => p.title).join() === 'B,C', 'a second try deletes the same one');
+    // An assistant that answers here fills in the event only when the user chose it.
+    write(file, JSON.stringify({ presets: [{ kind: 'preset', title: 'Event', text: 'Add to calendar', destination: '' }], bots: [] }));
+    click('Done');
+    draft.reset();
+    dir.agents.unshift({ kind: 'agent', id: 'claude-code', title: 'Claude Code',
+        agent: { id: 'claude-code', kind: 'cli', name: 'Claude Code', installed: true, answers: true, pictures: true, sendsAway: true } });
+    draft.openMenu();
+    tabs().find(t => t.label === 'Claude Code').emit('clicked');
+    choose('Claude Code');
+    draft.entry.text = 'Hi';
+    for (let i = 0; i < 40 && !find('Send').sensitive; i++) await sleep(50);
+    click('Send');
+    check(calls.at(-1).join('/') === 'claude-code/Hi', 'sent to the assistant');
+    draft.reset();
+    draft.entry.text = 'Draft';
+    check(says('Claude Code'), 'the last assistant is the first choice');
+    calendar = false;
+    click('Event');
+    check(calendar && draft.entry.text === 'Draft', 'the form for a first choice');
+    calendar = false;
+    draft.retry();
+    click('Event');
+    check(calendar && draft.entry.text === 'Draft', 'the form again after Back');
+    calendar = false;
+    draft.openMenu();
+    choose('Claude Code');
+    click('Event');
+    check(!calendar && draft.entry.text === 'Add to calendar', 'a chosen assistant fills in the event');
     win.destroy();
 
     check(botId('grokbot://app/v1/prompt?id=abc-123') === 'abc-123' &&

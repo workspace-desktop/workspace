@@ -957,6 +957,7 @@ async function openSheet() {
     if (closing || screens.some(s => !s.monitor.is_valid())) return;
     const width = Math.min(440, w - 24), height = Math.min(704, h - 24);
     dir = await directory(cfg, initialDoc.agent?.website);
+    if (closing) return;
     const setup = button('Open Voice and doodle', async () => {
         setup.sensitive = false;
         try {
