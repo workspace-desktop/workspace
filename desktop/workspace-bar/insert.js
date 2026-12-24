@@ -10,8 +10,9 @@ import GLib from 'gi://GLib';
 import Graphene from 'gi://Graphene';
 import Gtk from 'gi://Gtk?version=4.0';
 
+import { CARRY_CSS, attachCarry, isHeld } from './carry.js';
 import { inEditMode, endEditMode, onEditMode } from './edit-flag.js';
-import { insertAt, upsertExt } from './items.js';
+import { extHide, insertAt, upsertExt } from './items.js';
 import { SPACER, firstSettings, partList, partPicture } from './parts.js';
 import { Gap, Motion, Room, Stage } from './stage.js';
 import { Tray } from './tray.js';
@@ -29,7 +30,8 @@ export const INSERT_CSS =
     + '.bar-surface button.bar-insert-point.active { color: @workspace_accent_fg; background: @workspace_accent; }'
     + '.bar-ring { border: 2px solid @workspace_accent; border-radius: 99px; }'
     + '.bar-light { background: linear-gradient(to right, alpha(#ffffff, 0), alpha(#ffffff, 0.55), alpha(#ffffff, 0)); }'
-    + '.bar-light.vertical { background: linear-gradient(to bottom, alpha(#ffffff, 0), alpha(#ffffff, 0.55), alpha(#ffffff, 0)); }';
+    + '.bar-light.vertical { background: linear-gradient(to bottom, alpha(#ffffff, 0), alpha(#ffffff, 0.55), alpha(#ffffff, 0)); }'
+    + CARRY_CSS;
 
 let openTray = null; // one tray for all bars of this process
 
@@ -89,7 +91,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function unitsOf(slot) {
         const units = [];
         for (const kid of kidsOf(slots[slot])) {
-            if (kid instanceof Gap) continue;
+            if (kid instanceof Gap || kid._carry) continue;
             const hit = kid instanceof Room ? null : host.identify(kid);
             const key = kid._key ?? (hit?.kind === 'extension' ? `ext:${hit.uuid}` : hit ? `spacer:${hit.spacerIndex}` : 'other');
             const known = units.find((u) => u.key === key);
@@ -106,10 +108,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             const hit = kid instanceof Gap || kid instanceof Room ? null : host.identify(kid);
             if (hit?.kind !== 'extension') continue;
             const { uuid } = hit;
+            if (isHeld(carry, uuid)) continue;
             if (!watched.has(kid)) {
                 watched.add(kid);
                 kid.connect('notify::visible', () => {
-                    if (seated && !leaving && !rooms.has(uuid)) GLib.idle_add(GLib.PRIORITY_DEFAULT, () => (sync(), GLib.SOURCE_REMOVE));
+                    if (seated && !leaving && !rooms.has(uuid) && !isHeld(carry, uuid)) GLib.idle_add(GLib.PRIORITY_DEFAULT, () => (sync(), GLib.SOURCE_REMOVE));
                 });
             }
             const ghost = ghosts.get(uuid);
@@ -155,7 +158,10 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         if (first) {
             seated = true;
             seatedAcross = across;
-            for (const slot of SLOTS) slots[slot].set_spacing(0);
+            for (const slot of SLOTS) {
+                slots[slot].set_spacing(0);
+                slots[slot].set_cursor_from_name('grab'); // parts can be dragged
+            }
         }
         const back = leaving;
         leaving = false;
@@ -171,6 +177,10 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const next = [];
         for (const slot of SLOTS) {
             const box = slots[slot];
+            for (const kid of kidsOf(box)) {
+                // Parts are things to move now. Their own clicks come back with unseat().
+                if (!(kid instanceof Gap || kid instanceof Room)) kid.set_can_target(false);
+            }
             ghostsFor(slot);
             const units = unitsOf(slot);
             const wanted = units.map((u) => ({ at: `${slot}/${u.key}`, after: u.kids[u.kids.length - 1] }));
@@ -214,6 +224,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const most = thickness();
         const alone = gaps.length === 1;
         for (const gap of gaps) {
+            if (carry.holds(gap)) {
+                gap.size = gap.disc.jump(0).value;
+                gap.length = gap.spring.jump(0).value;
+                continue;
+            }
             const on = gap === active || (alone && !leaving);
             const size = leaving ? 0 : Math.min(on ? ACTIVE : IDLE, most - (on ? 4 : 8));
             const length = leaving ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
@@ -249,13 +264,38 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         gaps = [];
         active = null;
         seated = leaving = false;
-        for (const slot of SLOTS) slots[slot].set_spacing(SPACING);
+        for (const slot of SLOTS) {
+            slots[slot].set_spacing(SPACING);
+            slots[slot].set_cursor(null);
+            for (const kid of kidsOf(slots[slot])) kid.set_can_target(true);
+        }
     }
 
-    /** Where in its slot a gap is, counted in parts. Read from the bar as it is now. */
-    function positionOf(gap) {
+    /**
+     * The part of the bar at (x, y), also when it is only a stand-in:
+     * `{ kind, uuid or spacerIndex, widget }`, or null.
+     */
+    function partAt(x, y) {
+        const row = slots.start.get_parent();
+        const [ok, p] = overlay.compute_point(row, new Graphene.Point({ x, y }));
+        const picked = ok ? row.pick(p.x, p.y, Gtk.PickFlags.NON_TARGETABLE) : null;
+        for (let c = picked; c && c !== row; c = c.get_parent()) {
+            if (c instanceof Room) return c._uuid ? { kind: 'extension', uuid: c._uuid, widget: c } : null;
+        }
+        const hit = picked ? host.identify(picked) : null;
+        return hit && { ...hit, widget: hit.kind === 'extension' ? host.extensionWidget(hit.uuid) : picked };
+    }
+
+    /**
+     * Where in its slot a gap is, counted in parts, but without the part
+     * `except`. Read from the bar as it is now.
+     */
+    function positionOf(gap, except = null) {
         let at = 0;
-        for (let c = gap.get_prev_sibling(); c; c = c.get_prev_sibling()) if (host.identify(c)) at++;
+        for (let c = gap.get_prev_sibling(); c; c = c.get_prev_sibling()) {
+            const hit = host.identify(c);
+            if (hit && !(except && hit.uuid === except)) at++;
+        }
         return at;
     }
 
@@ -546,6 +586,59 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         if (best && !(tray && best.gap === active)) use(best.gap);
     }
 
+
+    // A part from another bar was dropped behind `gap`.
+    function receive(part, gap, from) {
+        const { uuid } = part;
+        const slot = gap._slot;
+        const at = positionOf(gap);
+        const room = carry.giveSpace();
+        room._carry = false;
+        room._key = `ext:${uuid}`;
+        const r = { room, slot, landed: false, shown: false };
+        rooms.set(uuid, r);
+        const theirs = part.from.bar;
+        const settings = theirs.getItems().find((it) => it?.uuid === uuid)?.settings;
+        const items = settings ? upsertExt(getItems(), uuid, { settings }) : getItems();
+        if (!apply(insertAt(items, host.slotSequence(slot), slot, at, { type: 'extension', uuid }))) {
+            rooms.delete(uuid);
+            dropRoom(room);
+            sync();
+            part.from.back();
+            return;
+        }
+        const entry = theirs.host.listExtensions().find((e) => e.uuid === uuid);
+        const gone = entry && theirs.apply(extHide(theirs.getItems(), entry));
+        if (gone) {
+            part.from.done();
+            theirs.sync();
+        } else {
+            part.from.back(); // it is on both bars, which the user can see and change
+        }
+        carry.glide(part, from, () => middleOf(r.widget && r.shown ? r.widget : r.room), () => {
+            r.landed = true;
+            show(uuid, r);
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+                if (rooms.get(uuid) === r && !r.shown) giveUp(uuid, r);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    const carry = attachCarry({
+        overlay, fx, slots, packed, motion, host, getBarCfg, getItems, apply,
+        horizontal, thickness, showing, middleOf, partAt, positionOf, sync, measure, ring, receive,
+        gaps: () => gaps,
+        arriving: (uuid) => rooms.has(uuid),
+        /** The part is at the pointer: no plus sign behind it, and no stand-in. */
+        lifted(uuid) {
+            const ghost = ghosts.get(uuid);
+            if (ghost) dropRoom(ghost);
+            ghosts.delete(uuid);
+            measure();
+        },
+    });
+
     const stopWatching = onEditMode(() => {
         const on = inEditMode();
         if (!on) {
@@ -559,10 +652,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         sync,
         openAt,
         closeTray,
-        /** The extension that a stand-in in the bar is for, or null. */
-        ghostAt: (widget) => (widget instanceof Room ? widget._uuid ?? null : null),
+        partAt,
+        partAt,
         destroy() {
             stopWatching();
+            carry.destroy();
             if (openTray === closeTray) openTray = null;
             tray?.destroy();
             tray = null;

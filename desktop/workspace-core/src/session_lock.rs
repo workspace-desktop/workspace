@@ -251,6 +251,7 @@ impl WorkspaceCore {
         self.lock.nested_presented = false;
         self.lock.restore = self.seat.get_keyboard().and_then(|k| k.current_focus());
         self.clear_lock_pointer();
+        self.drag_icon = None; // a drop leaves its picture for a moment
         self.dismiss_popup_grab();
         self.gesture_abort();
         self.reset_lock_shortcuts();
@@ -1297,15 +1298,20 @@ mod tests {
 
     #[test]
     fn lock_leaves_an_accepted_drag_and_drains_buttons_without_client_events() {
-        check_drag(false);
+        check_drag(false, false);
     }
 
     #[test]
     fn lock_ends_an_accepted_drag_after_its_origin_dies() {
-        check_drag(true);
+        check_drag(true, false);
     }
 
-    fn check_drag(destroy_origin: bool) {
+    #[test]
+    fn a_dropped_picture_stays_for_a_moment_but_not_on_the_lock_screen() {
+        check_drag(false, true);
+    }
+
+    fn check_drag(destroy_origin: bool, let_go: bool) {
         use smithay::{
             backend::input::ButtonState,
             input::pointer::{ButtonEvent, MotionEvent},
@@ -1392,6 +1398,20 @@ mod tests {
         button(&mut world.1.state, 0x111, ButtonState::Pressed);
         world.pump(&mut peer);
         assert!(peer.2.accepted);
+        if let_go {
+            let state = &mut world.1.state;
+            let drawn = Some((40., 50.).into());
+            state.drag_icon.as_ref().unwrap().seen.set(drawn);
+            button(state, 0x111, ButtonState::Released);
+            button(state, 0x110, ButtonState::Released);
+            assert_eq!(state.drags, 0);
+            // The pointer goes on without it.
+            motion(state, &start);
+            assert_eq!(state.drag_icon.as_ref().unwrap().dropped, drawn);
+            state.cover_session();
+            assert!(state.drag_icon.is_none());
+            return;
+        }
         if destroy_origin {
             icon.destroy();
             world.pump(&mut peer);

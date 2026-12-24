@@ -51,12 +51,13 @@ function pinnedIcons() {
  */
 export const firstSettings = (id) => (id === 'pinned-dock@workspace' ? { defaults: FIRST_PINS } : null);
 
-// Three icons above two, and each of them flies on its own.
+// Three icons above two, or two above two, and each of them flies on its own.
 function apps() {
     const icons = pinnedIcons().map((gicon) => new Gtk.Image({ gicon, pixel_size: APP_SIZE }));
     if (!icons.length) return { widget: icon('application-x-executable-symbolic') };
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3 });
-    for (const part of [icons.slice(0, 3), icons.slice(3)]) {
+    const top = icons.length === 4 ? 2 : 3;
+    for (const part of [icons.slice(0, top), icons.slice(top)]) {
         if (!part.length) continue;
         const line = row(4, part);
         line.set_halign(Gtk.Align.CENTER);

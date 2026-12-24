@@ -412,13 +412,25 @@ pub(crate) struct DragIcon {
     pub surface: WlSurface,
     /// From the pointer to the top left corner.
     pub offset: Point<f64, Logical>,
+    /// Where the pointer was in the last frame.
+    pub seen: std::cell::Cell<Option<Point<f64, Logical>>>,
+    /// Where the user let go.
+    pub dropped: Option<Point<f64, Logical>>,
 }
+
+/// How long the picture stays where the user let go. The app that takes the
+/// drop needs a frame or two to show its own, and without this there is nothing
+/// to see until then. It goes earlier when the app that started the drag takes
+/// it away, which it does once the drop is finished.
+const DROPPED: Duration = Duration::from_millis(100);
 
 impl DragIcon {
     pub fn new(surface: WlSurface) -> Self {
         let mut icon = Self {
             surface,
             offset: Point::default(),
+            seen: Default::default(),
+            dropped: None,
         };
         // It starts at the pointer. Only what the app asks for from now on moves it.
         icon.commit();
@@ -433,6 +445,39 @@ impl DragIcon {
             attrs.current().buffer_delta.take()
         });
         self.offset += delta.unwrap_or_default().to_f64();
+    }
+
+    /// The picture stays where it was drawn last. Returns whether it was.
+    fn stay(&mut self) -> bool {
+        self.dropped = self.seen.get();
+        self.dropped.is_some()
+    }
+}
+
+impl WorkspaceCore {
+    /// The user let go and an app takes what they dragged.
+    pub(crate) fn hold_drag_icon(&mut self) {
+        if !self.drag_icon.as_mut().is_some_and(DragIcon::stay) {
+            self.drag_icon = None;
+            return;
+        }
+        let timer = Timer::from_duration(DROPPED);
+        let held = self.loop_handle.insert_source(timer, |_, _, data| {
+            // A new drag has its own picture by now.
+            if data
+                .state
+                .drag_icon
+                .as_ref()
+                .is_some_and(|i| i.dropped.is_some())
+            {
+                data.state.drag_icon = None;
+                data.state.queue_redraw();
+            }
+            TimeoutAction::Drop
+        });
+        if held.is_err() {
+            self.drag_icon = None;
+        }
     }
 }
 
@@ -465,7 +510,9 @@ pub(crate) fn drag_icon_elements(
     let Some(icon) = &state.drag_icon else {
         return Vec::new();
     };
-    let Some(at) = drag_icon_position(pointer_location, icon.offset, output_geo, scale) else {
+    let pointer = icon.dropped.unwrap_or(pointer_location);
+    icon.seen.set(Some(pointer));
+    let Some(at) = drag_icon_position(pointer, icon.offset, output_geo, scale) else {
         return Vec::new();
     };
     render_elements_from_surface_tree(renderer, &icon.surface, at, scale, 1.0, Kind::Unspecified)

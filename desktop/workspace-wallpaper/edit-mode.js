@@ -184,7 +184,7 @@ function buildHud(app) {
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Click a plus on a bar to add a part. Right-click a part to move or remove it. Drag a widget to move it.',
+        label: 'Click a plus on a bar to add a part. Drag a part to move it, or off the bar to remove it. Widgets move the same way.',
     });
     hint.add_css_class('dim-label');
     box.append(hint);

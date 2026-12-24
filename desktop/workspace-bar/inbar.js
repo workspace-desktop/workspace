@@ -87,15 +87,13 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
         // neither an item menu nor a bar-background click: SWALLOW it. Denying would
         // let it bubble to the popup editor's gesture, which reads right-click-while-
         // open as discard+close — losing the whole edit session to a mis-click.
-        let ghost = null; // a part that shows nothing right now has a stand-in
         for (let c = picked; c && c !== overlay; c = c.get_parent()) {
             if (c._isInsertPoint || c instanceof Gtk.Popover) {
                 rclick.set_state(Gtk.EventSequenceState.CLAIMED);
                 return;
             }
-            ghost ??= insert.ghostAt(c);
         }
-        const hit = ghost ? { kind: 'extension', uuid: ghost } : picked ? host.identify(picked) : null;
+        const hit = insert.partAt(x, y);
         if (!hit) {
             if (editor.isOpen()) {
                 // Editor open: release to the popup editor's gesture (discard + close).
