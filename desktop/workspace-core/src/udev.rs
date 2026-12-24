@@ -861,6 +861,9 @@ fn device_added(
     // came up (multi-GPU), and mirrors need pinning onto their sources.
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
+    if !hotplug {
+        state.center_new_pointer();
+    }
     // An external GPU that came back brings its screens, and they take back the
     // windows they had, as in `device_changed`.
     if state.return_away() {

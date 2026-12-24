@@ -824,6 +824,24 @@ impl WorkspaceCore {
     pub fn primary_output(&self) -> Option<smithay::output::Output> {
         Self::pick_primary_output(&self.space, self.displays.primary.as_deref())
     }
+
+    /// Put the pointer in the middle of the main screen when the session starts. A new
+    /// pointer is at the origin, the top-left corner of a single screen, where it keeps
+    /// a hidden bar shown until the mouse moves. A pointer that has moved stays.
+    pub(crate) fn center_new_pointer(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let main = self.primary_output();
+        let Some(geo) = main.and_then(|o| self.space.output_geometry(&o)) else {
+            return;
+        };
+        if pointer.current_location() == (0.0, 0.0).into() {
+            // Nothing is mapped yet, so there is no window to tell about it.
+            let geo = geo.to_f64();
+            pointer.set_location(geo.loc + geo.size.downscale(2.0).to_point());
+        }
+    }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
         let dh = display.handle();
@@ -7477,6 +7495,31 @@ mod dirty_output_tests {
         state.queue_ws_slide_redraw();
         let (all, _) = state.take_dirty_outputs();
         assert!(all);
+    }
+
+    #[test]
+    fn a_new_pointer_starts_in_the_middle_of_the_main_screen() {
+        let mut el = EventLoop::<crate::CalloopData>::try_new().unwrap();
+        let display = Display::<WorkspaceCore>::new().unwrap();
+        let mut state = WorkspaceCore::new(&mut el, display);
+        let pointer = state.seat.get_pointer().unwrap();
+
+        // Without a screen there is no middle.
+        state.center_new_pointer();
+        assert_eq!(pointer.current_location(), (0.0, 0.0).into());
+
+        let left = make_output("DP-1", 1920, 1080);
+        let main = make_output("DP-2", 2560, 1440);
+        state.space.map_output(&left, (0, 0));
+        state.space.map_output(&main, (1920, 0));
+        state.displays.primary = Some("DP-2".into());
+        state.center_new_pointer();
+        assert_eq!(pointer.current_location(), (3200.0, 720.0).into());
+
+        // A second graphics card that opens later does not take the pointer back.
+        pointer.set_location((10.0, 20.0).into());
+        state.center_new_pointer();
+        assert_eq!(pointer.current_location(), (10.0, 20.0).into());
     }
 
     #[test]
