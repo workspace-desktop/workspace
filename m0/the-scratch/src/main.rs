@@ -91,7 +91,7 @@ fn execute() -> Result<serde_json::Value> {
     )?;
     // The timer also enforces a deadline. Apply the same limits to manual runs.
     unsafe {
-        libc::alarm(120);
+        libc::alarm(sweep::limit() as u32 + 10);
         // The kernel sends this when a program wants a file during a check.
         libc::signal(libc::SIGIO, libc::SIG_IGN);
     }

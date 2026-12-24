@@ -10,6 +10,11 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::process::Command;
 use std::sync::Mutex;
 
+thread_local! {
+    /// Runs once after a check and lets that check count as one that took minutes.
+    pub(super) static LONG_CHECK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
 fn now() -> u64 {
     Moment::now().unwrap().date
 }
@@ -459,6 +464,19 @@ fn cases() {
     assert!(!repo.join(".git/worktrees/clean").exists());
     assert!(repo.join(".git/worktrees/dirty").exists());
 
+    // Git starts to work in a worktree while it is checked.
+    let late = folder.join("late");
+    let path = late.to_str().unwrap();
+    git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    fs::rename(&late, folder.join("delete-me--late")).unwrap();
+    let lock = repo.join(".git/worktrees/late/index.lock");
+    let meanwhile = lock.clone();
+    LONG_CHECK.set(Some(Box::new(move || fs::write(meanwhile, "").unwrap())));
+    let report = clean();
+    assert_eq!((report.ready, report.kept), (0, 7), "{:?}", report.items);
+    fs::remove_file(lock).unwrap();
+    assert_eq!(clean().ready, 1);
+
     // Exchange a marked directory and a symlink after opening the directory.
     let fd = cfg.open(false).unwrap();
     let name = Path::new("delete-me--race");
@@ -476,6 +494,7 @@ fn cases() {
         read_delay: 0,
         watch: Default::default(),
         delete: true,
+        uses_at: std::time::Instant::now(),
         uses: Some(Uses::snapshot(&folder, false)),
         links: HashMap::new(),
         journal: None,
@@ -512,6 +531,39 @@ fn cases() {
     late.wait().unwrap();
     assert!(result.unwrap_err().to_string().contains("process"));
     assert!(folder.join(name).join(leaf).exists());
+    // A program that starts to use one part during a long check keeps all of it.
+    let parts: Vec<_> = (0..20)
+        .map(|n| folder.join(name).join(format!("part{n}")))
+        .collect();
+    for part in &parts {
+        fs::create_dir(part).unwrap();
+    }
+    let before = rustix::fs::fstat(&original).unwrap();
+    let user = std::rc::Rc::new(Cell::new(None));
+    let (started, inside) = (user.clone(), parts[10].clone());
+    LONG_CHECK.set(Some(Box::new(move || {
+        let mut sleep = Command::new("/usr/bin/sleep");
+        started.set(Some(sleep.arg("60").current_dir(inside).spawn().unwrap()));
+    })));
+    let result = run.remove(&fd, name, &original, &before, None, None);
+    let mut user = user.take().unwrap();
+    user.kill().unwrap();
+    user.wait().unwrap();
+    assert!(result.unwrap_err().to_string().contains("process"));
+    assert!(parts.iter().all(|part| part.is_dir()));
+    for part in &parts {
+        fs::remove_dir(part).unwrap();
+    }
+    // An installed command that appears while a large item is checked keeps it.
+    let command = home.join(".local/bin/late");
+    symlink(folder.join(name).join(leaf), &command).unwrap();
+    let before = rustix::fs::fstat(&original).unwrap();
+    run.uses_at -= std::time::Duration::from_secs(111);
+    let result = run.remove(&fd, name, &original, &before, None, None);
+    fs::remove_file(&command).unwrap();
+    assert!(result.unwrap_err().to_string().contains("refers to it"));
+    assert!(folder.join(name).join(leaf).exists());
+    run.uses = Some(Uses::snapshot(&folder, false));
     let slot = run.prepare(&fd, name, &original, 0).unwrap();
     fs::rename(folder.join(name), folder.join(&slot)).unwrap();
     let inner = run
@@ -886,6 +938,7 @@ fn drive_cases() {
         watch: Default::default(),
         delete: true,
         uses: None,
+        uses_at: std::time::Instant::now(),
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),

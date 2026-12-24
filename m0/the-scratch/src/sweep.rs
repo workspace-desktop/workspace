@@ -144,7 +144,20 @@ fn display(path: &Path) -> String {
     }
 }
 
-const LIMIT: u64 = 110;
+/// How long a run started by hand may take, in seconds.
+pub const LIMIT: u64 = 110;
+/// The timer's runs get longer. They have idle priority, so on a busy computer a large
+/// folder needs more than two minutes. An item that never fits into a run never goes.
+pub const TIMER_LIMIT: u64 = 600;
+
+/// The time for this run. The timer's unit asks for the longer one.
+pub fn limit() -> u64 {
+    static SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| match std::env::var_os(settings::LONG) {
+        Some(value) if value == "1" => TIMER_LIMIT,
+        _ => LIMIT,
+    })
+}
 const NOATIME: u64 = 0x400;
 const RELATIME: u64 = 0x1000;
 
@@ -241,6 +254,7 @@ struct Run<'a> {
     watch: Watch,
     delete: bool,
     uses: Option<Result<Uses>>,
+    uses_at: Instant,
     report: Report,
     links: HashMap<(u64, u64), LinkState>,
     journal: Option<File>,
@@ -393,7 +407,7 @@ impl Run<'_> {
     }
 
     fn current(&self) -> Result<()> {
-        if self.start.elapsed().as_secs() >= LIMIT {
+        if self.start.elapsed().as_secs() >= limit() {
             return Err(Error::new(
                 ErrorKind::TimedOut,
                 "Cleanup reached its time limit.",
@@ -539,6 +553,30 @@ impl Run<'_> {
         )
     }
 
+    /// Why a mount, an installed command or a service keeps this item, if one does.
+    fn used(&mut self, path: &Path, aliases: &[PathBuf]) -> Option<String> {
+        // Commands and services can change during a long run.
+        if self.uses_at.elapsed().as_secs() >= LIMIT {
+            self.uses = None;
+        }
+        let uses = self.uses.get_or_insert_with(|| {
+            self.uses_at = Instant::now();
+            Uses::snapshot(&self.cfg.folder, self.cfg.drive.is_some())
+        });
+        // An item without this list does not go, see `remove`.
+        let uses = uses.as_ref().ok()?;
+        self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
+        self.report.others = self.report.others.max(uses.others);
+        if uses.referenced(&self.cfg.folder.join(path), &self.cfg.marker)
+            || aliases
+                .iter()
+                .any(|alias| uses.referenced(alias, &self.cfg.marker))
+        {
+            return Some("An installed command or service refers to it.".into());
+        }
+        uses.mounted(path).err().map(|e| e.to_string())
+    }
+
     fn discover(&mut self, parent: &File, prefix: &Path, depth: u8) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         if settings::git_admin(parent)? {
@@ -565,7 +603,7 @@ impl Run<'_> {
                     first = true;
                 }
             }
-            if self.start.elapsed().as_secs() >= LIMIT {
+            if self.start.elapsed().as_secs() >= limit() {
                 self.cursor = prefix.join(name);
                 return self.current();
             }
@@ -666,21 +704,8 @@ impl Run<'_> {
                 {
                     item.reason = Some("Only you can remove a whole project.".into());
                 }
-                if let Ok(uses) = self.uses.get_or_insert_with(|| {
-                    Uses::snapshot(&self.cfg.folder, self.cfg.drive.is_some())
-                }) {
-                    self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
-                    self.report.others = self.report.others.max(uses.others);
-                    if let Err(e) = uses.mounted(&path) {
-                        item.reason = Some(e.to_string());
-                    }
-                    if uses.referenced(&self.cfg.folder.join(&path), &self.cfg.marker)
-                        || aliases
-                            .iter()
-                            .any(|alias| uses.referenced(alias, &self.cfg.marker))
-                    {
-                        item.reason = Some("An installed command or service refers to it.".into());
-                    }
+                if let Some(reason) = self.used(&path, &aliases) {
+                    item.reason = Some(reason);
                 }
                 if let Err(e) = writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0)) {
                     self.report.skipped += 1;
@@ -694,15 +719,7 @@ impl Run<'_> {
                     let result = (|| {
                         let git = item
                             .worktree
-                            .then(|| {
-                                Worktree::inspect(
-                                    &fd,
-                                    &self.cfg.folder.join(&path),
-                                    if marked { &self.cfg.marker } else { "" },
-                                    self.start + Duration::from_secs(LIMIT),
-                                )
-                                .map_err(|e| self.current().err().unwrap_or(e))
-                            })
+                            .then(|| self.worktree(&path, &fd, !marked))
                             .transpose()?;
                         if self.delete {
                             let seen = loose.then(|| item.state());
@@ -715,7 +732,7 @@ impl Run<'_> {
                 let reason = item.reason.unwrap_or_default();
                 kept = !reason.is_empty();
                 self.record(&path, reason.clone());
-                if !first && !reason.is_empty() && self.start.elapsed().as_secs() >= LIMIT {
+                if !first && !reason.is_empty() && self.start.elapsed().as_secs() >= limit() {
                     // Give this item a whole run before moving on.
                     self.cursor = path;
                     return self.current();
@@ -786,19 +803,8 @@ impl Run<'_> {
         }
     }
 
-    fn remove(
-        &mut self,
-        parent: &File,
-        path: &Path,
-        fd: &File,
-        before: &Stat,
-        git: Option<Worktree>,
-        seen: Option<u64>,
-    ) -> Result<()> {
-        check(
-            self.journal()?.metadata()?.len() == 0,
-            "Resolve the interrupted cleanup first.",
-        )?;
+    /// Checks everything but Git again before an item goes.
+    fn recheck(&mut self, path: &Path, fd: &File, seen: Option<u64>) -> Result<()> {
         let uses = self
             .uses
             .as_mut()
@@ -813,10 +819,71 @@ impl Run<'_> {
             ..Item::default()
         };
         self.inspect(fd, &mut item, 0)?;
-        if let Some(reason) = item.reason {
+        if let Some(reason) = item.reason.take() {
             return Err(Error::other(reason));
         }
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
+        if seen.is_some() {
+            self.unread(&item)?;
+        }
+        if self.uses_at.elapsed().as_secs() >= LIMIT {
+            let aliases = self.drive.as_ref().map(|drive| drive.aliases(path));
+            if let Some(reason) = self.used(path, &aliases.unwrap_or_default()) {
+                return Err(Error::other(reason));
+            }
+            check(
+                matches!(self.uses, Some(Ok(_))),
+                "Could not check which files are open.",
+            )?;
+            // The new list also has the programs that started to use the folder itself.
+            self.safe(&fs::fstat(fd)?)?;
+        }
+        Ok(())
+    }
+
+    fn worktree(&self, path: &Path, fd: &File, loose: bool) -> Result<Worktree> {
+        Worktree::inspect(
+            fd,
+            &self.cfg.folder.join(path),
+            if loose { "" } else { &self.cfg.marker },
+            self.start + Duration::from_secs(limit()),
+        )
+        .map_err(|e| self.current().err().unwrap_or(e))
+    }
+
+    fn remove(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        before: &Stat,
+        mut git: Option<Worktree>,
+        seen: Option<u64>,
+    ) -> Result<()> {
+        check(
+            self.journal()?.metadata()?.len() == 0,
+            "Resolve the interrupted cleanup first.",
+        )?;
+        // Checking a large item takes minutes. A program can start to use a part that was
+        // already checked, so only checks that ended in time count. The next ones are
+        // faster, because the system remembers the folders.
+        loop {
+            let start = Instant::now();
+            self.recheck(path, fd, seen)?;
+            let since = git.as_ref().map_or(start, |w| w.at);
+            let long = since.elapsed().as_secs() >= LIMIT;
+            #[cfg(test)]
+            let long = tests::LONG_CHECK
+                .take()
+                .map(|meanwhile| meanwhile())
+                .map_or(long, |()| true);
+            if !long {
+                break;
+            }
+            if git.is_some() {
+                git = Some(self.worktree(path, fd, seen.is_some())?);
+            }
+        }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
             return Err(e);
@@ -848,6 +915,8 @@ impl Run<'_> {
         let name = path.file_name().ok_or_else(|| Error::other(CHANGED))?;
         let slot = self.prepare(parent, path, fd, depth)?;
         let claimed = path.with_file_name(&slot);
+        // Nothing can open a file in here by its old path after the rename, so the lists
+        // from the last check stay right while the contents go.
         // Linux cannot unlink by file descriptor. Claim the name first, then
         // compare it to the still-open original before removing any contents.
         if depth == 0 {
@@ -1001,6 +1070,7 @@ fn start<'a>(
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),
         uses: None,
+        uses_at: Instant::now(),
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),

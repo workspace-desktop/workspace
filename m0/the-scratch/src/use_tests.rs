@@ -495,6 +495,7 @@ impl Fixture {
             watch: Default::default(),
             delete: true,
             uses: None,
+            uses_at: std::time::Instant::now(),
             links: HashMap::new(),
             journal: None,
             restoring: Cell::new(false),

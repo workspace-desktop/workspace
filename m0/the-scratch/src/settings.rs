@@ -468,6 +468,9 @@ fn units() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("systemd/user")
 }
 
+/// Set in the timer's unit. It gives a cleanup more time, see `sweep::limit`.
+pub const LONG: &str = "WORKSPACE_SCRATCH_LONG";
+
 pub fn schedule(
     id: &str,
     interval: Option<u32>,
@@ -512,10 +515,12 @@ ExecStart={program} {command}
 Nice=19
 IOSchedulingClass=idle
 CPUSchedulingPolicy=idle
-TimeoutStartSec=130
+Environment={LONG}=1
+TimeoutStartSec={}
 StandardOutput=null
 UMask=0077
-"
+",
+                crate::sweep::TIMER_LIMIT + 30
             )
             .as_bytes(),
         )?;
@@ -596,6 +601,10 @@ pub fn test_timer() {
         assert!(fs::read_to_string(units.join(SERVICE))
             .unwrap()
             .contains("workspace-scratch run\n"));
+        // systemd must not end a run before the run ends itself.
+        assert!(fs::read_to_string(units.join(SERVICE))
+            .unwrap()
+            .contains("Environment=WORKSPACE_SCRATCH_LONG=1\nTimeoutStartSec=630\n"));
     }
     // A second space has its own timer. Changing one leaves the other alone.
     schedule("b2", Some(10), control).unwrap();
