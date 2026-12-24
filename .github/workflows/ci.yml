@@ -83,6 +83,10 @@ jobs:
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
       - run: $AS_RUNNER /usr/bin/python3 -B -m unittest discover -s .github/scripts/tests -p 'test_release_flow.py' -v
@@ -128,6 +132,10 @@ jobs:
           # later root step reads.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
           fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           install -d -o "${owner%:*}" -g "${owner#*:}" /ci-cargo /ci-target
@@ -197,6 +205,10 @@ jobs:
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           install -d -o "${owner%:*}" -g "${owner#*:}" /ci-cargo /ci-target
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/ci-cargo" >> "$GITHUB_ENV"
@@ -249,6 +261,10 @@ jobs:
           # later root step reads.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
           fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
@@ -458,6 +474,10 @@ jobs:
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
 
@@ -538,6 +558,10 @@ jobs:
           # later root step reads.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
           fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home

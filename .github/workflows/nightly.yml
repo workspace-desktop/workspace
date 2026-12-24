@@ -1,8 +1,10 @@
 # Nightlies follow develop. Preview pushes and stable tags publish separate releases.
 #
 # Every job runs in a fresh Ubuntu 24.04 container on a machine of its own. That keeps
-# the binaries on Ubuntu 24.04's glibc. The build uses no cache that a pull request
-# can write.
+# the binaries on Ubuntu 24.04's glibc. The build uses no cache that a pull request can
+# write. That is also why the jobs below name GitHub's own machines: the ones of the
+# variable RUNNER in ci.yml may keep Docker images between jobs, where a pull request
+# could change them. Only the checks, which ci.yml runs, can land there.
 name: Release builds
 
 on:
@@ -38,7 +40,7 @@ defaults:
 
 jobs:
   source:
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -73,6 +75,9 @@ jobs:
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
           fi
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
+          fi
           chown -R 65532:65532 "$GITHUB_WORKSPACE"
           out="$(mktemp)"
           chown 65532:65532 "$out"
@@ -90,7 +95,7 @@ jobs:
 
   build:
     needs: [source, checks]
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
@@ -120,6 +125,10 @@ jobs:
           # later root step reads.
           if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w "$GITHUB_ENV" -o -w "$GITHUB_PATH"; then
             echo "::error::uid 65532 can write the runner's command files"; exit 1
+          fi
+          # Write access to the Docker socket would be root on the host.
+          if setpriv --reuid=65532 --regid=65532 --clear-groups -- test -w /var/run/docker.sock; then
+            echo "::error::uid 65532 can write the Docker socket"; exit 1
           fi
           chown -R "$owner" "$GITHUB_WORKSPACE"
           install -d -o "${owner%:*}" -g "${owner#*:}" /cargo-home
@@ -177,7 +186,7 @@ jobs:
   # Publication gets its own container and never checks out or runs build code.
   publish:
     needs: [source, build]
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     container:
       image: ubuntu:24.04
       options: --init --security-opt=no-new-privileges
