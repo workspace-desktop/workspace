@@ -148,13 +148,13 @@ for changed system files. The DNS resolver is installed but not enabled.
 | `~/.local/lib/workspace/` | Compositor, UI components, tools, config defaults, update and restore scripts |
 | `~/.config/systemd/user/` | `workspace-*.service`, session target, Wayland socket, recovery timer, and the components' `root.conf` drop-ins |
 | `~/.local/share/workspace/` | Session guide, source checkout record, and a deferred root-step script when needed |
-| `~/.local/bin/workspace-update` | Symlink to the updater |
-| `~/.local/share/applications/` | `org.theshell.Settings.desktop` and `org.theshell.Monitor.desktop` |
+| `~/.local/bin/` | Links to `workspace-update`, `workspace-widget` and `workspace-agent`, and the start script `workspace-ext` |
+| `~/.local/share/applications/` | `org.theshell.Settings.desktop`, `org.theshell.Monitor.desktop` and `org.theshell.Tour.desktop` |
 | `/usr/local/bin/workspace-systemd-session` | Session launcher |
 | `/usr/share/wayland-sessions/workspace-systemd.desktop` | Display-manager session entry |
 | `/usr/share/xdg-desktop-portal/` | `portals/theshell.portal` and `workspace-portals.conf` |
-| `/usr/lib/workspace/` | `the-resolver` and `the-resolver-ctl` |
-| `/usr/share/polkit-1/actions/org.theshell.resolver.policy` | Resolver authorization policy |
+| `/usr/lib/workspace/` | `the-resolver`, `the-resolver-ctl` and `workspace-tmp` |
+| `/usr/share/polkit-1/actions/` | `org.theshell.resolver.policy` and `org.theshell.tmp.policy`, which say who may change the resolver and `/tmp` |
 | `/etc/systemd/system/workspace-resolver.service` | Resolver system unit |
 | `$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/Workspace` | Workspace screencast chooser config; defaults to `~/.config/...` |
 

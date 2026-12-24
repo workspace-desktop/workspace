@@ -49,7 +49,8 @@ That guide lists the user-local and system-wide files the installer changes.
 Commands below start at the repository root:
 
 ```sh
-dbus-run-session -- cargo test --locked --manifest-path m0/the-core/Cargo.toml
+dbus-run-session --config-file="$PWD/m0/the-core/src/agent/bus.conf" -- \
+  cargo test --locked --manifest-path m0/the-core/Cargo.toml
 node m0/the-bar/tests/items.test.js
 ```
 

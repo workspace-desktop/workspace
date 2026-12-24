@@ -113,7 +113,7 @@ Settings > System > Labs. Their pages have a Labs label next to the title.
 ```jsonc
 "labs": {
   "voice": false,           // Voice and doodle
-  "voiceMemory": false,     // what Voice remembers; needs "voice"
+  "voiceMemory": false,     // the page for what Voice remembers; needs "voice"
   "widgets": false,         // desktop widgets
   "agentWorkspaces": false, // hidden screens for AI agents
   "tour": false             // the welcome tour, Open House
@@ -123,11 +123,33 @@ Settings > System > Labs. Their pages have a Labs label next to the title.
 A feature that is already in use shows without its key: `voice.enabled`,
 `voiceMemory.enabled`, `agentWorkspaces.enabled`, or a widget on the desktop.
 Without a `labs` object Voice remembers as it did before, so an update does not
-turn a memory off. With one, the memory needs its own `true`.
+turn a memory off. With one, the memory needs its own `voiceMemory.enabled: true`,
+which the switch in Labs sets as well.
+
+```jsonc
+"voiceMemory": {
+  "enabled": false, // remember what you asked and what Voice answered, on this computer
+  "days": 30        // 1 to 365. A wrong number counts as 365, so nothing goes early.
+}
+```
 
 The switch in Labs also turns the feature off and keeps its settings. For
 widgets it moves the files in `widgets/desktop` to `widgets/desktop-off` next to
 it, and moves them back later. A shell profile never saves or changes `labs`.
+
+## Search (`search`)
+
+What the launcher and the app grid search besides apps. Settings has it on the
+Search page.
+
+```jsonc
+"search": {
+  "calculator": true,
+  "settings": true,
+  "actions": true,
+  "currency": false  // downloads exchange rates, so it is off until you turn it on
+}
+```
 
 ## Desktop widgets
 
@@ -1001,8 +1023,9 @@ Workspace keeps copies of the four files that make up your arrangement — `conf
 `displays.json`, `theme.css` and `workspaces.json` — under
 `~/.local/state/workspace/snapshots/`. Ten are kept; they are a few KB each.
 
-One is saved automatically once a session has been up for two minutes, which is the only
-moment anything can tell that a configuration works. **After three crashes in a row the
+One is saved automatically when the compositor stops after running for at least two
+minutes, once per session. A configuration that lasted that long works. A power cut
+leaves no new one. **After three crashes in a row the
 session restores the newest of those by itself**, once per session, and says so in the
 log. A desktop that will not start cannot be repaired from the settings app that lives on
 it, so this does not wait to be asked.
@@ -1023,8 +1046,8 @@ not a one-way door.
 
 Applying a pre-made workspace, a theme, or the Plan 9 look that Rio mode offers goes the
 same way: a restore point is saved first, the change is applied, and a small window asks
-whether to keep it. Revert, or 30 seconds without an answer, puts the restore point back.
-Closing that window keeps the change.
+whether to keep it. Only Keep keeps it. Go back, Escape, closing that window or Settings,
+or 30 seconds without an answer puts the restore point back.
 
 ## Workspaces (`workspaces.json`)
 
@@ -1144,8 +1167,8 @@ or a crashed session cannot leave its ramp behind. GNOME's
 }
 ```
 
-`newWorkspaces` names the mode a workspace starts in: `chill`, `mixed`, `tiled`,
-`rows`, `monocle`, `spiral`, `dwindle`, `smeary`, `smeary-vertical`, `rio` or
+`newWorkspaces` names the mode a workspace starts in: `chill`, `mixed`, `mixed-rows`,
+`tiled`, `rows`, `monocle`, `spiral`, `dwindle`, `smeary`, `smeary-vertical`, `rio` or
 `floating`. Without the key, or with a mode the Core does not know, new workspaces
 start in Chill. A config that sets a mode keeps it. Settings sets it under
 Multitasking, Tiling, and `Workspaces1.SetLayout` changes one workspace.

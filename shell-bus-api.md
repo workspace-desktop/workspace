@@ -51,20 +51,30 @@ identified below. Do not assume every interface uses the same record format.
 | property `Panels` | `as` | The desktop's own panels that are open: `launcher`, `magic` (Magic Cursor), `screenshot`, `edit-bars` and `bar-menu` (quick settings or any other menu of a bar). Sorted, each name once; emits `PropertiesChanged` when it changes |
 | property `ScreencastActive` | `b` | Whether the screencast portal reads the screen: true while an ext-image-copy-capture session runs, and while a wlr-screencopy frame exists and for 2 seconds after the last one goes away; emits `PropertiesChanged` only when it changes. The bar shows a recording dot next to the clock while it is true |
 | property `Voice` | `s` | Whether a conversation keeps the microphone on: `off`, `on`, `muted`, or `unavailable` while Voice is turned off. Never what was heard. Emits `PropertiesChanged` when it changes |
+| property `VoiceLooking` | `b` | Whether a Voice task looks at or uses a real screen. Every bar shows a recording sign then. Emits `PropertiesChanged` |
+| property `IdleStatus` | `(sbsb)` | The app that keeps the screen on, or nothing; whether the computer can suspend; why it would not sleep now, or nothing; and whether the session is locked or the screens are blank. Emits `PropertiesChanged` |
+| property `Gamepads` | `s` | Connected game controllers as JSON: `pads`, each with `name`, `kind`, `status`, `by` (the apps that have it open), `mouseMode` and `hid`. Emits `PropertiesChanged` |
 | property `NightLight` | `s` | Night light as JSON: the `nightLight` settings (`enabled`, `temperature`, `schedule`, `from`, `to`), `warm` (the screens show the warmth now), `nextChange` (local "HH:MM" of the next schedule change, or null), today's `sunrise` and `sunset` estimated from the time zone, `polar` ("day" or "night" when the sun does not set or rise today), `zone`, `located` (the zone has coordinates), `usingManualTimes` (the sunset schedule fell back to `from`/`to`) and `supported` (some screen takes a gamma ramp; null in a nested session or before a screen is up). Emits `PropertiesChanged` when it changes |
 | `GetSnapshot` | `() → a{sv}` | `active_workspace: u`, `workspaces: au` (current workspace indices) |
 | `GetInputState` | `() → s` | JSON input state; see `src/inputcfg.rs` and the settings consumers |
 | `ReloadInput` | `() → ()` | Authorized; reload configured input preferences |
 | `PreviewNightLight` | `(u kelvin) → ()` | Authorized; show `kelvin` (clamped to 1700 to 6500) on every screen at once, with no fade, for a warmth slider. `0` ends the preview and fades back to what the schedule says. A preview ends by itself 4 s after its last call |
 | `ToggleVoice` | `() → ()` | Authorized; start a conversation with Voice or end it, for quick settings. The Core asks for consent itself once per login, and the microphone opens only when its label is on every screen |
+| `StopVoiceWork` | `() → ()` | Authorized; end all of Voice's work on the screens, as pressing Escape twice does |
 | `VoiceAllowed` | `() → as` | Authorized; the shipped entries of `lib/voice-limits.json` that the owner opened to Voice |
 | `AllowVoice` | `(s entry, b allow) → b` | Authorized; open a shipped entry to Voice or close it again. Opening needs a yes to a question that the Core writes itself. Password managers and code apps stay closed. `false` if the user said no |
+| `SwitchStyle` | `(b dark) → ()` | Authorized; returns when every screen holds a copy of its picture. Write the color scheme right after, and the copies fade out |
+| `FadeLook` | `() → ()` | Authorized; the same for a new accent color |
+| `FadeWallpaper` | `() → ()` | Wallpaper only; the same for a wallpaper that took longer than the fade |
+| `ForceClose` | `() → s` | Authorized; the user clicks a window and its app ends at once. Returns the app's name, or nothing if that did not happen |
+| `Lock` | `() → ()` | Authorized; lock the screen |
 | `Quit` | `() → ()` | Authorized; request a clean session exit |
 | `RecordGesture` | `(u timeout_ms) → s` | Settings app only; wait for the next touchpad gesture and return its shape as JSON (`{"type":"pinch","fingers":5,"direction":"in"}`, no `direction` for a hold), or `""` when cancelled, replaced by a newer call, or out of time (at most 30 s). While it waits, gestures reach neither apps nor the custom bindings (`gestures` in CONFIG.md) |
 | `CancelGestureRecording` | `() → ()` | Settings app only; end a `RecordGesture` wait, which then returns `""` |
 | `InjectGesture` | `(s shape) → ()` | Development-only (`THESHELL_DEV_GESTURES=1`) and authorized; act as if the touchpad made a gesture of this shape, for sessions without one |
 | `OpenScreenshotUI` | `() → ()` | Authorized; launch screenshot UI with private control access |
-| `RunFile` | `(s path, as env) → (u pid)` | Authorized; run a file as a program on the Core's display. The Core checks it is an ELF program for this machine and runs it through `execv`, never through a shell. `env` passes only `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Returns the started process's pid, or 0 when the Core refused the file (it notifies the user why) |
+| `RunFile` | `(s path, as env) → (u pid)` | Authorized; run a file as a program on the Core's display. The Core checks it is an ELF program for this machine and runs the file it checked, never through a shell. `env` passes only `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`. Returns the started process's pid, or 0 when the Core refused the file (it notifies the user why) |
+| `LaunchFailed` | `(s failure) → ()` | Authorized; an app the shell started failed within a minute. `failure` is JSON, see `src/launchfail.rs`. The Core tells the user, unless the app had shown a window |
 | `NoteLaunch` | `(u pid, s output) → ()` | Authorized; the shell started process `pid` from screen `output` (a connector name such as `DP-1`). For 10 seconds that process's windows, and those of its descendants, open on that screen. An empty or unknown `output` means the screen under the pointer at the time of the call |
 | `Confirm` | `(s title, s body) → s` | Authorized by default; `confirm`, `cancel`, or `timeout` |
 | `Screenshot` | `(s name) → s` | Development-only; return the future output path |
@@ -141,6 +151,7 @@ and `snapped` is there until the window moves or resizes away from its half or q
 
 | Member | Signature | Behavior |
 | --- | --- | --- |
+| property `FreeAreas` | `a{s(iiii)}` | What the bars leave free of each screen that is on, by connector. Emits `PropertiesChanged` |
 | `GetState` | `() → s` | JSON display state |
 | `Apply` | `(s config_json) → s` | Authorized; `ok` or `error: …`; input capped at 64 KiB |
 | `Confirm` | `() → s` | Authorized; keep and persist a pending display change |
@@ -188,7 +199,8 @@ busctl --user call org.theshell.Core /org/theshell/Outputs org.theshell.Outputs1
 For headless contract verification, use a private bus:
 
 ```sh
-dbus-run-session -- cargo test --locked --manifest-path m0/the-core/Cargo.toml --test bus_contract
+dbus-run-session --config-file="$PWD/m0/the-core/src/agent/bus.conf" -- \
+  cargo test --locked --manifest-path m0/the-core/Cargo.toml --test bus_contract
 ```
 
 This test supplies its own authorized caller and service name. It tests bus
