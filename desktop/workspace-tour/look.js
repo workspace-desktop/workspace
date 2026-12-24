@@ -27,7 +27,7 @@ export function themes() {
         for (let i = e.next_file(null); i; i = e.next_file(null)) {
             const file = i.get_name();
             const css = file.endsWith('.css') ? read('themes', file) : null;
-            if (css) out.push({ name: file.slice(0, -4).replace(/^./, (c) => c.toUpperCase()).replace('Plan9', 'Plan 9'), css });
+            if (css) out.push({ name: file.slice(0, -4).replace(/^./, (c) => c.toUpperCase()), css });
         }
     } catch (e) { /* no themes folder: the stock look only */ }
     return [out[0], ...out.slice(1).sort((a, b) => a.name.localeCompare(b.name))];

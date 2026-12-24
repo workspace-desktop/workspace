@@ -102,7 +102,7 @@ export function arrangementToApply(current, cfg, profileName) {
         }
         applied.wallpaper = wp;
     }
-    // Rule 4: `shell` merges per key. A preset may set one look setting (Plan 9
+    // Rule 4: `shell` merges per key. A preset may set one look setting (River
     // sets the transparency to 0) without taking the user's accent away; a
     // saved profile carries its own `shell` keys, and those win. A
     // transparency a profile set is marked with the user's own value, which

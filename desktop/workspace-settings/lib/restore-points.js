@@ -24,7 +24,7 @@ const REASONS = {
     'pre-restore': ['Replaced by a restore', 'replaced by restores'],
     'pre-profile': ['Before a pre-made workspace', 'before pre-made workspaces'],
     'pre-theme': ['Before a theme change', 'before theme changes'],
-    'pre-plan9': ['Before the Plan 9 look', 'before the Plan 9 look'],
+    'pre-river': ['Before the River look', 'before the River look'],
 };
 
 /** The reason as a subtitle for one point. An unknown reason shows as written. */

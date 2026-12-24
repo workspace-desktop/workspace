@@ -1046,7 +1046,7 @@ If Workspace came as a package, the command is `workspace-restore`.
 Restoring always saves what it is about to replace first, so picking the wrong point is
 not a one-way door.
 
-Applying a pre-made workspace, a theme, or the Plan 9 look that Rio mode offers goes the
+Applying a pre-made workspace, a theme, or the River look that Rio mode offers goes the
 same way: a restore point is saved first, the change is applied, and a small window asks
 whether to keep it. Only Keep keeps it. Go back, Escape, closing that window or Settings,
 or 30 seconds without an answer puts the restore point back.
@@ -1712,7 +1712,7 @@ BlurActive is false then. Out-of-range numbers are clamped and wrong types fall
 back to the default. The Appearance page sets the global keys under
 "Transparency and blur"; the Bars & Docks page sets the per-bar ones. Every
 shell process watches `config.json`, so a change applies when the file is
-saved. When a profile or the Plan 9 look sets `transparency` (Plan 9 sets 0),
+saved. When a profile or the River look sets `transparency` (River sets 0),
 Settings records the value it replaced in `shell.transparencyFromProfile`, and
 the next profile without a transparency of its own puts that value back. A
 transparency set on the Appearance page clears the record. THEMING.md explains how a theme picks the tint behind the transparency.

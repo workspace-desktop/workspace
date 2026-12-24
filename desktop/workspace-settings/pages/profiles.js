@@ -109,7 +109,7 @@ function saveProfile(name) {
     }
 }
 
-// A profile that names a layout mode (the Plan 9 preset says `rio`) means it for
+// A profile that names a layout mode (the River preset says `rio`) means it for
 // the workspaces that already exist too, not only the next ones: ask the
 // compositor to switch each of them. Best effort; a nested session without the
 // Core just keeps the config.
@@ -472,7 +472,7 @@ export default {
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', label: 'Saved profiles', keywords: ['restore', 'switch setup'] },
-        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'plan9', 'rio', 'continuous', 'eleven', 'infinite loop', 'deskbar', 'beos', 'haiku', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'river', 'rio', 'plan9', 'continuous', 'eleven', 'infinite loop', 'deskbar', 'beos', 'haiku', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
         { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,

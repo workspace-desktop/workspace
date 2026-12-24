@@ -1,9 +1,10 @@
-/* Plan 9: rio and acme's palette. Pale yellow surfaces, the greygreen that marks
-   rio's current window, grey ground. Copy to ~/.config/workspace/theme.css (or
-   merge), or accept it when Rio mode offers it. */
+/* River, named after rio, the window system of Plan 9. It has the colors of rio and
+   acme: pale yellow surfaces, the greygreen that marks rio's current window, grey
+   ground. Copy to ~/.config/workspace/theme.css (or merge), or accept it when Rio
+   mode offers it. */
 
 /* Tints keep the transparency from Settings (see THEMING.md). rio draws flat,
-   opaque surfaces: the Plan 9 look offered with Rio mode and the Plan 9
+   opaque surfaces: the River look offered with Rio mode and the River
    preset set the transparency to 0 for that, which also spares the
    compositor a blur nobody would see. */
 :root { --workspace-surface-tint: #ffffea; }

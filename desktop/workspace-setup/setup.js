@@ -581,7 +581,7 @@ async function restoreStyle() {
 
 /**
  * config.json decides the tiling of workspaces made later. A layout that names one
- * (Plan 9) means the workspaces that exist too, as in Settings > Shell profiles.
+ * (River) means the workspaces that exist too, as in Settings > Shell profiles.
  */
 function arrangeWorkspaces() {
     const mode = chosenPreset()?.data.config.layout?.newWorkspaces;
@@ -1089,7 +1089,7 @@ function pageKeys() {
         dock.visible = (cfg.bars ?? []).some((bar) => bar?.edge === 'left' && bar.reveal === 'dodge' && bar.enabled !== false);
         const mode = cfg.layout?.newWorkspaces ?? 'chill';
         chill.visible = mode === 'chill';
-        // Tiled windows have no size of their own, and Plan 9 has a menu there.
+        // Tiled windows have no size of their own, and Rio has a menu there.
         resize.visible = mode === 'chill' || mode === 'floating';
         if (onlyPrimary) onlyPrimary.active = cfg.layout?.workspacesOnlyOnPrimary === true;
     });
