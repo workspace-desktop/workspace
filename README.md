@@ -1,32 +1,48 @@
-# Workspace
+# Workspace Desktop
 
-[![CI](https://github.com/workspace-desktop/workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/workspace-desktop/workspace/actions/workflows/ci.yml) [![Nightly](https://github.com/workspace-desktop/workspace/actions/workflows/nightly.yml/badge.svg)](https://github.com/workspace-desktop/workspace/releases/tag/nightly)
+Workspace is a desktop for Linux: a Wayland compositor written in Rust with Smithay,
+and a bar, launcher, overview, settings and lock screen around it. The programs on top
+are written in JavaScript with GTK 4.
 
-Workspace is an experimental Wayland desktop shell. A Rust compositor built on
-Smithay manages windows, workspaces, input, displays, and the overview. Separate
-GJS/GTK4 programs provide the bars, launcher, wallpaper, settings, and other shell UI.
-They communicate with the compositor over D-Bus and private control channels.
+> **This is an alpha.** One person has used it every day since August 2026, on one PC
+> with three screens and an AMD card. It can crash. A crash of the compositor can close
+> your apps and lose unsaved work. Keep your current desktop installed. You choose
+> between them on the login screen.
 
-The desktop follows GNOME's workflow, with configurable bars, tiling layouts, and
-reloadable bar extensions. See the [architecture](docs/architecture.md) for component
-responsibilities and process boundaries.
+## What it does
 
-## Project status
+- Tiling, floating and mixed layouts, with the mouse or the keyboard.
+- Workspaces that come and go as you need them, and an overview of all of them.
+- Bars you arrange by dragging, with extensions that reload while you edit them.
+- Several screens with different scales and rotations. It remembers each arrangement.
+- Screenshots and screen recording, notifications, night light, and a lock screen.
+- Settings for all of that in one app.
 
-Workspace supports nested development and a systemd-managed hardware session.
-It includes multi-monitor configuration, fractional scaling, dynamic workspaces,
-notifications, screenshot UI, portal integration, and an optional DNS resolver.
-The [feature status](desktop/STATUS.md) lists current limitations.
+Voice control, desktop widgets and hidden workspaces for coding agents are not finished.
+They stay off until you turn them on in Settings > System > Labs.
+[Feature status](desktop/STATUS.md) lists the limits of each part.
 
-Press Super+L to lock Workspace. [Check your PAM setup](desktop/RUNNING-AS-A-SESSION.md#screen-lock)
-before relying on the lock. A nested lock covers only the Workspace window.
+## What you need
 
-Crashes can end a session and lose unsaved work. Start nested, and keep another desktop installed
-before trying a login session. Application processes are launched in separate
-systemd scopes in the installed session; this is not a guarantee that applications
-recover their Wayland connections or unsaved work after a compositor crash.
+| | |
+| --- | --- |
+| Processor | four cores, 2017 or newer |
+| Memory | 8 GB. The desktop itself aims at 1 GB or less when idle |
+| Graphics | a card or chip with 3D acceleration and a Mesa driver |
+| System | systemd, logind and PAM |
 
-## Try it nested
+NVIDIA's own driver has not been tested. Virtual machines work for a first look.
+
+## Install
+
+Packages for Arch, Fedora, openSUSE and Ubuntu are files on the
+[releases page](https://github.com/workspace-desktop/workspace/releases). They are not in
+a distribution yet. The [install page](INSTALL.md) has the command for each system, the
+way to build it yourself, and the way back.
+
+Then log out and choose Workspace on the login screen. Your other desktop stays as it is.
+
+## Try it in a window
 
 Install the [build and runtime dependencies](desktop/RUNNING-AS-A-SESSION.md#dependencies)
 first. From the repository root, in a terminal inside a graphical desktop:
@@ -35,36 +51,39 @@ first. From the repository root, in a terminal inside a graphical desktop:
 WORKSPACE_BACKEND=winit bash desktop/dev-supervisor.sh
 ```
 
-The supervisor builds the compositor and starts the shell in a window. Press
-Super for the overview, double-tap Super for the app grid, or Super+Space for the
-launcher. The host desktop may intercept Super shortcuts when nested; add **Overview** or **App grid** through the bar’s right-click **Add here**
-menu and use that button instead. Stop the supervisor with Ctrl+C. Nested shell components share your
-user configuration with an installed Workspace session.
+This builds the compositor and starts the desktop in a window. Press Super for the
+overview, Super twice for the app grid, or Super+Space for the launcher. Your current
+desktop may take these keys for itself. Stop it with Ctrl+C. It uses the same settings
+as an installed Workspace.
 
-For a hardware login session, follow [installation and recovery](desktop/RUNNING-AS-A-SESSION.md).
-That guide lists the user-local and system-wide files the installer changes.
+## When something goes wrong
 
-## Development
+Ctrl+Alt+F3 opens a text console. The log of the last session is
+`~/.local/state/workspace/session.log`. Look through it before you attach it to an issue,
+because it can hold window titles and paths. Report security problems
+[in private](SECURITY.md).
 
-Commands below start at the repository root:
+## Data
 
-```sh
-dbus-run-session --config-file="$PWD/desktop/workspace-core/src/agent/bus.conf" -- \
-  cargo test --locked --manifest-path desktop/workspace-core/Cargo.toml
-node desktop/workspace-bar/tests/items.test.js
-```
+Workspace has no account, no telemetry and no update check of its own. It connects to the
+internet in these cases:
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow and
-[development.md](docs/development.md) for checks and debugging. The
-[documentation index](docs/README.md) links configuration, extension, and API references.
+- The bar loads the album picture of the music that plays, from the address the player
+  gives. It does not do that for Flatpak and Snap apps.
+- The AI tools page in Settings looks up the newest versions of the tools you have
+  installed, for example at registry.npmjs.org, when you open it.
+- Things you turn on or start yourself: currency rates (European Central Bank),
+  extension and model downloads, widgets that load something, encrypted DNS, Voice,
+  the Magic Cursor and AI workspaces.
 
-The nightly workflow builds source-and-binary tarballs on a daily schedule or by
-manual request.
-See the [nightly release](https://github.com/workspace-desktop/workspace/releases/tag/nightly)
-for available artifacts and their build environment. Recipes for Arch, Fedora,
-openSUSE and Ubuntu packages are in [packaging](packaging/README.md).
+## Contributing
+
+New features wait until the alpha is stable. Bug reports with steps to repeat them help
+most. [CONTRIBUTING.md](CONTRIBUTING.md) describes the workflow,
+[development.md](docs/development.md) the checks, and the
+[documentation index](docs/README.md) links the rest.
 
 ## License
 
-Workspace uses GPL-3.0-only. See [LICENSE](LICENSE), and [LICENSES.md](LICENSES.md)
-for the work by other people in it.
+GPL-3.0-only, see [LICENSE](LICENSE). [LICENSES.md](LICENSES.md) lists the work of other
+people in it.

@@ -73,6 +73,10 @@ packaging/source.sh 0.1.0 "$(rpm --eval %_sourcedir)"
 rpmbuild -bb packaging/fedora/workspace-desktop.spec
 ```
 
+Fedora adds its version to the file name, openSUSE adds nothing. For a release, build with
+`--define 'dist .tw'` on Tumbleweed and `--define 'dist .lp161'` on Leap 16.1, so that
+the files have different names.
+
 `rpmbuild --with prebuilt` builds nothing and takes the programs from the archive. The
 one from `source.sh` has none, so use the archive of a release for this. Save
 `workspace-v0.1.0-x86_64.tar.zst` as `workspace-v0.1.0.tar.zst` in the same folder.

@@ -5,7 +5,8 @@ start at the repository root unless a section specifies another directory.
 
 ## Using Workspace
 
-- [Installation, nested development, and recovery](../desktop/RUNNING-AS-A-SESSION.md)
+- [Install a package](../INSTALL.md)
+- [Installation from the source, nested development, and recovery](../desktop/RUNNING-AS-A-SESSION.md)
 - [Current feature status and limitations](../desktop/STATUS.md)
 - [Configuration](../desktop/CONFIG.md)
 - [Themes](../desktop/THEMING.md)
