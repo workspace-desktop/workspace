@@ -60,8 +60,8 @@ case "$DST" in
         exit 1
         ;;
 esac
-if [ -e "$DST" ] && [ ! -d "$DST/desktop" ] && [ -n "$(ls -A "$DST" 2>/dev/null)" ]; then
-    echo "[vm-sync] error: $DST exists, is not empty, and has no desktop/ — not a workspace copy; refusing rsync --delete into it" >&2
+if [ -e "$DST" ] && [ ! -d "$DST/desktop/workspace-core" ] && [ -n "$(ls -A "$DST" 2>/dev/null)" ]; then
+    echo "[vm-sync] error: $DST exists, is not empty, and has no desktop/workspace-core — not a Workspace copy; refusing rsync --delete into it" >&2
     exit 1
 fi
 mkdir -p "$DST"

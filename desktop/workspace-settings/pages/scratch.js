@@ -52,7 +52,8 @@ const vertical = spacing => new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL,
 
 async function helper(op, data) {
     const binary = GLib.build_filenamev([ROOT, 'workspace-scratch']);
-    if (!GLib.file_test(binary, GLib.FileTest.IS_EXECUTABLE))
+    // In a checkout this is the source folder, and a folder counts as executable too.
+    if (!GLib.file_test(binary, GLib.FileTest.IS_REGULAR) || !GLib.file_test(binary, GLib.FileTest.IS_EXECUTABLE))
         throw new Error('Install the Workspace scratch helper to use this page.');
     const result = op === 'status'
         ? await runCmd([binary, op], { timeoutMs: 8000 })

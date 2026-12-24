@@ -146,7 +146,7 @@ pub enum DbusCmd {
     /// channel open; once the request was answered (refused because another prompt is
     /// up, say) it no longer upgrades and the cancel does nothing.
     CancelPrompt(async_channel::WeakSender<String>),
-    /// The-prompt reported the user's decision over its control channel
+    /// workspace-prompt reported the user's decision over its control channel
     /// (`RESULT <choice> <namespace>`). Routed to the pending [`Confirm`](Self::Confirm)
     /// reply only if `ns` matches the currently-granted modal (so a superseded prompt's
     /// stale decision can't resolve a different prompt's request).
@@ -154,7 +154,7 @@ pub enum DbusCmd {
         choice: String,
         ns: String,
     },
-    /// The-prompt submitted a masked secret (`SECRET <base64> <namespace>`, password mode).
+    /// workspace-prompt submitted a masked secret (`SECRET <base64> <namespace>`, password mode).
     /// `secret_b64` stays base64 — the Core RELAYS it to the pending confirm reply as
     /// `SECRET:<base64>` and never decodes, logs, or persists the plaintext. Token-matched
     /// like [`ModalResult`](Self::ModalResult).

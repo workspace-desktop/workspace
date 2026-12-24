@@ -53,6 +53,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     const thickness = () => (horizontal() ? overlay.get_height() : overlay.get_width()) || getBarCfg().size || 32;
     const showing = () => inEditMode() && !busy();
 
+    let gone = false; // the bar is being taken down
     let seated = false; // the plus signs are in the slots
     let seatedAcross = null; // and for which direction of the bar
     let leaving = false;
@@ -156,8 +157,20 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         room.clear();
     }
 
+    // While the layout is edited, parts are things to drag and take no clicks of
+    // their own. After Done they do at once, before the plus signs are gone.
+    function holdStill(on) {
+        for (const slot of SLOTS) {
+            slots[slot].set_cursor_from_name(on ? 'grab' : null);
+            for (const kid of kidsOf(slots[slot])) {
+                if (!(kid instanceof Gap || kid instanceof Room)) kid.set_can_target(!on);
+            }
+        }
+    }
+
     /** Puts a plus sign in every gap of what the slots hold now. */
     function sync() {
+        if (gone) return; // its parts still unload, and each of them calls this
         if (!showing() && !rooms.size) {
             if (seated && !leaving) leave();
             return;
@@ -182,16 +195,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             arrive(uuid, r);
             seatRoom(uuid, r);
         }
+        holdStill(showing());
         const old = new Map(gaps.map((g) => [g._at, g]));
         const next = [];
         for (const slot of SLOTS) {
             const box = slots[slot];
-            // Parts are things to drag now, and take no clicks of their own. Not after
-            // Done, when only a part that still loads keeps the bar from going back.
-            box.set_cursor_from_name(showing() ? 'grab' : null);
-            for (const kid of kidsOf(box)) {
-                if (!(kid instanceof Gap || kid instanceof Room)) kid.set_can_target(!showing());
-            }
             ghostsFor(slot);
             const units = unitsOf(slot);
             const wanted = units.map((u) => ({ at: `${slot}/${u.key}`, after: u.kids[u.kids.length - 1] }));
@@ -256,6 +264,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function leave() {
         leaving = true;
         active = null;
+        holdStill(false);
         measure();
         for (const room of ghosts.values()) {
             room.child?.set_opacity(0);
@@ -288,11 +297,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         gaps = [];
         active = null;
         seated = leaving = false;
-        for (const slot of SLOTS) {
-            slots[slot].set_spacing(SPACING);
-            slots[slot].set_cursor(null);
-            for (const kid of kidsOf(slots[slot])) kid.set_can_target(true);
-        }
+        for (const slot of SLOTS) slots[slot].set_spacing(SPACING);
+        holdStill(false);
     }
 
     /**
@@ -705,6 +711,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         closeTray,
         partAt,
         destroy() {
+            gone = true;
             stopWatching();
             carry.destroy();
             if (openTray === closeTray) openTray = null;
