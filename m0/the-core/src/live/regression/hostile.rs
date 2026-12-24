@@ -1839,6 +1839,41 @@ fn a_page_that_loads_gives_a_new_picture() {
     assert_eq!(a.w.question(), None);
 }
 
+// A tab can show for a moment, and then the one before it again. A picture from
+// right after that has the old title and can still have the pixels of the other
+// tab, so the old address does not count for it.
+#[test]
+fn a_title_that_comes_back_is_read_again() {
+    let Some(mut a) = Attack::shop(&[fake::button("Photos", AREA)]) else {
+        return;
+    };
+    a.app.frames(&[], true);
+    assert!(a.stream(1000) > 0);
+    // The app never says which page this is.
+    a._keep.1.set_title("Bank".into());
+    a.stream(300);
+    let waiting = |a: &Attack| {
+        let s = a.w.session();
+        let w = s
+            .waiting
+            .front()
+            .map(|w| w.picture.windows[0].title.clone());
+        (s.look.is_some(), w)
+    };
+    assert_eq!(waiting(&a), (true, Some("Bank".into())));
+    a._keep.1.set_title("Page".into());
+    a.w.pump(&mut a.p);
+    let back = crate::voice::monotonic_ns().unwrap();
+    assert!(a.stream(900) > 0, "no picture after the title came back");
+    assert_eq!(a.w.question(), None);
+    let window = look::key(&a.picture.2, a.window());
+    let sites = &a.w.data.state.live.sites;
+    assert!(sites.moved(&window, back), "the address from before counts");
+    let pictures = &a.w.session().grants[&a.picture.0].pictures;
+    let mut after = pictures.iter().filter(|p| p.taken > back);
+    assert!(after.all(|p| !sites.moved(&window, p.taken)));
+}
+
 // On a hidden screen a newer picture tells about the title.
 #[test]
 fn a_newer_picture_of_a_hidden_screen_has_the_title() {

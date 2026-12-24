@@ -497,6 +497,7 @@ impl Session {
         let l = self.look.take().ok_or(())?;
         if renamed && page.urls.is_none() {
             // Nobody has to answer for a title that is gone.
+            core.live.sites.forget(&l.window);
             return Ok(());
         }
         // A busy app gets another chance. Until then no picture leaves.
@@ -559,12 +560,18 @@ impl Session {
                 .iter()
                 .map(|i| (i.clone(), core.live_gate_since(&place, i, w.at_ns)))
                 .collect();
-            let old = gates
+            let renamed: Vec<_> = gates
                 .iter()
-                .any(|(i, _)| core.live_moved(&place, i, w.at_ns) || self.renamed(core, &place, i));
+                .filter(|(i, _)| self.renamed(core, &place, i))
+                .map(|(i, _)| i.window)
+                .collect();
+            let old = !renamed.is_empty()
+                || gates
+                    .iter()
+                    .any(|(i, _)| core.live_moved(&place, i, w.at_ns));
             let read = gates
                 .iter()
-                .find(|(i, g)| *g == Gate::Read && !self.renamed(core, &place, i));
+                .find(|(i, g)| *g == Gate::Read && !renamed.contains(&i.window));
             if let Some((shown, _)) = gates.iter().find(|(_, g)| *g == Gate::Never) {
                 // A task that worked in this window ends. Every other one
                 // gets a picture without it.
@@ -605,6 +612,9 @@ impl Session {
                 }
             } else if old {
                 // It can show the page before this one. Take another.
+                for window in renamed {
+                    core.live.sites.forget(&key(&place, window));
+                }
                 for task in &w.tasks {
                     if let Some(g) = self.grants.get_mut(task) {
                         g.next = Instant::now();
