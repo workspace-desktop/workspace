@@ -176,8 +176,10 @@ Settings > Security > Usage history. Off by default.
 The history is one SQLite file, `~/.local/share/workspace/usage/usage.sqlite`,
 which only your user can read. It has one row for each day and app, feature or
 scratch space, with a count, seconds and bytes. A year takes less than 1 MB. It
-never holds window titles, websites, pictures or typed text. Nothing sends it
-anywhere. The file is not encrypted, so programs you run can read it.
+never holds window titles, websites, pictures or what you type in apps. With
+`prompts` on, it also holds the full text of your messages to the Magic Cursor.
+Nothing sends it anywhere. The file is not encrypted, so programs you run can
+read it.
 
 The compositor counts in memory and gives a batch to `workspace-usage` every ten
 minutes and at logout. That program checks the switches, writes and exits, so
