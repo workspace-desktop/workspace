@@ -255,7 +255,7 @@ item, the item stays.
 * A clock can jump, and a moved file keeps its old dates. So cleanup also
   needs to see an item unchanged for the whole wait, counted in time that the
   computer was on or asleep. Each check and each preview saves that in
-  `seen-<id>.json`. Time between the last check and a shutdown is lost, so
+  `seen.json` for the first space and `seen-<id>.json` for the others. Time between the last check and a shutdown is lost, so
   with automatic cleanup off and a long wait, the wait may never finish.
   When Workspace cannot save the file, for example on a full drive, cleanup
   keeps every unmarked item. Above 4 MiB, about 140,000 items, every wait
@@ -382,8 +382,10 @@ The helper checks the pack against the sizes and hashes in `config/voice-packs.j
 Tap F8 to turn Voice on or off. Tap twice to stop everything. Hold to ask once.
 The first press after a login asks for the microphone. Release a held key to
 finish or press Esc to cancel. Workspace transcribes locally.
-It sends only text and tool definitions to the configured endpoint.
-That server can forward requests. Drawings and audio stay on your computer.
+Audio stays on your computer. Without a screen for Voice, it sends only text and
+tool definitions to the model you chose. When Voice may work on a screen, that model
+also gets the task so far and pictures of the screen, with your drawings in them
+(`agent.live` below). A local server can forward requests.
 Workspace runs commands it recognizes without contacting the language model.
 If it can't match an app or window name in Actions mode, it can ask the model
 to pick the name out of your words. It keeps the app and window lists private.
@@ -565,11 +567,18 @@ take their defaults. With `default` unset no AI entry point shows.
 | `claude.answersModel` | none | The id of the Claude model that answers in Voice when `voice.source` is `claude`, such as `claude-haiku-5-5`. |
 | `claude.screenTasks` | `false` | `true` lets Claude work on requests that need the screen or a web search. Voice then needs `claude.screenModel`. `localOnly` turns it off. |
 | `claude.screenModel` | none | The id of the Claude model for screen tasks, such as `claude-opus-5-5`. |
+| `live.enabled` | `false` | `true` lets Voice do tasks on a hidden screen of its own. The model then gets pictures of the screens that Voice uses. |
+| `live.realScreen` | `off` | `see` lets Voice look at your screen, answer and draw there. `use` lets it click and type too. It needs `live.enabled`. Any other value is off. Voice asks once per screen. |
+| `live.askEachStep` | `false` | `true` asks you before every step. |
+| `live.never` | `[]` | Up to 200 names of apps or sites that Voice never sees or uses, in addition to the list that ships with Workspace. |
 | `website` | `null` | One custom website with a `name` and an HTTPS `address`. Its assistant id is `web-custom`. |
 | `magicCursor.enabled` | `false` | A boolean. |
 | `magicCursor.shake` | `true` | Start by shaking the mouse. The shortcut works either way. |
-| `magicCursor.circle` | `true` | Start by drawing a circle or a rectangle around something with the pointer, no button held. The shape's box, with 8 px of room, is the first selection. A circle must turn about 330 degrees one way within 1.5 s (`sensitivity` changes both). A rectangle is four straight strokes with corners near 90 degrees, within 2.25 s. Either must come back near where it started and be at least 48 by 48 px. Half way through a shape a light trail follows the pointer. It fades if the hand stops or leaves the shape, and turns into the selection when the shape closes. |
-| `magicCursor.sensitivity` | `standard` | `gentle`, `standard` or `firm`. |
+| `magicCursor.circle` | `true` | Start by drawing a circle or a rectangle around something with the pointer, no button held. The shape's box, with 8 px of room, is the first selection. A circle must turn about 330 degrees one way within 1.5 s (`shapeSensitivity` changes both). A rectangle is four straight strokes with corners near 90 degrees, within 2.25 s. Either must come back near where it started and be at least 48 by 48 px. Half way through a shape a light trail follows the pointer. It fades if the hand stops or leaves the shape, and turns into the selection when the shape closes. |
+| `magicCursor.sensitivity` | `standard` | How easily a shake starts it, from the hardest to the easiest: `firm`, `low`, `standard`, `gentle` or `high`. |
+| `magicCursor.shapeSensitivity` | same as `sensitivity` | The same five values for circles and rectangles. |
+| `magicCursor.strength` | `strong` | The glow and how much the background bends: `strong` or `soft`. |
+| `magicCursor.waveShape` | `round` | The shape of the wave: `round`, or `selection` to follow the selection. |
 | `magicCursor.pauseInFullscreen` | `true` | Also pause the shortcut over a fullscreen window. Shakes and circles always pause there. |
 
 ## A Bar = one layer-shell surface = one edge row
@@ -590,7 +599,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `length` | `fill` / `fit` / `"<n>%"` / `"<n>px"` | by mode | span the edge, hug content, or fixed |
 | `align` | `start` / `center` / `end` | `center` | position along the edge when `length ≠ fill` |
 | `size` | int px (`0` = auto) | by mode | thickness across the bar |
-| `radius` | int px | `0` | corner radius of the bar surface (also settable in the right-click editor and on the Bars & Docks settings page) |
+| `radius` | int px | by mode | `12` for `dock` and `floating`, `0` for the others. Corner radius of the bar surface (also settable in the right-click editor and on the Bars & Docks settings page) |
 | `transparency` | number `0`..`0.8` or `null` | `null` | how see-through this bar's background is; `null` or absent uses `shell.transparency` (below) |
 | `blur` | bool or `null` | `null` | `false` turns blur off behind this bar; `null` or absent follows `shell.blur`, and `true` cannot turn it on while `shell.blur` is false (see [Shell surfaces](#shell-surfaces-shell-accent-transparency-and-blur)) |
 | `margin` | int or `{top,right,bottom,left}` | `0` | gap from the edge (floating) |
@@ -598,7 +607,7 @@ There is **one Bar primitive**; "panel", "dock", "tray", "macOS dock" are **mode
 | `width` / `height` | int px (`0` = natural) | `0` | **`free` only**; fixed size |
 | `exclusive` | `auto` / `respect` / `ignore` / int | by mode | space reservation, the edge-meeting knob (below) |
 | `reveal` | `always` / `autohide` / `dodge` / `overview` | `always` | visibility behaviour (below) |
-| `stack` | int (`0` = outermost) | `0` | row order among bars sharing an edge |
+| `stack` | int | `0` | has no effect yet |
 | `keyboard` | `none` / `on-demand` / `exclusive` | `none` | keyboard-interactivity |
 | `items` | array | (all extensions at default slots) | placed widgets |
 
@@ -835,8 +844,9 @@ drag is felt immediately, with no restart.
     "scrollSpeed": 1.0,        // distance per wheel notch, 0.25..4.0 (1.0 = as reported)
     "buttons": {               // extra buttons → actions; a bound button never reaches the app
       "back": "workspace-prev",     // back / forward / side / extra / task, or a decimal event code
-      "forward": "workspace-next"   // overview | launcher | workspace-prev | workspace-next |
-    }                               //   minimize | maximize | close | none
+      "forward": "workspace-next"   // overview | app-grid | show-desktop | launcher |
+    }                               //   workspace-prev | workspace-next | screenshot | full-screen |
+                                    //   toggle-floating | minimize | maximize | close | none
   },
   "touchpad": {
     "speed": 0.0,
@@ -878,8 +888,9 @@ its controls from that.
 `input.keyboard` is the exception: it has real defaults (200 / 25), because those are
 the values the Core has always passed to the seat.
 
-The `mouse` block applies to any non-touchpad pointing device; touchpads are the ones
-libinput reports a nonzero tap-finger count for.
+The `mouse` block applies to every pointing device that is not a touchpad. A touchpad is
+a device for which libinput reports a tap-finger count above zero, or a pointer that also
+reports gestures.
 
 **One mouse or touchpad can have its own settings** in the section `inputDevices`. The
 Settings page writes it when you pick a device in the first row:
@@ -1028,7 +1039,7 @@ from the settings UI, any 0.5–3.0 value by hand). Fractional scales render
 natively for clients speaking `wp-fractional-scale-v1` (GTK4 does); everything
 else integer-scales and the compositor resamples.
 
-Displays are the one setting **not** in `config.json`. The Core owns them end-to-end.
+Displays are **not** in `config.json`. The Core owns them end-to-end.
 `~/.config/theshell/displays.json` (override: `$THESHELL_DISPLAYS`) stores one *profile
 per monitor set*. The set is fingerprinted by each monitor's **EDID identity**
 (`make|model|serial`), so a saved arrangement is restored whenever the same monitors are
@@ -1039,9 +1050,10 @@ projector-clones-main-monitor mix), and `primary`.
 
 Nobody edits this file by hand in the normal flow. The **Displays** panel in
 `the-settings` talks to the Core's `org.theshell.Outputs1` bus API (`GetState` /
-`Apply` / `Changed`, see `../shell-bus-api.md` §7.4); a successful `Apply` persists the
-profile. The Core never overwrites an unparseable file (same never-clobber rule as the
-config writer), and a hand-edited file is picked up at the next boot/hotplug.
+`Apply` / `Confirm` / `Revert` / `Changed`, see "Outputs1" in `../shell-bus-api.md`). The
+panel asks whether to keep a new arrangement. The Core saves it on `Confirm`, and puts the
+old one back on `Revert` or after 30 seconds without an answer. The Core never overwrites an
+unparseable file (same never-clobber rule as the config writer), and a hand-edited file is picked up the next time the Core starts.
 
 ## Night light (`nightLight`)
 
@@ -1133,6 +1145,10 @@ or a crashed session cannot leave its ramp behind. GNOME's
 start in Chill. A config that sets a mode keeps it. Settings sets it under
 Multitasking, Tiling, and `Workspaces1.SetLayout` changes one workspace.
 
+`tilingMode` is the mode that the Tiling switch in quick settings and search turns on. It
+takes the same names except `floating`. Without it the switch uses `newWorkspaces` if that
+mode tiles, and Chill if not. Settings writes it with `newWorkspaces`.
+
 ## Layout (`layout`): window gaps
 
 ```jsonc
@@ -1175,7 +1191,8 @@ column on a side bar. Super + wheel walks workspaces either way.
 
 Workspace and Workspace Classic set the strip to `top`. Settings records the profile's
 value and your previous choice in `layout.workspaceStripFromProfile`. Switching
-to a profile without a strip restores your choice. Changing the strip in
+to a profile without a strip restores your choice. A profile that has other `layout` keys but
+no strip clears a strip you picked yourself, and the strip is automatic again. Changing the strip in
 Settings > Multitasking clears this record.
 
 The overview follows GNOME's proportions. In the window picker the current workspace
@@ -1223,8 +1240,8 @@ Mouse controls:
 - Super + Shift + wheel pans the strip anywhere; a plain wheel over empty desktop, with
   no window under the pointer, pans too. Super + wheel alone still walks workspaces.
 - Dragging a window (Super + drag or its title bar) shows a bar where it will land:
-  a new lane near a lane's edge or in a gap, or into the lane before the window the
-  pointer is over.
+  a new lane near a lane's edge or in a gap, or into the lane, before the window
+  the pointer is over in its first half and after it in its second half.
 - The gap between two lanes is a resize handle: dragging it fixes the lane's length
   in pixels. The gap between two windows of a lane fixes the upper window's height.
   `layout.gap` sets the gap size and `layout.edgeMargin` the space at the screen
@@ -1622,7 +1639,8 @@ If saving fails (a full disk, for one), the screenshot goes to the clipboard eve
 when `copyToClipboard` is off, and the notification says so. The notification
 says where each screenshot went, and clicking it opens the saved file.
 
-Screen recordings keep going to `~/Videos/Screencasts`.
+Screen recordings keep going to the folder `Screencasts` in your videos folder
+(`xdg-user-dir VIDEOS`), usually `~/Videos/Screencasts`.
 
 The Privacy & security page in Settings has these as the Screenshots group. Its
 switch that is the only one on is greyed out, so both cannot be turned off there.
@@ -1728,17 +1746,18 @@ cannot read GNOME settings directly, get them this way.
 The compositor blurs what is behind these layer surfaces on the top and overlay
 layers, and the popovers they open: bars and the overview dash (`theshell-bar:<id>`,
 `theshell-dash:<id>`), the app grid, the launcher, notifications, the wallpaper's
-edit HUD and the panel of the Magic Cursor sheet. Nothing else gets blur: not app
-windows, the screenshot tool, the system prompt, or the display identify badges. The compositor goes by the
+edit HUD and the panel of the Magic Cursor sheet. It also blurs behind the system prompt
+while that is open, desktop widgets, and the popovers of the desktop icons. Nothing else gets
+blur: not app windows, the screenshot tool, or the display identify badges. The compositor goes by the
 namespace a layer surface names itself with, so another program can claim one of
 these names and get blur too. It still gets no more than the shell does: at most two blurs
 per screen per frame, blurred surfaces covering at most twice the screen's area
 (the front-most ones first), and the frame-time guard below turns blur down if
 that costs too much. A surface whose transparency is 0 is opaque and gets no blur.
-In the overview the app grid gets no blur of its own: it sits over the overview's
-backdrop.
+In the overview the app grid gets no such blur: it sits over a backdrop of the overview,
+the wallpaper blurred four steps stronger than `blurStrength`, from 7 to 10.
 
-The overview's backdrop is the wallpaper blurred at the same strength and dimmed
+The backdrop of the window picker is the wallpaper blurred at the same strength and dimmed
 (to 55% brightness with a dark theme, 72% with a light one). Each screen blurs it
 once and keeps it, about 1 MB for a 2560x1440 screen, and blurs again only when the
 wallpaper changes (at most once a second, for an animated wallpaper), the screen's
@@ -1804,8 +1823,9 @@ a component keeps running after it was last used:
 | the-shot | exits 60 s after it closes and no longer holds the clipboard | the same |
 
 The next Super+Space, double-Super or app grid click after an exit starts the
-component again, which takes longer than an open while it runs. The timeouts are
-in [`the-theme/idle-exit.js`](the-theme/idle-exit.js). The launcher and the grid
+component again, which takes longer than an open while it runs. The timeouts of
+the launcher and the grid are in [`the-theme/idle-exit.js`](the-theme/idle-exit.js), that of
+the screenshot tool is in `the-shot/shot.js`. The launcher and the grid
 read the setting whenever `config.json` is saved, so a change applies without a
 restart. Turning it off while the launcher is not running does not start it; the
 next Super+Space does, and it then stays. The Power page in Settings sets it
@@ -1936,7 +1956,8 @@ With `maximizeGap` on (off by default), a window you maximise, with its button, 
 double-click on its title bar, the keyboard or the top screen edge, gets the work
 area less `layout.edgeMargin` on every side, and keeps its rounded corners. With
 it off, a maximised window fills the work area. Fullscreen always fills the
-screen. The setting applies to the next maximise. Settings sets it under
+screen. A change also moves windows that are maximised already and reach past the new
+area. Others change the next time you maximise them. Settings sets it under
 Multitasking, Tiling, as "Keep the screen edge gap for maximised windows".
 
 Minimise needs no setting: a window's own minimise button hides it, the taskbar shows

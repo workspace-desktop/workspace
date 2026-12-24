@@ -74,8 +74,9 @@ for Lock or choose Lock in the power menu. Type your password and press Enter.
 Escape clears the field. The default idle lock and blanking delays are both
 five minutes. Change them under Privacy and Power in Settings.
 
-The locker uses the first installed service in `/etc/pam.d` in this order,
-`the-lock`, `vlock`, `system-local-login`, then `login`. It checks both
+The locker uses the first installed service in this order, `the-lock`, `vlock`,
+`system-local-login`, then `login`. It looks in `/etc/pam.d`, `/usr/lib/pam.d` and
+`/usr/etc/pam.d`. It checks both
 authentication and account status for the real user ID. It supports a single
 hidden password prompt. Policies that require multiple prompts or a password
 change can prevent unlocking. Missing or failing PAM services leave the

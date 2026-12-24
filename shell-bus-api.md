@@ -19,8 +19,9 @@ not implemented.
 
 Properties and normal read methods are available to session-bus peers. Mutating
 methods marked **authorized** check the caller through `src/authz.rs`: a recognized
-GJS interpreter must execute an allowlisted bar, grid, settings, or placeholder module. Runtime
-roots and explicit launcher-provided development exceptions affect this allowlist.
+GJS interpreter must execute an allowlisted bar, grid, settings, placeholder, launcher,
+tour or setup module. The wallpaper may call only `Core1.FadeWallpaper`. Runtime roots
+and explicit launcher-provided development exceptions affect this allowlist.
 A normal `busctl` process cannot call these methods in a production session.
 
 Private control channels handle production capture and prompt interactions.
@@ -105,7 +106,7 @@ by `LayoutKind::from_mode` in `src/layout/mod.rs`, including `floating`, `tiled`
 | `Toggle` | `() → ()` | Authorized; toggle overview |
 | `SetState` | `(u state, b animate) → ()` | Authorized; state must be 0–2 |
 | `ShowAppGrid` | `() → ()` | Authorized; request state 2 with animation |
-| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height`; `cards` and `cardX<i>`, `cardY<i>`, `cardW<i>`, `cardH<i>` for each workspace card in the row; `animMs`, the length of a stage change |
+| `GridLayout` | `() → a{si}` | Authorized; where the app grid client places its parts on its screen, in its surface coordinates: `searchX`, `searchY`, `searchW`, `searchH`, `rowY`, `rowH`, `bodyY`, `left`, `right`, `bottom`, `width`, `height`; `cards` and `cardX<i>`, `cardY<i>`, `cardW<i>`, `cardH<i>` for each workspace card in the row; `animMs`, the length of a stage change; `dark`, 1 when the overview is dark and 0 when it is light |
 | signal `StateChanged` | `(u state, d progress)` | Stage update, one per change; progress is always 1.0 |
 
 The compositor owns this state. `the-grid` is a separate UI client coordinated
