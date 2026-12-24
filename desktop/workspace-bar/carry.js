@@ -314,12 +314,11 @@ export function attachCarry(bar) {
     target.connect('drop', (_t, drop, x, y) => {
         cancelLeave();
         const fits = held && !held.done && bar.showing() && (held.from === api || !host.listExtensions().find((e) => e.uuid === held.uuid)?.enabled);
-        if (!fits) {
-            drop.finish(0);
-            return false;
-        }
-        open(nearest((bar.horizontal() ? x : y) - held.grab[side()]));
-        if (!spot) {
+        if (fits) open(nearest((bar.horizontal() ? x : y) - held.grab[side()]));
+        if (!fits || !spot) {
+            // Back first, so its own bar cannot take this for a drop beside all bars.
+            if (held && !held.done) held.from.back();
+            shut();
             drop.finish(0);
             return false;
         }

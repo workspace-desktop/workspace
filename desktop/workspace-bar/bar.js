@@ -901,7 +901,12 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                 syncBars();
                 return true;
             },
-            left: () => queueFit(), // a full bar has the room of the plus signs again
+            // The plus signs are gone: a full bar has their room again, and an empty one
+            // no longer looks filled to the watchdog below.
+            left: () => {
+                queueFit();
+                scheduleEmptyCheck();
+            },
         });
         inbarSync = () => inbar.sync();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
@@ -1003,6 +1008,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             bar.queue_resize();
             win.queue_resize();
         };
+        inbar.sync(); // a bar that comes while the layout is edited, also an empty one
         scheduleEmptyCheck();
 
         const instance = {
