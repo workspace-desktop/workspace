@@ -144,7 +144,20 @@ fn display(path: &Path) -> String {
     }
 }
 
-const LIMIT: u64 = 110;
+/// How long a run started by hand may take, in seconds.
+pub const LIMIT: u64 = 110;
+/// The timer's runs get longer. They have idle priority, so on a busy computer a large
+/// folder needs more than two minutes. An item that never fits into a run never goes.
+pub const TIMER_LIMIT: u64 = 600;
+
+/// The time for this run. The timer's unit asks for the longer one.
+pub fn limit() -> u64 {
+    static SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| match std::env::var_os(settings::LONG) {
+        Some(value) if value == "1" => TIMER_LIMIT,
+        _ => LIMIT,
+    })
+}
 const NOATIME: u64 = 0x400;
 const RELATIME: u64 = 0x1000;
 
@@ -241,6 +254,7 @@ struct Run<'a> {
     watch: Watch,
     delete: bool,
     uses: Option<Result<Uses>>,
+    uses_at: Instant,
     report: Report,
     links: HashMap<(u64, u64), LinkState>,
     journal: Option<File>,
@@ -393,7 +407,7 @@ impl Run<'_> {
     }
 
     fn current(&self) -> Result<()> {
-        if self.start.elapsed().as_secs() >= LIMIT {
+        if self.start.elapsed().as_secs() >= limit() {
             return Err(Error::new(
                 ErrorKind::TimedOut,
                 "Cleanup reached its time limit.",
@@ -565,7 +579,7 @@ impl Run<'_> {
                     first = true;
                 }
             }
-            if self.start.elapsed().as_secs() >= LIMIT {
+            if self.start.elapsed().as_secs() >= limit() {
                 self.cursor = prefix.join(name);
                 return self.current();
             }
@@ -666,7 +680,12 @@ impl Run<'_> {
                 {
                     item.reason = Some("Only you can remove a whole project.".into());
                 }
+                // Commands and services can change during a long run.
+                if self.uses_at.elapsed().as_secs() >= LIMIT {
+                    self.uses = None;
+                }
                 if let Ok(uses) = self.uses.get_or_insert_with(|| {
+                    self.uses_at = Instant::now();
                     Uses::snapshot(&self.cfg.folder, self.cfg.drive.is_some())
                 }) {
                     self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
@@ -699,7 +718,7 @@ impl Run<'_> {
                                     &fd,
                                     &self.cfg.folder.join(&path),
                                     if marked { &self.cfg.marker } else { "" },
-                                    self.start + Duration::from_secs(LIMIT),
+                                    self.start + Duration::from_secs(limit()),
                                 )
                                 .map_err(|e| self.current().err().unwrap_or(e))
                             })
@@ -715,7 +734,7 @@ impl Run<'_> {
                 let reason = item.reason.unwrap_or_default();
                 kept = !reason.is_empty();
                 self.record(&path, reason.clone());
-                if !first && !reason.is_empty() && self.start.elapsed().as_secs() >= LIMIT {
+                if !first && !reason.is_empty() && self.start.elapsed().as_secs() >= limit() {
                     // Give this item a whole run before moving on.
                     self.cursor = path;
                     return self.current();
@@ -1001,6 +1020,7 @@ fn start<'a>(
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),
         uses: None,
+        uses_at: Instant::now(),
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
