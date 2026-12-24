@@ -13,6 +13,8 @@ pub struct Worktree {
     identity: String,
     old: PathBuf,
     end: Instant,
+    /// When the check started.
+    pub at: Instant,
 }
 
 const UNKNOWN: &str = "Could not verify this Git worktree.";
@@ -91,6 +93,7 @@ fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
 
 impl Worktree {
     pub fn inspect(fd: &File, path: &Path, marker: &str, end: Instant) -> Result<Self> {
+        let at = Instant::now();
         let gitfile = child(fd, Path::new(".git"), OFlags::RDONLY | OFlags::NONBLOCK)?;
         check(gitfile.metadata()?.is_file(), UNKNOWN)?;
         let mut text = String::new();
@@ -231,6 +234,7 @@ impl Worktree {
             identity,
             old,
             end,
+            at,
         })
     }
 

@@ -719,15 +719,7 @@ impl Run<'_> {
                     let result = (|| {
                         let git = item
                             .worktree
-                            .then(|| {
-                                Worktree::inspect(
-                                    &fd,
-                                    &self.cfg.folder.join(&path),
-                                    if marked { &self.cfg.marker } else { "" },
-                                    self.start + Duration::from_secs(limit()),
-                                )
-                                .map_err(|e| self.current().err().unwrap_or(e))
-                            })
+                            .then(|| self.worktree(&path, &fd, !marked))
                             .transpose()?;
                         if self.delete {
                             let seen = loose.then(|| item.state());
@@ -811,19 +803,8 @@ impl Run<'_> {
         }
     }
 
-    fn remove(
-        &mut self,
-        parent: &File,
-        path: &Path,
-        fd: &File,
-        before: &Stat,
-        git: Option<Worktree>,
-        seen: Option<u64>,
-    ) -> Result<()> {
-        check(
-            self.journal()?.metadata()?.len() == 0,
-            "Resolve the interrupted cleanup first.",
-        )?;
+    /// Checks everything but Git again before an item goes.
+    fn recheck(&mut self, path: &Path, fd: &File, seen: Option<u64>) -> Result<()> {
         let uses = self
             .uses
             .as_mut()
@@ -838,12 +819,14 @@ impl Run<'_> {
             ..Item::default()
         };
         self.inspect(fd, &mut item, 0)?;
-        if let Some(reason) = item.reason {
+        if let Some(reason) = item.reason.take() {
             return Err(Error::other(reason));
         }
         check(seen.is_none_or(|state| state == item.state()), CHANGED)?;
+        if seen.is_some() {
+            self.unread(&item)?;
+        }
         if self.uses_at.elapsed().as_secs() >= LIMIT {
-            // Checking a large item takes minutes, enough for a new reference to it.
             let aliases = self.drive.as_ref().map(|drive| drive.aliases(path));
             if let Some(reason) = self.used(path, &aliases.unwrap_or_default()) {
                 return Err(Error::other(reason));
@@ -854,6 +837,52 @@ impl Run<'_> {
             )?;
             // The new list also has the programs that started to use the folder itself.
             self.safe(&fs::fstat(fd)?)?;
+        }
+        Ok(())
+    }
+
+    fn worktree(&self, path: &Path, fd: &File, loose: bool) -> Result<Worktree> {
+        Worktree::inspect(
+            fd,
+            &self.cfg.folder.join(path),
+            if loose { "" } else { &self.cfg.marker },
+            self.start + Duration::from_secs(limit()),
+        )
+        .map_err(|e| self.current().err().unwrap_or(e))
+    }
+
+    fn remove(
+        &mut self,
+        parent: &File,
+        path: &Path,
+        fd: &File,
+        before: &Stat,
+        mut git: Option<Worktree>,
+        seen: Option<u64>,
+    ) -> Result<()> {
+        check(
+            self.journal()?.metadata()?.len() == 0,
+            "Resolve the interrupted cleanup first.",
+        )?;
+        // Checking a large item takes minutes. A program can start to use a part that was
+        // already checked, so only checks that ended in time count. The next ones are
+        // faster, because the system remembers the folders.
+        loop {
+            let start = Instant::now();
+            self.recheck(path, fd, seen)?;
+            let since = git.as_ref().map_or(start, |w| w.at);
+            let long = since.elapsed().as_secs() >= LIMIT;
+            #[cfg(test)]
+            let long = tests::LONG_CHECK
+                .take()
+                .map(|meanwhile| meanwhile())
+                .map_or(long, |()| true);
+            if !long {
+                break;
+            }
+            if git.is_some() {
+                git = Some(self.worktree(path, fd, seen.is_some())?);
+            }
         }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
@@ -886,6 +915,8 @@ impl Run<'_> {
         let name = path.file_name().ok_or_else(|| Error::other(CHANGED))?;
         let slot = self.prepare(parent, path, fd, depth)?;
         let claimed = path.with_file_name(&slot);
+        // Nothing can open a file in here by its old path after the rename, so the lists
+        // from the last check stay right while the contents go.
         // Linux cannot unlink by file descriptor. Claim the name first, then
         // compare it to the still-open original before removing any contents.
         if depth == 0 {
