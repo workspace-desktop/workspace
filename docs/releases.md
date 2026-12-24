@@ -59,6 +59,11 @@ and run `bash desktop/session/install-systemd-session.sh --no-build` after insta
 runtime dependencies from [the session guide](../desktop/RUNNING-AS-A-SESSION.md).
 Older distributions may need to build from source.
 
+The workflow does not build packages yet. For a versioned release, a maintainer builds
+them with the [recipes](../packaging/README.md), each on its own system, and tries each
+one in a virtual machine. Then they attach the files to the release, together with a
+`SHA256SUMS` that lists all of them. The [install page](../INSTALL.md) uses these names.
+
 A failed test or build prevents publication. A failed run can be rerun from
 Actions. The rolling nightly uses separate delete and create operations. If publication
 fails between them, its URL can be unavailable or point to an incomplete release.
@@ -73,11 +78,10 @@ Set `develop` as the GitHub default. Keep `preview` and `main` when deleting mer
 feature branches. CodeRabbit is configured to review all three target branches;
 other review apps need equivalent repository access and branch coverage.
 
-Once branch protection is available, protect `develop`, `preview`, and `main`
-against deletion and force pushes. Protect `v*` tags against updates and deletion
-as well; workflow checks cannot prevent a maintainer from moving an unprotected
-tag after publication. Require passing CI and resolved review
+Once the repository is public, GitHub offers branch protection for it. Protect
+`develop`, `preview`, and `main` against deletion and force pushes. Protect `v*`
+tags against updates and deletion as well; workflow checks cannot prevent a maintainer
+from moving an unprotected tag after publication. Require passing CI and resolved review
 conversations, and restrict release promotions to maintainers. The workflow's
 `PR target` check only reports violations until GitHub requires it for merging.
-Protection is currently unavailable under this private repository's GitHub plan.
 Making the repository public is a separate maintainer decision.

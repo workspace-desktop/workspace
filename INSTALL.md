@@ -1,0 +1,83 @@
+# Install Workspace
+
+The package adds an entry to the login screen, and Workspace Settings and Workspace Monitor
+to the app menu. It starts nothing by itself. After installing, log out and choose
+Workspace. The [README](README.md#install) says which settings it shares with GNOME.
+
+Download the file for your system from the
+[releases page](https://github.com/workspace-desktop/workspace/releases). `SHA256SUMS`
+there has the checksums, and `sha256sum -c --ignore-missing SHA256SUMS` compares them.
+There is no package repository yet, so a new version is a new download.
+
+| system | command in the download folder |
+| --- | --- |
+| Arch, CachyOS | `sudo pacman -U ./workspace-desktop-*-x86_64.pkg.tar.zst` |
+| Fedora 44 | `sudo dnf install ./workspace-desktop-*.fc44.x86_64.rpm` |
+| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.tw.x86_64.rpm` |
+| openSUSE Leap 16.1 | three files, see below |
+| Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb` |
+
+Each package is tried in a virtual machine before a release. Arch is also in daily use.
+
+Leap has no `gtk4-layer-shell`, so its two packages are on the releases page too. Download
+all three files and install them together:
+
+```sh
+sudo zypper install --allow-unsigned-rpm ./workspace-desktop-*.lp161.x86_64.rpm \
+    ./libgtk4-layer-shell0-*.rpm ./typelib-1_0-Gtk4LayerShell-*.rpm
+```
+
+Debian 13 has Rust 1.85 and Workspace needs 1.89, so there is no package. With a newer
+Rust from [rustup.rs](https://rustup.rs) you can build it yourself.
+
+NixOS keeps programs outside `/usr`. Workspace starts some of its programs by their fixed
+path, so that no other program of the same name can take their place, and does not run
+there yet. The BSDs have no systemd and no logind, which start and watch the session.
+
+## Build it yourself
+
+[packaging/README.md](packaging/README.md) lists the commands for each kind of package.
+[RUNNING-AS-A-SESSION.md](desktop/RUNNING-AS-A-SESSION.md) describes an install into your
+home folder instead.
+
+## Extras
+
+Workspace starts without these. Without one, only the part in the table is missing.
+
+| package | for |
+| --- | --- |
+| `xwayland-satellite`, Xwayland | X11 apps |
+| `xdg-desktop-portal-wlr`, PipeWire | screen sharing |
+| PipeWire with `pipewire-pulse`, WirePlumber | sound |
+| the GStreamer plugins "good" and "bad" | screen recording |
+| NetworkManager, BlueZ | network and Bluetooth settings |
+| `bubblewrap` | desktop widgets |
+| `bsdtar` | extensions from the internet |
+| Python 3 | emptying old trash, account pictures, GitHub runners |
+| `openssl` | adding a user in Settings |
+| `ddcutil` | brightness of external screens |
+
+dnf, zypper and apt install them with Workspace, except `ddcutil`. Ubuntu has no
+`xwayland-satellite`, so X11 apps do not start there yet. pacman does not install them. It
+lists them with their Arch names after the installation. PipeWire itself comes with the
+package, and every Arch system has `openssl`.
+
+## Go back
+
+First turn off two things in Settings, if you turned them on: the DNS server of Workspace,
+and the styles under "Other apps" on the Appearance page. Your apps would keep these styles
+otherwise. Then log out and choose your old desktop. To remove Workspace, remove its
+package:
+
+| system | command |
+| --- | --- |
+| Arch, CachyOS | `sudo pacman -Rs workspace-desktop-bin` |
+| Fedora | `sudo dnf remove workspace-desktop` |
+| openSUSE | `sudo zypper remove workspace-desktop` |
+| Ubuntu | `sudo apt remove workspace-desktop` |
+
+A package you built from source on Arch is called `workspace-desktop-git`.
+
+Your settings stay in `~/.config/workspace`, logs and snapshots in
+`~/.local/state/workspace`, and extensions and other downloads in
+`~/.local/share/workspace`.
