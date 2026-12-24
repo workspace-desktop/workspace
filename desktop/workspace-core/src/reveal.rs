@@ -66,6 +66,14 @@ pub(crate) fn parse(namespace: &str) -> Option<(bool, Anchor, &str)> {
     Some((dodge, anchor, id))
 }
 
+/// The id of the bar behind a layer surface, or `None` for anything else.
+pub(crate) fn bar_id(namespace: &str) -> Option<&str> {
+    namespace
+        .strip_prefix("workspace-bar:")
+        .or_else(|| namespace.strip_prefix("workspace-dash:"))
+        .or_else(|| parse(namespace).map(|(_, _, id)| id))
+}
+
 fn overlaps(screen: Rect, bar: Rect, window: Rect) -> bool {
     screen
         .intersection(bar)

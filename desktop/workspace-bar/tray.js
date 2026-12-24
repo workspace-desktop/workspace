@@ -1,0 +1,425 @@
+// The tray of parts in the bar's edit mode: a sheet next to the bar with one
+// tile per part. A click on a tile sends its picture flying to the gap that is
+// in use, over the edge between the two windows.
+//
+// The window is as long as the screen and reaches from the screen's edge over
+// the bar to the end of the sheet, so a picture can fly from one to the other.
+// Only the sheet takes clicks, everything else goes through to the bar.
+//
+// Wayland tells a window nothing about its place, so the caller says where the
+// bar is (the Core's Outputs1.BarPlaces). All places here are in pixels of the
+// screen, and #here() turns them into the window's.
+
+import Cairo from 'gi://cairo';
+import Gdk from 'gi://Gdk?version=4.0';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
+import Graphene from 'gi://Graphene';
+
+import { FLY, FLY_APART, Spring, easeOut, flight } from './motion.js';
+import { SPACER, partPicture } from './parts.js';
+import { Motion, Stage, TrayCard, TrayStage } from './stage.js';
+
+const COLUMNS = 4;
+const TILE = [112, 92];
+const TILE_GAP = 10;
+const PAD = 16;
+const HEAD = 62; // from the sheet's top to the first row
+const ROWS = 2.62; // the third row is cut, which shows that there is more
+const AWAY = 16; // between the bar and the sheet
+const SHADOW = 40;
+const SPARE = 160; // the window's room for a bar that gets thicker
+const WIDTH = 2 * PAD + COLUMNS * TILE[0] + (COLUMNS - 1) * TILE_GAP;
+const HEIGHT = Math.round(HEAD + ROWS * TILE[1] + 2 * TILE_GAP + 8);
+const LOAD_LIMIT = 4; // seconds a picture waits on the bar for its part
+
+export const TRAY_CSS =
+    '.bar-tray-window { background: none; }'
+    + 'popover.bar-tray, popover.bar-tray:backdrop { background: none; border: none; box-shadow: none; padding: 0; margin: 0; }'
+    + 'popover.bar-tray > contents { padding: 0; margin: 0; min-width: 0; min-height: 0; }'
+    + '.bar-tray .tray-title { font-weight: 700; font-size: 15px; }'
+    + '.bar-tray button.tray-done { padding: 0 14px; min-height: 32px; font-weight: 700; border-radius: 10px; }'
+    + '.bar-tray button.part-tile { padding: 0; margin: 0; min-width: 0; min-height: 0; border-radius: 13px; background: alpha(currentColor, 0.055); transition: background-color 120ms; }'
+    + '.bar-tray button.part-tile:hover { background: alpha(currentColor, 0.12); }'
+    + '.bar-tray button.part-tile:active { background: alpha(currentColor, 0.18); }'
+    + '.bar-tray button.part-tile:disabled { background: alpha(currentColor, 0.055); opacity: 1; }'
+    + '.bar-tray button.part-tile:focus-visible { outline: 2px solid alpha(@workspace_accent, 0.8); outline-offset: -2px; }'
+    + '.bar-tray .part-name { font-size: 13px; font-weight: 400; }'
+    + '.part-check { min-width: 19px; min-height: 19px; border-radius: 99px; background: @workspace_accent; color: @workspace_accent_fg; }'
+    + '.part-dash { min-width: 24px; min-height: 9px; border-radius: 9px; background: @workspace_accent; }'
+    + '.part-dot { min-width: 9px; min-height: 9px; border-radius: 9px; background: alpha(currentColor, 0.5); }'
+    + '.part-level { border-radius: 2px; background: @workspace_accent; }'
+    + '.part-clock { font-size: 25px; font-weight: 500; font-feature-settings: "tnum"; }'
+    + '.part-title { font-size: 19px; font-weight: 700; }'
+    + '.part-cover { min-width: 46px; min-height: 46px; border-radius: 10px; color: #ffffff; background: linear-gradient(135deg, @workspace_accent, mix(@workspace_accent, #1b1030, 0.55)); }'
+    + '.part-chip { border-radius: 22px; background: @workspace_panel_tint; box-shadow: 0 5px 14px rgba(0,0,0,0.14); }'
+    + '.part-fly { color: @workspace_panel_fg; }';
+
+const middle = (widget, on) => {
+    const [ok, p] = widget.compute_point(on, new Graphene.Point({ x: widget.get_width() / 2, y: widget.get_height() / 2 }));
+    return ok ? { x: p.x, y: p.y } : null;
+};
+
+export class Tray {
+    #o;
+    #win;
+    #stage;
+    #card;
+    #grid;
+    #tiles = new Map();
+    #flights = new Set();
+    #size; // of the window
+    #from; // the window's top left on the screen
+    #x = new Spring(0, { hz: 1.9, damping: 0.8 });
+    #far = new Spring(0, { hz: 2.2, damping: 0.8 }); // from the screen's edge over the bar
+    #pop = new Spring(0, { hz: 1.9, damping: 0.72 });
+    #shown = 0;
+    #closing = false;
+    #gone = false;
+
+    /**
+     * `edge`: the bar's; `screen`: { width, height, monitor }; `bar()`: { x, y,
+     * width, height } on it; `at`: where along the bar the sheet opens;
+     * `onPick(id)`, `onDone()`, `onEscape()`.
+     */
+    constructor(options) {
+        this.#o = options;
+        const { LayerShell, edge, screen, at, still } = options;
+        const across = this.horizontal ? HEIGHT : WIDTH;
+        this.#far.jump(this.#reach());
+        const depth = this.#far.value + SPARE + AWAY + across + SHADOW;
+        this.#size = this.horizontal ? [screen.width, Math.min(screen.height, depth)]
+            : [Math.min(screen.width, depth), screen.height];
+        this.#from = { x: edge === 'right' ? screen.width - this.#size[0] : 0,
+            y: edge === 'bottom' ? screen.height - this.#size[1] : 0 };
+
+        this.#stage = new TrayStage(...this.#size);
+        this.#stage.add_css_class('workspace-menu');
+        this.#stage.add_css_class('bar-tray');
+        this.motion = new Motion(this.#stage, still);
+
+        const win = this.#win = new Gtk.Window({ application: options.app, decorated: false, resizable: false, child: this.#stage });
+        win.add_css_class('bar-tray-window');
+        LayerShell.init_for_window(win);
+        LayerShell.set_namespace(win, 'workspace-bar-tray');
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY);
+        if (screen.monitor) LayerShell.set_monitor(win, screen.monitor);
+        for (const side of ['top', 'bottom', 'left', 'right'])
+            if (side === edge || (side === 'top' || side === 'bottom') !== this.horizontal)
+                LayerShell.set_anchor(win, LayerShell.Edge[side.toUpperCase()], true);
+        LayerShell.set_exclusive_zone(win, -1); // from the screen's edge, over the bar
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND);
+        win.connect('realize', () => win.get_surface().connect('layout', () => this.#clicks()));
+        const keys = new Gtk.EventControllerKey();
+        keys.connect('key-pressed', (_c, key) => {
+            if (key !== Gdk.KEY_Escape) return false;
+            options.onEscape();
+            return true;
+        });
+        win.add_controller(keys);
+
+        this.#build();
+        this.#x.jump(this.#along(at));
+        this.#pop.jump(0).go(1, 0.01);
+        this.#place();
+        win.present();
+        this.motion.spring(this.#pop, () => this.#place());
+        this.motion.timed(0.13, (t) => {
+            this.#shown = t / 0.13;
+            this.#place();
+        });
+        this.#rise();
+    }
+
+    get horizontal() {
+        return this.#o.edge === 'top' || this.#o.edge === 'bottom';
+    }
+
+    get closing() {
+        return this.#closing;
+    }
+
+    // --- the sheet ------------------------------------------------------------
+
+    #build() {
+        const card = this.#card = new TrayCard({ orientation: Gtk.Orientation.VERTICAL });
+        card.set_size_request(WIDTH, HEIGHT);
+        const title = new Gtk.Label({ label: 'Add to bar', xalign: 0, hexpand: true });
+        title.add_css_class('tray-title');
+        const done = new Gtk.Button({ label: 'Done', valign: Gtk.Align.CENTER });
+        done.add_css_class('suggested-action');
+        done.add_css_class('tray-done');
+        done.connect('clicked', () => this.#o.onDone());
+        const head = new Gtk.Box({ margin_start: PAD + 4, margin_end: PAD, height_request: HEAD });
+        head.append(title);
+        head.append(done);
+        card.append(head);
+
+        const rows = Math.ceil(this.#o.parts.length / COLUMNS);
+        this.#grid = new Stage(WIDTH, rows * (TILE[1] + TILE_GAP) - TILE_GAP + PAD);
+        const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER, vexpand: true, child: this.#grid });
+        card.append(scroll);
+        this.#o.parts.forEach((part, i) => this.#addTile(part, i));
+        this.#stage.put(card, { x: 0, y: 0, width: WIDTH, height: HEIGHT });
+    }
+
+    #addTile(part, i) {
+        const [column, line] = [i % COLUMNS, Math.floor(i / COLUMNS)];
+        const picture = partPicture(part.id);
+        // Made now, because a paintable is empty until its widget was drawn once.
+        const images = picture.pieces.map((widget) => new Gtk.WidgetPaintable({ widget }));
+        const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        picture.widget.vexpand = true;
+        box.append(picture.widget);
+        const name = new Gtk.Label({ label: part.label, margin_bottom: 9, ellipsize: 3, max_width_chars: 14 });
+        name.add_css_class('part-name');
+        box.append(name);
+        const button = new Gtk.Button({ child: box });
+        button.add_css_class('part-tile');
+        button.set_size_request(...TILE);
+        button.connect('clicked', () => {
+            const t = this.#tiles.get(part.id);
+            if (!t.used && !t.away) this.#o.onPick(part.id);
+        });
+        const check = new Gtk.CenterBox({ center_widget: new Gtk.Image({ icon_name: 'object-select-symbolic', pixel_size: 11 }), can_target: false });
+        check.add_css_class('part-check');
+        const x = PAD + column * (TILE[0] + TILE_GAP) + TILE[0] / 2;
+        const y = line * (TILE[1] + TILE_GAP) + TILE[1] / 2;
+        this.#grid.put(button, { x, y });
+        this.#grid.put(check, { x: x + TILE[0] / 2 - 15, y: y - TILE[1] / 2 + 15, scale: 0 });
+        const tile = { ...part, picture, images, button, check, name, x, y, column, line, away: false,
+            tick: new Spring(part.used ? 1 : 0, { hz: 2.3, damping: 0.6 }) };
+        this.#tiles.set(part.id, tile);
+        this.#look(tile);
+        this.#grid.put(check, { scale: part.used ? 1 : 0 });
+        check.set_visible(part.used);
+        button.set_opacity(0);
+    }
+
+    // The tiles come up from the middle outwards.
+    #rise() {
+        for (const t of this.#tiles.values()) {
+            const wait = 0.05 + 0.04 * (Math.abs(t.column - 1.5) + Math.min(3, t.line));
+            const pop = new Spring(0, { hz: 2.2, damping: 0.68 }).go(1, wait);
+            this.motion.spring(pop, (v) => {
+                this.#grid.put(t.button, { scale: 0.7 + 0.3 * v });
+                t.button.set_opacity(Math.min(1, v * 1.6));
+            });
+        }
+    }
+
+    #look(t) {
+        const here = t.used ? 0.3 : 1;
+        for (const p of t.picture.pieces) p.set_opacity(t.away ? 0 : here);
+        t.name.set_opacity(t.used && !t.away ? 0.55 : 1);
+        t.button.set_tooltip_text(t.held && !t.used ? 'Turned off after it failed several times. Adding it starts it again.' : null);
+    }
+
+    /** The parts again, after something changed on the bar. */
+    refresh(parts) {
+        for (const part of parts) {
+            const t = this.#tiles.get(part.id);
+            if (!t || t.away || t.used === part.used) continue;
+            t.used = part.used;
+            this.#tick(t);
+        }
+    }
+
+    #tick(t) {
+        this.#look(t);
+        t.check.set_visible(true);
+        this.motion.spring(t.tick.go(t.used ? 1 : 0), (v) => {
+            this.#grid.put(t.check, { scale: Math.max(0, v) });
+            if (!t.used && v <= 0) t.check.set_visible(false);
+        });
+    }
+
+    // --- its place ------------------------------------------------------------
+
+    /** The sheet's middle along the bar, kept on the screen. */
+    #along(at) {
+        const { screen } = this.#o;
+        const [length, half] = this.horizontal ? [screen.width, WIDTH / 2] : [screen.height, HEIGHT / 2];
+        return Math.min(length - half - 8, Math.max(half + 8, at));
+    }
+
+    /** Moves the sheet next to another plus sign, if that is not next to it already. */
+    aim(at) {
+        const half = (this.horizontal ? WIDTH : HEIGHT) / 2;
+        if (Math.abs(at - this.#x.to) < half - 30) return;
+        this.motion.spring(this.#x.go(this.#along(at)), () => this.#place());
+    }
+
+    #reach() {
+        const { edge, screen } = this.#o;
+        const bar = this.#o.bar();
+        return { top: bar.y + bar.height, bottom: screen.height - bar.y,
+            left: bar.x + bar.width, right: screen.width - bar.x }[edge];
+    }
+
+    /** Moves off the bar after that got thicker. */
+    keepAway() {
+        const far = Math.min(this.#far.value + SPARE, this.#reach());
+        if (far !== this.#far.to) this.motion.spring(this.#far.go(far), () => this.#place());
+    }
+
+    #rest() {
+        const { edge, screen } = this.#o;
+        const along = this.#x.value;
+        const out = this.#far.value + AWAY + (this.horizontal ? HEIGHT : WIDTH) / 2;
+        return {
+            top: { x: along, y: out },
+            bottom: { x: along, y: screen.height - out },
+            left: { x: out, y: along },
+            right: { x: screen.width - out, y: along },
+        }[edge];
+    }
+
+    #here(p) {
+        return { x: p.x - this.#from.x, y: p.y - this.#from.y };
+    }
+
+    #place() {
+        if (this.#gone) return;
+        const p = this.#here(this.#rest());
+        const s = 0.62 + 0.38 * this.#pop.value;
+        // It grows out of its edge next to the bar.
+        const [w, h] = [WIDTH * (1 - s) / 2, HEIGHT * (1 - s) / 2];
+        const { edge } = this.#o;
+        if (edge === 'top') p.y -= h;
+        else if (edge === 'bottom') p.y += h;
+        else if (edge === 'left') p.x -= w;
+        else p.x += w;
+        this.#stage.put(this.#card, { ...p, scale: s });
+        this.#card.set_opacity(this.#shown);
+        this.#clicks();
+    }
+
+    #clicks() {
+        const region = new Cairo.Region();
+        if (!this.#closing) {
+            const p = this.#here(this.#rest());
+            region.unionRectangle({ x: Math.round(p.x - WIDTH / 2), y: Math.round(p.y - HEIGHT / 2), width: WIDTH, height: HEIGHT });
+        }
+        this.#win.get_surface()?.set_input_region(region);
+    }
+
+    // --- flying ---------------------------------------------------------------
+
+    /**
+     * Sends the picture of part `id` to the bar. `target()` gives the middle of
+     * its room on the screen, in every frame, because the bar still moves.
+     * `size` is the bar's thickness. `landed()` runs when it is there, and the
+     * picture stays until `ready()` says that the part itself shows.
+     */
+    fly(id, { target, size, landed, ready }) {
+        const t = this.#tiles.get(id);
+        if (!t) return landed();
+        const pieces = t.picture.pieces.map((piece, i) => {
+            const from = middle(piece, this.#stage);
+            const image = t.images[i].get_current_image();
+            return from && { from, image, w: piece.get_width(), h: piece.get_height() };
+        }).filter(Boolean);
+        if (!pieces.length || this.motion.still) {
+            landed();
+            return;
+        }
+        const several = pieces.length > 1;
+        // Dark parts go up on a chip that melts into the bar.
+        const chip = several || id === 'media@workspace' ? null : new Gtk.Box({ can_target: false });
+        if (chip) {
+            chip.add_css_class('part-chip');
+            this.#stage.put(chip, { ...pieces[0].from, width: pieces[0].w + 24, height: Math.max(pieces[0].h + 12, 40) });
+        }
+        const most = Math.max(...pieces.map((p) => (this.horizontal ? p.h : p.w)));
+        const fits = Math.min(1.15, (size - 8) / most);
+        for (const p of pieces) {
+            p.picture = new Gtk.Picture({ paintable: p.image, can_shrink: true, content_fit: Gtk.ContentFit.FILL, can_target: false });
+            p.picture.add_css_class('part-fly');
+            this.#stage.put(p.picture, { ...p.from, width: p.w, height: p.h });
+        }
+        t.away = id !== SPACER;
+        this.#look(t);
+
+        const length = FLY + (pieces.length - 1) * FLY_APART;
+        let time = 0;
+        let arrived = false;
+        let fade = 0;
+        const all = [chip, ...pieces.map((p) => p.picture)].filter(Boolean);
+        const end = () => {
+            all.forEach((w) => this.#stage.take(w));
+            this.#flights.delete(end);
+        };
+        this.#flights.add(end);
+        this.motion.run((dt) => {
+            if (!this.#flights.has(end)) return false;
+            time += dt;
+            const to = target();
+            if (to) {
+                const goal = this.#here(to);
+                pieces.forEach((p, i) => {
+                    const f = flight(time - i * FLY_APART);
+                    const off = (i - (pieces.length - 1) / 2) * size * 0.8;
+                    const x = this.horizontal ? f.along : f.across;
+                    const y = this.horizontal ? f.across : f.along;
+                    const place = {
+                        x: p.from.x + (goal.x + (this.horizontal ? off : 0) - p.from.x) * x,
+                        y: p.from.y + (goal.y + (this.horizontal ? 0 : off) - p.from.y) * y,
+                        scale: (1 + (fits - 1) * f.along) * f.grow,
+                    };
+                    this.#stage.put(p.picture, place);
+                    if (chip) {
+                        const v = Math.min(1, time / FLY);
+                        this.#stage.put(chip, place);
+                        chip.set_opacity(Math.min(1, v * 9) * (1 - Math.min(1, Math.max(0, v * 5 - 4))));
+                    }
+                });
+            }
+            if (time < length) return true;
+            if (!arrived) {
+                arrived = true;
+                landed();
+                if (t.away) {
+                    t.away = false;
+                    t.used = true;
+                    this.#tick(t);
+                }
+            }
+            if (!ready() && time < length + LOAD_LIMIT) return true;
+            fade += dt / 0.12;
+            for (const p of pieces) p.picture.set_opacity(Math.max(0, 1 - easeOut(fade)));
+            if (fade < 1) return true;
+            end();
+            return false;
+        });
+    }
+
+    // --- the end --------------------------------------------------------------
+
+    /** Fades towards the bar and goes. */
+    close() {
+        if (this.#closing) return;
+        this.#closing = true;
+        this.#clicks();
+        this.motion.timed(0.2, (t) => {
+            const v = t / 0.2;
+            this.#shown = 1 - v;
+            this.#pop.jump(1 - 0.16 * v);
+            this.#place();
+        }, () => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this.destroy();
+            return GLib.SOURCE_REMOVE;
+        }));
+    }
+
+    destroy() {
+        if (this.#gone) return;
+        this.#gone = this.#closing = true;
+        this.motion.stop();
+        for (const end of [...this.#flights]) end();
+        this.#grid.clear();
+        this.#stage.clear();
+        this.#win.destroy();
+        this.#o.onGone?.();
+    }
+}

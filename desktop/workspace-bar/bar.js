@@ -41,6 +41,8 @@ import { barPlacements } from './items.js';
 import { NATURAL_SIZE, fitSize, roomFor } from './fit.js';
 import { attachEditor } from './editor.js';
 import { attachInbar } from './inbar.js';
+import { INSERT_CSS } from './insert.js';
+import { TRAY_CSS } from './tray.js';
 
 // workspace-bar's own dir, so config.js can resolve the in-tree default regardless of CWD.
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
@@ -877,11 +879,16 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             clearQuarantine: (uuid) => host.clearQuarantine(uuid),
         }, { handle });
 
-        // In-bar editing chrome: "+" insertion points in the gaps while the editor is
-        // open, and a right-click context menu on every mounted item (any time).
+        // In-bar editing chrome: plus signs in the gaps while the layout is edited, and a
+        // right-click context menu on every mounted item (any time).
         const inbar = attachInbar({
+            app,
+            LayerShell,
+            window: win,
             overlay,
             slots,
+            packed: !isFill,
+            still: REDUCED_ANIMS,
             host,
             getBarCfg: () => barCfg,
             editor,
@@ -897,9 +904,11 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         });
         inbarSync = () => inbar.sync();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
-        // Edit mode toggles the insertion points (markers exist only while the popover
-        // shows); async extension mounts (and slot moves / spacer reseats) re-seat them.
-        editor.popover.connect('show', () => inbar.sync());
+        // The popup editor shows the plus signs too, and takes the place of the tray.
+        editor.popover.connect('show', () => {
+            inbar.closeTray();
+            inbar.sync();
+        });
         editor.popover.connect('closed', () => inbar.sync());
         host.onContentChanged = () => inbar.sync();
 
@@ -1037,6 +1046,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                     _slidIn.delete(key);
                 }
                 if (fitIdle) GLib.source_remove(fitIdle);
+                inbar.destroy();
                 host.dispose();
                 win.destroy();
             },
@@ -1120,8 +1130,7 @@ function freeSizeRequest(cfg, horiz, thick) {
     return [w, h];
 }
 
-// A subtle resize-handle strip, brighter on hover, plus the in-bar insertion "+" markers
-// (quiet until hovered, then the accent). Added once (activate runs once per app).
+// A subtle resize-handle strip, brighter on hover, plus the looks of the edit mode. Added once (activate runs once per app).
 function installHandleCss() {
     const css = new Gtk.CssProvider();
     css.load_from_string(
@@ -1136,8 +1145,7 @@ function installHandleCss() {
             '.bar-surface-v { padding: 8px 0; }' +
             '.bar-resize-handle { background-color: alpha(@workspace_accent, 0.35); }' +
             '.bar-resize-handle:hover { background-color: alpha(@workspace_accent, 0.7); }' +
-            '.bar-insert-point { padding: 0 2px; min-width: 14px; min-height: 14px; font-size: 11px; color: @workspace_accent; background-color: alpha(@workspace_accent, 0.10); border-radius: 4px; }' +
-            '.bar-insert-point:hover { color: @workspace_accent_fg; background-color: @workspace_accent; }' +
+            INSERT_CSS + TRAY_CSS +
             // Bars are layer-shell surfaces that NEVER hold keyboard focus, so
             // GTK renders them permanently in :backdrop and dims every label and
             // symbolic icon. A bar is not a background window — keep it at full

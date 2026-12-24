@@ -1371,6 +1371,9 @@ impl WorkspaceCore {
                         DbusCmd::OverviewSet { state, animate } => {
                             data.state.set_overview_stage(state, animate)
                         }
+                        DbusCmd::BarPlaces { id, reply } => {
+                            let _ = reply.try_send(data.state.bar_places(&id));
+                        }
                         DbusCmd::GridLayout { reply } => {
                             // Bounded(1) with the caller parked on recv(): cannot block.
                             let _ = reply.send_blocking(data.state.grid_layout_info());

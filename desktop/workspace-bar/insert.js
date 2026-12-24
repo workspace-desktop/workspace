@@ -1,0 +1,576 @@
+// Adding parts to the bar in edit mode: the plus signs in the gaps, the tray of
+// parts (tray.js), and the room a new part gets while its picture flies there.
+//
+// While the layout is edited, every slot has its spacing in the plus signs
+// instead of in the box, so that a gap can open and close without a jump. A
+// gap belongs to the part before it and moves along with it.
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Graphene from 'gi://Graphene';
+import Gtk from 'gi://Gtk?version=4.0';
+
+import { inEditMode, endEditMode, onEditMode } from './edit-flag.js';
+import { insertAt, upsertExt } from './items.js';
+import { SPACER, firstSettings, partList, partPicture } from './parts.js';
+import { Gap, Motion, Room, Stage } from './stage.js';
+import { Tray } from './tray.js';
+
+const SLOTS = ['start', 'center', 'end'];
+const SPACING = 8; // of a slot outside edit mode
+const IDLE = 20;
+const ACTIVE = 34;
+const AIR = 10; // around a plus sign, along the bar
+const ROOM_WAIT = 0.04;
+
+export const INSERT_CSS =
+    '.bar-surface button.bar-insert-point { padding: 0; margin: 0; min-width: 0; min-height: 0; border-radius: 99px; color: @workspace_accent; background: alpha(@workspace_accent, 0.17); transition: background-color 160ms, color 160ms; }'
+    + '.bar-surface button.bar-insert-point:hover { color: @workspace_accent; background: alpha(@workspace_accent, 0.34); }'
+    + '.bar-surface button.bar-insert-point.active { color: @workspace_accent_fg; background: @workspace_accent; }'
+    + '.bar-ring { border: 2px solid @workspace_accent; border-radius: 99px; }'
+    + '.bar-light { background: linear-gradient(to right, alpha(#ffffff, 0), alpha(#ffffff, 0.55), alpha(#ffffff, 0)); }'
+    + '.bar-light.vertical { background: linear-gradient(to bottom, alpha(#ffffff, 0), alpha(#ffffff, 0.55), alpha(#ffffff, 0)); }';
+
+let openTray = null; // one tray for all bars of this process
+
+/**
+ * `window` and `overlay`: the bar's; `slots`: { start, center, end }; `packed`:
+ * the slots follow each other instead of sitting at both ends and in the
+ * middle; `getItems()` and `apply(items)`: the bar's items (inbar.js);
+ * `always()`: show the plus signs although edit mode is off.
+ */
+export function attachInsert({ app, LayerShell, window, overlay, slots, packed, host, getBarCfg, still, getItems, apply, always }) {
+    const motion = new Motion(overlay, still);
+    const fx = new Stage();
+    fx.set_can_target(false);
+    overlay.add_overlay(fx);
+
+    const horizontal = () => ['top', 'bottom'].includes(getBarCfg().edge || 'top');
+    const thickness = () => (horizontal() ? overlay.get_height() : overlay.get_width()) || getBarCfg().size || 32;
+    const showing = () => inEditMode() || always();
+
+    let seated = false; // the plus signs are in the slots
+    let seatedAcross = null; // and for which direction of the bar
+    let leaving = false;
+    let gaps = []; // in the order of the bar
+    let active = null; // the gap in use
+    let tray = null;
+    let place = null; // where the bar was on its screen when the tray opened
+    const rooms = new Map(); // uuid -> { room, slot, landed, shown }
+    const ghosts = new Map(); // uuid -> Room, for parts that hide themselves
+    const watched = new WeakSet();
+
+    // --- the plus signs -------------------------------------------------------
+
+    const kidsOf = (box) => {
+        const kids = [];
+        for (let c = box.get_first_child(); c; c = c.get_next_sibling()) kids.push(c);
+        return kids;
+    };
+
+    function seatRoom(uuid, r) {
+        const order = getItems().find((it) => it?.uuid === uuid)?.order;
+        if (!Number.isInteger(order)) return;
+        const box = slots[r.slot];
+        const widget = host.extensionWidget(uuid);
+        let after = null;
+        for (const kid of kidsOf(box)) {
+            if (kid instanceof Gap || kid instanceof Room || kid === widget) continue;
+            if ((kid._barOrder ?? 0) < order) after = kid;
+        }
+        if (r.room.get_parent() !== box) return;
+        // Behind the gap that belongs to the part before it.
+        const next = after ? after.get_next_sibling() : box.get_first_child();
+        if (next instanceof Gap && next !== r.room) after = next;
+        if (r.room.get_prev_sibling() !== after) box.reorder_child_after(r.room, after);
+    }
+
+    // The parts of a slot: a room and the part that it is for count as one.
+    function unitsOf(slot) {
+        const units = [];
+        for (const kid of kidsOf(slots[slot])) {
+            if (kid instanceof Gap) continue;
+            const hit = kid instanceof Room ? null : host.identify(kid);
+            const key = kid._key ?? (hit?.kind === 'extension' ? `ext:${hit.uuid}` : hit ? `spacer:${hit.spacerIndex}` : 'other');
+            const known = units.find((u) => u.key === key);
+            if (known) known.kids.push(kid);
+            else units.push({ key, kids: [kid], uuid: hit?.uuid });
+        }
+        return units;
+    }
+
+    // A part that shows nothing right now (media without a player) would leave
+    // two plus signs next to each other and no way to find it.
+    function ghostsFor(slot) {
+        for (const kid of kidsOf(slots[slot])) {
+            const hit = kid instanceof Gap || kid instanceof Room ? null : host.identify(kid);
+            if (hit?.kind !== 'extension') continue;
+            const { uuid } = hit;
+            if (!watched.has(kid)) {
+                watched.add(kid);
+                kid.connect('notify::visible', () => {
+                    if (seated && !leaving && !rooms.has(uuid)) GLib.idle_add(GLib.PRIORITY_DEFAULT, () => (sync(), GLib.SOURCE_REMOVE));
+                });
+            }
+            const ghost = ghosts.get(uuid);
+            const along = horizontal() ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+            if (rooms.has(uuid) || (kid.get_visible() && kid.measure(along, -1)[1] > 4)) {
+                if (ghost) dropRoom(ghost);
+                ghosts.delete(uuid);
+            } else if (!ghost) {
+                const { widget } = partPicture(uuid);
+                const [w, h] = [Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL].map((o) => widget.measure(o, -1)[1]);
+                const scale = Math.min(1, (thickness() - 16) / (horizontal() ? h : w));
+                const holder = new Stage(Math.round(w * scale), Math.round(h * scale));
+                holder.put(widget, { x: w * scale / 2, y: h * scale / 2, scale });
+                holder.set_opacity(0.4);
+                const room = new Room(horizontal(), holder);
+                room._key = `ext:${uuid}`;
+                room._uuid = uuid;
+                room.set_tooltip_text(`${partList(host.listExtensions()).find((p) => p.id === uuid)?.label ?? 'This part'} shows up here when it has something to show`);
+                room.length = (horizontal() ? w : h) * scale + 8;
+                slots[slot].insert_child_after(room, kid);
+                ghosts.set(uuid, room);
+            } else if (ghost.get_prev_sibling() !== kid) {
+                slots[slot].reorder_child_after(ghost, kid); // the part has moved
+            }
+        }
+    }
+
+    function dropRoom(room) {
+        room.get_parent()?.remove(room);
+        if (room.child instanceof Stage) room.child.clear();
+        room.clear();
+    }
+
+    /** Puts a plus sign in every gap of what the slots hold now. */
+    function sync() {
+        if (!showing() && !rooms.size) {
+            if (seated && !leaving) leave();
+            return;
+        }
+        const across = horizontal();
+        if (seated && seatedAcross !== across) unseat();
+        const first = !seated;
+        if (first) {
+            seated = true;
+            seatedAcross = across;
+            for (const slot of SLOTS) slots[slot].set_spacing(0);
+        }
+        const back = leaving;
+        leaving = false;
+        if (back) {
+            for (const room of ghosts.values()) dropRoom(room);
+            ghosts.clear();
+        }
+        for (const [uuid, r] of rooms) {
+            arrive(uuid, r);
+            seatRoom(uuid, r);
+        }
+        const old = new Map(gaps.map((g) => [g._at, g]));
+        const next = [];
+        for (const slot of SLOTS) {
+            const box = slots[slot];
+            ghostsFor(slot);
+            const units = unitsOf(slot);
+            const wanted = units.map((u) => ({ at: `${slot}/${u.key}`, after: u.kids[u.kids.length - 1] }));
+            // In a packed bar the gap behind one slot is the one before the next.
+            if (!packed || !next.length) wanted.unshift({ at: `${slot}/^`, after: null });
+            wanted.forEach(({ at, after }, i) => {
+                let gap = old.get(at);
+                old.delete(at);
+                if (!gap) {
+                    gap = new Gap(across, use);
+                    gap._at = at;
+                    gap._slot = slot;
+                    box.insert_child_after(gap, after);
+                } else if (gap.get_prev_sibling() !== after) {
+                    box.reorder_child_after(gap, after);
+                }
+                const edge = (i === 0 && !after) || i === wanted.length - 1;
+                gap._rest = edge ? 0 : SPACING;
+                if (first) gap.length = gap.spring.jump(gap._rest).value;
+                next.push(gap);
+            });
+        }
+        for (const gap of old.values()) dropGap(gap);
+        gaps = next;
+        if (active && !gaps.includes(active)) active = null;
+        measure(first || back ? 0 : ROOM_WAIT);
+        tray?.refresh(parts());
+    }
+
+    // A part on its way counts as added once it has landed.
+    const parts = () => partList(host.listExtensions())
+        .map((p) => (rooms.get(p.id)?.landed === false ? { ...p, used: false } : p));
+
+    function dropGap(gap) {
+        gap.get_parent()?.remove(gap);
+        gap.clear();
+    }
+
+    // How large every plus sign is, from what it is used for.
+    function measure(wait = 0) {
+        const most = thickness();
+        const alone = gaps.length === 1;
+        for (const gap of gaps) {
+            const on = gap === active || (alone && !leaving);
+            const size = leaving ? 0 : Math.min(on ? ACTIVE : IDLE, most - (on ? 4 : 8));
+            const length = leaving ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
+            if (on) gap.button.add_css_class('active');
+            else gap.button.remove_css_class('active');
+            gap.button.set_tooltip_text(leaving ? null : 'Add a part here');
+            if (gap.disc.to !== size) motion.spring(gap.disc.go(size, wait), (v) => { gap.size = v; });
+            if (gap.spring.to !== length) motion.spring(gap.spring.go(length, wait), (v) => { gap.length = v; });
+        }
+    }
+
+    function leave() {
+        leaving = true;
+        active = null;
+        measure();
+        for (const room of ghosts.values()) {
+            room.child?.set_opacity(0);
+            motion.spring(room.spring.jump(room.length).go(0), (v) => { room.length = v; });
+        }
+        motion.run(() => {
+            if (!leaving) return false;
+            if ([...ghosts.values(), ...gaps].some((g) => !g.spring.resting || g.disc?.resting === false)) return true;
+            unseat();
+            return false;
+        });
+    }
+
+    // Back to an ordinary bar: the box's own spacing again.
+    function unseat() {
+        for (const gap of gaps) dropGap(gap);
+        for (const room of ghosts.values()) dropRoom(room);
+        ghosts.clear();
+        gaps = [];
+        active = null;
+        seated = leaving = false;
+        for (const slot of SLOTS) slots[slot].set_spacing(SPACING);
+    }
+
+    /** Where in its slot a gap is, counted in parts. Read from the bar as it is now. */
+    function positionOf(gap) {
+        let at = 0;
+        for (let c = gap.get_prev_sibling(); c; c = c.get_prev_sibling()) if (host.identify(c)) at++;
+        return at;
+    }
+
+    // --- where the bar is -----------------------------------------------------
+
+    function screen() {
+        const surface = window.get_surface();
+        const monitor = surface ? window.get_display().get_monitor_at_surface(surface) : null;
+        const area = monitor?.get_geometry();
+        return area ? { monitor, name: monitor.get_connector(), width: area.width, height: area.height } : null;
+    }
+
+    // Without an answer from the Core, a bar that fills its edge sits at its margins.
+    function guess(on) {
+        const cfg = getBarCfg();
+        const [w, h] = [window.get_width(), window.get_height()];
+        const m = cfg.margin ?? {};
+        return {
+            top: { x: (on.width - w) / 2, y: m.top || 0 },
+            bottom: { x: (on.width - w) / 2, y: on.height - h - (m.bottom || 0) },
+            left: { x: m.left || 0, y: (on.height - h) / 2 },
+            right: { x: on.width - w - (m.right || 0), y: (on.height - h) / 2 },
+        }[cfg.edge || 'top'];
+    }
+
+    function findPlace(on, done) {
+        const answer = (p) => done({ width: window.get_width(), height: window.get_height(), ...p });
+        Gio.DBus.session.call('org.workspacedesktop.Core', '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1',
+            'BarPlaces', new GLib.Variant('(s)', [getBarCfg().id]), new GLib.VariantType('(a(siiii))'),
+            Gio.DBusCallFlags.NO_AUTO_START, 400, null, (bus, result) => {
+                try {
+                    const all = bus.call_finish(result).deepUnpack()[0];
+                    const [, x, y, width, height] = all.find((p) => p[0] === on.name) ?? all[0];
+                    answer({ x, y, width, height });
+                } catch (e) {
+                    answer(guess(on));
+                }
+            });
+    }
+
+    // The bar's top left now. A bar as long as its parts grows from the side it
+    // is aligned to while the tray is open.
+    function origin() {
+        const cfg = getBarCfg();
+        const [side, length] = horizontal() ? ['x', 'width'] : ['y', 'height'];
+        const now = horizontal() ? window.get_width() : window.get_height();
+        const spare = place[length] - now;
+        const share = !packed || cfg.mode === 'free' || cfg.align === 'start' ? 0 : cfg.align === 'end' ? 1 : 0.5;
+        return { ...place, [side]: place[side] + spare * share };
+    }
+
+    // A side bar gets wider when a part does not fit into it.
+    const depth = () => (horizontal() ? { height: window.get_height() } : { width: window.get_width() });
+
+    function middleOf(widget) {
+        const [ok, p] = widget.compute_point(overlay, new Graphene.Point({ x: widget.get_width() / 2, y: widget.get_height() / 2 }));
+        return ok ? { x: p.x, y: p.y } : null;
+    }
+
+    function onScreen(widget) {
+        const p = middleOf(widget);
+        const o = origin();
+        return p && { x: o.x + p.x, y: o.y + p.y };
+    }
+
+    // --- the tray -------------------------------------------------------------
+
+    // A click on a plus sign.
+    function use(gap) {
+        if (tray && gap === active) return closeTray();
+        active = gap;
+        measure();
+        const along = (p) => (horizontal() ? p.x : p.y);
+        if (tray) return tray.aim(along(onScreen(gap)));
+        const on = screen();
+        if (!on) return;
+        findPlace(on, (found) => {
+            if (tray || active !== gap || !gap.get_parent()) return;
+            openTray?.();
+            place = found;
+            tray = new Tray({
+                app, LayerShell, still, screen: on, bar: () => ({ ...origin(), ...depth() }), at: along(onScreen(gap)),
+                edge: getBarCfg().edge || 'top',
+                parts: parts(),
+                onPick: pick,
+                onEscape: closeTray,
+                onDone: () => {
+                    closeTray();
+                    endEditMode();
+                },
+            });
+            openTray = closeTray;
+        });
+    }
+
+    function closeTray() {
+        if (openTray === closeTray) openTray = null;
+        tray?.close();
+        tray = null;
+        if (active) {
+            active = null;
+            measure();
+        }
+    }
+
+    function pick(id) {
+        const gap = active ?? gaps[gaps.length - 1];
+        if (!gap || !tray) return;
+        const slot = gap._slot;
+        const spacer = id === SPACER;
+        const across = horizontal();
+        if (!spacer) {
+            // The tray can be older than a change from elsewhere.
+            const now = host.listExtensions().find((e) => e.uuid === id);
+            if (!now || now.enabled || rooms.has(id)) return tray.refresh(parts());
+            if (now.quarantined) host.clearQuarantine(id);
+        }
+        const item = spacer ? { type: 'spacer', grow: !packed, size: 32 } : { type: 'extension', uuid: id };
+        const at = positionOf(gap);
+        const before = new Set(gaps);
+        let r = null;
+        if (!spacer) {
+            const { widget } = partPicture(id);
+            const room = new Room(across);
+            room._key = `ext:${id}`;
+            r = { room, slot, landed: false, shown: false };
+            rooms.set(id, r);
+            slots[slot].insert_child_after(room, gap);
+            const guessed = widget.measure(across ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL, -1)[1];
+            motion.spring(room.spring.go(Math.max(thickness() - 8, guessed), ROOM_WAIT), (v) => grow(r, v));
+        }
+        let items = getItems();
+        const settings = spacer ? null : firstSettings(id);
+        if (settings && !items.find((it) => it?.uuid === id)?.settings) items = upsertExt(items, id, { settings });
+        if (!apply(insertAt(items, host.slotSequence(slot), slot, at, item))) {
+            if (r) dropRoom(r.room);
+            rooms.delete(id);
+            sync();
+            return;
+        }
+        // The next part goes behind this one.
+        const follow = gaps.find((g) => !before.has(g)) ?? gaps[gaps.indexOf(gap) + 1] ?? gap;
+        const goal = () => {
+            if (r && r.shown) return onScreen(host.extensionWidget(id) ?? r.room);
+            return onScreen(r ? r.room : follow);
+        };
+        tray.fly(id, {
+            target: goal,
+            size: thickness(),
+            landed: () => {
+                if (r) {
+                    r.landed = true;
+                    show(id, r);
+                    // An extension that does not load gives its room back.
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+                        if (rooms.get(id) === r && !r.shown) giveUp(id, r);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+                if (tray) {
+                    if (gaps.includes(follow)) active = follow;
+                    measure();
+                    tray.keepAway();
+                }
+            },
+            ready: () => !r || r.shown,
+        });
+    }
+
+    // --- a part arrives -------------------------------------------------------
+
+    // A room is as long as its spring says, less the part once that shows.
+    function grow(r, v = r.room.spring.value) {
+        r.room.length = v - (r.base ?? 0);
+    }
+
+    // The extension has loaded. It stays out of sight until its picture is there.
+    function arrive(uuid, r) {
+        const widget = host.extensionWidget(uuid);
+        if (!widget || r.widget === widget) return;
+        r.widget = widget;
+        r.wanted = widget.get_visible();
+        if (r.wanted) {
+            const along = horizontal() ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL;
+            const length = widget.measure(along, -1)[1];
+            motion.spring(r.room.spring.go(length, r.room.spring.wait), (v) => grow(r, v));
+        }
+        if (r.landed) show(uuid, r);
+        else widget.set_visible(false);
+    }
+
+    function show(uuid, r) {
+        if (!r.widget || r.shown) return;
+        r.shown = true;
+        const { widget } = r;
+        if (r.wanted) {
+            widget.set_visible(true);
+            // It may have filled itself since it loaded, and be longer or shorter now.
+            r.base = widget.measure(horizontal() ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL, -1)[1];
+            motion.spring(r.room.spring.go(r.base), (v) => grow(r, v));
+            widget.set_opacity(0);
+            motion.timed(0.12, (t) => widget.set_opacity(t / 0.12), () => widget.set_opacity(1));
+            ring(widget);
+        }
+        motion.run(() => {
+            if (rooms.get(uuid) !== r) return false;
+            if (!r.room.spring.resting && r.wanted) return true;
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (rooms.get(uuid) !== r) return GLib.SOURCE_REMOVE;
+                rooms.delete(uuid);
+                dropRoom(r.room);
+                sync();
+                tray?.keepAway();
+                return GLib.SOURCE_REMOVE;
+            });
+            return false;
+        });
+    }
+
+    function giveUp(uuid, r) {
+        log(`workspace-bar: ${uuid} did not load, so its room in the bar closes`);
+        motion.spring(r.room.spring.go(0), (v) => grow(r, v));
+        r.shown = true;
+        r.wanted = true;
+        motion.run(() => {
+            if (!r.room.spring.resting) return true;
+            rooms.delete(uuid);
+            dropRoom(r.room);
+            sync();
+            return false;
+        });
+    }
+
+    /** A ring in the accent that opens around what just landed, and goes. */
+    function ring(widget) {
+        const box = new Gtk.Box();
+        box.add_css_class('bar-ring');
+        motion.timed(0.5, (t) => {
+            const v = t / 0.5;
+            const out = 10 * (1 - (1 - v) ** 3);
+            const p = middleOf(widget);
+            if (!p || widget.get_width() < 2) return; // not laid out yet
+            const [w, h] = [widget.get_width(), Math.min(widget.get_height(), thickness() - 10)];
+            const wide = horizontal() ? [w, h] : [Math.min(w, thickness() - 10), widget.get_height()];
+            fx.put(box, { ...p, width: Math.round(wide[0] + out), height: Math.round(wide[1] + out) });
+            box.set_opacity(0.6 * (1 - v) ** 1.5);
+        }, () => fx.take(box));
+    }
+
+    /** One light over the whole bar, when the editing is done. */
+    function light() {
+        const [w, h] = [overlay.get_width(), overlay.get_height()];
+        if (still || w <= 0 || h <= 0) return;
+        const clip = new Stage(w, h);
+        clip.set_overflow(Gtk.Overflow.HIDDEN);
+        const round = slots.start.get_parent().get_css_classes().find((c) => c.startsWith('bar-radius-'));
+        if (round) clip.add_css_class(round);
+        const beam = new Gtk.Box();
+        beam.add_css_class('bar-light');
+        const across = horizontal();
+        if (!across) beam.add_css_class('vertical');
+        const wide = 160;
+        clip.put(beam, { x: -wide, y: h / 2, width: across ? wide : w, height: across ? h : wide });
+        motion.timed(0.75, (t) => {
+            const v = 1 - (1 - t / 0.75) ** 2;
+            const [ww, hh] = [overlay.get_width(), overlay.get_height()];
+            fx.put(clip, { x: ww / 2, y: hh / 2, width: ww, height: hh });
+            const at = -wide / 2 + ((across ? ww : hh) + wide) * v;
+            clip.put(beam, across ? { x: at, y: hh / 2, height: hh } : { x: ww / 2, y: at, width: ww });
+            beam.set_opacity(Math.sin(Math.PI * v));
+        }, () => {
+            fx.take(clip);
+            clip.clear();
+        });
+    }
+
+    // --- outside --------------------------------------------------------------
+
+    /** Opens the tray for the gap next to a click on the bar. */
+    function openAt(x, y) {
+        const across = horizontal();
+        let best = null;
+        for (const gap of gaps) {
+            const p = middleOf(gap);
+            const far = p ? Math.abs(across ? p.x - x : p.y - y) : Infinity;
+            if (!best || far < best.far) best = { gap, far };
+        }
+        if (best && !(tray && best.gap === active)) use(best.gap);
+    }
+
+    const stopWatching = onEditMode(() => {
+        const on = inEditMode();
+        if (!on) {
+            closeTray();
+            light();
+        }
+        sync();
+    });
+
+    return {
+        sync,
+        openAt,
+        closeTray,
+        /** The extension that a stand-in in the bar is for, or null. */
+        ghostAt: (widget) => (widget instanceof Room ? widget._uuid ?? null : null),
+        destroy() {
+            stopWatching();
+            if (openTray === closeTray) openTray = null;
+            tray?.destroy();
+            tray = null;
+            motion.stop();
+            for (const [, r] of rooms) dropRoom(r.room);
+            rooms.clear();
+            unseat();
+            fx.clear();
+        },
+    };
+}

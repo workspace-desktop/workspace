@@ -85,6 +85,23 @@ function saveProfile(name) {
 }
 
 let _hud = null; // the floating window while edit mode is on (one, ever)
+let _watch = null;
+
+// The bar's Done button ends edit mode by taking the flag away. That keeps
+// every change, like "Save and exit".
+function watchFlag() {
+    if (_watch) return;
+    _watch = Gio.File.new_for_path(FLAG).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+    _watch.connect('changed', () => {
+        if (_hud && !editModeActive()) clearState();
+    });
+}
+
+function showHud(app) {
+    if (!_hud) _hud = buildHud(app);
+    _hud.present();
+    watchFlag();
+}
 
 function closeHud() {
     if (_hud) {
@@ -167,7 +184,7 @@ function buildHud(app) {
     title.add_css_class('heading');
     box.append(title);
     const hint = new Gtk.Label({
-        label: 'Right-click a bar to add, move, or remove items. Drag a widget to move it.',
+        label: 'Click a plus on a bar to add a part. Right-click a part to move or remove it. Drag a widget to move it.',
     });
     hint.add_css_class('dim-label');
     box.append(hint);
@@ -247,15 +264,13 @@ export function enterEditMode(app = null) {
         logError(e, 'edit-mode: could not enter');
         return;
     }
-    if (!_hud) _hud = buildHud(app);
-    _hud.present();
+    showHud(app);
 }
 
 // Called once at wallpaper startup: a flag surviving a wallpaper restart (tmpfs)
 // means the session is still in edit mode with no HUD — bring it back.
 export function resumeEditModeIfActive(app = null) {
     if (editModeActive()) {
-        if (!_hud) _hud = buildHud(app);
-        _hud.present();
+        showHud(app);
     }
 }

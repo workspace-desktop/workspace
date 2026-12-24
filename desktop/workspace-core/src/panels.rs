@@ -43,6 +43,23 @@ impl WorkspaceCore {
             }
         }
     }
+
+    /// `Outputs1.BarPlaces`: where the bars with this id are, one per screen.
+    pub(crate) fn bar_places(&self, id: &str) -> Vec<crate::bus::BarPlace> {
+        let mut places = Vec::new();
+        for output in self.space.outputs() {
+            let map = layer_map_for_output(output);
+            for layer in map.layers() {
+                if crate::reveal::bar_id(layer.namespace()) != Some(id) {
+                    continue;
+                }
+                if let Some(g) = map.layer_geometry(layer) {
+                    places.push((output.name(), g.loc.x, g.loc.y, g.size.w, g.size.h));
+                }
+            }
+        }
+        places
+    }
 }
 
 #[cfg(test)]
