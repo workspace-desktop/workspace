@@ -1,8 +1,8 @@
 # Workspace Desktop
 
-Workspace is a desktop for Linux: a Wayland compositor written in Rust with Smithay,
-and a bar, launcher, overview, settings and lock screen around it. The programs on top
-are written in JavaScript with GTK 4.
+Workspace is a desktop for Linux. Its Wayland compositor is written in Rust with Smithay
+and draws the windows and the overview. The bar, launcher, settings and wallpaper are
+separate programs in JavaScript with GTK 4. The lock screen is a small Rust program.
 
 > **This is an alpha.** One person has used it every day since August 2026, on one PC
 > with three screens and an AMD card. It can crash. A crash of the compositor can close
@@ -42,9 +42,9 @@ way to build it yourself, and the way back.
 
 Then log out and choose Workspace on the login screen. Your other desktop stays installed.
 GNOME and Workspace share the dark or light style and the fonts, so a change in one shows
-in the other. Workspace also sets GNOME's accent color, at the first login and when you
-pick another one. "Apply appearance to apps" on the Appearance page in Settings turns
-that off.
+in the other. Workspace also writes its accent color into GNOME's settings, each time it
+starts and when you pick another one. "Apply appearance to apps" on the Appearance page in
+Settings turns that off.
 
 ## Try it in a window
 
@@ -57,8 +57,9 @@ WORKSPACE_BACKEND=winit bash desktop/dev-supervisor.sh
 
 This builds the compositor and starts the desktop in a window. Press Super for the
 overview, double-tap it for the app grid, or press Super+Space for the launcher. Your
-current desktop may take these keys for itself. The lock screen covers only this window.
-Stop Workspace with Ctrl+C. It uses the same settings as an installed Workspace.
+current desktop may take these keys for itself. In that case, right-click the bar, choose
+"Add here" and add Overview or App grid. The lock screen covers only this window. Stop
+Workspace with Ctrl+C. It uses the same settings as an installed Workspace.
 
 ## When something goes wrong
 
@@ -75,7 +76,8 @@ internet in these cases:
 - The bar loads the album picture of the music that plays, from the address the player
   gives. It does not do that for Flatpak and Snap apps.
 - The AI assistants page in Settings looks up the newest versions of the AI tools you have
-  installed, for example at registry.npmjs.org, when you open it.
+  installed, for example at registry.npmjs.org, when you open it. It also starts these
+  tools to ask for their version, and some for their sign-in.
 - Things you turn on or start yourself: currency rates (European Central Bank),
   downloads of extensions, language models and AI tools, GitHub runners, widgets that load
   something, encrypted DNS, Tailscale, Voice, the Magic Cursor and AI workspaces.

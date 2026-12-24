@@ -1,7 +1,8 @@
 # Install Workspace
 
-The package adds an entry to the login screen. It starts nothing by itself and changes
-nothing in your current desktop. After installing, log out and choose Workspace.
+The package adds an entry to the login screen, and Workspace Settings and Workspace Monitor
+to the app menu. It starts nothing by itself. After installing, log out and choose
+Workspace. The [README](README.md#install) says which settings it shares with GNOME.
 
 Download the file for your system from the
 [releases page](https://github.com/workspace-desktop/workspace/releases). `SHA256SUMS`
@@ -16,7 +17,7 @@ There is no package repository yet, so a new version is a new download.
 | openSUSE Leap 16.1 | three files, see below |
 | Ubuntu 26.04 | `sudo apt install ./workspace-desktop_*_amd64.deb` |
 
-Each was tested in a virtual machine. Arch is also in daily use.
+Each package is tried in a virtual machine before a release. Arch is also in daily use.
 
 Leap has no `gtk4-layer-shell`, so its two packages are on the releases page too. Download
 all three files and install them together:
@@ -46,23 +47,27 @@ Workspace starts without these. Without one, only the part in the table is missi
 | package | for |
 | --- | --- |
 | `xwayland-satellite`, Xwayland | X11 apps |
-| `xdg-desktop-portal-wlr` | screen sharing |
+| `xdg-desktop-portal-wlr`, PipeWire | screen sharing |
 | PipeWire with `pipewire-pulse`, WirePlumber | sound |
 | the GStreamer plugins "good" and "bad" | screen recording |
 | NetworkManager, BlueZ | network and Bluetooth settings |
 | `bubblewrap` | desktop widgets |
 | `bsdtar` | extensions from the internet |
-| Python 3 | emptying old trash, account pictures |
+| Python 3 | emptying old trash, account pictures, GitHub runners |
+| `openssl` | adding a user in Settings |
 | `ddcutil` | brightness of external screens |
 
 dnf, zypper and apt install them with Workspace, except `ddcutil`. Ubuntu has no
-`xwayland-satellite`, so X11 apps do not start there yet. pacman installs none of them, but
-lists them with their Arch names after the installation.
+`xwayland-satellite`, so X11 apps do not start there yet. pacman does not install them. It
+lists them with their Arch names after the installation. PipeWire itself comes with the
+package, and every Arch system has `openssl`.
 
 ## Go back
 
-If you turned on the DNS server of Workspace, turn it off in Settings. Then log out and
-choose your old desktop. To remove Workspace, remove its package:
+First turn off two things in Settings, if you turned them on: the DNS server of Workspace,
+and the styles under "Other apps" on the Appearance page. Your apps would keep these styles
+otherwise. Then log out and choose your old desktop. To remove Workspace, remove its
+package:
 
 | system | command |
 | --- | --- |
