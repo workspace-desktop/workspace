@@ -1,0 +1,8 @@
+[Unit]
+Description=Remove expired items from the Workspace Trash
+PartOf=workspace-session.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2min
+ExecStart=gjs -m %h/.local/lib/workspace/workspace-settings/clean-trash.js

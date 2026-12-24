@@ -10,7 +10,7 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Wayland desktop with a Rust compositor and a GTK shell
 License:        GPL-3.0-only
-URL:            https://github.com/SilasVogt/Workspace
+URL:            https://github.com/workspace-desktop/workspace
 Source0:        workspace-v%{version}.tar.zst
 ExclusiveArch:  x86_64 aarch64
 
@@ -62,8 +62,8 @@ Smithay. Separate GTK programs draw the bar, dock, launcher, settings and wallpa
 %build
 %if %{without prebuilt}
 export CARGO_TARGET_DIR=$PWD/target
-for crate in the-core the-voice the-scratch the-storage the-usage the-resolver; do
-    cargo build --release --locked --offline --manifest-path m0/$crate/Cargo.toml
+for crate in workspace-core workspace-voice workspace-scratch workspace-storage workspace-usage workspace-resolver; do
+    cargo build --release --locked --offline --manifest-path desktop/$crate/Cargo.toml
 done
 %endif
 
@@ -92,13 +92,13 @@ packaging/stage.sh %{buildroot} --pam fedora
 %{_prefix}/lib/workspace
 %{_prefix}/lib/systemd/system/workspace-resolver.service
 %{_prefix}/lib/systemd/user/workspace-*
-%{_datadir}/applications/org.theshell.*.desktop
+%{_datadir}/applications/org.workspacedesktop.*.desktop
 %{_datadir}/wayland-sessions/workspace.desktop
-%{_datadir}/xdg-desktop-portal/portals/theshell.portal
+%{_datadir}/xdg-desktop-portal/portals/workspace.portal
 %{_datadir}/xdg-desktop-portal/workspace-portals.conf
-%{_datadir}/polkit-1/actions/org.theshell.*.policy
+%{_datadir}/polkit-1/actions/org.workspacedesktop.*.policy
 %{_datadir}/doc/workspace
 %{_datadir}/licenses/workspace-desktop
-%config(noreplace) %{_sysconfdir}/pam.d/the-lock
+%config(noreplace) %{_sysconfdir}/pam.d/workspace-lock
 %dir %{_sysconfdir}/xdg/xdg-desktop-portal-wlr
 %config(noreplace) %{_sysconfdir}/xdg/xdg-desktop-portal-wlr/Workspace

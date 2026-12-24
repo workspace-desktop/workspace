@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "name": "United",
+  "description": "Slim top panel with the active window title and indicators, paired with a dark purple left launcher for apps.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "united-panel",
+        "name": "Panel",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 26,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "window-title@workspace",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "clock@workspace",
+            "slot": "end",
+            "order": 2
+          },
+          {
+            "uuid": "notifications@workspace",
+            "slot": "end",
+            "order": 0
+          }
+        ]
+      },
+      {
+        "id": "united-launcher",
+        "name": "Launcher",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "left",
+        "size": 64,
+        "exclusive": "auto",
+        "stack": 1,
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "dash@workspace",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "pinned-dock@workspace",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ]
+            }
+          },
+          {
+            "uuid": "taskbar@workspace",
+            "slot": "start",
+            "order": 2
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ":root { --workspace-surface-tint: #2c001e; }\n.bar-surface { color: #f2ecf1; }\n.taskbar-active, .taskbar-active-v { border-color: #e95420; }\n.dash-lens-bar { background: rgba(0,0,0,0.16); border-top: none; }\n.dash-search { background: rgba(0,0,0,0.18); border-radius: 4px; }\n"
+}

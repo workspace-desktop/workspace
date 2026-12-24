@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "name": "Workspace Classic",
+  "description": "A floating top bar and a left dock. Workspaces switch sideways. The button at the bottom of the dock opens the app grid.",
+  "config": {
+    "version": 1,
+    "layout": {
+      "workspaceStrip": "top"
+    },
+    "bars": [
+      {
+        "id": "workspace-top",
+        "name": "Top Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "floating",
+        "edge": "top",
+        "size": 36,
+        "radius": 12,
+        "margin": {
+          "top": 6,
+          "left": 6,
+          "right": 6
+        },
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "workspace-switcher@workspace",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "agent-workspaces@workspace",
+            "slot": "start",
+            "order": 1
+          },
+          {
+            "uuid": "clock@workspace",
+            "slot": "center",
+            "order": 0
+          },
+          {
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "github-runners@workspace",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "notifications@workspace",
+            "slot": "end",
+            "order": 2
+          },
+          {
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 3
+          }
+        ]
+      },
+      {
+        "id": "workspace-dock",
+        "name": "Dock",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "left",
+        "size": 60,
+        "radius": 12,
+        "margin": {
+          "top": 4,
+          "bottom": 4,
+          "left": 6
+        },
+        "exclusive": "auto",
+        "stack": 1,
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "pinned-dock@workspace",
+            "slot": "start",
+            "order": 0,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ],
+              "indicators": {
+                "position": "left",
+                "focused": "dots",
+                "running": "dots"
+              }
+            }
+          },
+          {
+            "uuid": "taskbar@workspace",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "indicators": {
+                "position": "left",
+                "focused": "dots",
+                "running": "dots"
+              }
+            }
+          },
+          {
+            "uuid": "app-grid@workspace",
+            "slot": "end",
+            "order": 0
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ":root { --workspace-surface-tint: #17171c; }\n.bar-surface { color: #eceaf0; }\n"
+}

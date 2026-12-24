@@ -55,8 +55,8 @@ branches fail rather than publishing an incorrectly labelled nightly.
 
 Archives contain source and release binaries for the runner's architecture.
 Release notes state the build distribution and glibc version. Extract the archive
-and run `bash m0/session/install-systemd-session.sh --no-build` after installing
-runtime dependencies from [the session guide](../m0/RUNNING-AS-A-SESSION.md).
+and run `bash desktop/session/install-systemd-session.sh --no-build` after installing
+runtime dependencies from [the session guide](../desktop/RUNNING-AS-A-SESSION.md).
 Older distributions may need to build from source.
 
 A failed test or build prevents publication. A failed run can be rerun from

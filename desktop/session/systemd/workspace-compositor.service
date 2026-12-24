@@ -1,0 +1,61 @@
+[Unit]
+Description=Workspace compositor (workspace-core)
+Documentation=file:%h/.local/share/workspace/RUNNING-AS-A-SESSION.md
+# The socket must exist first; systemd passes its fd via socket activation.
+Requires=workspace-wayland.socket
+After=workspace-wayland.socket
+# Bind X11 display :12 before the compositor starts. The session wrapper already
+# does this, but a wrapper from an older install (its root-owned copy updates
+# separately) publishes DISPLAY=:12 first and leaves the reservation to the units.
+# With this ordering :12 is bound, or DISPLAY is unpublished again by the socket,
+# before the compositor, the components and the apps they launch take their environment.
+Wants=workspace-x11.socket
+After=workspace-x11.socket
+PartOf=workspace-session.target
+# Bring the shell components up alongside the compositor; PartOf (in each
+# component) restarts them WITH it when the session script relaunches it. The
+# recovery timer re-tries any component that hit its start limit (see
+# lib/recover-components.sh).
+Wants=workspace-bar.service workspace-wallpaper.service workspace-notifications.service workspace-widgets.path workspace-xwayland.service workspace-recover.timer
+# The desktop portal can outlive the Wayland connection. It then reports zero
+# capture sources until the wlr backend owns its bus name again. OBS checks
+# that property before it makes a request that could activate the backend.
+# The backend is optional and starts after graphical-session.target.
+Wants=xdg-desktop-portal-wlr.service
+
+[Service]
+# session.slice, NOT the user manager's default app.slice: logout stops app.slice
+# while this unit must keep running — to composite the exit fade and reap the very
+# apps being stopped (review: the compositor stopping its own slice killed itself
+# mid-logout and the wrapper read it as a crash).
+Slice=session.slice
+Type=exec
+# The units append here so the crash notice's "Open logs" has a real file.
+StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+# Pass workspace-wayland.socket's fd to workspace-core (LISTEN_FDS); names differ so
+# this must be explicit. workspace-core adopts it; WAYLAND_DISPLAY names it for clients.
+Sockets=workspace-wayland.socket
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=WORKSPACE_BACKEND=tty
+# Tell the compositor to launch apps into app.slice so they survive a restart.
+Environment=WORKSPACE_APP_SLICE=1
+ExecStart=%h/.local/lib/workspace/workspace-core --tty
+# "Exit Workspace" exits 42 (the quit contract) — a clean stop. Any other exit
+# is a crash; the SESSION SCRIPT (not systemd Restart=) relaunches it, so it can
+# distinguish a crash (relaunch, keep the session + app.slice) from a clean exit
+# (end the session) — systemd's Restart= can't make that distinction here.
+SuccessExitStatus=42
+OOMScoreAdjust=-600
+# The icon helpers (workspace-core --workspace-icon-decode) run in this unit's cgroup.
+# With the default OOMPolicy=stop, a kernel OOM kill of one helper would stop
+# the compositor and end the session. A kill of workspace-core itself still ends the
+# unit, as its main process exits.
+OOMPolicy=continue
+
+[Install]
+WantedBy=workspace-session.target

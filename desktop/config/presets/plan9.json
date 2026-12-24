@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "name": "Plan 9",
+  "description": "Floating windows with the rio menu on Super + right-click for New, Resize, Move, Delete, and Hide. Includes a bottom bar with tray and clock.",
+  "config": {
+    "version": 1,
+    "layout": {
+      "newWorkspaces": "rio"
+    },
+    "bars": [
+      {
+        "id": "plan9-bar",
+        "name": "Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "bottom",
+        "size": 36,
+        "radius": 0,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "type": "extension",
+            "uuid": "app-menu@workspace",
+            "slot": "start",
+            "order": 10,
+            "enabled": true,
+            "instanceId": "plan9-bar::app-menu@workspace",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "workspace-switcher@workspace",
+            "slot": "start",
+            "order": 20,
+            "enabled": true,
+            "instanceId": "plan9-bar::workspace-switcher@workspace",
+            "settings": {
+              "style": "pager"
+            }
+          },
+          {
+            "type": "extension",
+            "uuid": "taskbar@workspace",
+            "slot": "start",
+            "order": 30,
+            "enabled": true,
+            "instanceId": "plan9-bar::taskbar@workspace",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 30,
+            "enabled": true,
+            "instanceId": "plan9-bar::tray@workspace",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 35,
+            "enabled": true,
+            "instanceId": "plan9-bar::system-control@workspace",
+            "settings": {}
+          },
+          {
+            "type": "extension",
+            "uuid": "clock@workspace",
+            "slot": "end",
+            "order": 40,
+            "enabled": true,
+            "instanceId": "plan9-bar::clock@workspace",
+            "settings": {}
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    },
+    "shell": {
+      "transparency": 0
+    }
+  },
+  "theme_css": "/* Plan 9: rio and acme's palette. Pale yellow surfaces, the greygreen that marks\n   rio's current window, grey ground. Copy to ~/.config/workspace/theme.css (or\n   merge), or accept it when Rio mode offers it. */\n\n/* Tints keep the transparency from Settings (see THEMING.md). rio draws flat,\n   opaque surfaces: the Plan 9 look offered with Rio mode and the Plan 9\n   preset set the transparency to 0 for that, which also spares the\n   compositor a blur nobody would see. */\n:root { --workspace-surface-tint: #ffffea; }\n:root { --workspace-panel-tint: #eaffff; }\n/* Dark text on the pale panels: popovers and notification toasts. */\n:root { --workspace-panel-fg: #000000; }\n:root { --workspace-backdrop-tint: #ffffea; }\n\n.bar-surface {\n  background: var(--workspace-surface-bg);\n  color: #000000;\n}\n.taskbar-item { border-radius: 0; }\n.taskbar-item:hover { background-color: rgba(85, 170, 170, 0.25); }\n.taskbar-active { border-bottom: 3px solid #55aaaa; }\n.taskbar-active-v { border-left: 3px solid #55aaaa; }\n.bar-insert-point { color: #000000; background-color: rgba(85, 170, 170, 0.2); }\n.bar-insert-point:hover { background-color: #55aaaa; color: #000000; }\n\n.workspace-menu {\n  background: var(--workspace-panel-bg);\n  color: #000000;\n  border: 2px solid #55aaaa;\n  border-radius: 0;\n}\n.workspace-menu button { background: transparent; border: none; box-shadow: none; color: #000000; border-radius: 0; }\n.workspace-menu button:hover { background: #55aaaa; color: #000000; }\n.workspace-menu button.suggested-action,\n.workspace-menu button.qs-pill:checked, .workspace-menu button.qs-chev.on { background: #55aaaa; color: #000000; }\n.workspace-menu button.qs-pill:checked:hover, .workspace-menu button.qs-chev.on:hover { background-image: linear-gradient(alpha(#ffffff, 0.14), alpha(#ffffff, 0.14)); }\n.workspace-menu button.destructive-action { background: #ffaaaa; color: #000000; }\n\n.workspace-launcher { background: var(--workspace-surface-bg); color: #000000; }\n.workspace-grid { background: var(--workspace-backdrop-bg); color: #000000; }\n.sort-bar button.suggested-action { background: #55aaaa; color: #000000; }\n.grid-label { color: #000000; }\n\n.workspace-setup, .workspace-placeholder, .settings-dialog, .workspace-monitor,\n.workspace-settings, .workspace-trial, .prompt-card { background: #ffffea; color: #000000; }\n.workspace-setup .titlebar, .workspace-placeholder .titlebar, .settings-dialog .titlebar,\n.workspace-monitor .titlebar, .workspace-settings .titlebar, .workspace-trial .titlebar {\n  background: #eaffff;\n  color: #000000;\n  border-bottom: 2px solid #55aaaa;\n}\n.settings-sidebar { background: #eaffff; }\n.settings-nav-group, .settings-sidebar row label, .settings-nav-row image, .titlebar button image,\n.apps-category-icon, .prompt-title, .prompt-body, .workspace-setup list, .workspace-placeholder list { color: #000000; }\n.settings-nav-group, .settings-row-subtitle, .dim-label, .search-header, .search-subtitle { opacity: 0.8; }\n.settings-badge, .settings-problem, .ts-notice-warning { color: #674400; }\n.settings-badge-on { color: #074f28; }\n.monitor-badge-rust { color: #752500; }\n.monitor-badge-js { color: #063d70; }\n.monitor-badge-x11 { color: #224e07; }\n.monitor-badge-stale { color: #644200; }\n\n.wp-dark, .wp-light { background: #777777; }\n"
+}

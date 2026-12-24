@@ -1,0 +1,99 @@
+{
+  "own": ["desktop/workspace-theme/sounds/alert.ogg", "desktop/workspace-theme/sounds/device-", "desktop/workspace-tour/sounds/"],
+  "groups": [
+    {
+      "title": "Code",
+      "items": [
+        {
+          "name": "Smithay",
+          "by": "Victor Berger, Victoria Brekenfeld and contributors",
+          "use": "The library the compositor is built on, and its fallback cursor picture",
+          "license": "MIT",
+          "copyright": "Copyright (c) 2017 Victor Berger and Victoria Brekenfeld",
+          "url": "https://github.com/Smithay/smithay",
+          "note": "Workspace changed these files, which began as the `smallvil` and `anvil` examples in the Smithay repository: `desktop/workspace-core/src/grabs/move_grab.rs`, `desktop/workspace-core/src/grabs/resize_grab.rs`, `desktop/workspace-core/src/input.rs`, `desktop/workspace-core/src/state.rs`, `desktop/workspace-core/src/handlers.rs` and `desktop/workspace-core/src/winit.rs`. The picture is `desktop/workspace-core/resources/cursor.rgba`, 64 by 64 pixels, from `anvil`."
+        },
+        {
+          "name": "Rust standard library",
+          "by": "The Rust Project Developers",
+          "use": "Part of every Rust program",
+          "license": "MIT",
+          "copyright": "Copyright (c) The Rust Project Contributors",
+          "url": "https://github.com/rust-lang/rust"
+        }
+      ]
+    },
+    {
+      "title": "Fonts",
+      "items": [
+        {
+          "name": "Libre Caslon Condensed",
+          "by": "The Libre Caslon Condensed Project Authors",
+          "use": "The titles in the welcome tour",
+          "license": "OFL-1.1",
+          "url": "https://github.com/ertekinno/libre-caslon-condensed",
+          "text": "desktop/workspace-tour/fonts/OFL.txt",
+          "files": [
+            "desktop/workspace-tour/fonts/LibreCaslonCondensed.ttf",
+            "desktop/workspace-tour/fonts/LibreCaslonCondensed-Italic.ttf"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Sounds",
+      "items": [
+        {
+          "name": "UI Completed Status Alert Notification SFX002",
+          "by": "Headphaze",
+          "use": "The startup sound, made shorter and quieter",
+          "license": "CC-BY-4.0",
+          "url": "https://freesound.org/people/Headphaze/sounds/277032/",
+          "files": ["desktop/workspace-theme/sounds/startup.ogg"]
+        },
+        {
+          "name": "Warning sound notification",
+          "by": "Froey_",
+          "use": "The low memory warning",
+          "license": "CC0-1.0",
+          "url": "https://freesound.org/people/Froey_/sounds/818442/",
+          "files": ["desktop/workspace-theme/sounds/warning.ogg"]
+        }
+      ]
+    },
+    {
+      "title": "Speech recognition",
+      "description": "Voice downloads these when you turn it on.",
+      "items": [
+        {
+          "name": "Moonshine",
+          "by": "Moonshine AI",
+          "use": "The Small and Less memory models",
+          "license": "MIT",
+          "url": "https://github.com/moonshine-ai/moonshine"
+        },
+        {
+          "name": "Parakeet TDT 0.6B v3",
+          "by": "NVIDIA, converted to ONNX by Igor Stupakov",
+          "use": "The More accurate model",
+          "license": "CC-BY-4.0",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx"
+        },
+        {
+          "name": "Silero VAD",
+          "by": "Silero Team",
+          "use": "Notices when somebody speaks",
+          "license": "MIT",
+          "url": "https://github.com/snakers4/silero-vad"
+        },
+        {
+          "name": "ONNX Runtime",
+          "by": "Microsoft",
+          "use": "Runs the speech models",
+          "license": "MIT",
+          "url": "https://github.com/microsoft/onnxruntime"
+        }
+      ]
+    }
+  ]
+}

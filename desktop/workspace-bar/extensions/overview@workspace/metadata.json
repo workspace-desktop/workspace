@@ -1,0 +1,10 @@
+{
+  "uuid": "overview@workspace",
+  "name": "Overview",
+  "description": "Button that opens and closes the window overview.",
+  "version": "1",
+  "position": "start",
+  "order": 0,
+  "auto-mount": false,
+  "api-version": 1
+}

@@ -167,13 +167,13 @@ jobs:
           echo "AS_RUNNER=setpriv --reuid=${owner%:*} --regid=${owner#*:} --clear-groups -- env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE -u GITHUB_STEP_SUMMARY HOME=/tmp RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/cargo-home" >> "$GITHUB_ENV"
       - name: Build release binaries
         run: |
-          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-core/Cargo.toml
-          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-storage/Cargo.toml
-          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-usage/Cargo.toml
-          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-resolver/Cargo.toml
-          $AS_RUNNER cargo build --release --locked --manifest-path m0/the-scratch/Cargo.toml
-          if [ -f m0/the-voice/Cargo.toml ]; then
-            $AS_RUNNER cargo build --release --locked --manifest-path m0/the-voice/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-core/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-storage/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-usage/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-resolver/Cargo.toml
+          $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-scratch/Cargo.toml
+          if [ -f desktop/workspace-voice/Cargo.toml ]; then
+            $AS_RUNNER cargo build --release --locked --manifest-path desktop/workspace-voice/Cargo.toml
           fi
       - name: Assemble the tarball
         env:
@@ -204,9 +204,9 @@ jobs:
           {
             echo "Workspace $CHANNEL build at $SHA."
             echo
-            echo 'Install from the unpacked tree with `bash m0/session/install-systemd-session.sh --no-build`.'
+            echo 'Install from the unpacked tree with `bash desktop/session/install-systemd-session.sh --no-build`.'
             echo "Built on $(. /etc/os-release && echo "$PRETTY_NAME"), $(ldd --version | head -1), $(uname -m). The binaries need that glibc or newer."
-            echo 'See `m0/RUNNING-AS-A-SESSION.md` for runtime dependencies. CI does not replace desktop testing.'
+            echo 'See `desktop/RUNNING-AS-A-SESSION.md` for runtime dependencies. CI does not replace desktop testing.'
           } > dist/notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

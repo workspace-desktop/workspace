@@ -1,4 +1,4 @@
-# Rust build output. m0/the-core/.gitignore already covers its own target/, this is
+# Rust build output. desktop/workspace-core/.gitignore already covers its own target/, this is
 # for any crate added later.
 target/
 
@@ -18,15 +18,15 @@ session.log*
 stall-probe.jsonl
 
 # Generated wallpapers and other large local artefacts. Anything meant to ship is
-# committed deliberately under m0/config.
+# committed deliberately under desktop/config.
 /scratch/
 
 # Wallpapers are not shipped in the repository (the ones used for testing were AI
 # generated throwaways). Anything you drop here is picked up by the setup wizard
 # but stays local.
-/m0/config/wallpapers/
+/desktop/config/wallpapers/
 
-# A release archive carries its own m0/BUILD-INFO (package-nightly.sh writes it). In a
+# A release archive carries its own desktop/BUILD-INFO (package-nightly.sh writes it). In a
 # checkout it would make every install from source claim that release's version.
-/m0/BUILD-INFO
+/desktop/BUILD-INFO
 __pycache__/

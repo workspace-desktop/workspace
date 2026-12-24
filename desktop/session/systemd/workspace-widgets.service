@@ -1,0 +1,41 @@
+[Unit]
+Description=Workspace desktop widgets
+# workspace-widgets.path starts this when the first widget is on the desktop. The
+# program ends by itself when the last one goes.
+# Follows the compositor: needs its wayland socket, dies/restarts with it.
+Requires=workspace-compositor.service
+After=workspace-compositor.service
+PartOf=workspace-compositor.service
+PartOf=workspace-session.target
+
+# Restart rate-limit lives in [Unit] (ignored in [Service]).
+StartLimitIntervalSec=30
+StartLimitBurst=6
+
+[Service]
+Type=exec
+StateDirectory=workspace
+# 0700, the same in every unit: systemd resets the directory to this mode on each
+# start, and the log in it is private.
+StateDirectoryMode=0700
+StandardOutput=append:%S/workspace/session.log
+StandardError=append:%S/workspace/session.log
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=GDK_BACKEND=wayland
+# Apps a widget opens launch into app.slice, so they outlive this process.
+Environment=WORKSPACE_APP_SLICE=1
+# Widget code and pictures run in short closed-off processes below this one, each
+# with its own limits. These are for everything together. The worst case is about
+# 612 MB: two runs of 140 MB with their web.js, one picture of 172 MB and the host
+# at 160 MB (workspace-widgets/lib/budget.js), so MemoryHigh does not slow the host down.
+MemoryHigh=704M
+MemoryMax=768M
+TasksMax=256
+# If memory runs out anyway, the kernel ends a closed-off process first (they start
+# with oom_score_adj 1000), and only that run fails. The default, stop, would end
+# every widget for the one process the kernel ended.
+OOMPolicy=continue
+# The wrapper preloads gtk4-layer-shell before libwayland.
+ExecStart=%h/.local/lib/workspace/run-gjs.sh %h/.local/lib/workspace/workspace-widgets/widgets.js
+Restart=on-failure
+RestartSec=500ms

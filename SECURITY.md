@@ -15,7 +15,7 @@ are not guaranteed. Credit and disclosure timing will be discussed with the repo
 Workspace runs as the logged-in user. The compositor checks identity for privileged
 D-Bus calls, passes private control channels to capture and prompt components,
 and restricts screen capture clients. Relevant implementations are
-`m0/the-core/src/authz.rs`, `control.rs`, `screencopy.rs`, and `imagecopy.rs`.
+`desktop/workspace-core/src/authz.rs`, `control.rs`, `screencopy.rs`, and `imagecopy.rs`.
 
 Report issues such as:
 
@@ -44,7 +44,7 @@ not available.
 
 The compositor covers every output, including newly connected displays. It
 offers `ext-session-lock-v1` only on the private Wayland connection it passes
-to `the-lock`. Ordinary Wayland clients cannot take the lock, receive password
+to `workspace-lock`. Ordinary Wayland clients cannot take the lock, receive password
 keystrokes, draw over the lock or capture the screen while locked. The bar and
 its extensions can request a lock. The locker checks the session user's
 password and account with Linux-PAM.

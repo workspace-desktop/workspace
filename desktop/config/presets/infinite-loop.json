@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "name": "Infinite Loop",
+  "description": "Thin translucent top menu bar with the app grid button and active app menu on the left, and tray, quick settings, clock, and notifications on the right. A floating bottom dock holds pinned and open apps, with icons that grow on hover.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "infinite-loop-menubar",
+        "name": "Menu Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 26,
+        "radius": 0,
+        "transparency": 0.35,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "app-grid@workspace",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "window-title@workspace",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "display": "app",
+              "menu": true
+            }
+          },
+          {
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "clock@workspace",
+            "slot": "end",
+            "order": 2
+          },
+          {
+            "uuid": "notifications@workspace",
+            "slot": "end",
+            "order": 3
+          }
+        ]
+      },
+      {
+        "id": "infinite-loop-dock",
+        "name": "Dock",
+        "enabled": true,
+        "output": "primary",
+        "mode": "dock",
+        "edge": "bottom",
+        "size": 70,
+        "length": "fit",
+        "layer": "top",
+        "radius": 20,
+        "margin": 8,
+        "transparency": 0.35,
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "pinned-dock@workspace",
+            "slot": "start",
+            "order": 0,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ],
+              "magnify": true,
+              "indicators": {
+                "position": "bottom",
+                "focused": "dots",
+                "running": "dots"
+              }
+            }
+          },
+          {
+            "uuid": "taskbar@workspace",
+            "slot": "start",
+            "order": 1,
+            "settings": {
+              "magnify": true,
+              "indicators": {
+                "position": "bottom",
+                "focused": "dots",
+                "running": "dots"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": "/* Infinite Loop: rounded, translucent surfaces with light text. */\n:root { --workspace-surface-tint: #2a2a2e; }\n:root { --workspace-panel-tint: #2a2a2e; }\n.bar-surface { color: #f5f5f7; }\n.taskbar-item { border-radius: 12px; }\n.dock-magnify .taskbar-item:hover { background: transparent; }\n.workspace-menu { border-radius: 12px; }\n"
+}

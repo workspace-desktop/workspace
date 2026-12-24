@@ -1,4 +1,4 @@
-# cargo-deny configuration, shared by every crate in m0:
+# cargo-deny configuration, shared by every crate in desktop:
 #   cargo deny --config ../../deny.toml check     (from either crate directory)
 # CI runs the same check on every pull request.
 
@@ -15,15 +15,15 @@ yanked = "deny"
 # entry names who pulls it in; drop the entry when that dependency moves on.
 ignore = [
     { id = "RUSTSEC-2026-0196", reason = "cgmath: smithay 0.7 depends on it; no maintained drop-in" },
-    { id = "RUSTSEC-2026-0197", reason = "cgmath: swap_columns with the same column twice; neither smithay nor the-core calls it" },
+    { id = "RUSTSEC-2026-0197", reason = "cgmath: swap_columns with the same column twice; neither smithay nor workspace-core calls it" },
     { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro used by the pixman crate smithay's software renderer wraps" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser: via fontdb (cosmic-text, usvg); the fork usvg will move to is not released" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz: via usvg 0.47 (resvg), used for icon rendering only" },
-    # zvariant and zbus_names live on inside zbus 6. Drop these three when the-core
+    # zvariant and zbus_names live on inside zbus 6. Drop these three when workspace-core
     # moves from zbus 5 to 6.
-    { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; the-core still uses zbus 5" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; the-core still uses zbus 5" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; the-core still uses zbus 5" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; workspace-core still uses zbus 5" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; workspace-core still uses zbus 5" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; workspace-core still uses zbus 5" },
 ]
 
 [licenses]
@@ -51,7 +51,7 @@ confidence-threshold = 0.8
 # do not fail on them.
 multiple-versions = "warn"
 wildcards = "deny"
-# The crates in m0 name each other by path. None of them is published.
+# The crates in desktop name each other by path. None of them is published.
 allow-wildcard-paths = true
 deny = []
 

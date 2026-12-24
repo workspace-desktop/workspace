@@ -1,0 +1,10 @@
+{
+  "uuid": "taskbar@workspace",
+  "name": "Taskbar",
+  "description": "Open windows as icons. Click to focus a window, or right-click to pin or close it. Can grow icons on hover.",
+  "version": "1",
+  "position": "start",
+  "order": 20,
+  "api-version": 1,
+  "auto-mount": false
+}

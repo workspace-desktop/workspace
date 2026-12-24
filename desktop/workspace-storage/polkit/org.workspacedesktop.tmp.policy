@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Workspace</vendor>
+  <vendor_url>https://github.com/workspace-desktop/workspace</vendor_url>
+
+  <action id="org.workspacedesktop.tmp.manage">
+    <description>Choose where temporary files go</description>
+    <message>Authentication is required to change where this computer keeps temporary files</message>
+    <!--
+      Every program and service on the computer uses /tmp, so moving it takes a
+      password, also from an active local session. `_keep` avoids a second
+      question when somebody changes the place and then the cleaning.
+    -->
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/workspace/workspace-tmp</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

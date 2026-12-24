@@ -19,12 +19,12 @@ cd "$WORK/$NAME"
     echo "version=$1"
     echo "commit=$(git -C "$ROOT" rev-parse HEAD)"
     echo "built=$(date -u -d "@$TIME" +%FT%TZ)"
-} > m0/BUILD-INFO
+} > desktop/BUILD-INFO
 mkdir -p .cargo
-cargo vendor --locked --versioned-dirs --manifest-path m0/the-core/Cargo.toml \
-    --sync m0/the-voice/Cargo.toml --sync m0/the-scratch/Cargo.toml \
-    --sync m0/the-storage/Cargo.toml --sync m0/the-usage/Cargo.toml \
-    --sync m0/the-resolver/Cargo.toml vendor > .cargo/config.toml 2> vendor.log || { cat vendor.log >&2; exit 1; }
+cargo vendor --locked --versioned-dirs --manifest-path desktop/workspace-core/Cargo.toml \
+    --sync desktop/workspace-voice/Cargo.toml --sync desktop/workspace-scratch/Cargo.toml \
+    --sync desktop/workspace-storage/Cargo.toml --sync desktop/workspace-usage/Cargo.toml \
+    --sync desktop/workspace-resolver/Cargo.toml vendor > .cargo/config.toml 2> vendor.log || { cat vendor.log >&2; exit 1; }
 mv vendor.log "$WORK/"
 # The same commit gives the same archive.
 tar -C "$WORK" --sort=name --mtime="@$TIME" --owner=0 --group=0 --numeric-owner -cf - "$NAME" \

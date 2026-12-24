@@ -1,0 +1,21 @@
+# xdg-desktop-portal-wlr configuration for a Workspace session.
+#
+# Installed by session/install-systemd-session.sh to
+#   ~/.config/xdg-desktop-portal-wlr/Workspace
+# The filename is an XDG_CURRENT_DESKTOP entry, so xdpw reads this ONLY in a Workspace
+# session — a sway or Hyprland login on the same machine keeps its own config. @PREFIX@
+# is expanded at install time because this path must be absolute and xdpw does no
+# variable expansion.
+#
+# Why this file exists: xdpw's default chooser is slurp, which replaces the pointer with
+# a crosshair and offers no hint that anything is being asked. The first user reaction was
+# "the selector is really unintuitive, it just gives you a cursor and no indication of
+# what to do." workspace-shot/output-chooser.js is a real window that draws the screens in their
+# actual arrangement and lets you click one.
+#
+# `simple` means: run chooser_cmd, read "Monitor: <name>" from its stdout, and treat empty
+# stdout as declined (see OUTPUT CHOOSER in `man 5 xdg-desktop-portal-wlr`).
+
+[screencast]
+chooser_type=simple
+chooser_cmd=@PREFIX@/workspace-shot/run-output-chooser.sh

@@ -1,0 +1,56 @@
+[package]
+name = "workspace-resolver"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/workspace-desktop/workspace"
+# Its locked dependencies build on 1.88. workspace-core needs 1.89, so 1.89 is the
+# toolchain that builds the whole shell.
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "workspace_resolver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "workspace-resolver"
+path = "src/main.rs"
+
+# The privileged helper behind the DNS settings page (pkexec + polkit).
+[[bin]]
+name = "workspace-resolver-ctl"
+path = "src/bin/ctl.rs"
+
+[dependencies]
+# The DNS stack. We implement the POLICY (which upstream, in what order, how
+# many at once) and let hickory own the protocol: wire format, EDNS, TCP
+# fallback, TLS, HTTP/2 — the parts where a hand-rolled implementation would be
+# a liability rather than a feature.
+#
+# `*-ring` rather than `*-aws-lc-rs`: ring builds without cmake/nasm, which
+# keeps the from-source path on the distro matrix (Leap, Tumbleweed) simple.
+hickory-resolver = { version = "0.26.4", default-features = false, features = [
+    "tokio",
+    "tls-ring",       # DNS-over-TLS
+    "https-ring",     # DNS-over-HTTPS
+    "webpki-roots",   # a trust anchor set that does not depend on the host store
+] }
+hickory-server = { version = "0.26.4", default-features = false, features = ["resolver"] }
+hickory-proto = { version = "0.26.4", default-features = false }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1.92"
+# StreamExt, to read TCP queries off hickory's framed stream in our own accept
+# loop. Already in the tree through hickory. StreamExt::next needs `alloc`.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# geteuid for the control helper's "root runs the installed copy only" check.
+libc = "0.2"
+
+[profile.release]
+# Same posture as workspace-core: a resolver is on the hot path of every connection.
+opt-level = 2

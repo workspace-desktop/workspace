@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "name": "Garden",
+  "description": "Top bar with overview and workspaces on the left, clock in the center, and tray and quick settings on the right. No dock on the desktop. The dash shows in the overview.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "garden-top",
+        "name": "Top Bar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "top",
+        "size": 32,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "workspace-switcher@workspace",
+            "slot": "start",
+            "order": 0
+          },
+          {
+            "uuid": "clock@workspace",
+            "slot": "center",
+            "order": 0
+          },
+          {
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "notifications@workspace",
+            "slot": "end",
+            "order": 0
+          }
+        ]
+      },
+      {
+        "id": "garden-dash",
+        "name": "Dash",
+        "enabled": true,
+        "output": "primary",
+        "mode": "dock",
+        "edge": "bottom",
+        "size": 64,
+        "length": "fit",
+        "layer": "top",
+        "reveal": "overview",
+        "radius": 18,
+        "margin": 8,
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "pinned-dock@workspace",
+            "slot": "start",
+            "order": 0,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ]
+            }
+          },
+          {
+            "uuid": "taskbar@workspace",
+            "slot": "start",
+            "order": 1
+          },
+          {
+            "uuid": "app-grid@workspace",
+            "slot": "start",
+            "order": 99
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": ":root { --workspace-surface-tint: #17171c; }\n.bar-surface { color: #eceaf0; }\n"
+}

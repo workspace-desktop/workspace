@@ -1,0 +1,32 @@
+/* Nord — arctic blues, cool greys. Copy to ~/.config/workspace/theme.css (or merge). */
+
+/* Tints keep the transparency from Settings (see THEMING.md). */
+:root { --workspace-surface-tint: #2e3440; }
+:root { --workspace-panel-tint: #2e3440; }
+
+.bar-surface {
+  background: linear-gradient(to bottom, var(--workspace-surface-bg), shade(var(--workspace-surface-bg), 0.85));
+  color: #d8dee9;
+}
+.taskbar-item { border-radius: 12px; }
+.taskbar-item:hover { background-color: rgba(136, 192, 208, 0.18); }
+.taskbar-active { border-bottom: 2px solid #88c0d0; }
+.taskbar-active-v { border-left: 2px solid #88c0d0; }
+.bar-insert-point { color: #88c0d0; background-color: rgba(136, 192, 208, 0.12); }
+.bar-insert-point:hover { background-color: #5e81ac; color: #eceff4; }
+
+.workspace-menu {
+  background: var(--workspace-panel-bg);
+  color: #d8dee9;
+  border: 1px solid rgba(216, 222, 233, 0.12);
+  border-radius: 14px;
+}
+.workspace-menu button { background: rgba(216, 222, 233, 0.06); border: none; box-shadow: none; color: #d8dee9; }
+.workspace-menu button:hover { background: rgba(136, 192, 208, 0.2); }
+.workspace-menu button.suggested-action,
+.workspace-menu button.qs-pill:checked, .workspace-menu button.qs-chev.on { background: #5e81ac; color: #eceff4; }
+.workspace-menu button.qs-pill:checked:hover, .workspace-menu button.qs-chev.on:hover { background-image: linear-gradient(alpha(#ffffff, 0.14), alpha(#ffffff, 0.14)); }
+.workspace-menu button.destructive-action { background: rgba(191, 97, 106, 0.85); color: #eceff4; }
+
+.sort-bar button.suggested-action { background: #5e81ac; }
+.grid-label { color: #e5e9f0; }

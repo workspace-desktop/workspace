@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Wayland desktop with a Rust compositor and a GTK shell'
 arch=(x86_64)
-url='https://github.com/SilasVogt/Workspace'
+url='https://github.com/workspace-desktop/workspace'
 license=(GPL-3.0-only)
 depends=(
     bash coreutils curl dbus gawk gcc-libs gdk-pixbuf2 gjs glib2 glibc graphene grep
@@ -34,7 +34,7 @@ optdepends=(
 )
 provides=(workspace-desktop)
 conflicts=(workspace-desktop)
-backup=(etc/pam.d/the-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
+backup=(etc/pam.d/workspace-lock etc/xdg/xdg-desktop-portal-wlr/Workspace)
 options=(!debug)
 install=workspace-desktop.install
 source=("$url/releases/download/v$pkgver/workspace-v$pkgver-$CARCH.tar.zst")

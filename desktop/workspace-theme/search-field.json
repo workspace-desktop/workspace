@@ -1,0 +1,36 @@
+{
+  "_comment": [
+    "The look of the overview's search field. Two programs draw it: the Core in the",
+    "window picker (workspace-core/src/searchfield.rs compiles this file in, so a change",
+    "needs a rebuild of workspace-core) and the app grid (grid.js reads it at start",
+    "through search-field.js). Change a value here and both follow, so the two",
+    "fields cannot drift apart again.",
+    "Sizes are logical pixels. Colours are [r, g, b] or [r, g, b, alpha] with 0-255",
+    "channels and a 0-1 alpha. The top-level colours are for the dark overview; the",
+    "light object holds the colours for the light one, and the sizes are the same in",
+    "both. The ring around a field that holds a query is the shell accent",
+    "(shell.accent in config.json).",
+    "The icon sits paddingX from the left edge, the text iconGap after the icon,",
+    "and the clear icon paddingX from the right edge."
+  ],
+  "height": 36,
+  "radius": 18,
+  "paddingX": 12,
+  "iconSize": 16,
+  "iconGap": 8,
+  "fontPx": 15,
+  "borderWidth": 1,
+  "ringWidth": 2,
+  "fill": [255, 255, 255, 0.10],
+  "border": [255, 255, 255, 0.08],
+  "text": [230, 232, 238],
+  "placeholder": [154, 160, 171],
+  "icon": [170, 176, 187],
+  "light": {
+    "fill": [255, 255, 255, 0.70],
+    "border": [0, 0, 0, 0.12],
+    "text": [28, 30, 34],
+    "placeholder": [84, 88, 96],
+    "icon": [72, 76, 84]
+  }
+}

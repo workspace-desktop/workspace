@@ -2,7 +2,7 @@
 
 Workspace is licensed under the GNU General Public License, version 3. See `LICENSE`. It contains work by other people under the licences below.
 
-<!-- Written by packaging/licenses.py. Edit m0/the-settings/credits.json instead. -->
+<!-- Written by packaging/licenses.py. Edit desktop/workspace-settings/credits.json instead. -->
 
 ## Code
 
@@ -10,7 +10,7 @@ Workspace is licensed under the GNU General Public License, version 3. See `LICE
 
 By Victor Berger, Victoria Brekenfeld and contributors. The library the compositor is built on, and its fallback cursor picture. <https://github.com/Smithay/smithay>
 
-Workspace changed these files, which began as the `smallvil` and `anvil` examples in the Smithay repository: `m0/the-core/src/grabs/move_grab.rs`, `m0/the-core/src/grabs/resize_grab.rs`, `m0/the-core/src/input.rs`, `m0/the-core/src/state.rs`, `m0/the-core/src/handlers.rs` and `m0/the-core/src/winit.rs`. The picture is `m0/the-core/resources/cursor.rgba`, 64 by 64 pixels, from `anvil`.
+Workspace changed these files, which began as the `smallvil` and `anvil` examples in the Smithay repository: `desktop/workspace-core/src/grabs/move_grab.rs`, `desktop/workspace-core/src/grabs/resize_grab.rs`, `desktop/workspace-core/src/input.rs`, `desktop/workspace-core/src/state.rs`, `desktop/workspace-core/src/handlers.rs` and `desktop/workspace-core/src/winit.rs`. The picture is `desktop/workspace-core/resources/cursor.rgba`, 64 by 64 pixels, from `anvil`.
 
 ```
 Copyright (c) 2017 Victor Berger and Victoria Brekenfeld

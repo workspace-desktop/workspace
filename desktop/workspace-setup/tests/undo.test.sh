@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# A wizard that ended in the middle of a preview: the next start puts the settings
+# back, and leaves alone what somebody else changed since.
+#
+#   dbus-run-session -- bash desktop/workspace-setup/tests/undo.test.sh
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+T="$(mktemp -d)"
+trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT
+export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" XDG_DATA_HOME="$T/data"
+export GSETTINGS_BACKEND=keyfile
+unset WORKSPACE_THEME WORKSPACE_CONFIG WORKSPACE_ROOT
+CFG="$XDG_CONFIG_HOME/workspace/config.json"
+THEME="$XDG_CONFIG_HOME/workspace/theme.css"
+UNDO="$XDG_STATE_HOME/workspace/setup-undo.json"
+STYLE=(org.gnome.desktop.interface color-scheme)
+mkdir -p "$HOME" "$(dirname "$CFG")" "$(dirname "$UNDO")"
+
+fail() { echo "undo: $1" >&2; cat "$T/log" >&2; exit 1; }
+start() { gjs -m "$HERE/setup.js" "$@" > "$T/log" 2>&1 || fail "setup.js ended with an error"; }
+b64() { printf '%s' "$1" | base64 -w0; }
+# note PID CONFIG-BEFORE CONFIG-OURS: the note as keepUndo() in setup.js writes it.
+note() {
+    cat > "$UNDO" <<JSON
+{"pid": $1,
+ "config": {"existed": true, "before": "$(b64 "$2")", "ours": [null, "$(b64 "$3")"]},
+ "theme": {"before": null, "ours": ["$(b64 '/* preview */')", null]},
+ "style": {"value": "default", "own": false, "ours": "prefer-dark"}}
+JSON
+}
+preview() { printf '%s' '{"mine": "preview"}' > "$CFG"; printf '%s' '/* preview */' > "$THEME"; gsettings set "${STYLE[@]}" prefer-dark; }
+
+: > "$XDG_STATE_HOME/workspace/first-run-done"
+
+# The desktop still shows the preview: everything goes back.
+preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
+start
+[ "$(cat "$CFG")" = '{"mine": "before"}' ] || fail "the config was not put back"
+[ ! -e "$THEME" ] || fail "the theme of the preview stayed"
+[ "$(gsettings get "${STYLE[@]}")" = "'default'" ] || fail "the style was not put back"
+[ ! -e "$UNDO" ] || fail "the note stayed"
+
+# The folder cannot be written: the note stays, also when the wizard would open, and
+# the next start puts everything back.
+for marker in yes no; do
+    [ "$marker" = yes ] || rm -f "$XDG_STATE_HOME/workspace/first-run-done"
+    preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
+    chmod 555 "$(dirname "$CFG")"
+    start --accent '#9141ac'
+    [ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "the test could write the config after all"
+    [ -e "$UNDO" ] || fail "the note is gone, and the preview is still there"
+    chmod 755 "$(dirname "$CFG")"
+    : > "$XDG_STATE_HOME/workspace/first-run-done"
+    start
+    [ "$(cat "$CFG")" = '{"mine": "before"}' ] || fail "the second try did not put the config back"
+    [ ! -e "$THEME" ] || fail "the theme stayed after the second try"
+    [ ! -e "$UNDO" ] || fail "the note stayed after the second try"
+done
+
+# Somebody changed the config after the preview: that is newer.
+preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
+printf '%s' '{"mine": "newer"}' > "$CFG"
+start
+[ "$(cat "$CFG")" = '{"mine": "newer"}' ] || fail "a newer config was replaced"
+[ ! -e "$UNDO" ] || fail "the note stayed beside a newer config"
+
+# It ended after the note and the theme, before the config was written.
+preview; note 1 '{"mine": "before"}' '{"mine": "preview"}'
+printf '%s' '{"mine": "before"}' > "$CFG"
+start
+[ "$(cat "$CFG")" = '{"mine": "before"}' ] || fail "the config changed"
+[ ! -e "$THEME" ] || fail "the theme stayed when only the config was still to come"
+
+# A wizard that is open now keeps its note.
+preview
+bash -c 'exec -a "gjs setup.js" sleep 60' & open=$!
+trap 'kill "$open" 2>/dev/null || true; chmod -R u+w "$T"; rm -rf "$T"' EXIT
+for _ in $(seq 1 50); do grep -q 'setup.js' "/proc/$open/cmdline" && break; sleep 0.1; done
+note "$open" '{"mine": "before"}' '{"mine": "preview"}'
+start
+[ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "the preview of an open wizard was undone"
+[ -e "$UNDO" ] || fail "the note of an open wizard is gone"
+kill "$open"; wait "$open" 2>/dev/null || true
+
+# The computer restarted, and the new wizard has the number of the old one.
+preview
+( note "$BASHPID" '{"mine": "before"}' '{"mine": "preview"}'; exec gjs -m "$HERE/setup.js" ) > "$T/log" 2>&1 || fail "setup.js ended with an error"
+[ "$(cat "$CFG")" = '{"mine": "before"}' ] || fail "the number of this process counted as an open wizard"
+printf '%s' '{"mine": "preview"}' > "$CFG"
+
+# A broken note is no note, and a run without a window needs none.
+echo '{' > "$UNDO"
+start
+[ "$(cat "$CFG")" = '{"mine": "preview"}' ] || fail "a broken note changed the config"
+[ ! -e "$UNDO" ] || fail "a broken note stayed"
+start --non-interactive --accent '#9141ac'
+grep -q '9141ac' "$CFG" || fail "the accent was not saved"
+[ ! -e "$UNDO" ] || fail "a run without previews left a note"
+
+# A config that does not parse is kept once, not once per write.
+printf '%s' '{ broken' > "$CFG"
+start --non-interactive --accent '#9141ac'
+[ "$(cat "$CFG.bad")" = '{ broken' ] || fail "the broken config was not kept"
+[ ! -e "$CFG.bad.1" ] || fail "the broken config was kept twice"
+
+echo "undo: all checks passed"

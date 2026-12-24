@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "name": "Eleven",
+  "description": "Translucent bottom taskbar with the start button, pinned apps, and open apps in the center. The start menu opens above the center with search, pinned apps, and recent files. Tray, quick settings, a two-line clock, and notifications are on the right.",
+  "config": {
+    "version": 1,
+    "bars": [
+      {
+        "id": "eleven-taskbar",
+        "name": "Taskbar",
+        "enabled": true,
+        "output": "primary",
+        "mode": "bar",
+        "edge": "bottom",
+        "size": 48,
+        "radius": 0,
+        "transparency": 0.3,
+        "exclusive": "auto",
+        "autoMount": false,
+        "items": [
+          {
+            "uuid": "app-menu@workspace",
+            "slot": "center",
+            "order": 0,
+            "settings": {
+              "style": "centered"
+            }
+          },
+          {
+            "uuid": "pinned-dock@workspace",
+            "slot": "center",
+            "order": 1,
+            "settings": {
+              "defaults": [
+                "firefox",
+                "firefox_firefox",
+                "org.mozilla.firefox",
+                "org.gnome.Nautilus",
+                "org.gnome.TextEditor",
+                "org.gnome.Calculator",
+                "org.gnome.Console",
+                "org.gnome.Terminal"
+              ],
+              "indicators": {
+                "position": "bottom",
+                "focused": "pill",
+                "running": "pill"
+              }
+            }
+          },
+          {
+            "uuid": "taskbar@workspace",
+            "slot": "center",
+            "order": 2,
+            "settings": {
+              "indicators": {
+                "position": "bottom",
+                "focused": "pill",
+                "running": "pill"
+              }
+            }
+          },
+          {
+            "uuid": "tray@workspace",
+            "slot": "end",
+            "order": 0
+          },
+          {
+            "uuid": "system-control@workspace",
+            "slot": "end",
+            "order": 1
+          },
+          {
+            "uuid": "clock@workspace",
+            "slot": "end",
+            "order": 2,
+            "settings": {
+              "layout": "stacked"
+            }
+          },
+          {
+            "uuid": "notifications@workspace",
+            "slot": "end",
+            "order": 3
+          }
+        ]
+      }
+    ],
+    "wallpaper": {
+      "mode": "cover",
+      "theme": "auto"
+    }
+  },
+  "theme_css": "/* Eleven: rounded corners on a dark, see-through taskbar. */\n:root { --workspace-surface-tint: #1c1c1c; }\n:root { --workspace-panel-tint: #242424; }\n.bar-surface { color: #ffffff; }\n.taskbar-item { border-radius: 6px; }\n.workspace-menu { border-radius: 10px; }\n"
+}
