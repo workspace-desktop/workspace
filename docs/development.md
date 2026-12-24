@@ -5,10 +5,26 @@ Run the commands below from the repository root. The compositor declares Rust 1.
 and the resolver Rust 1.88; CI currently uses Rust 1.96.0. Use CI's toolchain when
 reproducing its Clippy results.
 
+## A private bus
+
+Tests that need D-Bus run on a bus of their own. Define this in your shell, from the
+root of the repository:
+
+```sh
+private_bus() {
+  dbus-run-session --config-file="$PWD/m0/the-core/src/agent/bus.conf" -- "$@"
+}
+```
+
+Do not use plain `dbus-run-session` on a desktop you are working on. A GTK program on
+that bus starts a second document portal, which takes the place of the real one. Flatpak
+apps that are open then can't read or upload files until you restart them. The bus above
+can't start any service.
+
 ## Rust
 
 ```sh
-dbus-run-session -- cargo test --locked --manifest-path m0/the-core/Cargo.toml
+private_bus cargo test --locked --manifest-path m0/the-core/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path m0/the-core/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path m0/the-resolver/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path m0/the-resolver/Cargo.toml -- -D warnings
@@ -17,7 +33,7 @@ cargo fmt --manifest-path m0/the-resolver/Cargo.toml --check
 ```
 
 The compositor's bus contract test needs a D-Bus session. It skips when no bus is
-available, so the private `dbus-run-session` wrapper matters for local verification.
+available, so `private_bus` matters for local verification.
 The test supplies its own caller authorization and uses a unique service name.
 
 ## JavaScript and shell
@@ -28,77 +44,75 @@ The following JavaScript and installer checks run in CI:
 node m0/the-bar/tests/items.test.js
 node m0/the-bar/tests/surface.test.js
 node m0/the-bar/tests/homes.test.js
-dbus-run-session -- gjs -m m0/the-bar/tests/config.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/notify.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/screencast.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/filewatch.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/discovery.test.gjs
-dbus-run-session -- gjs -m m0/the-settings/tests/profile-apply.test.js
-dbus-run-session -- gjs -m m0/the-settings/tests/snapshot-restore.test.js
-dbus-run-session -- bash m0/the-settings/tests/extensions-install.test.sh
-dbus-run-session -- gjs -m m0/tools/workspace-monitor/tests/procs.test.js
-dbus-run-session -- gjs -m m0/the-settings/tests/about.test.js
-dbus-run-session -- gjs -m m0/the-shot/tests/screens.test.js
-dbus-run-session -- gjs -m m0/the-shot/tests/control.test.js
+private_bus gjs -m m0/the-bar/tests/config.test.gjs
+private_bus gjs -m m0/the-bar/tests/notify.test.gjs
+private_bus gjs -m m0/the-bar/tests/screencast.test.gjs
+private_bus gjs -m m0/the-bar/tests/camera.test.gjs
+private_bus gjs -m m0/the-bar/tests/microphone.test.gjs
+private_bus gjs -m m0/the-bar/tests/filewatch.test.gjs
+private_bus gjs -m m0/the-bar/tests/discovery.test.gjs
+private_bus gjs -m m0/the-bar/tests/pins.test.js
+private_bus gjs -m m0/the-launcher/tests/apps.test.js
+private_bus gjs -m m0/the-settings/tests/profile-apply.test.js
+private_bus gjs -m m0/the-settings/tests/snapshot-restore.test.js
+private_bus bash m0/the-settings/tests/extensions-install.test.sh
+private_bus gjs -m m0/tools/workspace-monitor/tests/procs.test.js
+private_bus gjs -m m0/the-settings/tests/about.test.js
+private_bus gjs -m m0/the-shot/tests/screens.test.js
+private_bus gjs -m m0/the-shot/tests/control.test.js
+private_bus gjs -m m0/the-shot/tests/indicator.test.js
+private_bus gjs -m m0/the-shot/tests/audio.test.js
+private_bus gjs -m m0/the-wallpaper/tests/desktop-menu.test.js
 python3 m0/session/tests/install-update.test.py
 bash m0/session/tests/run-gjs.test.sh
 bash m0/session/tests/autostart-show-in.test.sh
 bash m0/the-shot/tests/run-output-chooser.test.sh
 bash m0/the-shot/tests/run-shot.test.sh
+bash m0/the-shot/tests/run-recorder.test.sh
 ```
 
-Use a private bus: notification tests claim service names that would conflict with
-a running desktop. Additional focused checks, not currently in CI:
+Notification tests claim service names that would conflict with a running desktop. More of them, each for one part:
 
 ```sh
 node m0/the-bar/tests/ext-helpers.test.js
 node m0/the-theme/tests/translucency.test.js
-dbus-run-session -- gjs -m m0/the-bar/tests/media.test.gjs
-dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
-dbus-run-session -- gjs -m m0/the-settings/tests/page-patches.test.js
-dbus-run-session -- gjs -m m0/the-settings/tests/active-config.test.js
-dbus-run-session -- gjs -m m0/the-theme/tests/config-path.test.js
-dbus-run-session -- gjs -m m0/the-notifications/tests/limits.test.js
-dbus-run-session -- gjs -m m0/the-notifications/tests/identity.test.js
+node m0/the-theme/tests/contract.test.js
+private_bus gjs -m m0/the-bar/tests/media.test.gjs
+private_bus sh -c 'DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS gjs -m m0/the-bar/tests/bluetooth.test.gjs'
+private_bus gjs -m m0/the-settings/tests/page-patches.test.js
+private_bus gjs -m m0/the-settings/tests/active-config.test.js
+private_bus gjs -m m0/the-theme/tests/config-path.test.js
+private_bus gjs -m m0/the-notifications/tests/limits.test.js
+private_bus gjs -m m0/the-notifications/tests/identity.test.js
 bash m0/the-notifications/tests/authz.test.sh
 bash m0/the-notifications/tests/daemon.test.sh
 bash m0/the-settings/tests/profile-apply.test.sh
 bash m0/tools/workspace-ext/tests/cli.test.sh
 bash m0/session/tests/recover-components.test.sh
 bash m0/session/tests/dev-app-pids.test.sh
-dbus-run-session -- gjs -m m0/the-launcher/tests/exec-line.test.js
+private_bus gjs -m m0/the-launcher/tests/exec-line.test.js
 node m0/the-bar/tests/winlist.test.js
-dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
-dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
-dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
+private_bus gjs -m m0/the-bar/tests/faults.test.gjs
+private_bus gjs -m m0/the-bar/tests/taskbar.test.gjs
+private_bus gjs -m m0/the-bar/tests/load-race.test.gjs
+private_bus gjs -m m0/the-bar/tests/quarantine.test.gjs
+private_bus gjs -m m0/the-settings/tests/mouse-reset.test.gjs
 ```
 
-The last five are not in `.github/workflows/ci.yml` yet. `taskbar.test.gjs`,
-`load-race.test.gjs` and `mouse-reset.test.gjs` need `gtk4-broadwayd`, which comes from the `libgtk-4-bin`
-package, and the CI image does not install it yet. Adding them takes three edits
-to ci.yml: add `libgtk-4-bin` to the `apt-get install` list of the JavaScript job,
-then
-
-```yaml
-          node m0/the-bar/tests/winlist.test.js
-```
-
-under "Pure logic under node", and
-
-```yaml
-          dbus-run-session -- gjs -m m0/the-bar/tests/faults.test.gjs
-          dbus-run-session -- gjs -m m0/the-bar/tests/taskbar.test.gjs
-          dbus-run-session -- gjs -m m0/the-bar/tests/load-race.test.gjs
-          dbus-run-session -- gjs -m m0/the-settings/tests/mouse-reset.test.gjs
-```
-
-under "GJS modules on a private bus". `taskbar.test.gjs` runs the taskbar and the
+CI runs most of these in the job "GJS components" of `.github/workflows/ci.yml`. The
+tests of the installer and of the start scripts are in "Installer and nightly packaging
+fixtures". Two kinds do not run in CI: `sandbox.mjs`, `guide.mjs` and `web.mjs` in
+`m0/the-widgets/tests`, because bubblewrap does not work in that container, and
+`m0/the-settings/tests/github-runners.test.py`, which needs a PID namespace of its own.
+A new test needs a line in "GJS components": under "Pure logic under node", or under
+"GJS modules on a private bus". That job runs on Debian 13, because GTK 4.18 is the
+oldest version Workspace supports. `taskbar.test.gjs` runs the taskbar and the
 pinned dock on a private headless display (`gtk4-broadwayd`) against a fake Core.
 `load-race.test.gjs` runs two overlapping loads of one extension in a real
-extension host on the same kind of display. `mouse-reset.test.gjs` resets the Mouse &
-touchpad page there while a hardware read is under way, and gives one
-mouse its own settings. All three start
+extension host on the same kind of display. `quarantine.test.gjs` checks that a
+busy extension timer cannot keep a blocked extension in the bar. `mouse-reset.test.gjs`
+resets the Mouse & touchpad page there while a hardware read is under way, and gives
+one mouse its own settings. All four start
 `gtk4-broadwayd` with `--unixsocket`, so it opens no TCP port. Without `gtk4-broadwayd` they print
 `SKIP:` and exit 77, so in CI a missing package fails the step instead of passing it.
 
@@ -106,7 +120,9 @@ The notification authorization/daemon wrappers create private buses; the daemon
 test requires a display and skips without one. Extension tests use temporary data
 directories, and profile-apply checks pure document logic. The launcher's Exec test
 spawns `/bin/sh` with app.slice placement turned off, so it needs neither systemd
-nor a display. The dev-app-pids test starts and stops only its own `sleep`
+nor a display. The pins and apps tests work in temporary folders; the apps test
+runs itself again with `HOME` and the XDG folders pointing into one, so the user's
+own apps stay out of it. The dev-app-pids test starts and stops only its own `sleep`
 processes, by the pids it got back. The installer test
 uses temporary files and mocked commands; it needs Python 3, Git, Rust's `rustc`
 for package metadata, GNU utilities, and zstd. It does not install into the host system.
