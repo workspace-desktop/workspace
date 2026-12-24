@@ -168,10 +168,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         if (first) {
             seated = true;
             seatedAcross = across;
-            for (const slot of SLOTS) {
-                slots[slot].set_spacing(0);
-                slots[slot].set_cursor_from_name('grab'); // parts can be dragged
-            }
+            for (const slot of SLOTS) slots[slot].set_spacing(0);
         }
         const back = leaving;
         leaving = false;
@@ -189,9 +186,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const next = [];
         for (const slot of SLOTS) {
             const box = slots[slot];
+            // Parts are things to drag now, and take no clicks of their own. Not after
+            // Done, when only a part that still loads keeps the bar from going back.
+            box.set_cursor_from_name(showing() ? 'grab' : null);
             for (const kid of kidsOf(box)) {
-                // Parts are things to move now. Their own clicks come back with unseat().
-                if (!(kid instanceof Gap || kid instanceof Room)) kid.set_can_target(false);
+                if (!(kid instanceof Gap || kid instanceof Room)) kid.set_can_target(!showing());
             }
             ghostsFor(slot);
             const units = unitsOf(slot);

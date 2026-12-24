@@ -915,7 +915,10 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             inbar.closeTray();
             inbar.sync();
         });
-        editor.popover.connect('closed', () => inbar.sync());
+        editor.popover.connect('closed', () => {
+            inbar.sync();
+            scheduleEmptyCheck();
+        });
         host.onContentChanged = () => inbar.sync();
 
         // Empty-bar watchdog. A bar whose slots all end up childless is unusable
@@ -950,7 +953,9 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             if (emptyCheck || destroyed) return;
             emptyCheck = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 emptyCheck = 0;
-                if (destroyed) return GLib.SOURCE_REMOVE;
+                // The editor previews changes, so a bar without parts is no fault while
+                // it is open, and a rebuild would close it. It checks when it closes.
+                if (destroyed || editor.popover.is_visible()) return GLib.SOURCE_REMOVE;
                 const wanted = (barCfg.items || []).filter((i) => i && i.enabled !== false);
                 if (!wanted.length) return GLib.SOURCE_REMOVE;
                 if (!slotsEmpty()) {
