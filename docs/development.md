@@ -97,7 +97,8 @@ under "GJS modules on a private bus". `taskbar.test.gjs` runs the taskbar and th
 pinned dock on a private headless display (`gtk4-broadwayd`) against a fake Core.
 `load-race.test.gjs` runs two overlapping loads of one extension in a real
 extension host on the same kind of display. `mouse-reset.test.gjs` resets the Mouse &
-touchpad page there while a hardware read is under way. All three start
+touchpad page there while a hardware read is under way, and gives one
+mouse its own settings. All three start
 `gtk4-broadwayd` with `--unixsocket`, so it opens no TCP port. Without `gtk4-broadwayd` they print
 `SKIP:` and exit 77, so in CI a missing package fails the step instead of passing it.
 

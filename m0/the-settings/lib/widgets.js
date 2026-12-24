@@ -793,7 +793,7 @@ export function patchShell(patch) {
     });
 }
 
-// --- input settings (config.json `input`) -----------------------------------------------
+// --- input settings (config.json `input` and `inputDevices`) ----------------------------
 
 // Normalize a raw `input` value into the three device classes, so callers can
 // read `.touchpad.tapToClick` without guarding every level.
@@ -803,49 +803,75 @@ function normalizeInput(raw) {
     return { mouse: cls('mouse'), touchpad: cls('touchpad'), keyboard: cls('keyboard') };
 }
 
+// The same for `inputDevices`, what the user set for single models:
+// { mouse: { 'vendor:product': { … } }, touchpad: { … } }.
+function normalizeModels(raw) {
+    const section = isPlainObject(raw) ? raw : {};
+    const cls = (name) => Object.fromEntries(Object.entries(isPlainObject(section[name]) ? section[name] : {})
+        .filter(([, own]) => isPlainObject(own)).map(([id, own]) => [id, { ...own }]));
+    return { mouse: cls('mouse'), touchpad: cls('touchpad') };
+}
+
 // The `input` section of the config in use (activeConfig: the user file, or
-// the system or in-tree one until it exists, as the Core reads it). A
-// corrupt file reads as empty (the caller's write will refuse anyway).
+// the system or in-tree one until it exists, as the Core reads it), and
+// `inputDevices` as `models`. A corrupt file reads as empty (the caller's write
+// will refuse anyway).
 export function inputConfig() {
     const cfg = activeConfig();
-    return normalizeInput(cfg === 'corrupt' ? {} : cfg.input);
+    const from = cfg === 'corrupt' ? {} : cfg;
+    return { ...normalizeInput(from.input), models: normalizeModels(from.inputDevices) };
 }
 
-// Set one key of one device class and tell the Core. The read and the write
-// happen INSIDE mutateConfig's race guard: `input` is written as a whole
-// subtree, so a stale read would drop a setting another page (or another
-// settings window) saved a moment earlier.
-export function setInputOption(cls, key, value) {
+// Set one key of one device class, or of one `model` in it, and tell the Core.
+// The read and the write happen INSIDE mutateConfig's race guard: a section is
+// written as a whole subtree, so a stale read would drop a setting another page
+// (or another settings window) saved a moment earlier.
+export function setInputOption(cls, key, value, model = null) {
     const ok = mutateConfig((cfg) => {
+        if (model !== null) {
+            const models = normalizeModels(cfg.inputDevices);
+            models[cls][model] = { ...models[cls][model], [key]: value };
+            cfg.inputDevices = pruneEmpty(models);
+            return;
+        }
         const input = normalizeInput(cfg.input);
         input[cls] = { ...input[cls], [key]: value };
-        cfg.input = pruneInput(input);
+        cfg.input = pruneEmpty(input);
     });
     if (ok) reloadInput();
     return ok;
 }
 
-// Forget every key of the named device classes, keeping the others ("Reset to
-// hardware defaults", which must not touch key repeat). The Core reads an
-// absent key as "restore this device's own default", so removing the keys is
-// what actually resets the hardware.
-export function clearInputOptions(classes) {
+// Forget every key of the named device classes and of the models in them, keeping
+// the others ("Reset to hardware defaults", which must not touch key repeat), or
+// only those of one `model`. The Core reads an absent key as "restore this device's
+// own default", so removing the keys is what actually resets the hardware.
+export function clearInputOptions(classes, model = null) {
     const ok = mutateConfig((cfg) => {
         const input = normalizeInput(cfg.input);
-        for (const cls of classes) input[cls] = {};
-        cfg.input = pruneInput(input);
+        const models = normalizeModels(cfg.inputDevices);
+        for (const cls of classes) {
+            if (model !== null) {
+                delete models[cls][model];
+            } else {
+                input[cls] = {};
+                models[cls] = {};
+            }
+        }
+        cfg.input = pruneEmpty(input);
+        cfg.inputDevices = pruneEmpty(models);
     });
     if (ok) reloadInput();
     return ok;
 }
 
-// Don't persist empty device classes: an unset key means "this device's own
-// default", so `"touchpad": {}` is pure noise in a file people hand-edit.
-function pruneInput(input) {
-    for (const name of Object.keys(input)) {
-        if (!Object.keys(input[name]).length) delete input[name];
+// Don't persist empty objects: an unset key means "this device's own default", so
+// `"touchpad": {}` is pure noise in a file people hand-edit.
+function pruneEmpty(section) {
+    for (const [name, value] of Object.entries(section)) {
+        if (isPlainObject(value) && pruneEmpty(value) === undefined) delete section[name];
     }
-    return Object.keys(input).length ? input : undefined;
+    return Object.keys(section).length ? section : undefined;
 }
 
 // The settings the hardware is ACTUALLY using, straight from the compositor —
@@ -880,6 +906,18 @@ export function inputState() {
             resolve(null);
         }
     });
+}
+
+// Run `onChange` when a mouse or touchpad comes or goes. Returns the way to stop.
+export function watchInputDevices(onChange) {
+    try {
+        const bus = Gio.DBus.session;
+        const id = bus.signal_subscribe('org.theshell.Core', 'org.theshell.Core1',
+            'InputDevicesChanged', '/org/theshell/Core', null, Gio.DBusSignalFlags.NONE, () => onChange());
+        return () => bus.signal_unsubscribe(id);
+    } catch (e) {
+        return () => {}; // no bus: a nested dev session
+    }
 }
 
 // Ask the compositor to re-read and re-apply the input section. Fire-and-forget:

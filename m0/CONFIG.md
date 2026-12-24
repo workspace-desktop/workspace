@@ -316,13 +316,31 @@ its controls from that.
 `input.keyboard` is the exception: it has real defaults (200 / 25), because those are
 the values the Core has always passed to the seat.
 
-Only the two device *classes* exist — all mice share one block, all touchpads share
-another. Per-device tuning needs a stable device identity in the UI and isn't here yet.
 The `mouse` block applies to any non-touchpad pointing device; touchpads are the ones
 libinput reports a nonzero tap-finger count for.
 
+**One mouse or touchpad can have its own settings** in the section `inputDevices`. The
+Settings page writes it when you pick a device in the first row:
+
+```jsonc
+"inputDevices": {
+  "mouse": {
+    "1b1c:2b2a": {                   // the vendor and product numbers, as `lsusb` shows them
+      "speed": -0.4,
+      "buttons": { "back": "none" }  // "none" sends it to the app, whatever `input` says
+    }
+  },
+  "touchpad": {}                     // the same for touchpads
+}
+```
+
+It takes the same keys as `input.mouse` and `input.touchpad`. A key it leaves out comes
+from there. Two mice of the same model share their settings. A device without numbers
+only follows `input`. The section is not part of `input` because an older Core refuses
+an `input` section with a key it does not know.
+
 A **missing** file means "nothing is customized" and is applied normally. An
-**unreadable or unparseable** file — or a malformed `input` section, including one with
+**unreadable or unparseable** file — or a malformed `input` or `inputDevices` section, including one with
 a misspelled key — is a different thing: the Core cannot tell what you wanted, so it
 changes nothing at all and logs a warning. That distinction matters because a reload
 can race a half-written file, and "I don't know" must never be treated as "reset
