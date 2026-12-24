@@ -3,9 +3,7 @@
 //! surfaces) each frame.
 //!
 //! `smithay::desktop::space::render_output` renders the output's layer-shell
-//! surfaces automatically (background/bottom below windows, top/overlay above),
-//! so the bar will appear here once layer-shell is wired in M0.2 — no change to
-//! this file is needed for that.
+//! surfaces automatically (background/bottom below windows, top/overlay above).
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 

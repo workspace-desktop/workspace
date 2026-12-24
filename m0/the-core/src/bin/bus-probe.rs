@@ -3,9 +3,8 @@
 //! workspace state on a single calloop thread, applies `Activate` commands that
 //! arrive from the bus thread, and emits `ActiveChanged` back.
 //!
-//! This is the M0.4 de-risking harness (brief §6 / plan §10.1): run it, then drive
-//! it with `busctl` to confirm the whole Shell-Bus contract round-trips before it
-//! is wired into the real compositor.
+//! Run it, then drive it with `busctl` to check the Shell-Bus contract without the
+//! real compositor.
 //!
 //! ```text
 //! # Mutating methods (Activate) are authorized against the caller's /proc

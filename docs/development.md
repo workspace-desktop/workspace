@@ -101,7 +101,7 @@ private_bus gjs -m m0/the-settings/tests/mouse-reset.test.gjs
 
 CI runs most of these in the job "GJS components" of `.github/workflows/ci.yml`. The
 tests of the installer and of the start scripts are in "Installer and nightly packaging
-fixtures". Two kinds do not run in CI: `sandbox.mjs`, `guide.mjs` and `web.mjs` in
+fixtures". Four test files do not run in CI: `sandbox.mjs`, `guide.mjs` and `web.mjs` in
 `m0/the-widgets/tests`, because bubblewrap does not work in that container, and
 `m0/the-settings/tests/github-runners.test.py`, which needs a PID namespace of its own.
 A new test needs a line in "GJS components": under "Pure logic under node", or under

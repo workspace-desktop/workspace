@@ -1,5 +1,4 @@
-//! Session-bus caller authorization — the M0 predecessor of the Registry1
-//! capability handshake (shell-bus-api.md §5).
+//! Session-bus caller authorization.
 //!
 //! Every PRIVILEGED (mutating) Shell-Bus method is authorized by the caller's
 //! process identity: the sender's PID is checked against `/proc/<pid>`. The PID

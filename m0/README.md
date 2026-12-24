@@ -15,6 +15,3 @@ From the repository root, after installing dependencies, run nested with:
 ```sh
 THESHELL_BACKEND=winit bash m0/dev-supervisor.sh
 ```
-
-Original M0 build instructions live in the [historical archive](../docs/archive/README.md).
-They describe the initial prototype and are not instructions to rebuild it.

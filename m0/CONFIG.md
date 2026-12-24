@@ -346,8 +346,8 @@ it in the file.
 
 The user timer `workspace-scratch-<id>.timer` runs `workspace-scratch run
 <id>` at idle priority. The first space keeps `workspace-scratch.timer`. Each
-run has two minutes. The last result is in
-`$XDG_STATE_HOME/workspace/scratch/`. The preview shows up to 50 items. If the
+scheduled run has ten minutes, and one that you start in Settings has two. The
+last result is in `$XDG_STATE_HOME/workspace/scratch/`. The preview shows up to 50 items. If the
 time runs out, the next cleanup continues where this one stopped. Previews
 never change that position. The helper estimates sizes from allocated blocks
 and can count hard links more than once.

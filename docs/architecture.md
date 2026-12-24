@@ -27,7 +27,7 @@
 | `m0/tools/` | Extension CLI and Workspace Monitor |
 | `packaging/` | Package recipes and the licence list |
 | `.github/` | CI, nightly packaging, and contribution templates |
-| `docs/`, `m0/docs/` | Current references and labeled historical records |
+| `docs/`, `m0/docs/` | References |
 
 The Rust crates have separate manifests and lockfiles. There is no root Cargo
 workspace. `m0/` is the current source directory, despite its milestone name.

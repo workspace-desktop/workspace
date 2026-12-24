@@ -1,7 +1,7 @@
-//! Integration test for the Shell-Bus contract (M0.4).
+//! Integration test for the Shell-Bus contract.
 //!
 //! Proves the whole `zbus` <-> `calloop` bridge and both bus directions
-//! (acceptance criteria 5 & 6) in-process, with **no compositor / no Wayland**:
+//! in-process, with **no compositor / no Wayland**:
 //! a calloop loop stands in for the compositor (applies `Activate`, emits
 //! `ActiveChanged`), and a zbus client proxy drives the contract.
 //!

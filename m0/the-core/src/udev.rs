@@ -21,7 +21,7 @@
 //! next `queue_redraw`. The software cursor (see [`crate::cursor`]) is damage too:
 //! pointer motion queues a redraw, and the cursor element sits front-most in the frame.
 //!
-//! See `m0/RUNNING-AS-A-SESSION.md` §3 for the full backend plan.
+//! See `m0/RUNNING-AS-A-SESSION.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

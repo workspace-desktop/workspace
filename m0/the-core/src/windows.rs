@@ -1,4 +1,4 @@
-//! Windows1 support (shell-bus-api.md §7.6): the compositor-side toplevel snapshot
+//! Windows1 support (shell-bus-api.md): the compositor-side toplevel snapshot
 //! the bus thread serves, plus focus/close by [`WinId`] — the metadata backbone for a
 //! taskbar/dock ("running apps") bar extension.
 //!

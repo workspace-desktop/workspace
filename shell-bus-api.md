@@ -1,10 +1,7 @@
 # Implemented Shell Bus API
 
 This reference describes `m0/the-core/src/bus.rs`. The compositor owns the session-bus
-name **`org.theshell.Core`** and exports all six interfaces below. The
-[original design](docs/archive/shell-bus-api.md) is historical: Registry1,
-Keybindings1, capability negotiation, and a separately owned overview service are
-not implemented.
+name **`org.theshell.Core`** and exports all six interfaces below.
 
 | Object path | Interface |
 | --- | --- |
@@ -16,7 +13,7 @@ not implemented.
 | `/org/theshell/Diagnostics` | `org.theshell.Diagnostics1` |
 
 The name also serves `org.theshell.AgentWorkspaces1` at `/org/theshell/AgentWorkspaces`.
-The `workspace-agent` command talks to it, and `src/agent/mod.rs` defines it.
+The `workspace-agent` command talks to it, and `m0/the-core/src/agent/mod.rs` defines it.
 
 ## Authorization and update semantics
 

@@ -1,10 +1,8 @@
 //! The minimal "Shell Bus" — the `zbus` <-> `calloop` bridge.
 //!
-//! This is the riskiest seam in M0 (`m0-plan.md` §10.1), so it is written to be
-//! used **in isolation** (see `src/bin/bus-probe.rs`) before being wired into the
-//! compositor.
+//! It can be used **in isolation**, without the compositor (see `src/bin/bus-probe.rs`).
 //!
-//! ## Threading model (the niri pattern; brief §3.3)
+//! ## Threading model (the niri pattern)
 //! - The compositor runs single-threaded on `calloop`; its `LoopHandle` is **not
 //!   `Send`**, so no compositor state crosses threads.
 //! - `zbus` runs its own executor on a **background thread** (it builds a
@@ -35,7 +33,7 @@ use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
-/// The well-known bus name the Core owns (placeholder namespace per the brief).
+/// The well-known bus name the Core owns.
 pub const BUS_NAME: &str = "org.theshell.Core";
 pub const CORE_PATH: &str = "/org/theshell/Core";
 pub const WORKSPACES_PATH: &str = "/org/theshell/Workspaces";
@@ -480,9 +478,7 @@ impl Drop for SignalReceiver {
     }
 }
 
-/// One toplevel's Windows1 record (spec §7.6). `output`/`states` are additive fields
-/// the snapshot doesn't carry yet (single output; no maximize/minimize tracking) —
-/// the property serializer emits them with today's constants.
+/// One toplevel's Windows1 record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinRecord {
     pub id: u32,
@@ -872,9 +868,8 @@ fn to_fdo<E: std::fmt::Display>(e: E) -> zbus::fdo::Error {
 /// pid lookup, or an unrecognized process all deny the call. Read-only members
 /// (properties, `GetSnapshot`, signals) are NOT gated; the mutating verbs are.
 ///
-/// This is the M0 stand-in for the Registry1 capability handshake
-/// (shell-bus-api.md §5): instead of recorded per-component grants, the caller
-/// is verified by process identity on every call.
+/// There are no recorded per-component grants: the caller is verified by process
+/// identity on every call.
 pub(crate) async fn authorize_component(
     header: &zbus::message::Header<'_>,
     conn: &zbus::Connection,
@@ -1349,7 +1344,7 @@ impl Core1 {
         self.cmd_tx.send(DbusCmd::Lock).map_err(to_fdo)
     }
 
-    /// Ask the shell to exit cleanly (M0: quits the compositor, which ends the session;
+    /// Ask the shell to exit cleanly (quits the compositor, which ends the session;
     /// real power management is later). Marshals to the compositor thread and returns —
     /// never stops the loop from the zbus thread. PRIVILEGED: shell components only
     /// (an arbitrary bus peer must not end the session).
@@ -1784,7 +1779,7 @@ impl Workspaces1 {
 }
 
 //
-// org.theshell.Overview1 @ /org/theshell/Overview  (shell-bus-api.md §Overview1)
+// org.theshell.Overview1 @ /org/theshell/Overview
 //
 
 struct Overview1 {
@@ -1892,7 +1887,7 @@ impl Overview1 {
 }
 
 //
-// org.theshell.Windows1 @ /org/theshell/Windows  (shell-bus-api.md §7.6)
+// org.theshell.Windows1 @ /org/theshell/Windows
 //
 
 struct Windows1 {
@@ -2092,7 +2087,7 @@ impl Windows1 {
 }
 
 //
-// org.theshell.Outputs1 @ /org/theshell/Outputs  (shell-bus-api.md §7.4)
+// org.theshell.Outputs1 @ /org/theshell/Outputs
 //
 
 struct Outputs1 {

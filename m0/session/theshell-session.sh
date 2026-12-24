@@ -8,7 +8,7 @@
 #   winit — nested in a host compositor (development; what running this script from an
 #           existing desktop's terminal gets you).
 #   tty   — DRM/KMS on a bare TTY under libseat: a real login session selected in the
-#           display manager. EXPERIMENTAL — see m0/RUNNING-AS-A-SESSION.md §3.
+#           display manager. See m0/RUNNING-AS-A-SESSION.md.
 
 set -u
 

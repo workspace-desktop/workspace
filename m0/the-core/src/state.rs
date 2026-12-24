@@ -1,6 +1,6 @@
 //! Compositor state and Wayland listener wiring.
 //!
-//! This is the smallvil `Smallvil` state, renamed and trimmed for M0. It owns the
+//! This is the smallvil `Smallvil` state, renamed and extended. It owns the
 //! Smithay protocol-state objects, the desktop [`Space`] (where windows live), the
 //! seat, and the listening Wayland socket.
 
@@ -197,7 +197,7 @@ pub struct TheCore {
     /// matching left-release is swallowed too (the client must not see a bare mouse-up
     /// with no preceding mouse-down). See [`crate::input`].
     pub pending_tab_release: bool,
-    /// The overview state machine (M3 stage 1) + its persistent render chrome.
+    /// The overview state machine + its persistent render chrome.
     pub overview: crate::overview::OverviewMode,
     /// Type-erased "render the scene offscreen and save a PNG" hook, installed by the
     /// active backend (winit or udev; `None` in tests — `Core1.Screenshot` then logs
@@ -892,7 +892,7 @@ impl TheCore {
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let popups = PopupManager::default();
 
-        // One seat with a keyboard and pointer. M0 assumes both are always
+        // One seat with a keyboard and pointer. Core assumes both are always
         // present (no hot-plug tracking).
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
         // Keep a keyboard present even if the user's XKB_DEFAULT_* env points at a
@@ -6635,9 +6635,9 @@ fn grid_exit_action(
 }
 
 /// Resolve a shell component's launch script: an explicit per-component env
-/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix — the fix
-/// for the pre-release audit's "five components vanish on install"); else the
-/// in-tree dev path baked at build time.
+/// override wins; else `$THESHELL_ROOT/<rel>` (the installed prefix, without
+/// which an installed session finds none of them); else the in-tree dev path
+/// baked at build time.
 pub(crate) fn component_script(env_var: &str, rel: &str) -> OsString {
     if let Some(explicit) = std::env::var_os(env_var) {
         if !explicit.is_empty() {
