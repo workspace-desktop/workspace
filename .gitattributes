@@ -1,8 +1,2 @@
-# Left out of `git archive`, and so out of the nightly tarball. Design notes and
-# screenshots are for people reading the repository, not for an install tree.
-docs/archive export-ignore
-m0/docs/screenshots export-ignore
-m0/tools/workspace-monitor/docs export-ignore
-
 # Filled in by `git archive`, so an extracted archive can still name its commit.
 m0/session/archive-commit export-subst

@@ -1,7 +1,4 @@
 //! Protocol handler implementations and `delegate_*!` wiring.
-//!
-//! M0.1 covers compositor, shm, xdg-shell, seat, data-device and output. Later
-//! sub-milestones extend this file with the `wlr-layer-shell` handler.
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},

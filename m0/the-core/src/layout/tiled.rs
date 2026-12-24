@@ -186,7 +186,7 @@ impl Tree {
     /// Insert `win` as a new leaf next to the *focused* leaf (or, if the tree is
     /// empty, as the root). Returns the new leaf's [`NodeId`].
     ///
-    /// Policy (matches the brief): split the focused leaf, or append to the root
+    /// Policy: split the focused leaf, or append to the root
     /// split. Concretely:
     /// - empty tree -> `win` becomes the root leaf.
     /// - root is a leaf -> wrap it and `win` in a fresh `DEFAULT_ORIENTATION`

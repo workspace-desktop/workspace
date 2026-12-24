@@ -43,8 +43,7 @@ scripts exist outside CI; run those relevant to your change. The workflow files
 are the source for the exact CI command list.
 
 Update [shell-bus-api.md](shell-bus-api.md) when changing D-Bus behavior, and the
-configuration or extension references when changing those contracts. Historical
-plans under `docs/archive/` are not current implementation instructions.
+configuration or extension references when changing those contracts.
 
 ## Release promotion
 

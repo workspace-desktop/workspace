@@ -1,5 +1,4 @@
-//! the-core — M0 proof-of-concept Wayland compositor (Smithay 0.7.0) plus its
-//! minimal D-Bus "Shell Bus".
+//! the-core: the Wayland compositor (Smithay 0.7.0) plus its D-Bus "Shell Bus".
 //!
 //! The crate is split into a library (this file + the modules) and a thin binary
 //! (`main.rs`) so that the riskiest seam — the [`bus`] bridge — can be exercised
@@ -137,7 +136,7 @@ enum Backend {
 }
 
 /// Parse the backend argument (anvil convention: first positional arg; no env
-/// auto-detect — see `m0-build-brief.md` pitfall #6).
+/// auto-detect).
 fn select_backend() -> Result<Backend, Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
         None | Some("--winit") => Ok(Backend::Winit),

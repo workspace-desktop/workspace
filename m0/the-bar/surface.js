@@ -4,7 +4,7 @@
 // is the thin layer that pushes the derived flags onto a gtk4-layer-shell window. The
 // compositor's wlr-layer-shell does the heavy lifting (anchoring, exclusive zones, corner
 // resolution between bars); the-bar's job is to derive the right flags per the design
-// (see ../CONFIG.md and .notes/bar-design-spec.md §4).
+// (see ../CONFIG.md).
 
 // Map a Bar to its layer-shell parameters. Anchors are DERIVED from edge+length (never
 // hand-toggled — that's the central anti-footgun lever): a `fill` bar anchors its edge +

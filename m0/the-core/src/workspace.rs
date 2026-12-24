@@ -1763,7 +1763,7 @@ impl TheCore {
             !dead
         });
         // Reap from every inactive workspace's stash too (Space::refresh only reaps
-        // the active space — M0.6 stashed-window reaping). Each reaped window is
+        // the active space). Each reaped window is
         // forgotten by ITS workspace's layout first, so a non-floating layout
         // doesn't retain dead per-window state.
         for ws in &mut self.workspaces {

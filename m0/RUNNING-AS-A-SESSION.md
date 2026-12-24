@@ -60,10 +60,7 @@ Check typelib availability before launching:
 gjs -c "imports.gi.versions.Gtk = '4.0'; imports.gi.versions.Gtk4LayerShell = '1.0'; imports.gi.Gtk; imports.gi.Gtk4LayerShell; imports.gi.Polkit; imports.gi.PolkitAgent;"
 ```
 
-Package names and availability differ by distribution. The
-[August dependency audit](docs/audits/2-dependencies.md) and
-[VM matrix](docs/audits/matrix-results.md) record historical package lists and tests;
-they are not a current release support matrix. `m0/vm-bootstrap.sh` is an Ubuntu
+Package names and availability differ by distribution. `m0/vm-bootstrap.sh` is an Ubuntu
 VM helper that installs packages and a toolchain; inspect it before running it.
 It is not a general cross-distribution installer.
 

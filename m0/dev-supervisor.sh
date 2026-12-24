@@ -6,8 +6,7 @@
 # Core that crash-loops is unrecoverable and ends the session. Each component is started
 # in its OWN process group (setsid), so on exit/interrupt the whole subtree — the
 # component, the launcher the Core spawns, AND the apps the launcher spawns — is reaped
-# by a SIGTERM→SIGKILL group kill, with no orphans. The real Supervisor
-# (shell-specification.md §5) is later.
+# by a SIGTERM→SIGKILL group kill, with no orphans.
 #
 # Usage:
 #   ./dev-supervisor.sh                                    # nested (default w/ host session)
