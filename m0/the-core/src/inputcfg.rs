@@ -89,6 +89,8 @@ impl DeviceCfg {
     /// These settings, and `class` for what they leave out.
     fn over(&self, class: &DeviceCfg) -> DeviceCfg {
         let mut buttons = class.buttons.clone();
+        // One can name a button and the other give its number.
+        buttons.retain(|key, _| button_code(key).is_none_or(|c| self.binding(c).is_none()));
         buttons.extend(self.buttons.clone());
         DeviceCfg {
             speed: self.speed.or(class.speed),
@@ -173,6 +175,12 @@ pub fn button_name(code: u32) -> Option<&'static str> {
         0x117 => "task",    // BTN_TASK
         _ => return None,
     })
+}
+
+/// The button that a key of `buttons` stands for, see [`button_name`].
+fn button_code(key: &str) -> Option<u32> {
+    let named = (0x113..=0x117).find(|c| button_name(*c) == Some(key));
+    named.or_else(|| key.parse().ok())
 }
 
 /// Key repeat. Unlike the pointer settings these have a real default, because
@@ -924,6 +932,12 @@ mod tests {
         assert_eq!(cfg.for_pointer(&UNKNOWN_POINTER), cfg.mouse);
     }
 
+    fn model_buttons(cfg: &mut InputCfg, buttons: &[(&str, &str)]) {
+        let model = cfg.models.mouse.get_mut("1b1c:2b2a").unwrap();
+        let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+        model.buttons = buttons.iter().map(owned).collect();
+    }
+
     #[test]
     fn scrolling_and_buttons_follow_the_model() {
         let mut cfg = parse("test", TWO_MICE).unwrap();
@@ -944,9 +958,21 @@ mod tests {
         );
         assert_eq!(cfg.button_action(&own, 0x113), Some(ButtonAction::Launcher));
         // A typo passes the click on, it does not bring the class's action back.
-        let model = cfg.models.mouse.get_mut("1b1c:2b2a").unwrap();
-        model.buttons.insert("side".into(), "fly".into());
+        model_buttons(&mut cfg, &[("side", "fly")]);
         assert_eq!(cfg.button_action(&own, 0x113), None);
+
+        // A button by its number replaces the same one by its name.
+        model_buttons(&mut cfg, &[("278", "close")]);
+        assert_eq!(
+            cfg.button_action(&own, back),
+            Some(ButtonAction::CloseWindow)
+        );
+        let shown = cfg.for_pointer(&own).buttons;
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(shown, [("278", "close"), ("side", "launcher")]);
     }
 
     #[test]
