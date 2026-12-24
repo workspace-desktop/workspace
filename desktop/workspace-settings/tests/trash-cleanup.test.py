@@ -134,7 +134,8 @@ class CleanupTest(unittest.TestCase):
 
         def retrash(fd, name):
             result = original(fd, name)
-            self.metadata("old", "2026-12-12T10:00:00")
+            # Some kernels give two changes within a few milliseconds the same time.
+            os.utime(self.metadata("old", "2026-12-12T10:00:00"), (NOW.timestamp(), NOW.timestamp()))
             return result
 
         with patch.object(CLEANER, "trash_date", retrash):
