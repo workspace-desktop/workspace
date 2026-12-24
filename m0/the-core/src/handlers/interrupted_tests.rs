@@ -984,6 +984,23 @@ fn a_new_floating_window_opens_in_the_middle() {
     desk.state().activate_workspace(0);
     assert_eq!(desk.at(&w), Some(middle));
 
+    // The parent of a dialog is on a hidden workspace: the dialog stays in the
+    // middle, also when the parent comes later.
+    desk.state().space.map_element(w.clone(), put, false);
+    desk.state().set_workspace_layout(1, LayoutKind::Floating);
+    desk.state().activate_workspace(1);
+    let (dialog, d) = desk.open();
+    let parent = desk.windows[slot].2.clone();
+    desk.windows[dialog].2.set_parent(Some(&parent));
+    desk.draw(dialog);
+    assert_eq!(desk.at(&d), Some(middle));
+    desk.state().move_window_to_workspace(&w, 1);
+    assert!(desk.at(&w).is_some());
+    desk.draw(dialog);
+    desk.state().arrange_all();
+    assert_eq!(desk.at(&d), Some(middle));
+    desk.state().activate_workspace(0);
+
     // It opens maximised, and gets its place when it no longer is.
     let (slot, w) = desk.create();
     desk.windows[slot].2.set_maximized();

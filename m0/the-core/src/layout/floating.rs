@@ -18,9 +18,8 @@ pub struct Floating {
     /// New windows without a place: they get one on their first commit with a
     /// size.
     awaiting_size: HashSet<WinId>,
-    /// Windows in the middle of the screen that may turn out to be dialogs. An
-    /// app can name the parent after the first buffer, and the parent can be on
-    /// a hidden workspace.
+    /// Windows in the middle of the screen that may turn out to be dialogs: an
+    /// app can name the parent after the first buffer.
     awaiting_parent: HashSet<WinId>,
 }
 
@@ -153,18 +152,21 @@ impl Layout for Floating {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return false;
         };
-        // Once for a new window, and once more when its parent shows up. A window
-        // that opened maximised or fullscreen waits until it is a normal one. A
-        // user move or resize ends the wait (cancel_recenter).
-        let parent = Mixed::parent_window(space, window).is_some();
-        let waits =
-            self.awaiting_size.contains(&id) || parent && self.awaiting_parent.contains(&id);
+        // Once for a new window, and once more when the app names its parent. A
+        // window that opened maximised or fullscreen waits until it is a normal
+        // one. A user move or resize ends the wait (cancel_recenter).
+        let new = self.awaiting_size.contains(&id);
+        let dialog = window.toplevel().is_some_and(|t| t.parent().is_some());
+        let waits = new || dialog && self.awaiting_parent.contains(&id);
         if !waits || !Mixed::has_size(window) || Mixed::is_fullscreen_or_maximized(window) {
             return false;
         }
         self.cancel_recenter(id);
-        if !parent {
+        if !dialog {
             self.awaiting_parent.insert(id);
+        } else if !new && Mixed::parent_window(space, window).is_none() {
+            // The parent is on a hidden workspace: stay in the middle.
+            return false;
         }
         let before = space.element_location(window);
         Mixed::center_float(space, area, window);
