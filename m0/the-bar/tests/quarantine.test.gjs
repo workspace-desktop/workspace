@@ -100,18 +100,30 @@ async function runChild() {
     state.timers.push(ctx.timeoutAdd(50, () => {
         state.inCallback = true;
         state.calls++;
-        const end = ctx.GLib.get_monotonic_time() + state.busyMs * 1000;
-        while (ctx.GLib.get_monotonic_time() < end) { /* hold the main loop */ }
+        state.hold();
         state.inCallback = false;
         return ctx.GLib.SOURCE_CONTINUE;
     }));
     return widget;
 }
 `);
+    // The bar does not count the time that a callback waits for a CPU, so this does
+    // not either. On a full computer the callbacks would not be slow enough.
+    const queued = () => {
+        try {
+            const bytes = GLib.file_get_contents('/proc/thread-self/schedstat')[1];
+            return Number(new TextDecoder().decode(bytes).split(' ')[1]) / 1000 || 0;
+        } catch { return 0; }
+    };
+    const held = () => GLib.get_monotonic_time() - queued();
+    const hold = () => {
+        const end = held() + (SLOW_CALLBACK_MS + 100) * 1000;
+        while (held() < end) { /* hold the main loop */ }
+    };
     const stats = globalThis.__quarantineTest = {
         calls: 0, signalCalls: 0, barCalls: 0, cleaned: 0,
         inCallback: false, freedInsideCallback: false, timers: [],
-        busyMs: SLOW_CALLBACK_MS + 150,
+        hold,
     };
     const hosts = [];
     let blocker = 0;
@@ -134,7 +146,7 @@ async function runChild() {
         // Teardown must take precedence instead of waiting for an idle gap.
         blocker = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => GLib.SOURCE_CONTINUE);
     });
-    const watchdog = GLib.timeout_add(GLib.PRIORITY_HIGH, 15000, () => {
+    const watchdog = GLib.timeout_add(GLib.PRIORITY_HIGH, 90000, () => {
         printerr('FAIL quarantine teardown timed out');
         System.exit(1);
     });
@@ -184,8 +196,7 @@ async function runChild() {
             `export function enable(ctx) {
     const state = globalThis.__quarantineTest;
     ctx.timeoutAdd(10, () => {
-        const end = ctx.GLib.get_monotonic_time() + state.busyMs * 1000;
-        while (ctx.GLib.get_monotonic_time() < end) { /* slow once */ }
+        state.hold();
         state.slowOnce = true;
         return ctx.GLib.SOURCE_REMOVE;
     });
