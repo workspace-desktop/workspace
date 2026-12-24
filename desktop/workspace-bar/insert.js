@@ -39,9 +39,11 @@ let openTray = null; // one tray for all bars of this process
  * `window` and `overlay`: the bar's; `slots`: { start, center, end }; `packed`:
  * the slots follow each other instead of sitting at both ends and in the
  * middle; `getItems()` and `apply(items)`: the bar's items (inbar.js);
- * `always()`: show the plus signs although edit mode is off.
+ * `busy()`: the popup editor is open on this bar and previews its own changes,
+ * so the bar shows no plus signs and gives and takes no parts; `left()`: the
+ * plus signs are gone.
  */
-export function attachInsert({ app, LayerShell, window, overlay, slots, packed, host, getBarCfg, still, getItems, apply, always }) {
+export function attachInsert({ app, LayerShell, window, overlay, slots, packed, host, getBarCfg, still, getItems, apply, busy, left }) {
     const motion = new Motion(overlay, still);
     const fx = new Stage();
     fx.set_can_target(false);
@@ -49,11 +51,12 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
 
     const horizontal = () => ['top', 'bottom'].includes(getBarCfg().edge || 'top');
     const thickness = () => (horizontal() ? overlay.get_height() : overlay.get_width()) || getBarCfg().size || 32;
-    const showing = () => inEditMode() || always();
+    const showing = () => inEditMode() && !busy();
 
     let seated = false; // the plus signs are in the slots
     let seatedAcross = null; // and for which direction of the bar
     let leaving = false;
+    let limit = 0; // ends leave() on a bar that is not drawn
     let gaps = []; // in the order of the bar
     let active = null; // the gap in use
     let tray = null;
@@ -173,6 +176,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const back = leaving;
         leaving = false;
         if (back) {
+            if (limit) GLib.source_remove(limit);
+            limit = 0;
             for (const room of ghosts.values()) dropRoom(room);
             ghosts.clear();
         }
@@ -255,16 +260,27 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             room.child?.set_opacity(0);
             motion.spring(room.spring.jump(room.length).go(0), (v) => { room.length = v; });
         }
+        const end = () => {
+            unseat();
+            left();
+        };
         motion.run(() => {
             if (!leaving) return false;
             if ([...ghosts.values(), ...gaps].some((g) => !g.spring.resting || g.disc?.resting === false)) return true;
-            unseat();
+            end();
             return false;
+        });
+        limit ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            limit = 0;
+            if (leaving) end();
+            return GLib.SOURCE_REMOVE;
         });
     }
 
     // Back to an ordinary bar: the box's own spacing again.
     function unseat() {
+        if (limit) GLib.source_remove(limit);
+        limit = 0;
         for (const gap of gaps) dropGap(gap);
         for (const room of ghosts.values()) dropRoom(room);
         ghosts.clear();
@@ -385,6 +401,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
 
     // A click on a plus sign.
     function use(gap) {
+        if (!showing()) return;
         if (tray && gap === active) return closeTray();
         active = gap;
         measure();
@@ -675,7 +692,6 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         sync,
         openAt,
         closeTray,
-        partAt,
         partAt,
         destroy() {
             stopWatching();

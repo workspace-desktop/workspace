@@ -46,7 +46,7 @@ const SPACER_STEP = 8;
 // persists an items[] edit when the editor is closed. The rest is for the plus signs
 // (attachInsert). Returns { sync, closeTray, destroy }: call sync whenever the mounted
 // content changes so the plus signs re-seat around it.
-export function attachInbar({ app, LayerShell, window, overlay, slots, packed, still, host, getBarCfg, editor, commitItems }) {
+export function attachInbar({ app, LayerShell, window, overlay, slots, packed, still, host, getBarCfg, editor, commitItems, left }) {
     const edge = () => getBarCfg().edge || 'top';
     // The items[] baseline for a transform: the editor's previewed state while it's open
     // (so in-bar edits stack with unsaved popup edits), the saved config otherwise.
@@ -69,7 +69,8 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
         app, LayerShell, window, overlay, slots, packed, still, host, getBarCfg,
         getItems: currentItems,
         apply,
-        always: () => editor.isOpen(),
+        busy: () => editor.isOpen(),
+        left,
     });
 
     // --- right-click router (capture phase, ahead of the popup editor's bubble gesture) --
@@ -399,7 +400,7 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
         nudgeRow.append(mkNudge(horiz ? '▶' : '▼', +1, 'Move later in slot'));
         box.append(nudgeRow);
 
-        box.append(makeAddHere(close, x, y));
+        if (!editor.isOpen()) box.append(makeAddHere(close, x, y));
 
         const rm = menuItem({ label: 'Remove from bar' }, { destructive: true });
         rm.connect('clicked', () => {
@@ -468,7 +469,7 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
                 box.append(row);
             }
 
-            box.append(makeAddHere(close, x, y));
+            if (!editor.isOpen()) box.append(makeAddHere(close, x, y));
 
             const rm = menuItem({ label: 'Remove' }, { destructive: true });
             rm.connect('clicked', () => {

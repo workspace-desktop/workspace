@@ -272,7 +272,9 @@ export function attachCarry(bar) {
         cancelLeave();
         leaving = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LEAVE, () => {
             leaving = 0;
-            if (held && !held.done && held.over !== api) {
+            if (!held) {
+                shut(); // the drag has ended meanwhile, somewhere else
+            } else if (!held.done && held.over !== api) {
                 shut();
                 if (!held.over && !held.blocked) held.look(true);
             }
@@ -281,7 +283,12 @@ export function attachCarry(bar) {
     }
     // `at` is where along the bar the pointer is, or null when nobody knows.
     const over = (at) => {
-        if (!held || held.done || !bar.showing()) return 0;
+        if (!held || held.done) return 0;
+        if (!bar.showing()) {
+            held.blocked = true;
+            held.look(false);
+            return 0;
+        }
         cancelLeave();
         held.seen = true;
         if (held.from !== api && host.listExtensions().find((e) => e.uuid === held.uuid)?.enabled) {
@@ -306,12 +313,16 @@ export function attachCarry(bar) {
     });
     target.connect('drop', (_t, drop, x, y) => {
         cancelLeave();
-        const fits = held && !held.done && (held.from === api || !host.listExtensions().find((e) => e.uuid === held.uuid)?.enabled);
+        const fits = held && !held.done && bar.showing() && (held.from === api || !host.listExtensions().find((e) => e.uuid === held.uuid)?.enabled);
         if (!fits) {
             drop.finish(0);
             return false;
         }
         open(nearest((bar.horizontal() ? x : y) - held.grab[side()]));
+        if (!spot) {
+            drop.finish(0);
+            return false;
+        }
         held.done = true;
         if (held.from === api) land(x, y);
         else bar.receive(held, spot, { x: x - held.grab.x, y: y - held.grab.y });

@@ -901,10 +901,11 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
                 syncBars();
                 return true;
             },
+            left: () => queueFit(), // a full bar has the room of the plus signs again
         });
         inbarSync = () => inbar.sync();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
-        // The popup editor shows the plus signs too, and takes the place of the tray.
+        // The popup editor takes the place of the plus signs and the tray.
         editor.popover.connect('show', () => {
             inbar.closeTray();
             inbar.sync();

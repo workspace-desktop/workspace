@@ -726,6 +726,7 @@ tray with all extensions and a spacer, and what you pick lands in that gap. Drag
 it, also to another bar, or pull it off the bar to remove it. Its settings stay in `items[]` for
 the next time. A right-click on a part opens its context menu (move / nudge / remove), and one on
 the bar's background has **Edit bar…**, whose **Extensions** section lists the same parts.
+While that editor is open, its bar shows no plus signs and neither gives nor takes parts by dragging.
 
 ### Spacers
 

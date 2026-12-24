@@ -10,7 +10,7 @@
 // bar is (the Core's Outputs1.BarPlaces). All places here are in pixels of the
 // screen, and #here() turns them into the window's.
 
-import Cairo from 'gi://cairo';
+import Cairo from 'cairo';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
