@@ -689,6 +689,8 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   The app menu (`app-menu@workspace`) reads `style`: `"kickoff"` (categories, the
   default), `"tiles"` (an A to Z list and pinned tiles), `"columns"` (pinned apps
   on the left, your folders, Settings and Search on the right) or `"centered"`.
+  The columns menu sits directly on a bar that runs along the whole top or bottom
+  edge. Every other menu keeps a small gap to its bar.
   `label` puts a word of up to 16 characters next to the button's icon. A bar on
   the left or right edge shows the icon alone.
   The taskbar (`taskbar@workspace`) reads `titles`: `true` gives every open window

@@ -80,6 +80,7 @@ Widgets:
 | `.start-tiles` / `.start-centered` / `.start-columns` / `.start-kickoff` | the app menu's popover in each style |
 | `.start-tile` / `.start-cell` / `.start-list` / `.start-heading` | the app menu's pinned tiles (tiles style), pinned cells (centered style), A to Z list and section headings |
 | `.start-button` / `.start-labelled` / `.start-word` | the app menu's button, the same button while it shows a word, and that word. The menu is a child of the button, so set text styles on `.start-word` |
+| `.start-on-bottom` / `.start-on-top` | the columns popover while it sits on its bar. The shell makes the corners at the bar square |
 | `.start-header` / `.start-face` / `.start-user` | the columns style: the strip at the top, the user's picture and name |
 | `.start-apps` / `.start-app` / `.start-places` | the columns style: the left side, one of its rows, and the right side with folders, Settings and Search |
 | `.start-search-field` | the search field the app menu adds next to its button |

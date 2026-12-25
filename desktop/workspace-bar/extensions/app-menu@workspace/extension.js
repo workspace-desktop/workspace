@@ -1,4 +1,4 @@
-import { barPopover, positionAway } from '../../popover.js';
+import { MENU_GAP, barPopover, positionAway } from '../../popover.js';
 import { isClosedError } from '../../subprocess.js';
 
 // Application Launcher, a start menu on a bar button. Four styles, chosen per
@@ -155,6 +155,12 @@ export function enable(ctx) {
         // (EXTENSIONS.md#hot-reload), not serve the old sheet until restart.
         let provider = display._workspaceAppMenuCssProvider;
         if (!provider) {
+            // Square corners where the menu sits on the bar, in every theme.
+            const corners = new Gtk.CssProvider();
+            corners.load_from_string(
+                '.start-on-bottom > contents, .start-on-bottom .start-footer { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }' +
+                '.start-on-top > contents, .start-on-top .start-header { border-top-left-radius: 0; border-top-right-radius: 0; }');
+            Gtk.StyleContext.add_provider_for_display(display, corners, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
             provider = new Gtk.CssProvider();
             display._workspaceAppMenuCssProvider = provider;
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -373,7 +379,10 @@ export function enable(ctx) {
     };
 
     // ---- panel ---------------------------------------------------------------------
-    const pop = barPopover(Gtk);
+    // The columns menu sits on a bar that runs along the whole top or bottom edge.
+    const onBar = () => style === 'columns' && ctx.barFill === true && ['top', 'bottom'].includes(ctx.barEdge)
+        && Object.values(ctx.barMargin ?? {}).every((m) => !m);
+    const pop = barPopover(Gtk, { gap: () => (onBar() ? 0 : MENU_GAP) });
     pop.add_css_class('workspace-menu');
     pop.add_css_class(`start-${style}`);
     pop.set_parent(btn);
@@ -1168,6 +1177,14 @@ export function enable(ctx) {
         const x = Math.round(root.get_width() / 2 - bounds.get_x());
         pop.set_pointing_to(new Gdk.Rectangle({ x: x - 1, y: 0, width: 2, height: btn.get_height() }));
     };
+    // The columns menu on its bar starts where its button does.
+    const sitOnBar = () => {
+        pop.halign = onBar() ? Gtk.Align.START : Gtk.Align.FILL;
+        for (const edge of ['top', 'bottom']) {
+            if (onBar() && edge === ctx.barEdge) pop.add_css_class(`start-on-${edge}`);
+            else pop.remove_css_class(`start-on-${edge}`);
+        }
+    };
     ctx.connect(btn, 'clicked', () => {
         if (pop.get_visible()) {
             pop.popdown();
@@ -1177,6 +1194,7 @@ export function enable(ctx) {
         panel.onOpen();
         if (style !== 'kickoff') pop.set_position(positionAway(Gtk, ctx.barEdge));
         if (style === 'centered') centerOnScreen();
+        if (style === 'columns') sitOnBar();
         pop.popup();
         panel.focus.grab_focus();
     });
