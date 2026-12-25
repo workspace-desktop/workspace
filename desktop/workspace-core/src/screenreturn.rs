@@ -33,8 +33,7 @@ use crate::state::WorkspaceCore;
 #[derive(Clone, Debug)]
 pub struct Away<W = Window> {
     pub window: W,
-    /// The monitor's identity key (`MonitorIdentity::key`), or the connector name
-    /// for a screen without one.
+    /// Which monitor that was, see [`output_identity`].
     pub identity: String,
     /// The workspace it was on (`Workspace::stable_id`).
     pub workspace: u64,
@@ -52,7 +51,7 @@ pub struct Away<W = Window> {
 
 /// The identity a returning screen is matched by: the EDID identity, else the
 /// connector name. Two monitors can have the same EDID, and then the windows of one
-/// would be back at once, on the other. Those go by their connector too.
+/// would be back at once, on the other. `session_key` tells those apart.
 pub fn output_identity(output: &Output, displays: &DisplayState) -> String {
     let Some(meta) = output.user_data().get::<crate::displays::OutputMeta>() else {
         return output.name();
@@ -599,7 +598,8 @@ mod tests {
         let (mode, scale) = ((2560, 1440), Scale::Fractional(1.25));
         let normal = Transform::Normal;
         plug(&mut state, "DP-5", DP3_ID, mode, normal, scale, (0, 0));
-        state.displays.twins.insert(DP3_KEY.into());
+        let places = ["DP-3", "DP-5"].map(String::from).to_vec();
+        state.displays.places.insert(DP3_KEY.into(), places);
         let main = output(&state, "DP-3");
         let dead = state.space.output_geometry(&main).unwrap();
         let key = output_identity(&main, &state.displays);

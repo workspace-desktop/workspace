@@ -308,8 +308,11 @@ pub fn assign_profile(
             out.insert(connector.clone(), sanitize(profile.monitors[i].clone()));
         }
     }
-    // Pass 2: identity-only matches for whoever is left (the port-swap case).
-    for (connector, identity) in present {
+    // Pass 2: identity-only matches for whoever is left (the port-swap case), in
+    // order, so that twins behind a dock do not swap sides.
+    let mut left: Vec<_> = present.iter().collect();
+    left.sort_by_key(|(connector, _)| *connector);
+    for (connector, identity) in left {
         if out.contains_key(connector) {
             continue;
         }
@@ -617,11 +620,13 @@ pub struct DisplayState {
     pub phantom: HashMap<String, String>,
     /// How the screens stood this session, for each set of monitors (by
     /// [`Self::session_key`]). Used for a set nobody saved an arrangement for: a
-    /// monitor that sleeps leaves it for a moment.
+    /// monitor that sleeps leaves it for a moment. Empty again once the user saves
+    /// an arrangement.
     pub seen: DisplaysFile,
-    /// Identity keys that two monitors had at the same time: one model, no serial
-    /// number. Only the connector tells those apart.
-    pub twins: HashSet<String>,
+    /// The connectors of the monitors with one identity key, in the order they came.
+    /// Monitors of one model without a serial number share a key. One that comes on a
+    /// new connector, as behind a dock, takes the place of one that is gone.
+    pub places: HashMap<String, Vec<String>>,
 }
 
 impl DisplayState {
@@ -660,10 +665,8 @@ impl DisplayState {
         if let Some(confirmed) = self.pending_revert.take() {
             self.desired = confirmed;
         }
+        self.take_places();
         let fp = self.current_fingerprint();
-        // Sorted, so the same key twice stands side by side.
-        let twins = fp.windows(2).filter(|pair| pair[0] == pair[1]);
-        self.twins.extend(twins.map(|pair| pair[0].clone()));
         let Some(profile) = self.file.matching_profile(&fp) else {
             // No saved arrangement for this exact set: drop config for departed
             // monitors but KEEP the survivors' settings — plugging an unknown
@@ -693,16 +696,36 @@ impl DisplayState {
         true
     }
 
-    /// What tells a monitor on `connector` from every other one in this session: its
-    /// identity key, and the connector when two had the same key.
-    pub fn session_key(&self, connector: &str, identity: &MonitorIdentity) -> String {
-        let key = identity.key();
-        if self.twins.contains(&key) {
-            return format!("{key}|{connector}");
+    /// See [`Self::places`].
+    fn take_places(&mut self) {
+        let connected = &self.connected;
+        let mut names: Vec<_> = connected.iter().collect();
+        names.sort_by_key(|(name, _)| *name);
+        for (name, identity) in names {
+            let places = self.places.entry(identity.key()).or_default();
+            if places.contains(name) {
+                continue;
+            }
+            let gone = |place: &String| connected.get(place) != Some(identity);
+            match places.iter().position(gone) {
+                Some(free) => places[free] = name.clone(),
+                None => places.push(name.clone()),
+            }
         }
-        key
     }
 
+    /// What tells a monitor on `connector` from every other one in this session: its
+    /// identity key, and its number for a second one with the same key.
+    pub fn session_key(&self, connector: &str, identity: &MonitorIdentity) -> String {
+        let key = identity.key();
+        let places = self.places.get(&key);
+        match places.and_then(|p| p.iter().position(|c| c == connector)) {
+            Some(number @ 1..) => format!("{key}|{number}"),
+            _ => key,
+        }
+    }
+
+    /// [`Self::current_fingerprint`], with [`Self::session_key`].
     fn session_fingerprint(&self) -> Vec<String> {
         let all = self.connected.iter();
         let mut keys: Vec<_> = all.map(|(name, id)| self.session_key(name, id)).collect();
@@ -739,9 +762,14 @@ impl DisplayState {
                 self.primary = primary.map(str::to_string);
             }
         }
+        if self.desired.is_empty() {
+            return;
+        }
+        let mut monitors: Vec<_> = self.desired.values().cloned().collect();
+        monitors.sort_by(|a, b| a.connector.cmp(&b.connector));
         self.seen.upsert_profile(Profile {
             fingerprint: self.session_fingerprint(),
-            monitors: self.desired.values().cloned().collect(),
+            monitors,
         });
     }
 
@@ -889,6 +917,9 @@ impl DisplayState {
     /// Build the profile for the current connected set from `desired` (re-keyed
     /// by identity) and persist it. Never writes over a corrupt file.
     pub fn save_current_profile(&mut self) {
+        // The user decides. What was noted before must not undo it when a monitor
+        // comes back.
+        self.seen.profiles.clear();
         if self.load_corrupt {
             tracing::warn!(
                 "displays: not saving — the existing displays.json is unparseable; move it aside first"
@@ -1860,7 +1891,8 @@ mod tests {
                 ds.connected.insert(name.to_string(), id.clone());
             }
             assert!(!ds.resolve_from_profiles());
-            assert_eq!(ds.twins.is_empty(), serials[0] != serials[1]);
+            let keys: HashSet<_> = ds.session_fingerprint().into_iter().collect();
+            assert_eq!(keys.len(), 3);
             note(&mut ds, &all, "DP-1");
             // Each one sleeps, twice. The other two stay where they are.
             for i in [0, 1, 2, 0, 1, 2] {
@@ -1906,6 +1938,66 @@ mod tests {
             ds.resolve_from_profiles();
             assert_eq!(ds.desired["DP-2"].position, (x, 0));
         }
+    }
+
+    /// The user changes the laptop's own screen while the monitor is away. The older
+    /// note of both must not undo that.
+    #[test]
+    fn a_saved_change_outlives_the_notes() {
+        let mut ds = DisplayState::default();
+        let ids = [id("LAP", "panel", "1"), id("DEL", "U2720Q", "2")];
+        ds.connected.insert("eDP-1".into(), ids[0].clone());
+        ds.connected.insert("DP-1".into(), ids[1].clone());
+        ds.resolve_from_profiles();
+        note(&mut ds, &[("eDP-1", 0), ("DP-1", 1920)], "eDP-1");
+        ds.connected.remove("DP-1");
+        ds.resolve_from_profiles();
+        note(&mut ds, &[("eDP-1", 0)], "eDP-1");
+        ds.desired.get_mut("eDP-1").unwrap().scale = 1.5;
+        ds.save_current_profile();
+        note(&mut ds, &[("eDP-1", 0)], "eDP-1");
+        ds.connected.insert("DP-1".into(), ids[1].clone());
+        assert!(!ds.resolve_from_profiles());
+        assert_eq!(ds.desired["eDP-1"].scale, 1.5);
+    }
+
+    /// A dock can give its monitors new connectors each time.
+    #[test]
+    fn twins_behind_a_dock_keep_their_sides() {
+        let mut ds = DisplayState::default();
+        let twin = id("DEL", "U2720Q", "");
+        let plug = |ds: &mut DisplayState, names: [&str; 2]| {
+            ds.connected.clear();
+            ds.resolve_from_profiles();
+            ds.connected = names.map(|n| (n.to_string(), twin.clone())).into();
+            ds.resolve_from_profiles();
+            names.map(|n| ds.session_key(n, &twin))
+        };
+        let keys = plug(&mut ds, ["DP-5", "DP-6"]);
+        assert_ne!(keys[0], keys[1]);
+        note(&mut ds, &[("DP-5", 0), ("DP-6", 1920)], "DP-5");
+        assert_eq!(plug(&mut ds, ["DP-7", "DP-8"]), keys);
+        assert_eq!(ds.desired["DP-7"].position, (0, 0));
+        assert_eq!(ds.desired["DP-8"].position, (1920, 0));
+        assert_eq!(ds.places.len(), 1);
+        assert_eq!(ds.places[&twin.key()].len(), 2);
+    }
+
+    /// The windows of a monitor that sleeps wait under its key. A second one of the same
+    /// kind must not change that.
+    #[test]
+    fn a_monitor_keeps_its_key_when_a_twin_comes() {
+        let mut ds = DisplayState::default();
+        let twin = id("DEL", "U2720Q", "");
+        ds.connected.insert("DP-2".into(), twin.clone());
+        ds.resolve_from_profiles();
+        let key = ds.session_key("DP-2", &twin);
+        ds.connected.clear();
+        ds.resolve_from_profiles();
+        ds.connected = ["DP-1", "DP-2"].map(|n| (n.into(), twin.clone())).into();
+        ds.resolve_from_profiles();
+        assert_eq!(ds.session_key("DP-2", &twin), key);
+        assert_ne!(ds.session_key("DP-1", &twin), key);
     }
 
     #[test]

@@ -868,6 +868,7 @@ fn device_added(
     // windows they had, as in `device_changed`.
     if state.return_away() {
         state.arrange_all();
+        state.refresh_windows_snapshot(); // each window names its screen
     }
     state.refresh_outputs_snapshot();
 
@@ -4635,6 +4636,7 @@ pub(crate) fn realize_output_config(state: &mut WorkspaceCore) {
     // A screen the user turned back on takes back its windows.
     state.return_away();
     state.arrange_all();
+    state.refresh_windows_snapshot(); // each window names its screen
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
@@ -5123,7 +5125,7 @@ fn reconcile_connectors_inner(
         .filter(|(conn, _)| {
             !stale_names
                 .get(*conn)
-                .is_some_and(|name| state.displays.mirrors.contains_key(name))
+                .is_some_and(|name| mirrors.contains_key(name))
         })
         .map(|(conn, geo)| (*geo, stale_names.get(conn) == Some(&state.main_screen)))
         .collect();
