@@ -1,7 +1,8 @@
 // The Displays page against a fake org.workspacedesktop.Outputs1 on a PRIVATE bus and a
 // private headless display (gtk4-broadwayd), with a three-screen layout: picking
 // another screen updates the rows in place, a click on the layout is not an edit,
-// Join / Mirror rewrite the layout, and Apply sends it with confirm.
+// Join / Mirror rewrite the layout, a new size keeps the screens side by side, and
+// Apply sends it with confirm.
 // Run: dbus-run-session -- gjs -m desktop/workspace-settings/tests/displays.test.gjs
 // Without gtk4-broadwayd it prints "SKIP:" and exits 77 (the automake skip code).
 
@@ -120,6 +121,40 @@ async function runChild() {
         const inside = lib.toWorking({ outputs: [out('A', 0, 0, { width: 2560, height: 1440, modes: [{ width: 2560, height: 1440, refresh_mhz: 60000 }], current_mode: { width: 2560, height: 1440, refresh_mhz: 60000 } }), out('B', 200, 200)] });
         lib.snapAndResolve(inside, inside[1]);
         assert(inside[1].y === 1440 && inside[0].y === 0, `below the larger one, not over it: ${inside[1].x},${inside[1].y}`);
+        // Every change leaves the screens side by side: a gap would stop the pointer, and
+        // the Core refuses an overlap.
+        const places = (outputs, change) => {
+            const w = lib.toWorking({ outputs });
+            change(w);
+            return w.filter((o) => o.enabled).map((o) => `${o.x},${o.y}`).join(' ');
+        };
+        const resize = (i, values) => (w) => {
+            const old = lib.logicalSize(w[i]);
+            Object.assign(w[i], values);
+            lib.followSize(w, w[i], old);
+        };
+        const without = (i) => (w) => { w[i].enabled = false; lib.settle(w); };
+        const row = [out('A', 0, 0), out('B', 1920, 0), out('C', 3840, 0)];
+        const below = [out('A', 0, 0), out('B', 1920, 0), out('L', 960, 1080)];
+        for (const [what, outputs, change, want] of [
+            ['a smaller screen on top', STATE.outputs, resize(1, { scale: 1.5 }), '0,800 1080,0 1080,720'],
+            ['a smaller screen on the left', STATE.outputs, resize(0, { scale: 1.25 }), '0,800 864,0 864,1080'],
+            ['a turned screen', STATE.outputs, resize(0, { orientation: 'normal' }), '0,800 1920,0 1920,1080'],
+            ['a larger screen', [out('A', 0, 0, { scale: 1.5 }), out('B', 1280, 0)], resize(0, { scale: 1 }), '0,0 1920,0'],
+            ['a size with a fraction', row, resize(0, { scale: 1.75 }), '0,0 1098,0 3018,0'],
+            ['one below two, where only one got smaller', below, resize(0, { scale: 1.5 }), '0,0 1280,0 960,1080'],
+            ['a size that is not used', row, (w) => { w[1].mirror_of = 'A'; resize(1, { scale: 2 })(w); }, '0,0 1920,0 3840,0'],
+            ['the middle one is off', row, without(1), '0,0 1920,0'],
+            ['the middle one is on again', row, (w) => { without(1)(w); w[1].enabled = true; lib.joinIn(w, w[1]); }, '0,0 3840,0 1920,0'],
+            ['the last one is on again', row, (w) => { without(2)(w); w[2].enabled = true; lib.joinIn(w, w[2]); }, '0,0 1920,0 3840,0'],
+            ['no copy any more', [row[0], out('B', 0, 0)], (w) => lib.joinIn(w, w[1]), '0,0 1920,0'],
+            ['dropped far away', [row[0], out('B', 5000, 300)], (w) => lib.snapAndResolve(w, w[1]), '0,0 1920,300'],
+            ['the middle one is dropped at the end', row, (w) => { w[1].x = 5800; lib.snapAndResolve(w, w[1]); }, '0,0 3840,0 1920,0'],
+            ['only at a corner', [row[0], out('B', 1920, 1070)], (w) => lib.settle(w), '0,0 1920,1016'],
+        ]) {
+            const got = places(outputs, change);
+            assert(got === want, `${what}: ${got}, not ${want}`);
+        }
         assert(lib.scalesFor({ scale: 1.3 }).includes(1.3), 'a hand-edited scale shows as itself');
         assert(lib.ratesFor(w[2])[0].refresh_mhz === 119998, 'the fastest rate comes first');
         const near = [{ refresh_mhz: 60000 }, { refresh_mhz: 59940 }];
@@ -130,6 +165,12 @@ async function runChild() {
 
     // --- the fake Core ---
     const applied = [];
+    const answers = []; // what the Core says next, instead of ok
+    const called = [];
+    const answer = (name) => {
+        called.push(name);
+        return answers.shift() ?? 'ok';
+    };
     const core = Gio.DBusExportedObject.wrapJSObject(`<node><interface name="org.workspacedesktop.Outputs1">
       <method name="GetState"><arg type="s" direction="out"/></method>
       <method name="Apply"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
@@ -138,9 +179,9 @@ async function runChild() {
       <signal name="Changed"/>
     </interface></node>`, {
         GetState() { return JSON.stringify(STATE); },
-        Apply(json) { applied.push(JSON.parse(json)); return 'ok'; },
-        Confirm() { return 'ok'; },
-        Revert() { return 'ok'; },
+        Apply(json) { applied.push(JSON.parse(json)); return answers.shift() ?? 'ok'; },
+        Confirm() { return answer('Confirm'); },
+        Revert() { return answer('Revert'); },
     });
     core.export(Gio.DBus.session, '/org/workspacedesktop/Outputs');
     await new Promise((resolve, reject) => Gio.DBus.session.own_name('org.workspacedesktop.Core',
@@ -149,9 +190,10 @@ async function runChild() {
     const Gtk = (await import('gi://Gtk?version=4.0')).default;
     Gtk.init();
     const teardowns = [];
+    const problems = [];
     const win = new Gtk.Window({ default_width: 760, default_height: 900 });
     const pageWidget = lib.default.build({
-        getWindow: () => win, oops: (m) => { throw new Error(m); }, onTeardown: (fn) => teardowns.push(fn),
+        getWindow: () => win, oops: (m) => problems.push(m), onTeardown: (fn) => teardowns.push(fn),
     });
     win.set_child(pageWidget);
     win.present();
@@ -215,22 +257,56 @@ async function runChild() {
     d.primarySwitch.set_active(true);
     assert(d.working().filter((o) => o.primary).map((o) => o.name).join() === 'DP-1', 'one primary: screen 1');
 
-    // Apply sends the layout with confirm, and the Keep / Revert row comes up.
+    // A new scale moves the screens beside it.
+    d.modeControl.buttons[1].set_active(true);
+    d.modeControl.buttons[0].set_active(true);
+    d.scale.widget.set_selected(d.scale.scales.indexOf(1.5));
+    assert(d.working().map((o) => o.x).join() === '0,720,2640', `the row closes up: ${d.working().map((o) => o.x)}`);
+
+    // The Core says no: the page shows why, and there is nothing to keep.
+    answers.push('error: no such mode');
     d.apply();
-    await until(() => applied.length === 1 && d.revertShown(), 'Apply reaches the Core and asks to keep');
+    await until(() => problems.length === 1, 'a refused Apply is told');
+    assert(problems[0] === 'no such mode' && !d.question() && d.isDirty(), 'the edits stay');
+
+    // Apply sends the layout with confirm, and a window asks to keep it.
+    d.apply();
+    await until(() => applied.length === 2 && d.question(), 'Apply reaches the Core and asks to keep');
+    applied.shift();
     assert(applied[0].confirm === true, 'Apply asks the Core for its revert watchdog');
     assert(applied[0].outputs.filter((o) => o.primary).map((o) => o.name).join() === 'DP-1', 'Apply sends the new primary');
     assert(applied[0].outputs.every((o) => Array.isArray(o.position) && o.mode), 'every screen has a position and a mode');
+    assert(applied[0].outputs.map((o) => o.position[0]).join() === '0,720,2640', 'and the new places');
+    assert(/^The old ones come back in (30|29) seconds\.$/.test(d.question()._text.label), 'the time left');
 
     // A screen is unplugged while the question shows. The page follows after the answer.
     STATE.outputs.pop();
     core.emit_signal('Changed', null);
     await wait(100);
-    assert(d.revertShown() && d.screenRows().size === 3, 'the question stays');
-    all(pageWidget, (c) => c instanceof Gtk.Button && c.get_label() === 'Keep changes')[0].emit('clicked');
-    await until(() => !d.revertShown() && d.screenRows().size === 2, 'Keep changes shows the screens there are now');
+    assert(d.question() && d.screenRows().size === 3, 'the question stays');
+    answers.push('error: no connection');
+    d.question()._buttons[1].emit('clicked');
+    await until(() => problems.length === 2, 'an answer that did not arrive is told');
+    assert(d.question(), 'and the question stays for another try');
+    d.question()._buttons[1].emit('clicked');
+    await until(() => !d.question() && d.screenRows().size === 2, 'Keep shows the screens there are now');
+    assert(called.join() === 'Confirm,Confirm', 'Keep confirms');
+
+    // Go back asks the Core for the old arrangement.
+    d.dragTile('DP-2', 400, 0);
+    d.apply();
+    await until(() => d.question(), 'the next question');
+    d.question()._buttons[0].emit('clicked');
+    await until(() => !d.question() && !d.isDirty(), 'Go back shows the old arrangement');
+    assert(called.at(-1) === 'Revert', 'Go back reverts');
+
+    // Closing Settings takes the question along. The Core goes back by itself.
+    d.dragTile('DP-2', 400, 0);
+    d.apply();
+    await until(() => d.question(), 'the last question');
 
     for (const fn of teardowns) fn();
+    assert(!d.question() && called.length === 3, 'no answer from a closed page');
     win.destroy();
     print('displays.test.gjs: all assertions passed');
 }

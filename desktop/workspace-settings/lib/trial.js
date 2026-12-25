@@ -44,24 +44,57 @@ export function trialApply(ctx, { reason, what, apply, onRevert = null, files = 
     return null;
 }
 
-function showKeepDialog(ctx, { what, dir, onRevert, files }) {
-    const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
+/**
+ * Ask to keep a change that is already made. `text` gets the time left, like "30 seconds".
+ * `keep` and `back` run on the answer, `late` when there was none in time. The window
+ * stays until its `_end()`.
+ */
+export function askToKeep(parent, { title, text, keep, back, late = back }) {
     // The deadline is a point in time, not a count of ticks: a page busy loading
     // thumbnails delays the ticks, and the countdown must not stretch with it.
     const deadline = GLib.get_monotonic_time() + TRIAL_SECONDS * GLib.USEC_PER_SEC;
     const left = () => Math.max(0, (deadline - GLib.get_monotonic_time()) / GLib.USEC_PER_SEC);
-    const text = () => {
+    const words = () => {
         const n = Math.ceil(left());
-        return `Your old setup comes back in ${n} second${n === 1 ? '' : 's'}.`;
+        return text(`${n} second${n === 1 ? '' : 's'}`);
     };
+    const win = questionWindow(parent, {
+        title, text: words(), escape: back,
+        buttons: [['Go back', null, back], ['Keep', 'suggested-action', keep]],
+    });
+    win.add_css_class('workspace-trial');
+    const bar = new Gtk.ProgressBar({ fraction: 1, margin_top: 4 });
+    bar.add_css_class('settings-question-time');
+    win._body.append(bar);
+    // The text says the same, and a screen reader should not read out a moving bar.
+    bar.update_state([Gtk.AccessibleState.HIDDEN], [true]);
 
-    let timer = 0;
-    const end = () => {
+    let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+        if (left() <= 0) {
+            timer = 0;
+            late();
+            return GLib.SOURCE_REMOVE;
+        }
+        win._text.set_label(words());
+        bar.set_fraction(left() / TRIAL_SECONDS);
+        return GLib.SOURCE_CONTINUE;
+    });
+    win._end = () => {
         if (timer) GLib.source_remove(timer);
         timer = 0;
+        win.destroy();
+    };
+    win.present();
+    win._buttons[1].grab_focus();
+    return win;
+}
+
+function showKeepDialog(ctx, { what, dir, onRevert, files }) {
+    const parent = typeof ctx?.getWindow === 'function' ? ctx.getWindow() : null;
+    const end = () => {
         if (activeTrial !== win) return false;
         activeTrial = null;
-        win.destroy();
+        win._end();
         return true;
     };
     const revert = () => {
@@ -77,30 +110,11 @@ function showKeepDialog(ctx, { what, dir, onRevert, files }) {
     };
     // Modal over Settings: nothing else changes the arrangement until this is
     // answered, so the revert restores exactly what the trial replaced.
-    const win = questionWindow(parent, {
-        title: `Keep ${what}?`, text: text(), escape: revert,
-        buttons: [['Go back', null, revert], ['Keep', 'suggested-action', end]],
+    const win = askToKeep(parent, {
+        title: `Keep ${what}?`, text: (left) => `Your old setup comes back in ${left}.`,
+        keep: end, back: revert,
     });
     activeTrial = win;
-    win.add_css_class('workspace-trial');
-    const bar = new Gtk.ProgressBar({ fraction: 1, margin_top: 4 });
-    bar.add_css_class('settings-question-time');
-    win._body.append(bar);
-    // The text says the same, and a screen reader should not read out a moving bar.
-    bar.update_state([Gtk.AccessibleState.HIDDEN], [true]);
-
-    timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-        if (left() <= 0) {
-            timer = 0;
-            revert();
-            return GLib.SOURCE_REMOVE;
-        }
-        win._text.set_label(text());
-        bar.set_fraction(left() / TRIAL_SECONDS);
-        return GLib.SOURCE_CONTINUE;
-    });
     // Closing Settings is no answer, so the old setup comes back, as the text says.
     if (typeof ctx?.onTeardown === 'function') ctx.onTeardown(revert);
-    win.present();
-    win._buttons[1].grab_focus();
 }
