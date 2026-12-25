@@ -273,6 +273,11 @@ check('a row says what the app plays', () => {
         jsonStream(6, { 'application.name': 'PipeWire ALSA [game]', 'media.name': 'ALSA Playback' }),
         jsonStream(7, { 'application.name': 'Tool', 'media.name': 'Tool' }),
     ), [['game', '', [6]], ['mpv', 'Blue hour.flac', [5]], ['Tool', '', [7]]]);
+    const name = 'a program with a name of forty-one letters';
+    assert.deepEqual(media(
+        jsonStream(8, { 'application.name': `PipeWire ALSA [${name}]` }),
+        jsonStream(9, { 'application.name': 'PipeWire ALSA [ ]', 'application.process.binary': 'beep' }),
+    ).map((row) => row[0]).sort(), [name, 'beep']);
 });
 
 check('a sandboxed app gets its icon from the id the portal gave it', () => {
@@ -289,6 +294,12 @@ check('level bars: every row before a second stream, and a cap', () => {
     assert.equal(mixerMeters([row('a', ...Array(100).keys())]).size, MIXER_MAX_METERS);
     assert.deepEqual([...mixerMeters([])], []);
     assert.ok(mixerMeterArgv(7).includes('--monitor-stream=7'));
+});
+
+check('a level bar never records the microphone when its stream is gone', () => {
+    for (const property of ['node.dont-fallback=true', 'node.dont-reconnect=true']) {
+        assert.ok(mixerMeterArgv(7).includes(`--property=${property}`), property);
+    }
 });
 
 check('a level is the loudest sample on a decibel scale', () => {

@@ -130,9 +130,10 @@ export function parseSinksJson(text) {
 }
 
 // The PipeWire plugin for ALSA names every stream "PipeWire ALSA [program]".
-const ALSA_NAME = /^PipeWire ALSA \[(.+)\]$/;
+const ALSA_NAME = /^PipeWire ALSA \[(.*)\]$/s;
 function streamLabel(s) {
-    return sanitizeLabel(s.appName).replace(ALSA_NAME, '$1') || sanitizeLabel(s.binary) || sanitizeLabel(s.mediaName) || 'Unknown app';
+    const alsa = typeof s.appName === 'string' ? s.appName.match(ALSA_NAME) : null;
+    return sanitizeLabel(alsa ? alsa[1] : s.appName) || sanitizeLabel(s.binary) || sanitizeLabel(s.mediaName) || 'Unknown app';
 }
 
 function streamIcons(s) {
@@ -267,11 +268,15 @@ export function mixerMeters(groups, max = MIXER_MAX_METERS) {
 }
 
 // Records one stream. resample.peaks makes PipeWire send the peak of each stretch
-// instead of the sound itself, so this is METER_RATE numbers a second.
+// instead of the sound itself, so this is METER_RATE numbers a second. When the
+// stream is gone, WirePlumber gives a recorder the default input, the microphone.
+// The two node.dont properties end the recording instead.
 const METER_RATE = 20;
 export function mixerMeterArgv(index) {
     return ['parec', '--raw', `--monitor-stream=${index}`, '--format=s16le', `--rate=${METER_RATE}`, '--channels=1',
-        '--latency-msec=50', '--property=resample.peaks=true', '--client-name=Workspace volume levels'];
+        '--latency-msec=50', '--property=resample.peaks=true', '--property=stream.monitor=true',
+        '--property=node.dont-fallback=true', '--property=node.dont-reconnect=true',
+        '--client-name=Workspace volume levels'];
 }
 
 // The loudest of some s16le samples as 0..1, on a decibel scale that starts at
@@ -310,8 +315,8 @@ export function watchAudio(ctx, life, listener) {
     });
 }
 
-// Calls onLevel with a stream's level until the returned function is called or the
-// stream ends.
+// Calls onLevel with a stream's level until the returned function is called, and
+// with null if the recording ends by itself before that.
 function watchLevel(ctx, life, index, onLevel) {
     const { Gio, GLib } = ctx;
     let proc;
@@ -334,6 +339,7 @@ function watchLevel(ctx, life, index, onLevel) {
             if (bytes.get_size() > 0) chunk = bytes.toArray();
         } catch (e) { /* the page closed */ }
         if (!chunk || stopped) {
+            if (!stopped) onLevel(null);
             stop();
             try { stdout.close(null); } catch (e) { /* already closed */ }
             return;
@@ -348,6 +354,9 @@ function watchLevel(ctx, life, index, onLevel) {
 const WRITE_HOLD_MS = 400;
 // How far a level bar falls per reading, so that it does not flicker.
 const METER_FALL = 0.08;
+// The least time between two starts of level bars, for a program that opens and
+// closes streams without end.
+const METER_GAP_MS = 1000;
 const DEFAULT_ICON = 'audio-x-generic-symbolic';
 const ELLIPSIZE_END = 3; // Pango.EllipsizeMode.END
 export const MIXER_ICON_CACHE_MAX = 256;
@@ -484,23 +493,34 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
     }
 
     function syncMeters(groups) {
+        const { meters, startMeters } = session;
         const wanted = mixerMeters(groups);
-        const { meters, life } = session;
         for (const [index, meter] of meters) {
-            if (wanted.has(index)) continue;
+            if (wanted.has(index)) {
+                meter.key = wanted.get(index);
+                continue;
+            }
             meter.stop();
             meters.delete(index);
         }
-        for (const [index, key] of wanted) {
+        session.wantedMeters = wanted;
+        if (wanted.size > meters.size) startMeters(startMissingMeters);
+        for (const r of rows.values()) showLevel(r);
+    }
+
+    // One that ended by itself stays in the list until its stream is gone, so it is
+    // not started again.
+    function startMissingMeters() {
+        const { life, meters, wantedMeters } = session;
+        for (const [index, key] of wantedMeters) {
             if (meters.has(index)) continue;
             const meter = { key, level: 0, stop: null };
             meters.set(index, meter);
             meter.stop = watchLevel(ctx, life, index, (level) => {
-                meter.level = Math.max(level, meter.level - METER_FALL);
-                showLevel(rows.get(key));
+                meter.level = level === null ? 0 : Math.max(level, meter.level - METER_FALL);
+                showLevel(rows.get(meter.key));
             });
         }
-        for (const r of rows.values()) showLevel(r);
     }
 
     function showLevel(r) {
@@ -839,6 +859,8 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             life,
             pendingVolumes: new Map(),
             meters: new Map(),
+            wantedMeters: new Map(),
+            startMeters: throttler(ctx, life, 0, METER_GAP_MS),
             flushSoon: debouncer(ctx, life, 60),
             refreshStreams: streams.refreshSoon,
             invalidateStreams: streams.invalidate,
