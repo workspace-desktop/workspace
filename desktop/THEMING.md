@@ -103,7 +103,7 @@ Widgets:
 | `.settings-segmented` / `.settings-segment` / `.settings-choice` | a segmented control, one option, and a group of toggle buttons |
 | `.settings-badge` / `.settings-badge-on` / `.settings-problem` / `.ts-notice-warning` | Settings status labels and warnings |
 | `.qs-sub` / `.qs-sub-head` / `.qs-sub-row` / `.qs-sub-value` / `.qs-current` / `.qs-check` / `.qs-sub-sep` | quick settings drop-downs: the card, a small heading, each row, the quiet value at its right, the current row, its check mark, and the line above a "… settings" row. Rows are `qsrow` nodes, not `button`, so `.workspace-menu button` does not reach them; style `.qs-sub-row` instead |
-| `.qs-seg` / `.qs-mixer-row` / `.qs-mixer-name` | quick settings: the Outputs and Apps switch in the volume drop-down (its tabs are `qstab` nodes), and each app's row and name on the Apps page |
+| `.qs-seg` / `.qs-mixer-row` / `.qs-mixer-name` / `.qs-mixer-title` / `.qs-mixer-level` | quick settings: the Outputs and Apps switch in the volume drop-down (its tabs are `qstab` nodes), and on the Apps page each app's row, its name, what it plays, and the bar that shows how loud it is |
 | `.shot-dim` / `.shot-pill` / `.shot-region` / `.shot-hint` | screenshot overlay chrome |
 | `.shot-chosen` / `.shot-veil` | screenshot Screen mode on several screens: the frame around the chosen screen, the veil over the others |
 | `.identify-badge` / `.identify-number` / `.identify-name` | the numbered screen badges in Settings → Displays and the screenshot tool (`.shot-badge-chosen` marks the chosen screen's badge in the screenshot tool) |
