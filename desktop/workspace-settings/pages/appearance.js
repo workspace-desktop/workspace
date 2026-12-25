@@ -485,7 +485,8 @@ const PreviewAspectLayout = GObject.registerClass(class WallpaperPreviewAspectLa
     }
 });
 
-// Shipped themes + swatch colors for the preview cards (bg, accent, text). A theme
+// Shipped themes + swatch colors for the preview cards: background, accent and
+// text, then the bar and its text if the bar has colors of its own. A theme
 // without `dark` looks the same in both color schemes, and `always` says how.
 export const THEMES = [
     { id: 'workspace', name: 'Workspace', desc: 'Layered glass', file: 'config/themes/workspace.css',
@@ -498,6 +499,12 @@ export const THEMES = [
     { id: 'mono', name: 'Mono', desc: 'Near black', always: 'dark', file: 'config/themes/mono.css', sw: ['#101014', '#e0e0e0', '#ffffff'] },
     { id: 'example', name: 'Starter', desc: 'Starter CSS', always: 'dark', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
     { id: 'river', name: 'River', desc: 'Yellow and teal', always: 'light', file: 'config/themes/river.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
+    { id: 'meadow', name: 'Meadow', desc: 'Glossy blue', file: 'config/themes/meadow.css',
+        sw: ['#ffffff', '#2b61cd', '#14213d', '#2b61cd', '#ffffff'], dark: ['#1a2336', '#386bd4', '#e8eefb', '#1c3f86', '#ffffff'] },
+    { id: 'olive', name: 'Olive', desc: 'Glossy olive green', file: 'config/themes/olive.css',
+        sw: ['#fffffb', '#65743a', '#262b14', '#5c6a34', '#ffffff'], dark: ['#21251a', '#68783a', '#f0f2e4', '#434e27', '#ffffff'] },
+    { id: 'silver', name: 'Silver', desc: 'Glossy silver grey', file: 'config/themes/silver.css',
+        sw: ['#ffffff', '#5a6188', '#1f2230', '#c9ccda', '#1f2230'], dark: ['#22242d', '#6a719c', '#eeeff6', '#3b3e4d', '#ffffff'] },
 ];
 const _themeSourceCache = new Map();
 const themeSource = (t) => {
@@ -564,7 +571,7 @@ export function applyTheme(t) {
 function drawTheme(cr, w, h, t, themePreview) {
     const hex = (s) => [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16) / 255);
     const colors = themePreview.dark && t.dark ? t.dark : t.sw;
-    const [bg, accent, fg] = colors.map(c => hex(c ?? themePreview.accent));
+    const [bg, accent, fg, bar = bg, barFg = fg] = colors.map(c => hex(c ?? themePreview.accent));
     const glass = t.id === 'workspace';
     const radius = t.id === 'river' ? 0 : t.id === 'garden' ? 7 : 4;
     const rect = (x, y, width, height, r, color, alpha = 1) => {
@@ -582,10 +589,10 @@ function drawTheme(cr, w, h, t, themePreview) {
     };
     rect(0, 0, w, h, 8, bg);
     rect(0, 0, w, h, 8, accent, 0.26);
-    rect(4, 4, w - 8, 11, 4, bg);
-    rect(10, 8, 12, 3, 1, fg, 0.8);
-    rect(w / 2 - 9, 8, 18, 3, 1, fg, 0.8);
-    for (let i = 0; i < 3; i++) rect(w - 13 - i * 6, 8, 3, 3, 1.5, fg, 0.8);
+    rect(4, 4, w - 8, 11, 4, bar);
+    rect(10, 8, 12, 3, 1, barFg, 0.8);
+    rect(w / 2 - 9, 8, 18, 3, 1, barFg, 0.8);
+    for (let i = 0; i < 3; i++) rect(w - 13 - i * 6, 8, 3, 3, 1.5, barFg, 0.8);
     rect(14, 19, w - 28, h - 24, radius, bg);
     if (glass) {
         const panel = new Cairo.LinearGradient(14, 19, 32, h - 5);

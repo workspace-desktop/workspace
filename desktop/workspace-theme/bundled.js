@@ -38,6 +38,15 @@ export const BUNDLED = {
         '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',
         '5f465fba008e007b43ab636a15069de6bae90fb47834f11688b397c816db4bc9',
     ],
+    'themes/meadow.css': [
+        'b899d3c4630ce5b52e4467eb60319f67f924c1bd405ba9a5909f9718519b3997',
+    ],
+    'themes/olive.css': [
+        '761125427eed12f40fa640e00921e96128d3a8232497b3ca928b53d257b8fb5b',
+    ],
+    'themes/silver.css': [
+        '52a03ed71cffe65b8c34d0eedb6f28757ddb9d17785cbaf1e0318af26a839920',
+    ],
 };
 
 /**

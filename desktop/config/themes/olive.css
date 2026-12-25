@@ -1,0 +1,311 @@
+/* Olive. The Meadow drawing in olive green and cream. */
+
+/* The palette. Everything below it is the same in Meadow, Olive and Silver. */
+:root {
+  --workspace-surface-tint: light-dark(#5c6a34, #434e27);
+  --workspace-panel-tint: light-dark(#fffffb, #21251a);
+  --workspace-panel-fg: light-dark(#262b14, #f0f2e4);
+  --workspace-backdrop-tint: light-dark(#f2f3e4, #1a1d13);
+  --workspace-accent: light-dark(#65743a, #68783a);
+  --bar-fg: #ffffff;
+  --bar-edge: light-dark(#c3cf97, #7f8d55);
+  --bar-shine: light-dark(#ffffff2b, #ffffff1c);
+  --bar-shade: light-dark(#0000002e, #0000003d);
+  --bar-tray: light-dark(#a8a03a2e, #a8a03a26);
+  --bar-hover: #ffffff1c;
+  --bar-press: #00000038;
+  --bar-mark: #ffd25a;
+  --bar-mark-fg: #3a2700;
+  --start-edge: light-dark(#a3d69a, #6da565);
+  --start-high: light-dark(#4d9f45, #3a7a35);
+  --start: light-dark(#2f8230, #286b29);
+  --start-low: light-dark(#20651f, #1b4f1b);
+  --title-edge: light-dark(#c3cf97, #7f8d55);
+  --title-high: light-dark(#82934f, #5b6934);
+  --title: light-dark(#65743a, #4a562a);
+  --title-low: light-dark(#54622e, #3b4521);
+  --title-fg: #ffffff;
+  --page: light-dark(#f6f3e3, #22261b);
+  --pane: light-dark(#e7ebd2, #2f3622);
+  --card: light-dark(#fffffb, #2c3220);
+  --field: light-dark(#ffffff, #181b10);
+  --line: light-dark(#98a56c, #626f42);
+  --line-soft: light-dark(#cdd4b0, #474f33);
+  --face-high: light-dark(#ffffff, #454d32);
+  --face: light-dark(#f6f4e6, #3b432a);
+  --face-low: light-dark(#e4e1c9, #323923);
+  --warm-high: light-dark(#fffaf0, #524c32);
+  --warm: light-dark(#fde3b6, #5f4d2a);
+  --warm-line: light-dark(#c7821f, #d39a3c);
+  --desk: light-dark(#a3b074, #3d4628);
+  --workspace-accent-fg: #ffffff;
+  --workspace-accent-text: #ffffff;
+}
+
+/* The bar: a light top edge, a soft shine under it, and a lighter end for the tray.
+   The lengths are in px, so a bar of any thickness looks the same. */
+.bar-surface {
+  background-color: var(--workspace-surface-bg);
+  background-image:
+    linear-gradient(to right, alpha(var(--bar-tray), 0) calc(100% - 330px), var(--bar-tray) calc(100% - 250px)),
+    linear-gradient(to bottom, var(--bar-edge) 1px, var(--bar-shine) 1px, alpha(var(--bar-shine), 0) 14px, transparent calc(100% - 10px), var(--bar-shade));
+  color: var(--bar-fg);
+}
+.bar-dock {
+  background-image: linear-gradient(to bottom, var(--bar-edge) 1px, var(--bar-shine) 1px, alpha(var(--bar-shine), 0) 14px, transparent calc(100% - 10px), var(--bar-shade));
+}
+.taskbar-item { border-radius: 5px; }
+.taskbar-item:hover { background-color: var(--bar-hover); }
+.taskbar-item:active { background-color: var(--bar-press); }
+.dock-indicator, .ws-dot.active { color: var(--bar-mark); }
+.ws-dot.active, .notif-badge { background: var(--bar-mark); }
+.notif-badge { color: var(--bar-mark-fg); }
+.taskbar-active { border-bottom: 2px solid var(--bar-mark); }
+.taskbar-active-v { border-left: 2px solid var(--bar-mark); }
+.bar-surface button.suggested-action { background: var(--bar-press); color: var(--bar-fg); }
+.bar-insert-point { color: var(--bar-fg); background-color: var(--bar-hover); }
+.bar-insert-point:hover, .bar-insert-point.active { background-color: var(--bar-mark); color: var(--bar-mark-fg); }
+
+/* The start button. With a word next to its mark it starts at the edge of the bar. */
+.bar-surface .start-button {
+  background: linear-gradient(to bottom, var(--start-edge) 1px, var(--start-high) 1px, var(--start) 40%, var(--start) 65%, var(--start-low));
+  color: #ffffff;
+}
+.bar-surface .start-button.start-labelled {
+  margin: 0 4px 0 -8px;
+  padding: 0 20px 0 14px;
+  border-radius: 0 16px 16px 0;
+}
+.start-word { font-size: 1.12em; text-shadow: 0 1px 1px rgba(0,0,0,0.4); }
+.bar-surface .start-button:hover {
+  background: linear-gradient(to bottom, var(--start-edge) 1px, var(--start) 1px, var(--start-low));
+}
+.bar-surface .start-button:active { background: var(--start-low); }
+
+/* Menus, toasts and widgets */
+.magic .sheet, .shot-pill, .shot-audio-menu, .workspace-menu, .toast, .workspace-widget {
+  background: var(--workspace-panel-bg);
+  color: var(--workspace-panel-fg);
+  border-radius: 8px;
+  box-shadow: 0 5px 16px rgba(0,0,0,0.14);
+}
+.magic .sheet, .shot-pill, .shot-audio-menu, .workspace-menu, .workspace-widget, .toast:not(.toast-critical) {
+  border: 1px solid var(--line);
+  /* Without this, 125 % and 150 % can show a black line under an opaque menu. */
+  background-clip: padding-box;
+}
+.workspace-menu separator, .settings-row-sep, .settings-split-sep { background: alpha(var(--workspace-panel-fg), 0.12); }
+.workspace-menu .day-name, .day-number.other-month, .toast-app, .notif-app, .notif-when, .notif-empty { opacity: 0.8; }
+.workspace-menu .menu-item-destructive { color: light-dark(#a30e23, #ff9999); }
+.workspace-menu .menu-item, .day-number, .start-list row, .start-app, .start-cell, .start-tile, .kickoff-app,
+.workspace-launcher row, .grid-cell { border-radius: 5px; }
+.start-tile { background: var(--pane); }
+
+/* Rows under the pointer take the accent, like the chosen one. */
+.workspace-menu .menu-item:not(.menu-item-destructive):hover, .workspace-menu .start-app:hover, .start-list row:hover,
+.workspace-menu .start-cell:hover, .workspace-menu .start-tile:hover, .workspace-menu .kickoff-app:hover {
+  background: var(--workspace-accent);
+  color: var(--workspace-accent-fg);
+}
+
+/* The start menu with two columns: a colored header and footer, a tinted side */
+.start-columns { padding: 0; }
+.start-header, .start-columns .start-footer {
+  background: linear-gradient(to bottom, var(--title-edge) 1px, var(--title-high) 1px, var(--title) 45%, var(--title-low));
+  color: var(--title-fg);
+}
+.start-header { padding: 10px 12px; border-radius: 7px 7px 0 0; }
+.start-columns .start-footer { padding: 8px 10px; border-radius: 0 0 7px 7px; }
+.start-columns .start-footer button { background: alpha(var(--title-fg), 0.12); color: var(--title-fg); border: 1px solid alpha(var(--title-fg), 0.35); }
+.start-columns .start-footer button:hover { background: alpha(var(--title-fg), 0.24); }
+.start-columns .start-footer button:active { background: alpha(#000000, 0.2); }
+.start-face { border: 2px solid alpha(#ffffff, 0.85); border-radius: 5px; }
+.start-apps { padding: 8px; }
+.start-places { background: var(--pane); border-radius: 0; padding: 8px; }
+
+/* Windows of the shell: a glossy title bar over a calm page */
+.workspace-setup, .workspace-placeholder, .settings-dialog, .workspace-monitor,
+.workspace-settings, .workspace-trial, .prompt-card {
+  background: var(--page);
+  color: var(--workspace-panel-fg);
+}
+.prompt-card { border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 5px 16px rgba(0,0,0,0.14); }
+.workspace-setup .titlebar, .workspace-placeholder .titlebar, .settings-dialog .titlebar,
+.workspace-monitor .titlebar, .workspace-settings .titlebar, .workspace-trial .titlebar {
+  background: linear-gradient(to bottom, var(--title-edge) 1px, var(--title-high) 1px, var(--title) 45%, var(--title-low));
+  color: var(--title-fg);
+  border-bottom: 1px solid var(--title-low);
+}
+.titlebar label, .titlebar button image { color: var(--title-fg); }
+/* Buttons in the title bar other than minimize, maximize and close */
+.workspace-monitor .titlebar button:not(.minimize):not(.maximize):not(.close),
+.settings-dialog .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat),
+.workspace-setup .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat) {
+  background: alpha(var(--title-fg), 0.12);
+  color: var(--title-fg);
+  border: 1px solid alpha(var(--title-fg), 0.35);
+  box-shadow: none;
+  text-shadow: none;
+}
+.workspace-monitor .titlebar button:not(.minimize):not(.maximize):not(.close):hover,
+.settings-dialog .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat):hover,
+.workspace-setup .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat):hover { background: alpha(var(--title-fg), 0.24); }
+.workspace-monitor .titlebar button:not(.minimize):not(.maximize):not(.close):active,
+.workspace-monitor .titlebar button:not(.minimize):not(.maximize):not(.close):checked,
+.settings-dialog .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat):active,
+.workspace-setup .titlebar button:not(.minimize):not(.maximize):not(.close):not(.flat):active { background: alpha(#000000, 0.3); }
+.settings-sidebar { background: var(--pane); color: var(--workspace-panel-fg); }
+.settings-nav-group, .settings-sidebar row label, .settings-nav-row image,
+.apps-category-icon, .prompt-title, .prompt-body { color: var(--workspace-panel-fg); }
+.settings-nav-group, .settings-row-subtitle, .dim-label, .search-header, .search-subtitle { opacity: 0.8; }
+.settings-row, .settings-sidebar row, .workspace-setup row { border-radius: 5px; }
+.settings-row:hover, .settings-sidebar row:not(:selected):hover, .workspace-setup row:hover {
+  background: alpha(var(--workspace-accent), 0.08);
+}
+.settings-sidebar row:selected { background: var(--workspace-accent); }
+.settings-sidebar row:selected label, .settings-sidebar row:selected image { color: var(--workspace-accent-fg); }
+.settings-style, .monitor-tile, .workspace-setup .boxed-list, .settings-card, .notif-row, .qs-media-card {
+  background: var(--card);
+  color: var(--workspace-panel-fg);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+}
+.settings-style { padding: 12px 16px; }
+.settings-previews, .magic .preview, .qs-sub {
+  background: var(--pane);
+  color: var(--workspace-panel-fg);
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+}
+.settings-previews { padding: 6px; }
+.settings-badge, .settings-problem, .ts-notice-warning { color: light-dark(#674400, #f8d675); }
+.settings-badge-on { color: light-dark(#074f28, #8ff0a4); }
+
+/* Fields: light, with a thin colored border */
+.settings-dialog entry, .magic entry, .workspace-settings entry, .workspace-placeholder entry, .settings-search,
+.workspace-menu entry, .workspace-launcher entry, .prompt-card entry, .bar-surface .start-search-field {
+  background: var(--field);
+  color: var(--workspace-panel-fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+/* Buttons: a raised face with a thin border, warm under the pointer */
+.magic button:not(.flat):not(.send):not(:checked),
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action),
+.workspace-setup button:not(.flat):not(.suggested-action),
+.placeholder-app,
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter),
+.qs-pill, .qs-chev, .qs-round, .qs-media-ctl, .toast-action, .notif-clear,
+.start-centered .start-footer button, .settings-segment,
+.settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked),
+.prompt-card button:not(.suggested-action) {
+  background: linear-gradient(to bottom, var(--face-high), var(--face) 60%, var(--face-low));
+  color: var(--workspace-panel-fg);
+  border: 1px solid var(--line);
+  box-shadow: none;
+  text-shadow: none;
+}
+/* Corners go on the button without a state, so no state changes its shape. */
+.magic button:not(.flat):not(.send), .settings-dialog button:not(.flat), .workspace-setup button:not(.flat):not(.setup-swatch),
+.placeholder-app, .titlebar button:not(.minimize):not(.maximize):not(.close), .shot-pill button:not(.shot-round),
+.qs-pill, .toast-action, .notif-clear, .start-footer button, .settings-segment,
+.settings-card button:not(.flat):not(.up):not(.down), .prompt-card button, .workspace-trial button, button.suggested-action { border-radius: 5px; }
+/* The two halves of a split toggle are two buttons, each with a border of its own. */
+.qs-split-main, .qs-chev { border-radius: 5px; }
+.qs-chev { margin-left: 4px; }
+.qs-round, .qs-media-ctl, .qs-media-play, .sort-bar button { border-radius: 99px; }
+.magic button:not(.flat):not(.send):not(:checked):hover,
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action):hover,
+.workspace-setup button:not(.flat):not(.suggested-action):hover,
+.placeholder-app:hover,
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter):hover,
+.qs-pill:not(:checked):hover, .qs-chev:not(.on):hover, .qs-round:hover, .qs-media-ctl:hover, .toast-action:hover, .notif-clear:hover,
+.start-centered .start-footer button:hover, .settings-segment:not(:checked):hover,
+.settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):hover,
+.prompt-card button:not(.suggested-action):hover {
+  background: linear-gradient(to bottom, var(--warm-high), var(--warm));
+  border-color: var(--warm-line);
+}
+.magic button:not(.flat):not(.send):not(:checked):active,
+.settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action):active,
+.workspace-setup button:not(.flat):not(.suggested-action):active,
+.placeholder-app:active,
+.shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter):active,
+.qs-pill:not(:checked):active, .qs-chev:not(.on):active, .qs-round:active, .qs-media-ctl:active, .toast-action:active, .notif-clear:active,
+.start-centered .start-footer button:active, .settings-segment:not(:checked):active,
+.settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):active,
+.prompt-card button:not(.suggested-action):active {
+  background: var(--face-low);
+  border-color: var(--line);
+}
+.magic .send, .magic button:checked,
+.shot-pill button.shot-on, .shot-pill button:checked,
+.qs-pill:checked, .qs-chev.on, .qs-media-play, .settings-segment:checked, .settings-choice button:checked,
+.workspace-menu button.suggested-action, button.suggested-action, .day-number.today, .workspace-launcher row:selected {
+  background: linear-gradient(to bottom, mix(var(--workspace-accent), #ffffff, 0.06), var(--workspace-accent) 45%, shade(var(--workspace-accent), 0.88));
+  color: var(--workspace-accent-fg);
+  border-color: shade(var(--workspace-accent), 0.8);
+  text-shadow: none;
+}
+.qs-pill:checked, .qs-chev.on, .qs-media-play, .settings-segment:checked, .settings-choice button:checked { border-style: solid; border-width: 1px; }
+.magic .send:hover, .qs-pill:checked:hover, .qs-chev.on:hover, .qs-media-play:hover, .settings-segment:checked:hover,
+.settings-choice button:checked:hover, .workspace-menu button.suggested-action:hover, button.suggested-action:hover {
+  background: var(--workspace-accent);
+}
+.magic .send:active, .qs-pill:checked:active, .qs-chev.on:active, .qs-media-play:active, .settings-segment:checked:active,
+.settings-choice button:checked:active, .workspace-menu button.suggested-action:active, button.suggested-action:active {
+  background: shade(var(--workspace-accent), 0.84);
+}
+
+/* Sliders and switches */
+.quick-settings scale .scale-track, .settings-card scale .scale-track {
+  background: alpha(var(--workspace-panel-fg), 0.18);
+  border: none;
+  border-radius: 99px;
+  min-height: 6px;
+}
+.quick-settings scale .scale-fill, .settings-card scale .scale-fill {
+  background: var(--workspace-accent);
+  border: none;
+  border-radius: 99px;
+  margin: 0;
+}
+.quick-settings scale .scale-thumb, .settings-card scale .scale-thumb, switch .switch-thumb {
+  background: linear-gradient(to bottom, #ffffff, #e9ebf0);
+  border: 1px solid rgba(0,0,0,0.22);
+  box-shadow: 0 1px 2px rgba(0,0,0,0.14);
+}
+
+/* The app grid and the launcher */
+.workspace-grid {
+  background: var(--workspace-backdrop-bg);
+  color: var(--workspace-panel-fg);
+  border-radius: 12px 12px 0 0;
+}
+.workspace-launcher {
+  background: var(--workspace-panel-bg);
+  color: var(--workspace-panel-fg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.grid-cell:hover { background: alpha(var(--workspace-accent), 0.16); }
+.grid-label, .workspace-launcher list, .workspace-launcher row:not(:selected),
+.sort-bar button:not(.suggested-action), .folder-head button, .folder-head label { color: var(--workspace-panel-fg); }
+.sort-bar button:not(.suggested-action), .folder-head button { background: alpha(var(--workspace-panel-fg), 0.1); }
+.sort-bar button:not(.suggested-action):hover, .folder-head button:hover { background: alpha(var(--workspace-panel-fg), 0.18); }
+.workspace-launcher row:not(:selected):hover { background: alpha(var(--workspace-accent), 0.12); }
+.page-dot { background: alpha(var(--workspace-panel-fg), 0.35); }
+.page-dot.current { background: var(--workspace-panel-fg); }
+
+.magic .dim-label, .shot-audio-menu image, .shot-hint, .monitor-level,
+.workspace-setup button.flat, .settings-dialog button.flat, .workspace-monitor button.flat, .workspace-trial button.flat,
+.workspace-setup list, .workspace-placeholder list { color: var(--workspace-panel-fg); }
+.shot-pill label, .shot-audio-menu label { color: inherit; }
+.workspace-placeholder list, .workspace-placeholder row { background: transparent; }
+.monitor-badge-rust { color: light-dark(#752500, #ffb08a); }
+.monitor-badge-js { color: light-dark(#063d70, #a8d1ff); }
+.monitor-badge-x11 { color: light-dark(#224e07, #c6f0aa); }
+.monitor-badge-stale { color: light-dark(#644200, #f8d675); }
+
+.wp-dark, .wp-light { background: var(--desk); }

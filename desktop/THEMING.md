@@ -14,11 +14,14 @@ stays inside the contract keeps working if the toolkit changes.
 Create `~/.config/workspace/theme.css` (or point `$WORKSPACE_THEME` at a file) and
 save. Edits apply **live** to every running component, no restarts. Delete the
 file to go back to stock. A starter theme ships at `config/theme.example.css`. Settings → Appearance offers
-Workspace, Garden, Nord, Sunset, Mono and River from `config/themes/`. Workspace
+Workspace, Garden, Nord, Sunset, Mono, River, Meadow, Olive and Silver from
+`config/themes/`. Workspace
 is the default: a new user's first login copies it to `theme.css`. It uses panes
 of glass and was called Bouncepad until December 2026. A copy of Bouncepad you
 never edited loads as Workspace. Garden uses flat panels and pill buttons.
-Both follow the color scheme and accent. Picking a theme leaves your bars in
+Both follow the color scheme and accent. Meadow, Olive and Silver have a glossy
+bar, a green start button and raised buttons. They follow the color scheme and
+set an accent of their own. Picking a theme leaves your bars in
 place. Settings restores the previous theme after 30 seconds unless you keep it.
 
 Picking a theme copies it to your `theme.css`. As long as you do not edit that
@@ -124,7 +127,7 @@ Widgets:
 | `.workspace-widget .dot` / `.dot-on` / `.dot-future` / `.letter` / `.act` / `.act.accent` / `.note` | day dots, a letter tile, a button, the main button, and the line that says why the content is old |
 | `.notif-badge` | the unread count next to the bar's bell |
 | `.notif-row` / `.notif-app` / `.notif-when` / `.notif-title` / `.notif-body` / `.notif-dot` | the bell's history rows: the card, app name, time, title, body and unread dot |
-| `.notif-dismiss` / `.notif-clear` | a history row's dismiss button and the Clear all button |
+| `.notif-dismiss` / `.notif-clear` / `.notif-empty` | a history row's dismiss button, the Clear all button, and what the bell shows without notifications |
 
 The built-in styles load at APPLICATION priority; your theme loads at USER
 priority, so plain rules win without `!important` fights.
