@@ -12,6 +12,8 @@
   --bar-shine: light-dark(#ffffff99, #ffffff1f);
   --bar-shade: light-dark(#1f223030, #0000003d);
   --bar-tray: light-dark(#ffffff66, #ffffff14);
+  --bar-button: light-dark(#ffffff73, #ffffff1c);
+  --bar-button-hover: light-dark(#ffffffb8, #ffffff33);
   --bar-hover: light-dark(#1f22301f, #ffffff26);
   --bar-press: light-dark(#1f223038, #00000040);
   --bar-mark: light-dark(#a85400, #ffd25a);
@@ -57,6 +59,13 @@
 .taskbar-item { border-radius: 5px; }
 .taskbar-item:hover { background-color: var(--bar-hover); }
 .taskbar-item:active { background-color: var(--bar-press); }
+/* A window's button with its name is raised a little. The focused one is pressed in. */
+.taskbar-named { background-color: var(--bar-button); box-shadow: inset 0 1px alpha(var(--bar-edge), 0.5); }
+.taskbar-named:hover { background-color: var(--bar-button-hover); }
+.taskbar-named:active, .taskbar-focused, .taskbar-focused:hover {
+  background-color: var(--bar-press);
+  box-shadow: inset 0 1px 3px rgba(0,0,0,0.35);
+}
 .dock-indicator, .ws-dot.active { color: var(--bar-mark); }
 .ws-dot.active, .notif-badge { background: var(--bar-mark); }
 .notif-badge { color: var(--bar-mark-fg); }

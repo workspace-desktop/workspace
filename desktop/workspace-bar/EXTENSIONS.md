@@ -143,6 +143,7 @@ Handed fresh to `enable()` on every (re)load:
   either changes (auto-unsubscribed on teardown); geometry-aware widgets (docks) re-lay
   and re-scale themselves from it. `ctx.barMargin` is the bar's distance to each screen edge,
   `{ top, right, bottom, left }` in px. 0 means that side touches.
+  `ctx.barFill` is true when the bar runs along its whole edge.
   A dock calls `ctx.itemsChanged()` after it adds or removes items. When they need more room
   than the screen has, the bar lowers `ctx.barSize` (down to 32) until they fit.
 - **Theming:** add the `workspace-menu` CSS class to any popover your extension opens.

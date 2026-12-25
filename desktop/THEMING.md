@@ -74,6 +74,7 @@ Widgets:
 | `.taskbar-item` | dock icon squares (pinned dock, taskbar, app-grid button) |
 | `.ws-dot` / `.ws-dot.active` | the workspace switcher's dots and the current one |
 | `.dock-indicator` | the dot or line under an open app's icon |
+| `.taskbar-named` / `.taskbar-focused` | a taskbar button with the window's name (the setting `titles`), and the one of the focused window. Keep the corner radius the same for both |
 | `.taskbar-active` / `.taskbar-active-v` | focused-window accent (horizontal / vertical bars) |
 | `.dock-magnify` / `.dock-mag-1` / `.dock-mag-2` | a dock row with `magnify` on; the hovered icon's image and its neighbours' images (the size comes from `-gtk-icon-transform`) |
 | `.start-tiles` / `.start-centered` / `.start-columns` / `.start-kickoff` | the app menu's popover in each style |

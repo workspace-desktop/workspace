@@ -691,6 +691,11 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   on the left, your folders, Settings and Search on the right) or `"centered"`.
   `label` puts a word of up to 16 characters next to the button's icon. A bar on
   the left or right edge shows the icon alone.
+  The taskbar (`taskbar@workspace`) reads `titles`: `true` gives every open window
+  its own button with its icon and name, also windows of pinned apps. Buttons get
+  narrower when there are many. A click on the focused window's button minimises
+  the window, and another click brings it back. This needs a bar along the whole
+  top or bottom edge (`"length": "fill"`). Other bars show icons.
 
 The clock reads `format` (`"12h"` or `"24h"`), `seconds` and `weeks` from each
 item's `settings`. It defaults to 24 hours, no seconds and no calendar week

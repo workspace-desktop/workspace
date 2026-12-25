@@ -598,6 +598,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             getBarEdge: () => liveEdge,
             getBarSize: () => liveSize,
             getBarMargin: () => liveMargin,
+            barFill: isFill,
             onItemsChanged: () => queueFit(),
             getBarNamespace: () => liveNamespace,
         });

@@ -39,13 +39,13 @@ export const BUNDLED = {
         '5f465fba008e007b43ab636a15069de6bae90fb47834f11688b397c816db4bc9',
     ],
     'themes/meadow.css': [
-        'b899d3c4630ce5b52e4467eb60319f67f924c1bd405ba9a5909f9718519b3997',
+        '7519e76d144e2b0c5c762df4ce003899c4dd1be206cd393eb993f0bc763b0270',
     ],
     'themes/olive.css': [
-        '761125427eed12f40fa640e00921e96128d3a8232497b3ca928b53d257b8fb5b',
+        '8c4c552c71207373b78cb1864a98734cec194c376e6445ca4cc1ed31e6fcd90d',
     ],
     'themes/silver.css': [
-        '52a03ed71cffe65b8c34d0eedb6f28757ddb9d17785cbaf1e0318af26a839920',
+        '66bc4e9ea234c405ce17f0d5ccf896985089fc252b2de35af8c7048b3dfa4ba6',
     ],
 };
 

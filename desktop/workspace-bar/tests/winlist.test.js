@@ -12,6 +12,7 @@ import {
     planKeyed,
     runningByApp,
     sameRunning,
+    taskbarClick,
     taskbarEntries,
 } from '../winlist.js';
 
@@ -198,5 +199,24 @@ assert.deepEqual(fullScreenEntry(['fullscreen', 'compositor-fullscreen', 'tiled'
     { label: 'Leave full screen', state: 'fullscreen', value: false });
 assert.deepEqual(fullScreenEntry(['fullscreen']),
     { label: 'Leave full screen', state: 'fullscreen', value: false });
+
+// A click on a taskbar button.
+{
+    const one = (extra = {}) => taskbarEntries([{ id: 7, app_id: 'a', ...extra }])[0];
+    assert.deepEqual(taskbarClick(one()), { id: 7, minimize: false });
+    assert.deepEqual(taskbarClick(one({ focused: true })), { id: 7, minimize: false }, 'icons never minimise');
+    assert.deepEqual(taskbarClick(one({ focused: true }), { minimize: true }), { id: 7, minimize: true });
+    assert.deepEqual(taskbarClick(one(), { minimize: true }), { id: 7, minimize: false });
+    assert.deepEqual(taskbarClick(one({ minimized: true }), { minimize: true }), { id: 7, minimize: false });
+    // The press took the focus away before the click arrived, and the other way round.
+    assert.deepEqual(taskbarClick(one(), { focused: true, minimize: true }), { id: 7, minimize: true });
+    assert.deepEqual(taskbarClick(one({ focused: true }), { focused: false, minimize: true }), { id: 7, minimize: false });
+
+    const group = (...wins) => taskbarEntries(wins.map((w) => ({ app_id: 'a', ...w })), { group: true })[0];
+    assert.deepEqual(taskbarClick(group({ id: 1 }, { id: 2, focused: true }, { id: 3 }), { minimize: true }),
+        { id: 3, minimize: false }, 'a group goes through its windows');
+    assert.deepEqual(taskbarClick(group({ id: 1, minimized: true }, { id: 2 })), { id: 2, minimize: false });
+    assert.deepEqual(taskbarClick(group({ id: 1, minimized: true }, { id: 2, minimized: true })), { id: 1, minimize: false });
+}
 
 console.log('winlist.test.js: ok');
