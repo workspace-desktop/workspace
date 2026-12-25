@@ -9,6 +9,10 @@ import {
     MIXER_MAX_OUTPUT_BYTES,
     MIXER_MAX_LABEL_CHARS,
     MIXER_ICON_CACHE_MAX,
+    MIXER_MAX_METERS,
+    mixerMeters,
+    mixerMeterArgv,
+    meterLevel,
     iconResolver,
     sanitizeLabel,
     safeIconName,
@@ -100,7 +104,7 @@ check('the JSON listing parses', () => {
     assert.equal(streams.length, 2);
     assert.deepEqual(streams[0], {
         index: 7137, sink: 69, mute: false, corked: false, volume: 100,
-        appId: 'music', appName: 'Music Player', binary: '', iconName: 'multimedia-player', mediaName: '', role: '',
+        appId: 'music', appName: 'Music Player', portalId: '', binary: '', iconName: 'multimedia-player', mediaName: '', role: '',
     });
     assert.equal(streams[1].volume, 50);
     assert.equal(streams[1].mute, true);
@@ -253,6 +257,60 @@ check('only apps that are playing get a row; notification sounds never do', () =
     assert.deepEqual(rows[0].indices, [2, 3], 'the paused stream of a playing app is set too');
     assert.deepEqual(groupStreams([]), []);
     assert.deepEqual(groupStreams(null), []);
+});
+
+check('a row says what the app plays', () => {
+    const media = (...streams) => groupStreams(parseSinkInputsJson(JSON.stringify(streams))).map((r) => [r.label, r.media, r.live]);
+    const web = { 'application.name': 'Web Browser' };
+    assert.deepEqual(media(
+        jsonStream(1, { ...web, 'media.name': 'Paused tab' }, { corked: true }),
+        jsonStream(2, { ...web, 'media.name': 'AudioStream' }),
+        jsonStream(3, { ...web, 'media.name': 'Concert\n‮live' }),
+        jsonStream(4, { ...web, 'media.name': 'Second tab' }),
+    ), [['Web Browser', 'Concert live', [2, 3, 4]]], 'the first playing stream with a title of its own');
+    assert.deepEqual(media(
+        jsonStream(5, { 'application.name': 'mpv', 'media.name': 'Blue hour.flac - mpv' }),
+        jsonStream(6, { 'application.name': 'PipeWire ALSA [game]', 'media.name': 'ALSA Playback' }),
+        jsonStream(7, { 'application.name': 'Tool', 'media.name': 'Tool' }),
+    ), [['game', '', [6]], ['mpv', 'Blue hour.flac', [5]], ['Tool', '', [7]]]);
+    const name = 'a program with a name of forty-one letters';
+    assert.deepEqual(media(
+        jsonStream(8, { 'application.name': `PipeWire ALSA [${name}]` }),
+        jsonStream(9, { 'application.name': 'PipeWire ALSA [ ]', 'application.process.binary': 'beep' }),
+    ).map((row) => row[0]).sort(), [name, 'beep']);
+});
+
+check('a sandboxed app gets its icon from the id the portal gave it', () => {
+    const [row] = groupStreams(parseSinkInputsJson(JSON.stringify([
+        jsonStream(1, { 'application.name': 'Zen', 'application.process.binary': 'zen', 'pipewire.access.portal.app_id': 'app.zen_browser.zen' }),
+    ])));
+    assert.deepEqual(row.icons, ['app.zen_browser.zen', 'zen']);
+});
+
+check('level bars: every row before a second stream, and a cap', () => {
+    const row = (key, ...live) => ({ key, live });
+    assert.deepEqual([...mixerMeters([row('a', 1, 2, 3), row('b', 4)])], [[1, 'a'], [4, 'b'], [2, 'a'], [3, 'a']]);
+    assert.deepEqual([...mixerMeters([row('a', 1, 2, 3), row('b', 4)], 3)], [[1, 'a'], [4, 'b'], [2, 'a']]);
+    assert.equal(mixerMeters([row('a', ...Array(100).keys())]).size, MIXER_MAX_METERS);
+    assert.deepEqual([...mixerMeters([])], []);
+    assert.ok(mixerMeterArgv(7).includes('--monitor-stream=7'));
+});
+
+check('a level bar never records the microphone when its stream is gone', () => {
+    for (const property of ['node.dont-fallback=true', 'node.dont-reconnect=true']) {
+        assert.ok(mixerMeterArgv(7).includes(`--property=${property}`), property);
+    }
+});
+
+check('a level is the loudest sample on a decibel scale', () => {
+    const level = (...samples) => meterLevel(new Uint8Array(new Int16Array(samples).buffer));
+    assert.equal(level(), 0);
+    assert.equal(level(0, 0), 0);
+    assert.equal(level(-32768), 1);
+    assert.ok(Math.abs(level(10, -3277, 5) - 0.6) < 0.001, '-20 dB of 50');
+    assert.equal(level(3277), level(-3277));
+    assert.equal(level(20), 0, 'below -50 dB');
+    assert.equal(meterLevel(new Uint8Array([1])), 0, 'half a sample');
 });
 
 check('many streams: rows and writes per row are capped', () => {

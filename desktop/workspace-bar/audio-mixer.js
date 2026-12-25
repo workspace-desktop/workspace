@@ -16,6 +16,8 @@ import { wrapTip } from '../workspace-theme/tooltip.js';
 export const MIXER_MAX_ROWS = 12;
 export const MIXER_MAX_STREAMS = 256;
 export const MIXER_MAX_GROUP_WRITES = 32;
+// Streams whose sound level the Apps page shows, each with a parec of its own.
+export const MIXER_MAX_METERS = 12;
 // A listing larger than this is not parsed. 256 streams with every property pactl
 // prints come to well under 1 MiB.
 export const MIXER_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -74,6 +76,7 @@ function makeStream(index, sink, mute, corked, percent, props) {
         volume: percent === null ? 0 : percent,
         appId: str(props['application.id']),
         appName: str(props['application.name']),
+        portalId: str(props['pipewire.access.portal.app_id']),
         binary: str(props['application.process.binary']),
         iconName: str(props['application.icon_name']),
         mediaName: str(props['media.name']),
@@ -126,12 +129,24 @@ export function parseSinksJson(text) {
     return [...sinks.values()].sort((a, b) => a.label.localeCompare(b.label) || a.index - b.index);
 }
 
+// The PipeWire plugin for ALSA names every stream "PipeWire ALSA [program]".
+const ALSA_NAME = /^PipeWire ALSA \[(.*)\]$/s;
 function streamLabel(s) {
-    return sanitizeLabel(s.appName) || sanitizeLabel(s.binary) || sanitizeLabel(s.mediaName) || 'Unknown app';
+    const alsa = typeof s.appName === 'string' ? s.appName.match(ALSA_NAME) : null;
+    return sanitizeLabel(alsa ? alsa[1] : s.appName) || sanitizeLabel(s.binary) || sanitizeLabel(s.mediaName) || 'Unknown app';
 }
 
 function streamIcons(s) {
-    return [s.iconName, s.appId, s.binary].map(safeIconName).filter(Boolean);
+    return [s.iconName, s.appId, s.portalId, s.binary].map(safeIconName).filter(Boolean);
+}
+
+// What a stream plays, for the line next to the app's name, or ''. Many programs
+// only send a stock text or repeat their own name.
+const STOCK_TITLE = /^(?:alsa |audio ?)?(?:playback|stream)$/i;
+function streamTitle(s, label) {
+    const title = sanitizeLabel(s.mediaName);
+    if (STOCK_TITLE.test(title) || title === label) return '';
+    return title.endsWith(` - ${label}`) ? title.slice(0, -label.length - 3) : title;
 }
 
 export function streamRows(streams) {
@@ -152,9 +167,11 @@ export function streamRows(streams) {
 // exactly the streams WirePlumber remembers under one entry. Firefox tabs share an
 // application.name and land in one row. A row shows when one of its streams is
 // playing (not corked), its volume is the loudest stream's, and it reads as muted
-// only when every stream is. Notification sounds are skipped: WirePlumber keeps one
-// volume for all of them, so they are not any one app's. Rows sort by label, then
-// by their lowest stream index, so they keep their place across refreshes.
+// only when every stream is. `live` lists the streams that are not corked, and
+// `media` says what the first of them with a title plays. Notification sounds are
+// skipped: WirePlumber keeps one volume for all of them, so they are not any one
+// app's. Rows sort by label, then by their lowest stream index, so they keep their
+// place across refreshes.
 export function groupStreams(streams, maxRows = MIXER_MAX_ROWS) {
     if (!Array.isArray(streams)) return [];
     const groups = new Map();
@@ -171,11 +188,12 @@ export function groupStreams(streams, maxRows = MIXER_MAX_ROWS) {
                 key,
                 label: streamLabel(s),
                 icons: streamIcons(s),
+                media: '',
                 indices: [],
+                live: [],
                 sinks: [],
                 volume: 0,
                 mute: true,
-                playing: false,
             };
             groups.set(key, g);
         }
@@ -185,10 +203,13 @@ export function groupStreams(streams, maxRows = MIXER_MAX_ROWS) {
         }
         g.volume = Math.max(g.volume, s.volume);
         g.mute = g.mute && s.mute;
-        g.playing = g.playing || !s.corked;
+        if (!s.corked) {
+            g.live.push(s.index);
+            g.media ||= streamTitle(s, g.label);
+        }
     }
     return [...groups.values()]
-        .filter((g) => g.playing && g.indices.length > 0)
+        .filter((g) => g.live.length > 0 && g.indices.length > 0)
         .map((g) => ({ ...g, indices: g.indices.sort((a, b) => a - b) }))
         .sort((a, b) => a.label.localeCompare(b.label) || a.indices[0] - b.indices[0])
         .slice(0, Math.max(0, maxRows));
@@ -234,6 +255,40 @@ export function mixerMoveArgvs(indices, sink) {
         .map((i) => ['pactl', 'move-sink-input', String(i), String(sink)]);
 }
 
+// The streams that get a level bar, stream index → row key. Every row gets one
+// before any row gets a second.
+export function mixerMeters(groups, max = MIXER_MAX_METERS) {
+    const meters = new Map();
+    for (let i = 0; meters.size < max; i++) {
+        const left = groups.filter((g) => g.live.length > i);
+        if (!left.length) break;
+        for (const g of left.slice(0, max - meters.size)) meters.set(g.live[i], g.key);
+    }
+    return meters;
+}
+
+// Records one stream. resample.peaks makes PipeWire send the peak of each stretch
+// instead of the sound itself, so this is METER_RATE numbers a second. When the
+// stream is gone, WirePlumber gives a recorder the default input, the microphone.
+// The two node.dont properties end the recording instead.
+const METER_RATE = 20;
+export function mixerMeterArgv(index) {
+    return ['parec', '--raw', `--monitor-stream=${index}`, '--format=s16le', `--rate=${METER_RATE}`, '--channels=1',
+        '--latency-msec=50', '--property=resample.peaks=true', '--property=stream.monitor=true',
+        '--property=node.dont-fallback=true', '--property=node.dont-reconnect=true',
+        '--client-name=Workspace volume levels'];
+}
+
+// The loudest of some s16le samples as 0..1, on a decibel scale that starts at
+// -50 dB, because loudness is heard that way.
+export function meterLevel(bytes) {
+    let peak = 0;
+    for (let i = 0; i + 1 < bytes.length; i += 2) {
+        peak = Math.max(peak, Math.abs(((bytes[i] | (bytes[i + 1] << 8)) << 16) >> 16));
+    }
+    return peak ? Math.min(1, Math.max(0, 1 + (20 * Math.log10(peak / 32768)) / 50)) : 0;
+}
+
 export function isSinkInputEvent(line) {
     return typeof line === 'string' && /^Event '(new|change|remove)' on sink-input #\d+$/.test(line);
 }
@@ -260,7 +315,48 @@ export function watchAudio(ctx, life, listener) {
     });
 }
 
+// Calls onLevel with a stream's level until the returned function is called, and
+// with null if the recording ends by itself before that.
+function watchLevel(ctx, life, index, onLevel) {
+    const { Gio, GLib } = ctx;
+    let proc;
+    try {
+        proc = Gio.Subprocess.new(mixerMeterArgv(index),
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    } catch (e) {
+        return () => {};
+    }
+    const stdout = proc.get_stdout_pipe();
+    let stopped = false;
+    const stop = () => {
+        stopped = true;
+        try { proc.force_exit(); } catch (e) { /* already gone */ }
+    };
+    const read = () => stdout.read_bytes_async(256, GLib.PRIORITY_DEFAULT_IDLE, life.cancel, (s, res) => {
+        let chunk = null;
+        try {
+            const bytes = s.read_bytes_finish(res);
+            if (bytes.get_size() > 0) chunk = bytes.toArray();
+        } catch (e) { /* the page closed */ }
+        if (!chunk || stopped) {
+            if (!stopped) onLevel(null);
+            stop();
+            try { stdout.close(null); } catch (e) { /* already closed */ }
+            return;
+        }
+        onLevel(meterLevel(chunk));
+        read();
+    });
+    read();
+    return stop;
+}
+
 const WRITE_HOLD_MS = 400;
+// How far a level bar falls per reading, so that it does not flicker.
+const METER_FALL = 0.08;
+// The least time between two starts of level bars, for a program that opens and
+// closes streams without end.
+const METER_GAP_MS = 1000;
 const DEFAULT_ICON = 'audio-x-generic-symbolic';
 const ELLIPSIZE_END = 3; // Pango.EllipsizeMode.END
 export const MIXER_ICON_CACHE_MAX = 256;
@@ -387,12 +483,53 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             shownNote = note;
             empty.set_label(note);
         }
+        if (compact && session) syncMeters(groups);
         const hasRows = groups.length > 0;
         if (shownHasRows !== hasRows) {
             shownHasRows = hasRows;
             empty.set_visible(!hasRows);
             content.set_visible(hasRows);
         }
+    }
+
+    function syncMeters(groups) {
+        const { meters, startMeters } = session;
+        const wanted = mixerMeters(groups);
+        for (const [index, meter] of meters) {
+            if (wanted.has(index)) {
+                meter.key = wanted.get(index);
+                continue;
+            }
+            meter.stop();
+            meters.delete(index);
+        }
+        session.wantedMeters = wanted;
+        if (wanted.size > meters.size) startMeters(startMissingMeters);
+        for (const r of rows.values()) showLevel(r);
+    }
+
+    // One that ended by itself stays in the list until its stream is gone, so it is
+    // not started again.
+    function startMissingMeters() {
+        const { life, meters, wantedMeters } = session;
+        for (const [index, key] of wantedMeters) {
+            if (meters.has(index)) continue;
+            const meter = { key, level: 0, stop: null };
+            meters.set(index, meter);
+            meter.stop = watchLevel(ctx, life, index, (level) => {
+                meter.level = level === null ? 0 : Math.max(level, meter.level - METER_FALL);
+                showLevel(rows.get(meter.key));
+            });
+        }
+    }
+
+    function showLevel(r) {
+        if (!r || !session) return;
+        let level = 0;
+        for (const meter of session.meters.values()) if (meter.key === r.key) level = Math.max(level, meter.level);
+        if (r.shownLevel === level) return;
+        r.shownLevel = level;
+        r.level.set_fraction(level);
     }
 
     function makeRow(key) {
@@ -407,13 +544,26 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
         r.name = new Gtk.Label({
             xalign: 0,
             ellipsize: ELLIPSIZE_END,
-            width_chars: compact ? 12 : -1,
-            max_width_chars: compact ? 12 : MIXER_MAX_LABEL_CHARS,
+            max_width_chars: compact ? 18 : MIXER_MAX_LABEL_CHARS,
         });
-        if (compact) r.name.add_css_class('qs-mixer-name');
+        // In quick settings, the name and what it plays stand above the slider, and
+        // the level bar below it.
+        let middle = null;
         if (compact) {
+            r.name.add_css_class('qs-mixer-name');
+            middle = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER });
+            const labels = new Gtk.Box({ spacing: 8 });
+            labels.add_css_class('qs-mixer-labels');
+            r.name.set_valign(Gtk.Align.BASELINE);
+            r.media = new Gtk.Label({ xalign: 0, valign: Gtk.Align.BASELINE, hexpand: true, ellipsize: ELLIPSIZE_END, max_width_chars: 1 });
+            r.media.add_css_class('qs-mixer-title');
+            labels.append(r.name);
+            labels.append(r.media);
+            middle.append(labels);
+            r.level = new Gtk.ProgressBar({ accessible_role: Gtk.AccessibleRole.PRESENTATION });
+            r.level.add_css_class('qs-mixer-level');
             r.widget.append(r.icon);
-            r.widget.append(r.name);
+            r.widget.append(middle);
         } else {
             const heading = new Gtk.Box({ spacing: 10 });
             const labels = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, hexpand: true });
@@ -477,7 +627,8 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             updateChoices(r);
         });
 
-        controls.append(r.scale);
+        (middle ?? controls).append(r.scale);
+        middle?.append(r.level);
         controls.append(r.mute);
         controls.append(r.output);
         if (!compact) r.widget.append(controls);
@@ -551,6 +702,7 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
         if (r.shownMuted !== muted) {
             r.shownMuted = muted;
             r.scale.set_opacity(muted ? 0.5 : 1);
+            r.level?.set_opacity(muted ? 0.5 : 1);
             r.mute.set_icon_name(muted ? 'audio-volume-muted-symbolic' : 'audio-volume-high-symbolic');
             r.mute.set_tooltip_text(muted ? 'Unmute' : 'Mute');
         }
@@ -574,7 +726,7 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             r.name.set_tooltip_text(g.label);
             r.scale.update_property([Gtk.AccessibleProperty.LABEL], [`${g.label} volume`]);
         }
-        if (r.media && r.shownMedia !== g.media) {
+        if (r.shownMedia !== g.media) {
             r.shownMedia = g.media;
             r.media.set_label(g.media);
             r.media.set_tooltip_text(wrapTip(g.media) || null);
@@ -706,6 +858,9 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
         session = {
             life,
             pendingVolumes: new Map(),
+            meters: new Map(),
+            wantedMeters: new Map(),
+            startMeters: throttler(ctx, life, 0, METER_GAP_MS),
             flushSoon: debouncer(ctx, life, 60),
             refreshStreams: streams.refreshSoon,
             invalidateStreams: streams.invalidate,
@@ -716,6 +871,7 @@ export function buildAppMixer(ctx, { compact = false, observe = false } = {}) {
             }),
             dispose: () => {
                 cancel.cancel();
+                for (const meter of session.meters.values()) meter.stop();
                 for (const fn of cleanup) fn();
             },
             audioEvent: (line) => {

@@ -1308,6 +1308,14 @@ function installHandleCss() {
             '.quick-settings .qs-seg > qstab:checked { background: alpha(currentColor, 0.16); opacity: 1; font-weight: 600; }' +
             '.quick-settings .qs-mixer-row { padding: 4px 8px; }' +
             '.quick-settings .qs-mixer-name { font-size: 0.9em; }' +
+            '.quick-settings .qs-mixer-title { font-size: 0.8em; opacity: 0.6; }' +
+            // The name, the slider and the bar that shows how loud the app is
+            // right now start and end at the same place.
+            '.quick-settings .qs-mixer-row scale { padding-left: 8px; padding-right: 8px; }' +
+            '.quick-settings .qs-mixer-labels { margin: 0 8px; }' +
+            '.quick-settings .qs-mixer-level { margin: -6px 8px 3px; color: inherit; }' +
+            '.quick-settings .qs-mixer-level trough { min-width: 0; min-height: 4px; border: none; border-radius: 99px; background: alpha(currentColor, 0.12); }' +
+            '.quick-settings .qs-mixer-level progress { min-width: 0; min-height: 4px; margin: 0; border: none; border-radius: 99px; background: alpha(currentColor, 0.7); }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
             '.quick-settings .qs-pill:checked { background: @workspace_accent; color: @workspace_accent_fg; }' +
             '.quick-settings .qs-pill:checked:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
