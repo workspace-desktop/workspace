@@ -253,13 +253,35 @@ fn robust_renderer(display: &EGLDisplay) -> Result<(GlesRenderer, GpuContext), S
         egl::LOSE_CONTEXT_ON_RESET_EXT as i32,
         egl::NONE as i32,
     ];
+    // The screen comes before what the apps draw. The card works through what it is
+    // given in order, so a window that takes 300 ms held up every frame that long.
+    // Linux allows a high priority only to the session that owns the screens. Mesa
+    // then carries on with a normal one and still reports a high one, so there is
+    // nothing to check here. Other drivers may refuse the context.
+    let priority = display
+        .extensions()
+        .iter()
+        .any(|e| e == "EGL_IMG_context_priority");
+    let mut first = attribs[..4].to_vec();
+    first.extend([
+        egl::CONTEXT_PRIORITY_LEVEL_IMG as i32,
+        egl::CONTEXT_PRIORITY_HIGH_IMG as i32,
+        egl::NONE as i32,
+    ]);
     // SAFETY: `dpy` is the initialized display Smithay owns, `config` came from
-    // it, and the attribute list is NONE-terminated.
+    // it, and both attribute lists are NONE-terminated.
     let context = unsafe {
         if egl::BindAPI(egl::OPENGL_ES_API) != egl::TRUE {
             return Err(format!("eglBindAPI failed: {:#x}", egl::GetError()));
         }
-        egl::CreateContext(dpy, config, egl::NO_CONTEXT, attribs.as_ptr())
+        let mut context = egl::NO_CONTEXT;
+        if priority {
+            context = egl::CreateContext(dpy, config, egl::NO_CONTEXT, first.as_ptr());
+        }
+        if context.is_null() {
+            context = egl::CreateContext(dpy, config, egl::NO_CONTEXT, attribs.as_ptr());
+        }
+        context
     };
     if context.is_null() {
         // SAFETY: plain error query.
