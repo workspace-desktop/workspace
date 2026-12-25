@@ -83,7 +83,7 @@
 .settings-nav-group, .settings-sidebar row label, .settings-nav-row image,
 .titlebar button image, .apps-category-icon, .prompt-title, .prompt-body { color: var(--workspace-panel-fg); }
 .settings-nav-group, .settings-row-subtitle, .dim-label, .search-header, .search-subtitle { opacity: 0.8; }
-.settings-style, .monitor-tile, .workspace-setup .boxed-list, .settings-card, .notif-row {
+.settings-style, .monitor-tile, .workspace-setup .boxed-list, .settings-card, .notif-row, .qs-media-card {
   color: var(--workspace-panel-fg);
   background: linear-gradient(135deg, alpha(light-dark(#ffffff, #dfe6ff), 0.15), alpha(light-dark(#ffffff, #dfe6ff), 0.04) 70%, alpha(light-dark(#ffffff, #dfe6ff), 0.07)),
               linear-gradient(to bottom, light-dark(#ffffff4d, #08090c3d), light-dark(#ffffff4d, #08090c3d));
@@ -126,7 +126,7 @@
 .placeholder-app,
 .monitor-switcher button:not(:checked),
 .shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter),
-.qs-pill, .qs-chev, .qs-round, .toast-action, .notif-clear, .start-footer button, .settings-segment,
+.qs-pill, .qs-chev, .qs-round, .qs-media-ctl, .toast-action, .notif-clear, .start-footer button, .settings-segment,
 .settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked),
 .prompt-card button:not(.suggested-action),
 .taskbar-item:hover, .grid-cell:hover {
@@ -143,7 +143,7 @@
 .qs-pill, .toast-action, .notif-clear, .start-footer button, .settings-segment,
 .settings-card button:not(.flat):not(.up):not(.down), .prompt-card button,
 .taskbar-item, .grid-cell, button.suggested-action { border-radius: 9px; }
-.qs-pill, .qs-chev, .qs-round, .toast-action, .notif-clear, .start-cell, .start-tile,
+.qs-pill, .qs-chev, .qs-round, .qs-media-ctl, .qs-media-play, .toast-action, .notif-clear, .start-cell, .start-tile,
 .kickoff-app, .start-footer button, .settings-segment, .settings-sidebar row {
   border-style: solid;
   border-width: 1px;
@@ -155,14 +155,14 @@ button.suggested-action { text-shadow: none; }
 .sort-bar button { border-radius: 99px; }
 .qs-split-main { border-radius: 8px 0 0 8px; }
 .qs-chev { border-radius: 0 8px 8px 0; }
-.qs-round { border-radius: 99px; }
+.qs-round, .qs-media-ctl, .qs-media-play { border-radius: 99px; }
 .magic button:not(.flat):not(.send):not(:checked):hover,
 .settings-dialog button:not(.flat):not(.destructive-action):not(.suggested-action):hover,
 .workspace-setup button:not(.flat):not(.suggested-action):hover,
 .placeholder-app:hover,
 .monitor-switcher button:not(:checked):hover,
 .shot-pill button:not(.shot-on):not(:checked):not(.shot-shutter):hover,
-.qs-pill:hover, .qs-round:hover, .qs-chev:hover, .toast-action:hover, .notif-clear:hover,
+.qs-pill:hover, .qs-round:hover, .qs-media-ctl:hover, .qs-chev:hover, .toast-action:hover, .notif-clear:hover,
 .start-cell:hover, .start-tile:hover, .kickoff-app:hover, .start-footer button:hover,
 .settings-segment:hover, .settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):hover,
 .prompt-card button:not(.suggested-action):hover {
@@ -172,7 +172,7 @@ button.suggested-action { text-shadow: none; }
 }
 .magic .send, .magic button:checked, .monitor-switcher button:checked,
 .shot-pill button.shot-on, .shot-pill button:checked,
-.qs-pill:checked, .qs-chev.on, .settings-segment:checked, .settings-choice button:checked,
+.qs-pill:checked, .qs-chev.on, .qs-media-play, .settings-segment:checked, .settings-choice button:checked,
 button.suggested-action, .day-number.today, .workspace-launcher row:selected {
   background-color: var(--workspace-accent);
   background-image: linear-gradient(to bottom, mix(var(--workspace-accent), #ffffff, 0.20), var(--workspace-accent) 45%, var(--workspace-accent) 78%, shade(var(--workspace-accent), 0.92));
@@ -180,13 +180,13 @@ button.suggested-action, .day-number.today, .workspace-launcher row:selected {
   border-color: shade(var(--workspace-accent), 0.92);
   box-shadow: inset 0 1px rgba(255,255,255,0.26), 0 2px 8px alpha(var(--workspace-accent), 0.14);
 }
-.qs-pill:checked:hover:not(:active), .qs-chev.on:hover:not(:active), button.suggested-action:hover:not(:active), .settings-segment:checked:hover:not(:active) {
+.qs-pill:checked:hover:not(:active), .qs-chev.on:hover:not(:active), .qs-media-play:hover:not(:active), button.suggested-action:hover:not(:active), .settings-segment:checked:hover:not(:active) {
   border-color: mix(var(--workspace-accent), #ffffff, 0.42);
   box-shadow: inset 0 1px rgba(255,255,255,0.14), 0 2px 11px 2px alpha(var(--workspace-accent), 0.14);
 }
 .magic button:active, .settings-dialog button:active, .workspace-setup button:active,
 .placeholder-app:active, .monitor-switcher button:active, .shot-pill button:not(.shot-shutter):active,
-.qs-pill:active, .qs-chev.on:active, .qs-chev:active, .qs-round:active, .toast-action:active, .notif-clear:active,
+.qs-pill:active, .qs-chev.on:active, .qs-chev:active, .qs-round:active, .qs-media-ctl:active, .qs-media-play:active, .toast-action:active, .notif-clear:active,
 .start-cell:active, .start-tile:active, .kickoff-app:active, .start-footer button:active, .taskbar-item:active,
 .settings-segment:active, .settings-card button:not(.flat):not(.up):not(.down):not(.destructive-action):not(.suggested-action):not(:checked):active,
 .prompt-card button:not(.suggested-action):active,
