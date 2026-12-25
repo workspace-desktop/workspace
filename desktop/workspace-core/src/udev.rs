@@ -4888,6 +4888,10 @@ fn reconcile_connectors_inner(
     // unchanged set — e.g. a pure mode-change event — must not clobber a
     // freshly bus-applied configuration).
     let mirrors = state.displays.mirrors.clone();
+    // A monitor that comes in this same pass can take the place of one that goes.
+    let identity = |o: &Output| crate::screenreturn::output_identity(o, &state.displays);
+    let outputs = state.space.outputs();
+    let identities: HashMap<_, _> = outputs.map(|o| (o.name(), identity(o))).collect();
     let mut set_changed = false;
     for gone in backend.known_connectors.difference(&current_names) {
         state.displays.connected.remove(gone);
@@ -5031,12 +5035,13 @@ fn reconcile_connectors_inner(
                 );
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
                     // Remembered first, so they go back when this monitor returns.
+                    let name = surface.output.name();
                     crate::screenreturn::remember_away(
                         &mut state.away,
                         &state.space,
                         &state.workspaces,
                         state.active_workspace,
-                        &crate::screenreturn::output_identity(&surface.output, &state.displays),
+                        identities.get(&name).unwrap_or(&name),
                         dead_geo,
                     );
                     // Placed, not glided: a screen that flaps would send them across
