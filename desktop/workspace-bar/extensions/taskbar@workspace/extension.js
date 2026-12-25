@@ -1,6 +1,7 @@
 // Taskbar — the SHELL's running windows (org.workspacedesktop.Windows1), one square icon per
 // window: tooltip shows the title, click focuses it (the Core switches workspaces
 // first when it lives elsewhere), the active window carries an accent underline.
+// With the setting `titles`, a button per window with its name instead.
 // Right-click an icon (routed through the bar's item context menu): pin its app to
 // the pinned dock (entry hidden when that extension isn't on the bar), put a single
 // window full screen, or close it.
@@ -45,7 +46,7 @@ import {
     validIndicators,
 } from '../../indicators.js';
 import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
-import { fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarEntries } from '../../winlist.js';
+import { fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 import { MAX_DROP, addPins, pinForPath, readPins } from '../../pins.js';
@@ -58,6 +59,29 @@ const CORE_IFACE = `
   </interface>
 </node>`;
 
+// How wide a button with a name wants to be, in characters: about 160 px with its icon.
+const NAME_CHARS = 16;
+// Below this many px inside such a button there is room for the icon only, in the middle.
+const MIN_NAMED = 48;
+
+// These two find their widgets through the one that calls. A closure over the button
+// would keep it alive after its window closed, see onMagnifyEnter in magnify.js.
+const rememberFocus = (press) => {
+    const rec = press.get_widget()?._rec;
+    if (rec) rec.pressed = !!rec.entry.focused;
+};
+const showName = (ctx) => (room, width) => {
+    const row = room.get_prev_sibling();
+    const fits = width >= MIN_NAMED;
+    if (!row || row.get_last_child().visible === fits) return;
+    // After the layout that reports the width, not during it.
+    ctx.timeoutAdd(0, () => {
+        row.get_last_child().visible = fits;
+        row.get_first_child().hexpand = !fits;
+        return ctx.GLib.SOURCE_REMOVE;
+    });
+};
+
 export function enable(ctx) {
     const { Gtk, Gdk, Gio, GLib } = ctx;
 
@@ -67,6 +91,9 @@ export function enable(ctx) {
     // `magnify: true` (per placement): the hovered icon grows, see magnify.js.
     const magnify = ctx.settings?.magnify === true;
     if (magnify) installMagnifyCss({ Gtk, Gdk });
+    // `titles: true` (per placement): one button per window, with its name. Only a bar
+    // along the whole top or bottom edge has a fixed length to share out.
+    const named = () => ctx.settings?.titles === true && ctx.barFill === true && !vertical();
     let wins = []; // last Windows1 snapshot
     let rendered = []; // wins in on-screen order (reverse flips it) — hit tests index this
 
@@ -148,7 +175,7 @@ export function enable(ctx) {
     };
     const dockActive = () => !!(ctx.extensionEnabled && ctx.extensionEnabled(PINS_UUID));
     // Beside the pinned apps, which show one icon each, the other apps do too.
-    const grouped = () => settings.group ?? dockActive();
+    const grouped = () => settings.group ?? (dockActive() && !named());
     readPinned();
     try {
         GLib.mkdir_with_parents(pinsDir, 0o755);
@@ -180,8 +207,9 @@ export function enable(ctx) {
 
     // One button per entry, kept across window-list updates and keyed by the
     // entry's key (the window id, or the app when grouped). A title change updates
-    // a tooltip; it does not rebuild the row. key -> { btn, img, indicator, entry,
-    // appId, tooltip, minimised, mark }.
+    // a tooltip and the name; it does not rebuild the row. key -> { btn, img, label,
+    // indicator, entry, appId, tooltip, name, minimised, focused, mark, pressed }.
+    // `label` is there with `titles`, `indicator` without.
     const buttons = new Map();
     let shownKeys = []; // the keys of `rendered`, in on-screen order
     let builtFor = '';
@@ -196,12 +224,18 @@ export function enable(ctx) {
     });
 
     const makeButton = (entry) => {
-        const rec = { entry, appId: null, tooltip: null, minimised: null, mark: '' };
+        const rec = { entry, appId: null, tooltip: null, name: null, minimised: null, focused: false, mark: '', pressed: null };
         const btn = new Gtk.Button();
         btn.add_css_class('flat');
         btn.add_css_class('taskbar-item');
         const side = sizeDockButton({ Gtk }, btn, ctx);
         const img = new Gtk.Image();
+        rec.btn = btn;
+        rec.img = img;
+        if (named()) {
+            fillNamed(rec, side);
+            return rec;
+        }
         img.set_pixel_size(dockIconSize(side, magnify));
         // A bar too thin to fit a grown icon gets plain ones.
         if (magnify && magnifyFit(side)) attachMagnify(Gtk, box, btn, img);
@@ -212,23 +246,52 @@ export function enable(ctx) {
         const indicator = makeIndicator({ Gtk, GLib }, () => indicatorState(rec));
         overlay.add_overlay(indicator);
         btn.set_child(overlay);
+        btn.connect('clicked', () => activate(taskbarClick(rec.entry).id));
+        rec.indicator = indicator;
+        return rec;
+    };
+
+    const activate = (id) => proxy.ActivateRemote(id, 0, (_r, err) => {
+        if (err) ctx.logError(err, 'taskbar: Activate failed');
+    });
+
+    // The inside of a button with the window's name. Every button asks for the same
+    // width, whatever its name is, and gives way when the bar is full.
+    const fillNamed = (rec, side) => {
+        const { btn, img } = rec;
+        btn._rec = rec;
+        btn.add_css_class('taskbar-named');
+        btn.set_halign(Gtk.Align.FILL);
+        img.set_pixel_size(Math.min(20, dockIconSize(side)));
+        const overlay = new Gtk.Overlay({ overflow: Gtk.Overflow.HIDDEN });
+        // Never seen. A label is the one widget with a wide natural width and a small
+        // minimum, and its text never changes, so a new name moves nothing.
+        overlay.set_child(new Gtk.Label({
+            label: '0'.repeat(40), opacity: 0, max_width_chars: NAME_CHARS,
+            ellipsize: 3, accessible_role: Gtk.AccessibleRole.PRESENTATION,
+        }));
+        const row = new Gtk.Box({ spacing: 6 });
+        rec.label = new Gtk.Label({ xalign: 0, hexpand: true, ellipsize: 3 });
+        row.append(img);
+        row.append(rec.label);
+        overlay.add_overlay(row);
+        // Reports the width, see showName.
+        const room = new Gtk.DrawingArea({ can_target: false });
+        room.connect('resize', showName(ctx));
+        overlay.add_overlay(room);
+        btn.set_child(overlay);
+        // The press can take the focus from the window before the click arrives.
+        const press = new Gtk.GestureClick({ propagation_phase: Gtk.PropagationPhase.CAPTURE });
+        press.connect('pressed', rememberFocus);
+        btn.add_controller(press);
         btn.connect('clicked', () => {
-            const w = rec.entry;
-            // Grouped: focus the group; repeat clicks cycle its windows.
-            // A visible member first: in a mixed group the snapshot may list a
-            // minimised window before a shown one, and a click should not pull
-            // the hidden one back. A fully minimised group restores.
-            let target = w.wins.find((x) => !x.minimized) || w.wins[0];
-            if (w.wins.length > 1 && w.focused) {
-                const cur = w.wins.findIndex((x) => x.focused);
-                target = w.wins[(cur + 1) % w.wins.length];
-            }
-            proxy.ActivateRemote(target.id, 0, (_r, err) => {
-                if (err) ctx.logError(err, 'taskbar: Activate failed');
+            const { id, minimize } = taskbarClick(rec.entry, { focused: rec.pressed ?? undefined, minimize: true });
+            rec.pressed = null;
+            if (!minimize) activate(id);
+            else proxy.SetStateRemote(id, 'minimized', true, (_r, err) => {
+                if (err) ctx.logError(err, 'taskbar: SetState failed');
             });
         });
-        Object.assign(rec, { btn, img, indicator });
-        return rec;
     };
 
     // Bring one button up to date with its entry, touching only what changed.
@@ -243,7 +306,8 @@ export function enable(ctx) {
         const allMinimised = w.wins.length > 0 && w.wins.every((x) => x.minimized);
         if (rec.minimised !== allMinimised) {
             rec.minimised = allMinimised;
-            rec.btn.set_opacity(allMinimised ? 0.45 : 1);
+            // A name stays readable, so only its icon fades.
+            (rec.label ? rec.img : rec.btn).set_opacity(allMinimised ? 0.45 : 1);
             if (allMinimised) rec.btn.add_css_class('taskbar-minimized');
             else rec.btn.remove_css_class('taskbar-minimized');
         }
@@ -253,6 +317,21 @@ export function enable(ctx) {
         if (rec.tooltip !== tooltip) {
             rec.tooltip = tooltip;
             rec.btn.set_tooltip_text(wrapTip(tooltip));
+        }
+        if (rec.label) {
+            const app = () => desktopAppInfo(w.app_id)?.get_display_name() || w.app_id;
+            const name = w.wins.length > 1 ? `${app()} (${w.wins.length})` : tooltip.replace(/\s+/g, ' ');
+            if (rec.name !== name) {
+                rec.name = name;
+                rec.label.set_text(name);
+                rec.btn.update_property([Gtk.AccessibleProperty.LABEL], [name]);
+            }
+            if (rec.focused !== !!w.focused) {
+                rec.focused = !!w.focused;
+                if (rec.focused) rec.btn.add_css_class('taskbar-focused');
+                else rec.btn.remove_css_class('taskbar-focused');
+            }
+            return;
         }
         const mark = `${!!w.focused}/${w.wins.length}`;
         if (rec.mark !== mark) {
@@ -270,7 +349,7 @@ export function enable(ctx) {
 
     const render = () => {
         const vert = vertical();
-        const shape = `${vert}/${iconSide()}/${grouped()}`;
+        const shape = `${vert}/${iconSide()}/${grouped()}/${named()}`;
         if (shape !== builtFor) {
             for (const rec of buttons.values()) box.remove(rec.btn);
             buttons.clear();
@@ -281,11 +360,12 @@ export function enable(ctx) {
             if (magnify) setMagnifyEdge(box, ctx.barEdge, iconSide());
         }
         // Only windows of UNPINNED apps get taskbar entries while the pinned
-        // dock is present — its pins carry the indicator for the rest.
+        // dock is present — its pins carry the indicator for the rest. With names,
+        // every window has its button.
         rendered = taskbarEntries(wins, {
             group: grouped(),
             reverse: settings.reverse,
-            pinned: dockActive() ? pinnedIds : null,
+            pinned: dockActive() && !named() ? pinnedIds : null,
         });
         const keys = rendered.map((e) => e.key);
         const plan = planKeyed(shownKeys, keys);
@@ -527,7 +607,7 @@ export function enable(ctx) {
         widget: box,
         contextMenu: (x, y) => {
             const w = windowAt(typeof x === 'number' ? x : -1, typeof y === 'number' ? y : -1);
-            if (!w) return [directionEntry(), groupEntry(), ...indicatorEntries()];
+            if (!w) return [directionEntry(), groupEntry(), ...(named() && !dockActive() ? [] : indicatorEntries())];
             // ICON menus are APP menus only (GNOME dash shape): New Window, pin
             // toggle, details, quit. The taskbar's own knobs live on the
             // empty-area menu above — mixing them here buried "keep in dock"

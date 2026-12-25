@@ -125,7 +125,7 @@ if (out) GLib.mkdir_with_parents(out, 0o755);
 async function run() {
     write(theme, '');
     const watches = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true });
-    const names = ['stock', 'workspace', 'garden', 'mono', 'nord', 'river', 'sunset'];
+    const names = ['stock', 'workspace', 'garden', 'mono', 'nord', 'river', 'sunset', 'meadow', 'olive', 'silver'];
     for (const name of names) {
         write(theme, name === 'stock' ? '' : read(`${themes}/${name}.css`));
         await settle(400); // the theme watch waits 150 ms

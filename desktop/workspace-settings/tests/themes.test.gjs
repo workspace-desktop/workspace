@@ -50,7 +50,7 @@ for (const t of THEMES) {
 apply('garden');
 const watches = installUserTheme({ Gtk, Gdk, Gio, GLib });
 try {
-    for (const id of ['garden', 'workspace']) {
+    for (const id of ['garden', 'workspace', 'meadow', 'olive', 'silver']) {
         apply(id);
         const [, bytes] = GLib.file_get_contents(`${root}/xdg_config_home/workspace/theme.css`);
         for (const dark of [false, true]) {
