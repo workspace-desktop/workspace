@@ -747,7 +747,7 @@ fn edge_margin() -> i32 {
 /// dock's band included ([`LayoutArea::clear`]), less the [`edge_margin`] all
 /// round. Every placement keeps windows inside it, the fallbacks included, so the
 /// pure functions below take it as the whole room they may use.
-fn room(area: LayoutArea) -> Rect {
+pub(crate) fn room(area: LayoutArea) -> Rect {
     inflate(area.clear, -edge_margin())
 }
 
@@ -964,7 +964,9 @@ fn neighbours(
         if snapped_at(w, loc) {
             continue;
         }
-        let r = Rectangle::new(loc, w.geometry().size);
+        // One whose screen got smaller has been asked to fit it and may not have
+        // answered yet.
+        let r = Rectangle::new(loc, super::planned_size(w));
         if !screen.contains(centre(r)) {
             continue;
         }

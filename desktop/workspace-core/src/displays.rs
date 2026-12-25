@@ -1146,6 +1146,7 @@ impl crate::state::WorkspaceCore {
             .take()
             .unwrap_or_else(|| self.displays.desired.clone());
 
+        self.unconfirmed.get_or_insert_with(HashMap::new);
         self.displays.apply_request(&validated);
         crate::udev::realize_output_config(self);
         if let Some(problem) = crate::udev::verify_realized(self) {
@@ -1153,6 +1154,7 @@ impl crate::state::WorkspaceCore {
             self.displays.desired = last_confirmed;
             self.displays.rederive();
             crate::udev::realize_output_config(self);
+            self.undo_unconfirmed();
             self.refresh_outputs_snapshot();
             return Err(format!("could not apply: {problem}"));
         }
@@ -1177,10 +1179,12 @@ impl crate::state::WorkspaceCore {
                     // immediately rather than leave an unprotected pending state.
                     tracing::warn!(error = %e, "displays: revert watchdog failed to arm; persisting immediately");
                     self.displays.pending_revert = None;
+                    self.unconfirmed = None;
                     self.displays.save_current_profile();
                 }
             }
         } else {
+            self.unconfirmed = None;
             self.displays.save_current_profile();
         }
         self.refresh_outputs_snapshot();
@@ -1199,6 +1203,7 @@ impl crate::state::WorkspaceCore {
         if self.displays.pending_revert.take().is_none() {
             return Err("nothing to confirm".into());
         }
+        self.unconfirmed = None;
         self.cancel_display_revert_timer();
         self.displays.save_current_profile();
         self.refresh_outputs_snapshot();
@@ -1215,6 +1220,7 @@ impl crate::state::WorkspaceCore {
         self.displays.desired = previous;
         self.displays.rederive();
         crate::udev::realize_output_config(self);
+        self.undo_unconfirmed();
         self.refresh_outputs_snapshot();
         Ok(())
     }

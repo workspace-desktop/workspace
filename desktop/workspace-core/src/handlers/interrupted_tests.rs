@@ -30,6 +30,8 @@ use crate::screenfit::desk::{plug, DP1_ID, DP2_ID};
 use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
+mod screens;
+
 const LEFT: u32 = 0x110;
 
 #[derive(Default)]
@@ -321,7 +323,7 @@ impl Desk {
             &state.workspaces,
             state.active_workspace,
             &crate::screenreturn::output_identity(&gone, &state.displays),
-            dead,
+            &gone,
         );
         crate::udev::rehome_stranded(&mut state.space, dead, left);
         crate::udev::rehome_stashed(&mut state.workspaces, &all, dead, left);
@@ -652,7 +654,6 @@ fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     let state = desk.state();
     state.space.map_element(w.clone(), (1500, 750), false);
     let side = state.space.outputs().find(|o| o.name() == "DP-2").unwrap();
-    let side = state.space.output_geometry(side).unwrap();
     let mut book = Default::default();
     crate::screenreturn::remember_away(&mut book, &state.space, &state.workspaces, 0, "side", side);
     assert_eq!(book.len(), 1);

@@ -1717,6 +1717,18 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
     })
 }
 
+/// The size `window` is about to have: the last one it was asked for, until its app has
+/// drawn with it.
+pub fn planned_size(window: &Window) -> Size<i32, Logical> {
+    let asked = window.toplevel().and_then(|t| {
+        let asked = t.with_pending_state(|state| state.size);
+        asked.filter(|_| t.current_state().size != asked)
+    });
+    asked
+        .filter(|size| size.w > 0 && size.h > 0)
+        .unwrap_or_else(|| window.geometry().size)
+}
+
 /// Read the per-window [`WindowState`], if one has been minted for `window`.
 pub fn window_state(window: &Window) -> Option<WindowState> {
     surface_state(window.toplevel()?.wl_surface())

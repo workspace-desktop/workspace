@@ -1525,7 +1525,11 @@ impl Layout for Tiled {
                 self.configured.remove(&id);
                 continue;
             }
-            if !changed_ids.contains(&id) {
+            // A hidden tile can lose its place while its screen changes and changes
+            // back. A drag moves its window away from the tile on purpose.
+            let astray = space.element_location(window) != Some(geo.loc)
+                && !crate::grabs::interactive_grab_held();
+            if !changed_ids.contains(&id) && !astray {
                 // Unchanged tile: no re-map (z-order) and no size — but its tiled
                 // states are re-asserted, a no-op configure unless something shed
                 // them (a floating screen's sweep while the window was in transit

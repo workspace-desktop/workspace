@@ -1,0 +1,415 @@
+//! A screen gets another scale, mode or place while it stays. Its windows follow it.
+use super::*;
+use crate::snap::SnapZone;
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new((x, y).into(), (w, h).into())
+}
+
+/// The slot of a window's app side, and the window.
+type Opened = (usize, Window);
+
+impl Desk {
+    /// Screens get this scale and place, as after a change in Settings.
+    fn change(&mut self, screens: &[(&str, f64, (i32, i32))]) {
+        crate::udev::with_windows(self.state(), |state| {
+            for (name, scale, at) in screens {
+                let output = state.space.outputs().find(|o| o.name() == *name);
+                let output = output.unwrap().clone();
+                let scale = Scale::Fractional(*scale);
+                output.change_current_state(None, None, Some(scale), Some((*at).into()));
+                state.space.map_output(&output, *at);
+            }
+        });
+        self.state().arrange_all();
+        self.pump();
+    }
+
+    /// A window of this size at `at`. In a layout with tiles it floats.
+    fn float(&mut self, size: (i32, i32), at: (i32, i32)) -> Opened {
+        let (slot, window) = self.open();
+        self.focus(&window);
+        if !self.state().window_floats(&window) {
+            self.state().toggle_focused_window_float();
+        }
+        let top = window.toplevel().unwrap();
+        top.with_pending_state(|state| state.size = Some(size.into()));
+        top.send_pending_configure();
+        self.pump();
+        self.draw(slot);
+        self.state().space.map_element(window.clone(), at, false);
+        (slot, window)
+    }
+
+    /// Where it is, and its size once the app has drawn what it was last asked for.
+    fn rect(&self, (slot, window): &Opened) -> Rectangle<i32, Logical> {
+        let asked = self.app.sizes[slot];
+        let own = asked == (0, 0);
+        let size = if own {
+            window.geometry().size
+        } else {
+            asked.into()
+        };
+        Rectangle::new(self.at(window).unwrap(), size)
+    }
+
+    fn id(&self, (_, window): &Opened) -> crate::layout::WinId {
+        window_state(window).unwrap().id
+    }
+}
+
+/// The room on a screen of 1280 by 800 is what is left inside a margin of 8 pixels.
+#[test]
+fn floats_keep_their_share_of_the_room() {
+    let mut desk = Desk::new("floating");
+    let middle = desk.float((400, 300), (440, 250));
+    let corner = desk.float((400, 300), (872, 492));
+    let over = desk.float((400, 300), (-100, 250));
+    let large = desk.float((1200, 760), (40, 20));
+    let other = desk.float((1200, 760), (1320, 20));
+    // The other screen moves up against the smaller one.
+    desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+    assert_eq!(desk.rect(&middle), rect(120, 50, 400, 300));
+    assert_eq!(desk.rect(&corner), rect(232, 92, 400, 300));
+    assert_eq!(desk.rect(&over), rect(-100, 50, 400, 300));
+    assert_eq!(desk.rect(&large), rect(8, 8, 624, 384));
+    assert_eq!(desk.rect(&other), rect(680, 20, 1200, 760));
+    // Nobody grows again. A window that filled the room is in the middle then.
+    desk.draw(large.0);
+    desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+    assert_eq!(desk.rect(&middle), rect(440, 250, 400, 300));
+    assert_eq!(desk.rect(&corner), rect(872, 492, 400, 300));
+    assert_eq!(desk.rect(&over), rect(-100, 250, 400, 300));
+    assert_eq!(desk.rect(&large), rect(328, 208, 624, 384));
+    assert_eq!(desk.rect(&other), rect(1320, 20, 1200, 760));
+}
+
+/// Hidden windows wait at a place on the main screen. When that place is not on it any
+/// more, the open workspace gets them.
+#[test]
+fn hidden_windows_stay_on_their_workspace() {
+    main_screen_only(|| {
+        for mode in ["chill", "floating", "tiled", "mixed", "smeary"] {
+            let mut desk = Desk::new(mode);
+            let windows = [desk.open(), desk.open()];
+            for (slot, _) in &windows {
+                desk.draw(*slot);
+            }
+            desk.state().arrange_all();
+            let before = windows.each_ref().map(|w| desk.rect(w));
+            desk.state().activate_workspace(1);
+            desk.pump();
+            desk.change(&[("DP-1", 3.0, (0, 900)), ("DP-2", 1.0, (427, 900))]);
+            assert_eq!(desk.state().space.elements().count(), 0, "{mode}");
+            desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+            assert_eq!(desk.state().space.elements().count(), 0, "{mode}");
+            desk.state().activate_workspace(0);
+            desk.pump();
+            for (window, before) in windows.iter().zip(before) {
+                let now = desk.rect(window);
+                let off = now.loc - before.loc;
+                // A pixel of the small room is nine of the large one.
+                let floats = desk.data.state.window_floats(&window.1);
+                let near = if floats { 9 } else { 0 };
+                assert!(off.x.abs() <= near && off.y.abs() <= near, "{mode} {now:?}");
+                assert_eq!(now.size, before.size, "{mode}");
+            }
+        }
+    });
+}
+
+/// A hidden app draws nothing, so its window keeps the old size, which reaches onto the
+/// next screen.
+#[test]
+fn a_large_hidden_window_stays_on_its_workspace() {
+    main_screen_only(|| {
+        let mut desk = Desk::new("floating");
+        let it = desk.float((1200, 700), (40, 50));
+        desk.state().activate_workspace(1);
+        desk.pump();
+        for _ in 0..2 {
+            desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
+            assert_eq!(desk.state().space.elements().count(), 0);
+        }
+        desk.state().activate_workspace(0);
+        desk.pump();
+        desk.draw(it.0);
+        assert_eq!(desk.rect(&it), rect(8, 8, 411, 251));
+    });
+}
+
+/// Chill centres its windows again, for the sizes they are about to have and in the
+/// order they had.
+#[test]
+fn chill_keeps_the_order_of_its_windows() {
+    let mut desk = Desk::new("chill");
+    let large = desk.float((900, 700), (40, 50));
+    let small = desk.float((300, 200), (948, 300));
+    desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
+    for w in [&large, &small] {
+        desk.draw(w.0);
+    }
+    assert_eq!(desk.rect(&large), rect(8, 8, 411, 251));
+    assert_eq!(desk.rect(&small), rect(116, 33, 300, 200));
+}
+
+/// An app needs a moment for its new size. Until then the middle of its window can be
+/// on the next screen.
+#[test]
+fn a_window_that_is_still_large_stays_on_its_screen() {
+    for mode in ["tiled", "mixed", "smeary", "chill"] {
+        let mut desk = Desk::new(mode);
+        let windows = [desk.open(), desk.open()];
+        for (slot, _) in &windows {
+            desk.draw(*slot);
+        }
+        let side = desk.state().hand_window_to_output(&windows[0].1, "DP-2");
+        assert!(side);
+        desk.state().arrange_all();
+        desk.pump();
+        desk.draw(windows[0].0);
+        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
+        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 3.0, (1280, 0))]);
+        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 3.0, (427, 0))]);
+        for _ in 0..2 {
+            desk.state().arrange_all();
+        }
+        desk.pump();
+        for ((slot, window), on) in windows.iter().zip(["DP-2", "DP-1"]) {
+            desk.draw(*slot);
+            assert_eq!(desk.screen(window).as_deref(), Some(on), "{mode}");
+            let id = window_state(window).unwrap().id;
+            let ws = &desk.data.state.workspaces[0];
+            let holds = |name| ws.layout(name).is_some_and(|l| l.tracks(id));
+            let other = if on == "DP-1" { "DP-2" } else { "DP-1" };
+            assert_eq!(
+                (holds(on), holds(other)),
+                (mode != "chill", false),
+                "{mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_that_fills_its_screen_still_does() {
+    for mode in ["floating", "chill", "tiled", "smeary"] {
+        for (full, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut desk = Desk::new(mode);
+            let it = match mode {
+                "floating" | "chill" => desk.float((400, 300), (700, 400)),
+                _ => desk.open(),
+            };
+            desk.draw(it.0);
+            let before = desk.rect(&it);
+            if full {
+                desk.windows[it.0].2.set_fullscreen(None);
+            } else {
+                desk.windows[it.0].2.set_maximized();
+            }
+            desk.pump();
+            desk.draw(it.0);
+            let home = desk.state().active_workspace as u32;
+            for (scale, at) in [(3.0, (0, 700)), (1.0, (0, 0))] {
+                if hidden {
+                    desk.state().activate_workspace(home + 1);
+                }
+                desk.change(&[("DP-1", scale, at)]);
+                desk.state().activate_workspace(home);
+                desk.pump();
+                let state = desk.state();
+                let screen = state.space.outputs().find(|o| o.name() == "DP-1").unwrap();
+                let screen = state.space.output_geometry(screen).unwrap();
+                let area = state.maximize_area_for("DP-1");
+                let want = if full { screen } else { area };
+                assert_eq!(desk.rect(&it), want, "{mode} {full} {hidden}");
+                desk.draw(it.0);
+            }
+            let top = &desk.windows[it.0].2;
+            if full {
+                top.unset_fullscreen();
+            } else {
+                top.unset_maximized();
+            }
+            desk.pump();
+            desk.draw(it.0);
+            assert_eq!(desk.rect(&it), before, "{mode} {full} {hidden}");
+        }
+    }
+}
+
+#[test]
+fn a_snapped_window_has_its_half_again() {
+    let kinds = ["floating", "chill"].map(|mode| [(mode, false), (mode, true)]);
+    for (mode, hidden) in kinds.concat() {
+        let mut desk = Desk::new(mode);
+        let (slot, w) = desk.open();
+        assert!(desk.state().snap_to_zone(&w, SnapZone::Right));
+        desk.pump();
+        desk.draw(slot);
+        if hidden {
+            desk.state().activate_workspace(1);
+        }
+        desk.change(&[("DP-1", 2.0, (0, 700))]);
+        desk.state().activate_workspace(0);
+        desk.pump();
+        let snap = crate::snap::record(&w).unwrap();
+        assert_eq!(snap.rect, rect(320, 700, 320, 400));
+        assert_eq!(desk.rect(&(slot, w)), snap.placed);
+    }
+}
+
+#[test]
+fn a_minimised_window_comes_back_on_its_screen() {
+    let mut desk = Desk::new("mixed");
+    let tile = desk.open();
+    let float = desk.float((400, 300), (872, 492));
+    for w in [&tile, &float] {
+        assert!(desk.state().minimize_window(&w.1));
+    }
+    desk.change(&[("DP-1", 2.0, (0, 700)), ("DP-2", 1.0, (640, 0))]);
+    for w in [&tile, &float] {
+        let id = desk.id(w) as u32;
+        assert!(desk.state().restore_window_by_id(id));
+        desk.pump();
+        desk.draw(w.0);
+        assert_eq!(desk.screen(&w.1).as_deref(), Some("DP-1"));
+    }
+    assert_eq!(desk.rect(&float), rect(232, 792, 400, 300));
+}
+
+/// Nobody says yes to the new arrangement, so the old one is back.
+#[test]
+fn an_unconfirmed_change_leaves_no_trace() {
+    for mode in ["floating", "chill", "mixed"] {
+        let mut desk = Desk::new(mode);
+        let minimized = desk.float((1000, 700), (100, 30));
+        assert!(desk.state().minimize_window(&minimized.1));
+        // The only one on its screen, so Chill leaves it where the user put it.
+        let large = desk.float((1200, 700), (9, 60));
+        let other = desk.float((500, 300), (1400, 90));
+        let moved = desk.float((1100, 500), (1500, 200));
+        let before = [&large, &other].map(|w| desk.rect(w));
+
+        desk.state().unconfirmed = Some(Default::default());
+        desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.5, (640, 0))]);
+        for (slot, _) in [&large, &other, &moved] {
+            desk.draw(*slot);
+        }
+        // Another try before the answer.
+        desk.change(&[("DP-1", 4.0, (0, 0)), ("DP-2", 1.0, (320, 0))]);
+        for (slot, _) in [&large, &other, &moved] {
+            desk.draw(*slot);
+        }
+        assert_ne!(desk.rect(&large), before[0]);
+        // The user moves one of them to the first screen meanwhile.
+        desk.drag(&moved.1, (60.0, 60.0));
+        desk.button(ButtonState::Released);
+        desk.pump();
+        let id = desk.id(&moved);
+        assert!(!desk.state().unconfirmed.as_ref().unwrap().contains_key(&id));
+
+        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        assert!(desk.state().unconfirmed.is_none());
+        assert_ne!(desk.rect(&moved).loc, (1500, 200).into(), "{mode}");
+        if mode != "chill" {
+            assert_eq!([&large, &other].map(|w| desk.rect(w)), before, "{mode}");
+        }
+        let id = desk.id(&minimized) as u32;
+        assert!(desk.state().restore_window_by_id(id));
+        desk.pump();
+        assert_eq!(desk.rect(&minimized).size, (1000, 700).into(), "{mode}");
+        if mode == "mixed" {
+            assert_eq!(desk.at(&minimized.1), Some((100, 30).into()));
+        }
+    }
+}
+
+/// The tile beside it closed during the countdown, so it has more room when it goes back.
+#[test]
+fn a_tile_goes_back_to_the_room_it_has_by_now() {
+    let mut desk = Desk::new("tiled");
+    let [closes, stays] = [desk.open(), desk.open()];
+    desk.draw(closes.0);
+    desk.draw(stays.0);
+    desk.state().unconfirmed = Some(Default::default());
+    desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+    let (_, xdg, top) = &desk.windows[closes.0];
+    top.destroy();
+    xdg.destroy();
+    desk.pump();
+    desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+    desk.state().undo_unconfirmed();
+    desk.pump();
+    assert_eq!(desk.rect(&stays), rect(8, 8, 1264, 784));
+}
+
+/// A copy shows the windows of another screen. They stay there when it ends.
+#[test]
+fn a_copy_takes_no_windows_along() {
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (1700, 250));
+    let state = desk.state();
+    state.displays.primary = Some("DP-2".into());
+    let copy = ("DP-1".to_string(), "DP-2".to_string());
+    state.displays.mirrors.insert(copy.0, copy.1);
+    crate::udev::sync_mirror_positions(state);
+    let first = state.space.outputs().next().unwrap();
+    assert_eq!(first.name(), "DP-1");
+    assert_eq!(state.space.output_geometry(first).unwrap().loc.x, 1280);
+    state.displays.mirrors.clear();
+    desk.change(&[("DP-1", 1.0, (0, 0))]);
+    assert_eq!(desk.rect(&it), rect(1700, 250, 400, 300));
+}
+
+/// One of two screens goes, and the user saved another place for the one that is left.
+#[test]
+fn windows_go_with_the_screen_that_is_left() {
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (440, 250));
+    let main = desk.screen_goes("DP-1", Some("DP-2"));
+    let there = desk.rect(&it);
+    assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+    desk.change(&[("DP-2", 1.0, (0, 0))]);
+    assert_eq!(desk.rect(&it).loc, there.loc - Point::from((1280, 0)));
+    desk.change(&[("DP-2", 1.0, (1280, 0))]);
+    desk.screen_returns(&main);
+    assert_eq!(desk.rect(&it), rect(440, 250, 400, 300));
+}
+
+/// The next change comes before the app has drawn the size of the first one.
+#[test]
+fn a_large_float_stays_on_its_screen() {
+    for mode in ["floating", "chill", "mixed", "tiled"] {
+        let mut desk = Desk::new(mode);
+        let it = desk.float((1200, 700), (40, 50));
+        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
+        desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+        desk.draw(it.0);
+        desk.state().arrange_all();
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-1"), "{mode}");
+        let at = desk.rect(&it);
+        assert!(rect(0, 0, 640, 400).contains_rect(at), "{mode} {at:?}");
+    }
+}
+
+#[test]
+fn the_pointer_stays_at_its_spot_on_the_screen() {
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (872, 492));
+    let place = |desk: &mut Desk| {
+        let pointer = desk.state().seat.get_pointer().unwrap();
+        pointer.current_location()
+    };
+    desk.point((960.0, 600.0));
+    desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+    assert_eq!(place(&mut desk), (480.0, 300.0).into());
+    let focus = desk.state().seat.get_pointer().unwrap().current_focus();
+    assert_eq!(focus.as_ref(), it.1.toplevel().map(|t| t.wl_surface()));
+    // The second screen only gets another place.
+    desk.point((1000.0, 300.0));
+    desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+    assert_eq!(place(&mut desk), (1640.0, 300.0).into());
+}
