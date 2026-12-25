@@ -44,7 +44,7 @@ function listPresets() {
             try {
                 const p = JSON.parse(readFile(path));
                 if (p && typeof p === 'object' && p.config) {
-                    out.push({ path, name: p.name || fname, description: p.description || '', data: p });
+                    out.push({ path, name: p.name || fname, description: p.description || '', data: p, shipped: true });
                 }
             } catch (e) { /* skip unparseable preset */ }
         }
@@ -155,21 +155,31 @@ function readWorkspaceLayouts() {
     }
 }
 
+// The mode new workspaces start in. Chill is the Core's own choice without one.
+function startMode() {
+    const config = activeConfig();
+    const mode = config !== 'corrupt' ? config.layout?.newWorkspaces : null;
+    return typeof mode === 'string' && mode ? mode : 'chill';
+}
+
 // Apply a profile behind the keep-or-revert countdown. The per-workspace layout
 // switch is part of the trial: a revert puts every workspace's previous mode back,
-// since config.json only decides the mode of workspaces made later.
+// since config.json only decides the mode of workspaces made later. A profile
+// without a mode ends the one of the profile before it.
 function applyProfileOnTrial(ctx, p) {
-    const mode = p.data?.config?.layout?.newWorkspaces;
-    const before = mode ? readWorkspaceLayouts() : [];
+    const last = startMode();
+    const before = readWorkspaceLayouts();
+    let switched = false;
     return trialApply(ctx, {
         reason: 'pre-profile',
         what: `the "${p.name}" profile`,
         apply: () => {
             const err = applyProfile(p);
-            if (!err) switchWorkspacesTo(mode);
+            switched = !err && (!!p.data.config.layout?.newWorkspaces || startMode() !== last);
+            if (switched) switchWorkspacesTo(startMode());
             return err;
         },
-        onRevert: before.length ? () => setWorkspaceLayouts(before) : null,
+        onRevert: () => { if (switched) setWorkspaceLayouts(before); },
     });
 }
 
@@ -197,7 +207,8 @@ function applyProfile(profile) {
     }
     // Compute the merged document inside replaceConfig's race guard so a
     // concurrent edit (such as setInputOption) cannot be dropped.
-    if (!replaceConfig((current) => arrangementToApply(current, cfg, profile.name))) {
+    const { name, shipped } = profile;
+    if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped }))) {
         if (changeTheme) {
             try {
                 if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);

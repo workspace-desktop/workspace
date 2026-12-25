@@ -23,6 +23,9 @@ test('a layout keeps what belongs to the person', () => {
     assert.deepEqual(out.bars, preset('garden').config.bars);
     for (const key of ['labs', 'agent', 'input', 'usage', 'voice', 'shell']) assert.deepEqual(out[key], own[key], key);
     assert.equal(out.wallpaper.default, '/home/alex/pic.png');
+    const rio = compose({ ...own, layout: { gap: 12 } }, 'river');
+    assert.deepEqual(rio.layout, { gap: 12, newWorkspaces: 'rio' });
+    assert.deepEqual(compose(rio, 'garden').layout, { gap: 12 }, 'the next layout takes nothing over');
     assert.deepEqual(own, before, 'the baseline stays as it was');
 });
 
