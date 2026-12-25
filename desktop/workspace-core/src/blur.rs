@@ -2780,28 +2780,24 @@ where
     // front-most of them. A translucent surface drawn between two blurred ones
     // would show in the back one's blur and again in front of it, so when one
     // lies within the blur's reach of a surface behind it, the surfaces behind
-    // the back-most such one get a blur of their own. Two at most per screen:
-    // surfaces that would need a third get none, and count as refused.
+    // the back-most such one get a blur of their own. Two at most per screen: a
+    // surface that would need a third shares the front one. What lies in front
+    // of it then shows in its blur too, as the dimmed screen of the Magic Cursor
+    // does in the bar's. Without blur, the whole shell would turn opaque.
     let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found
         .iter()
         .map(|f| (f.index, expand(f.geo, reach)))
         .collect();
     let target_set: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let (first, last) = (found[0].index, found[found.len() - 1].index);
-    let between: Vec<(usize, Rectangle<i32, Physical>)> = (first + 1..last)
-        .filter(|i| !target_set.contains(i))
-        .map(|i| (i, elements[i].geometry(Scale::from(scale))))
-        .collect();
-    let (split, dropped) = plan_groups(&targets_reach, &between);
-    if !dropped.is_empty() {
-        log_skip_once("blurred surfaces that would need a third blur");
-        refused |= found
-            .iter()
-            .any(|f| dropped.contains(&f.index) && !f.target.widget);
-        found.retain(|f| !dropped.contains(&f.index));
-    }
-    // Surfaces that keep their backdrop are left out of the scenes; a dropped
-    // one is drawn like any other surface, and shows in the blur behind it.
+    let between = on_screen(
+        (first + 1..last)
+            .filter(|i| !target_set.contains(i))
+            .map(|i| (i, elements[i].geometry(Scale::from(scale)))),
+        full,
+    );
+    let split = split_at(&targets_reach, between.into_iter());
+    // The blurred surfaces themselves are left out of the scenes.
     let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let groups: Vec<(String, Vec<Found>)> = match split {
         None => vec![(name.clone(), std::mem::take(&mut found))],
@@ -3016,6 +3012,19 @@ fn screen_of(cache: &str) -> &str {
     cache.strip_suffix(BACK_GROUP).unwrap_or(cache)
 }
 
+/// The elements (index, geometry) that show on a screen of size `full`. The
+/// others are in no blur, however near the edge they are: a hidden dock that
+/// starts to slide in is still past the edge for its first frames.
+fn on_screen(
+    elements: impl Iterator<Item = (usize, Rectangle<i32, Physical>)>,
+    full: (i32, i32),
+) -> Vec<(usize, Rectangle<i32, Physical>)> {
+    let screen = Rectangle::from_size(full.into());
+    elements
+        .filter(|(_, geo)| overlaps64(*geo, screen))
+        .collect()
+}
+
 /// Where to split the blurred surfaces into a front and a back group, if at all:
 /// the index of the back-most element `between` them (index, geometry) that
 /// lies within the blur's reach of a blurred surface behind it. `targets` are
@@ -3039,36 +3048,6 @@ fn split_at(
         }
     }
     split
-}
-
-/// How to split the blurred surfaces (`targets`, index and reach, front-most
-/// first) into at most two groups, given the other elements `between` them:
-/// the split of [`split_at`], and the surfaces that would need a third group.
-/// Those are the front group's surfaces behind an element that still sits
-/// between two front surfaces within the reach of the one behind it; they get
-/// no backdrop. Applied until the front group needs no further split.
-fn plan_groups(
-    targets: &[(usize, Rectangle<i32, Physical>)],
-    between: &[(usize, Rectangle<i32, Physical>)],
-) -> (Option<usize>, Vec<usize>) {
-    let Some(split) = split_at(targets, between.iter().copied()) else {
-        return (None, Vec::new());
-    };
-    let mut front: Vec<(usize, Rectangle<i32, Physical>)> = targets
-        .iter()
-        .copied()
-        .filter(|(i, _)| *i < split)
-        .collect();
-    let mut dropped = Vec::new();
-    while let Some(&(end, _)) = front.last() {
-        let inner = between.iter().copied().filter(|(i, _)| *i < end);
-        let Some(again) = split_at(&front, inner) else {
-            break;
-        };
-        dropped.extend(front.iter().filter(|(i, _)| *i > again).map(|(i, _)| *i));
-        front.retain(|(i, _)| *i < again);
-    }
-    (Some(split), dropped)
 }
 
 /// What [`chain`] needs to know about the blur it is to get.
@@ -3984,30 +3963,20 @@ mod tests {
     }
 
     #[test]
-    fn a_third_group_is_not_made() {
-        let reach = 80;
-        let near = |i: usize, x: i32| (i, expand(r(x, 0, 100, 40), reach));
-        // Three blurred surfaces (2, 5, 8), each behind a translucent element
-        // within its reach (4 and 7): the back one gets its own blur, the
-        // middle one would need a third and gets none, the front one keeps its.
-        let targets = [near(2, 0), near(5, 0), near(8, 0)];
-        let between = [(4, r(10, 10, 20, 20)), (7, r(10, 10, 20, 20))];
-        assert_eq!(plan_groups(&targets, &between), (Some(7), vec![5]));
-        // Only the back-most separation: two groups, nothing dropped.
-        assert_eq!(plan_groups(&targets, &between[1..]), (Some(7), vec![]));
-        // Nothing between: one group.
-        assert_eq!(plan_groups(&targets, &[]), (None, vec![]));
-        // Four surfaces, three separations: only the front one keeps a
-        // backdrop in the front group.
-        let four = [near(1, 0), near(3, 0), near(5, 0), near(7, 0)];
-        let seps = [
-            (2, r(10, 10, 20, 20)),
-            (4, r(10, 10, 20, 20)),
-            (6, r(10, 10, 20, 20)),
+    fn a_dock_past_the_edge_splits_nothing() {
+        let reach = 542;
+        // Super+Space with a hidden dock: the launcher (0) and the bar (2) want
+        // blur, and Super starts to bring the dock (1) back between them.
+        let targets = [
+            (0, expand(r(560, 241, 480, 560), reach)),
+            (2, expand(r(6, 6, 1588, 36), reach)),
         ];
-        let (split, mut dropped) = plan_groups(&four, &seps);
-        dropped.sort();
-        assert_eq!((split, dropped), (Some(6), vec![3, 5]));
+        let split = |dock| {
+            let between = on_screen([(1, dock)].into_iter(), (1600, 1000));
+            split_at(&targets, between.into_iter())
+        };
+        assert_eq!(split(r(-66, 326, 66, 391)), None);
+        assert_eq!(split(r(-65, 326, 66, 391)), Some(1));
     }
 
     #[test]
