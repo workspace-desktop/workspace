@@ -27,9 +27,11 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
-            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes,
         },
+        dmabuf::get_dmabuf,
         output::OutputHandler,
         selection::{
             data_device::{
@@ -105,6 +107,36 @@ impl CompositorHandler for WorkspaceCore {
                     pending.anchor = Anchor::all();
                 }
             });
+        });
+        // An app can hand over a picture before the graphics card has finished it.
+        // Drawn right away, the whole screen would wait for it, half a second with
+        // four browser windows on one workspace. The commit waits instead, and the
+        // window keeps its last picture until then.
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let dmabuf = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                match attributes.pending().buffer.as_ref()? {
+                    BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).ok().cloned(),
+                    BufferAssignment::Removed => None,
+                }
+            });
+            let (Some(dmabuf), Some(client)) = (dmabuf, surface.client()) else {
+                return;
+            };
+            let Ok((blocker, done)) = dmabuf.generate_blocker(calloop::Interest::READ) else {
+                return; // finished already
+            };
+            let waits = state.loop_handle.insert_source(done, move |_, _, data| {
+                let dh = data.display_handle.clone();
+                let state = &mut data.state;
+                state
+                    .client_compositor_state(&client)
+                    .blocker_cleared(state, &dh);
+                Ok(())
+            });
+            if waits.is_ok() {
+                add_blocker(surface, blocker);
+            }
         });
     }
 
