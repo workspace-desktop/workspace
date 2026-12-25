@@ -11,11 +11,11 @@ use smithay::{
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::protocol::wl_surface::WlSurface,
+        wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle},
     },
     utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
     wayland::{
-        compositor,
+        compositor::{self, Cacheable, SurfaceData},
         shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData},
     },
 };
@@ -342,6 +342,29 @@ impl PointerGrab<WorkspaceCore> for ResizeSurfaceGrab {
     }
 }
 
+/// The configure a window had acked when it made a commit. Smithay reads that only
+/// when it applies the commit. One that waited for its picture (see `new_surface`)
+/// would seem to answer a configure the app acked in the meantime.
+#[derive(Clone, Copy, Default)]
+struct Acked(Option<Serial>);
+
+impl Cacheable for Acked {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        *self
+    }
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+/// Called before each commit, see [`Acked`].
+pub fn note_ack(states: &SurfaceData) {
+    if let Some(toplevel) = states.data_map.get::<XdgToplevelSurfaceData>() {
+        let acked = toplevel.lock().ok().and_then(|d| d.configure_serial);
+        states.cached_state.get::<Acked>().pending().0 = acked;
+    }
+}
+
 /// State of the resize operation, stored on the `WlSurface` and accessed via
 /// [`ResizeSurfaceState::with`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
@@ -453,12 +476,8 @@ pub fn handle_commit(
     let mut window_loc = space.element_location(&window)?;
     let geometry = window.geometry();
 
-    // The post-commit hook has already applied this commit's acked configure.
     let acked = compositor::with_states(surface, |states| {
-        states
-            .data_map
-            .get::<XdgToplevelSurfaceData>()
-            .and_then(|d| d.lock().ok().and_then(|d| d.current_serial))
+        states.cached_state.get::<Acked>().current().0
     });
     let mut finished = None;
     let new_loc: Point<Option<i32>, Logical> = ResizeSurfaceState::with(surface, |state| {

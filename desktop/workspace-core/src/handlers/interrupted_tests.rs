@@ -9,8 +9,11 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
 };
-use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::{Display, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
+use smithay::wayland::compositor::{
+    add_blocker, add_pre_commit_hook, remove_pre_commit_hook, Barrier, CompositorHandler,
+};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -686,6 +689,51 @@ fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     desk.pump();
     desk.draw(slot);
     assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+}
+
+/// A picture from the drag is not finished when the button goes up, and the app
+/// has acked the final size before it is.
+#[test]
+fn a_resize_waits_for_the_picture_of_its_final_size() {
+    let mut desk = Desk::new("floating");
+    let (slot, w) = desk.open();
+    let state = desk.state();
+    state.space.map_element(w.clone(), (500, 300), false);
+    let start = desk.press((505.0, 305.0));
+    let serial = SERIAL_COUNTER.next_serial();
+    let state = desk.state();
+    assert!(state.start_window_resize(w.clone(), start, serial, (505.0, 305.0).into()));
+    desk.point((455.0, 255.0));
+    desk.pump();
+    let surface = w.toplevel().unwrap().wl_surface().clone();
+    let picture = Barrier::new(false);
+    let waits = picture.clone();
+    let hook = add_pre_commit_hook::<WorkspaceCore, _>(&surface, move |_, _, surface| {
+        add_blocker(surface, waits.clone());
+    });
+    desk.draw(slot);
+    remove_pre_commit_hook(&surface, hook);
+    desk.point((405.0, 205.0));
+    desk.button(ButtonState::Released);
+    desk.pump();
+    assert_eq!(desk.app.sizes[&slot], (400, 300));
+    assert_eq!(desk.at(&w), Some((500, 300).into()));
+    // The picture is finished. The bottom right corner stays, now and with the next.
+    picture.signal();
+    let client = surface.client().unwrap();
+    let dh = desk.data.display_handle.clone();
+    let state = desk.state();
+    let waiting = state.client_compositor_state(&client);
+    waiting.blocker_cleared(state, &dh);
+    assert_eq!(w.geometry().size, (350, 250).into());
+    assert_eq!(desk.at(&w), Some((450, 250).into()));
+    desk.draw(slot);
+    assert_eq!(w.geometry().size, (400, 300).into());
+    assert_eq!(desk.at(&w), Some((400, 200).into()));
+    // That was the last one. A later size leaves the window where it is.
+    desk.app.sizes.insert(slot, (300, 200));
+    desk.draw(slot);
+    assert_eq!(desk.at(&w), Some((400, 200).into()));
 }
 
 #[test]

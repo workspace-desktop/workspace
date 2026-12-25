@@ -114,6 +114,7 @@ impl CompositorHandler for WorkspaceCore {
         // window keeps its last picture until then.
         add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             let dmabuf = with_states(surface, |states| {
+                resize_grab::note_ack(states);
                 let mut attributes = states.cached_state.get::<SurfaceAttributes>();
                 match attributes.pending().buffer.as_ref()? {
                     BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).ok().cloned(),
