@@ -5,8 +5,9 @@ const worker = Gio.File.new_for_uri(import.meta.url).get_parent().get_child('ima
 
 // One fixed-size RGBA frame per child. Closing the page must stop the
 // decoder too, so cancel the process as well as the read. Without `maxDecode`
-// one more byte says whether the picture was turned to height x width.
-export function imagePixels(path, width, height, cancellable, maxDecode = 0) {
+// one more byte says whether the picture was turned to height x width. With it the
+// picture covers the frame, over the color `under`.
+export function imagePixels(path, width, height, cancellable, maxDecode = 0, under = 0x1e1e22ff) {
     return new Promise((resolve, reject) => {
         const cancelled = () => Object.assign(new Error('cancelled'), { cancelled: true });
         if (cancellable?.is_cancelled()) {
@@ -20,7 +21,7 @@ export function imagePixels(path, width, height, cancellable, maxDecode = 0) {
         // loading GTK there doubles the time for each picture.
         launcher.unsetenv('LD_PRELOAD');
         const proc = launcher.spawnv(
-            ['/usr/bin/gjs', '-m', worker, path, String(width), String(height), String(maxDecode)]);
+            ['/usr/bin/gjs', '-m', worker, path, ...[width, height, maxDecode, under].map(String)]);
         const signal = cancellable?.connect(() => proc.force_exit());
         let timer = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 15, () => {
             timer = 0;

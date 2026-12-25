@@ -2,6 +2,7 @@ import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { loadAvatar, withNormalizedAvatar } from '../lib/avatar.js';
+import { imagePixels } from '../lib/image.js';
 import { privateBuses } from './private-buses.js';
 
 privateBuses();
@@ -68,5 +69,21 @@ const note = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x49, 0x49, 42, 0
 GLib.file_set_contents(path('turned.jpg'), new Uint8Array([...data.subarray(0, 2), ...note, ...data.subarray(2)]));
 const turned = await loadAvatar(path('turned.jpg'));
 check('a picture with a note to turn it stands upright', turned.get_width() === 32 && turned.get_height() === 64);
+// The same for a picture that covers a frame, like the one in the start menu.
+const halves = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, 512, 256);
+halves.fill(0xff0000ff);
+halves.new_subpixbuf(256, 0, 256, 256).fill(0x0000ffff);
+halves.savev(path('halves.jpg'), 'jpeg', [], []);
+const [, two] = GLib.file_get_contents(path('halves.jpg'));
+GLib.file_set_contents(path('halves.jpg'), new Uint8Array([...two.subarray(0, 2), ...note, ...two.subarray(2)]));
+const framed = (await imagePixels(path('halves.jpg'), 64, 64, null, 128)).get_data();
+const [top, bottom] = [4, 59].map((y) => framed.subarray((y * 64 + 32) * 4, (y * 64 + 32) * 4 + 4));
+check('a picture that covers a frame stands upright too', top[0] > 200 && top[2] < 60 && bottom[0] < 60 && bottom[2] > 200);
+const clear = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, 64, 64);
+clear.fill(0);
+clear.savev(path('clear.png'), 'png', [], []);
+const seen = async (...under) => [...(await imagePixels(path('clear.png'), 64, 64, null, 128, ...under)).get_data().subarray(0, 4)];
+check('a see-through picture is dark in a preview and stays see-through in the menu',
+    `${await seen()} ${(await seen(0))[3]}` === '30,30,34,255 0');
 const preview = await loadAvatar(path('source.jpg'));
 check('preview uses the bounded loader and fits within 64 pixels', preview.get_width() === 64 && preview.get_height() === 32);

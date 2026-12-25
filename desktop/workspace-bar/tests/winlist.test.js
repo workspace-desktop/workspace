@@ -209,12 +209,16 @@ assert.deepEqual(fullScreenEntry(['fullscreen']),
     assert.deepEqual(taskbarClick(one(), { minimize: true }), { id: 7, minimize: false });
     assert.deepEqual(taskbarClick(one({ minimized: true }), { minimize: true }), { id: 7, minimize: false });
     // The press took the focus away before the click arrived, and the other way round.
-    assert.deepEqual(taskbarClick(one(), { focused: true, minimize: true }), { id: 7, minimize: true });
-    assert.deepEqual(taskbarClick(one({ focused: true }), { focused: false, minimize: true }), { id: 7, minimize: false });
+    assert.deepEqual(taskbarClick(one(), { focused: 7, minimize: true }), { id: 7, minimize: true });
+    assert.deepEqual(taskbarClick(one({ focused: true }), { focused: 0, minimize: true }), { id: 7, minimize: false });
+    // A window that was minimised by something else since the press comes back.
+    assert.deepEqual(taskbarClick(one({ minimized: true }), { focused: 7, minimize: true }), { id: 7, minimize: false });
 
     const group = (...wins) => taskbarEntries(wins.map((w) => ({ app_id: 'a', ...w })), { group: true })[0];
     assert.deepEqual(taskbarClick(group({ id: 1 }, { id: 2, focused: true }, { id: 3 }), { minimize: true }),
         { id: 3, minimize: false }, 'a group goes through its windows');
+    assert.deepEqual(taskbarClick(group({ id: 1 }, { id: 2 }, { id: 3 }), { focused: 3, minimize: true }),
+        { id: 1, minimize: false }, 'also when the press took the focus');
     assert.deepEqual(taskbarClick(group({ id: 1, minimized: true }, { id: 2 })), { id: 2, minimize: false });
     assert.deepEqual(taskbarClick(group({ id: 1, minimized: true }, { id: 2, minimized: true })), { id: 1, minimize: false });
 }
