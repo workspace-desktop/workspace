@@ -33,7 +33,8 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
   },
   "shortcuts": { /* shell and custom shortcuts, below */ },
   "gestures": { /* custom touchpad gestures, below */ },
-  "gamepad": { /* using the desktop with a game controller, below */ }
+  "gamepad": { /* using the desktop with a game controller, below */ },
+  "fromProfile": { /* what the last shell profile changed, and what was there before */ }
   // Additional sections are documented below.
 }
 ```
@@ -1237,11 +1238,14 @@ to a profile without a strip restores your choice. Changing the strip in Setting
 clears this record.
 
 River and Experience set other `layout` keys. Experience also turns the hot corners off and shows
-the files on the desktop. The keys they do not set stay yours. Settings records what such a profile
-set, and what you had there, in `fromProfile`. The next profile gives yours back, except for a value
-that changed in the meantime. A profile you saved replaces `layout`, `hotCorner` and
-`wallpaper.desktop` as a whole. If it has other `layout` keys but no strip, it clears a strip you
-picked yourself, and the strip is automatic again.
+the files on the desktop. The keys they do not set stay yours. Settings and the first setup record
+what such a profile set, and what you had there, in the top-level `fromProfile`. The next profile
+gives yours back, except for a value that changed in the meantime. The open workspaces go to a
+profile's `newWorkspaces` too. The next profile switches those back that are still in that mode.
+
+A profile you saved replaces `layout`, `hotCorner` and `wallpaper.desktop` as a whole. If it has
+other `layout` keys but no strip, it clears a strip you picked yourself, and the strip is
+automatic again.
 
 The overview follows GNOME's proportions. In the window picker the current workspace
 is a rounded card under the thumbnail strip, with the room GNOME's dash would take

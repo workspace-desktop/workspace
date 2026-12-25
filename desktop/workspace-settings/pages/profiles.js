@@ -15,7 +15,7 @@ import Gio from 'gi://Gio';
 
 import { confirmDialog } from '../lib/dialog.js';
 import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, clearCard, ROOT } from '../lib/widgets.js';
-import { PERSONAL_KEYS, arrangementToApply } from '../../workspace-theme/profile-layout.js';
+import { PERSONAL_KEYS, arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
 import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
 import { burstText, burstWhen, clockText, foldBursts, pointTime, reasonText, sentenceWhen } from '../lib/restore-points.js';
 import { trialApply } from '../lib/trial.js';
@@ -94,7 +94,7 @@ function saveProfile(name) {
             return `A profile named "${name}" already exists. Delete it first or pick another name.`;
         }
         const arrangement = { ...config };
-        for (const key of PERSONAL_KEYS) delete arrangement[key];
+        for (const key of [...PERSONAL_KEYS, 'fromProfile']) delete arrangement[key];
         const snapshot = {
             version: 1,
             name,
@@ -119,11 +119,12 @@ const WS_IFACE = `
   <method name="SetLayout"><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
 </interface></node>`;
 function setWorkspaceLayouts(modes) {
+    if (!modes.some(Boolean)) return;
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(WS_IFACE);
         const proxy = Proxy(Gio.DBus.session, 'org.workspacedesktop.Core', '/org/workspacedesktop/Workspaces');
         modes.forEach((mode, ws) => {
-            if (typeof mode !== 'string' || !mode) return;
+            if (!mode) return;
             proxy.call('SetLayout', new GLib.Variant('(us)', [ws, mode]), Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
                 try { pr.call_finish(res); } catch (e) { logError(e, `workspace-settings: SetLayout ${ws} ${mode}`); }
             });
@@ -131,12 +132,6 @@ function setWorkspaceLayouts(modes) {
     } catch (e) {
         logError(e, 'workspace-settings: could not switch the workspaces\' layout');
     }
-}
-
-function switchWorkspacesTo(mode) {
-    if (typeof mode !== 'string' || !mode) return;
-    const count = readWorkspaceLayouts().length;
-    setWorkspaceLayouts(Array.from({ length: count }, () => mode));
 }
 
 // The layout mode of every workspace right now, oldest first (`Workspaces1.Layouts`),
@@ -155,31 +150,25 @@ function readWorkspaceLayouts() {
     }
 }
 
-// The mode new workspaces start in. Chill is the Core's own choice without one.
-function startMode() {
-    const config = activeConfig();
-    const mode = config !== 'corrupt' ? config.layout?.newWorkspaces : null;
-    return typeof mode === 'string' && mode ? mode : 'chill';
-}
-
 // Apply a profile behind the keep-or-revert countdown. The per-workspace layout
 // switch is part of the trial: a revert puts every workspace's previous mode back,
-// since config.json only decides the mode of workspaces made later. A profile
-// without a mode ends the one of the profile before it.
+// since config.json only decides the mode of workspaces made later.
 function applyProfileOnTrial(ctx, p) {
-    const last = startMode();
-    const before = readWorkspaceLayouts();
-    let switched = false;
+    let undo = [];
     return trialApply(ctx, {
         reason: 'pre-profile',
         what: `the "${p.name}" profile`,
         apply: () => {
+            const before = activeConfig();
             const err = applyProfile(p);
-            switched = !err && (!!p.data.config.layout?.newWorkspaces || startMode() !== last);
-            if (switched) switchWorkspacesTo(startMode());
-            return err;
+            if (err) return err;
+            let had = [];
+            const modes = workspaceModes(() => (had = readWorkspaceLayouts()), p.data.config, before, activeConfig());
+            undo = modes.map((mode, i) => mode && had[i]);
+            setWorkspaceLayouts(modes);
+            return null;
         },
-        onRevert: () => { if (switched) setWorkspaceLayouts(before); },
+        onRevert: () => setWorkspaceLayouts(undo),
     });
 }
 

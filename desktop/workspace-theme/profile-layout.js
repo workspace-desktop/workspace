@@ -163,3 +163,20 @@ export function arrangementToApply(config, cfg, profileName, { shipped = false }
     if (Object.keys(set).length) applied.fromProfile = set;
     return applied;
 }
+
+// The mode new workspaces start in. Chill is the Core's own choice without one.
+const startMode = (config) => {
+    const mode = config?.layout?.newWorkspaces;
+    return typeof mode === 'string' && mode ? mode : 'chill';
+};
+
+// The new mode of each open workspace after `cfg` was applied, null for one that stays as it
+// is. config.json only decides the mode of later ones. A profile that names a mode means all
+// of them. One that ends the mode of the profile before means those still in that mode.
+// `readModes` gives the modes now. It asks the Core, so it runs only if something can change.
+export function workspaceModes(readModes, cfg, before, after) {
+    const [last, now] = [before, after].map(startMode);
+    const all = !!cfg.layout?.newWorkspaces;
+    if (!all && last === now) return [];
+    return readModes().map((mode) => (mode !== now && (all || mode === last) ? now : null));
+}

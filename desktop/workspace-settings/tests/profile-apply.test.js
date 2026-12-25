@@ -8,7 +8,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
-import { arrangementToApply } from '../../workspace-theme/profile-layout.js';
+import { arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -279,6 +279,20 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
     const copy = arrangementToApply(own, clone(experience), 'Copy');
     check('a saved copy of a shipped profile is the arrangement itself, without its record', !('fromProfile' in copy)
         && copy.layout.newWorkspaces === 'floating' && text(apply(copy, 'garden').hotCorner) === '{"action":"off"}');
+
+    // The open workspaces. `asked` counts how often the Core is asked for their modes.
+    let asked = 0;
+    const modes = (id, from, ...open) => {
+        const read = () => { asked++; return open; };
+        return JSON.stringify(workspaceModes(read, shipped[id].config, from, apply(from, id)));
+    };
+    check('a profile with a mode switches every open workspace that is in another one',
+        modes('river', own, 'mixed', 'rio', 'tiled') === '["rio",null,"rio"]' && asked === 1);
+    check('the next one switches those back that are still in that mode',
+        modes('garden', river, 'rio', 'tiled', 'mixed') === '["mixed",null,null]' && asked === 2);
+    check('and to Chill for a user who never chose one',
+        modes('garden', apply({ version: 1 }, 'river'), 'rio') === '["chill"]' && asked === 3);
+    check('without a change of mode nobody asks the Core', modes('garden', own, 'rio') === '[]' && asked === 3);
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
