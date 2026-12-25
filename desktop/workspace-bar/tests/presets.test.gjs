@@ -13,7 +13,7 @@ import { resolveHomes } from '../homes.js';
 import { deriveSurface } from '../surface.js';
 import { INDICATOR_STYLES, normalizeIndicators, validIndicators } from '../indicators.js';
 import { dockIconSize, magnifyCss, magnifyFit, magnifyPlan, MAGNIFY_SCALE, MAX_LIFT } from '../magnify.js';
-import { groupByHeading, headingOf, rankMatches } from '../extensions/app-menu@workspace/extension.js';
+import { buttonLabel, folderList, groupByHeading, headingOf, rankMatches } from '../extensions/app-menu@workspace/extension.js';
 import { searchFields } from '../../workspace-launcher/app-search.js';
 
 let failures = 0;
@@ -97,6 +97,13 @@ check('search: word prefix before description match',
     rankMatches(apps, 'term').map((a) => a.name).join() === 'GNOME Terminal,Console');
 check('search: limit', rankMatches(apps, 'e', 2).length === 2);
 check('search: empty query lists nothing', rankMatches(apps, '  ').length === 0);
+check('label: one short line', buttonLabel(' Start\n') === 'Start' && buttonLabel('a\nb') === 'a b'
+    && buttonLabel('\u{1F600}'.repeat(20)) === '\u{1F600}'.repeat(16));
+check('label: nothing without text', [undefined, null, 5, {}, '', ' \t'].every((raw) => buttonLabel(raw) === ''));
+const dirs = { DOCUMENTS: '/home/me/Papers', PICTURES: '/home/me', MUSIC: '/home/me/Media', DOWNLOAD: '/home/me/Media' };
+check('folders: home first, each path once, none that is off',
+    folderList('/home/me', (name) => dirs[name]).map((f) => f.path).join() === '/home/me,/home/me/Papers,/home/me/Media');
+check('folders: only home without user directories', folderList('/home/me', () => null).length === 1);
 check('headings: letters and #', headingOf('files') === 'F' && headingOf('7-Zip') === '#' && headingOf('Écran') === 'E');
 check('headings: a letter that uppercases to two files under #', headingOf('ßeta') === '#');
 check('headings: one section per letter, in list order', JSON.stringify(

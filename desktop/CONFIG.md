@@ -686,6 +686,11 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   opens on. The Dash stays at least three tiles wide and one row of tiles tall,
   and never larger than that room. Settings → Extensions → Dash size writes the same keys.
   `separator: true` draws a thin line between the Dash button and the icons before it.
+  The app menu (`app-menu@workspace`) reads `style`: `"kickoff"` (categories, the
+  default), `"tiles"` (an A to Z list and pinned tiles), `"columns"` (pinned apps
+  on the left, your folders, Settings and Search on the right) or `"centered"`.
+  `label` puts a word of up to 16 characters next to the button's icon. A bar on
+  the left or right edge shows the icon alone.
 
 The clock reads `format` (`"12h"` or `"24h"`), `seconds` and `weeks` from each
 item's `settings`. It defaults to 24 hours, no seconds and no calendar week

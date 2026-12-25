@@ -69,10 +69,15 @@ Widgets:
 | `.qs-volume` | The volume group in Quick Settings: its rows sit on the panel with no card of their own |
 | `switch .switch-thumb` | The moving handle inside a switch |
 | `.taskbar-item` | dock icon squares (pinned dock, taskbar, app-grid button) |
+| `.ws-dot` / `.ws-dot.active` | the workspace switcher's dots and the current one |
+| `.dock-indicator` | the dot or line under an open app's icon |
 | `.taskbar-active` / `.taskbar-active-v` | focused-window accent (horizontal / vertical bars) |
 | `.dock-magnify` / `.dock-mag-1` / `.dock-mag-2` | a dock row with `magnify` on; the hovered icon's image and its neighbours' images (the size comes from `-gtk-icon-transform`) |
-| `.start-tiles` / `.start-centered` / `.start-kickoff` | the app menu's popover in each style |
+| `.start-tiles` / `.start-centered` / `.start-columns` / `.start-kickoff` | the app menu's popover in each style |
 | `.start-tile` / `.start-cell` / `.start-list` / `.start-heading` | the app menu's pinned tiles (tiles style), pinned cells (centered style), A to Z list and section headings |
+| `.start-button` / `.start-labelled` / `.start-word` | the app menu's button, the same button while it shows a word, and that word. The menu is a child of the button, so set text styles on `.start-word` |
+| `.start-header` / `.start-face` / `.start-user` | the columns style: the strip at the top, the user's picture and name |
+| `.start-apps` / `.start-app` / `.start-places` | the columns style: the left side, one of its rows, and the right side with folders, Settings and Search |
 | `.start-search-field` | the search field the app menu adds next to its button |
 | `.window-title-app` / `.window-title-menu` | window-title's bold app name and its app menu |
 | `.clock-stacked-line` | each line of the two-line clock |
@@ -95,7 +100,7 @@ Widgets:
 | `scale .scale-track` / `scale .scale-fill` / `scale .scale-thumb` | the rail, filled section and handle of a slider. Use the complete selector ending in the part name |
 | `.menu-item` / `.menu-item-destructive` | a menu action and its destructive variant |
 | `.day-name` / `.day-number` / `.day-number.today` / `.day-number.other-month` | weekday headings and date cells in the calendar |
-| `.kickoff-app` / `.start-footer` | an app in the category menu and the footer of the centered menu |
+| `.kickoff-app` / `.start-footer` | an app in the category menu and the footer of the centered and columns menus |
 | `.folder-head` / `.page-dot.current` | the app grid folder header and active page marker |
 | `.search-header` / `.search-subtitle` | launcher result groups and secondary text |
 | `.settings-sidebar` / `.settings-search` / `.settings-nav-group` / `.settings-nav-row` | Settings navigation and search |

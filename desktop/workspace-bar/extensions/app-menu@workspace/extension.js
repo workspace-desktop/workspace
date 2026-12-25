@@ -1,7 +1,7 @@
 import { barPopover, positionAway } from '../../popover.js';
 import { isClosedError } from '../../subprocess.js';
 
-// Application Launcher, a start menu on a bar button. Three styles, chosen per
+// Application Launcher, a start menu on a bar button. Four styles, chosen per
 // placement:
 //
 //  - "kickoff" (default): the Plasma Kickoff-style panel. A category sidebar
@@ -14,14 +14,18 @@ import { isClosedError } from '../../subprocess.js';
 //    "Pinned" grid of app icons, a "Recent files" list
 //    (Gtk.RecentManager, the source the Dash uses; the section stays hidden
 //    when there are none), and Settings and Power at the bottom.
+//  - "columns": the user's picture and name on top, then two columns: the pinned
+//    apps with a button for the full list and a search field, and beside them the
+//    user's folders, Settings and Search. Log out and Shut down are at the bottom.
 //
-// Sleep runs at once; Restart/Shut Down confirm on the secure system modal,
+// Sleep runs at once; Restart, Shut down and Log out confirm on the secure system modal,
 // the same flow as system-control.
 //
 // Per-placement settings (items[].settings):
-//   { "style": "kickoff" | "tiles" | "centered",
+//   { "style": "kickoff" | "tiles" | "centered" | "columns",
 //     "favorites": ["firefox", "org.gnome.Nautilus"],  // desktop ids, no .desktop
 //     "icon": "workspace-logo-symbolic",               // the button's theme icon
+//     "label": "Start",  // a word next to the icon (default none; bars on a side edge hide it)
 //     "search": true }   // a search field next to the button (default false)
 // With no favorites configured, a small set of well-known installed apps is
 // detected so the default view is never empty.
@@ -32,6 +36,7 @@ import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import { rankApps } from '../../../workspace-launcher/app-search.js';
 import { searchFieldsOfInfo } from '../../../workspace-launcher/apps.js';
+import { imagePixels } from '../../../workspace-settings/lib/image.js';
 
 const CATEGORIES = [
     // [sidebar label, icon, XDG category matchers]
@@ -55,11 +60,46 @@ const DEFAULT_FAVORITE_IDS = [
     'org.gnome.TextEditor', 'org.kde.kate', 'code', 'codium',
 ];
 
-const STYLES = ['kickoff', 'tiles', 'centered'];
+const STYLES = ['kickoff', 'tiles', 'centered', 'columns'];
 // A theme icon name, nothing that could be read as a path.
 const ICON_NAME = /^[A-Za-z0-9_.-]{1,80}$/;
 // Most results the taskbar search field lists.
 const SEARCH_RESULTS = 8;
+const LABEL_CHARS = 16;
+// The user's picture: drawn at FACE px, kept at twice that for a scaled screen.
+const FACE = 48;
+const FACE_MAX_BYTES = 1024 * 1024;
+
+// The user's folders in the "columns" style: [label, icon, Gio user directory].
+const FOLDERS = [
+    ['Documents', 'folder-documents-symbolic', 'DOCUMENTS'],
+    ['Pictures', 'folder-pictures-symbolic', 'PICTURES'],
+    ['Music', 'folder-music-symbolic', 'MUSIC'],
+    ['Downloads', 'folder-download-symbolic', 'DOWNLOAD'],
+];
+
+/** The word next to the button's icon: one short line, or '' for none. */
+export function buttonLabel(raw) {
+    if (typeof raw !== 'string') return '';
+    return [...raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()].slice(0, LABEL_CHARS).join('');
+}
+
+/**
+ * The folders to list, the home folder first. `pathOf(name)` is the path of an XDG
+ * user directory or null. A directory turned off in user-dirs.dirs points at the
+ * home folder, and two may share a path: each path is listed once.
+ */
+export function folderList(home, pathOf) {
+    const seen = new Set([home]);
+    const list = [{ label: 'Home', icon: 'user-home-symbolic', path: home }];
+    for (const [label, icon, name] of FOLDERS) {
+        const path = pathOf(name);
+        if (!path || seen.has(path)) continue;
+        seen.add(path);
+        list.push({ label, icon, path });
+    }
+    return list;
+}
 
 // Search order: the shell's app search (workspace-launcher/app-search.js), the same
 // rules as the overview, the launcher and the app grid. Apps carry their
@@ -105,6 +145,7 @@ export function enable(ctx) {
         ? ctx.settings.icon
         : 'workspace-logo-symbolic';
     const withSearch = ctx.settings?.search === true;
+    const word = buttonLabel(ctx.settings?.label);
 
     // One-time CSS (display-guarded: module state resets on reload).
     const display = Gdk.Display.get_default();
@@ -145,6 +186,17 @@ export function enable(ctx) {
             '.start-recent { border-radius: 8px; padding: 6px 8px; }' +
             '.start-recent:hover { background: alpha(currentColor, 0.08); }' +
             '.start-footer button { border-radius: 8px; padding: 6px 10px; }' +
+            // "columns": the folders sit on a quiet panel beside the apps.
+            '.start-header { padding: 2px 4px 10px 4px; }' +
+            '.start-user { font-weight: 700; font-size: 1.2em; }' +
+            '.start-face { border-radius: 8px; }' +
+            '.start-apps { padding-right: 8px; }' +
+            '.start-places { background: alpha(currentColor, 0.06); border-radius: 10px; padding: 8px; }' +
+            '.start-app { border-radius: 8px; padding: 6px 8px; }' +
+            '.start-app:hover { background: alpha(currentColor, 0.08); }' +
+            '.start-columns .start-footer { padding-top: 10px; }' +
+            '.start-word { font-weight: 700; }' +
+            '.start-columns scrollbar, .start-columns scrollbar trough { background: transparent; border: none; }' +
             // The taskbar search field: a button drawn like an entry.
             '.bar-surface button.start-search-field { background: alpha(currentColor, 0.10); border-radius: 0; padding: 4px 10px; }' +
             '.bar-surface button.start-search-field:hover { background: alpha(currentColor, 0.16); }' +
@@ -153,18 +205,35 @@ export function enable(ctx) {
 
     const btn = new Gtk.Button({ halign: Gtk.Align.CENTER, valign: Gtk.Align.CENTER });
     const img = Gtk.Image.new_from_icon_name(iconName);
-    btn.set_child(img);
+    // The menu hangs under the button, so the word has a class of its own.
+    const wordLabel = new Gtk.Label({ label: word });
+    wordLabel.add_css_class('start-word');
+    if (word) {
+        const both = new Gtk.Box({ spacing: 6, halign: Gtk.Align.CENTER });
+        both.append(img);
+        both.append(wordLabel);
+        btn.set_child(both);
+    } else {
+        btn.set_child(img);
+    }
     const size = () => {
         const side = Math.max(20, (ctx.barSize > 0 ? ctx.barSize : 46) - 6);
-        img.set_pixel_size(Math.max(16, side - 12));
+        // A bar on a side edge has no room for a word.
+        const worded = word !== '' && ctx.barEdge !== 'left' && ctx.barEdge !== 'right';
+        img.set_pixel_size(Math.max(16, side - (worded ? 14 : 12)));
+        wordLabel.set_visible(worded);
+        btn.set_valign(worded ? Gtk.Align.FILL : Gtk.Align.CENTER);
+        if (worded) btn.add_css_class('start-labelled');
+        else btn.remove_css_class('start-labelled');
         btn.set_size_request(side, side);
     };
     size();
     ctx.onBarChanged(() => size());
     btn.add_css_class('flat');
     btn.add_css_class('taskbar-item');
+    btn.add_css_class('start-button');
     btn.set_tooltip_text('Applications');
-    btn.update_property([Gtk.AccessibleProperty.LABEL], ['Applications']);
+    btn.update_property([Gtk.AccessibleProperty.LABEL], [word || 'Applications']);
 
     // ---- app inventory (rebuilt each open — installs are rare, opens are cheap) ----
     let apps = []; // { info, name, lower, categories }
@@ -252,24 +321,30 @@ export function enable(ctx) {
         ['Restart', 'view-refresh-symbolic', 'Reboot', 'Restart the computer.'],
         ['Shut down', 'system-shutdown-symbolic', 'PowerOff', 'Shut down the computer.'],
     ];
-    const runPower = ([label, , action, confirmBody]) => {
-        if (!confirmBody) {
-            logind(action);
-            return;
-        }
+    const confirmThen = (label, body, run) => {
         try {
-            ctx.core.ConfirmRemote(label, confirmBody, (decision, err) => {
+            ctx.core.ConfirmRemote(label, body, (decision, err) => {
                 if (err) {
                     if (!isClosedError(ctx, err)) ctx.logError(err, `app-menu: Confirm(${label}) failed`);
                     return;
                 }
                 const choice = Array.isArray(decision) ? decision[0] : decision;
-                if (choice === 'confirm') logind(action);
+                if (choice === 'confirm') run();
             });
         } catch (e) {
             ctx.logError(e, `app-menu: Confirm(${label}) threw`);
         }
     };
+    const runPower = ([label, , action, confirmBody]) => {
+        if (confirmBody) confirmThen(label, confirmBody, () => logind(action));
+        else logind(action);
+    };
+    const logOut = () => confirmThen('Log out', 'End your session and return to the login screen.', () => {
+        // The Core ends before it can answer, so a closed connection is the success.
+        ctx.core.QuitRemote((_r, err) => {
+            if (err && !isClosedError(ctx, err)) ctx.logError(err, 'app-menu: Quit failed');
+        });
+    });
     // The settings app, spawned the way system-control's gear does it.
     const openSettings = () => {
         try {
@@ -459,28 +534,8 @@ export function enable(ctx) {
         return box;
     };
 
-    const buildTiles = () => {
-        const h = new Gtk.Box({ spacing: 8 });
-        h.set_size_request(640, 520);
-
-        // Left rail: Settings, then Power at the bottom left.
-        const rail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
-        rail.add_css_class('start-rail');
-        rail.append(new Gtk.Box({ vexpand: true }));
-        const power = powerChoices(Gtk.Orientation.VERTICAL);
-        rail.append(power);
-        rail.append(iconButton('preferences-system-symbolic', 'Settings', () => {
-            pop.popdown();
-            openSettings();
-        }));
-        rail.append(iconButton('system-shutdown-symbolic', 'Power', () => power.set_visible(!power.get_visible())));
-        h.append(rail);
-
-        // Middle: every app, A to Z under letter headings; typing filters it.
-        const listCol = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
-        listCol.set_size_request(250, -1);
-        const search = new Gtk.SearchEntry({ placeholder_text: 'Search apps' });
-        listCol.append(search);
+    // Every app, A to Z under letter headings, or the matches of a search.
+    const appList = (scrolling = {}) => {
         // A ListView recycles its rows: only the ones on screen exist, so a few
         // hundred installed apps cost a screenful of rows and icons, not all of them.
         // `rows` holds what each position shows; the model carries only indices.
@@ -521,13 +576,64 @@ export function enable(ctx) {
         });
         list.add_css_class('start-list');
         holdClicks(Gtk, list);
-        const listScroll = new Gtk.ScrolledWindow({ vexpand: true });
-        listScroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
-        listScroll.set_child(list);
-        const noApps = new Gtk.Label({ label: 'No apps', margin_top: 24, visible: false, vexpand: true, valign: Gtk.Align.START });
-        noApps.add_css_class('dim-label');
-        listCol.append(noApps);
-        listCol.append(listScroll);
+        const scroll = new Gtk.ScrolledWindow({ vexpand: true, ...scrolling });
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
+        scroll.set_child(list);
+        const empty = new Gtk.Label({ label: 'No apps', margin_top: 24, visible: false, vexpand: true, valign: Gtk.Align.START });
+        empty.add_css_class('dim-label');
+        const widget = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        widget.append(empty);
+        widget.append(scroll);
+        const setRows = (next) => {
+            rows = next;
+            model.splice(0, model.get_n_items(), next.map((_r, i) => `${i}`));
+        };
+        ctx.connect(list, 'activate', (_l, pos) => {
+            const entry = rows[pos];
+            if (entry?.app) launch(entry.app, pop);
+        });
+        return {
+            widget,
+            // Search results keep their rank order and get no headings.
+            show: (query) => {
+                const shown = query ? rankMatches(apps, query) : apps;
+                setRows(query ? shown.map((a) => ({ app: a })) : groupByHeading(shown));
+                empty.set_visible(!shown.length);
+                scroll.set_visible(shown.length > 0);
+            },
+            toTop: () => scroll.get_vadjustment().set_value(0),
+            launchFirst: () => {
+                const first = rows.find((r) => r.app)?.app;
+                if (first) launch(first, pop);
+            },
+            clear: () => setRows([]),
+        };
+    };
+
+    const buildTiles = () => {
+        const h = new Gtk.Box({ spacing: 8 });
+        h.set_size_request(640, 520);
+
+        // Left rail: Settings, then Power at the bottom left.
+        const rail = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        rail.add_css_class('start-rail');
+        rail.append(new Gtk.Box({ vexpand: true }));
+        const power = powerChoices(Gtk.Orientation.VERTICAL);
+        rail.append(power);
+        rail.append(iconButton('preferences-system-symbolic', 'Settings', () => {
+            pop.popdown();
+            openSettings();
+        }));
+        rail.append(iconButton('system-shutdown-symbolic', 'Power', () => power.set_visible(!power.get_visible())));
+        h.append(rail);
+
+        // Middle: every app, A to Z under letter headings; typing filters it.
+        const listCol = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6 });
+        listCol.set_size_request(250, -1);
+        const search = new Gtk.SearchEntry({ placeholder_text: 'Search apps' });
+        listCol.append(search);
+        const list = appList();
+        listCol.append(list.widget);
         h.append(listCol);
 
         // Right: the pinned tiles.
@@ -550,32 +656,16 @@ export function enable(ctx) {
         tileCol.append(tileScroll);
         h.append(tileCol);
 
-        const setRows = (next) => {
-            rows = next;
-            model.splice(0, model.get_n_items(), next.map((_r, i) => `${i}`));
-        };
-        const fillList = () => {
-            const q = search.get_text().trim();
-            const shown = q ? rankMatches(apps, q) : apps;
-            // Search results keep their rank order and get no headings.
-            setRows(q ? shown.map((a) => ({ app: a })) : groupByHeading(shown));
-            noApps.set_visible(!shown.length);
-            listScroll.set_visible(shown.length > 0);
-        };
-        ctx.connect(list, 'activate', (_l, pos) => {
-            const entry = rows[pos];
-            if (entry?.app) launch(entry.app, pop);
-        });
-        ctx.connect(search, 'search-changed', fillList);
+        const query = () => search.get_text().trim();
+        ctx.connect(search, 'search-changed', () => list.show(query()));
         // Escape in the focused entry reaches GtkSearchEntry first.
         ctx.connect(search, 'stop-search', () => pop.popdown());
         // search-changed lags the text by GTK's search delay. Enter fills the
         // list now and launches its first app, so it launches what the list shows.
         ctx.connect(search, 'activate', () => {
-            if (!search.get_text().trim()) return;
-            fillList();
-            const first = rows.find((r) => r.app)?.app;
-            if (first) launch(first, pop);
+            if (!query()) return;
+            list.show(query());
+            list.launchFirst();
         });
 
         const fillTiles = () => {
@@ -602,12 +692,12 @@ export function enable(ctx) {
             onOpen: () => {
                 power.set_visible(false);
                 search.set_text('');
-                fillList();
+                list.show('');
                 fillTiles();
-                listScroll.get_vadjustment().set_value(0);
+                list.toTop();
             },
             onClosed: () => {
-                setRows([]);
+                list.clear();
                 clear(tiles);
             },
         };
@@ -853,9 +943,204 @@ export function enable(ctx) {
         };
     };
 
+    // The user's picture, from the files the lock screen reads. A separate process
+    // decodes it, so a broken picture cannot harm the bar. The menu keeps it until the file changes.
+    const faceCancel = new Gio.Cancellable();
+    ctx.onCleanup(() => faceCancel.cancel());
+    const facePaths = [
+        `/var/lib/AccountsService/icons/${GLib.get_user_name()}`,
+        GLib.build_filenamev([GLib.get_home_dir(), '.face']),
+    ];
+    let faceShown = '';
+    const loadFace = (image, paths = facePaths) => {
+        if (!paths.length) {
+            faceShown = '';
+            image.set_from_icon_name('avatar-default-symbolic');
+            return;
+        }
+        const [path, ...rest] = paths;
+        Gio.File.new_for_path(path).query_info_async('standard::type,standard::size,time::modified',
+            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, faceCancel, (file, res) => {
+                if (faceCancel.is_cancelled()) return;
+                let key = '';
+                try {
+                    const info = file.query_info_finish(res);
+                    if (info.get_file_type() === Gio.FileType.REGULAR && info.get_size() <= FACE_MAX_BYTES)
+                        key = `${path} ${info.get_attribute_uint64('time::modified')} ${info.get_size()}`;
+                } catch (e) { /* no picture there */ }
+                if (!key) {
+                    loadFace(image, rest);
+                    return;
+                }
+                if (key === faceShown) return;
+                const side = FACE * 2;
+                imagePixels(path, side, side, faceCancel, side * 2).then((bytes) => {
+                    if (faceCancel.is_cancelled()) return;
+                    image.set_from_paintable(Gdk.MemoryTexture.new(side, side, Gdk.MemoryFormat.R8G8B8A8, bytes, side * 4));
+                    faceShown = key;
+                }).catch(() => {
+                    if (!faceCancel.is_cancelled()) loadFace(image, rest);
+                });
+            });
+    };
+
+    const buildColumns = () => {
+        const v = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+        v.set_size_request(520, 520);
+
+        const header = new Gtk.Box({ spacing: 12 });
+        header.add_css_class('start-header');
+        const picture = new Gtk.Image({ pixel_size: FACE, icon_name: 'avatar-default-symbolic', overflow: Gtk.Overflow.HIDDEN });
+        picture.add_css_class('start-face');
+        header.append(picture);
+        const realName = GLib.get_real_name();
+        const name = new Gtk.Label({
+            label: realName && realName !== 'Unknown' ? realName : GLib.get_user_name(),
+            xalign: 0, hexpand: true, ellipsize: 3,
+        });
+        name.add_css_class('start-user');
+        header.append(name);
+        v.append(header);
+
+        const entryRow = (image, label, onClick) => {
+            const b = new Gtk.Button();
+            b.add_css_class('flat');
+            b.add_css_class('start-app');
+            const h = new Gtk.Box({ spacing: 10 });
+            h.append(image);
+            h.append(new Gtk.Label({ label, xalign: 0, ellipsize: 3, hexpand: true }));
+            b.set_child(h);
+            b.connect('clicked', onClick); // see clear()
+            return b;
+        };
+        const iconOf = (icon_name, pixel_size) => new Gtk.Image({ icon_name, pixel_size });
+
+        const body = new Gtk.Box({ vexpand: true });
+        const left = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 6, hexpand: true });
+        left.add_css_class('start-apps');
+        const pinned = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        // The scrollbar stays visible, so a longer list shows that it goes on.
+        const pinnedScroll = new Gtk.ScrolledWindow({ vexpand: true, overlay_scrolling: false });
+        pinnedScroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
+        pinnedScroll.set_child(pinned);
+        const list = appList({ overlay_scrolling: false });
+        const pages = new Gtk.Stack({ vexpand: true });
+        pages.add_named(pinnedScroll, 'pinned');
+        pages.add_named(list.widget, 'all');
+        left.append(pages);
+
+        const search = new Gtk.SearchEntry({ placeholder_text: 'Search apps' });
+        // Typing searches wherever the focus is in the menu.
+        search.set_key_capture_widget(v);
+        // Enter then starts what was found, not the row that had the focus.
+        ctx.connect(search, 'search-started', () => {
+            search.get_delegate().grab_focus_without_selecting();
+            search.set_position(-1);
+        });
+        const query = () => search.get_text().trim();
+        const moreIcon = iconOf('go-next-symbolic', 16);
+        moreIcon.set_size_request(32, -1); // in line with the app icons
+        const more = entryRow(moreIcon, '', () => {
+            const all = pages.get_visible_child_name() === 'pinned';
+            search.set_text('');
+            showPage(all);
+            search.grab_focus();
+        });
+        const moreLabel = moreIcon.get_next_sibling();
+        const showPage = (all) => {
+            if (all) list.show(query());
+            else list.clear();
+            pages.set_visible_child_name(all ? 'all' : 'pinned');
+            moreIcon.set_from_icon_name(all ? 'go-previous-symbolic' : 'go-next-symbolic');
+            moreLabel.set_label(all ? 'Back' : 'All apps');
+        };
+        left.append(more);
+        left.append(search);
+        body.append(left);
+
+        const places = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 2 });
+        places.add_css_class('start-places');
+        places.set_size_request(200, -1);
+        const place = (icon, label, run) => places.append(entryRow(iconOf(icon, 20), label, () => {
+            pop.popdown();
+            run();
+        }));
+        const pathOf = (dir) => GLib.get_user_special_dir(GLib.UserDirectory[`DIRECTORY_${dir}`]);
+        for (const { label, icon, path } of folderList(GLib.get_home_dir(), pathOf)) {
+            place(icon, label, () => {
+                try {
+                    ctx.openUri(Gio.File.new_for_path(path).get_uri(), { contentType: 'inode/directory' });
+                } catch (e) {
+                    ctx.logError(e, `app-menu: could not open ${label}`);
+                }
+            });
+        }
+        places.append(new Gtk.Box({ height_request: 12 }));
+        place('preferences-system-symbolic', 'Settings', openSettings);
+        // The overview's field searches apps, settings and more.
+        place('system-search-symbolic', 'Search', () => {
+            Gio.DBus.session.call('org.workspacedesktop.Core', '/org/workspacedesktop/Overview',
+                'org.workspacedesktop.Overview1', 'Toggle', null, null, Gio.DBusCallFlags.NONE, -1, null, (conn, res) => {
+                    try {
+                        conn.call_finish(res);
+                    } catch (e) {
+                        ctx.logError(e, 'app-menu: could not open the search');
+                    }
+                });
+        });
+        body.append(places);
+        v.append(body);
+
+        const footer = new Gtk.Box({ spacing: 8, halign: Gtk.Align.FILL });
+        footer.add_css_class('start-footer');
+        footer.append(new Gtk.Box({ hexpand: true }));
+        const closing = (run) => () => {
+            pop.popdown();
+            run();
+        };
+        footer.append(iconButton('system-log-out-symbolic', 'Log out', closing(logOut), true));
+        const shutDown = POWER.find(([label]) => label === 'Shut down');
+        footer.append(iconButton(shutDown[1], shutDown[0], closing(() => runPower(shutDown)), true));
+        v.append(footer);
+
+        ctx.connect(search, 'search-changed', () => {
+            // An emptied field leaves the full list as it is and shows it unfiltered.
+            if (query() || pages.get_visible_child_name() === 'all') showPage(true);
+        });
+        ctx.connect(search, 'stop-search', () => pop.popdown());
+        // search-changed lags the text by GTK's search delay, see buildTiles.
+        ctx.connect(search, 'activate', () => {
+            if (!query()) return;
+            showPage(true);
+            list.launchFirst();
+        });
+
+        return {
+            child: v,
+            focus: search,
+            onOpen: () => {
+                search.set_text('');
+                showPage(false);
+                clear(pinned);
+                for (const a of favoriteApps()) pinned.append(entryRow(appIconOf(a, 32), a.name, () => launch(a, pop)));
+                if (!pinned.get_first_child()) {
+                    const none = new Gtk.Label({ label: 'No pinned apps', margin_top: 24 });
+                    none.add_css_class('dim-label');
+                    pinned.append(none);
+                }
+                pinnedScroll.get_vadjustment().set_value(0);
+                loadFace(picture);
+            },
+            onClosed: () => {
+                list.clear();
+                clear(pinned);
+            },
+        };
+    };
+
     // The search field's popover (search: true), which shares the app inventory.
     let searchPop = null;
-    const panel = style === 'tiles' ? buildTiles() : style === 'centered' ? buildCentered() : buildKickoff();
+    const panel = { tiles: buildTiles, centered: buildCentered, columns: buildColumns, kickoff: buildKickoff }[style]();
     pop.set_child(panel.child);
     // The cells hold icon textures; dropping them while the menu is closed keeps
     // an idle bar small. Opening rebuilds them anyway.
