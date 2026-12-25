@@ -22,8 +22,9 @@
 //!
 //! Blur is off on software GL (llvmpipe, softpipe, swrast), and a frame-time
 //! guard first halves the strength, then turns blur off, when frames with blur
-//! work (a chain redraw or a composited backdrop) stay slow. It only retries after a config change or a change of
-//! outputs. `Core1.BlurActive` tells the shell's GTK clients whether blur is on.
+//! work (a chain redraw or a composited backdrop) stay slow. It tries again after a
+//! while, and after a config change or a change of outputs. `Core1.BlurActive` tells
+//! the shell's GTK clients whether blur is on.
 //!
 //! Settings come from `config.json`: `shell.blur`, `shell.blurStrength`,
 //! `shell.transparency` and per bar `bars[].blur` / `bars[].transparency`
@@ -472,11 +473,17 @@ const SHARE: f32 = 0.8;
 ///   frames in between cannot hide slow redraws), or
 /// - frames with blur work take more than [`SHARE`] of the window together.
 ///
-/// Each step starts a new window. It never steps back up by itself:
-/// [`Guard::reset`] runs on a config or output change.
+/// Each step starts a new window. Blur gets another try on a config or output
+/// change ([`Guard::reset`]) and some time after a step ([`Guard::retry`]).
 #[derive(Debug)]
 pub struct Guard {
     level: GuardLevel,
+    /// When blur gets another try, once it stepped down.
+    retry_at: Option<Instant>,
+    /// When it got the last one.
+    tried_at: Option<Instant>,
+    /// How long the next step waits for a try.
+    wait: Duration,
     samples: HashMap<String, VecDeque<(Instant, Duration, Work)>>,
     /// Every output's samples together: blur frames spread over several
     /// screens still share one compositor thread.
@@ -487,6 +494,9 @@ impl Default for Guard {
     fn default() -> Self {
         Self {
             level: GuardLevel::Full,
+            retry_at: None,
+            tried_at: None,
+            wait: RETRY_FIRST,
             samples: HashMap::new(),
             global: VecDeque::new(),
         }
@@ -546,6 +556,12 @@ fn slow_and_sustained(samples: &[(Instant, Duration)]) -> bool {
 /// the guard's window.
 const LONE_FRAME_MAX: Duration = Duration::from_secs(1);
 
+/// How long blur waits for another try. The frames may have been slow only because
+/// another program kept the card busy. On a card that is too slow for blur each try
+/// costs a few slow frames, so the wait doubles while the tries fail.
+const RETRY_FIRST: Duration = Duration::from_secs(5 * 60);
+const RETRY_LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl Guard {
     pub fn level(&self) -> GuardLevel {
         self.level
@@ -564,7 +580,7 @@ impl Guard {
             return None;
         }
         if took >= LONE_FRAME_MAX {
-            return Some(self.step_down());
+            return Some(self.step_down(at));
         }
         let window = self.samples.entry(output.to_string()).or_default();
         window.push_back((at, took, work));
@@ -595,16 +611,22 @@ impl Guard {
         if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging || hogging_all) {
             return None;
         }
-        Some(self.step_down())
+        Some(self.step_down(at))
     }
 
     /// Step down now, whatever the window holds. `None` when blur is off already.
-    pub fn force_step(&mut self) -> Option<GuardLevel> {
-        (self.level != GuardLevel::Off).then(|| self.step_down())
+    pub fn force_step(&mut self, at: Instant) -> Option<GuardLevel> {
+        (self.level != GuardLevel::Off).then(|| self.step_down(at))
     }
 
     /// One level down, with a fresh window.
-    fn step_down(&mut self) -> GuardLevel {
+    fn step_down(&mut self, at: Instant) -> GuardLevel {
+        // The last try held for longer than this step would wait: it did not fail.
+        let held = |t| at.saturating_duration_since(t) > self.wait;
+        if self.tried_at.is_some_and(held) {
+            self.wait = RETRY_FIRST;
+        }
+        self.retry_at = Some(at + self.wait);
         self.level = match self.level {
             GuardLevel::Full => GuardLevel::Reduced,
             _ => GuardLevel::Off,
@@ -622,9 +644,20 @@ impl Guard {
 
     /// Back to full blur, with no history.
     pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Full blur again when a stepped-down guard has waited long enough. True when
+    /// it had.
+    pub fn retry(&mut self, now: Instant) -> bool {
+        if self.level == GuardLevel::Full || self.retry_at.is_none_or(|t| now < t) {
+            return false;
+        }
         self.level = GuardLevel::Full;
-        self.samples.clear();
-        self.global.clear();
+        self.tried_at = Some(now);
+        self.wait = (self.wait * 2).min(RETRY_LONGEST);
+        self.clear_samples();
+        true
     }
 }
 
@@ -1784,7 +1817,7 @@ impl BlurState {
                 } else {
                     tracing::warn!(
                         output,
-                        "blur: frames still too slow at half strength; blur is off until the config or the screens change"
+                        "blur: frames still too slow at half strength; blur is off for now"
                     );
                 }
                 true
@@ -1820,7 +1853,7 @@ impl BlurState {
         if !step {
             return;
         }
-        if let Some(level) = self.guard.force_step() {
+        if let Some(level) = self.guard.force_step(now) {
             tracing::warn!(
                 output,
                 ?level,
@@ -1835,7 +1868,7 @@ impl BlurState {
         self.degraded.remove(output);
     }
 
-    /// Whether a config or screen change may reset a stepped-down guard: not
+    /// Whether a stepped-down guard may get another try: not
     /// while a screen that lost its flips to blur still self-paces, since its
     /// frames time only the CPU and would not show the overload again.
     fn may_retry(&self) -> bool {
@@ -1852,9 +1885,9 @@ impl BlurState {
             .is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
             && self.guard.level() != GuardLevel::Off
         {
-            self.guard.force_step();
+            self.guard.force_step(now);
             if self.guard.level() != GuardLevel::Off {
-                self.guard.force_step();
+                self.guard.force_step(now);
             }
             tracing::warn!(
                 output,
@@ -2663,6 +2696,10 @@ where
         let screens_changed = note_screens(state);
         if cfg_changed || screens_changed {
             retry_after_change(state);
+        } else if state.blur.may_retry() && state.blur.guard.retry(now) {
+            tracing::info!("blur: trying full blur again");
+            state.blur.drop_pending_work();
+            state.queue_redraw(); // see `retry_after_change`
         }
         // Mirrors are mapped in the space too (at their source's place). A
         // screen that went away takes its textures along; [`apply`] has the
@@ -4020,10 +4057,14 @@ mod tests {
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
         st.flips_lost("DP-1", true);
         assert_eq!(st.guard.level(), GuardLevel::Off);
-        assert_eq!(st.guard.force_step(), None, "nothing below off");
+        assert_eq!(
+            st.guard.force_step(Instant::now()),
+            None,
+            "nothing below off"
+        );
         // When the lost flip's own sample already stepped down, no second step.
         let mut st = BlurState::default();
-        st.guard.force_step();
+        st.guard.force_step(Instant::now());
         st.flips_lost("DP-1", false);
         assert_eq!(
             st.guard.level(),
@@ -4239,6 +4280,42 @@ mod tests {
         assert_eq!(g.level(), GuardLevel::Off);
         g.reset();
         assert_eq!(g.level(), GuardLevel::Full);
+    }
+
+    #[test]
+    fn blur_gets_another_try_after_a_slow_time() {
+        let mins = |m: u64| Duration::from_secs(60 * m);
+        let mut g = Guard::default();
+        let mut at = Instant::now();
+        assert!(!g.retry(at + mins(600)), "blur is on");
+        // Every try fails within seconds, so the next one waits twice as long.
+        for wait in [5, 10, 20, 40] {
+            g.force_step(at);
+            g.force_step(at + Duration::from_secs(2));
+            assert_eq!(g.level(), GuardLevel::Off);
+            at += Duration::from_secs(2) + mins(wait);
+            assert!(!g.retry(at - Duration::from_secs(1)));
+            assert!(g.retry(at));
+            assert_eq!(g.level(), GuardLevel::Full);
+            at += Duration::from_secs(2);
+        }
+        // This one held for two hours. What is slow now is something new.
+        at += mins(120);
+        g.force_step(at);
+        assert_eq!(g.level(), GuardLevel::Reduced);
+        assert!(!g.retry(at + mins(4)));
+        assert!(g.retry(at + mins(5)));
+        // A saved config starts over, too.
+        g.force_step(at + mins(6));
+        g.reset();
+        g.force_step(at + mins(7));
+        assert!(g.retry(at + mins(12)));
+        // A card that never manages gets a try a day, not none.
+        for _ in 0..40 {
+            g.force_step(at);
+            at += RETRY_LONGEST;
+            assert!(g.retry(at));
+        }
     }
 
     #[test]

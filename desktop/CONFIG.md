@@ -1811,8 +1811,10 @@ blur work take longer than 14 ms for two seconds (or the frames that redraw the
 blur do, or together they take more than 80% of the time on one screen or on
 all screens together, or one takes over a
 second), the compositor halves the strength,
-and turns blur off if that is still too slow. It tries full blur again after
-the next save of `config.json`, whatever it changes, or a change of screens. `org.workspacedesktop.Core1.BlurActive`
+and turns blur off if that is still too slow. It tries full blur again after 5
+minutes, then after 10, 20 and so on while that is still too slow. The next save
+of `config.json`, whatever it changes, and a change of screens give it a try at
+once. `org.workspacedesktop.Core1.BlurActive`
 says whether blur is on: it turns on once a blurred backdrop is drawn, and one
 screen that cannot blur (software rendering, for one) keeps it off; the shell keeps its surfaces close
 to opaque while it is not. `WORKSPACE_BLUR_SOFTWARE=1` in the compositor's environment allows blur
