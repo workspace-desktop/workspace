@@ -356,7 +356,7 @@ impl WorkspaceCore {
         let windows: Vec<Window> = self
             .space
             .elements()
-            .filter(|w| !only_primary || self.output_name_for_window(w) == primary)
+            .filter(|w| !only_primary || self.lives_on_main(w))
             .cloned()
             .collect();
         let current: Vec<(Window, Point<i32, Logical>)> = windows
@@ -2147,16 +2147,15 @@ impl WorkspaceCore {
             return self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive());
         }
         self.space.elements().any(|w| {
-            if !only_primary || self.output_name_for_window(w) == primary {
+            if !only_primary || self.lives_on_main(w) {
                 return true;
             }
             // Until its client draws the new size, a window can have its centre on
-            // the next screen. Its home or its tile says it lives here.
+            // the next screen. Its tile says it lives here.
             layout::window_state(w).is_some_and(|st| {
-                self.fullscreen_origins.contains_key(&st.id)
-                    || self.workspaces[idx]
-                        .layout(&primary)
-                        .is_some_and(|l| l.tracks(st.id))
+                self.workspaces[idx]
+                    .layout(&primary)
+                    .is_some_and(|l| l.tracks(st.id))
             })
         })
     }
@@ -2440,6 +2439,52 @@ impl WorkspaceCore {
             self.arrange_all();
         }
         true
+    }
+
+    /// `window` is on a screen that has no workspaces now, so it no longer has one
+    /// of its own to come back from. The one it had is an ordinary workspace from
+    /// here on, which goes once it is empty and left. A fixed number of workspaces
+    /// has no room for one more, so there it stays temporary.
+    pub(crate) fn leave_home(&mut self, window: &Window) {
+        let Some(id) = layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        if self.fullscreen_origins.remove(&id).is_none() {
+            return;
+        }
+        self.maximize_homes.remove(&id);
+        layout::take_home_placement(window);
+        if self.workspace_policy == WorkspacePolicy::Dynamic {
+            if let Some(home) = self.home_index(id) {
+                self.workspaces[home].fullscreen_home = false;
+            }
+        }
+    }
+
+    /// [`Self::leave_home`] for every window that reached a screen without
+    /// workspaces another way: the user chose another main screen. One whose own
+    /// screen is gone for now goes back to it, so it keeps its home.
+    pub(crate) fn leave_side_screen_homes(&mut self) {
+        if self.fullscreen_origins.is_empty()
+            || !crate::state::layout_config().workspaces_only_on_primary
+        {
+            return;
+        }
+        let moved: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                layout::window_state(w).is_some_and(|s| {
+                    self.fullscreen_origins.contains_key(&s.id)
+                        && !self.reconcile_exempt.contains_key(&s.id)
+                        && !self.away.contains_key(&s.id)
+                }) && !self.lives_on_main(w)
+            })
+            .cloned()
+            .collect();
+        for window in moved {
+            self.leave_home(&window);
+        }
     }
 
     /// Bring `window` back to the workspace it came from and activate it.

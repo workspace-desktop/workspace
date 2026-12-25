@@ -471,6 +471,9 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
+    /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
+    /// goes, the displays config already names the next one.
+    pub main_screen: String,
     /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
@@ -1161,6 +1164,7 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
+            main_screen: String::new(),
             minimized: Vec::new(),
             pointers: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
@@ -2819,7 +2823,9 @@ impl WorkspaceCore {
         for window in self.space.elements() {
             crate::layout::set_covered(window, false);
         }
+        self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes(known_focus);
+        self.leave_side_screen_homes();
         self.refresh_screen_kinds(in_callback);
         // Which windows carry a floating mark before the layouts run: a tiled arrange
         // that takes one into its tree re-marks it, and Windows1 has to hear of that
@@ -3011,6 +3017,29 @@ impl WorkspaceCore {
         owner == output_name
     }
 
+    /// Whether `window` is on the main screen, so that it belongs to a workspace with
+    /// `layout.workspacesOnlyOnPrimary`. A window with a workspace of its own sits in
+    /// the corner of its screen, and one that waits for its own screen
+    /// (`crate::screenreturn`) was put inside this one. Their size can still be
+    /// another screen's, with the centre on the next one, so their corner counts too.
+    pub fn lives_on_main(&self, window: &Window) -> bool {
+        let loc = self.space.element_location(window).unwrap_or_default();
+        self.lives_on_main_at(window, loc)
+    }
+
+    /// [`Self::lives_on_main`] for a window that goes back to `loc`.
+    fn lives_on_main_at(&self, window: &Window, loc: Point<i32, Logical>) -> bool {
+        if self.stash_belongs_to(window, loc, &self.layout_output_name()) {
+            return true;
+        }
+        let corner = crate::layout::window_state(window).is_some_and(|s| {
+            self.fullscreen_origins.contains_key(&s.id) || self.away.contains_key(&s.id)
+        });
+        let main = self.layout_output();
+        let main = main.and_then(|o| self.space.output_geometry(&o));
+        corner && main.is_some_and(|m| m.contains(loc))
+    }
+
     /// Whether the screen `window` is on participates in workspace switching. With
     /// `layout.workspacesOnlyOnPrimary` only the primary does, so a maximise on a
     /// secondary screen must not conjure a workspace that screen never shows.
@@ -3101,6 +3130,14 @@ impl WorkspaceCore {
         self.with_layout_on(output_name, |layout, space, area| {
             layout.adopt(space, area, w, was_floating)
         });
+        // A screen without workspaces has no home for it. One whose own screen is gone
+        // for now keeps it, for when that screen is back.
+        if layout_config().workspaces_only_on_primary
+            && output_name != self.layout_output_name()
+            && !self.away.contains_key(&id)
+        {
+            self.leave_home(window);
+        }
         // The hand-over decides where the window lives until the client has committed
         // its new size; reconcile must not re-file it by the stale centre meanwhile.
         // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
@@ -3125,7 +3162,6 @@ impl WorkspaceCore {
         if !layout_config().workspaces_only_on_primary {
             return;
         }
-        let primary = self.layout_output_name();
         let active = self.active_workspace;
         let mut back: Vec<(Window, Point<i32, Logical>)> = Vec::new();
         for i in 0..self.workspaces.len() {
@@ -3134,7 +3170,7 @@ impl WorkspaceCore {
             }
             let mut keep = Vec::new();
             for (w, loc) in std::mem::take(&mut self.workspaces[i].stashed) {
-                if w.alive() && !self.stash_belongs_to(&w, loc, &primary) {
+                if w.alive() && !self.lives_on_main_at(&w, loc) {
                     back.push((w, loc));
                 } else {
                     keep.push((w, loc));
@@ -6485,7 +6521,28 @@ pub fn maximized_rect(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-test `layout` section, so a test can run with other settings.
+    static TEST_LAYOUT: std::cell::RefCell<Option<LayoutCfg>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `layout` as that section of the config, on this thread only.
+#[cfg(test)]
+pub(crate) fn with_test_layout<R>(layout: serde_json::Value, f: impl FnOnce() -> R) -> R {
+    let cfg = parse_layout_cfg(Some(&serde_json::json!({ "layout": layout })));
+    TEST_LAYOUT.with(|t| *t.borrow_mut() = Some(cfg));
+    let out = f();
+    TEST_LAYOUT.with(|t| *t.borrow_mut() = None);
+    out
+}
+
 pub fn layout_config() -> LayoutCfg {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_LAYOUT.with(|t| t.borrow().clone()) {
+        return cfg;
+    }
     use std::sync::Mutex;
     static CACHE: Mutex<Option<crate::cfgwatch::Cached<LayoutCfg>>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
