@@ -1320,7 +1320,8 @@ function installHandleCss() {
             '.quick-settings .qs-pill:checked { background: @workspace_accent; color: @workspace_accent_fg; }' +
             '.quick-settings .qs-pill:checked:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
             // A focus ring in the accent would vanish on an accent fill.
-            '.quick-settings .qs-pill:checked:focus-visible, .workspace-menu button.suggested-action:focus-visible,' +
+            '.quick-settings .qs-pill:checked:focus-visible, .quick-settings .qs-media-play:focus-visible,' +
+                ' .workspace-menu button.suggested-action:focus-visible,' +
                 ' .bar-surface button.suggested-action:focus-visible { outline-color: alpha(@workspace_accent_fg, 0.8); }' +
             // The chevron half of an ON split pill: the accent, a step darker.
             '.quick-settings .qs-chev.on { background: shade(@workspace_accent, 0.82); color: @workspace_accent_fg; }' +
