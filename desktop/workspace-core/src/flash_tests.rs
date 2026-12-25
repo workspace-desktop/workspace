@@ -1244,3 +1244,160 @@ fn a_bare_desktop_keeps_its_color_in_the_overview() {
         }
     }
 }
+
+/// A dark app of `size` with corners of `radius` and its own shadow around it, `margin` wide.
+/// The shadow gets weaker with the distance from the app's edge.
+fn app_with_shadow(size: (i32, i32), margin: i32, radius: f32) -> (i32, i32, Vec<u8>) {
+    let (w, h) = (size.0 + 2 * margin, size.1 + 2 * margin);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        // How far outside of the round rectangle this pixel is.
+        let side = |at: i32, len: i32| {
+            (at as f32 + 0.5 - margin as f32 - len as f32 / 2.0).abs() - len as f32 / 2.0 + radius
+        };
+        let (dx, dy) = (side(x, size.0), side(y, size.1));
+        let out = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+        let body = (0.5 - out).clamp(0.0, 1.0);
+        let shadow = 0.5 * (-out.max(0.0) / 6.0).exp();
+        let ink = (body * 60.0).round() as u8;
+        let alpha = ((body + shadow * (1.0 - body)) * 255.0).round() as u8;
+        pixels.extend([ink, ink, ink, alpha]);
+    }
+    (w, h, pixels)
+}
+
+impl Desk {
+    /// A desktop in the light style without motion.
+    fn light() -> Option<Self> {
+        let mut desk = Self::new("floating")?;
+        desk.data.state.reduced_animations = true;
+        desk.data.state.overview.dark = false;
+        Some(desk)
+    }
+
+    /// A window with this picture at `at`. `margin` of it on every side is shadow.
+    fn place(&mut self, at: (i32, i32), margin: i32, (w, h, pixels): &(i32, i32, Vec<u8>)) {
+        let slot = self.open(PAPER);
+        let q = self.queue.handle();
+        let file = std::fs::File::from(memfd_create("pixels", MemfdFlags::CLOEXEC).unwrap());
+        std::io::Write::write_all(&mut &file, pixels).unwrap();
+        let shm = self.app.shm.as_ref().unwrap();
+        let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, &q, ());
+        let buffer = pool.create_buffer(0, *w, *h, 4 * w, wl_shm::Format::Argb8888, &q, ());
+        let (surface, xdg, ..) = &self.windows[slot];
+        xdg.set_window_geometry(margin, margin, w - 2 * margin, h - 2 * margin);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, *w, *h);
+        surface.commit();
+        self.pump();
+        let space = &mut self.data.state.space;
+        let window = space.elements().last().cloned().unwrap();
+        space.map_element(window, at, true);
+    }
+
+    /// Each screen with this app of 300 by 200 at 60, 60 on it.
+    fn with_app(margin: i32, radius: f32) -> Option<Vec<Vec<u8>>> {
+        let mut desk = Self::light()?;
+        for screen in 0..3 {
+            let app = app_with_shadow((300, 200), margin, radius);
+            desk.place((640 * screen + 60, 60), margin, &app);
+        }
+        desk.styled();
+        Some(desk.styled())
+    }
+}
+
+/// The pixels beside the rounded corners of the app in [`Desk::with_app`] on the screen with
+/// this scale, and how far outside of the arc each one is.
+fn beside_the_corners(scale: f32) -> Vec<(usize, f32)> {
+    let [x0, y0, x1, y1, r] = [60., 60., 360., 260., 12.].map(|v| v * scale);
+    let (w, h) = ((640. * scale) as usize, (400. * scale) as usize);
+    let mut all = Vec::new();
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (cx, cy) = (px.clamp(x0 + r, x1 - r), py.clamp(y0 + r, y1 - r));
+        if px != cx && py != cy {
+            all.push((y * w + x, (px - cx).hypot(py - cy) - r));
+        }
+    }
+    all
+}
+
+/// The shadow an app drew for its square corners goes around the rounded ones, just as if the
+/// app had rounded them itself.
+#[test]
+fn an_apps_shadow_goes_around_the_rounded_corners() {
+    let Some(round) = Desk::with_app(30, 12.) else {
+        return;
+    };
+    for radius in [0., 8.] {
+        let shown = Desk::with_app(30, radius).unwrap();
+        for ((shown, round), scale) in shown.iter().zip(&round).zip([1., 1.25, 1.5]) {
+            // Closer to the arc they may differ: at 125 % the app's edge is between two pixels.
+            let most = beside_the_corners(scale)
+                .into_iter()
+                .filter(|(_, out)| *out > 2.5)
+                .map(|(at, _)| shown[at].abs_diff(round[at]))
+                .max();
+            assert!(most <= Some(8), "corners of {radius} at {scale}: {most:?}");
+        }
+    }
+}
+
+#[test]
+fn an_app_with_rounder_corners_is_shown_as_it_drew_itself() {
+    let Some(shown) = Desk::with_app(30, 20.) else {
+        return;
+    };
+    let (w, _, app) = app_with_shadow((300, 200), 30, 20.);
+    for (i, px) in app.chunks_exact(4).enumerate() {
+        let (x, y) = (30 + i % w as usize, 30 + i / w as usize);
+        let own = f32::from(px[1]) + 218. * (1. - f32::from(px[3]) / 255.);
+        let got = shown[0][y * 640 + x];
+        assert!(
+            got.abs_diff(own.round() as u8) <= 1,
+            "{got} for {own} at {x}, {y}"
+        );
+    }
+}
+
+#[test]
+fn a_rounded_corner_without_a_shadow_shows_the_desktop() {
+    let Some(shown) = Desk::with_app(0, 0.) else {
+        return;
+    };
+    for (shown, scale) in shown.iter().zip([1., 1.25, 1.5]) {
+        for (at, out) in beside_the_corners(scale) {
+            assert!(
+                out < 1. || shown[at].abs_diff(218) <= 1,
+                "{} at {scale}",
+                shown[at]
+            );
+        }
+    }
+}
+
+/// The far corners of a wide window are as round as those of a narrow one.
+#[test]
+fn a_wide_window_has_the_same_corners() {
+    let right_edge_at_360 = |width: i32| {
+        let mut desk = Desk::light()?;
+        let app = app_with_shadow((width, 200), 0, 0.);
+        desk.place((360 - width, 60), 0, &app);
+        desk.styled();
+        Some(desk.styled().swap_remove(0))
+    };
+    let Some(narrow) = right_edge_at_360(300) else {
+        return;
+    };
+    let wide = right_edge_at_360(2400).unwrap();
+    for (at, _) in beside_the_corners(1.) {
+        let (a, b) = (narrow[at], wide[at]);
+        assert!(
+            at % 640 < 200 || a.abs_diff(b) <= 4,
+            "{b}, not {a} at {}, {}",
+            at % 640,
+            at / 640
+        );
+    }
+}

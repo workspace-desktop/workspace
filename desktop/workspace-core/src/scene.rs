@@ -559,7 +559,13 @@ const CLIP_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #endif
 
+// Half floats miss the arc of a wide window by a pixel and more.
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
+
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
@@ -570,11 +576,12 @@ uniform float alpha;
 varying vec2 v_coords;
 
 // The drawn size in pixels, the source crop in texture units (x, y, w, h), the
-// rounded rectangle relative to the drawn rectangle (x, y, w, h), the corner
-// radius, and an extra fade for an opening or closing window.
+// rounded rectangle and the whole surface relative to the drawn rectangle (x, y, w, h),
+// the corner radius, and an extra fade for an opening or closing window.
 uniform vec2 size;
 uniform vec4 src_uv;
 uniform vec4 clip;
+uniform vec4 whole;
 uniform float radius;
 uniform float fade;
 
@@ -582,26 +589,50 @@ uniform float fade;
 uniform float tint;
 #endif
 
-void main() {
-    vec4 color = texture2D(tex, v_coords);
-
+vec4 texel(vec2 uv) {
+    vec4 color = texture2D(tex, uv);
 #if defined(NO_ALPHA)
-    color = vec4(color.rgb, 1.0);
+    color.a = 1.0;
 #endif
+    return color;
+}
 
-    // Only the corner squares of the rectangle are touched: a popup or a
-    // shadow drawn outside it keeps every pixel.
-    float keep = 1.0;
+// What the app drew at q, in pixels from the corner of the rounded rectangle.
+vec4 drawn(vec2 q) {
+    vec2 at = q + clip.xy;
+    vec2 end = whole.xy + whole.zw;
+    if (at.x < whole.x || at.y < whole.y || at.x > end.x || at.y > end.y)
+        return vec4(0.0);
+    return texel(src_uv.xy + at / size * src_uv.zw);
+}
+
+void main() {
+    vec4 color = texel(v_coords);
+
     // v_coords are texture units over the source crop; back to drawn pixels.
     vec2 p = (v_coords - src_uv.xy) / src_uv.zw * size - clip.xy;
     // A radius larger than half the rectangle would turn clamp's bounds around.
     float r = min(radius, 0.5 * min(clip.z, clip.w));
-    if (r > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= clip.z && p.y <= clip.w) {
-        vec2 c = vec2(clamp(p.x, r, clip.z - r), clamp(p.y, r, clip.w - r));
-        float d = length(p - c) - r;
-        keep = 1.0 - smoothstep(-0.5, 0.5, d);
+    // From the middle of the corner's arc. Both parts count only in a corner, in and
+    // outside of the rectangle.
+    vec2 c = vec2(clamp(p.x, r, clip.z - r), clamp(p.y, r, clip.w - r));
+    vec2 v = p - c;
+    float d = length(v) - r;
+    if (r > 0.0 && v.x != 0.0 && v.y != 0.0 && d > -0.5) {
+        vec2 s = sign(v);
+        // An app that rounds this corner as much itself, or more, has drawn the shadow
+        // for it too. It has less than all of the window on the arc.
+        if (drawn(c + s * 0.7071 * r).a > 0.92 * drawn(c).a) {
+            // The app drew the shadow of a square corner. Bend the shadow beside the two
+            // edges around the arc, each point as far away from it as from the edge.
+            float e = r + max(d, 0.5);
+            vec2 w = v * v / dot(v, v);
+            vec4 shadow = w.x * drawn(vec2(c.x + s.x * e, c.y))
+                + w.y * drawn(vec2(c.x, c.y + s.y * e));
+            color = mix(color, shadow, smoothstep(-0.5, 0.5, d));
+        }
     }
-    color = color * alpha * fade * keep;
+    color = color * alpha * fade;
 
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0)
@@ -627,6 +658,7 @@ pub(crate) fn clip_program(renderer: &mut GlesRenderer) -> Option<GlesTexProgram
                 UniformName::new("size", UniformType::_2f),
                 UniformName::new("src_uv", UniformType::_4f),
                 UniformName::new("clip", UniformType::_4f),
+                UniformName::new("whole", UniformType::_4f),
                 UniformName::new("radius", UniformType::_1f),
                 UniformName::new("fade", UniformType::_1f),
             ],
@@ -724,6 +756,11 @@ fn clip_in(
         (clip.size.w as f64 * rx, clip.size.h as f64 * ry).into(),
     );
     (rect, rx, ry)
+}
+
+fn parts(r: Rectangle<f64, Physical>) -> (f32, f32, f32, f32) {
+    let [x, y, w, h] = [r.loc.x, r.loc.y, r.size.w, r.size.h].map(|v| v as f32);
+    (x, y, w, h)
 }
 
 impl Element for Clipped {
@@ -830,19 +867,14 @@ impl RenderElement<GlesRenderer> for Clipped {
         );
         // `dst` is the natural geometry, or a scaled and cropped copy of it: the
         // clip follows the same scaling and the same crop.
-        let (clip, rx, ry) = clip_in(self.inner.src(), src, dst.size, self.natural, self.clip);
+        let full = self.inner.src();
+        let (clip, rx, ry) = clip_in(full, src, dst.size, self.natural, self.clip);
+        let (whole, ..) = clip_in(full, src, dst.size, self.natural, self.natural);
         let uniforms = vec![
             Uniform::new("size", (dst.size.w as f32, dst.size.h as f32)),
             Uniform::new("src_uv", src_uv),
-            Uniform::new(
-                "clip",
-                (
-                    clip.loc.x as f32,
-                    clip.loc.y as f32,
-                    clip.size.w as f32,
-                    clip.size.h as f32,
-                ),
-            ),
+            Uniform::new("clip", parts(clip)),
+            Uniform::new("whole", parts(whole)),
             Uniform::new(
                 "radius",
                 ((self.radius as f64 * rx.min(ry)) as f32)

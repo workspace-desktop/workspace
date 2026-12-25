@@ -1475,8 +1475,9 @@ Missing, unknown, or wrong-typed fields fall back to the defaults (`top-left` an
 }
 ```
 
-The compositor rounds every app window's corners with a texture shader; popups and
-a window's own shadow outside its geometry are not touched, and a rounded window
+The compositor rounds every app window's corners with a texture shader. The shadow an
+app drew for its square corners goes around the rounded ones. An app that rounds a corner
+as much itself, or more, is shown as it drew it. Popups are not touched, and a rounded window
 does not go on a hardware plane. A fullscreen or maximised window stays square (and
 free to go on a plane), except a maximised one that keeps the edge gap (`layout.maximizeGap`), as does the rare window with a rotated or flipped buffer,
 and a subsurface that is a single-pixel buffer (a solid fill) is drawn plain. `radius` is clamped to 0..64 and applies as soon as
