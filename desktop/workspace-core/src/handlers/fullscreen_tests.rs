@@ -336,7 +336,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
             let id = crate::layout::window_state(&window).unwrap().id;
             let away = crate::screenreturn::entry(
                 window.clone(),
-                &crate::screenreturn::output_identity(&output),
+                &crate::screenreturn::output_identity(&output, &state.displays),
                 state.workspaces[0].stable_id,
                 big,
                 old.placed.loc,
@@ -428,7 +428,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         let old = Rectangle::new(screen.loc + Point::from((40, 60)), (700, 600).into());
         let away = crate::screenreturn::entry(
             window.clone(),
-            &crate::screenreturn::output_identity(&output),
+            &crate::screenreturn::output_identity(&output, &state.displays),
             state.workspaces[0].stable_id,
             screen,
             old.loc,
@@ -522,7 +522,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
             &state.space,
             &state.workspaces,
             0,
-            &crate::screenreturn::output_identity(&output),
+            &crate::screenreturn::output_identity(&output, &state.displays),
             screen,
         );
         state.forget_window_everywhere(&window);

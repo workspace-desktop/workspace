@@ -22,6 +22,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
+use crate::displays::DisplayState;
 use crate::layout::{WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
@@ -50,13 +51,13 @@ pub struct Away<W = Window> {
 }
 
 /// The identity a returning screen is matched by: the EDID identity, else the
-/// connector name.
-pub fn output_identity(output: &Output) -> String {
-    output
-        .user_data()
-        .get::<crate::displays::OutputMeta>()
-        .map(|m| m.identity.key())
-        .unwrap_or_else(|| output.name())
+/// connector name. Two monitors can have the same EDID, and then the windows of one
+/// would be back at once, on the other. Those go by their connector too.
+pub fn output_identity(output: &Output, displays: &DisplayState) -> String {
+    let Some(meta) = output.user_data().get::<crate::displays::OutputMeta>() else {
+        return output.name();
+    };
+    displays.session_key(&output.name(), &meta.identity)
 }
 
 fn snap_moved(rec: &SnapRecord, by: Point<i32, Logical>) -> SnapRecord {
@@ -253,7 +254,10 @@ impl WorkspaceCore {
         let screens: Vec<(String, String, Rectangle<i32, Logical>)> = self
             .layout_outputs()
             .iter()
-            .filter_map(|o| Some((output_identity(o), o.name(), self.space.output_geometry(o)?)))
+            .filter_map(|o| {
+                let identity = output_identity(o, &self.displays);
+                Some((identity, o.name(), self.space.output_geometry(o)?))
+            })
             .collect();
         let back = due(&self.away, &screens);
         if back.is_empty() {
@@ -401,7 +405,7 @@ impl WorkspaceCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screenfit::desk::{desk, plug, plug_dp3, DP2_ID};
+    use crate::screenfit::desk::{desk, plug, plug_dp3, DP2_ID, DP3_ID};
     use crate::snap::Edges;
     use smithay::output::Scale;
     use smithay::utils::Transform;
@@ -418,7 +422,7 @@ mod tests {
             .iter()
             .map(|o| {
                 (
-                    output_identity(o),
+                    output_identity(o, &state.displays),
                     o.name(),
                     state.space.output_geometry(o).unwrap(),
                 )
@@ -440,7 +444,7 @@ mod tests {
     fn noted(state: &WorkspaceCore) -> HashMap<WinId, Away<&'static str>> {
         let dp3 = state.space.output_geometry(&output(state, "DP-3")).unwrap();
         let max3 = state.maximize_area_for("DP-3");
-        let id = output_identity(&output(state, "DP-3"));
+        let id = output_identity(&output(state, "DP-3"), &state.displays);
         assert_eq!(id, DP3_KEY);
         let mut book = HashMap::new();
         note(
@@ -583,6 +587,34 @@ mod tests {
         assert!(due(&book, &live(&state)).is_empty());
     }
 
+    /// Two monitors of one model without a serial number have the same identity. The
+    /// one that stays is not the one that went.
+    #[test]
+    fn a_window_does_not_go_back_to_the_twin_of_its_screen() {
+        let mut state = desk();
+        for name in ["DP-1", "DP-2"] {
+            let gone = output(&state, name);
+            state.space.unmap_output(&gone);
+        }
+        let (mode, scale) = ((2560, 1440), Scale::Fractional(1.25));
+        let normal = Transform::Normal;
+        plug(&mut state, "DP-5", DP3_ID, mode, normal, scale, (0, 0));
+        state.displays.twins.insert(DP3_KEY.into());
+        let main = output(&state, "DP-3");
+        let dead = state.space.output_geometry(&main).unwrap();
+        let key = output_identity(&main, &state.displays);
+        let mut book = HashMap::new();
+        let away = entry(
+            "game", &key, 7, dead, dead.loc, dead.size, None, false, None,
+        );
+        note(&mut book, 1, away);
+        state.space.unmap_output(&main);
+        assert!(due(&book, &live(&state)).is_empty());
+        plug_dp3(&mut state, "DP-3");
+        let back = due(&book, &live(&state));
+        assert_eq!(back, vec![(1, "DP-3".to_string(), dead)]);
+    }
+
     /// A dock that loses the EDID and gets it back flaps the screen off and on.
     /// A window moved off two screens in a row keeps its first entry, and goes
     /// back to the screen it came from.
@@ -594,7 +626,7 @@ mod tests {
             .space
             .output_geometry(&output(&state, "DP-2"))
             .unwrap();
-        let dp2_key = output_identity(&output(&state, "DP-2"));
+        let dp2_key = output_identity(&output(&state, "DP-2"), &state.displays);
         note(
             &mut book,
             1,

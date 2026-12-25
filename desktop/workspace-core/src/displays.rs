@@ -563,6 +563,15 @@ pub struct OutputMeta {
     pub modes: Vec<ModeSnapshot>,
 }
 
+/// Where a screen stands and how it is turned and scaled, see
+/// [`DisplayState::note_arrangement`].
+pub struct LiveScreen {
+    pub name: String,
+    pub position: (i32, i32),
+    pub orientation: Orientation,
+    pub scale: f64,
+}
+
 /// Runtime display-policy state hung off `WorkspaceCore`. Tracks what is connected
 /// (including disabled monitors, which have no `Output`), the active mirror
 /// map, and the loaded profile file.
@@ -606,6 +615,13 @@ pub struct DisplayState {
     /// on. Remembered so the port stays dark until it presents an EDID again
     /// (see `udev::phantom_reason`).
     pub phantom: HashMap<String, String>,
+    /// How the screens stood this session, for each set of monitors (by
+    /// [`Self::session_key`]). Used for a set nobody saved an arrangement for: a
+    /// monitor that sleeps leaves it for a moment.
+    pub seen: DisplaysFile,
+    /// Identity keys that two monitors had at the same time: one model, no serial
+    /// number. Only the connector tells those apart.
+    pub twins: HashSet<String>,
 }
 
 impl DisplayState {
@@ -645,6 +661,9 @@ impl DisplayState {
             self.desired = confirmed;
         }
         let fp = self.current_fingerprint();
+        // Sorted, so the same key twice stands side by side.
+        let twins = fp.windows(2).filter(|pair| pair[0] == pair[1]);
+        self.twins.extend(twins.map(|pair| pair[0].clone()));
         let Some(profile) = self.file.matching_profile(&fp) else {
             // No saved arrangement for this exact set: drop config for departed
             // monitors but KEEP the survivors' settings — plugging an unknown
@@ -657,12 +676,73 @@ impl DisplayState {
                     .get(name)
                     .is_some_and(|id| cfg.identity.is_empty() || cfg.identity == id.key())
             });
+            // The screens that stay do not move when one goes. Only a monitor that came
+            // back finds out how they all stood while it was there.
+            let arrived = connected
+                .keys()
+                .any(|name| !self.desired.contains_key(name));
+            let seen = self.seen.matching_profile(&self.session_fingerprint());
+            if let (true, Some(profile)) = (arrived, seen) {
+                self.desired = assign_profile(profile, &self.connected);
+            }
             self.rederive();
             return false;
         };
         self.desired = assign_profile(profile, &self.connected);
         self.rederive();
         true
+    }
+
+    /// What tells a monitor on `connector` from every other one in this session: its
+    /// identity key, and the connector when two had the same key.
+    pub fn session_key(&self, connector: &str, identity: &MonitorIdentity) -> String {
+        let key = identity.key();
+        if self.twins.contains(&key) {
+            return format!("{key}|{connector}");
+        }
+        key
+    }
+
+    fn session_fingerprint(&self) -> Vec<String> {
+        let all = self.connected.iter();
+        let mut keys: Vec<_> = all.map(|(name, id)| self.session_key(name, id)).collect();
+        keys.sort();
+        keys
+    }
+
+    /// Complete `desired` with the place, rotation and scale of each screen the user
+    /// never configured, and note which one is the main one. Without that a monitor
+    /// that sleeps comes back on the far right and without its role, and a change
+    /// nobody confirms has nothing to go back to.
+    pub fn note_arrangement(&mut self, live: &[LiveScreen], primary: Option<&str>) {
+        if self.connected.is_empty() || self.pending_revert.is_some() {
+            return;
+        }
+        for screen in live {
+            let Some(identity) = self.connected.get(&screen.name) else {
+                continue;
+            };
+            self.desired
+                .entry(screen.name.clone())
+                .or_insert_with(|| MonitorConfig {
+                    identity: identity.key(),
+                    connector: screen.name.clone(),
+                    position: screen.position,
+                    orientation: screen.orientation,
+                    scale: screen.scale,
+                    ..Default::default()
+                });
+        }
+        if self.primary.is_none() {
+            if let Some(cfg) = primary.and_then(|name| self.desired.get_mut(name)) {
+                cfg.primary = true;
+                self.primary = primary.map(str::to_string);
+            }
+        }
+        self.seen.upsert_profile(Profile {
+            fingerprint: self.session_fingerprint(),
+            monitors: self.desired.values().cloned().collect(),
+        });
     }
 
     /// Derive the runtime maps (mirrors by CONNECTOR, disabled set, primary)
@@ -1114,6 +1194,20 @@ impl crate::state::WorkspaceCore {
         // draw a frame. This also sweeps the overview's backdrops and wallpaper
         // copies (crate::backdrop).
         crate::blur::outputs_changed(self);
+        let live: Vec<LiveScreen> = self
+            .space
+            .outputs()
+            .filter_map(|output| {
+                Some(LiveScreen {
+                    name: output.name(),
+                    position: self.space.output_geometry(output)?.loc.into(),
+                    orientation: Orientation::from_transform(output.current_transform()),
+                    scale: output.current_scale().fractional_scale(),
+                })
+            })
+            .collect();
+        let main = self.layout_output().map(|o| o.name());
+        self.displays.note_arrangement(&live, main.as_deref());
         let backend = if self.udev.is_some() { "drm" } else { "winit" };
         let first_name = self.space.outputs().next().map(|o| o.name());
         let primary = self
@@ -1737,6 +1831,97 @@ mod tests {
         assert!(!ds.resolve_from_profiles());
         assert_eq!(ds.desired["DP-1"].position, (5, 0));
         assert!(ds.pending_revert.is_none());
+    }
+
+    /// The screens of a session where nobody opened the display settings: `main` first,
+    /// then the others to its right, as they are mapped.
+    fn note(ds: &mut DisplayState, screens: &[(&str, i32)], main: &str) {
+        let live: Vec<LiveScreen> = screens
+            .iter()
+            .map(|(name, x)| LiveScreen {
+                name: name.to_string(),
+                position: (*x, 0),
+                orientation: Orientation::Normal,
+                scale: 1.0,
+            })
+            .collect();
+        ds.note_arrangement(&live, Some(main));
+    }
+
+    #[test]
+    fn a_monitor_that_sleeps_comes_back_to_its_place_and_role() {
+        let all = [("DP-1", 0), ("DP-2", 1920), ("DP-3", 3840)];
+        let place = |ds: &DisplayState, name: &str| ds.desired[name].position.0;
+        // Different monitors, and three of one model without a serial number.
+        for serials in [["1", "2", "3"], ["", "", ""]] {
+            let mut ds = DisplayState::default();
+            let ids = serials.map(|serial| id("DEL", "U2720Q", serial));
+            for ((name, _), id) in all.iter().zip(&ids) {
+                ds.connected.insert(name.to_string(), id.clone());
+            }
+            assert!(!ds.resolve_from_profiles());
+            assert_eq!(ds.twins.is_empty(), serials[0] != serials[1]);
+            note(&mut ds, &all, "DP-1");
+            // Each one sleeps, twice. The other two stay where they are.
+            for i in [0, 1, 2, 0, 1, 2] {
+                let gone = all[i].0;
+                ds.connected.remove(gone);
+                assert!(!ds.resolve_from_profiles());
+                let left: Vec<_> = all.iter().copied().filter(|s| s.0 != gone).collect();
+                let main = left[0].0;
+                note(&mut ds, &left, main);
+                assert_eq!(ds.primary.as_deref(), Some(main));
+                for (name, x) in &left {
+                    assert_eq!(place(&ds, name), *x, "{name} without {gone}");
+                }
+                ds.connected.insert(gone.to_string(), ids[i].clone());
+                assert!(!ds.resolve_from_profiles(), "nobody saved it");
+                assert_eq!(ds.primary.as_deref(), Some("DP-1"));
+                for (name, x) in &all {
+                    assert_eq!(place(&ds, name), *x, "{name} after {gone} came back");
+                }
+                note(&mut ds, &all, "DP-1");
+            }
+        }
+    }
+
+    /// The user moves a screen while another one is there, and that one sleeps later.
+    #[test]
+    fn a_screen_that_stays_keeps_its_new_place() {
+        let mut ds = DisplayState::default();
+        let ids = [id("DEL", "U2720Q", "1"), id("DEL", "U2720Q", "2")];
+        for (name, id) in ["DP-1", "DP-2"].iter().zip(&ids) {
+            ds.connected.insert(name.to_string(), id.clone());
+        }
+        ds.resolve_from_profiles();
+        note(&mut ds, &[("DP-1", 0), ("DP-2", 1920)], "DP-1");
+        for x in [1920, 5000] {
+            ds.desired.get_mut("DP-2").unwrap().position = (x, 0);
+            note(&mut ds, &[("DP-1", 0), ("DP-2", x)], "DP-1");
+            ds.connected.remove("DP-1");
+            ds.resolve_from_profiles();
+            assert_eq!(ds.desired["DP-2"].position, (x, 0));
+            note(&mut ds, &[("DP-2", x)], "DP-2");
+            ds.connected.insert("DP-1".into(), ids[0].clone());
+            ds.resolve_from_profiles();
+            assert_eq!(ds.desired["DP-2"].position, (x, 0));
+        }
+    }
+
+    #[test]
+    fn a_change_nobody_confirmed_goes_back_to_what_was_there() {
+        let mut ds = DisplayState::default();
+        ds.connected.insert("DP-1".into(), id("DEL", "U2720Q", "1"));
+        ds.resolve_from_profiles();
+        note(&mut ds, &[("DP-1", 0)], "DP-1");
+        // What Apply does: keep the last confirmed one, then change.
+        let confirmed = ds.desired.clone();
+        assert_eq!(confirmed["DP-1"].scale, 1.0);
+        ds.desired.get_mut("DP-1").unwrap().scale = 3.0;
+        ds.pending_revert = Some(confirmed.clone());
+        note(&mut ds, &[("DP-1", 0)], "DP-1");
+        assert!(ds.seen.profiles.iter().all(|p| p.monitors[0].scale == 1.0));
+        assert_eq!(ds.pending_revert, Some(confirmed));
     }
 
     #[test]
