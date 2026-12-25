@@ -297,7 +297,7 @@ check('level bars: every row before a second stream, and a cap', () => {
 });
 
 check('a level bar never records the microphone when its stream is gone', () => {
-    for (const property of ['node.dont-fallback=true', 'node.dont-reconnect=true']) {
+    for (const property of ['stream.monitor=true', 'node.dont-fallback=true', 'node.dont-reconnect=true']) {
         assert.ok(mixerMeterArgv(7).includes(`--property=${property}`), property);
     }
 });
