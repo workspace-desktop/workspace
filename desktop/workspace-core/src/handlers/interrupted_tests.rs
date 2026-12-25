@@ -307,28 +307,8 @@ impl Desk {
     /// What the hotplug code does with the windows of a screen that goes. `next`: the
     /// main screen in the arrangement the user saved for the monitors left.
     fn screen_goes(&mut self, name: &str, next: Option<&str>) -> Output {
-        let state = self.state();
-        let all = crate::udev::screens(&state.space);
-        let gone = state.space.outputs().find(|o| o.name() == name).cloned();
-        let gone = gone.unwrap();
-        let dead = state.space.output_geometry(&gone).unwrap();
-        state.displays.primary = next.map(str::to_string);
-        let dying = std::collections::HashSet::from([name.to_string()]);
-        let was_main = name == state.main_screen;
-        let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
-        let left = left.unwrap();
-        crate::screenreturn::remember_away(
-            &mut state.away,
-            &state.space,
-            &state.workspaces,
-            state.active_workspace,
-            &crate::screenreturn::output_identity(&gone, &state.displays),
-            &gone,
-        );
-        crate::udev::rehome_stranded(&mut state.space, dead, left);
-        crate::udev::rehome_stashed(&mut state.workspaces, &all, dead, left);
-        state.space.unmap_output(&gone);
-        state.arrange_all();
+        let gone = unplug(self.state(), name, next);
+        self.state().arrange_all();
         self.pump();
         gone
     }
@@ -341,6 +321,30 @@ impl Desk {
         state.arrange_all();
         self.pump();
     }
+}
+
+fn unplug(state: &mut WorkspaceCore, name: &str, next: Option<&str>) -> Output {
+    let all = crate::udev::screens(&state.space);
+    let gone = state.space.outputs().find(|o| o.name() == name).cloned();
+    let gone = gone.unwrap();
+    let dead = state.space.output_geometry(&gone).unwrap();
+    state.displays.primary = next.map(str::to_string);
+    let dying = std::collections::HashSet::from([name.to_string()]);
+    let was_main = name == state.main_screen;
+    let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
+    let left = left.unwrap();
+    crate::screenreturn::remember_away(
+        &mut state.away,
+        &state.space,
+        &state.workspaces,
+        state.active_workspace,
+        &crate::screenreturn::output_identity(&gone, &state.displays),
+        &gone,
+    );
+    crate::udev::rehome_stranded(&mut state.space, dead, left);
+    crate::udev::rehome_stashed(&mut state.workspaces, &all, dead, left);
+    state.space.unmap_output(&gone);
+    gone
 }
 
 fn pump(

@@ -263,7 +263,9 @@ impl CompositorHandler for WorkspaceCore {
                     .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
                     .cloned()
             }) {
-                // A STASHED window can still commit (title changes while off-screen).
+                // A STASHED window can still commit (title changes while off-screen, a new
+                // size when its screen changed).
+                stashed.on_commit();
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
                 // Its FIRST BUFFER may arrive here too — the user switched away between
@@ -280,16 +282,15 @@ impl CompositorHandler for WorkspaceCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
-                        // It now has a size, which its layout needs to place it.
-                        stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }
-            } else if self
+            } else if let Some(m) = self
                 .minimized
                 .iter()
-                .any(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .find(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
+                m.window.on_commit();
                 // A minimised window is listed too, and can retitle itself while
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;

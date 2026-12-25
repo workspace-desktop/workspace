@@ -187,10 +187,11 @@ fn share(at: i32, len: i32, room: i32, now: i32) -> (i32, i32) {
     let new = if now < room { len.min(now) } else { len };
     let (free, left) = (room - len, now - new);
     let inside = at.clamp(free.min(0), free.max(0));
+    // Rounded, so that changes back and forth do not move it by a pixel each time.
     let place = if free == 0 {
         left / 2
     } else {
-        inside * left / free
+        (inside as f64 * left as f64 / free as f64).round() as i64
     };
     let over = (at - inside) * new / len.max(1);
     ((place + over) as i32, new as i32)
@@ -349,7 +350,8 @@ impl WorkspaceCore {
                 continue;
             }
             if let (Some(at), Some(screen)) = (at, self.space.output_geometry(output)) {
-                if screen.to_f64().contains(at) {
+                // A new screen can lie over an old one that is about to move.
+                if pointer.is_none() && screen.to_f64().contains(at) {
                     let on = name.clone();
                     pointer = Some(PointerPlace { at, on, screen });
                 }
@@ -380,13 +382,16 @@ impl WorkspaceCore {
             let on = screens.iter().find(|(on, _, _)| on == name);
             on.map(|(_, _, now)| *now).filter(|now| *now != was)
         };
-        if let Some(place) = &places.pointer {
-            if let Some(now) = moved(&place.on, place.screen) {
-                self.pointer_follows(place, now);
-            }
-        }
+        let pointer = places.pointer.as_ref();
+        let pointer = pointer.and_then(|p| Some((p, moved(&p.on, p.screen)?)));
         let mut windows = places.windows;
         windows.retain(|_, away| moved(&away.identity, away.screen).is_some());
+        if pointer.is_some() || !windows.is_empty() {
+            self.end_stale_grab();
+        }
+        if let Some((place, now)) = pointer {
+            self.pointer_follows(place, now);
+        }
         if let Some(before) = &mut self.unconfirmed {
             for (id, away) in &windows {
                 note(before, *id, away.clone());
@@ -394,6 +399,24 @@ impl WorkspaceCore {
         }
         let back = due(&windows, &screens);
         self.put_back(back, true, |_, id| windows.remove(&id))
+    }
+
+    /// A resize or a tile in the hand goes by places from before the change, so it ends
+    /// here. A window that is being moved stays at the pointer.
+    fn end_stale_grab(&mut self) {
+        use crate::grabs::{DragTileGrab, GutterResizeGrab, ResizeSurfaceGrab, RioGrab};
+        let stale = self.seat.get_pointer().and_then(|pointer| {
+            pointer.with_grab(|_, grab| {
+                grab.is::<ResizeSurfaceGrab>()
+                    || grab.is::<DragTileGrab>()
+                    || grab.is::<GutterResizeGrab>()
+                    || grab.is::<RioGrab>()
+            })
+        });
+        if stale == Some(true) {
+            self.cancel_pointer_grab();
+            self.snap_refresh_pointer_soon();
+        }
     }
 
     /// The pointer goes along with its screen, which is at `now`. What is under it by
@@ -422,7 +445,9 @@ impl WorkspaceCore {
         let Some(mut before) = self.unconfirmed.take() else {
             return;
         };
-        before.retain(|_, away| away.window.alive());
+        // One on another screen by now is back on its own, which is on again.
+        let now = self.note_places().windows;
+        before.retain(|id, away| now.get(id).is_some_and(|w| w.identity == away.identity));
         let back = due(&before, &self.screens_by_name());
         if self.put_back(back, true, |_, id| before.remove(&id)) {
             self.arrange_all();
@@ -500,6 +525,7 @@ impl WorkspaceCore {
             }
         }
         let state = crate::layout::window_state(window);
+        let id = state.as_ref().map(|s| s.id);
         // A layout that floats every window marks a tile as floating too. While
         // one of those has the window, what it was before counts.
         let tracked = state.as_ref().is_some_and(|s| {
@@ -514,7 +540,12 @@ impl WorkspaceCore {
         // gets its old size back.
         let tile = !floats && fill.is_none() && away.snap.is_none();
         let target = if tile {
-            tile_rect(away.rect, screen)
+            // Its layout maps it again only when its tile changes, so it waits right there.
+            let place = id.zip(self.workspace_of(window)).and_then(|(id, i)| {
+                let layout = self.workspaces[i].layouts.get(name)?;
+                layout.tile_of(id).filter(|r| screen.contains(centre(*r)))
+            });
+            place.unwrap_or_else(|| tile_rect(away.rect, screen))
         } else {
             return_rect(away, screen, self.maximize_area_for(name))
         };
@@ -536,7 +567,6 @@ impl WorkspaceCore {
             }
             crate::snap::set_snap_record(window, Some(rec));
         }
-        let id = crate::layout::window_state(window).map(|s| s.id);
         let mapped = self.space.elements().any(|w| w == window);
         if mapped {
             crate::grabs::resize_grab::cancel(window);
@@ -563,7 +593,9 @@ impl WorkspaceCore {
             });
             let size = window.geometry().size;
             let resized = if tile {
-                screen.size != away.screen.size
+                // Or its app has not drawn since an earlier change.
+                let waits = in_place && self.reconcile_exempt.contains_key(&id);
+                screen.size != away.screen.size || waits
             } else {
                 target.size != size
             };
@@ -898,6 +930,9 @@ mod tests {
         }
         // A window that has not drawn anything has no size to ask for.
         assert_eq!(share(0, 0, 1120, 688), (0, 0));
+        // There and back again, as often as the user likes.
+        let back = |at| share(share(at, 300, 1264, 411).0, 300, 411, 1264).0;
+        assert_eq!((back(500), back(504)), (504, 504));
         // As large as the room, and then the room grows.
         assert_eq!(share(0, 688, 688, 1120), (216, 688));
         assert_eq!(share(-100, 900, 700, 1100), (100, 900));

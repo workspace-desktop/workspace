@@ -659,6 +659,12 @@ pub trait Layout {
         Vec::new()
     }
 
+    /// The tile of `win`, an inactive tab's too, in a layout whose [`Self::arrange`]
+    /// maps a window only when its tile changed. The others report nothing.
+    fn tile_of(&self, _win: WinId) -> Option<Rectangle<i32, Logical>> {
+        None
+    }
+
     /// A press at `pos` landed on a tab: switch that stack's active window. Returns
     /// the now-active `WinId` (so the caller can re-arrange + focus it), or `None` if
     /// no tab was hit. Default: no tabs.

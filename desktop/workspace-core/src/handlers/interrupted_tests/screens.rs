@@ -1,6 +1,9 @@
 //! A screen gets another scale, mode or place while it stays. Its windows follow it.
 use super::*;
+use crate::grabs::{GutterResizeGrab, RioGrab};
+use crate::layout::PointerAction;
 use crate::snap::SnapZone;
+use smithay::input::pointer::{Focus, PointerGrab};
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
     Rectangle::new((x, y).into(), (w, h).into())
@@ -9,20 +12,46 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
 /// The slot of a window's app side, and the window.
 type Opened = (usize, Window);
 
+/// Screens get this scale and place.
+fn set(state: &mut WorkspaceCore, screens: &[(&str, f64, (i32, i32))]) {
+    for (name, scale, at) in screens {
+        let output = state.space.outputs().find(|o| o.name() == *name);
+        let output = output.unwrap().clone();
+        let scale = Scale::Fractional(*scale);
+        output.change_current_state(None, None, Some(scale), Some((*at).into()));
+        state.space.map_output(&output, *at);
+    }
+}
+
 impl Desk {
-    /// Screens get this scale and place, as after a change in Settings.
+    /// As after a change in Settings.
     fn change(&mut self, screens: &[(&str, f64, (i32, i32))]) {
-        crate::udev::with_windows(self.state(), |state| {
-            for (name, scale, at) in screens {
-                let output = state.space.outputs().find(|o| o.name() == *name);
-                let output = output.unwrap().clone();
-                let scale = Scale::Fractional(*scale);
-                output.change_current_state(None, None, Some(scale), Some((*at).into()));
-                state.space.map_output(&output, *at);
-            }
-        });
+        crate::udev::with_windows(self.state(), |state| set(state, screens));
         self.state().arrange_all();
         self.pump();
+    }
+
+    /// One change that turns the first screen on or off, too.
+    fn apply(&mut self, first: &Output, on: bool, second: (f64, (i32, i32))) {
+        crate::udev::with_windows(self.state(), |state| {
+            let was_on = state.space.outputs().any(|o| o == first);
+            set(state, &[("DP-2", second.0, second.1)]);
+            if on && !was_on {
+                state.displays.primary = Some("DP-1".into());
+                state.space.map_output(first, (0, 0));
+            } else if was_on && !on {
+                unplug(state, "DP-1", Some("DP-2"));
+            }
+        });
+        self.state().return_away();
+        self.state().arrange_all();
+        self.pump();
+    }
+
+    fn tile(&mut self) -> Opened {
+        let it = self.open();
+        self.draw(it.0);
+        it
     }
 
     /// A window of this size at `at`. In a layout with tiles it floats.
@@ -39,6 +68,13 @@ impl Desk {
         self.draw(slot);
         self.state().space.map_element(window.clone(), at, false);
         (slot, window)
+    }
+
+    fn grab(&mut self, grab: impl PointerGrab<WorkspaceCore> + 'static) {
+        let pointer = self.state().seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.set_grab(self.state(), grab, serial, Focus::Clear);
+        assert!(pointer.is_grabbed());
     }
 
     /// Where it is, and its size once the app has drawn what it was last asked for.
@@ -138,6 +174,65 @@ fn a_large_hidden_window_stays_on_its_workspace() {
     });
 }
 
+/// A resize or a tile in the hand goes by places from before the change, so it ends. A
+/// window that is being moved stays at the pointer.
+#[test]
+fn the_change_ends_what_goes_by_the_old_places() {
+    let smaller = [("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))];
+    let held = |desk: &mut Desk| desk.state().seat.get_pointer().unwrap().is_grabbed();
+    // From its top left corner. Its next picture would put the window back there.
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (440, 250));
+    let start = desk.press((445.0, 255.0));
+    let serial = SERIAL_COUNTER.next_serial();
+    let state = desk.state();
+    assert!(state.start_window_resize(it.1.clone(), start, serial, (445.0, 255.0).into()));
+    desk.change(&smaller);
+    assert!(!held(&mut desk));
+    desk.draw(it.0);
+    assert_eq!(desk.rect(&it), rect(120, 50, 400, 300));
+
+    let tiles = |hold: fn(&mut Desk, &Window)| {
+        let mut desk = Desk::new("tiled");
+        let tiles = [desk.tile(), desk.tile()];
+        hold(&mut desk, &tiles[1].1);
+        desk.change(&smaller);
+        assert!(!held(&mut desk));
+        desk.point((500.0, 100.0));
+        desk.button(ButtonState::Released);
+        desk.pump();
+        tiles.each_ref().map(|w| desk.rect(w))
+    };
+    let there = tiles(|_, _| {});
+    assert_eq!(there[1].loc.x, 324);
+    assert_eq!(there, tiles(|desk, tile| desk.drag(tile, (200.0, 300.0))));
+    let gap = tiles(|desk, _| {
+        let start = desk.press((640.0, 400.0));
+        let (state, at) = (desk.state(), start.location);
+        let gap = state.with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, at)
+        });
+        let PointerAction::ResizeGutter { gutter } = gap else {
+            panic!("no gap there");
+        };
+        desk.grab(GutterResizeGrab::new(start, gutter, "DP-1".into(), at));
+    });
+    assert_eq!(there, gap);
+    let rio = tiles(|desk, _| {
+        let start = desk.press((640.0, 400.0));
+        desk.grab(RioGrab::new(start));
+    });
+    assert_eq!(there, rio);
+
+    let mut desk = Desk::new("floating");
+    let it = desk.float((400, 300), (440, 250));
+    desk.drag(&it.1, (500.0, 300.0));
+    desk.change(&smaller);
+    assert!(held(&mut desk));
+    desk.point((260.0, 160.0));
+    assert_eq!(desk.at(&it.1), Some((220, 120).into()));
+}
+
 /// Chill centres its windows again, for the sizes they are about to have and in the
 /// order they had.
 #[test]
@@ -150,7 +245,7 @@ fn chill_keeps_the_order_of_its_windows() {
         desk.draw(w.0);
     }
     assert_eq!(desk.rect(&large), rect(8, 8, 411, 251));
-    assert_eq!(desk.rect(&small), rect(116, 33, 300, 200));
+    assert_eq!(desk.rect(&small), rect(116, 34, 300, 200));
 }
 
 /// An app needs a moment for its new size. Until then the middle of its window can be
@@ -167,12 +262,16 @@ fn a_window_that_is_still_large_stays_on_its_screen() {
         assert!(side);
         desk.state().arrange_all();
         desk.pump();
-        desk.draw(windows[0].0);
-        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
-        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 3.0, (1280, 0))]);
-        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 3.0, (427, 0))]);
-        for _ in 0..2 {
-            desk.state().arrange_all();
+        for (slot, _) in &windows {
+            desk.draw(*slot);
+        }
+        for (one, two, next) in [(3.0, 1.0, 427), (1.0, 3.0, 1280), (3.0, 3.0, 427)] {
+            desk.change(&[("DP-1", one, (0, 0)), ("DP-2", two, (next, 0))]);
+            // This time only their places change.
+            desk.change(&[("DP-1", one, (100, 0)), ("DP-2", two, (next + 100, 0))]);
+            for _ in 0..2 {
+                desk.state().arrange_all();
+            }
         }
         desk.pump();
         for ((slot, window), on) in windows.iter().zip(["DP-2", "DP-1"]) {
@@ -327,6 +426,67 @@ fn an_unconfirmed_change_leaves_no_trace() {
     }
 }
 
+/// The arrangement nobody confirms has the first screen off or on. A monitor can wake up
+/// during the countdown, too. The windows end up on the screen they had, also the ones of
+/// a hidden workspace.
+#[test]
+fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
+    const FULL: (f64, (i32, i32)) = (1.0, (1280, 0));
+    const LARGE: (f64, (i32, i32)) = (1.5, (0, 0));
+    type Story = fn(&mut Desk, &Output);
+    let stories: [(&str, bool, Story); 4] = [
+        ("off", true, |desk, first| desk.apply(first, false, LARGE)),
+        ("off, then on", true, |desk, first| {
+            desk.apply(first, false, LARGE);
+            desk.apply(first, true, (1.5, (1280, 0)));
+        }),
+        ("on", false, |desk, first| {
+            desk.apply(first, true, (1.5, (1280, 0)))
+        }),
+        ("asleep, then awake", true, |desk, first| {
+            desk.state().unconfirmed = None;
+            desk.screen_goes("DP-1", Some("DP-2"));
+            desk.state().unconfirmed = Some(Default::default());
+            desk.apply(first, false, LARGE);
+        }),
+    ];
+    main_screen_only(|| {
+        for (story, on, trial) in stories {
+            for mode in ["floating", "mixed", "tiled"] {
+                let mut desk = Desk::new(mode);
+                let first = desk.state().space.outputs().next().unwrap().clone();
+                assert_eq!(first.name(), "DP-1");
+                let open = |desk: &mut Desk, size, at| match mode {
+                    "tiled" => desk.tile(),
+                    _ => desk.float(size, at),
+                };
+                let shown = open(&mut desk, (500, 400), (30, 350));
+                desk.state().activate_workspace(1);
+                let hidden = open(&mut desk, (400, 300), (700, 90));
+                let mut place = desk.at(&hidden.1).unwrap();
+                desk.state().activate_workspace(0);
+                if !on {
+                    desk.apply(&first, false, FULL);
+                    place.x += 1280;
+                }
+                let before = desk.rect(&shown);
+                desk.state().unconfirmed = Some(Default::default());
+                trial(&mut desk, &first);
+
+                desk.apply(&first, on, FULL);
+                desk.state().undo_unconfirmed();
+                desk.pump();
+                let what = format!("{story} {mode}");
+                assert_eq!(desk.rect(&shown), before, "{what}");
+                assert_eq!(desk.state().space.elements().count(), 1, "{what}");
+                desk.state().activate_workspace(1);
+                desk.pump();
+                assert_eq!(desk.at(&hidden.1), Some(place), "{what}");
+            }
+        }
+    });
+}
+
 /// The tile beside it closed during the countdown, so it has more room when it goes back.
 #[test]
 fn a_tile_goes_back_to_the_room_it_has_by_now() {
@@ -412,4 +572,34 @@ fn the_pointer_stays_at_its_spot_on_the_screen() {
     desk.point((1000.0, 300.0));
     desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
     assert_eq!(place(&mut desk), (1640.0, 300.0).into());
+    // A new screen has its place already, and the one that was there moves away.
+    desk.point((100.0, 200.0));
+    let (id, scale) = (("ACM", "New", "SERIAL"), Scale::Integer(1));
+    let size = (1280, 800);
+    plug(
+        desk.state(),
+        "DP-4",
+        id,
+        size,
+        Transform::Normal,
+        scale,
+        (0, 0),
+    );
+    desk.change(&[("DP-1", 1.0, (2560, 0))]);
+    assert_eq!(place(&mut desk), (2660.0, 200.0).into());
+}
+
+/// An app that is hidden can draw all the same.
+#[test]
+fn a_hidden_window_has_the_size_it_has_drawn() {
+    let mut desk = Desk::new("floating");
+    let hidden = desk.float((1200, 700), (40, 50));
+    let minimized = desk.float((1200, 700), (40, 50));
+    assert!(desk.state().minimize_window(&minimized.1));
+    desk.state().activate_workspace(1);
+    desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+    for (slot, window) in [&hidden, &minimized] {
+        desk.draw(*slot);
+        assert_eq!(window.geometry().size, (624, 384).into());
+    }
 }

@@ -3156,6 +3156,7 @@ fn rebuild_gpu(state: &mut WorkspaceCore, node: DrmNode) {
     }
     if replay.1 {
         realize_output_config(state);
+        state.undo_unconfirmed();
     }
     render_all(state);
 }
