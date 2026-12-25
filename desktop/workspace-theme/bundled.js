@@ -16,6 +16,7 @@ export const BUNDLED = {
     ],
     'themes/workspace.css': [
         '6a32bfcc9304b9ce33ddc81a98e025b7e89cff31410c56de7a4ece2ee7787503',
+        'e99f880127b37e755982681b6d411565b3f925f5297aec22ba6aefa28c11c4bc',
     ],
     'themes/garden.css': [
         'f5481331f5ef36309e6a6506ee0e8192aef075c70a8b55a26501975faf502b25',
