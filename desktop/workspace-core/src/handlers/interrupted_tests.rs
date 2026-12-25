@@ -320,7 +320,7 @@ impl Desk {
             &state.space,
             &state.workspaces,
             state.active_workspace,
-            &crate::screenreturn::output_identity(&gone),
+            &crate::screenreturn::output_identity(&gone, &state.displays),
             dead,
         );
         crate::udev::rehome_stranded(&mut state.space, dead, left);

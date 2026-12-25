@@ -868,6 +868,7 @@ fn device_added(
     // windows they had, as in `device_changed`.
     if state.return_away() {
         state.arrange_all();
+        state.refresh_windows_snapshot(); // each window names its screen
     }
     state.refresh_outputs_snapshot();
 
@@ -4254,6 +4255,9 @@ fn device_changed(state: &mut WorkspaceCore, device_id: u64) {
     state.arrange_all();
     keep_pointer_on_a_screen(state);
     state.refresh_outputs_snapshot();
+    if topology_changed {
+        state.refresh_windows_snapshot(); // each window names its screen
+    }
     state.queue_redraw();
 }
 
@@ -4632,6 +4636,7 @@ pub(crate) fn realize_output_config(state: &mut WorkspaceCore) {
     // A screen the user turned back on takes back its windows.
     state.return_away();
     state.arrange_all();
+    state.refresh_windows_snapshot(); // each window names its screen
     state.queue_redraw();
     // New scales must reach fractional-scale clients without a remap.
     state.update_preferred_scales();
@@ -4882,6 +4887,11 @@ fn reconcile_connectors_inner(
     // arrivals, and re-resolve the saved profiles when the SET changed (an
     // unchanged set — e.g. a pure mode-change event — must not clobber a
     // freshly bus-applied configuration).
+    let mirrors = state.displays.mirrors.clone();
+    // A monitor that comes in this same pass can take the place of one that goes.
+    let identity = |o: &Output| crate::screenreturn::output_identity(o, &state.displays);
+    let outputs = state.space.outputs();
+    let identities: HashMap<_, _> = outputs.map(|o| (o.name(), identity(o))).collect();
     let mut set_changed = false;
     for gone in backend.known_connectors.difference(&current_names) {
         state.displays.connected.remove(gone);
@@ -5005,7 +5015,7 @@ fn reconcile_connectors_inner(
             let is_mode_rebuild = stale_locations.contains_key(&surface.connector);
             // A mirror shows its source's picture at its source's position: its
             // windows ARE the source's, and they are not going anywhere.
-            let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
+            let is_mirror = mirrors.contains_key(&surface.output.name());
             // Rehome windows stranded on a DISCONNECTED output BEFORE unmapping:
             // unmap_output doesn't relocate elements, so a window wholly on the dead
             // monitor would sit outside every remaining output, inaccessible. (A
@@ -5025,12 +5035,13 @@ fn reconcile_connectors_inner(
                 );
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
                     // Remembered first, so they go back when this monitor returns.
+                    let name = surface.output.name();
                     crate::screenreturn::remember_away(
                         &mut state.away,
                         &state.space,
                         &state.workspaces,
                         state.active_workspace,
-                        &crate::screenreturn::output_identity(&surface.output),
+                        identities.get(&name).unwrap_or(&name),
                         dead_geo,
                     );
                     // Placed, not glided: a screen that flaps would send them across
@@ -5119,7 +5130,7 @@ fn reconcile_connectors_inner(
         .filter(|(conn, _)| {
             !stale_names
                 .get(*conn)
-                .is_some_and(|name| state.displays.mirrors.contains_key(name))
+                .is_some_and(|name| mirrors.contains_key(name))
         })
         .map(|(conn, geo)| (*geo, stale_names.get(conn) == Some(&state.main_screen)))
         .collect();
@@ -5236,7 +5247,7 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
                     &state.space,
                     &state.workspaces,
                     state.active_workspace,
-                    &crate::screenreturn::output_identity(&surface.output),
+                    &crate::screenreturn::output_identity(&surface.output, &state.displays),
                     dead_geo,
                 );
                 for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
@@ -5293,6 +5304,7 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
     state.refresh_outputs_snapshot();
     state.queue_redraw();
     if lost_screens {
+        state.refresh_windows_snapshot();
         state.start_hotplug_pulse();
     }
 }
