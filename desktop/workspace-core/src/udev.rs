@@ -4403,25 +4403,29 @@ pub(crate) fn shifted_into(
 /// itself going away and is not a mirror (a mirror draws its source's picture at
 /// its source's position; handing it windows would double them up on the source).
 ///
-/// `main`: the dying one is the main screen. With `layout.workspacesOnlyOnPrimary`
-/// its windows go to the next main screen, as `WorkspaceCore::layout_output` picks
-/// it. That is the only one with workspaces, so any other would show the windows of
-/// all of them at once and put them into one.
+/// `was_main`: the dying one was the main screen. With
+/// `layout.workspacesOnlyOnPrimary` its windows go to the next main screen, as
+/// `WorkspaceCore::layout_output` picks it from `displays`, which must know by now
+/// which monitors are left. That is the only one with workspaces, so any other would
+/// show the windows of all of them at once and put them into one.
 pub(crate) fn rehome_target(
     space: &smithay::desktop::Space<smithay::desktop::Window>,
-    mirrors: &std::collections::HashMap<String, String>,
+    displays: &crate::displays::DisplayState,
     dying: &HashSet<String>,
-    main: bool,
+    was_main: bool,
 ) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
-    let mut left = space
-        .outputs()
-        .filter(|o| !dying.contains(&o.name()))
-        .filter(|o| !mirrors.contains_key(&o.name()))
-        .filter_map(|o| space.output_geometry(o));
-    if main && crate::state::layout_config().workspaces_only_on_primary {
-        return left.next();
+    let left = || {
+        space
+            .outputs()
+            .filter(|o| !dying.contains(&o.name()))
+            .filter(|o| !displays.mirrors.contains_key(&o.name()))
+    };
+    if was_main && crate::state::layout_config().workspaces_only_on_primary {
+        let chosen = left().find(|o| displays.primary.as_ref() == Some(&o.name()));
+        let next = chosen.or_else(|| left().next())?;
+        return space.output_geometry(next);
     }
-    largest_output_geometry(left)
+    largest_output_geometry(left().filter_map(|o| space.output_geometry(o)))
 }
 
 /// The same shift for windows that are NOT mapped right now: every inactive
@@ -4745,7 +4749,6 @@ fn reconcile_connectors_inner(
     node: DrmNode,
     lost_output: &mut bool,
 ) -> bool {
-    let main = state.layout_output_name();
     let Some(udev) = state.udev.as_mut() else {
         return false;
     };
@@ -5016,9 +5019,9 @@ fn reconcile_connectors_inner(
                 let dead_geo = state.space.output_geometry(&surface.output);
                 let target_geo = rehome_target(
                     &state.space,
-                    &state.displays.mirrors,
+                    &state.displays,
                     &dead_names,
-                    surface.output.name() == main,
+                    surface.output.name() == state.main_screen,
                 );
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
                     // Remembered first, so they go back when this monitor returns.
@@ -5118,15 +5121,15 @@ fn reconcile_connectors_inner(
                 .get(*conn)
                 .is_some_and(|name| state.displays.mirrors.contains_key(name))
         })
-        .map(|(conn, geo)| (*geo, stale_names.get(conn) == Some(&main)))
+        .map(|(conn, geo)| (*geo, stale_names.get(conn) == Some(&state.main_screen)))
         .collect();
     if !failed.is_empty() {
         // The screen is gone as surely as an unplugged one: no pointer grab or
         // touchpad swipe outlives it (see `reconcile_connectors`).
         *lost_output = true;
         for (dead_geo, was_main) in failed {
-            let mirrors = &state.displays.mirrors;
-            let target_geo = rehome_target(&state.space, mirrors, &HashSet::new(), was_main);
+            let target_geo =
+                rehome_target(&state.space, &state.displays, &HashSet::new(), was_main);
             if let Some(target_geo) = target_geo {
                 tracing::warn!(
                     ?dead_geo,
@@ -5162,7 +5165,6 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
     if had_outputs {
         end_grabs_of_lost_screen(state);
     }
-    let main = state.layout_output_name();
     let loop_handle = state.loop_handle.clone();
     let Some(udev) = state.udev.as_mut() else {
         return;
@@ -5199,6 +5201,16 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
         // target below is never one of them.
         let dying: HashSet<String> = backend.surfaces.values().map(|s| s.output.name()).collect();
         lost_screens = !dying.is_empty();
+        // Retire this GPU's connectors from the display-identity map (its
+        // monitors are gone with it) and re-resolve for whatever remains. Before
+        // the loop, which asks for the next main screen.
+        let mirrors = state.displays.mirrors.clone();
+        for name in &backend.known_connectors {
+            state.displays.connected.remove(name);
+            state.displays.offline.remove(name);
+        }
+        refresh_phantom_map(Some(&*udev), &mut state.displays);
+        state.displays.resolve_from_profiles();
         for (_, surface) in backend.surfaces {
             // Same as the hotplug path: don't leak the armed watchdog timer.
             if let Some(token) = surface.watchdog {
@@ -5213,11 +5225,11 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
             let dead_geo = state.space.output_geometry(&surface.output);
             let target_geo = rehome_target(
                 &state.space,
-                &state.displays.mirrors,
+                &state.displays,
                 &dying,
-                surface.output.name() == main,
+                surface.output.name() == state.main_screen,
             );
-            let is_mirror = state.displays.mirrors.contains_key(&surface.output.name());
+            let is_mirror = mirrors.contains_key(&surface.output.name());
             if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
                 crate::screenreturn::remember_away(
                     &mut state.away,
@@ -5238,14 +5250,6 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
             state.hidden_dashes.retain(|(o, _)| o != &surface.output);
             retire_output_global(&state.display_handle, &state.loop_handle, surface.global);
         }
-        // Retire this GPU's connectors from the display-identity map (its
-        // monitors are gone with it) and re-resolve for whatever remains.
-        for name in &backend.known_connectors {
-            state.displays.connected.remove(name);
-            state.displays.offline.remove(name);
-        }
-        refresh_phantom_map(Some(&*udev), &mut state.displays);
-        state.displays.resolve_from_profiles();
         if udev.primary_gpu == Some(node) {
             udev.primary_gpu = None;
             state.memory.primary(None, state.dbus_cmd_tx.as_ref());

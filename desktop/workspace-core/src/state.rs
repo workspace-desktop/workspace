@@ -471,6 +471,9 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
+    /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
+    /// goes, the displays config already names the next one.
+    pub main_screen: String,
     /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
@@ -1161,6 +1164,7 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
+            main_screen: String::new(),
             minimized: Vec::new(),
             pointers: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
@@ -2819,6 +2823,7 @@ impl WorkspaceCore {
         for window in self.space.elements() {
             crate::layout::set_covered(window, false);
         }
+        self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes(known_focus);
         self.leave_side_screen_homes();
         self.refresh_screen_kinds(in_callback);
@@ -3012,6 +3017,29 @@ impl WorkspaceCore {
         owner == output_name
     }
 
+    /// Whether `window` is on the main screen, so that it belongs to a workspace with
+    /// `layout.workspacesOnlyOnPrimary`. A window with a workspace of its own sits in
+    /// the corner of its screen, and one that waits for its own screen
+    /// (`crate::screenreturn`) was put inside this one. Their size can still be
+    /// another screen's, with the centre on the next one, so their corner counts too.
+    pub fn lives_on_main(&self, window: &Window) -> bool {
+        let loc = self.space.element_location(window).unwrap_or_default();
+        self.lives_on_main_at(window, loc)
+    }
+
+    /// [`Self::lives_on_main`] for a window that goes back to `loc`.
+    fn lives_on_main_at(&self, window: &Window, loc: Point<i32, Logical>) -> bool {
+        if self.stash_belongs_to(window, loc, &self.layout_output_name()) {
+            return true;
+        }
+        let corner = crate::layout::window_state(window).is_some_and(|s| {
+            self.fullscreen_origins.contains_key(&s.id) || self.away.contains_key(&s.id)
+        });
+        let main = self.layout_output();
+        let main = main.and_then(|o| self.space.output_geometry(&o));
+        corner && main.is_some_and(|m| m.contains(loc))
+    }
+
     /// Whether the screen `window` is on participates in workspace switching. With
     /// `layout.workspacesOnlyOnPrimary` only the primary does, so a maximise on a
     /// secondary screen must not conjure a workspace that screen never shows.
@@ -3134,10 +3162,6 @@ impl WorkspaceCore {
         if !layout_config().workspaces_only_on_primary {
             return;
         }
-        let primary = self.layout_output_name();
-        let main = self
-            .layout_output()
-            .and_then(|o| self.space.output_geometry(&o));
         let active = self.active_workspace;
         let mut back: Vec<(Window, Point<i32, Logical>)> = Vec::new();
         for i in 0..self.workspaces.len() {
@@ -3146,13 +3170,7 @@ impl WorkspaceCore {
             }
             let mut keep = Vec::new();
             for (w, loc) in std::mem::take(&mut self.workspaces[i].stashed) {
-                // One that waits here for its own screen (`crate::screenreturn`) keeps
-                // the size it had there. It can be so wide that only its corner is on
-                // this screen.
-                let waits = main.is_some_and(|m| m.contains(loc))
-                    && crate::layout::window_state(&w)
-                        .is_some_and(|s| self.away.contains_key(&s.id));
-                if w.alive() && !waits && !self.stash_belongs_to(&w, loc, &primary) {
+                if w.alive() && !self.lives_on_main_at(&w, loc) {
                     back.push((w, loc));
                 } else {
                     keep.push((w, loc));

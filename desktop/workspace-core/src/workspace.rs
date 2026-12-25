@@ -356,7 +356,7 @@ impl WorkspaceCore {
         let windows: Vec<Window> = self
             .space
             .elements()
-            .filter(|w| !only_primary || self.output_name_for_window(w) == primary)
+            .filter(|w| !only_primary || self.lives_on_main(w))
             .cloned()
             .collect();
         let current: Vec<(Window, Point<i32, Logical>)> = windows
@@ -2147,16 +2147,15 @@ impl WorkspaceCore {
             return self.workspaces[idx].stashed.iter().any(|(w, _)| w.alive());
         }
         self.space.elements().any(|w| {
-            if !only_primary || self.output_name_for_window(w) == primary {
+            if !only_primary || self.lives_on_main(w) {
                 return true;
             }
             // Until its client draws the new size, a window can have its centre on
-            // the next screen. Its home or its tile says it lives here.
+            // the next screen. Its tile says it lives here.
             layout::window_state(w).is_some_and(|st| {
-                self.workspaces[idx].fullscreen_home && self.fullscreen_origins.contains_key(&st.id)
-                    || self.workspaces[idx]
-                        .layout(&primary)
-                        .is_some_and(|l| l.tracks(st.id))
+                self.workspaces[idx]
+                    .layout(&primary)
+                    .is_some_and(|l| l.tracks(st.id))
             })
         })
     }
@@ -2463,16 +2462,14 @@ impl WorkspaceCore {
     }
 
     /// [`Self::leave_home`] for every window that reached a screen without
-    /// workspaces another way: the user chose another main screen. A window whose
-    /// client has not drawn its new size yet can have its centre on the wrong
-    /// screen, and one whose own screen is gone for now goes back to it.
+    /// workspaces another way: the user chose another main screen. One whose own
+    /// screen is gone for now goes back to it, so it keeps its home.
     pub(crate) fn leave_side_screen_homes(&mut self) {
         if self.fullscreen_origins.is_empty()
             || !crate::state::layout_config().workspaces_only_on_primary
         {
             return;
         }
-        let primary = self.layout_output_name();
         let moved: Vec<Window> = self
             .space
             .elements()
@@ -2481,7 +2478,7 @@ impl WorkspaceCore {
                     self.fullscreen_origins.contains_key(&s.id)
                         && !self.reconcile_exempt.contains_key(&s.id)
                         && !self.away.contains_key(&s.id)
-                }) && self.output_under_window(w).is_some_and(|o| o != primary)
+                }) && !self.lives_on_main(w)
             })
             .cloned()
             .collect();

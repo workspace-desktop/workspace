@@ -299,17 +299,18 @@ impl Desk {
         self.pump();
     }
 
-    /// What the hotplug code does with the windows of a screen that goes.
-    fn screen_goes(&mut self, name: &str) -> Output {
+    /// What the hotplug code does with the windows of a screen that goes. `next`: the
+    /// main screen in the arrangement the user saved for the monitors left.
+    fn screen_goes(&mut self, name: &str, next: Option<&str>) -> Output {
         let state = self.state();
         let all = crate::udev::screens(&state.space);
         let gone = state.space.outputs().find(|o| o.name() == name).cloned();
         let gone = gone.unwrap();
         let dead = state.space.output_geometry(&gone).unwrap();
-        let main = state.layout_output_name();
+        state.displays.primary = next.map(str::to_string);
         let dying = std::collections::HashSet::from([name.to_string()]);
-        let mirrors = &state.displays.mirrors;
-        let left = crate::udev::rehome_target(&state.space, mirrors, &dying, name == main);
+        let was_main = name == state.main_screen;
+        let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
         let left = left.unwrap();
         crate::screenreturn::remember_away(
             &mut state.away,
@@ -329,6 +330,7 @@ impl Desk {
 
     fn screen_returns(&mut self, output: &Output) {
         let state = self.state();
+        state.displays.primary = Some(output.name());
         state.space.map_output(output, output.current_location());
         state.return_away();
         state.arrange_all();
@@ -1129,6 +1131,18 @@ fn a_maximised_window_on_a_side_screen_leaves_no_workspace_behind() {
         assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
         the_row_ends(&mut desk);
 
+        // A window with its own workspace that draws itself far wider than its screen
+        // keeps it.
+        let mut desk = Desk::new("chill");
+        desk.open();
+        let (slot, w) = desk.open();
+        maximise(&mut desk);
+        desk.app.sizes.insert(slot, (3000, 300));
+        desk.draw(slot);
+        assert_ne!(desk.screen(&w).as_deref(), Some("DP-1"));
+        desk.state().arrange_all();
+        assert_eq!(desk.state().fullscreen_origins.len(), 1);
+
         // The screen it has its own workspace on is no longer the main one.
         let mut desk = Desk::new("chill");
         for _ in 0..2 {
@@ -1190,19 +1204,40 @@ fn the_main_screen_can_go_and_come_back() {
         assert_eq!(before.0.len(), 5);
         assert_eq!(desk.state().fullscreen_origins.len(), 2);
 
-        let main = desk.screen_goes("DP-1");
-        assert_eq!(desk.state().layout_output_name(), "DP-2");
-        assert_eq!(
-            (row(&desk), homes(&desk)),
-            (before.0.clone(), before.1.clone())
-        );
-        desk.screen_returns(&main);
-        let state = desk.state();
-        assert_eq!(state.layout_output_name(), "DP-1");
-        assert_eq!(state.fullscreen_origins.len(), 2);
-        let after = state.active_workspace;
-        assert_eq!((row(&desk), homes(&desk), after), before);
-        assert_eq!(desk.screen(&windows[1]).as_deref(), Some("DP-1"));
+        // DP-2 is the first one left and DP-4 the biggest.
+        for (next, there) in [
+            (None, "DP-2"),
+            (Some("DP-4"), "DP-4"),
+            (Some("DP-2"), "DP-2"),
+        ] {
+            let main = desk.screen_goes("DP-1", next);
+            assert_eq!(desk.state().layout_output_name(), there);
+            assert_eq!(
+                (row(&desk), homes(&desk)),
+                (before.0.clone(), before.1.clone()),
+                "{there}"
+            );
+            // Nobody has drawn the new size yet, so on DP-2 only the corner of a
+            // window is on the screen. It still leaves with its workspace.
+            for idx in [1, 0, before.2 as u32] {
+                desk.state().activate_workspace(idx);
+                assert_eq!(
+                    (row(&desk), homes(&desk)),
+                    (before.0.clone(), before.1.clone())
+                );
+            }
+            desk.screen_returns(&main);
+            let state = desk.state();
+            assert_eq!(state.layout_output_name(), "DP-1");
+            assert_eq!(state.fullscreen_origins.len(), 2);
+            let after = state.active_workspace;
+            assert_eq!(
+                (row(&desk), homes(&desk), after),
+                before,
+                "back from {there}"
+            );
+            assert_eq!(desk.screen(&windows[1]).as_deref(), Some("DP-1"));
+        }
         the_row_ends(&mut desk);
     });
 }

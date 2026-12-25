@@ -2,7 +2,7 @@
 //!
 //! When a screen goes away (unplugged, switched off, or a dock that keeps the
 //! link up and loses the EDID, see `udev::phantom_reason`), `udev` moves its
-//! windows to the biggest screen left. Before that, [`remember_away`] notes for
+//! windows to another one (`udev::rehome_target`). Before that, [`remember_away`] notes for
 //! each of them which monitor it was on (the EDID identity, not the connector,
 //! which can change), its workspace, its place relative to that monitor's corner,
 //! and whether it was fullscreen, maximised or snapped. When a monitor with that
