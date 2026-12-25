@@ -28,9 +28,10 @@ for (const name of ['Alpha', 'Beta', 'Gamma']) {
     GLib.file_set_contents(GLib.build_filenamev([appsDir, `${name.toLowerCase()}.desktop`]),
         `[Desktop Entry]\nType=Application\nName=${name}\nExec=true\n`);
 }
+const facePath = GLib.build_filenamev([GLib.get_home_dir(), '.face']);
 const clear = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, 64, 64);
 clear.fill(0);
-clear.savev(GLib.build_filenamev([GLib.get_home_dir(), '.face']), 'png', [], []);
+clear.savev(facePath, 'png', [], []);
 
 Gtk.init();
 const launched = [];
@@ -47,6 +48,7 @@ const ctx = {
     logError: (e, message) => { throw new Error(`${message}: ${e}`); },
 };
 const { enable } = await import('../extensions/app-menu@workspace/extension.js');
+const { POPOVER_CLASSES } = await import('../../workspace-theme/contract.js');
 const { widget: button } = enable(ctx);
 const window = new Gtk.Window({ child: button, default_width: 800, default_height: 40 });
 window.present();
@@ -69,9 +71,21 @@ await until('the menu opens with the pinned apps in their order', () => pinned()
 check('it sits on the bar', menu.has_css_class('start-on-bottom') && menu.halign === Gtk.Align.START);
 const face = one((w) => w.has_css_class('start-face'));
 await until('the user picture shows', () => face.get_paintable() instanceof Gdk.MemoryTexture);
-const drawn = GdkPixbuf.Pixbuf.new_from_stream(
+const drawn = () => GdkPixbuf.Pixbuf.new_from_stream(
     Gio.MemoryInputStream.new_from_bytes(face.get_paintable().save_to_png_bytes()), null);
-check('and the menu shows through its clear parts', drawn.has_alpha && drawn.get_pixels()[3] === 0);
+// The computer's own picture of this user comes first. Then these two are not on show.
+const ownFace = !GLib.file_test(`/var/lib/AccountsService/icons/${GLib.get_user_name()}`, GLib.FileTest.EXISTS);
+if (ownFace) {
+    check('and the menu shows through its clear parts', drawn().has_alpha && drawn().get_pixels()[3] === 0);
+    // Red over blue, stored lying down like a phone does, with a note to turn it.
+    const lying = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, 128, 64);
+    lying.fill(0xff0000ff);
+    lying.new_subpixbuf(64, 0, 64, 64).fill(0x0000ffff);
+    lying.savev(facePath, 'jpeg', [], []);
+    const data = GLib.file_get_contents(facePath)[1];
+    const note = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+    GLib.file_set_contents(facePath, new Uint8Array([...data.subarray(0, 2), ...note, ...data.subarray(2)]));
+}
 
 row('All apps').emit('clicked');
 await until('all apps come with their letters',
@@ -90,7 +104,22 @@ await wait(100);
 check('a closed menu holds no apps', all(menu, (w) => w.has_css_class('start-app')).every((w) => !['Gamma', 'Alpha'].includes(
     all(w, (l) => l instanceof Gtk.Label)[0].get_label())));
 
+// A theme that styles the menu by one of its classes means the menu, not the square around it.
+const themed = () => menu.get_css_classes().filter((c) => c.startsWith('start-'));
+const inContract = () => themed().every((c) => POPOVER_CLASSES.includes(c));
+check('its classes are in the theme contract', themed().length === 2 && inContract());
+ctx.barEdge = 'top';
+button.emit('clicked');
+check('also on a bar at the top', menu.has_css_class('start-on-top') && themed().length === 2 && inContract());
+if (ownFace) {
+    const at = (y) => drawn().get_pixels().subarray(y * drawn().rowstride + 4 * (drawn().width >> 1)).subarray(0, 3).join();
+    await until('a new picture shows', () => at(4) !== '0,0,0');
+    check(`and stands upright: ${at(4)} over ${at(drawn().height - 5)}`, /^2\d\d,\d+,\d+$/.test(at(4)) && /,2\d\d$/.test(at(drawn().height - 5)));
+}
+menu.popdown();
+
 // The same button on a bar that does not reach the corners, and on a side bar.
+ctx.barEdge = 'bottom';
 ctx.barFill = false;
 button.emit('clicked');
 await until('it opens again', () => pinned() === 'Gamma,Alpha');

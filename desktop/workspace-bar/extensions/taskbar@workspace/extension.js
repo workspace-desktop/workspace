@@ -69,13 +69,17 @@ const MIN_NAMED = 72;
 // would keep it alive after its window closed, see onMagnifyEnter in magnify.js.
 const rememberFocus = (press) => {
     const rec = press.get_widget()?._rec;
-    if (rec) rec.pressed = focusedIn(rec.entry);
+    if (rec) rec.pressed = { focused: focusedIn(rec.entry) };
 };
-// A press that ends beside the button is no click. Without this the next click without a
-// pointer would go by the focus from back then.
-const forgetFocus = (motion) => {
-    const rec = motion.get_widget()?._rec;
-    if (rec) rec.pressed = null;
+// After the click of this press, if there is one. A press that ends beside the button is no
+// click, and the next click without a pointer must not go by the focus from back then.
+const forgetFocus = (ctx) => (press) => {
+    const rec = press.get_widget()?._rec;
+    const pressed = rec?.pressed;
+    if (pressed) ctx.timeoutAdd(0, () => {
+        if (rec.pressed === pressed) rec.pressed = null;
+        return ctx.GLib.SOURCE_REMOVE;
+    });
 };
 const showName = (ctx) => (room, width) => {
     const row = room.get_prev_sibling();
@@ -290,13 +294,10 @@ export function enable(ctx) {
         // The press can take the focus from the window before the click arrives.
         const press = new Gtk.GestureClick({ propagation_phase: Gtk.PropagationPhase.CAPTURE });
         press.connect('pressed', rememberFocus);
+        press.connect('end', forgetFocus(ctx));
         btn.add_controller(press);
-        const motion = new Gtk.EventControllerMotion();
-        motion.connect('leave', forgetFocus);
-        btn.add_controller(motion);
         btn.connect('clicked', () => {
-            const { id, minimize } = taskbarClick(rec.entry, { focused: rec.pressed ?? undefined, minimize: true });
-            rec.pressed = null;
+            const { id, minimize } = taskbarClick(rec.entry, { focused: rec.pressed?.focused, minimize: true });
             if (!minimize) activate(id);
             else proxy.SetStateRemote(id, 'minimized', true, (_r, err) => {
                 if (err) ctx.logError(err, 'taskbar: SetState failed');

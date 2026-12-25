@@ -5,7 +5,8 @@ import Gio from 'gi://Gio';
 import System from 'system';
 
 const [path, ...args] = ARGV;
-const [width, height, maxDecode, under] = args.map(Number);
+// A program that started before an update passes only the first three.
+const [width, height, maxDecode, under = 0x1e1e22ff, turn = 0] = args.map(Number);
 if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)
     || !Number.isInteger(maxDecode) || maxDecode < 0 || maxDecode > 4096
     || !Number.isInteger(under) || under < 0 || under > 0xffffffff) System.exit(1);
@@ -19,9 +20,9 @@ let pixels, turned = false;
 if (maxDecode) {
     // Scale straight into the crop. A very wide panorama must never need
     // an intermediate image as wide as the panorama at the target height.
-    // A camera can store its picture lying down.
-    const src = Pixbuf.new_from_file_at_scale(path,
-        Math.min(maxDecode, width * 2), Math.min(maxDecode, height * 2), true).apply_embedded_orientation();
+    const stored = Pixbuf.new_from_file_at_scale(path,
+        Math.min(maxDecode, width * 2), Math.min(maxDecode, height * 2), true);
+    const src = turn ? stored.apply_embedded_orientation() : stored;
     const scale = Math.max(width / src.width, height / src.height);
     pixels = Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, width, height);
     pixels.fill(under);
