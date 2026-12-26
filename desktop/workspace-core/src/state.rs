@@ -474,6 +474,9 @@ pub struct WorkspaceCore {
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
+    /// The mode of the ordinary workspace that was open last. The side screens run it
+    /// while a fullscreen or maximise home is open ([`WorkspaceCore::kind_for_output`]).
+    pub side_kind: crate::layout::LayoutKind,
     /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
@@ -1165,6 +1168,7 @@ impl WorkspaceCore {
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
             main_screen: String::new(),
+            side_kind: layout_config().new_workspaces,
             minimized: Vec::new(),
             pointers: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
@@ -3530,9 +3534,13 @@ impl WorkspaceCore {
     /// Inside a callback of Smithay that cannot be done, so it happens right after.
     fn refresh_screen_kinds(&mut self, in_callback: bool) {
         let idx = self.active_workspace;
-        let Some(ws_kind) = self.workspaces.get(idx).map(|w| w.kind) else {
+        let Some(ws) = self.workspaces.get(idx) else {
             return;
         };
+        let ws_kind = ws.kind;
+        if !ws.opened_as_home {
+            self.side_kind = ws_kind;
+        }
         // Only screens that run a layout of their own: a mirror shows its source's
         // pixels and must not be rebuilt around the source's windows.
         let laid_out: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
@@ -3681,7 +3689,9 @@ impl WorkspaceCore {
     /// `layout.outputs`. While `idx` was opened as a fullscreen or maximise home (also
     /// after a drag turned it into an ordinary workspace) and
     /// `layout.workspacesOnlyOnPrimary` is on, a side screen with no `layout.outputs`
-    /// entry keeps the kind its layout already has (see [`crate::layout::screen_kind`]).
+    /// entry keeps the kind of the last ordinary workspace (see
+    /// [`crate::layout::screen_kind`]). The kind its layout has does not tell: the screen
+    /// can have been the home's main one while the main monitor was off.
     pub fn kind_for_output(
         &self,
         idx: usize,
@@ -3698,45 +3708,8 @@ impl WorkspaceCore {
             output,
             &cfg.output_modes,
             in_home,
-            || {
-                self.workspaces[idx]
-                    .kinds
-                    .get(output)
-                    .copied()
-                    .unwrap_or_else(|| self.home_side_kind(idx))
-            },
+            self.side_kind,
         )
-    }
-
-    /// The kind a side screen's layout takes when it has to be created while home
-    /// `idx` is active: the kind of the workspace the home's window came from, which is
-    /// what the side screens were running before the home opened. A home whose origin
-    /// is unknown or gone (or is another home) falls back to `layout.newWorkspaces`.
-    /// Only runs when a side layout is missing, so the walk over the home's few
-    /// windows is rare.
-    fn home_side_kind(&self, idx: usize) -> crate::layout::LayoutKind {
-        let ids: Vec<crate::layout::WinId> = if idx == self.active_workspace {
-            self.space
-                .elements()
-                .filter_map(|w| crate::layout::window_state(w).map(|s| s.id))
-                .collect()
-        } else {
-            self.workspaces[idx]
-                .stashed
-                .iter()
-                .filter_map(|(w, _)| crate::layout::window_state(w).map(|s| s.id))
-                .collect()
-        };
-        ids.iter()
-            .find_map(|id| self.fullscreen_origins.get(id))
-            .and_then(|origin| {
-                self.workspaces
-                    .iter()
-                    .chain(&self.parked_origins)
-                    .find(|w| w.stable_id == *origin && !w.fullscreen_home)
-            })
-            .map(|w| w.kind)
-            .unwrap_or_else(|| layout_config().new_workspaces)
     }
 
     /// The mapped windows of the active workspace by stable id, for re-deciding a

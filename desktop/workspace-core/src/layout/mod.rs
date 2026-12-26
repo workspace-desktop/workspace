@@ -1348,19 +1348,19 @@ pub fn mode_for_output(
 /// as Floating each time a home opened and back when it closed, with every window
 /// floating (report). `in_home` is true while the workspace was opened as such a
 /// home (also after a drag made it an ordinary workspace) and that setting is on: a
-/// side screen then keeps `held()`, the kind its layout already has, unless
-/// `layout.outputs` names a kind for it. Pure.
+/// side screen then keeps `held`, the kind it had before, unless `layout.outputs`
+/// names a kind for it. Pure.
 pub fn screen_kind(
     ws_kind: LayoutKind,
     is_primary: bool,
     output: &str,
     modes: &[(String, LayoutKind)],
     in_home: bool,
-    held: impl FnOnce() -> LayoutKind,
+    held: LayoutKind,
 ) -> LayoutKind {
     let named = modes.iter().any(|(n, _)| n == output || n == "secondary");
     if in_home && !is_primary && !named {
-        return held();
+        return held;
     }
     mode_for_output(ws_kind, is_primary, output, modes)
 }
@@ -2237,7 +2237,7 @@ mod home_kind_tests {
     fn a_home_keeps_the_side_screens_kind() {
         let mixed = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
         let home = LayoutKind::Floating;
-        let held = || mixed;
+        let held = mixed;
         assert_eq!(
             screen_kind(home, false, "DP-1", &[], true, held),
             mixed,
@@ -2267,9 +2267,6 @@ mod home_kind_tests {
         // Not a home, or workspacesOnlyOnPrimary off (the caller passes false): the
         // workspace's kind, as before.
         assert_eq!(screen_kind(home, false, "DP-1", &[], false, held), home);
-        assert_eq!(
-            screen_kind(mixed, false, "DP-1", &[], false, || home),
-            mixed
-        );
+        assert_eq!(screen_kind(mixed, false, "DP-1", &[], false, home), mixed);
     }
 }
