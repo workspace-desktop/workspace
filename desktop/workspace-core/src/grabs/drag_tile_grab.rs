@@ -218,6 +218,7 @@ impl PointerGrab<WorkspaceCore> for DragTileGrab {
             return;
         }
         self.applied = true;
+        data.tile_in_hand = None;
 
         // The window died mid-drag: skip the snap-back re-map and the layout drop —
         // both would act on (and re-insert into the Space) a dead window. Just tear
@@ -242,8 +243,12 @@ impl PointerGrab<WorkspaceCore> for DragTileGrab {
         // A screen that is gone has no tile to go back to. The window stays where the
         // unplug put it, and the arrange that follows gives it a tile there.
         if data.space.outputs().any(|o| o.name() == self.output) {
-            data.space
-                .map_element(self.window.clone(), self.initial_window_location, false);
+            // A strip can have scrolled since.
+            let id = crate::layout::window_state(&self.window).map(|s| s.id);
+            let layout = data.workspaces[data.active_workspace].layout(&self.output);
+            let lane = id.zip(layout).and_then(|(id, l)| l.lane_place(id));
+            let at = lane.unwrap_or(self.initial_window_location);
+            data.space.map_element(self.window.clone(), at, false);
         }
         if self.released {
             // Intentional drop: apply the drop zone / re-tile (moves it again if the

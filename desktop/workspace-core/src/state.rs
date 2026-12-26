@@ -158,6 +158,9 @@ pub struct WorkspaceCore {
     /// `start_time`-relative instant the current preview ZONE appeared, for the
     /// pill's fade/scale-in animation. Reset when the drop zone changes.
     pub drag_preview_since: Option<std::time::Duration>,
+    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries. Until the drop it
+    /// stays with the layout it was taken from, whatever screen it is over.
+    pub tile_in_hand: Option<crate::layout::WinId>,
     /// Persistent solid-color buffer backing the drop pill — reused across frames so
     /// its render-element id is stable for damage tracking.
     pub drop_pill: SolidColorBuffer,
@@ -1076,6 +1079,7 @@ impl WorkspaceCore {
             winit_capture_dmabuf: None,
             drag_preview: None,
             drag_preview_since: None,
+            tile_in_hand: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
             constraint_buffers: std::collections::HashMap::new(),
@@ -2665,11 +2669,11 @@ impl WorkspaceCore {
     }
 
     /// The live screen whose strip has `window` in a lane at `loc`
-    /// ([`Layout::has_lane_at`]), on any workspace.
-    fn strip_screen(&self, window: &Window, loc: Point<i32, Logical>) -> Option<&str> {
+    /// ([`Layout::lane_place`]), on any workspace.
+    pub(crate) fn strip_screen(&self, window: &Window, loc: Point<i32, Logical>) -> Option<&str> {
         let id = crate::layout::window_state(window)?.id;
         let mut layouts = self.workspaces.iter().flat_map(|ws| &ws.layouts);
-        let (name, _) = layouts.find(|(_, layout)| layout.has_lane_at(id, loc))?;
+        let (name, _) = layouts.find(|(_, layout)| layout.lane_place(id) == Some(loc))?;
         let live = self.space.outputs().any(|o| o.name() == *name);
         (live && !self.displays.mirrors.contains_key(name)).then_some(name)
     }
@@ -3354,6 +3358,9 @@ impl WorkspaceCore {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
                 if self.reconcile_exempt.contains_key(&id) {
                     return None; // the drop decided; its committed size is not yet the truth
+                }
+                if self.tile_in_hand == Some(id) {
+                    return None; // the drop decides
                 }
                 // A snap whose screen moved (outputs rearranged, the window did
                 // not) belongs to the screen it was snapped on: the refit right

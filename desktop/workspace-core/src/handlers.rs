@@ -1787,10 +1787,13 @@ impl WorkspaceCore {
             // Mirrors are excluded from the ranking: a mirror maps at its
             // source's location (possibly larger) and can beat the real output,
             // constraining the popup against the wrong display (bot review).
+            // A window that a strip has scrolled over the edge shows on its own screen only.
+            let strip = self.strip_screen(window, g.loc);
             let Some(output) = self
                 .space
                 .outputs()
                 .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+                .filter(|o| strip.is_none_or(|name| name == o.name()))
                 .filter_map(|o| {
                     let og = self.space.output_geometry(o)?;
                     let ov = og.intersection(g)?;
@@ -2405,6 +2408,8 @@ impl WorkspaceCore {
                 applied: false,
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
+            // After set_grab, whose teardown of another drag clears this.
+            self.tile_in_hand = crate::layout::window_state(&moved).map(|s| s.id);
         }
         // The user moves it now: a late commit of an earlier resize must not pull
         // it back. After set_grab, whose teardown of a live resize starts a wait.

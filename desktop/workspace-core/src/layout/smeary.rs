@@ -236,7 +236,8 @@ pub struct Smeary {
     needs_recenter: HashSet<WinId>,
     /// Geometry each tile was last configured to, for the configure diff.
     configured: HashMap<WinId, Rectangle<i32, Logical>>,
-    /// Where each tile's window was put, for [`Layout::has_lane_at`].
+    /// Where each tile's window was put, for [`Layout::lane_place`]. One that has left its
+    /// lane goes with the next arrange.
     placed: HashMap<WinId, Point<i32, Logical>>,
     gutters: Vec<Gutter>,
     tiles: Vec<(WinId, Rectangle<i32, Logical>)>,
@@ -324,7 +325,6 @@ impl Smeary {
         }
         self.fixed_cross.remove(&win);
         self.configured.remove(&win);
-        self.placed.remove(&win);
     }
 
     /// `rect` moved the shortest way to lie inside `area` (aligned to the area's
@@ -922,7 +922,6 @@ impl Layout for Smeary {
         }
         self.configured.remove(&o);
         self.configured.remove(&n);
-        self.placed.remove(&o);
         self.auto_handled.remove(&o);
         self.needs_recenter.remove(&o);
         self.auto_handled.insert(n);
@@ -947,6 +946,8 @@ impl Layout for Smeary {
             self.remove_tile(w);
         }
         self.floating.retain(|w| live.contains(w));
+        self.placed
+            .retain(|w, _| self.lanes.iter().any(|l| l.wins.contains(w)));
 
         let working = Self::working(area);
         self.working = working;
@@ -1199,8 +1200,8 @@ impl Layout for Smeary {
         self.floating.contains(&win) || self.lane_of(win).is_some()
     }
 
-    fn has_lane_at(&self, win: WinId, at: Point<i32, Logical>) -> bool {
-        self.placed.get(&win) == Some(&at)
+    fn lane_place(&self, win: WinId) -> Option<Point<i32, Logical>> {
+        self.lane_of(win).and(self.placed.get(&win).copied())
     }
 
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
@@ -1213,11 +1214,19 @@ impl Layout for Smeary {
             let view_len = self.axis.main_len(Self::working(area).size);
             self.insert_new_lane(id, view_len);
         } else {
+            let lane = self.lane_place(id);
             self.remove_tile(id);
             self.floating.insert(id);
             set_placement(window, Placement::Floating);
             super::shed_tiled_states(window);
-            let _ = space;
+            // The strip can have scrolled it past the edge of the screen, or out of view.
+            if let Some(at) = lane {
+                let rect = Rectangle::new(at, super::planned_size(window));
+                let inside = Self::inside(rect, Self::working(area)).loc;
+                if inside != at {
+                    space.map_element(window.clone(), inside, false);
+                }
+            }
         }
     }
 
@@ -1447,6 +1456,16 @@ mod tests {
             assert!(!t.focus(1));
             assert!(!t.anim_active());
         }
+    }
+
+    #[test]
+    fn a_window_has_its_place_in_the_strip_until_it_leaves_the_lanes() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2]]);
+        s.placed.insert(1, (8, 8).into());
+        s.apply_drop(1, DropZone::NewLane { index: 2 });
+        assert_eq!(s.lane_place(1), Some((8, 8).into()));
+        s.remove_tile(1);
+        assert_eq!(s.lane_place(1), None);
     }
 
     #[test]

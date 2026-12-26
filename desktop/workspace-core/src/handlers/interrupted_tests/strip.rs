@@ -100,11 +100,39 @@ impl Strip {
         assert_eq!(shown, [false, true], "{case}");
     }
 
+    /// The place of the strip's screen, and of the other one.
+    fn areas(&self) -> [Rectangle<i32, Logical>; 2] {
+        let space = &self.desk.data.state.space;
+        self.screens.map(|name| {
+            let screen = space.outputs().find(|o| o.name() == name).unwrap();
+            space.output_geometry(screen).unwrap()
+        })
+    }
+
+    /// The window of the strip that lies with its middle over the other screen, and the
+    /// middle of the part its own screen shows.
+    fn hanging(&self) -> (usize, Point<i32, Logical>) {
+        let [on, other] = self.areas();
+        let place = |w: &Window| self.desk.data.state.space.element_geometry(w).unwrap();
+        let hangs = |w: &Window| other.contains(middle(place(w)));
+        let i = self.lanes.iter().position(hangs).unwrap();
+        let seen = place(&self.lanes[i]).intersection(on).unwrap();
+        (i, middle(seen))
+    }
+
+    /// Waits until the strip has stopped, and draws every window.
+    fn settle(&mut self) {
+        self.desk.glide();
+        for slot in 0..self.desk.windows.len() {
+            self.desk.draw(slot);
+        }
+        self.desk.state().arrange_all();
+    }
+
     /// Every window of the strip, which another layout has now, lies inside its screen.
     fn check_inside(&self, case: &str) {
         let space = &self.desk.data.state.space;
-        let screen = space.outputs().find(|o| o.name() == self.screens[0]);
-        let screen = space.output_geometry(screen.unwrap()).unwrap();
+        let [screen, _] = self.areas();
         for (i, w) in self.lanes.iter().enumerate() {
             let on = self.desk.data.state.output_under_window(w);
             let at = space.element_geometry(w);
@@ -138,6 +166,10 @@ impl Strip {
         }
         panic!("the strip never reached the other screen");
     }
+}
+
+fn middle(rect: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+    rect.loc + rect.size.downscale(2).to_point()
 }
 
 /// The other screen to the right, to the left, below and above.
@@ -203,6 +235,106 @@ fn a_strip_ends_at_the_edge_of_its_screen() {
         let found = state.window_under((screen.loc + Point::from((50, 50))).to_f64());
         assert_eq!(found.map(|(w, _)| w), Some(&window), "{case}");
     });
+}
+
+/// A window that reaches over the other screen is dragged. Its strip keeps it until the
+/// drop, and only a drop on the other screen moves it there.
+#[test]
+fn a_dragged_window_stays_in_its_strip() {
+    // Where the drop is: nowhere for a click, and the last one ends without a drop.
+    for (way, glides) in ["click", "own screen", "other screen", "cancelled"]
+        .iter()
+        .flat_map(|way| [(way, false), (way, true)])
+    {
+        each(|mut strip, case| {
+            let case = format!("{way}, glides: {glides}, {case}");
+            strip.pan_over();
+            let (i, grip) = strip.hanging();
+            let window = strip.lanes[i].clone();
+            // A press on it gives it the keyboard, and the strip brings it into view.
+            if glides {
+                strip.desk.focus(&window);
+                assert!(strip.desk.state().layout_anim_active(), "{case}");
+            }
+            let start = strip.desk.press((grip.x.into(), grip.y.into()));
+            let serial = SERIAL_COUNTER.next_serial();
+            let state = strip.desk.state();
+            assert!(state.start_window_move(window.clone(), start, serial));
+            if glides {
+                std::thread::sleep(Duration::from_millis(60));
+                strip.desk.state().arrange_all();
+            }
+            let id = window_state(&window).unwrap().id;
+            let holds = |strip: &Strip| {
+                let layouts = &strip.desk.data.state.workspaces[0].layouts;
+                let holds = layouts.iter().filter(|(_, l)| l.tracks(id));
+                holds.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            };
+            let [on, other] = strip.areas().map(|area| middle(area).to_f64());
+            if *way != "click" {
+                strip.desk.point((other.x, other.y));
+                strip.desk.state().arrange_all();
+                assert_eq!(holds(&strip), [strip.screens[0]], "{case}: in the hand");
+            }
+            if *way == "own screen" {
+                strip.desk.point((on.x, on.y));
+            }
+            if *way == "cancelled" {
+                strip.desk.state().cancel_pointer_grab();
+            }
+            strip.desk.button(ButtonState::Released);
+            assert_eq!(strip.desk.state().tile_in_hand, None, "{case}");
+            strip.settle();
+            if *way == "other screen" {
+                assert_eq!(holds(&strip), [strip.screens[1]], "{case}");
+            } else {
+                strip.check(&case);
+            }
+        });
+    }
+}
+
+/// The menu of a window that reaches over the other screen opens where the window is seen.
+#[test]
+fn a_menu_opens_on_the_screen_of_the_strip() {
+    each(|mut strip, case| {
+        strip.pan_over();
+        let (i, seen) = strip.hanging();
+        let at = strip.desk.at(&strip.lanes[i]).unwrap();
+        // Slot 0 is the window on the other screen.
+        let mut menu = strip.desk.menu(i + 1, seen - at);
+        menu.loc += at;
+        assert!(strip.areas()[0].contains_rect(menu), "{case}: {menu:?}");
+    });
+}
+
+/// A window that reaches over the other screen, or is out of view, floats: it comes into
+/// view. One by one with Super+F, and all windows of the app at once with Super+Shift+F.
+#[test]
+fn a_window_that_leaves_the_strip_comes_into_view() {
+    for picked in 0..5 {
+        each(|mut strip, case| {
+            strip.pan_over();
+            for (_, _, top) in &strip.desk.windows {
+                top.set_app_id("app".into());
+            }
+            strip.desk.pump();
+            let window = strip.lanes[picked % 4].clone();
+            strip.desk.focus(&window);
+            if picked < 4 {
+                strip.desk.state().toggle_focused_window_float();
+                strip.lanes = vec![window];
+            } else {
+                strip.desk.state().toggle_focused_app_always_float();
+            }
+            for w in &strip.lanes {
+                assert!(strip.desk.data.state.window_floats(w), "{picked}, {case}");
+            }
+            strip.check_inside(&format!("{picked}, {case}"));
+            strip.settle();
+            strip.check_inside(&format!("{picked}, {case}, later"));
+        });
+    }
 }
 
 /// The other screen has another scale. A window that reaches over it keeps the one of its own.

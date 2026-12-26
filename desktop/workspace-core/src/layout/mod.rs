@@ -520,7 +520,7 @@ pub(crate) fn unscroll(
         };
         let inside = |window: &Window, loc, size| {
             let rect = Rectangle::new(loc, size);
-            let lane = strip.has_lane_at(window_state(window)?.id, loc)
+            let lane = strip.lane_place(window_state(window)?.id) == Some(loc)
                 && over.is_none_or(|over| over.overlaps(rect));
             lane.then(|| crate::screenfit::moved_inside(rect, geo).loc)
         };
@@ -880,12 +880,12 @@ pub trait Layout {
         false
     }
 
-    /// Whether `win` is in a lane of this layout's strip and `at` is the place the strip
-    /// gave it. A strip scrolls its lanes past the edge of its screen, over the next one or
-    /// out of view, so where such a window lies does not say whose it is. Defaults to
-    /// false: the other layouts keep their windows on their screen.
-    fn has_lane_at(&self, _win: WinId, _at: Point<i32, Logical>) -> bool {
-        false
+    /// Where this layout's strip has put `win`, if it is in a lane. A strip scrolls its
+    /// lanes past the edge of its screen, over the next one or out of view, so where such a
+    /// window lies does not say whose it is. Defaults to none: the other layouts keep their
+    /// windows on their screen.
+    fn lane_place(&self, _win: WinId) -> Option<Point<i32, Logical>> {
+        None
     }
 
     /// Whether `win` opened on this screen and waits for its first placement
