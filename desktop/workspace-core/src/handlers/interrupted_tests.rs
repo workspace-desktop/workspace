@@ -24,7 +24,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
-use crate::layout::{window_state, LayoutArea, LayoutKind};
+use crate::layout::{window_state, LayoutArea, LayoutKind, PointerAction};
 use crate::rio::{RioAction, RioPhase, SweepPurpose};
 use crate::screenfit::desk::{plug, DP1_ID, DP2_ID};
 use crate::snap::SnapZone;
@@ -153,7 +153,7 @@ impl Desk {
             pump(&mut events, &mut data, &conn, &mut queue, &mut app);
         }
         let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
-        let len = 2600 * 800 * 4;
+        let len = 4000 * 800 * 4;
         pixels.set_len(len as u64).unwrap();
         let shm = app.shm.as_ref().unwrap();
         let pool = shm.create_pool(pixels.as_fd(), len, &queue.handle(), ());
@@ -337,6 +337,7 @@ impl Desk {
         let left = left.unwrap();
         crate::screenreturn::remember_away(
             &mut state.away,
+            &state.reconcile_exempt,
             &state.space,
             &state.workspaces,
             state.active_workspace,
@@ -674,7 +675,8 @@ fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     let side = state.space.outputs().find(|o| o.name() == "DP-2").unwrap();
     let side = state.space.output_geometry(side).unwrap();
     let mut book = Default::default();
-    crate::screenreturn::remember_away(&mut book, &state.space, &state.workspaces, 0, "side", side);
+    let (held, space, all) = (&state.reconcile_exempt, &state.space, &state.workspaces);
+    crate::screenreturn::remember_away(&mut book, held, space, all, 0, "side", side);
     assert_eq!(book.len(), 1);
 
     // A float being resized from its top left corner. Its app answers later.
@@ -1517,11 +1519,12 @@ fn the_main_screen_can_go_and_come_back() {
 
 /// While the main screen is off, the user looks at every workspace on the other one.
 /// Their windows are the tiles and floats they were once it is back, also the ones that
-/// are hidden by then.
+/// are hidden by then. So is the window the other screen has of its own.
 #[test]
 fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
     let play = |mode: &str, stand_in: (i32, i32), left: bool| {
-        let case = format!("{mode} {stand_in:?} {left}");
+        let main_only = crate::state::layout_config().workspaces_only_on_primary;
+        let case = format!("{mode} {stand_in:?} {left} {main_only}");
         let mut desk = Desk::new(mode);
         let small = smithay::output::Mode {
             size: stand_in.into(),
@@ -1554,6 +1557,11 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
         if mode != "smeary" {
             windows.push(desk.open());
         }
+        desk.point((side.current_location().x as f64 + 100.0, 400.0));
+        let own = desk.open();
+        let own_id = window_state(&own.1).unwrap().id;
+        windows.push(own);
+        desk.point((100.0, 400.0));
         let (tile_slot, tile) = windows[1].clone();
         // Next to the tiles: two floats that hang over the left edge, and one in the right half.
         // The first is a dialog. The second opened as one and is none any more, so only its
@@ -1589,49 +1597,189 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
         desk.state().arrange_all();
         let seen = |desk: &Desk| {
             let state = &desk.data.state;
-            let layout = state.workspaces[1].layout("DP-1").unwrap();
             let one = |(slot, w): &(usize, Window)| {
                 let id = window_state(w).unwrap().id;
-                let held = layout.tracks(id).then(|| layout.floats(id));
+                let held = state.workspaces[1].layouts.iter();
+                let held = held.filter(|(_, l)| l.tracks(id));
+                let held: Vec<_> = held.map(|(on, l)| (on.clone(), l.floats(id))).collect();
                 (desk.at(w), desk.app.sizes[slot], held)
             };
             let order: Vec<_> = state.space.elements().filter_map(window_state).collect();
-            let order: Vec<_> = order.iter().map(|s| s.id).collect();
+            let order: Vec<_> = order
+                .iter()
+                .map(|s| s.id)
+                .filter(|id| *id != own_id)
+                .collect();
             (windows[1..].iter().map(one).collect::<Vec<_>>(), order)
         };
         let visit = |desk: &mut Desk, i: usize| {
             desk.state().activate_workspace(i as u32);
             desk.pump();
-            let mine = if i == 0 { &windows[..1] } else { &windows[1..] };
-            for (slot, _) in mine {
-                desk.draw(*slot);
+            for (slot, w) in &windows {
+                if desk.at(w).is_some() {
+                    desk.draw(*slot);
+                }
             }
         };
         let before = seen(&desk);
+        for (i, (_, _, held)) in before.0.iter().enumerate() {
+            assert!(held.len() <= 1, "{case}: window {i} is held by {held:?}");
+        }
 
         let main = desk.screen_goes("DP-1", None);
         for i in [0, 1, 0] {
             visit(&mut desk, i);
         }
         desk.screen_returns(&main);
+        // The user looks at the workspace for a moment. The apps take note of the size they
+        // are asked for, but have no picture of it yet.
+        for shown in [1, 0] {
+            for (surface, ..) in &desk.windows {
+                surface.commit();
+            }
+            desk.pump();
+            desk.state().arrange_all();
+            desk.state().activate_workspace(shown);
+            for (i, (_, w)) in windows.iter().enumerate() {
+                if window_state(w).unwrap().id != own_id {
+                    let open = shown == u32::from(i > 0);
+                    assert_eq!(desk.at(w).is_some(), open, "{case}: window {i} on {shown}");
+                }
+            }
+        }
         visit(&mut desk, 1);
         assert_eq!(seen(&desk), before, "{case}");
+        desk.state().arrange_all();
+        desk.pump();
+        assert_eq!(seen(&desk), before, "{case}, later");
     };
-    for mode in ["mixed", "tiled", "smeary"] {
-        for stand_in in [(1000, 700), (800, 1200), (2600, 800)] {
-            main_screen_only(|| play(mode, stand_in, false));
+    for main_only in [false, true] {
+        let config = serde_json::json!({ "workspacesOnlyOnPrimary": main_only });
+        crate::state::with_test_layout(config, || {
+            for mode in ["mixed", "tiled", "smeary"] {
+                for stand_in in [(1000, 700), (800, 1200), (4000, 800)] {
+                    play(mode, stand_in, false);
+                }
+                play(mode, (800, 1200), true);
+            }
+        });
+    }
+}
+
+/// The same for the centred group, which no layout holds: it is what lies on the screen. The
+/// windows lie where they were, none joins the group again like a new one.
+#[test]
+fn a_hidden_group_is_as_it_was_when_the_main_screen_is_back() {
+    for main_only in [false, true] {
+        let config = serde_json::json!({ "workspacesOnlyOnPrimary": main_only });
+        crate::state::with_test_layout(config, || {
+            let mut desk = Desk::new("chill");
+            // Two rows, the third window is below the others.
+            let windows = [(); 3].map(|_| {
+                let (slot, w) = desk.open();
+                desk.draw_as(slot, (600, 300));
+                w
+            });
+            let seen = |desk: &Desk| {
+                let space = &desk.data.state.space;
+                windows.clone().map(|w| space.element_geometry(&w))
+            };
+            let before = seen(&desk);
+            let main = desk.screen_goes("DP-1", None);
+            assert_ne!(seen(&desk), before);
+            desk.state().activate_workspace(1);
+            desk.screen_returns(&main);
+            desk.state().activate_workspace(0);
+            desk.pump();
+            assert_eq!(seen(&desk), before, "main only {main_only}");
+        });
+    }
+}
+
+/// The windows of a monitor that sleeps go to one where every window floats. The tiles the
+/// user saw there are tiles again once their monitor is back, also on a hidden workspace.
+#[test]
+fn hidden_tiles_come_back_from_a_screen_that_floats() {
+    let config = serde_json::json!({ "outputs": { "DP-4": "floating" } });
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("mixed");
+        let id = ("ACM", "Third", "SERIAL");
+        let (size, scale, at) = ((2600, 1000), Scale::Integer(1), (2560, 0));
+        plug(desk.state(), "DP-4", id, size, Transform::Normal, scale, at);
+        desk.state().arrange_all();
+        let windows = [desk.open(), desk.open()];
+        for (slot, _) in &windows {
+            desk.draw(*slot);
         }
-        main_screen_only(|| play(mode, (800, 1200), true));
+        let seen = |desk: &Desk| {
+            let layouts = &desk.data.state.workspaces[0].layouts;
+            windows.clone().map(|(slot, w)| {
+                let id = window_state(&w).unwrap().id;
+                let held = layouts.iter().filter(|(_, l)| l.tracks(id));
+                let held: Vec<_> = held.map(|(on, l)| (on.clone(), l.floats(id))).collect();
+                (desk.at(&w), desk.app.sizes[&slot], held)
+            })
+        };
+        let before = seen(&desk);
+        assert_eq!(before[1].2, [("DP-1".to_string(), false)]);
+
+        let main = desk.screen_goes("DP-1", Some("DP-2"));
+        for (i, (_, w)) in windows.iter().enumerate() {
+            assert_eq!(desk.screen(w).as_deref(), Some("DP-4"));
+            assert_eq!(seen(&desk)[i].2, []);
+        }
+        desk.state().activate_workspace(1);
+        desk.screen_returns(&main);
+        desk.state().activate_workspace(0);
+        desk.pump();
+        assert_eq!(seen(&desk), before);
+    });
+}
+
+/// Only the main screen has workspaces. The user sends a window of the other screen to a
+/// hidden one, which opens right after. That screen keeps the window, and its layout has it.
+#[test]
+fn a_window_sent_from_the_other_screen_stays_in_its_layout() {
+    for floats in [false, true] {
+        main_screen_only(|| {
+            let mut desk = Desk::new("mixed");
+            for i in [0, 1] {
+                desk.state().activate_workspace(i);
+                let kind = LayoutKind::from_mode("mixed").unwrap();
+                desk.state().set_workspace_layout(i as usize, kind);
+                desk.open();
+            }
+            desk.state().activate_workspace(0);
+            desk.point((1500.0, 400.0));
+            desk.open();
+            let (slot, w) = desk.open();
+            desk.draw(slot);
+            if floats {
+                desk.focus(&w);
+                desk.state().toggle_focused_window_float();
+                desk.draw(slot);
+            }
+            let id = window_state(&w).unwrap().id;
+            desk.state().move_window_to_workspace(&w, 1);
+            desk.state().activate_workspace(1);
+            assert_eq!(desk.state().active_workspace, 1);
+            let layouts = &desk.state().workspaces[1].layouts;
+            let held = layouts.iter().filter(|(_, l)| l.tracks(id));
+            let held: Vec<_> = held.map(|(on, l)| (on.as_str(), l.floats(id))).collect();
+            assert_eq!(held, [("DP-2", floats)]);
+            assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
+        });
     }
 }
 
 /// A window in the right half goes fullscreen, or is maximised, on a workspace of its own
 /// and comes back. Until its app has drawn, it is still as large as the screen, and its
-/// middle lies over the next one. `there`: the user already looks at its old workspace.
+/// middle lies over the next one. `there`: the user already looks at its old workspace, and
+/// the app of the window drew before that or after.
 #[test]
 fn a_window_on_the_right_comes_back_from_fullscreen_as_it_was() {
-    let play = |mode: &str, floats: bool, there: bool, maximised: bool| {
-        let case = format!("{mode}, floats {floats}, there {there}, maximised {maximised}");
+    let play = |mode: &str, floats: bool, there: Option<&str>, maximised: bool| {
+        let case = format!("{mode}, floats {floats}, there {there:?}, maximised {maximised}");
         let mut desk = Desk::new(mode);
         let (_, other) = desk.open();
         let (slot, w) = desk.open();
@@ -1666,16 +1814,19 @@ fn a_window_on_the_right_comes_back_from_fullscreen_as_it_was() {
             top.set_fullscreen(None);
         }
         desk.pump();
-        desk.draw(slot);
-        assert!(w.geometry().size.w > 1200, "{case}");
+        if there != Some("drew after") {
+            desk.draw(slot);
+            assert!(w.geometry().size.w > 1200, "{case}");
+        }
         // A window that floats is maximised in place, unless the user wants it otherwise.
         let own =
             crate::state::layout_config().maximize == crate::state::MaximizeMode::OwnWorkspace;
         let away = desk.state().fullscreen_origins.len();
         assert_eq!(away, usize::from(!(maximised && floats) || own), "{case}");
-        if there {
+        if there.is_some() {
             desk.state().activate_workspace(0);
             desk.pump();
+            desk.draw(slot);
         }
         if maximised {
             top.unset_maximized();
@@ -1684,7 +1835,7 @@ fn a_window_on_the_right_comes_back_from_fullscreen_as_it_was() {
         }
         desk.pump();
         // Chill gives it a place in the group like a new window then.
-        let placed_again = mode == "chill" && there && away == 1;
+        let placed_again = mode == "chill" && there.is_some() && away == 1;
         if !placed_again {
             assert_eq!(seen(&desk), before, "{case}, right away");
         }
@@ -1710,7 +1861,7 @@ fn a_window_on_the_right_comes_back_from_fullscreen_as_it_was() {
         ("floating", true),
         ("chill", true),
     ] {
-        for there in [false, true] {
+        for there in [None, Some("drew before"), Some("drew after")] {
             play(mode, floats, there, false);
             play(mode, floats, there, true);
             main_screen_only(|| {
@@ -1747,12 +1898,13 @@ fn a_tile_comes_back_from_fullscreen_to_a_workspace_that_floats_now() {
 }
 
 /// The app of a window has not drawn the size it was asked for last when the monitor sleeps,
-/// or a smaller one, as a terminal does. Nobody opens its workspace meanwhile. It is still
-/// asked for that size afterwards.
+/// or a smaller one, as a terminal does. Or it was fullscreen, and the app has no picture of
+/// its old size yet. Nobody opens its workspace meanwhile. It is still asked for that size
+/// afterwards, also when the user made one tile wider than the other.
 #[test]
 fn a_hidden_window_keeps_the_size_it_was_asked_for() {
-    let play = |mode: &str, draws: bool| {
-        let case = format!("{mode}, draws {draws}");
+    let play = |mode: &str, app: &str| {
+        let case = format!("{mode}, {app}");
         let mut desk = Desk::new(mode);
         let (first, w) = desk.open();
         desk.draw(first);
@@ -1760,26 +1912,88 @@ fn a_hidden_window_keeps_the_size_it_was_asked_for() {
         desk.draw(second);
         if mode == "floating" {
             desk.ask(&w, (500, 400));
+        } else {
+            let state = desk.state();
+            let action = state.with_layout_on("DP-1", |layout, space, area| {
+                layout.pointer_action(space, area, (640.0, 400.0).into())
+            });
+            let PointerAction::ResizeGutter { gutter } = action else {
+                panic!("{case}: nothing between the tiles");
+            };
+            state.resize_active_gutter(&gutter, "DP-1", 0.2);
+            state.flush_gutter_resize();
+            desk.pump();
         }
         let asked = desk.app.sizes[&first];
-        if draws {
+        if app == "drew a smaller one" {
             desk.draw_as(first, (asked.0 - 5, asked.1 - 9));
         }
         let drawn = w.geometry().size;
         assert_ne!(asked, (drawn.w, drawn.h), "{case}");
         desk.state().activate_workspace(1);
+        if app == "was fullscreen" {
+            let (surface, _, top) = desk.windows[first].clone();
+            top.set_fullscreen(None);
+            desk.pump();
+            desk.draw(first);
+            top.unset_fullscreen();
+            desk.pump();
+            surface.commit();
+            desk.pump();
+        }
         let main = desk.screen_goes("DP-1", Some("DP-2"));
         desk.screen_returns(&main);
         desk.state().activate_workspace(0);
         desk.pump();
         assert_eq!(desk.app.sizes[&first], asked, "{case}");
     };
-    for draws in [false, true] {
-        play("mixed", draws);
-        play("tiled", draws);
+    for app in ["has not drawn it", "drew a smaller one", "was fullscreen"] {
+        play("mixed", app);
+        play("tiled", app);
+        // A window that floats keeps the size its app chose.
+        if app != "drew a smaller one" {
+            play("floating", app);
+        }
     }
-    // A window that floats keeps the size its app chose.
-    play("floating", false);
+}
+
+/// An app gives its window another size than the one it was asked for last. The window goes
+/// to the other screen, which asks for none. It has the size its app chose after it was
+/// fullscreen there, and after that screen slept.
+#[test]
+fn a_window_on_another_screen_keeps_the_size_its_app_chose() {
+    for sleeps in [false, true] {
+        let mut desk = Desk::new("mixed");
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        desk.focus(&w);
+        desk.state().toggle_focused_window_float();
+        desk.ask(&w, (500, 400));
+        desk.draw(slot);
+        desk.draw_as(slot, (500, 600));
+        let place = Point::from((1400, 100));
+        desk.state().space.map_element(w.clone(), place, false);
+        desk.state().arrange_all();
+        let id = window_state(&w).unwrap().id;
+        let there = desk.state().workspaces[0].layout("DP-2").unwrap();
+        assert!(there.tracks(id) && there.floats(id));
+        assert_eq!(desk.app.sizes[&slot], (500, 400));
+        if sleeps {
+            let side = desk.screen_goes("DP-2", Some("DP-1"));
+            assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
+            desk.state().space.map_output(&side, (1280, 0));
+            desk.state().return_away();
+            desk.state().arrange_all();
+        } else {
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            desk.windows[slot].2.unset_fullscreen();
+        }
+        desk.pump();
+        assert_eq!(desk.at(&w), Some(place), "sleeps {sleeps}");
+        assert_eq!(desk.app.sizes[&slot], (500, 600), "sleeps {sleeps}");
+    }
 }
 
 /// A tile is hidden again when it leaves a screen more than twice as wide. Until its app has
@@ -1862,14 +2076,25 @@ fn a_hidden_window_fills_the_screen_it_is_on() {
             }
             desk.draw(slot);
             desk.state().activate_workspace(1);
-            if maximised {
-                top.unset_maximized();
-            } else {
-                top.unset_fullscreen();
+            // The second time before the app has drawn, which has taken note of the size.
+            for twice in [false, true] {
+                match (twice, maximised) {
+                    (false, _) => {}
+                    (true, true) => top.set_maximized(),
+                    (true, false) => top.set_fullscreen(None),
+                }
+                desk.pump();
+                if maximised {
+                    top.unset_maximized();
+                } else {
+                    top.unset_fullscreen();
+                }
+                desk.pump();
+                desk.windows[slot].0.commit();
+                desk.pump();
+                desk.state().arrange_all();
+                assert_eq!(desk.at(&w), None, "{case}, twice {twice}");
             }
-            desk.pump();
-            desk.state().arrange_all();
-            assert_eq!(desk.at(&w), None, "{case}");
             Rectangle::new(at.into(), (400, 300).into())
         };
         desk.state().activate_workspace(0);
@@ -1887,6 +2112,75 @@ fn a_hidden_window_fills_the_screen_it_is_on() {
             }
         }
     }
+}
+
+/// A window is both fullscreen and maximised for a while. In whichever order its app asked
+/// for that and ends it, it is back at its place afterwards, also on a hidden workspace.
+#[test]
+fn a_window_that_fills_the_screen_in_two_ways_has_its_old_place() {
+    let play = |mode: &str, hidden: bool, begin: [bool; 2], end: [bool; 2]| {
+        let case = format!("{mode}, hidden {hidden}, maximised {begin:?}, {end:?}");
+        let mut desk = Desk::new(mode);
+        desk.open();
+        let (slot, w) = desk.open();
+        desk.draw(0);
+        if mode == "floating" {
+            desk.ask(&w, (400, 300));
+            desk.state().space.map_element(w.clone(), (800, 100), false);
+        }
+        desk.draw(slot);
+        let before = (desk.at(&w), desk.app.sizes[&slot]);
+        if hidden {
+            desk.state().activate_workspace(1);
+        }
+        let top = desk.windows[slot].2.clone();
+        for maximised in begin {
+            if maximised {
+                top.set_maximized();
+            } else {
+                top.set_fullscreen(None);
+            }
+            desk.pump();
+        }
+        for (i, maximised) in end.into_iter().enumerate() {
+            if maximised {
+                top.unset_maximized();
+            } else {
+                top.unset_fullscreen();
+            }
+            desk.pump();
+            // It still is the other one. A tile that others are beside is not maximised, and
+            // a hidden window is asked for the whole screen again when it is shown.
+            if i == 0 && mode == "floating" && !(hidden && maximised) {
+                let area = desk.state().maximize_area_for("DP-1").size;
+                let size = if maximised {
+                    (1280, 800)
+                } else {
+                    (area.w, area.h)
+                };
+                assert_eq!(desk.app.sizes[&slot], size, "{case}");
+            }
+        }
+        if hidden {
+            desk.state().activate_workspace(0);
+            desk.pump();
+        }
+        desk.draw(slot);
+        desk.state().arrange_all();
+        assert_eq!((desk.at(&w), desk.app.sizes[&slot]), before, "{case}");
+    };
+    let gap = serde_json::json!({ "maximizeGap": true });
+    crate::state::with_test_layout(gap, || {
+        for mode in ["floating", "mixed"] {
+            for hidden in [false, true] {
+                for begin in [[false, true], [true, false]] {
+                    for end in [[false, true], [true, false]] {
+                        play(mode, hidden, begin, end);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The main monitor goes to sleep, and a hidden workspace has a maximised window. That is

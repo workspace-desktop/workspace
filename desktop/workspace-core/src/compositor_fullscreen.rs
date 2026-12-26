@@ -206,7 +206,8 @@ impl WorkspaceCore {
         window: &Window,
         loc: Point<i32, Logical>,
     ) {
-        crate::layout::remember_prefullscreen(window, loc);
+        let rect = Rectangle::new(loc, self.size_to_come(window));
+        crate::layout::remember_prefullscreen(window, rect);
         // Close snap assist and release the edges until the window returns.
         self.snap_forget(window);
     }

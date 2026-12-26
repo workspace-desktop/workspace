@@ -23,7 +23,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
 use crate::displays::DisplayState;
-use crate::layout::{WinId, Workspace};
+use crate::layout::{Held, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -168,9 +168,10 @@ pub fn state_kept<W>(away: &Away<W>, fill: Option<Fill>, compositor_fullscreen: 
 /// Note every window on the screen at `dead` (identity `identity`) before the
 /// rehome moves it: the mapped ones of the active workspace and the stashed ones
 /// of every other. Picks the same windows `udev::rehome_stranded` and
-/// `udev::rehome_stashed` move.
+/// `udev::rehome_stashed` move. `held` is [`WorkspaceCore::reconcile_exempt`].
 pub fn remember_away(
     book: &mut HashMap<WinId, Away>,
+    held: &HashMap<WinId, Held>,
     space: &Space<Window>,
     workspaces: &[Workspace],
     active: usize,
@@ -191,13 +192,16 @@ pub fn remember_away(
         // A tile gets back the size its layout asked for, also when its app has not drawn
         // it yet or drew another one: the layout does not ask twice.
         let tile = crate::layout::asked_size(window).filter(|_| floats == Some(false));
+        let size = tile
+            .or_else(|| crate::layout::held_size(held, window))
+            .unwrap_or_else(|| crate::layout::planned_size(window));
         let mut away = entry(
             window.clone(),
             identity,
             workspace.stable_id,
             dead,
             loc,
-            tile.unwrap_or_else(|| crate::layout::planned_size(window)),
+            size,
             fill,
             compositor,
             snap.as_ref(),
@@ -361,11 +365,12 @@ impl WorkspaceCore {
             // window on a trip across the desk and back.
             self.polish.forget(id);
             // It sits on its screen now; reconcile files it there on the arrange. A hidden
-            // one may not draw the size it got before it is shown.
+            // one may not draw the size it got before it is shown, and is filed then.
             if mapped {
                 self.reconcile_exempt.remove(&id);
             } else {
                 self.hold_on_screen(window, target.size);
+                self.returned.insert(id, floats);
             }
             // Reconcile goes by the centre. A window that is still as large as the
             // other screen can have it there, and would be taken back.

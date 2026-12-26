@@ -322,7 +322,6 @@ impl WorkspaceCore {
         // or drag-retiled, the next window opened there tiled full-screen on top of
         // them, and switching back re-tiled them from the old tree so they jumped.
         // Hand the entry over so the tree follows the windows it describes.
-        let mut unheld = Vec::new();
         if only_primary && target != self.active_workspace {
             let moving: Vec<String> = self.workspaces[self.active_workspace]
                 .layouts
@@ -347,13 +346,12 @@ impl WorkspaceCore {
                             to = target,
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
-                        // It has windows of this workspace when that screen was the main
-                        // one for a while. They still need a layout.
+                        // A window that was just sent here from that screen is in it, and
+                        // still needs a layout.
                         for (window, _) in &self.workspaces[target].stashed {
-                            let id = crate::layout::window_state(window).map(|s| s.id);
-                            let id = id.filter(|id| window.alive() && stale.tracks(*id));
-                            if let Some(id) = id {
-                                unheld.push((window.clone(), stale.floats(id)));
+                            let id = layout::window_state(window).map(|s| s.id);
+                            if let Some(id) = id.filter(|id| stale.tracks(*id)) {
+                                self.returned.entry(id).or_insert(stale.floats(id));
                             }
                         }
                     }
@@ -393,28 +391,16 @@ impl WorkspaceCore {
         // Restore the target workspace's windows at their previous locations,
         // skipping any that died while stashed (belt-and-suspenders alongside
         // toplevel_destroyed reaping).
-        let restore = std::mem::take(&mut self.workspaces[target].stashed);
-        for (w, loc) in restore {
-            if w.alive() {
-                self.space.map_element(w, loc, false);
-            }
+        let mut restore = std::mem::take(&mut self.workspaces[target].stashed);
+        restore.retain(|(w, _)| w.alive());
+        for (w, loc) in &restore {
+            self.space.map_element(w.clone(), *loc, false);
         }
 
         // Let the target workspace's layout reflow on entry. Floating places the
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
-        if !unheld.is_empty() {
-            let stack: Vec<Window> = self.space.elements().cloned().collect();
-            // A layout puts each new tile after the last one.
-            unheld.sort_by_key(|(w, _)| self.space.element_location(w).map(|at| (at.x, at.y)));
-            for (window, floats) in unheld {
-                self.hand_back(&window, Some(floats));
-            }
-            // A layout raises the tiles it takes in: put the stack back.
-            for window in &stack {
-                self.space.raise_element(window, false);
-            }
-        }
+        self.hand_back_returned(restore);
         self.arrange_all();
 
         // Activate the topmost restored window (space.elements() yields
@@ -537,6 +523,38 @@ impl WorkspaceCore {
             });
         } else if !floats || !self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
             self.hand_window_to_output_as(window, &on, Some(false));
+        }
+    }
+
+    /// `shown` are the windows of the workspace that opens, with their places. Some may be in
+    /// no layout, or in that of another screen (`returned`): the layout of theirs takes them.
+    fn hand_back_returned(&mut self, shown: Vec<(Window, Point<i32, Logical>)>) {
+        let returned = shown.into_iter().filter_map(|(window, loc)| {
+            let id = layout::window_state(&window)?.id;
+            let floats = self.returned.remove(&id)?;
+            Some((window, loc, id, floats))
+        });
+        let mut returned: Vec<_> = returned.collect();
+        if returned.is_empty() {
+            return;
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        // A layout puts each new tile after the last one.
+        returned.sort_by_key(|(_, loc, ..)| (loc.x, loc.y));
+        for (window, loc, id, floats) in returned {
+            let on = self.stash_screen(&window, loc);
+            let layout = self.workspaces[self.active_workspace].layout(&on);
+            if layout.is_some_and(|l| l.tracks(id)) {
+                continue;
+            }
+            self.forget_window_everywhere(&window);
+            if self.screen_kind(&on).tracks_windows() {
+                self.hand_back(&window, Some(floats));
+            }
+        }
+        // A layout raises the tiles it takes in: put the stack back.
+        for window in &stack {
+            self.space.raise_element(window, false);
         }
     }
 
@@ -2451,9 +2469,10 @@ impl WorkspaceCore {
         home.opened_as_home = true;
         let home_id = home.stable_id;
         let source = self.home_source(window, st.id, &home_output.name());
-        let committed = window.geometry().size;
-        if committed != destination.size {
-            self.reconcile_exempt.insert(st.id, committed);
+        let drawn = window.geometry().size;
+        if drawn != destination.size {
+            let held = layout::Held { drawn, sized: true };
+            self.reconcile_exempt.insert(st.id, held);
         }
         self.forget_window_everywhere(window);
         self.space.unmap_elem(window);
@@ -2631,12 +2650,7 @@ impl WorkspaceCore {
                 if snap.is_some() {
                     crate::snap::set_snap_record(window, snap);
                 }
-                let size = window.geometry().size;
-                if size != rect.size {
-                    self.reconcile_exempt.insert(st.id, size);
-                } else {
-                    self.reconcile_exempt.remove(&st.id);
-                }
+                self.hold_on_screen(window, rect.size);
                 rect.loc
             }
             None => cur_loc,

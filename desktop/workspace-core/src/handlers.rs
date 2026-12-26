@@ -236,7 +236,7 @@ impl CompositorHandler for WorkspaceCore {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|size| window.geometry().size != *size)
+                        .is_some_and(|held| window.geometry().size != held.drawn)
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -287,9 +287,9 @@ impl CompositorHandler for WorkspaceCore {
                 }
                 // It was given a size with its place: its exemption ends as above.
                 if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
-                    if let Some(size) = self.reconcile_exempt.get(&id).copied() {
+                    if let Some(held) = self.reconcile_exempt.get(&id).copied() {
                         stashed.on_commit();
-                        if stashed.geometry().size != size {
+                        if stashed.geometry().size != held.drawn {
                             self.reconcile_exempt.remove(&id);
                         }
                     }
@@ -784,6 +784,7 @@ impl XdgShellHandler for WorkspaceCore {
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
             self.reconcile_exempt.remove(&st.id);
+            self.returned.remove(&st.id);
         }
         // A minimised window that closes must not stay restorable as a ghost.
         self.minimized.retain(|m| {
@@ -949,10 +950,8 @@ impl XdgShellHandler for WorkspaceCore {
                 // A maximised window is not snapped; this configure clears the
                 // snap's tiled states.
                 self.snap_forget(&w);
-                if crate::layout::premaximize_geometry(&w).is_none() {
-                    let rect = Rectangle::new(loc, crate::layout::planned_size(&w));
-                    crate::layout::set_premaximize_geometry(&w, Some(rect));
-                }
+                self.remember_maximize_placement(&w, loc);
+                crate::layout::set_prefullscreen_geometry(&w, area);
                 self.move_stashed(&w, area.loc);
             }
             surface.with_pending_state(|st| {
@@ -965,15 +964,8 @@ impl XdgShellHandler for WorkspaceCore {
         // A maximised window is no longer its snap rectangle, even when maximise
         // keeps its origin: drop the record and close the assist it owns.
         self.snap_forget(&window);
-        // Remember where it was, but only the FIRST time — a re-request while
-        // maximised must not overwrite the original with the maximised geometry.
-        if crate::layout::premaximize_geometry(&window).is_none() {
-            let prev = Rectangle::new(
-                self.space.element_location(&window).unwrap_or_default(),
-                window.geometry().size,
-            );
-            crate::layout::set_premaximize_geometry(&window, Some(prev));
-        }
+        let loc = self.space.element_location(&window).unwrap_or_default();
+        self.remember_maximize_placement(&window, loc);
 
         // The screen it is ON, by its centre — resolved BEFORE the move below, which
         // remaps the window at the home's origin with its old size (see
@@ -1012,6 +1004,7 @@ impl XdgShellHandler for WorkspaceCore {
         // bar; the home workspace (if any) was built on that same screen. With
         // `layout.maximizeGap` on it keeps the screen edge margin.
         let area = self.maximize_area_for(&home_name);
+        crate::layout::set_prefullscreen_geometry(&window, area);
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);
@@ -1094,6 +1087,7 @@ impl XdgShellHandler for WorkspaceCore {
                 return;
             }
             if let Some(prev) = prev {
+                crate::layout::set_prefullscreen_geometry(&window, prev);
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
                 } else if !still_fullscreen {
@@ -2940,6 +2934,18 @@ impl WorkspaceCore {
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned()
+    }
+
+    /// Remember where `window` was before it is maximised, but only the FIRST time: a
+    /// re-request while maximised must not overwrite the original with the maximised
+    /// geometry. One that is fullscreen already goes back to where it was before that.
+    fn remember_maximize_placement(&self, window: &Window, loc: Point<i32, Logical>) {
+        if crate::layout::premaximize_geometry(window).is_some() {
+            return;
+        }
+        let rect = crate::layout::prefullscreen_geometry(window)
+            .unwrap_or_else(|| Rectangle::new(loc, self.size_to_come(window)));
+        crate::layout::set_premaximize_geometry(window, Some(rect));
     }
 
     /// The screen a window stashed on an inactive workspace sits on, from its saved

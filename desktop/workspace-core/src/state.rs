@@ -32,7 +32,7 @@ use smithay::{
             Display, DisplayHandle,
         },
     },
-    utils::{IsAlive, Logical, Point, Rectangle},
+    utils::{IsAlive, Logical, Point, Rectangle, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
@@ -386,8 +386,7 @@ pub struct WorkspaceCore {
     /// second arrange in the window (a work-area change, an output update) bounced it
     /// just the same. One entry per window, so one client's requests or a
     /// second snap never end another window's exemption.
-    pub reconcile_exempt:
-        std::collections::HashMap<crate::layout::WinId, smithay::utils::Size<i32, Logical>>,
+    pub reconcile_exempt: std::collections::HashMap<crate::layout::WinId, crate::layout::Held>,
     /// The logout app teardown's completion flag (see `start_shutdown_fade`): the
     /// thread stopping `app.slice` sets it, and `finish_shutdown` holds the exit on
     /// it. `None` until a quit begins.
@@ -471,6 +470,11 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
+    /// Hidden windows that the layout of their screen may not have when their workspace
+    /// opens, and whether each floats. Most came back to a screen that had been gone: if
+    /// their workspace was open meanwhile, the layout of the screen that stood in has them,
+    /// or none.
+    pub returned: std::collections::HashMap<crate::layout::WinId, bool>,
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
@@ -1167,6 +1171,7 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
+            returned: std::collections::HashMap::new(),
             main_screen: String::new(),
             side_kind: layout_config().new_workspaces,
             minimized: Vec::new(),
@@ -3003,6 +3008,12 @@ impl WorkspaceCore {
         }
     }
 
+    /// The size `window` is about to have.
+    pub(crate) fn size_to_come(&self, window: &Window) -> Size<i32, Logical> {
+        crate::layout::held_size(&self.reconcile_exempt, window)
+            .unwrap_or_else(|| crate::layout::planned_size(window))
+    }
+
     /// The screen a STASHED window is on. A stash entry carries a global location and no
     /// output of its own, so ownership is decided the same way as for live windows: the
     /// screen its centre lands on. One in `reconcile_exempt` was put there for a size it
@@ -3020,13 +3031,8 @@ impl WorkspaceCore {
             });
             output.map(|o| o.name())
         };
-        let exempt = crate::layout::window_state(window)
-            .is_some_and(|s| self.reconcile_exempt.contains_key(&s.id));
-        let size = if exempt {
-            crate::layout::planned_size(window)
-        } else {
-            window.geometry().size
-        };
+        let held = crate::layout::held_size(&self.reconcile_exempt, window);
+        let size = held.unwrap_or_else(|| window.geometry().size);
         let fills = crate::screenfit::fill_of(window).is_some();
         fills
             .then(|| on(loc))
@@ -3154,6 +3160,7 @@ impl WorkspaceCore {
                 layout.forget(window);
             }
         }
+        let coming = crate::layout::held_size(&self.reconcile_exempt, window);
         let w = window.clone();
         self.with_layout_on(output_name, |layout, space, area| {
             layout.adopt(space, area, w, was_floating)
@@ -3170,7 +3177,12 @@ impl WorkspaceCore {
         // its new size; reconcile must not re-file it by the stale centre meanwhile.
         // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
         // overview drop across screens — not just the one that was reported.
-        self.reconcile_exempt.insert(id, window.geometry().size);
+        let drawn = window.geometry().size;
+        // A float can keep its size, and the one it was asked for last can be an old one.
+        let sized = crate::layout::planned_size(window) != drawn
+            || coming.is_some_and(|size| crate::layout::asked_size(window) == Some(size));
+        let held = crate::layout::Held { drawn, sized };
+        self.reconcile_exempt.insert(id, held);
         true
     }
 

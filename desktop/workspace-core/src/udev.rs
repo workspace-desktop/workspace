@@ -5026,6 +5026,7 @@ fn reconcile_connectors_inner(
                     let name = surface.output.name();
                     crate::screenreturn::remember_away(
                         &mut state.away,
+                        &state.reconcile_exempt,
                         &state.space,
                         &state.workspaces,
                         state.active_workspace,
@@ -5232,6 +5233,7 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
             if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
                 crate::screenreturn::remember_away(
                     &mut state.away,
+                    &state.reconcile_exempt,
                     &state.space,
                     &state.workspaces,
                     state.active_workspace,
