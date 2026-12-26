@@ -387,7 +387,20 @@ impl WorkspaceCore {
             crate::grabs::resize_grab::cancel(w);
             self.space.unmap_elem(w);
         }
-        self.workspaces[self.active_workspace].stashed = current;
+        // The window with the keyboard gets it back when this workspace opens again. While
+        // the overview or the launcher is open, that has it instead.
+        let keyboard = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let front = [keyboard.as_ref(), self.focus_before_layer.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|surface| {
+                let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
+                let (window, _) = current.iter().find(|(w, _)| is(w))?;
+                Some(layout::window_state(window)?.id)
+            });
+        let left = &mut self.workspaces[self.active_workspace];
+        left.front = front;
+        left.stashed = current;
 
         // Restore the target workspace's windows at their previous locations,
         // skipping any that died while stashed (belt-and-suspenders alongside
@@ -1577,6 +1590,7 @@ impl WorkspaceCore {
                 .filter(|_| !decided);
             self.set_workspace_layout_importing(target, kind, imported);
             self.note_incoming(target, window);
+            self.workspaces[target].front = layout::window_state(window).map(|s| s.id);
         }
 
         // Re-anchor keyboard focus if the moved window had it: the new top window on
