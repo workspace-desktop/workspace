@@ -1028,9 +1028,10 @@ impl XdgShellHandler for WorkspaceCore {
         }
         surface.send_configure();
         if self.space.elements().any(|w| w == &window) {
-            self.space.map_element(window.clone(), area.loc, true);
+            self.space.map_element(window.clone(), area.loc, false);
         }
         self.arrange_all();
+        self.keep_behind_focused(&window);
         self.queue_redraw();
         self.refresh_windows_snapshot();
     }
@@ -1095,7 +1096,7 @@ impl XdgShellHandler for WorkspaceCore {
             if let Some(prev) = prev {
                 crate::layout::set_prefullscreen_geometry(&window, prev);
                 if self.space.elements().any(|w| w == &window) {
-                    self.space.map_element(window.clone(), prev.loc, true);
+                    self.space.map_element(window.clone(), prev.loc, false);
                 } else if !still_fullscreen {
                     self.move_stashed(&window, prev.loc);
                 }
@@ -1104,6 +1105,7 @@ impl XdgShellHandler for WorkspaceCore {
                 }
             }
             self.arrange_all();
+            self.keep_behind_focused(&window);
         }
         self.queue_redraw();
         self.refresh_windows_snapshot();
@@ -2515,7 +2517,8 @@ impl WorkspaceCore {
         });
         if floated {
             self.arrange_all();
-            self.space.raise_element(&window, true);
+            // The keyboard stays where it is, and with it the mark of the active window.
+            self.space.raise_element(&window, false);
             self.queue_redraw();
             // Auto-floating moved the window out from under the cursor; without this a
             // click/scroll before the next motion would hit the wrong (old) surface.

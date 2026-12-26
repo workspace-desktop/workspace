@@ -2575,10 +2575,8 @@ impl WorkspaceCore {
             .unwrap_or_else(|| self.output_name_for_window(window));
         let moved = self.with_layout_on(&out, |layout, _space, _area| layout.focus(id));
         if moved {
-            // `focus_changed` holds Smithay's keyboard mutex, so pass the
-            // known focus surface instead of re-entering `current_focus()`.
-            let focused = window.toplevel().map(|t| t.wl_surface());
-            self.arrange_all_with_focus(Some(focused));
+            // `focus_changed` holds Smithay's keyboard mutex.
+            self.arrange_all_in_callback();
             self.queue_redraw();
         }
     }
@@ -2829,36 +2827,18 @@ impl WorkspaceCore {
     /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
     /// every window in the session out over one screen's rect.
     pub fn arrange_all(&mut self) {
-        self.arrange(None, false);
+        self.arrange(false);
     }
 
-    /// [`Self::arrange_all`] from inside a pointer grab's own callback, where Smithay
-    /// holds the pointer.
-    pub(crate) fn arrange_all_in_grab(&mut self) {
-        self.arrange(None, true);
-    }
-
-    /// Arrange every output's layout. When called inside Smithay's
-    /// `focus_changed` callback, pass `Some(focused)` so side-screen stash
-    /// reclamation re-asserts activation without locking the keyboard mutex.
-    pub(crate) fn arrange_all_with_focus(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-    ) {
-        self.arrange(known_focus, known_focus.is_some());
+    /// [`Self::arrange_all`] from inside a callback of a pointer grab or `focus_changed`,
+    /// where Smithay holds the pointer or the keyboard.
+    pub(crate) fn arrange_all_in_callback(&mut self) {
+        self.arrange(true);
     }
 
     /// `in_callback`: Smithay holds the pointer or the keyboard, and whoever touches
     /// it again waits for ever.
-    fn arrange(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-        in_callback: bool,
-    ) {
+    fn arrange(&mut self, in_callback: bool) {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.mark_inhibitors_dirty();
         // Prune layouts for monitors that are gone first, or every connector name ever
@@ -2909,7 +2889,7 @@ impl WorkspaceCore {
             crate::layout::set_covered(window, false);
         }
         self.main_screen = self.layout_output_name();
-        self.reclaim_side_screen_stashes(known_focus);
+        self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
         self.refresh_screen_kinds(in_callback);
         // Which windows carry a floating mark before the layouts run: a tiled arrange
@@ -3268,12 +3248,7 @@ impl WorkspaceCore {
     /// workspace again, and the window is simply gone (report: "the window is just
     /// gone and hidden"). Bring every such window back onto its screen, into the
     /// active layout there. Cheap when there is nothing to do; idempotent.
-    fn reclaim_side_screen_stashes(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-    ) {
+    fn reclaim_side_screen_stashes(&mut self) {
         if !layout_config().workspaces_only_on_primary {
             return;
         }
@@ -3337,19 +3312,6 @@ impl WorkspaceCore {
         if let Some(top) = top {
             self.space.raise_element(&top, false);
         }
-        // `Tiled::map_new` maps with activate=true, and smithay's insert_elem then
-        // pending-clears Activated on every OTHER mapped window — the focused one
-        // would draw unfocused at its next configure. Re-assert the seat's focus
-        // (an unchanged state sends no configure).
-        let focus_owned;
-        let focus = match known_focus {
-            Some(known) => known,
-            None => {
-                focus_owned = self.seat.get_keyboard().and_then(|k| k.current_focus());
-                focus_owned.as_ref()
-            }
-        };
-        self.set_window_activation(focus);
         self.queue_redraw();
     }
 
