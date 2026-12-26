@@ -1,6 +1,6 @@
 use super::auth::User;
 use image::metadata::Orientation;
-use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
     ffi::CStr,
     fs::OpenOptions,
@@ -96,11 +96,14 @@ fn read_image(path: &Path) -> Option<(DynamicImage, Orientation)> {
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits.clone());
+    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
     let mut decoder = reader.into_decoder().ok()?;
     // The rest is what `ImageReader::decode` does.
     limits.reserve(decoder.total_bytes()).ok()?;
     decoder.set_limits(limits).ok()?;
-    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    // Cameras write JPEG. A WebP can claim a note of 4 GB, which the limits do not cover.
+    let turn = jpeg.then(|| decoder.orientation().ok()).flatten();
+    let turn = turn.unwrap_or(Orientation::NoTransforms);
     Some((DynamicImage::from_decoder(decoder).ok()?, turn))
 }
 
@@ -431,24 +434,33 @@ mod tests {
     /// A camera held upright stores the picture on its side and notes that.
     #[test]
     fn a_picture_comes_with_the_way_to_turn_it() {
+        use image::codecs::{jpeg::JpegEncoder, webp::WebPEncoder};
         use image::ImageEncoder;
-        let stored = image::RgbImage::new(64, 32);
-        let name = format!("workspace-lock-picture-{}.jpg", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        for (note, turn) in [(1, Orientation::NoTransforms), (6, Orientation::Rotate90)] {
-            let file = std::fs::File::create(&path).unwrap();
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
+        fn store(mut encoder: impl ImageEncoder, note: u8) {
             // One entry: tag 0x0112, a short.
             let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
             exif.extend([note, 0, 0, 0, 0, 0, 0, 0]);
             encoder.set_exif_metadata(exif).unwrap();
+            let picture = image::RgbImage::new(64, 32);
             encoder
-                .write_image(&stored, 64, 32, image::ExtendedColorType::Rgb8)
+                .write_image(&picture, 64, 32, image::ExtendedColorType::Rgb8)
                 .unwrap();
-            let (picture, turned) = read_image(&path).unwrap();
-            assert_eq!((picture.width(), picture.height()), (64, 32));
-            assert_eq!(turned, turn);
         }
+        let name = format!("workspace-lock-picture-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file = || std::fs::File::create(&path).unwrap();
+        let turn = || {
+            let (picture, turn) = read_image(&path).unwrap();
+            assert_eq!((picture.width(), picture.height()), (64, 32));
+            turn
+        };
+        store(JpegEncoder::new(file()), 1);
+        assert_eq!(turn(), Orientation::NoTransforms);
+        store(JpegEncoder::new(file()), 6);
+        assert_eq!(turn(), Orientation::Rotate90);
+        // Not read, see `read_image`.
+        store(WebPEncoder::new_lossless(file()), 6);
+        assert_eq!(turn(), Orientation::NoTransforms);
         std::fs::remove_file(&path).unwrap();
     }
 

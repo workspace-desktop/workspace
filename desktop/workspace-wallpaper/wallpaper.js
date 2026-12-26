@@ -343,7 +343,7 @@ function decodeTile(path, target) {
 // the bound is on pixels, not on either edge: a 20000×2000 panorama for five
 // screens is 40 Mpx and fine, a 16384×16384 square is 268 Mpx (a gigabyte) and
 // is not a wallpaper. 100 Mpx is well above any spanning image and caps the
-// transient at 400 MB.
+// transient at 400 MB, or twice that for a tiled photo that has to be turned.
 const MAX_IMAGE_PIXELS = 100_000_000;
 function imageSizeSane(path) {
     const info = GdkPixbuf.Pixbuf.get_file_info(path);

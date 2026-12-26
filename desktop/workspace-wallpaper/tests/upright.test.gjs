@@ -1,7 +1,6 @@
 // A wallpaper stands the way up the camera held it, at the size the screen needs.
 // Run: gjs -m desktop/workspace-wallpaper/tests/upright.test.gjs
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import System from 'system';
 
