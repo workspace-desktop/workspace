@@ -257,18 +257,46 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `never`. Settings lists the marked items and deletes nothing.
 
 Every level keeps the same protections. Cleanup stays on one mount. It keeps
-items in use, read-only folders, Git metadata, bare repositories, Git clones,
-whole projects directly under `~/Projects`, and worktrees with uncommitted,
-untracked or ignored files, with a submodule repository, or with a commit
-that no other branch or remote contains. A commit that only the history of
-that worktree knows goes with it, as with `git worktree remove`. It looks for
-open files, working folders, running programs, loaded libraries and folders
-that a sandbox, container or overlay mount uses. While Bubblewrap runs with an
-overlay, or an overlay mount names a folder with a relative path, everything
-stays. It checks installed commands, app launchers, user
-services and scheduled jobs for paths to the item, with and without the mark.
-It checks again right before it deletes each item. When it cannot read an
-item, the item stays.
+items in use, read-only folders, bare repositories, other Git metadata and
+whole projects directly under `~/Projects`. It looks for open files, working
+folders, running programs, loaded libraries and folders that a sandbox,
+container or overlay mount uses. While Bubblewrap runs with an overlay, or an
+overlay mount names a folder with a relative path, everything stays. It checks
+installed commands, app launchers, user services and scheduled jobs for paths
+to the item, with and without the mark. It checks again right before it deletes
+each item. When it cannot read an item, the item stays.
+
+Cleanup checks each Git clone and worktree in a marked item, also in the
+folders below. The item goes when nothing in them is the only copy of
+somebody's work.
+
+* A worktree needs a commit that another branch or a remote contains, and no
+  Git refs of its own. Cleanup also removes its registration.
+* In a clone every branch, tag, stash, note and other ref has to lead to
+  commits that came from a remote on the network. A remote in a folder on this
+  computer does not count, and neither does a clone made from one. A tag on no
+  branch is fine when its commits are older than the clone, because `git clone`
+  fetches such tags. A clone stays while a worktree of it is somewhere else.
+* Both stay with changed, staged or untracked files, with repositories of
+  submodules, and while Git is in the middle of something such as a merge.
+  A tracked file that is missing keeps nothing, because the commit has it.
+* Files that Git ignores go with the item, as with `git worktree remove`. The
+  `.gitignore` files and `info/exclude` count, your global list does not. A
+  single ignored file that can hold settings or keys keeps the item: `.env`,
+  `.env.*` except `.example`, `.sample`, `.template` and `.dist`, `.envrc`,
+  `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
+  `id_rsa`, `id_ecdsa` and `id_ed25519`. Cleanup does not look for these in a
+  folder that Git ignores as a whole, such as `node_modules`.
+* Git data below a folder with a valid `CACHEDIR.TAG`, such as Cargo's `git`
+  folder, needs no check.
+* An item with more than 256 repositories stays.
+
+A commit that only the history of a clone or worktree knows goes with it.
+Cleanup cannot see when a repository elsewhere borrows objects from a clone,
+as after `git clone --shared`.
+
+An unmarked item in an `untouched` space stays when it has a clone, a worktree
+below the top, or a worktree with a missing or ignored file.
 
 ### Risks of the untouched level
 
