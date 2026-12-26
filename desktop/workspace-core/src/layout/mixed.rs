@@ -102,7 +102,7 @@ impl Mixed {
             // EVERY snapshot placement is already-decided — including dialogs the user
             // manually tiled — so the auto-float check must not re-evaluate any of them.
             auto_handled: snap.items.iter().map(|(id, _, _)| *id).collect(),
-            needs_recenter: HashSet::new(),
+            needs_recenter: &floating & &snap.undrawn(),
             floating,
         }
     }

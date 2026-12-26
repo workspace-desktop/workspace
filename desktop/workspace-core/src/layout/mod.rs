@@ -449,6 +449,15 @@ pub struct LayoutSnapshot {
     pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
 }
 
+impl LayoutSnapshot {
+    /// The windows that have not drawn yet. A layout built from this places them once
+    /// they do, as the one before would have.
+    fn undrawn(&self) -> std::collections::HashSet<WinId> {
+        let undrawn = self.items.iter().filter(|(_, rect, _)| rect.is_empty());
+        undrawn.map(|(id, _, _)| *id).collect()
+    }
+}
+
 /// One entry of a [`LayoutSnapshot`]: which window, where it was, and how it was placed.
 pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
 
@@ -1362,7 +1371,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         return Box::new(smeary::Smeary::from_snapshot(&snap, axis));
     }
     if kind == LayoutKind::Chill {
-        return Box::new(chill::Chill::default());
+        return Box::new(chill::Chill::from_snapshot(&snap));
     }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
@@ -1378,7 +1387,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
-        None => Box::new(floating::Floating::default()),
+        None => Box::new(floating::Floating::from_snapshot(&snap)),
     }
 }
 

@@ -193,12 +193,18 @@ impl Desk {
 
     /// A window that has not drawn anything yet.
     fn create(&mut self) -> (usize, Window) {
+        self.create_over(None)
+    }
+
+    /// The same, as a dialog of the window in slot `parent`.
+    fn create_over(&mut self, parent: Option<usize>) -> (usize, Window) {
         let slot = self.windows.len();
         let q = self.queue.handle();
         let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
         let shell = self.app.shell.as_ref().unwrap();
         let xdg = shell.get_xdg_surface(&surface, &q, ());
         let top = xdg.get_toplevel(&q, slot);
+        top.set_parent(parent.map(|slot| &self.windows[slot].2));
         surface.commit();
         self.windows.push((surface, xdg, top));
         let known: Vec<_> = self.data.state.space.elements().cloned().collect();
@@ -1151,6 +1157,68 @@ fn an_open_window_keeps_its_place_in_a_floating_layout() {
             layout.adopt(space, area, window.clone(), true)
         });
         assert_eq!(desk.at(&window), Some((1100, 42).into()), "{mode}, a bar");
+    }
+}
+
+/// The layout changes after a window opened and before it draws, as when Settings asks
+/// whether to keep a profile.
+#[test]
+fn a_window_that_opens_while_the_layout_changes_gets_its_place() {
+    let middle = |r: Rectangle<i32, Logical>| (r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2);
+    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+    let rect = |desk: &Desk, w: &Window| Rectangle::new(desk.at(w).unwrap(), w.geometry().size);
+    let free = ["floating", "rio", "chill"];
+    let all = ["floating", "rio", "chill", "mixed", "smeary"];
+    for (old, new) in all.iter().flat_map(|o| all.iter().map(move |n| (o, n))) {
+        let kind = LayoutKind::from_mode(new).unwrap();
+        for hidden in [false, true] {
+            let change = |desk: &mut Desk, slot| {
+                if hidden {
+                    desk.state().activate_workspace(1);
+                    desk.state().set_workspace_layout(0, kind);
+                    desk.draw(slot);
+                    desk.state().activate_workspace(0);
+                } else {
+                    desk.state().set_workspace_layout(0, kind);
+                }
+            };
+            let mut desk = Desk::new(old);
+            let (parent, p) = desk.open();
+            let (dialog, d) = desk.create_over(Some(parent));
+            change(&mut desk, dialog);
+            desk.draw(parent);
+            desk.draw(dialog);
+            let (p, d) = (rect(&desk, &p), rect(&desk, &d));
+            assert!(
+                near(middle(p), middle(d)),
+                "{old} to {new}, {hidden}: {d:?} over {p:?}"
+            );
+            if !free.contains(old) || !free.contains(new) {
+                continue;
+            }
+            for others in [false, true] {
+                let mut desk = Desk::new(old);
+                let other = others.then(|| desk.open().1);
+                let (slot, w) = desk.create();
+                change(&mut desk, slot);
+                desk.draw(slot);
+                let area = desk.state().work_area_for("DP-1").rect;
+                let mut all = rect(&desk, &w);
+                // Chill puts it beside the other one, with both in the middle.
+                if let Some(other) = other.filter(|_| *new == "chill") {
+                    let other = rect(&desk, &other);
+                    assert!(
+                        !other.overlaps(all),
+                        "{old}, {hidden}: {all:?} on {other:?}"
+                    );
+                    all = all.merge(other);
+                }
+                assert!(
+                    near(middle(area), middle(all)),
+                    "{old} to {new}, {hidden}: {all:?}"
+                );
+            }
+        }
     }
 }
 
