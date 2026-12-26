@@ -2772,6 +2772,115 @@ fn a_maximised_window_is_still_a_tile_after_its_monitor_slept() {
     assert_eq!(tile(&mut desk), Some((true, false)));
 }
 
+/// A maximised window of a monitor that sleeps is a tile beside the window of the next one.
+/// It is maximised again when its monitor is back, also when its workspace is hidden then, and
+/// goes to its tile when the user ends that.
+#[test]
+fn a_maximised_window_that_had_company_meanwhile_is_maximised_again() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    for (mode, hidden) in [
+        ("tiled", false),
+        ("tiled", true),
+        ("mixed", false),
+        ("mixed", true),
+        ("smeary", false),
+        ("smeary", true),
+    ] {
+        let case = format!("{mode}, hidden: {hidden}");
+        let mut desk = Desk::new(mode);
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        let tile = desk.app.sizes[&slot];
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        desk.point((1900.0, 400.0));
+        let (beside, _) = desk.open();
+        desk.draw(beside);
+        let look = |desk: &mut Desk| {
+            while desk.state().layout_anim_active() {
+                desk.state().arrange_all();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            desk.state().arrange_all();
+            desk.pump();
+            let top = w.toplevel().unwrap();
+            let max = top.with_pending_state(|s| s.states.contains(State::Maximized));
+            (desk.screen(&w), max, desk.app.sizes[&slot], desk.at(&w))
+        };
+        let full = desk.state().maximize_area_for("DP-1");
+        let on = |name: &str| Some(name.to_string());
+        let size = (full.size.w, full.size.h);
+        let maximised = (on("DP-1"), true, size, Some(full.loc));
+        assert_eq!(look(&mut desk), maximised, "{case}");
+
+        let main = desk.screen_goes("DP-1", None);
+        desk.draw(slot);
+        let (screen, max, size, at) = look(&mut desk);
+        assert_eq!((screen, max), (on("DP-2"), false), "{case}: {at:?}");
+        assert!(size.0 < full.size.w, "{case}: {size:?}");
+        if hidden {
+            desk.state().activate_workspace(1);
+        }
+        desk.screen_returns(&main);
+        if hidden {
+            desk.state().activate_workspace(0);
+        }
+        desk.draw(slot);
+        assert_eq!(look(&mut desk), maximised, "{case}");
+
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        let there = (on("DP-1"), false, tile, Some((8, 8).into()));
+        assert_eq!(look(&mut desk), there, "{case}");
+    }
+}
+
+/// A window that the user no longer has maximised since its monitor sleeps stays where it is.
+#[test]
+fn a_window_the_user_unmaximised_meanwhile_stays() {
+    for mode in ["tiled", "smeary", "floating"] {
+        let mut desk = Desk::new(mode);
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        let main = desk.screen_goes("DP-1", None);
+        desk.draw(slot);
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        desk.draw(slot);
+        desk.screen_returns(&main);
+        assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"), "{mode}");
+    }
+}
+
+/// An app ends the maximise of its fullscreen window while the monitor sleeps. The window
+/// still covers that monitor afterwards.
+#[test]
+fn a_fullscreen_window_goes_back_when_its_app_no_longer_has_it_maximised() {
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    crate::state::with_test_layout(in_place, || {
+        let mut desk = Desk::new("tiled");
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        desk.windows[slot].2.set_maximized();
+        desk.windows[slot].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(slot);
+        let main = desk.screen_goes("DP-1", None);
+        desk.draw(slot);
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        desk.draw(slot);
+        assert_eq!(desk.at(&w), Some((1280, 0).into()));
+        desk.screen_returns(&main);
+        assert_eq!(desk.at(&w), Some((0, 0).into()));
+        assert!(crate::layout::is_fullscreen(&w));
+    });
+}
+
 /// While the main monitor sleeps, the user makes a tile float on the other screen and goes to
 /// another workspace. The window still floats once the monitor is back.
 #[test]
