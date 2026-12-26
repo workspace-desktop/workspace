@@ -35,7 +35,8 @@ fn on_screen_of(space: &Space<Window>, area: LayoutArea, window: &Window) -> boo
 }
 
 /// Where a window that is open already goes: it stays where the user had it, moved only
-/// as far as the screen of `area` needs.
+/// as far as the screen of `area` needs. It may hang over an edge, but its title bar is
+/// never under a bar at the top.
 fn kept_place(
     space: &Space<Window>,
     area: LayoutArea,
@@ -53,7 +54,7 @@ fn kept_place(
         .filter_map(|o| space.output_geometry(o))
         .any(|screen| screen.contains(area.rect.loc) && screen.contains(centre));
     Some(if here && fitted == size {
-        at
+        Point::from((at.x, at.y.max(area.rect.loc.y)))
     } else {
         super::clamp_into(at, fitted, area.rect)
     })

@@ -3278,8 +3278,8 @@ impl WorkspaceCore {
                 // Only move a window that some OTHER screen is holding. "This layout
                 // does not track it" is not evidence of anything on its own: a purely
                 // floating layout tracks nothing at all by design, and treating that as
-                // misfiled would re-map every floating window to the work-area origin
-                // on every single arrange, rewriting z-order each time.
+                // misfiled would re-map every floating window on every single arrange,
+                // rewriting z-order each time.
                 let misfiled = self.workspaces[idx]
                     .layouts
                     .iter()
