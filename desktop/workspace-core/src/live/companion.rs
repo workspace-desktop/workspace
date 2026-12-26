@@ -527,7 +527,8 @@ impl WorkspaceCore {
                 .filter_map(|w| self.shown_rect(w, scene.output))
                 .collect();
             let window = self.focused_window();
-            let focused = window.as_ref().and_then(|w| self.space.element_geometry(w));
+            let focused = window.as_ref();
+            let focused = focused.and_then(|w| self.shown_rect(w, scene.output));
             let caret = window.as_ref().zip(focused).and_then(|(w, r)| {
                 let mut caret = self.live.fields.cursor(w)?;
                 caret.loc += r.loc - w.geometry().loc;

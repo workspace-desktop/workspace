@@ -363,29 +363,83 @@ fn a_dragged_window_stays_in_its_strip() {
 }
 
 /// A window that opens while a tile is dragged gives that tile another place, and the tile
-/// stays at the pointer until the drop.
+/// stays at the pointer until the drop. It leaves the pointer when its app goes fullscreen.
 #[test]
 fn a_dragged_tile_stays_at_the_pointer_when_a_window_opens() {
-    for mode in ["tiled", "mixed", "smeary"] {
-        let mut desk = Desk::new(mode);
-        let windows = [0, 1].map(|_| {
-            let (slot, window) = desk.open();
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    crate::state::with_test_layout(in_place, || {
+        for (mode, covers) in ["tiled", "mixed", "smeary"]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let mut desk = Desk::new(mode);
+            let windows = [0, 1].map(|_| {
+                let (slot, window) = desk.open();
+                desk.draw(slot);
+                window
+            });
+            desk.draw(0);
+            desk.glide();
+            let from = desk.at(&windows[0]).unwrap();
+            desk.drag(&windows[0], (700.0, 300.0));
+            let held = Point::from((700 - 40, 300 - 40));
+            assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
+            let (slot, _) = desk.create();
+            assert_eq!(desk.at(&windows[0]), Some(held), "{mode}, not drawn yet");
             desk.draw(slot);
-            window
-        });
-        desk.glide();
-        let from = desk.at(&windows[0]).unwrap();
-        desk.drag(&windows[0], (700.0, 300.0));
-        let held = Point::from((700 - 40, 300 - 40));
-        assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
-        let (slot, _) = desk.open();
-        desk.draw(slot);
-        desk.state().arrange_all();
-        assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
-        desk.state().cancel_pointer_grab();
-        desk.glide();
-        assert_ne!(desk.at(&windows[0]), Some(held), "{mode}: from {from:?}");
-    }
+            desk.state().arrange_all();
+            assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
+            if covers {
+                desk.windows[0].2.set_fullscreen(None);
+                desk.pump();
+                desk.state().arrange_all();
+                assert_eq!(desk.at(&windows[0]), Some((0, 0).into()), "{mode}");
+            }
+            desk.state().cancel_pointer_grab();
+            desk.glide();
+            let at = desk.at(&windows[0]);
+            assert_ne!(at, Some(held), "{mode}: from {from:?}");
+            assert_eq!(at == Some((0, 0).into()), covers, "{mode}: {at:?}");
+        }
+    });
+}
+
+/// A picture and a video of a window that reaches over the other screen are taken on its own.
+/// A mirror shows the strip of its source.
+#[test]
+fn a_window_over_the_edge_is_captured_on_its_own_screen() {
+    use crate::recording::RecordWhat;
+    each(|mut strip, case| {
+        strip.pan_over();
+        let (i, seen) = strip.hanging();
+        let window = strip.lanes[i].clone();
+        let id = window_state(&window).unwrap().id as u32;
+        let [on, _] = strip.areas();
+        let screens = strip.screens;
+        let state = strip.desk.state();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let note = asked.clone();
+        state.screenshot_hook = Some(std::rc::Rc::new(
+            move |_: &mut WorkspaceCore, area, _: &std::path::Path, on: Option<&str>| {
+                *note.borrow_mut() = area.zip(on.map(String::from));
+            },
+        ));
+        state.screenshot_window(id, "test", false, crate::screenshot::Pointer::Off);
+        let whole = state.space.element_geometry(&window).unwrap();
+        let picture = Some((whole, screens[0].to_string()));
+        assert_eq!(asked.take(), picture, "{case}");
+        let (output, place, area) = state.recorded_area(&RecordWhat::Window(id)).unwrap();
+        assert_eq!((output.name().as_str(), place), (screens[0], on), "{case}");
+        assert_eq!(Some(area), whole.intersection(on), "{case}");
+        let part = Rectangle::new(seen, (10, 10).into());
+        let (output, ..) = state.recorded_area(&RecordWhat::Area(part)).unwrap();
+        assert_eq!(output.name(), screens[0], "{case}");
+        for (source, shown) in screens.into_iter().zip([true, false]) {
+            let mirrors = &mut state.displays.mirrors;
+            mirrors.insert("DP-4".into(), source.into());
+            assert_eq!(state.shown_on(&window, "DP-4"), shown, "{case}, {source}");
+        }
+    });
 }
 
 /// Neither the slide to another workspace nor the frame around a window the user is about to

@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
+use smithay::output::Output;
 use smithay::utils::{Buffer as BufferCoord, Logical, Rectangle, Size};
 
 use crate::screenshot::{CaptureScene, CaptureSink, CaptureTarget};
@@ -498,6 +499,59 @@ impl CaptureSink for FrameSink<'_> {
 }
 
 impl WorkspaceCore {
+    /// The screen that holds `what`, its place, and the area to record on it. Both in global
+    /// coordinates.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn recorded_area(
+        &self,
+        what: &RecordWhat,
+    ) -> Result<(Output, Rectangle<i32, Logical>, Rectangle<i32, Logical>), String> {
+        let outputs: Vec<_> = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.clone(), g)))
+            .collect();
+        let mut on = None;
+        let region = match what {
+            RecordWhat::Output(name) => outputs
+                .iter()
+                .find(|(o, _)| o.name() == *name)
+                .map(|(_, g)| *g)
+                .ok_or_else(|| format!("no screen named {name}"))?,
+            RecordWhat::Area(r) => *r,
+            RecordWhat::Window(id) => {
+                let window = self
+                    .space
+                    .elements()
+                    .find(|w| crate::layout::window_state(w).is_some_and(|s| s.id as u32 == *id))
+                    .cloned()
+                    .ok_or("that window is not on this workspace")?;
+                let loc = self
+                    .space
+                    .element_location(&window)
+                    .ok_or("that window has no place")?;
+                // The middle of one in a strip can be over the next screen, which does not
+                // show it.
+                on = Some(self.output_name_for_window(&window));
+                Rectangle::new(loc, window.geometry().size)
+            }
+        };
+        let center =
+            region.loc + smithay::utils::Point::from((region.size.w / 2, region.size.h / 2));
+        let (output, geo) = outputs
+            .iter()
+            .find(|(o, g)| match &on {
+                Some(name) => o.name() == *name,
+                None => g.contains(center),
+            })
+            .cloned()
+            .ok_or("the area is on no screen")?;
+        // Clamped to that screen: the capture path crops to it anyway, and the
+        // encoder must know the real size from the first frame.
+        let region = region.intersection(geo).ok_or("the area is on no screen")?;
+        Ok((output, geo, region))
+    }
+
     /// Start a recording. `Ok(())` once the recorder runs and the first frame is
     /// on its way; `Err` says why not.
     pub fn start_recording(&mut self, req: RecordRequest, owner: u64) -> Result<(), String> {
@@ -516,43 +570,7 @@ impl WorkspaceCore {
         if self.capture_hook.is_none() {
             return Err("this backend cannot capture".into());
         }
-        // The area, in global coordinates, and the screen that holds it.
-        let outputs: Vec<_> = self
-            .space
-            .outputs()
-            .filter_map(|o| self.space.output_geometry(o).map(|g| (o.clone(), g)))
-            .collect();
-        let region = match &what {
-            RecordWhat::Output(name) => outputs
-                .iter()
-                .find(|(o, _)| o.name() == *name)
-                .map(|(_, g)| *g)
-                .ok_or_else(|| format!("no screen named {name}"))?,
-            RecordWhat::Area(r) => *r,
-            RecordWhat::Window(id) => {
-                let window = self
-                    .space
-                    .elements()
-                    .find(|w| crate::layout::window_state(w).is_some_and(|s| s.id as u32 == *id))
-                    .cloned()
-                    .ok_or("that window is not on this workspace")?;
-                let loc = self
-                    .space
-                    .element_location(&window)
-                    .ok_or("that window has no place")?;
-                Rectangle::new(loc, window.geometry().size)
-            }
-        };
-        let center =
-            region.loc + smithay::utils::Point::from((region.size.w / 2, region.size.h / 2));
-        let (output, geo) = outputs
-            .iter()
-            .find(|(_, g)| g.contains(center))
-            .cloned()
-            .ok_or("the area is on no screen")?;
-        // Clamped to that screen: the capture path crops to it anyway, and the
-        // encoder must know the real size from the first frame.
-        let region = region.intersection(geo).ok_or("the area is on no screen")?;
+        let (output, geo, region) = self.recorded_area(&what)?;
         if region.size.w < MIN_SIDE || region.size.h < MIN_SIDE {
             return Err(format!(
                 "the area must be at least {MIN_SIDE} by {MIN_SIDE}"

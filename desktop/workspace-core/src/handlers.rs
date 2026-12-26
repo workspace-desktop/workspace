@@ -706,6 +706,7 @@ impl XdgShellHandler for WorkspaceCore {
         self.with_layout_in(&out, at, |layout, space, area| {
             layout.map_new(space, area, window)
         });
+        self.keep_tile_in_hand();
         let animate = self.window_animations();
         self.polish.note_opened(id, animate);
         // The neighbours a tiled map just reflowed glide to their new tiles.
@@ -2409,7 +2410,8 @@ impl WorkspaceCore {
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
             // After set_grab, whose teardown of another drag clears this.
-            self.tile_in_hand = crate::layout::window_state(&moved).map(|s| s.id);
+            let id = crate::layout::window_state(&moved).map(|s| s.id);
+            self.tile_in_hand = id.map(|id| (id, initial_window_location));
         }
         // The user moves it now: a late commit of an earlier resize must not pull
         // it back. After set_grab, whose teardown of a live resize starts a wait.

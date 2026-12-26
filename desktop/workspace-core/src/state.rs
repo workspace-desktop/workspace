@@ -158,9 +158,9 @@ pub struct WorkspaceCore {
     /// `start_time`-relative instant the current preview ZONE appeared, for the
     /// pill's fade/scale-in animation. Reset when the drop zone changes.
     pub drag_preview_since: Option<std::time::Duration>,
-    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries. Until the drop it
-    /// stays with the layout it was taken from, whatever screen it is over.
-    pub tile_in_hand: Option<crate::layout::WinId>,
+    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries, and where. Until the
+    /// drop it stays with the layout it was taken from, whatever screen it is over.
+    pub tile_in_hand: Option<(crate::layout::WinId, Point<i32, Logical>)>,
     /// Persistent solid-color buffer backing the drop pill — reused across frames so
     /// its render-element id is stable for damage tracking.
     pub drop_pill: SolidColorBuffer,
@@ -2712,11 +2712,13 @@ impl WorkspaceCore {
     }
 
     /// Whether the screen `name` shows `window` where it lies. A strip ends at the edge
-    /// of its screen; any other window hangs over onto the next one.
+    /// of its screen; any other window hangs over onto the next one. A mirror shows what
+    /// its source shows.
     pub fn shown_on(&self, window: &Window, name: &str) -> bool {
         let loc = self.space.element_location(window);
         let strip = loc.and_then(|loc| self.strip_screen(window, loc));
-        strip.is_none_or(|screen| screen == name)
+        let source = self.displays.mirror_source(name);
+        strip.is_none_or(|screen| screen == source.map_or(name, String::as_str))
     }
 
     /// The rectangle of `window`, if a part of it is to be seen on `output`.
@@ -2922,20 +2924,11 @@ impl WorkspaceCore {
         // hidden or a window was minimised): fit them again before the layouts
         // run, so a layout and the sweep below see the snaps where they hold.
         let refitted = self.snap_refit_all();
-        // The tile in the user's hand stays where it is, on top of the others. A strip puts
-        // all its tiles back into their lanes, in every picture of a glide.
-        let hand = self.tile_in_hand.and_then(|id| {
-            let held = |w: &&Window| crate::layout::window_state(w).is_some_and(|s| s.id == id);
-            let window = self.space.elements().find(held)?;
-            Some((window.clone(), self.space.element_location(window)?))
-        });
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
         }
-        if let Some((window, at)) = hand {
-            self.space.map_element(window, at, false);
-        }
+        self.keep_tile_in_hand();
         self.reveal.windows_changed = true;
         // The tiled states follow OWNERSHIP, decided here where every layout is
         // visible: a window no tiled tree tracks is a float — on a floating screen
@@ -3357,6 +3350,20 @@ impl WorkspaceCore {
         self.queue_redraw();
     }
 
+    /// A layout that arranges puts the tile in the user's hand into its place too, a strip in
+    /// every picture of a glide. Puts it back into the hand, on top of the others. One that
+    /// fills the screen by now stays there.
+    pub(crate) fn keep_tile_in_hand(&mut self) {
+        let Some((id, at)) = self.tile_in_hand else {
+            return;
+        };
+        let held = |w: &&Window| crate::layout::window_state(w).is_some_and(|s| s.id == id);
+        let window = self.space.elements().find(held).cloned();
+        if let Some(window) = window.filter(|w| crate::screenfit::fill_of(w).is_none()) {
+            self.space.map_element(window, at, false);
+        }
+    }
+
     /// Put every window in the layout of the screen it is actually ON.
     ///
     /// A window can end up tracked by one screen's layout while sitting on another —
@@ -3380,7 +3387,7 @@ impl WorkspaceCore {
                 if self.reconcile_exempt.contains_key(&id) {
                     return None; // the drop decided; its committed size is not yet the truth
                 }
-                if self.tile_in_hand == Some(id) {
+                if self.tile_in_hand.is_some_and(|(held, _)| held == id) {
                     return None; // the drop decides
                 }
                 // A snap whose screen moved (outputs rearranged, the window did
@@ -4928,7 +4935,9 @@ impl WorkspaceCore {
             return;
         };
         let geo = Rectangle::new(loc, window.geometry().size);
-        self.take_screenshot_on(Some(geo), name, None, from_shot, pointer);
+        // The middle of one in a strip can be over the next screen, which does not show it.
+        let screen = self.output_name_for_window(&window);
+        self.take_screenshot_on(Some(geo), name, Some(&screen), from_shot, pointer);
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".
