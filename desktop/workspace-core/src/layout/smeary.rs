@@ -547,7 +547,12 @@ impl Smeary {
     fn clamp_view(&mut self, view_len: i32) {
         let lanes = self.lane_positions(view_len);
         if let Some(&(anchor, _)) = lanes.get(self.active) {
-            self.view_off = Self::clamp_off(self.view_off, anchor, &lanes, view_len);
+            let to = Self::clamp_off(self.view_off, anchor, &lanes, view_len);
+            // The strip got shorter on the way: from here on to its new end.
+            if self.glide.is_some_and(|g| (g.to - to).abs() >= 0.5) {
+                self.glide_to(to);
+            }
+            self.view_off = to;
         }
     }
 
@@ -1063,7 +1068,7 @@ impl Layout for Smeary {
     }
 
     fn anim_active(&self) -> bool {
-        self.glide.is_some_and(|g| g.progress() < 1.0)
+        self.glide.is_some()
     }
 
     fn focus(&mut self, win: WinId) -> bool {
@@ -1456,6 +1461,31 @@ mod tests {
             assert!(!t.focus(1));
             assert!(!t.anim_active());
         }
+    }
+
+    /// The last picture of a glide comes a little before its end. One more arrange puts the
+    /// windows there.
+    #[test]
+    fn a_glide_lasts_until_an_arrange_has_seen_its_end() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        s.focus(3);
+        let long_ago = Instant::now() - std::time::Duration::from_secs(60);
+        s.glide.as_mut().unwrap().since = long_ago;
+        assert!(s.anim_active());
+        s.arrange(&mut Space::default(), area(1000, 600));
+        assert!(!s.anim_active());
+    }
+
+    #[test]
+    fn a_glide_ends_inside_a_strip_that_got_shorter() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        s.focus(3);
+        s.remove_tile(1);
+        s.remove_tile(2);
+        s.clamp_view(s.view_len);
+        assert_eq!((s.glide.unwrap().to, s.view_off), (0.0, 0.0));
     }
 
     #[test]

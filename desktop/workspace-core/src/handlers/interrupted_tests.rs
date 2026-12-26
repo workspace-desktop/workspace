@@ -700,6 +700,26 @@ fn a_prompt_puts_a_dragged_tile_back() {
     assert_ne!((desk.at(&a), desk.at(&b)), before);
 }
 
+/// A screen becomes a copy of another one while its strip glides. Nothing arranges that
+/// strip any more, and the frame loop does not wait for it.
+#[test]
+fn a_strip_that_is_not_shown_does_not_keep_the_frames_coming() {
+    let mut desk = Desk::new("smeary");
+    let side = desk.side.clone();
+    desk.state().space.map_output(&side, (0, 800));
+    desk.point((600.0, 1200.0));
+    let windows = [(); 3].map(|_| desk.open().1);
+    while desk.state().layout_anim_active() {
+        desk.state().arrange_all();
+    }
+    desk.focus(&windows[0]);
+    assert!(desk.state().layout_anim_active());
+    let mirrors = &mut desk.state().displays.mirrors;
+    mirrors.insert("DP-2".into(), "DP-1".into());
+    desk.state().arrange_all();
+    assert!(!desk.state().layout_anim_active());
+}
+
 #[test]
 fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     // A tile in the hand.
