@@ -2,6 +2,7 @@
 use super::*;
 
 const URL: &str = "https://example.invalid/x.git";
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
 const OLD: &str = "2020-01-01T00:00:00Z";
 
 struct Fixture {
@@ -148,9 +149,18 @@ fn saved_commits() {
         git(&fetched, &["tag", "-d", "loose", "signed"]);
         let line = format!("{commit_id}\t\ttag 'loose' of example.invalid:x\n");
         fs::write(fetched.join(".git/FETCH_HEAD"), line).unwrap();
+        // An old tag without its history, and nothing says any more who sent it.
+        let cut = f.clone("cut", &["--depth", "1"]);
+        let origin = format!("file://{}", f.home.join("origin").display());
+        git(
+            &cut,
+            &["fetch", "-q", "--depth", "1", &origin, "tag", "loose"],
+        );
+        fs::remove_file(cut.join(".git/FETCH_HEAD")).unwrap();
         f.expect(&[
             ("full", ""),
             ("shallow", ""),
+            ("cut", ""),
             ("tag", ""),
             ("below", ""),
             ("fetched", ""),
@@ -380,6 +390,14 @@ fn nested_worktrees() {
             &clone,
             &["worktree", "add", "-q", "--detach", at.to_str().unwrap()],
         );
+        // The same in a cache, where nothing checks the repository itself.
+        let cached = f.folder.join("delete-me--cached");
+        let clone = f.clone("delete-me--cached/cache/repo", &[]);
+        put(&cached.join("cache/CACHEDIR.TAG"), TAG);
+        commit(&clone, "mine");
+        let last = cached.join("lib-k");
+        let to = last.to_str().unwrap();
+        git(&clone, &["worktree", "add", "-q", "--detach", to]);
         let module = f.clone("module", &[]);
         put(
             &module.join("ignored/sub/.git"),
@@ -404,7 +422,7 @@ fn nested_worktrees() {
             ("module", "ignored/sub belongs to another repository"),
         ]);
         assert!(!f.folder.join("delete-me--named").exists());
-        assert!(clone.exists() && at.exists());
+        assert!(at.exists() && clone.exists() && last.exists());
         let mut left: Vec<_> = fs::read_dir(&admin)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -488,7 +506,6 @@ fn clones_in_use() {
 #[test]
 fn caches() {
     in_home("sweep::tests::repos::caches", || {
-        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
         let f = Fixture::new();
         for name in ["tagged", "untagged", "wrong", "linked"] {
             let cache = f.folder.join(name).join("git");
@@ -536,7 +553,7 @@ fn settings_run_nothing() {
         let f = Fixture::new();
         let ran = f.home.join("ran");
         let program = f.home.join("program");
-        let text = format!("#!/bin/sh\necho \"$0 $@\" >> '{}'\ncat\n", ran.display());
+        let text = format!("#!/bin/sh\necho \"$0 $@\" >> '{}'\n", ran.display());
         put(&program, &text);
         fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
         let run = program.to_str().unwrap();
@@ -633,18 +650,42 @@ fn late_changes() {
 fn git_folder_goes_last() {
     in_home("sweep::tests::repos::git_folder_goes_last", || {
         let f = Fixture::new();
-        for name in ["clone", "tree"] {
-            let path = match name {
-                "clone" => f.clone(name, &[]),
-                _ => f.worktree(name),
+        for name in [
+            "clone",
+            "tree",
+            "cache",
+            "clone-moved",
+            "tree-moved",
+            "cache-moved",
+        ] {
+            let path = match name.split('-').next() {
+                Some("clone") => f.clone(name, &[]),
+                Some("tree") => f.worktree(name),
+                _ => f.folder.join(name),
             };
+            if name.starts_with("cache") {
+                put(&path.join("CACHEDIR.TAG"), TAG);
+                put(&path.join("deep/file"), "");
+                git(&path, &["init", "-q", "--bare", "ignored/one"]);
+            }
             for n in 0..50 {
                 put(&path.join(format!("ignored/{n}")), "");
             }
+            if name.ends_with("moved") {
+                // Another order in the listing of the folder.
+                for file in ["CACHEDIR.TAG", ".gitignore", ".git"] {
+                    if !path.join(file).exists() {
+                        continue;
+                    }
+                    fs::rename(path.join(file), path.join("x")).unwrap();
+                    fs::rename(path.join("x"), path.join(file)).unwrap();
+                }
+            }
+            let checkout = path.join(".git").exists();
             let marked = f.mark(name);
             let preview = scan_at(&f.cfg, false, now() + 7200).unwrap();
             assert_eq!(preview.ready, 1, "{:?}", preview.items);
-            // A file that nobody may open yet stops the cleanup halfway.
+            // Two folders that may not go stop the cleanup halfway.
             let mut run = start(
                 &f.cfg,
                 true,
@@ -658,11 +699,14 @@ fn git_folder_goes_last() {
             let item = Path::new(marked.file_name().unwrap());
             let fd = child(&parent, item, OFlags::PATH).unwrap();
             let before = rustix::fs::fstat(&fd).unwrap();
-            run.own
-                .insert(rustix::fs::stat(marked.join("deep")).unwrap().st_ino);
+            for part in ["deep", "ignored"] {
+                let part = rustix::fs::stat(marked.join(part)).unwrap();
+                run.own.insert(part.st_ino);
+            }
             assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
             run.restore().map_err(Error::from).unwrap();
-            assert!(marked.join(".git").exists() && marked.join("deep/file").exists());
+            assert!(marked.join("deep/file").exists());
+            assert_eq!(marked.join(".git").exists(), checkout);
             drop(run);
             let report = f.clean();
             assert_eq!(report.ready, 1, "{:?}", report.items);
@@ -686,8 +730,7 @@ fn unmarked_items() {
         let cache = f.folder.join("cache");
         fs::create_dir(&cache).unwrap();
         git(&cache, &["init", "-q", "--bare", "one"]);
-        let tag = "Signature: 8a477f597d28d172789f06886806bc55";
-        put(&cache.join("CACHEDIR.TAG"), tag);
+        put(&cache.join("CACHEDIR.TAG"), TAG);
         let sweep = |days: u64| {
             run_in(
                 &f.cfg,

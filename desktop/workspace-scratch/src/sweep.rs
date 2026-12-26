@@ -1032,9 +1032,9 @@ impl Run<'_> {
                 self.safe(&before)?;
                 self.claim(fd, &path.join(name), &sub, &before, depth + 1)
             };
-            // When the time ends in the middle of a checkout, the next cleanup needs
-            // these to check the rest.
-            let last = [".gitignore", ".git"];
+            // When the time ends in the middle of a checkout or a cache, the next
+            // cleanup needs these to check the rest.
+            let last = ["CACHEDIR.TAG", ".gitignore", ".git"];
             each(fd, |name, _| {
                 if last.iter().any(|kept| name == Path::new(kept)) {
                     Ok(())
