@@ -341,7 +341,7 @@ impl WorkspaceCore {
                 .iter()
                 .position(|w| w.stable_id == away.workspace)
             {
-                self.move_window_to_workspace_with(window, target, None);
+                self.send_to_workspace(window, target);
             }
         }
         let target = return_rect(away, screen, self.maximize_area_for(name));

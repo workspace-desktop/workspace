@@ -270,6 +270,43 @@ pub struct WindowState {
     pub home_placement: Option<(Placement, bool)>,
 }
 
+/// Where a window has its tile, told by the windows around it: the ids of the nodes and the
+/// numbers of the lanes change while it is away ([`Layout::spot`], [`Layout::put_back`]).
+#[derive(Debug)]
+pub enum Spot {
+    Tile(tiled::TileSpot),
+    Lane(smeary::LaneSpot),
+}
+
+/// What lies before and after something in a row, the nearest first.
+#[derive(Debug, Default)]
+struct Beside<T> {
+    before: Vec<T>,
+    after: Vec<T>,
+}
+
+impl<T> Beside<T> {
+    /// What lies beside number `at` of `row`.
+    fn of(mut row: Vec<T>, at: usize) -> Self {
+        let after = row.split_off((at + 1).min(row.len()));
+        row.pop();
+        row.reverse();
+        Self { before: row, after }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.before.iter().chain(&self.after)
+    }
+
+    /// The nearest one that `find` finds something for, and whether it lies after.
+    fn nearest<F>(&self, find: impl Fn(&T, bool) -> Option<F>) -> Option<(F, bool)> {
+        (0..self.before.len().max(self.after.len())).find_map(|i| {
+            let look = |row: &[T], after| Some((find(row.get(i)?, after)?, after));
+            look(&self.before, false).or_else(|| look(&self.after, true))
+        })
+    }
+}
+
 /// The bounded area a layout may use.
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutArea {
@@ -713,6 +750,21 @@ pub trait Layout {
         self.allows_floating()
     }
 
+    /// Where `win` has its tile, for [`Self::put_back`]. None for a window that floats. `away`
+    /// are the others that have left this workspace and will be back, with their spots.
+    fn spot(&self, _win: WinId, _away: &[(WinId, &Spot)]) -> Option<Spot> {
+        None
+    }
+
+    /// `win` had its tile at `spot`, left the workspace for one of its own and is back: gives
+    /// it that place and size among the windows around it again. What the user looks at stays
+    /// in view, a tab in front of it too. With `view` a strip scrolls to where it was then.
+    /// Returns false when none of those windows is left, or the layout is another one by now.
+    /// The next arrange places the window.
+    fn put_back(&mut self, _win: WinId, _spot: &Spot, _view: bool) -> bool {
+        false
+    }
+
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
     /// now-single-child split into its parent, and renormalize sizes. (graft:
     /// Design 2) The caller still owns `Space::unmap_elem`.
@@ -991,6 +1043,9 @@ pub struct Workspace {
     /// A screen's layout was made anew while the workspace was hidden
     /// (`WorkspaceCore::file_hidden`), and has not placed its windows yet.
     pub renewed: bool,
+    /// The window that gets the keyboard when the workspace opens the next time. Without
+    /// one it is the topmost.
+    pub front: Option<WinId>,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
     /// boxed layout.
@@ -1008,6 +1063,7 @@ impl Workspace {
             fullscreen_home: false,
             opened_as_home: false,
             renewed: false,
+            front: None,
             kind: LayoutKind::Floating,
         }
     }
@@ -1024,6 +1080,7 @@ impl Workspace {
             fullscreen_home: false,
             opened_as_home: false,
             renewed: false,
+            front: None,
             kind,
         }
     }
@@ -1040,6 +1097,7 @@ impl Workspace {
             fullscreen_home: false,
             opened_as_home: false,
             renewed: false,
+            front: None,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
@@ -1116,6 +1174,27 @@ pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new
         toplevel.send_pending_configure();
     }
     space.map_element(new.clone(), loc, true);
+}
+
+/// Every order in which up to three of the windows 1 to 5 can leave a layout, each with every
+/// order in which they can come back.
+#[cfg(test)]
+fn ways_to_leave() -> impl Iterator<Item = (Vec<WinId>, Vec<WinId>)> {
+    let mut orders: Vec<Vec<WinId>> = Vec::new();
+    for a in 1..=5 {
+        orders.push(vec![a]);
+        for b in (1..=5).filter(|b| *b != a) {
+            orders.push(vec![a, b]);
+            let more = (1..=5).filter(|c| *c != a && *c != b);
+            orders.extend(more.map(|c| vec![a, b, c]));
+        }
+    }
+    orders.clone().into_iter().flat_map(move |leave| {
+        let mut backs = orders.clone();
+        backs
+            .retain(|back| back.len() == leave.len() && back.iter().all(|win| leave.contains(win)));
+        backs.into_iter().map(move |back| (leave.clone(), back))
+    })
 }
 
 #[cfg(test)]

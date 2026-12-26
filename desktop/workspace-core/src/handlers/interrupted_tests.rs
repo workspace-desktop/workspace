@@ -33,6 +33,7 @@ use crate::snap::SnapZone;
 use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
+mod places;
 mod strip;
 
 const LEFT: u32 = 0x110;

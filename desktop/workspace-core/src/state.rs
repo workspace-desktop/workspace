@@ -463,6 +463,8 @@ pub struct WorkspaceCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Where such a window had its tile there, if it was one.
+    pub home_spots: std::collections::HashMap<crate::layout::WinId, crate::layout::Spot>,
     /// Origins that were left empty. They are out of the row until their window
     /// comes back (see [`WorkspaceCore::unpark_origin`]).
     pub parked_origins: Vec<crate::layout::Workspace>,
@@ -1167,6 +1169,7 @@ impl WorkspaceCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            home_spots: std::collections::HashMap::new(),
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),

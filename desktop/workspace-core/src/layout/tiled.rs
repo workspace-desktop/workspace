@@ -33,8 +33,8 @@ use smithay::desktop::{Space, Window};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
-    Orientation, Placement, PointerAction, Side, TabBar, TabSegment, WinId,
+    set_placement, window_state, Beside, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot,
+    NodeId, Orientation, Placement, PointerAction, Side, Spot, TabBar, TabSegment, WinId,
 };
 
 /// Default for both [`gap`] and [`edge_margin`] (config `layout.gap`), in
@@ -163,9 +163,33 @@ enum Node {
     Stack { wins: Vec<WinId>, active: usize },
 }
 
+/// Where a window has its tile, for [`Tree::put_back`].
+#[derive(Debug)]
+pub struct TileSpot {
+    /// The other tabs of its tile.
+    tabs: Beside<WinId>,
+    /// The splits around its tile, from the inside out.
+    splits: Vec<SplitSpot>,
+}
+
+/// The place of a window in a split, on its own or with others in a part.
+#[derive(Debug)]
+struct SplitSpot {
+    orientation: Orientation,
+    parts: Beside<Part>,
+}
+
+/// Another part of the split of a [`SplitSpot`].
+#[derive(Debug)]
+struct Part {
+    wins: HashSet<WinId>,
+    /// The size of the window's own part, as a multiple of the size of this one.
+    share: f32,
+}
+
 /// COSMIC-shaped n-ary tiling tree, keyed entirely by [`WinId`] / [`NodeId`] so
 /// it is pure and unit-testable without any compositor objects.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Tree {
     nodes: HashMap<NodeId, Node>,
     /// Reverse index `WinId -> leaf NodeId`, kept in sync with the `Leaf` nodes
@@ -382,6 +406,178 @@ impl Tree {
         // Plain leaf: remove the node and collapse its parent.
         self.nodes.remove(&node_id);
         self.detach_from_parent(node_id);
+    }
+
+    /// Where `win` has its tile.
+    fn spot(&self, win: WinId) -> Option<TileSpot> {
+        let mut node = *self.leaves.get(&win)?;
+        let tabs = match self.nodes.get(&node)? {
+            Node::Stack { wins, .. } => {
+                Beside::of(wins.clone(), wins.iter().position(|w| *w == win)?)
+            }
+            _ => Beside::default(),
+        };
+        let mut splits = Vec::new();
+        while let Some((split, at)) = self.parent_of(node) {
+            let Some(Node::Split {
+                orientation,
+                children,
+                sizes,
+            }) = self
+                .nodes
+                .get(&split)
+                .filter(|_| splits.len() < MAX_TREE_DEPTH as usize)
+            else {
+                break;
+            };
+            let part = |(node, size): (&NodeId, &f32)| Part {
+                wins: self.windows_in(*node).into_iter().collect(),
+                share: Some(sizes[at] / size)
+                    .filter(|share| share.is_finite() && *share > 0.0)
+                    .unwrap_or(1.0),
+            };
+            splits.push(SplitSpot {
+                orientation: *orientation,
+                parts: Beside::of(children.iter().zip(sizes).map(part).collect(), at),
+            });
+            node = split;
+        }
+        Some(TileSpot { tabs, splits })
+    }
+
+    /// The windows at or below `node`, those behind a tab too, in the order of the tree.
+    fn windows_in(&self, node: NodeId) -> Vec<WinId> {
+        let mut wins = Vec::new();
+        let mut open = vec![node];
+        // Every node comes up once, unless the tree is corrupt.
+        for _ in 0..self.nodes.len() {
+            match open.pop().and_then(|node| self.nodes.get(&node)) {
+                Some(Node::Leaf { win }) => wins.push(*win),
+                Some(Node::Stack { wins: tabs, .. }) => wins.extend(tabs),
+                Some(Node::Split { children, .. }) => open.extend(children.iter().rev()),
+                None => {}
+            }
+        }
+        wins
+    }
+
+    /// What is left of `part`, for a window that was before it (`after`) or behind it: the
+    /// smallest node with all its windows that are still here. The user can have moved one of
+    /// them in between `others`, then it is the node around the nearest that has none of those.
+    fn left_of(&self, part: &Part, after: bool, others: impl Fn(&WinId) -> bool) -> Option<NodeId> {
+        let ours = |node: NodeId| {
+            let mut wins = self.windows_in(node);
+            wins.retain(|w| part.wins.contains(w));
+            wins
+        };
+        let left = ours(self.root?);
+        let nearest = if after { left.first() } else { left.last() };
+        let mut node = *self.leaves.get(nearest?)?;
+        for _ in 0..MAX_TREE_DEPTH {
+            if ours(node).len() == left.len() {
+                break;
+            }
+            let (up, _) = self.parent_of(node)?;
+            let mut wins = self.windows_in(up).into_iter();
+            if wins.any(|w| others(&w) && !part.wins.contains(&w)) {
+                break;
+            }
+            node = up;
+        }
+        Some(node)
+    }
+
+    /// Puts `win` back to `spot`. Returns false when none of the windows around it is left, or
+    /// it is in the tree already.
+    fn put_back(&mut self, win: WinId, spot: &TileSpot) -> bool {
+        if self.leaves.contains_key(&win) {
+            return false;
+        }
+        let tab = |mate: &WinId, _| {
+            let node = *self.leaves.get(mate)?;
+            let (wins, active) = match self.nodes.get(&node)? {
+                Node::Stack { wins, active } => (wins.clone(), *active),
+                _ => (vec![*mate], 0),
+            };
+            let at = wins.iter().position(|w| w == mate)?;
+            Some((node, wins, active, at))
+        };
+        if let Some(((node, mut wins, active, at), after)) = spot.tabs.nearest(tab) {
+            let at = if after { at } else { at + 1 };
+            wins.insert(at, win);
+            // The tab in front stays there.
+            let active = if at <= active { active + 1 } else { active };
+            self.nodes.insert(node, Node::Stack { wins, active });
+            self.leaves.insert(win, node);
+            return true;
+        }
+        // The innermost split around it that a window was in too.
+        let shared = |win: &WinId| {
+            let has = |split: &SplitSpot| split.parts.iter().any(|part| part.wins.contains(win));
+            spot.splits.iter().position(has)
+        };
+        let place = spot.splits.iter().enumerate().find_map(|(i, split)| {
+            let find = |part: &Part, after| {
+                let node = self.left_of(part, after, |win| shared(win).is_some())?;
+                Some((node, part.share))
+            };
+            Some((i, split.orientation, split.parts.nearest(find)?))
+        });
+        let Some((i, runs, ((part, share), after))) = place else {
+            return false;
+        };
+        // The split they were in is gone when all the others that the one around `part` has
+        // were further out.
+        let parent = self.parent_of(part);
+        let gone = parent.is_some_and(|(parent, _)| {
+            let ours = self.windows_in(part);
+            let mut others = self.windows_in(parent);
+            others.retain(|win| !ours.contains(win));
+            others.iter().filter_map(shared).min() > Some(i)
+        });
+        let leaf = self.mint();
+        self.nodes.insert(leaf, Node::Leaf { win });
+        self.leaves.insert(win, leaf);
+        if let Some((parent, at)) = parent.filter(|_| !gone) {
+            if let Some(Node::Split {
+                orientation,
+                children,
+                sizes,
+            }) = self.nodes.get_mut(&parent)
+            {
+                if *orientation == runs {
+                    let size = sizes[at] * share;
+                    let at = if after { at } else { at + 1 };
+                    children.insert(at, leaf);
+                    sizes.insert(at, size);
+                    self.normalize(parent);
+                    return true;
+                }
+            }
+        }
+        let split = self.mint();
+        let mut children = vec![part, leaf];
+        let mut sizes = vec![1.0, share];
+        if after {
+            children.reverse();
+            sizes.reverse();
+        }
+        let node = Node::Split {
+            orientation: runs,
+            children,
+            sizes,
+        };
+        self.nodes.insert(split, node);
+        self.normalize(split);
+        match parent {
+            Some((parent, at)) => {
+                if let Some(Node::Split { children, .. }) = self.nodes.get_mut(&parent) {
+                    children[at] = split;
+                }
+            }
+            None => self.root = Some(split),
+        }
+        true
     }
 
     /// Unlink `node` from its parent split (dropping the matching size weight) and
@@ -1313,6 +1509,28 @@ impl Layout for Tiled {
             space.map_element(window, area.rect.loc, true);
         }
         self.arrange(space, area);
+    }
+
+    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        let mut tree = self.tree.clone();
+        for (other, spot) in away {
+            if let Spot::Tile(spot) = spot {
+                tree.put_back(*other, spot);
+            }
+        }
+        tree.spot(win).map(Spot::Tile)
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {
+        let Spot::Tile(spot) = spot else {
+            return false;
+        };
+        let back = self.tree.put_back(win, spot);
+        if back {
+            // `forget` took it from here if it was the last one to get a tile.
+            self.last_focus.get_or_insert(win);
+        }
+        back
     }
 
     fn forget(&mut self, window: &Window) {
@@ -2988,6 +3206,205 @@ mod tests {
     }
 
     // ---- Window stacking ----
+
+    /// The tabs of the only stack, and the number of the one in front.
+    fn stack_of(t: &Tiled) -> Option<(Vec<WinId>, usize)> {
+        t.tree.nodes.values().find_map(|node| match node {
+            Node::Stack { wins, active } => Some((wins.clone(), *active)),
+            _ => None,
+        })
+    }
+
+    /// Up to three of five windows leave the tree one after the other and are put back in any
+    /// order. Then every window has its old tile again: in a row, nested, of another size, or
+    /// as a tab.
+    #[test]
+    fn windows_that_are_put_back_have_their_old_tiles() {
+        type Shape = fn(&mut Tree);
+        let shapes: [(&str, Shape); 7] = [
+            ("row", |_| {}),
+            ("sizes", |t| {
+                let root = t.root.unwrap();
+                t.resize_boundary(root, 0, 0.1);
+                t.resize_boundary(root, 2, -0.05);
+            }),
+            ("column", |t| {
+                t.relocate(4, t.leaves[&2], Side::Bottom);
+                t.relocate(5, t.leaves[&2], Side::Top);
+            }),
+            ("nested", |t| {
+                t.relocate(4, t.leaves[&2], Side::Bottom);
+                t.relocate(5, t.leaves[&4], Side::Right);
+                let split = t.parent_of(t.leaves[&5]).unwrap().0;
+                t.resize_boundary(split, 0, 0.2);
+            }),
+            ("same way", |t| t.relocate(5, t.leaves[&2], Side::Right)),
+            ("tabs", |t| {
+                t.stack_onto(t.leaves[&2], 4);
+                t.stack_onto(t.leaves[&2], 5);
+            }),
+            ("tabs in a column", |t| {
+                t.stack_onto(t.leaves[&2], 4);
+                t.relocate(5, t.leaves[&2], Side::Bottom);
+            }),
+        ];
+        let rects = |t: &Tiled| {
+            let mut rects = t.compute(area(1600, 900));
+            // A stack has its active tab last.
+            rects.sort_by_key(|(win, _)| *win);
+            rects
+        };
+        for (name, shape) in shapes {
+            let start = || {
+                let mut t = tiled_with(5);
+                shape(&mut t.tree);
+                t
+            };
+            let before = start();
+            let order = before.tree.windows_in(before.tree.root.unwrap());
+            for (leave, back) in crate::layout::ways_to_leave() {
+                let case = format!("{name}, leave {leave:?}, back {back:?}");
+                let mut t = start();
+                let mut away: Vec<(WinId, Spot)> = Vec::new();
+                for win in &leave {
+                    let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
+                    others.sort_by_key(|(win, _)| *win);
+                    let spot = t.spot(*win, &others).unwrap();
+                    t.tree.remove(*win);
+                    away.push((*win, spot));
+                }
+                for win in &back {
+                    let (_, spot) = away.iter().find(|(w, _)| w == win).unwrap();
+                    assert!(t.put_back(*win, spot, false), "{case}");
+                }
+                assert_wellformed(&t);
+                assert_eq!(t.tree.windows_in(t.tree.root.unwrap()), order, "{case}");
+                let tabs = |t: &Tiled| stack_of(t).map(|(wins, _)| wins);
+                assert_eq!(tabs(&t), tabs(&before), "{case}");
+                let (now, then) = (rects(&t), rects(&before));
+                for ((_, a), (_, b)) in now.iter().zip(&then) {
+                    let off = [
+                        a.loc.x - b.loc.x,
+                        a.loc.y - b.loc.y,
+                        a.size.w - b.size.w,
+                        a.size.h - b.size.h,
+                    ];
+                    let near = off.iter().all(|d| d.abs() <= 2);
+                    assert!(near, "{case}: {now:?} {then:?}");
+                }
+            }
+        }
+    }
+
+    /// The windows around it can change while a window is away.
+    #[test]
+    fn a_window_is_put_back_among_the_ones_that_are_there() {
+        let away = |t: &mut Tiled, win: WinId| {
+            let spot = t.spot(win, &[]).unwrap();
+            t.tree.remove(win);
+            spot
+        };
+        let order = |t: &Tiled| t.tree.windows_in(t.tree.root.unwrap());
+        let widths = |t: &Tiled| {
+            let rects = t.compute(area(1600, 900));
+            order(t)
+                .iter()
+                .map(|win| rects.iter().find(|(w, _)| w == win).unwrap().1.size)
+                .collect::<Vec<_>>()
+        };
+        // The ones beside it have closed.
+        let mut t = tiled_with(4);
+        let spot = away(&mut t, 2);
+        t.tree.remove(1);
+        t.tree.remove(3);
+        assert!(t.put_back(2, &spot, false));
+        assert_eq!(order(&t), [2, 4]);
+
+        // Another one has opened. It gets no more room than it would have.
+        let mut t = tiled_with(2);
+        let spot = away(&mut t, 2);
+        t.tree.insert(3, Some(1));
+        assert!(t.put_back(2, &spot, false));
+        assert_eq!(order(&t), [1, 2, 3]);
+        assert_eq!(widths(&t), widths(&tiled_with(3)));
+        assert!(!t.put_back(2, &spot, false), "it is there already");
+
+        // The other one of its column has closed. It has the place of the column.
+        let mut t = tiled_with(4);
+        t.tree.relocate(4, t.tree.leaves[&2], Side::Bottom);
+        let spot = away(&mut t, 2);
+        t.tree.remove(4);
+        assert!(t.put_back(2, &spot, false));
+        assert_eq!(order(&t), [1, 2, 3]);
+        assert_eq!(widths(&t), widths(&tiled_with(3)));
+
+        // The column beside it has got another window. It is still as high as all of them.
+        let mut t = tiled_with(3);
+        t.tree.relocate(3, t.tree.leaves[&2], Side::Bottom);
+        let whole = t.compute(area(1600, 900));
+        let spot = away(&mut t, 1);
+        t.tree.insert(4, None);
+        t.tree.relocate(4, t.tree.leaves[&3], Side::Bottom);
+        assert!(t.put_back(1, &spot, false));
+        assert_eq!(order(&t), [1, 2, 3, 4]);
+        assert!(t.compute(area(1600, 900)).contains(&whole[0]));
+
+        // The one beside it has got another one below it. It is beside that one, not below it.
+        let mut t = tiled_with(2);
+        let spot = away(&mut t, 1);
+        t.tree.insert(3, None);
+        t.tree.relocate(3, t.tree.leaves[&2], Side::Bottom);
+        assert!(t.put_back(1, &spot, false));
+        assert_eq!(order(&t), [1, 2, 3]);
+        let sizes = widths(&t);
+        assert_eq!(sizes[0].h, sizes[1].h);
+        assert!(sizes[0].w < sizes[2].w, "{sizes:?}");
+
+        // The user has put the one from above into its row. It still has a third of that.
+        let mut t = tiled_with(2);
+        t.tree.relocate(2, t.tree.leaves[&1], Side::Bottom);
+        t.tree.insert(3, Some(2));
+        t.tree.insert(4, Some(3));
+        let third = widths(&t)[1].w;
+        let spot = away(&mut t, 2);
+        t.tree.relocate(1, t.tree.leaves[&4], Side::Right);
+        assert!(t.put_back(2, &spot, false));
+        assert_eq!(order(&t), [2, 3, 4, 1]);
+        assert_eq!(widths(&t)[0].w, third);
+
+        // The user has pulled the column beside it apart. It has the size of the one that stayed
+        // there.
+        let mut t = tiled_with(4);
+        t.tree.relocate(3, t.tree.leaves[&2], Side::Bottom);
+        let spot = away(&mut t, 1);
+        t.tree.relocate(3, t.tree.leaves[&4], Side::Right);
+        assert!(t.put_back(1, &spot, false));
+        assert_eq!(order(&t), [1, 2, 4, 3]);
+        // The one at the edge of the screen has the wider margin.
+        let sizes = widths(&t);
+        assert!((sizes[0].w - sizes[1].w).abs() <= 8, "{sizes:?}");
+
+        // One of the other tabs has closed, or is in front now.
+        let mut t = tiled_with(4);
+        for win in 2..=4 {
+            t.tree.stack_onto(t.tree.leaves[&1], win);
+        }
+        let spot = away(&mut t, 3);
+        t.tree.remove(1);
+        t.tree.set_active(t.tree.leaves[&4], 1);
+        assert!(t.put_back(3, &spot, false));
+        assert_eq!(stack_of(&t), Some((vec![2, 3, 4], 2)));
+
+        // None of them is left, or it was alone.
+        let mut t = tiled_with(2);
+        let spot = away(&mut t, 2);
+        t.tree.remove(1);
+        t.tree.insert(5, None);
+        assert!(!t.put_back(2, &spot, false));
+        let spot = away(&mut t, 5);
+        t.tree.insert(6, None);
+        assert!(!t.put_back(5, &spot, false));
+    }
 
     #[test]
     fn stack_onto_builds_and_grows_a_stack() {

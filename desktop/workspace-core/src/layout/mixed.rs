@@ -21,7 +21,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
     set_placement, window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, Orientation,
-    Placement, PointerAction, TabBar, WinId,
+    Placement, PointerAction, Spot, TabBar, WinId,
 };
 
 /// Float + tile coexistence: a [`Tiled`] tree for the tiled windows, plus the set of
@@ -352,6 +352,18 @@ impl Layout for Mixed {
             self.sync_cover(space);
             self.tiled.map_new(space, area, window);
         }
+    }
+
+    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        self.tiled.spot(win, away)
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
+        let back = self.tiled.put_back(win, spot, view);
+        if back {
+            self.auto_handled.insert(win);
+        }
+        back
     }
 
     fn keep_float(&mut self, win: WinId) -> bool {
