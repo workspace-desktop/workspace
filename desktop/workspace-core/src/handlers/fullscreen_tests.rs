@@ -523,7 +523,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
             &state.workspaces,
             0,
             &crate::screenreturn::output_identity(&output, &state.displays),
-            screen,
+            &output,
         );
         state.forget_window_everywhere(&window);
         crate::layout::set_placement(&window, crate::layout::Placement::Floating);

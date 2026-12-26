@@ -566,6 +566,10 @@ impl Layout for Mixed {
         self.tiled.tiles()
     }
 
+    fn tile_of(&self, win: WinId) -> Option<Rectangle<i32, Logical>> {
+        self.tiled.tile_of(win)
+    }
+
     fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         self.tiled.click_tab(pos)
     }

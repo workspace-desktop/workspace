@@ -859,17 +859,20 @@ fn device_added(
 
     // A restored profile may reposition outputs that were built before this GPU
     // came up (multi-GPU), and mirrors need pinning onto their sources.
+    let places = state.note_places();
     sync_surfaces_to_desired(state);
     sync_mirror_positions(state);
+    let followed = state.follow_screens(places);
     if !hotplug {
         state.center_new_pointer();
     }
     // An external GPU that came back brings its screens, and they take back the
     // windows they had, as in `device_changed`.
-    if state.return_away() {
+    if state.return_away() || followed {
         state.arrange_all();
         state.refresh_windows_snapshot(); // each window names its screen
     }
+    state.undo_unconfirmed();
     state.refresh_outputs_snapshot();
 
     // Kick the first frame on each new surface so the vblank loop starts turning.
@@ -3141,6 +3144,7 @@ fn rebuild_gpu(state: &mut WorkspaceCore, node: DrmNode) {
     }
     if replay.1 {
         realize_output_config(state);
+        state.undo_unconfirmed();
     }
     render_all(state);
 }
@@ -4217,7 +4221,10 @@ fn device_changed(state: &mut WorkspaceCore, device_id: u64) {
         };
         renderer
     };
-    let topology_changed = reconcile_connectors(state, &mut renderer, node);
+    // A monitor that changed its mode by itself, such as a virtual one, is rebuilt here.
+    let topology_changed = with_windows(state, |state| {
+        reconcile_connectors(state, &mut renderer, node)
+    });
     if let Some(backend) = state
         .udev
         .as_mut()
@@ -4231,8 +4238,10 @@ fn device_changed(state: &mut WorkspaceCore, device_id: u64) {
     // A re-matched profile may reposition/re-mode SURVIVING outputs too (the
     // second monitor of a saved pair coming back), and mirrors re-pin onto
     // their sources.
-    sync_surfaces_to_desired(state);
-    sync_mirror_positions(state);
+    with_windows(state, |state| {
+        sync_surfaces_to_desired(state);
+        sync_mirror_positions(state);
+    });
     // A monitor that came back takes back the windows it had (`crate::screenreturn`),
     // now that it sits where the saved arrangement puts it.
     if topology_changed {
@@ -4241,6 +4250,7 @@ fn device_changed(state: &mut WorkspaceCore, device_id: u64) {
     // The output set changed: reflow the active layout over the new work area
     // (rehomed floating windows keep their shifted positions; tiled windows re-tile).
     state.arrange_all();
+    state.undo_unconfirmed();
     keep_pointer_on_a_screen(state);
     state.refresh_outputs_snapshot();
     if topology_changed {
@@ -4328,6 +4338,14 @@ pub(crate) fn goes_with(
     dead.contains(centre) || (dead.overlaps(window) && !screens.iter().any(|s| s.contains(centre)))
 }
 
+/// The box that says which screen `window` is on when it is at `loc`.
+pub(crate) fn box_at(
+    window: &smithay::desktop::Window,
+    loc: smithay::utils::Point<i32, smithay::utils::Logical>,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    smithay::utils::Rectangle::new(loc, crate::layout::planned_size(window))
+}
+
 /// Move every window that goes with `dead_geo` ([`goes_with`]) to the same relative
 /// spot within `target_geo`: the disconnect/failed-rebuild path, where those windows
 /// would otherwise sit outside every remaining output, inaccessible.
@@ -4336,18 +4354,13 @@ pub(crate) fn rehome_stranded(
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 ) -> Vec<crate::layout::WinId> {
-    // `Space::element_bbox`, not `Window::bbox`: the window's own bbox is in ITS
-    // coordinates (a bounding box "over this window and its children"), so testing
-    // it against output geometry only ever matched on a screen at the origin. For a
-    // main monitor at (1080, 1080) that meant nothing was ever stranded, and nothing
-    // was ever moved — the report this fixes (found by review).
     let screens = screens(space);
     let stranded: Vec<smithay::desktop::Window> = space
         .elements()
         .filter(|w| {
             space
-                .element_bbox(w)
-                .is_some_and(|b| goes_with(dead_geo, b, &screens))
+                .element_location(w)
+                .is_some_and(|loc| goes_with(dead_geo, box_at(w, loc), &screens))
         })
         .cloned()
         .collect();
@@ -4433,12 +4446,9 @@ pub(crate) fn rehome_stashed(
 ) {
     for ws in workspaces {
         for (window, loc) in &mut ws.stashed {
-            // Same rule as the mapped windows: the stashed point is where the
-            // element goes back, the window's own bbox is relative to it.
-            let b = window.bbox();
-            let global = smithay::utils::Rectangle::new(*loc + b.loc, b.size);
-            if goes_with(dead_geo, global, screens) {
-                *loc = shifted_into(*loc, b.size, dead_geo, target_geo);
+            // Same rule as the mapped windows.
+            if goes_with(dead_geo, box_at(window, *loc), screens) {
+                *loc = shifted_into(*loc, window.bbox().size, dead_geo, target_geo);
             }
         }
     }
@@ -4580,6 +4590,19 @@ pub(crate) fn sync_mirror_positions(state: &mut WorkspaceCore) {
             state.space.map_output(&mirror_out, src_geo.loc);
         }
     }
+    state.copies = state.displays.mirrors.keys().cloned().collect();
+}
+
+/// Run `change`, which gives screens another place or size, and put their windows and the
+/// pointer back on them ([`WorkspaceCore::follow_screens`]).
+pub(crate) fn with_windows<R>(
+    state: &mut WorkspaceCore,
+    change: impl FnOnce(&mut WorkspaceCore) -> R,
+) -> R {
+    let places = state.note_places();
+    let done = change(state);
+    state.follow_screens(places);
+    done
 }
 
 /// Make the hardware match `state.displays.desired` after an `Outputs1.Apply`:
@@ -4588,6 +4611,7 @@ pub(crate) fn sync_mirror_positions(state: &mut WorkspaceCore) {
 /// that could only be satisfied by a rebuild), then mirror pinning and the
 /// usual post-layout housekeeping.
 pub(crate) fn realize_output_config(state: &mut WorkspaceCore) {
+    let places = state.note_places();
     sync_surfaces_to_desired(state);
     let nodes: Vec<DrmNode> = state
         .udev
@@ -4621,6 +4645,7 @@ pub(crate) fn realize_output_config(state: &mut WorkspaceCore) {
         layer_map_for_output(&output).arrange();
     }
     state.reveal.layers_changed = true;
+    state.follow_screens(places);
     // A screen the user turned back on takes back its windows.
     state.return_away();
     state.arrange_all();
@@ -5030,7 +5055,7 @@ fn reconcile_connectors_inner(
                         &state.workspaces,
                         state.active_workspace,
                         identities.get(&name).unwrap_or(&name),
-                        dead_geo,
+                        &surface.output,
                     );
                     // Placed, not glided: a screen that flaps would send them across
                     // the desk and back (`crate::screenreturn`).
@@ -5236,7 +5261,7 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
                     &state.workspaces,
                     state.active_workspace,
                     &crate::screenreturn::output_identity(&surface.output, &state.displays),
-                    dead_geo,
+                    &surface.output,
                 );
                 for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
                     state.polish.forget(id);
@@ -5285,9 +5310,12 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
     }
     // Surviving outputs may need repositioning (a re-matched profile for the
     // smaller set) and the desktop reflows over the reduced work area.
-    sync_surfaces_to_desired(state);
-    sync_mirror_positions(state);
+    with_windows(state, |state| {
+        sync_surfaces_to_desired(state);
+        sync_mirror_positions(state);
+    });
     state.arrange_all();
+    state.undo_unconfirmed();
     keep_pointer_on_a_screen(state);
     state.refresh_outputs_snapshot();
     state.queue_redraw();

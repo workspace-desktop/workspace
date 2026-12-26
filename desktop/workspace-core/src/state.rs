@@ -471,6 +471,12 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
+    /// The windows before an arrangement that still waits for the user's yes
+    /// (`DisplayState::pending_revert`).
+    pub unconfirmed: Option<crate::screenreturn::Before>,
+    /// The screens that are placed as copies of another one. `DisplayState::mirrors`
+    /// already has the next arrangement while this one still stands.
+    pub copies: std::collections::HashSet<String>,
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
@@ -1164,6 +1170,8 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
+            unconfirmed: None,
+            copies: std::collections::HashSet::new(),
             main_screen: String::new(),
             minimized: Vec::new(),
             pointers: std::collections::HashMap::new(),
@@ -3000,7 +3008,7 @@ impl WorkspaceCore {
         loc: Point<i32, Logical>,
         output_name: &str,
     ) -> bool {
-        let size = window.geometry().size;
+        let size = crate::layout::planned_size(window);
         let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
         let owner = self
             .space

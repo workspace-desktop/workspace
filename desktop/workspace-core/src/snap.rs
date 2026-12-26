@@ -2167,7 +2167,7 @@ impl WorkspaceCore {
     /// The assist opened or closed under a pointer that may not move: refresh
     /// pointer focus from an idle, outside any input dispatch or grab callback
     /// (this runs from both). A grab still in flight refreshes when it ends.
-    fn snap_refresh_pointer_soon(&mut self) {
+    pub(crate) fn snap_refresh_pointer_soon(&mut self) {
         if std::mem::replace(&mut self.snap.refresh_pointer, true) {
             return;
         }

@@ -1686,6 +1686,10 @@ impl Layout for Tiled {
             .collect()
     }
 
+    fn tile_of(&self, win: WinId) -> Option<Rectangle<i32, Logical>> {
+        self.configured.get(&win).copied()
+    }
+
     fn click_tab(&mut self, pos: Point<f64, Logical>) -> Option<WinId> {
         let p: Point<i32, Logical> = pos.to_i32_round();
         // Find the stack whose tab strip the cursor is in, then pick a segment by x.
