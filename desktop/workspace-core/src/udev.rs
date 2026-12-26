@@ -5031,8 +5031,15 @@ fn reconcile_connectors_inner(
                     surface.output.name() == state.main_screen,
                 );
                 if let (Some(dead_geo), Some(target_geo)) = (dead_geo, target_geo) {
-                    // Remembered first, so they go back when this monitor returns.
                     let name = surface.output.name();
+                    crate::layout::unscroll_from(
+                        &mut state.workspaces,
+                        &mut state.space,
+                        state.active_workspace,
+                        &name,
+                        dead_geo,
+                    );
+                    // Remembered first, so they go back when this monitor returns.
                     crate::screenreturn::remember_away(
                         &mut state.away,
                         &state.reconcile_exempt,
@@ -5125,7 +5132,7 @@ fn reconcile_connectors_inner(
     // skipped windows on a now-outputless rectangle — rehome them like a disconnect.
     let failed: Vec<(
         smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-        bool,
+        String,
     )> = stale_locations
         .iter()
         .filter(|(conn, _)| !backend.surfaces.values().any(|s| &s.connector == *conn))
@@ -5136,19 +5143,27 @@ fn reconcile_connectors_inner(
                 .get(*conn)
                 .is_some_and(|name| mirrors.contains_key(name))
         })
-        .map(|(conn, geo)| (*geo, stale_names.get(conn) == Some(&state.main_screen)))
+        .map(|(conn, geo)| (*geo, stale_names.get(conn).cloned().unwrap_or_default()))
         .collect();
     if !failed.is_empty() {
         // The screen is gone as surely as an unplugged one: no pointer grab or
         // touchpad swipe outlives it (see `reconcile_connectors`).
         *lost_output = true;
-        for (dead_geo, was_main) in failed {
+        for (dead_geo, name) in failed {
+            let was_main = name == state.main_screen;
             let target_geo =
                 rehome_target(&state.space, &state.displays, &HashSet::new(), was_main);
             if let Some(target_geo) = target_geo {
                 tracing::warn!(
                     ?dead_geo,
                     "udev: mode rebuild failed; rehoming stranded windows"
+                );
+                crate::layout::unscroll_from(
+                    &mut state.workspaces,
+                    &mut state.space,
+                    state.active_workspace,
+                    &name,
+                    dead_geo,
                 );
                 for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
                     state.polish.forget(id);
@@ -5252,6 +5267,13 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
             );
             let is_mirror = mirrors.contains_key(&surface.output.name());
             if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
+                crate::layout::unscroll_from(
+                    &mut state.workspaces,
+                    &mut state.space,
+                    state.active_workspace,
+                    &surface.output.name(),
+                    dead_geo,
+                );
                 crate::screenreturn::remember_away(
                     &mut state.away,
                     &state.reconcile_exempt,

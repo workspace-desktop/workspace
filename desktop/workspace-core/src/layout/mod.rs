@@ -502,6 +502,70 @@ where
     per_output
 }
 
+/// Put the windows in the lanes of the strips on `screen`, which is at `geo`, inside it, or
+/// only those that reach over `over`. For a strip or a screen that is about to go: after
+/// that, the place of a window says which screen it is on. `space` has the windows of the
+/// workspace `open`.
+pub(crate) fn unscroll(
+    workspaces: &mut [Workspace],
+    space: &mut Space<Window>,
+    open: Option<usize>,
+    screen: &str,
+    geo: Rectangle<i32, Logical>,
+    over: Option<Rectangle<i32, Logical>>,
+) {
+    for (i, ws) in workspaces.iter_mut().enumerate() {
+        let Some(strip) = ws.layouts.get(screen) else {
+            continue;
+        };
+        let inside = |window: &Window, loc, size| {
+            let rect = Rectangle::new(loc, size);
+            let lane = strip.lane_place(window_state(window)?.id) == Some(loc)
+                && over.is_none_or(|over| over.overlaps(rect));
+            lane.then(|| crate::screenfit::moved_inside(rect, geo).loc)
+        };
+        for (window, loc) in &mut ws.stashed {
+            *loc = inside(window, *loc, planned_size(window)).unwrap_or(*loc);
+        }
+        if open != Some(i) {
+            continue;
+        }
+        let place = |w: &Window| inside(w, space.element_location(w)?, w.geometry().size);
+        let windows: Vec<_> = space.elements().map(|w| (w.clone(), place(w))).collect();
+        if windows.iter().all(|(_, place)| place.is_none()) {
+            continue;
+        }
+        // Mapping a window raises it: raise the others too, to keep the order.
+        for (window, place) in windows {
+            match place {
+                Some(loc) => space.map_element(window, loc, false),
+                None => space.raise_element(&window, false),
+            }
+        }
+    }
+}
+
+/// Before the screen `gone` at `geo` goes: the windows of its strips are put inside it, and
+/// those that another strip has scrolled over it inside their own screen. The next arrange
+/// scrolls the strips that stay to where they were. `space` has the windows of the
+/// workspace `open`.
+pub(crate) fn unscroll_from(
+    workspaces: &mut [Workspace],
+    space: &mut Space<Window>,
+    open: usize,
+    gone: &str,
+    geo: Rectangle<i32, Logical>,
+) {
+    let screens = space.outputs();
+    let screens = screens.filter_map(|o| Some((o.name(), space.output_geometry(o)?)));
+    let others = screens.filter(|(name, _)| name != gone);
+    let others: Vec<_> = others.map(|(name, at)| (name, at, Some(geo))).collect();
+    let all = others.into_iter().chain([(gone.to_string(), geo, None)]);
+    for (name, at, over) in all {
+        unscroll(workspaces, space, Some(open), &name, at, over);
+    }
+}
+
 /// Re-decide the snapshot items that came from a layout which floats EVERY window.
 ///
 /// `items` pairs each snapshot item with whether its source was such a layout
@@ -814,6 +878,14 @@ pub trait Layout {
     /// window (Floating) always lets the target adopt, which for it is just a map.
     fn tracks(&self, _win: WinId) -> bool {
         false
+    }
+
+    /// Where this layout's strip has put `win`, if it is in a lane. A strip scrolls its
+    /// lanes past the edge of its screen, over the next one or out of view, so where such a
+    /// window lies does not say whose it is. Defaults to none: the other layouts keep their
+    /// windows on their screen.
+    fn lane_place(&self, _win: WinId) -> Option<Point<i32, Logical>> {
+        None
     }
 
     /// Whether `win` opened on this screen and waits for its first placement

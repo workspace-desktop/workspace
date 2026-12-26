@@ -162,7 +162,7 @@ impl WorkspaceCore {
         {
             return None;
         }
-        let (window, _) = self.space.element_under(pos)?;
+        let (window, _) = self.window_under(pos)?;
         crate::layout::window_state(window).map(|s| s.id as u32)
     }
 
@@ -391,9 +391,7 @@ pub(crate) fn elements(
         .and_then(|id| state.window_by_id(id))
         .map(|(w, _)| w)
         .filter(|w| w.alive() && !state.overview_render_active());
-    let rect = window
-        .as_ref()
-        .and_then(|w| state.space.element_geometry(w));
+    let rect = window.as_ref().and_then(|w| state.shown_rect(w, output));
     let found = match state.force_close.hover.filter(|_| rect.is_some()) {
         // Nothing to say until the app's name is known, a moment later.
         Some(id) => state.force_close.found.get(&id).cloned().flatten(),
@@ -410,7 +408,7 @@ pub(crate) fn elements(
             card(state, renderer, found, room, geo, oscale, &mut out);
         }
     }
-    if let Some((rect, window)) = rect.zip(window).filter(|(r, _)| r.overlaps(geo)) {
+    if let Some((rect, window)) = rect.zip(window) {
         let allowed = found.as_ref().is_none_or(|f| f.allowed);
         let [r, g, b] = if allowed { RED } else { GREY };
         let square = crate::snap::full_or_max(&window);

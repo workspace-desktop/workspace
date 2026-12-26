@@ -1242,6 +1242,9 @@ pub fn scene_elements(
         let Some(actual) = state.space.element_geometry(&window) else {
             continue;
         };
+        if !state.shown_on(&window, &out_name) {
+            continue;
+        }
         // Popups count: one may reach this output while its window does not.
         let mut placed_bbox = window.bbox_with_popups();
         placed_bbox.loc += actual.loc - window.geometry().loc;

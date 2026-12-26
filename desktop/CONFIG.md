@@ -1299,8 +1299,8 @@ Mouse controls:
   in pixels. The gap between two windows of a lane fixes the upper window's height.
   `layout.gap` sets the gap size and `layout.edgeMargin` the space at the screen
   edges, as for the tiled layouts.
-- Lanes scrolled fully out of view are kept off every screen until they return, so
-  a second monitor never shows them.
+- The strip ends at the edge of its screen. A monitor next to it never shows a lane,
+  not even the part that is scrolled over it.
 - Dialogs and fixed-size windows float above the strip, and Super + F toggles any
   window between a lane and floating, as in the Mixed layout.
 
