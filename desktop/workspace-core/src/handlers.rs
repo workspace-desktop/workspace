@@ -236,7 +236,7 @@ impl CompositorHandler for WorkspaceCore {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|size| window.geometry().size != *size)
+                        .is_some_and(|held| window.geometry().size != held.drawn)
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -283,6 +283,15 @@ impl CompositorHandler for WorkspaceCore {
                         // It now has a size, which its layout needs to place it.
                         stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
+                    }
+                }
+                // It was given a size with its place: its exemption ends as above.
+                if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
+                    if let Some(held) = self.reconcile_exempt.get(&id).copied() {
+                        stashed.on_commit();
+                        if stashed.geometry().size != held.drawn {
+                            self.reconcile_exempt.remove(&id);
+                        }
                     }
                 }
             } else if self
@@ -803,22 +812,25 @@ impl XdgShellHandler for WorkspaceCore {
             // the first output's: a window parked on a portrait side screen was
             // configured to the primary's size) — without yanking the user
             // there. It shows fullscreen when its workspace is next activated.
-            let size = self
+            let screen = self
                 .stashed_output(surface.wl_surface())
                 .or_else(|| self.space.outputs().next().cloned())
-                .and_then(|o| self.space.output_geometry(&o))
-                .map(|g| g.size);
+                .and_then(|o| self.space.output_geometry(&o));
             // As for maximise: remember the parked geometry for the return leg.
             if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
                 // Full screen in the compositor's own mode already: the app takes
                 // over with real fullscreen, in the home it has.
                 crate::compositor_fullscreen::hand_over_to_real_fullscreen(&w);
                 self.remember_fullscreen_placement(&w, loc);
+                // In the corner of that screen, as an open one, which says whose it is.
+                if let Some(screen) = screen {
+                    self.move_stashed(&w, screen.loc);
+                }
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
-                if let Some(size) = size {
-                    st.size = Some(size);
+                if let Some(screen) = screen {
+                    st.size = Some(screen.size);
                 }
             });
             surface.send_configure();
@@ -927,9 +939,9 @@ impl XdgShellHandler for WorkspaceCore {
             // take effect when that workspace is next activated, rather than yanking
             // the user across (mirrors fullscreen_request). Sized for the work area
             // of the screen it is stashed on, not the primary's.
-            let size = match self.stashed_output(surface.wl_surface()) {
-                Some(out) => self.maximize_area_for(&out.name()).size,
-                None => crate::state::maximize_area(self.non_exclusive_geometry()).size,
+            let area = match self.stashed_output(surface.wl_surface()) {
+                Some(out) => self.maximize_area_for(&out.name()),
+                None => crate::state::maximize_area(self.non_exclusive_geometry()),
             };
             // Remember where it was parked, as the mapped branch does below: a genuine
             // unmaximise later needs a size to give back.
@@ -937,14 +949,13 @@ impl XdgShellHandler for WorkspaceCore {
                 // A maximised window is not snapped; this configure clears the
                 // snap's tiled states.
                 self.snap_forget(&w);
-                if crate::layout::premaximize_geometry(&w).is_none() {
-                    let rect = Rectangle::new(loc, w.geometry().size);
-                    crate::layout::set_premaximize_geometry(&w, Some(rect));
-                }
+                self.remember_maximize_placement(&w, loc);
+                crate::layout::set_prefullscreen_geometry(&w, area);
+                self.move_stashed(&w, area.loc);
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
-                st.size = Some(size);
+                st.size = Some(area.size);
             });
             surface.send_configure();
             return;
@@ -952,15 +963,8 @@ impl XdgShellHandler for WorkspaceCore {
         // A maximised window is no longer its snap rectangle, even when maximise
         // keeps its origin: drop the record and close the assist it owns.
         self.snap_forget(&window);
-        // Remember where it was, but only the FIRST time — a re-request while
-        // maximised must not overwrite the original with the maximised geometry.
-        if crate::layout::premaximize_geometry(&window).is_none() {
-            let prev = Rectangle::new(
-                self.space.element_location(&window).unwrap_or_default(),
-                window.geometry().size,
-            );
-            crate::layout::set_premaximize_geometry(&window, Some(prev));
-        }
+        let loc = self.space.element_location(&window).unwrap_or_default();
+        self.remember_maximize_placement(&window, loc);
 
         // The screen it is ON, by its centre — resolved BEFORE the move below, which
         // remaps the window at the home's origin with its old size (see
@@ -999,6 +1003,7 @@ impl XdgShellHandler for WorkspaceCore {
         // bar; the home workspace (if any) was built on that same screen. With
         // `layout.maximizeGap` on it keeps the screen edge margin.
         let area = self.maximize_area_for(&home_name);
+        crate::layout::set_prefullscreen_geometry(&window, area);
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);
@@ -1081,8 +1086,14 @@ impl XdgShellHandler for WorkspaceCore {
                 return;
             }
             if let Some(prev) = prev {
+                crate::layout::set_prefullscreen_geometry(&window, prev);
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
+                } else if !still_fullscreen {
+                    self.move_stashed(&window, prev.loc);
+                }
+                if !still_fullscreen {
+                    self.hold_on_screen(&window, prev.size);
                 }
             }
             self.arrange_all();
@@ -2924,17 +2935,26 @@ impl WorkspaceCore {
             .cloned()
     }
 
+    /// Remember where `window` was before it is maximised, but only the FIRST time: a
+    /// re-request while maximised must not overwrite the original with the maximised
+    /// geometry. One that is fullscreen already goes back to where it was before that.
+    fn remember_maximize_placement(&self, window: &Window, loc: Point<i32, Logical>) {
+        if crate::layout::premaximize_geometry(window).is_some() {
+            return;
+        }
+        let rect = crate::layout::prefullscreen_geometry(window)
+            .unwrap_or_else(|| Rectangle::new(loc, self.size_to_come(window)));
+        crate::layout::set_premaximize_geometry(window, Some(rect));
+    }
+
     /// The screen a window stashed on an inactive workspace sits on, from its saved
     /// location — by its toplevel surface. `None` when it is not stashed anywhere
     /// (or its location is on no live screen).
     fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
         let (window, loc) = self.stashed_entry(surface)?;
-        // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
-        // decide ownership — a window straddling two screens must resolve to the
-        // same one everywhere.
-        let size = window.geometry().size;
-        let centre = Point::<i32, Logical>::from((loc.x + size.w / 2, loc.y + size.h / 2));
-        let name = self.output_name_at(centre.to_f64());
+        // As the stash bookkeeping decides ownership: a window straddling two screens
+        // must resolve to the same one everywhere.
+        let name = self.stash_screen(&window, loc);
         self.space.outputs().find(|o| o.name() == name).cloned()
     }
 

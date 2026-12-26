@@ -32,7 +32,7 @@ use smithay::{
             Display, DisplayHandle,
         },
     },
-    utils::{IsAlive, Logical, Point, Rectangle},
+    utils::{IsAlive, Logical, Point, Rectangle, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
@@ -386,8 +386,7 @@ pub struct WorkspaceCore {
     /// second arrange in the window (a work-area change, an output update) bounced it
     /// just the same. One entry per window, so one client's requests or a
     /// second snap never end another window's exemption.
-    pub reconcile_exempt:
-        std::collections::HashMap<crate::layout::WinId, smithay::utils::Size<i32, Logical>>,
+    pub reconcile_exempt: std::collections::HashMap<crate::layout::WinId, crate::layout::Held>,
     /// The logout app teardown's completion flag (see `start_shutdown_fade`): the
     /// thread stopping `app.slice` sets it, and `finish_shutdown` holds the exit on
     /// it. `None` until a quit begins.
@@ -2708,6 +2707,14 @@ impl WorkspaceCore {
         })
     }
 
+    /// Move `window`, which is hidden, to `loc`: it is there once its workspace is shown.
+    pub(crate) fn move_stashed(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        let mut stashed = self.workspaces.iter_mut().flat_map(|ws| &mut ws.stashed);
+        if let Some(entry) = stashed.find(|(w, _)| w == window) {
+            entry.1 = loc;
+        }
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     /// The rotation the user sees on `output` — its transform, except under the
     /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
@@ -2995,30 +3002,47 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
-    /// global location and no output of its own, so ownership is decided the same way
-    /// as for live windows: the screen its centre lands on.
+    /// The size `window` is about to have.
+    pub(crate) fn size_to_come(&self, window: &Window) -> Size<i32, Logical> {
+        crate::layout::held_size(&self.reconcile_exempt, window)
+            .unwrap_or_else(|| crate::layout::planned_size(window))
+    }
+
+    /// The screen a STASHED window is on. A stash entry carries a global location and no
+    /// output of its own, so ownership is decided the same way as for live windows: the
+    /// screen its centre lands on. One in `reconcile_exempt` was put there for a size it
+    /// has not drawn yet, and goes by that. One that fills its screen goes by its corner,
+    /// as in `crate::screenfit`.
+    pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
+        let on = |at: Point<i32, Logical>| {
+            let mut outputs = self.space.outputs();
+            let output = outputs.find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.contains(at))
+            });
+            output.map(|o| o.name())
+        };
+        let held = crate::layout::held_size(&self.reconcile_exempt, window);
+        let size = held.unwrap_or_else(|| window.geometry().size);
+        let fills = crate::screenfit::fill_of(window).is_some();
+        fills
+            .then(|| on(loc))
+            .flatten()
+            .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// Whether a STASHED window belongs to `output_name`.
     pub fn stash_belongs_to(
         &self,
         window: &Window,
         loc: Point<i32, Logical>,
         output_name: &str,
     ) -> bool {
-        let size = window.geometry().size;
-        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
-        let owner = self
-            .space
-            .outputs()
-            .find(|o| {
-                !self.displays.mirrors.contains_key(&o.name())
-                    && self
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.contains(centre))
-            })
-            .map(|o| o.name())
-            .unwrap_or_else(|| self.layout_output_name());
-        owner == output_name
+        self.stash_screen(window, loc) == output_name
     }
 
     /// Whether `window` is on the main screen, so that it belongs to a workspace with
@@ -3146,7 +3170,15 @@ impl WorkspaceCore {
         // its new size; reconcile must not re-file it by the stale centre meanwhile.
         // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
         // overview drop across screens — not just the one that was reported.
-        self.reconcile_exempt.insert(id, window.geometry().size);
+        let drawn = window.geometry().size;
+        // A tile gets its size from the layout, some only at the next arrange. A float can
+        // keep its own, and the one it was asked for last can be an old one.
+        let layout = self.workspaces[idx].layout(output_name);
+        let sized = layout.is_some_and(|l| l.tracks(id) && !l.floats(id))
+            || crate::layout::planned_size(window) != drawn
+            || self.reconcile_exempt.get(&id).is_some_and(|h| h.sized);
+        let held = crate::layout::Held { drawn, sized };
+        self.reconcile_exempt.insert(id, held);
         true
     }
 
@@ -3208,8 +3240,8 @@ impl WorkspaceCore {
                     layout.forget(&w);
                 }
             }
+            let name = self.stash_screen(&w, loc);
             self.space.map_element(w.clone(), loc, false);
-            let name = self.output_name_for_window(&w);
             let adopted = w.clone();
             self.with_layout_on(&name, |layout, space, area| {
                 layout.adopt(space, area, adopted, was_floating)

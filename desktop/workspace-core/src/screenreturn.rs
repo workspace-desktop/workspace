@@ -23,7 +23,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
 use crate::displays::DisplayState;
-use crate::layout::{WinId, Workspace};
+use crate::layout::{Held, Placement, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -45,8 +45,15 @@ pub struct Away<W = Window> {
     pub compositor_fullscreen: bool,
     /// Its edge snap, with the rectangles relative to the screen's corner.
     pub snap: Option<SnapRecord>,
+    /// Its placement mark, if a layout kept track of it.
+    pub mark: Option<Placement>,
+}
+
+impl<W> Away<W> {
     /// Whether it floated, if a layout kept track of that.
-    pub floats: Option<bool>,
+    fn floats(&self) -> Option<bool> {
+        self.mark.map(|m| matches!(m, Placement::Floating))
+    }
 }
 
 /// The identity a returning screen is matched by: the EDID identity, else the
@@ -94,7 +101,7 @@ pub fn entry<W>(
         fill,
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
-        floats: None,
+        mark: None,
     }
 }
 
@@ -168,9 +175,10 @@ pub fn state_kept<W>(away: &Away<W>, fill: Option<Fill>, compositor_fullscreen: 
 /// Note every window on the screen at `dead` (identity `identity`) before the
 /// rehome moves it: the mapped ones of the active workspace and the stashed ones
 /// of every other. Picks the same windows `udev::rehome_stranded` and
-/// `udev::rehome_stashed` move.
+/// `udev::rehome_stashed` move. `held` is [`WorkspaceCore::reconcile_exempt`].
 pub fn remember_away(
     book: &mut HashMap<WinId, Away>,
+    held: &HashMap<WinId, Held>,
     space: &Space<Window>,
     workspaces: &[Workspace],
     active: usize,
@@ -179,27 +187,35 @@ pub fn remember_away(
 ) {
     book.retain(|_, a| a.window.alive());
     let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
-        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+        let Some(state) = crate::layout::window_state(window) else {
             return;
         };
         let (fill, compositor) = crate::screenfit::fill_of(window)
             .map(|(f, _)| (Some(f), crate::compositor_fullscreen::is_on(window)))
             .unwrap_or((None, false));
         let snap = crate::snap::record(window);
+        let tracked = workspace.layouts.values().any(|l| l.tracks(state.id));
+        let mark = tracked.then_some(state.placement);
+        // A tile gets back the size its layout asked for, also when its app has not drawn
+        // it yet or drew another one: the layout does not ask twice.
+        let tile = matches!(mark, Some(Placement::Tiled(_)));
+        let size = crate::layout::asked_size(window)
+            .filter(|_| tile)
+            .or_else(|| crate::layout::held_size(held, window))
+            .unwrap_or_else(|| crate::layout::planned_size(window));
         let mut away = entry(
             window.clone(),
             identity,
             workspace.stable_id,
             dead,
             loc,
-            window.geometry().size,
+            size,
             fill,
             compositor,
             snap.as_ref(),
         );
-        away.floats =
-            crate::layout::tracked_floats(workspace.layouts.values().map(|l| l.as_ref()), id);
-        note(book, id, away);
+        away.mark = mark;
+        note(book, state.id, away);
     };
     let Some(shown) = workspaces.get(active) else {
         return;
@@ -320,14 +336,19 @@ impl WorkspaceCore {
                 .iter()
                 .any(|ws| ws.layouts.values().any(|l| l.tracks(s.id)))
         });
-        let floats = away.floats.filter(|_| !tracked).unwrap_or_else(|| {
-            state.is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating))
-        });
+        let before = away.mark.filter(|_| !tracked);
+        if let Some(mark) = before {
+            crate::layout::set_placement(window, mark);
+        }
+        let mark = before.or(state.map(|s| s.placement));
+        let floats = matches!(mark, Some(Placement::Floating));
         // A tile takes its size from the layout of its screen; everything else
-        // gets its old size back.
+        // gets its old size back. So does a tile of a hidden workspace: until its
+        // layout places it, its size says which screen it is on.
+        let mapped = self.space.elements().any(|w| w == window);
         let tile = !floats && fill.is_none() && away.snap.is_none();
         if let Some(t) = window.toplevel() {
-            if !tile {
+            if !tile || !mapped {
                 t.with_pending_state(|st| st.size = Some(target.size));
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
@@ -345,33 +366,34 @@ impl WorkspaceCore {
             crate::snap::set_snap_record(window, Some(rec));
         }
         let id = crate::layout::window_state(window).map(|s| s.id);
-        if self.space.elements().any(|w| w == window) {
+        if mapped {
             self.space.map_element(window.clone(), target.loc, false);
         } else {
-            for ws in &mut self.workspaces {
-                if let Some(entry) = ws.stashed.iter_mut().find(|(w, _)| w == window) {
-                    entry.1 = target.loc;
-                }
-            }
+            self.move_stashed(window, target.loc);
         }
         if let Some(id) = id {
             // Placed, not glided: a screen that flaps would otherwise send every
             // window on a trip across the desk and back.
             self.polish.forget(id);
-            // It sits on its screen now; reconcile files it there on the arrange.
-            self.reconcile_exempt.remove(&id);
+            // It sits on its screen now; reconcile files it there on the arrange. No
+            // arrange runs for a hidden one, and it may not draw its size until it shows.
+            if mapped {
+                self.reconcile_exempt.remove(&id);
+            } else {
+                self.hold_on_screen(window, target.size);
+                self.file_hidden(window, name);
+            }
             // Reconcile goes by the centre. A window that is still as large as the
             // other screen can have it there, and would be taken back.
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             // It only moves windows some layout holds. The one that floated this
             // window until now holds none, and the layout here starts out empty.
-            let mapped = self.space.elements().any(|w| w == window);
             let unheld = !tracked && mapped && !self.screen_kind(name).floats_everything();
             // One that another screen's layout holds would be moved over by reconcile,
             // to a place of that layout's choice.
             let held = !tile && mapped && self.held_elsewhere(window, name);
             if (elsewhere || unheld || held)
-                && self.hand_window_to_output_as(window, name, away.floats)
+                && self.hand_window_to_output_as(window, name, away.floats())
                 && !tile
             {
                 // The layout chose a place and size for a newcomer.

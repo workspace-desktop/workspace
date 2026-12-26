@@ -642,6 +642,13 @@ pub trait Layout {
         self.map_new(space, area, window);
     }
 
+    /// `win` is back on this screen and floats at the place and size it has, which
+    /// [`Self::adopt`] would fit to the screen first. Returns false when nothing can
+    /// float here.
+    fn keep_float(&mut self, _win: WinId) -> bool {
+        self.allows_floating()
+    }
+
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
     /// now-single-child split into its parent, and renormalize sizes. (graft:
     /// Design 2) The caller still owns `Space::unmap_elem`.
@@ -909,6 +916,9 @@ pub struct Workspace {
     /// [`screen_kind`]). Cleared once the user gives that workspace a mode
     /// (`WorkspaceCore::set_workspace_layout_by_user`).
     pub opened_as_home: bool,
+    /// A screen's layout was made anew while the workspace was hidden
+    /// (`WorkspaceCore::file_hidden`), and has not placed its windows yet.
+    pub renewed: bool,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
     /// boxed layout.
@@ -925,6 +935,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind: LayoutKind::Floating,
         }
     }
@@ -940,6 +951,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind,
         }
     }
@@ -955,6 +967,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
@@ -1292,6 +1305,12 @@ impl LayoutKind {
         matches!(self, Self::Floating | Self::Rio)
     }
 
+    /// Whether a layout of this kind keeps a list of its windows ([`Layout::tracks`]). The
+    /// others go by what is on their screen.
+    pub fn tracks_windows(&self) -> bool {
+        !self.floats_everything() && *self != Self::Chill
+    }
+
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
@@ -1562,12 +1581,11 @@ pub(crate) struct PreFullscreen {
 
 type FullscreenCell = RefCell<Option<PreFullscreen>>;
 
-pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) {
+pub(crate) fn remember_prefullscreen(window: &Window, rect: Rectangle<i32, Logical>) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
-    let snap = crate::snap::record(window).filter(|r| r.placed.loc == loc);
-    let rect = Rectangle::new(loc, window.geometry().size);
+    let snap = crate::snap::record(window).filter(|r| r.placed.loc == rect.loc);
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
@@ -1579,6 +1597,31 @@ pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) 
                 .get_or_insert(PreFullscreen { rect, snap });
         }
     });
+}
+
+/// `window` was maximised, or is not any more, while it is fullscreen: it goes to `rect`
+/// when that ends. Nothing for one that did not go fullscreen.
+pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, Logical>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        if let Some(cell) = states.data_map.get::<FullscreenCell>() {
+            if let Some(prev) = cell.borrow_mut().as_mut() {
+                prev.rect = rect;
+            }
+        }
+    });
+}
+
+/// Where `window` was before it went fullscreen, while it is. The note itself can be older:
+/// nobody takes it from a minimised window that leaves fullscreen.
+pub(crate) fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let toplevel = window.toplevel().filter(|_| is_fullscreen(window))?;
+    with_states(toplevel.wl_surface(), |states| {
+        let cell = states.data_map.get::<FullscreenCell>()?;
+        cell.borrow().as_ref().map(|p| p.rect)
+    })
 }
 
 pub(crate) fn take_prefullscreen(window: &Window) -> Option<PreFullscreen> {
@@ -1724,6 +1767,41 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
             .get::<PreMaximize>()
             .and_then(|cell| *cell.0.borrow())
     })
+}
+
+/// The size `window` was asked for last, whatever its app has made of it.
+pub fn asked_size(window: &Window) -> Option<Size<i32, Logical>> {
+    let size = window.toplevel()?.with_pending_state(|state| state.size)?;
+    (size.w > 0 && size.h > 0).then_some(size)
+}
+
+/// The size `window` is about to have: the last one it was asked for, until its app has
+/// drawn with it.
+pub fn planned_size(window: &Window) -> Size<i32, Logical> {
+    let drawn_with = window.toplevel().and_then(|t| t.current_state().size);
+    asked_size(window)
+        .filter(|size| drawn_with != Some(*size))
+        .unwrap_or_else(|| window.geometry().size)
+}
+
+/// A window that keeps the screen it was put on, see `WorkspaceCore::reconcile_exempt`.
+#[derive(Clone, Copy)]
+pub struct Held {
+    /// The size its app had drawn by then.
+    pub drawn: Size<i32, Logical>,
+    /// Whether it was given a size with its place.
+    pub sized: bool,
+}
+
+/// The size `window` was given with its place, while `held` has it: its app has not drawn
+/// another one since. That it took note of the size does not count, it can do so long
+/// before its next picture.
+pub fn held_size(
+    held: &std::collections::HashMap<WinId, Held>,
+    window: &Window,
+) -> Option<Size<i32, Logical>> {
+    let sized = held.get(&window_state(window)?.id)?.sized;
+    asked_size(window).filter(|_| sized)
 }
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.
