@@ -2942,8 +2942,9 @@ impl WorkspaceCore {
         if crate::layout::premaximize_geometry(window).is_some() {
             return;
         }
-        let rect = crate::layout::prefullscreen_geometry(window)
-            .unwrap_or_else(|| Rectangle::new(loc, self.size_to_come(window)));
+        let rect = crate::layout::prefullscreen_geometry(window).unwrap_or_else(|| {
+            Rectangle::new(self.unscrolled(window, loc), self.size_to_come(window))
+        });
         crate::layout::set_premaximize_geometry(window, Some(rect));
     }
 

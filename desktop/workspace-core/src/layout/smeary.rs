@@ -236,6 +236,8 @@ pub struct Smeary {
     needs_recenter: HashSet<WinId>,
     /// Geometry each tile was last configured to, for the configure diff.
     configured: HashMap<WinId, Rectangle<i32, Logical>>,
+    /// Where each tile's window was put, for [`Layout::has_lane_at`].
+    placed: HashMap<WinId, Point<i32, Logical>>,
     gutters: Vec<Gutter>,
     tiles: Vec<(WinId, Rectangle<i32, Logical>)>,
     /// The last view length seen by `arrange`, so a focus change between arranges
@@ -261,6 +263,7 @@ impl Smeary {
             auto_handled: HashSet::new(),
             needs_recenter: HashSet::new(),
             configured: HashMap::new(),
+            placed: HashMap::new(),
             gutters: Vec::new(),
             tiles: Vec::new(),
             working: Rectangle::default(),
@@ -275,15 +278,19 @@ impl Smeary {
     pub fn from_snapshot(snap: &LayoutSnapshot, axis: Axis) -> Self {
         let mut s = Self::new(axis);
         let mut by_node: Vec<(NodeId, Vec<WinId>)> = Vec::new();
-        for (id, _, placement) in &snap.items {
+        for (id, rect, placement) in &snap.items {
             match placement {
                 Placement::Floating => {
                     s.floating.insert(*id);
                 }
-                Placement::Tiled(node) => match by_node.iter_mut().find(|(n, _)| n == node) {
-                    Some((_, wins)) => wins.push(*id),
-                    None => by_node.push((*node, vec![*id])),
-                },
+                Placement::Tiled(node) => {
+                    // A hidden workspace's windows stay there until it is shown.
+                    s.placed.insert(*id, rect.loc);
+                    match by_node.iter_mut().find(|(n, _)| n == node) {
+                        Some((_, wins)) => wins.push(*id),
+                        None => by_node.push((*node, vec![*id])),
+                    }
+                }
             }
             s.auto_handled.insert(*id);
         }
@@ -317,6 +324,7 @@ impl Smeary {
         }
         self.fixed_cross.remove(&win);
         self.configured.remove(&win);
+        self.placed.remove(&win);
     }
 
     /// `rect` moved the shortest way to lie inside `area` (aligned to the area's
@@ -914,6 +922,7 @@ impl Layout for Smeary {
         }
         self.configured.remove(&o);
         self.configured.remove(&n);
+        self.placed.remove(&o);
         self.auto_handled.remove(&o);
         self.needs_recenter.remove(&o);
         self.auto_handled.insert(n);
@@ -1001,6 +1010,7 @@ impl Layout for Smeary {
             } else {
                 (rect.loc.x, PARK_Y).into()
             };
+            self.placed.insert(*id, target);
             let unchanged = self.configured.get(id) == Some(rect);
             if unchanged && space.element_location(window) == Some(target) {
                 if let Some(toplevel) = window.toplevel() {
@@ -1187,6 +1197,10 @@ impl Layout for Smeary {
 
     fn tracks(&self, win: WinId) -> bool {
         self.floating.contains(&win) || self.lane_of(win).is_some()
+    }
+
+    fn has_lane_at(&self, win: WinId, at: Point<i32, Logical>) -> bool {
+        self.placed.get(&win) == Some(&at)
     }
 
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {

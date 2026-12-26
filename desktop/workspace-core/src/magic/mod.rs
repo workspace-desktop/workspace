@@ -693,8 +693,7 @@ impl WorkspaceCore {
         }
         if shake
             && self
-                .space
-                .element_under(point)
+                .window_under(point)
                 .is_some_and(|(w, _)| crate::overview::window_metadata(w).0 == "Try Magic Cursor")
         {
             return false;
@@ -957,7 +956,7 @@ impl WorkspaceCore {
         if self.chrome_surface_under(point).is_some() {
             return None;
         }
-        self.space.element_under(point).map(|(window, _)| window)
+        self.window_under(point).map(|(window, _)| window)
     }
 
     /// Open the sheet for an armed gesture. A shake keeps its comet until the
