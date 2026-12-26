@@ -3309,11 +3309,20 @@ impl WorkspaceCore {
                 // "the primary" for those, and acting on that answer would drag windows
                 // onto the primary that nobody asked to move.
                 let on = self.output_under_window(w)?;
-                if self.workspaces[idx]
-                    .layout(&on)
-                    .is_some_and(|l| l.tracks(id))
-                {
+                let holds = |on: &str| {
+                    let layout = self.workspaces[idx].layout(on);
+                    layout.is_some_and(|l| l.tracks(id))
+                };
+                if holds(&on) {
                     return None; // already this screen's window
+                }
+                // So is one that its app has yet to draw in the size it was asked for. One that
+                // was maximised and is the right one of two tiles reaches over the edge until
+                // then.
+                let size = crate::layout::planned_size(w).to_f64();
+                let at = self.space.element_location(w)?.to_f64();
+                if holds(&self.output_name_at(at + size.downscale(2.0).to_point())) {
+                    return None;
                 }
                 // Only move a window that some OTHER screen is holding. "This layout
                 // does not track it" is not evidence of anything on its own: a purely

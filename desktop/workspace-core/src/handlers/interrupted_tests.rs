@@ -2856,24 +2856,104 @@ fn a_maximised_window_that_had_company_meanwhile_is_maximised_again() {
     }
 }
 
-/// A window that the user no longer has maximised since its monitor sleeps stays where it is.
+/// Two windows are maximised on a monitor that sleeps, and their workspace gets a tiling
+/// layout meanwhile. They come back as two tiles.
+#[test]
+fn two_maximised_windows_come_back_as_tiles() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    for (mode, (hidden, draws)) in ["tiled", "mixed", "smeary"]
+        .into_iter()
+        .flat_map(|mode| [(false, false), (true, false), (true, true)].map(|how| (mode, how)))
+    {
+        let case = format!("{mode}, hidden: {hidden}, draws there: {draws}");
+        let kind = crate::layout::LayoutKind::from_mode(mode).unwrap();
+        // Where the two are after `play`, once their layout is at rest.
+        let tiles = |play: &dyn Fn(&mut Desk, &[usize])| {
+            let mut desk = Desk::new("floating");
+            let windows = [desk.open(), desk.open()];
+            let slots = windows.each_ref().map(|(slot, _)| *slot);
+            play(&mut desk, &slots);
+            for _ in 0..2 {
+                slots.iter().for_each(|slot| desk.draw(*slot));
+                while desk.state().layout_anim_active() {
+                    desk.state().arrange_all();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                desk.state().arrange_all();
+                desk.pump();
+            }
+            windows.map(|(slot, w)| {
+                let top = w.toplevel().unwrap();
+                let max = top.with_pending_state(|s| s.states.contains(State::Maximized));
+                (desk.screen(&w), max, desk.app.sizes[&slot], desk.at(&w))
+            })
+        };
+        let back = tiles(&|desk, slots| {
+            for slot in slots {
+                desk.draw(*slot);
+                desk.windows[*slot].2.set_maximized();
+                desk.pump();
+                desk.draw(*slot);
+            }
+            let main = desk.screen_goes("DP-1", None);
+            slots.iter().for_each(|slot| desk.draw(*slot));
+            desk.state().set_workspace_layout(0, kind);
+            if hidden {
+                desk.state().activate_workspace(1);
+            }
+            desk.screen_returns(&main);
+            if draws {
+                slots.iter().for_each(|slot| desk.draw(*slot));
+            }
+            if hidden {
+                desk.state().activate_workspace(0);
+            }
+        });
+        let plain = tiles(&|desk, slots| {
+            slots.iter().for_each(|slot| desk.draw(*slot));
+            desk.state().set_workspace_layout(0, kind);
+        });
+        assert_eq!(back, plain, "{case}");
+        assert_eq!(back[0].0.as_deref(), Some("DP-1"), "{case}");
+    }
+}
+
+/// A window that the user no longer has maximised since its monitor sleeps stays where it is,
+/// also when it was fullscreen in between.
 #[test]
 fn a_window_the_user_unmaximised_meanwhile_stays() {
-    for mode in ["tiled", "smeary", "floating"] {
-        let mut desk = Desk::new(mode);
-        let (slot, w) = desk.open();
-        desk.draw(slot);
-        desk.windows[slot].2.set_maximized();
-        desk.pump();
-        desk.draw(slot);
-        let main = desk.screen_goes("DP-1", None);
-        desk.draw(slot);
-        desk.windows[slot].2.unset_maximized();
-        desk.pump();
-        desk.draw(slot);
-        desk.screen_returns(&main);
-        assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"), "{mode}");
-    }
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    crate::state::with_test_layout(in_place, || {
+        for (mode, covers) in [
+            ("tiled", false),
+            ("tiled", true),
+            ("smeary", false),
+            ("smeary", true),
+            ("floating", false),
+            ("floating", true),
+        ] {
+            let mut desk = Desk::new(mode);
+            let (slot, w) = desk.open();
+            desk.draw(slot);
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            let main = desk.screen_goes("DP-1", None);
+            desk.draw(slot);
+            if covers {
+                desk.windows[slot].2.set_fullscreen(None);
+                desk.pump();
+                desk.draw(slot);
+            }
+            desk.windows[slot].2.unset_maximized();
+            desk.windows[slot].2.unset_fullscreen();
+            desk.pump();
+            desk.draw(slot);
+            desk.screen_returns(&main);
+            let screen = desk.screen(&w);
+            assert_eq!(screen.as_deref(), Some("DP-2"), "{mode}, {covers}");
+        }
+    });
 }
 
 /// An app ends the maximise of its fullscreen window while the monitor sleeps. The window

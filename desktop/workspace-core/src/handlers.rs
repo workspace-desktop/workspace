@@ -1073,8 +1073,9 @@ impl XdgShellHandler for WorkspaceCore {
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
-            // A monitor that comes back does not maximise it again.
-            if !still_fullscreen {
+            // Its monitor does not maximise it again when it comes back. What the monitor
+            // noted about a fullscreen window still holds.
+            if !self.covered_away(&window) {
                 self.forget_away(&window);
             }
             // No-op unless maximising actually moved it. A window still fullscreen

@@ -257,6 +257,13 @@ impl WorkspaceCore {
         }
     }
 
+    /// Whether `window` was fullscreen on the screen that is gone.
+    pub(crate) fn covered_away(&self, window: &Window) -> bool {
+        crate::layout::window_state(window)
+            .and_then(|s| self.away.get(&s.id))
+            .is_some_and(|a| a.fill == Some(Fill::Fullscreen))
+    }
+
     /// A window closed: drop its entry (and any other whose window is gone).
     pub(crate) fn forget_away_surface(&mut self, surface: &WlSurface) {
         self.away.retain(|_, a| {
@@ -412,9 +419,12 @@ impl WorkspaceCore {
             // One that another screen's layout holds would be moved over by reconcile,
             // to a place of that layout's choice.
             let held = !tile && mapped && self.held_elsewhere(window, name);
+            // Beside other tiles its layout has just made it one of them.
+            let fills = || crate::screenfit::fill_of(window).is_some();
             if (elsewhere || unheld || held)
                 && self.hand_window_to_output_as(window, name, away.floats())
                 && !tile
+                && (away.fill.is_none() || fills())
             {
                 // The layout chose a place and size for a newcomer.
                 if let Some(t) = window.toplevel() {
