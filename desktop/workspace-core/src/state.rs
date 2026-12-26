@@ -2991,32 +2991,41 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
-    /// global location and no output of its own, so ownership is decided the same way
-    /// as for live windows: the screen its centre lands on. That goes by the size it is
-    /// about to have. A hidden app does not draw, and can still have the size of a screen
-    /// that stood in for this one.
+    /// The screen a STASHED window is on. A stash entry carries a global location and no
+    /// output of its own, so ownership is decided the same way as for live windows: the
+    /// screen its centre lands on. That goes by the size it is about to have. A hidden app
+    /// does not draw, and can still have the size of a screen that stood in for this one.
+    /// One that fills its screen goes by its corner, as in `crate::screenfit`. It can have
+    /// been asked to while it was hidden, and lies at its old place until it is shown.
+    pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
+        let on = |at: Point<i32, Logical>| {
+            let mut outputs = self.space.outputs();
+            let output = outputs.find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.contains(at))
+            });
+            output.map(|o| o.name())
+        };
+        let size = crate::layout::planned_size(window);
+        let fills = crate::screenfit::fill_of(window).is_some();
+        fills
+            .then(|| on(loc))
+            .flatten()
+            .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// Whether a STASHED window belongs to `output_name`.
     pub fn stash_belongs_to(
         &self,
         window: &Window,
         loc: Point<i32, Logical>,
         output_name: &str,
     ) -> bool {
-        let size = crate::layout::planned_size(window);
-        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
-        let owner = self
-            .space
-            .outputs()
-            .find(|o| {
-                !self.displays.mirrors.contains_key(&o.name())
-                    && self
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.contains(centre))
-            })
-            .map(|o| o.name())
-            .unwrap_or_else(|| self.layout_output_name());
-        owner == output_name
+        self.stash_screen(window, loc) == output_name
     }
 
     /// Whether `window` is on the main screen, so that it belongs to a workspace with

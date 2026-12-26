@@ -1616,25 +1616,43 @@ fn a_tile_comes_back_from_fullscreen_to_a_workspace_that_floats_now() {
 }
 
 /// A hidden window is about to be smaller, and until then its middle lies over the next
-/// screen. When its app asks for fullscreen, it gets the size of the screen it is on.
+/// screen. When its app wants to fill the screen, it gets the size of the one it is on. It
+/// stays hidden there until its workspace is shown.
 #[test]
-fn a_hidden_window_goes_fullscreen_at_the_size_of_its_screen() {
-    let mut desk = Desk::new("floating");
-    let small = smithay::output::Mode {
-        size: (1000, 700).into(),
-        refresh: 60_000,
+fn a_hidden_window_fills_the_screen_it_is_on() {
+    let play = |maximised: bool| {
+        let mut desk = Desk::new("floating");
+        let small = smithay::output::Mode {
+            size: (1000, 700).into(),
+            refresh: 60_000,
+        };
+        desk.side
+            .change_current_state(Some(small), None, None, None);
+        let (slot, w) = desk.open();
+        desk.ask(&w, (1200, 700));
+        desk.draw(slot);
+        desk.state().space.map_element(w.clone(), (700, 50), false);
+        assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
+        desk.ask(&w, (400, 300));
+        desk.state().activate_workspace(1);
+        let screen = if maximised {
+            desk.windows[slot].2.set_maximized();
+            desk.state().maximize_area_for("DP-1")
+        } else {
+            desk.windows[slot].2.set_fullscreen(None);
+            Rectangle::new((0, 0).into(), (1280, 800).into())
+        };
+        desk.pump();
+        assert_eq!(desk.app.sizes[&slot], (screen.size.w, screen.size.h));
+        desk.state().arrange_all();
+        assert_eq!(desk.at(&w), None, "maximised {maximised}");
+        desk.state().activate_workspace(0);
+        desk.pump();
+        assert_eq!(desk.at(&w), Some(screen.loc));
+        assert_eq!(desk.app.sizes[&slot], (screen.size.w, screen.size.h));
     };
-    desk.side
-        .change_current_state(Some(small), None, None, None);
-    let (slot, w) = desk.open();
-    desk.ask(&w, (1200, 700));
-    desk.draw(slot);
-    desk.state().space.map_element(w.clone(), (700, 50), false);
-    assert_eq!(desk.screen(&w).as_deref(), Some("DP-2"));
-    desk.ask(&w, (400, 300));
-    desk.state().activate_workspace(1);
-    assert_eq!(desk.at(&w), None);
-    desk.windows[slot].2.set_fullscreen(None);
-    desk.pump();
-    assert_eq!(desk.app.sizes[&slot], (1280, 800));
+    for maximised in [false, true] {
+        play(maximised);
+        main_screen_only(|| play(maximised));
+    }
 }

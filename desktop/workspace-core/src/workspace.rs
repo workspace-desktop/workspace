@@ -739,25 +739,15 @@ impl WorkspaceCore {
                 .filter_map(|(w, loc)| {
                     let st = layout::window_state(w)?;
                     let geo = Rectangle::new(*loc, w.geometry().size);
-                    // One that just left fullscreen is still as large as the screen, and
-                    // its middle over the next one.
-                    let size = layout::planned_size(w);
-                    let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-                        (loc.x + size.w / 2) as f64,
-                        (loc.y + size.h / 2) as f64,
-                    ));
-                    Some(((st.id, geo, st.placement), centre))
+                    Some(((st.id, geo, st.placement), self.stash_screen(w, *loc)))
                 })
                 .collect();
             // Split the stash by the screen each window was last on, so every output
             // gets a layout that tracks its own windows.
             let mut per_output: std::collections::BTreeMap<String, Vec<_>> =
                 std::collections::BTreeMap::new();
-            for (item, centre) in items {
-                per_output
-                    .entry(self.output_name_at(centre))
-                    .or_default()
-                    .push(item);
+            for (item, on) in items {
+                per_output.entry(on).or_default().push(item);
             }
             let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
             // Read before the layouts are cleared: the kind each screen had (a floating
