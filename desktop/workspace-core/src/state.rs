@@ -2547,10 +2547,14 @@ impl WorkspaceCore {
 
     /// Whether a layout on the active workspace is mid-animation (a Smeary view
     /// glide): the render loops then re-arrange and keep painting until it settles.
+    /// Only an arrange ends it, so the layout of a screen that shows a copy of another one,
+    /// which gets none, does not count.
     pub fn layout_anim_active(&self) -> bool {
-        self.workspaces
-            .get(self.active_workspace)
-            .is_some_and(|ws| ws.layouts.values().any(|l| l.anim_active()))
+        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            return false;
+        };
+        let mut moving = ws.layouts.iter().filter(|(_, l)| l.anim_active());
+        moving.any(|(name, _)| self.layout_outputs().iter().any(|o| o.name() == *name))
     }
 
     /// Keyboard focus landed on `window`: tell its screen's layout, which may bring
