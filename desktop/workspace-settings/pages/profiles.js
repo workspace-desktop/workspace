@@ -151,7 +151,7 @@ function readWorkspaceLayouts() {
 }
 
 // Apply a profile behind the keep-or-revert countdown. The per-workspace layout
-// switch is part of the trial: a revert puts every workspace's previous mode back,
+// switch is part of the trial: a revert puts back the mode of each workspace it switched,
 // since config.json only decides the mode of workspaces made later.
 function applyProfileOnTrial(ctx, p) {
     let undo = [];

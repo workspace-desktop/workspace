@@ -1241,7 +1241,8 @@ River and Experience set other `layout` keys. Experience also turns the hot corn
 the files on the desktop. The keys they do not set stay yours. Settings and the first setup record
 what such a profile set, and what you had there, in the top-level `fromProfile`. The next profile
 gives yours back, except for a value that changed in the meantime. The open workspaces go to a
-profile's `newWorkspaces` too. The next profile switches those back that are still in that mode.
+profile's `newWorkspaces` too. A next profile without one switches those back that are still in
+that mode.
 
 A profile you saved replaces `layout`, `hotCorner` and `wallpaper.desktop` as a whole. If it has
 other `layout` keys but no strip, it clears a strip you picked yourself, and the strip is

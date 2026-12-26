@@ -292,7 +292,10 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         modes('garden', river, 'rio', 'tiled', 'mixed') === '["mixed",null,null]' && asked === 2);
     check('and to Chill for a user who never chose one',
         modes('garden', apply({ version: 1 }, 'river'), 'rio') === '["chill"]' && asked === 3);
-    check('without a change of mode nobody asks the Core', modes('garden', own, 'rio') === '[]' && asked === 3);
+    const picked = { ...river, layout: { ...river.layout, newWorkspaces: 'tiled' } };
+    check('also when the user picked another one for new workspaces since then',
+        modes('garden', picked, 'rio', 'mixed', 'tiled') === '["tiled",null,null]' && asked === 4);
+    check('without a change of mode nobody asks the Core', modes('garden', own, 'rio') === '[]' && asked === 4);
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
