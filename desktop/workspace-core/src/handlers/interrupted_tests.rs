@@ -1390,3 +1390,51 @@ fn the_main_screen_can_go_and_come_back() {
         the_row_ends(&mut desk);
     });
 }
+
+/// While the main screen is off, the user looks at every workspace on the other one.
+/// Their windows are tiles again once it is back, also the ones that are hidden by then.
+#[test]
+fn a_hidden_tile_is_a_tile_again_when_the_main_screen_is_back() {
+    main_screen_only(|| {
+        for mode in ["mixed", "tiled", "smeary"] {
+            let mut desk = Desk::new(mode);
+            let small = smithay::output::Mode {
+                size: (1000, 700).into(),
+                refresh: 60_000,
+            };
+            desk.side
+                .change_current_state(Some(small), None, None, None);
+            let mut windows = Vec::new();
+            for i in 0..2 {
+                desk.state().activate_workspace(i);
+                let kind = LayoutKind::from_mode(mode).unwrap();
+                desk.state().set_workspace_layout(i as usize, kind);
+                let (slot, w) = desk.open();
+                desk.draw(slot);
+                windows.push((slot, w));
+            }
+            let place = |desk: &Desk| {
+                let (slot, w) = &windows[1];
+                (desk.at(w), desk.app.sizes[slot])
+            };
+            let visit = |desk: &mut Desk, i: usize| {
+                desk.state().activate_workspace(i as u32);
+                desk.pump();
+                desk.draw(windows[i].0);
+            };
+            let before = place(&desk);
+
+            let main = desk.screen_goes("DP-1", None);
+            for i in [0, 1, 0] {
+                visit(&mut desk, i);
+            }
+            assert_ne!(place(&desk).1, before.1, "{mode}");
+            desk.screen_returns(&main);
+            visit(&mut desk, 1);
+            assert_eq!(place(&desk), before, "{mode}");
+            let id = window_state(&windows[1].1).unwrap().id;
+            let layout = desk.state().workspaces[1].layout("DP-1").unwrap();
+            assert!(layout.tracks(id) && !layout.floats(id), "{mode}");
+        }
+    });
+}
