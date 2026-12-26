@@ -5,17 +5,19 @@ use crate::{
     sweep::child,
     worktree::{
         copy, first, git, head, is_commit_id, line, no_own_files, no_own_refs, no_submodules,
-        output, private, unused, UNKNOWN,
+        output, private, refs, staged, unused, UNKNOWN,
     },
     Result,
 };
 use rustix::fs::OFlags;
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const UNIQUE: &str = "{} has commits that no remote has.";
+const NEEDED: &str = "Another checkout needs {}.";
 
 /// Is this repository on another computer? A copy on this one can go next.
 fn network(url: &str) -> bool {
@@ -32,8 +34,11 @@ fn network(url: &str) -> bool {
             _ => return false,
         }
     };
-    let local = ["localhost", "127.", "[::1]"];
-    !host.is_empty() && !local.iter().any(|name| host.starts_with(name))
+    let local = ["localhost", "127.", "0.0.0.0", "[::1]"];
+    let name = host.split(':').next().unwrap_or_default();
+    !host.is_empty()
+        && !local.iter().any(|name| host.starts_with(name))
+        && !name.trim_end_matches('.').ends_with(".localhost")
 }
 
 /// Each remote, and whether all its addresses are on the network.
@@ -43,12 +48,16 @@ fn remotes(dir: &Path, end: Instant) -> Result<Vec<(String, bool)>> {
     for entry in config.split_terminator('\0') {
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
         // These can send every address, or all the files, to another place.
+        let instead = [".insteadof", ".pushinsteadof"];
         check(
-            !(key.starts_with("url.") && key.ends_with(".insteadof")) && key != "core.worktree",
+            !(key.starts_with("url.") && instead.iter().any(|end| key.ends_with(end)))
+                && key != "core.worktree",
             UNKNOWN,
         )?;
+        // After a push, Git moves the refs of the remote as after a fetch.
         let name = key.strip_prefix("remote.");
-        if let Some(name) = name.and_then(|name| name.strip_suffix(".url")) {
+        let url = name.and_then(|n| n.strip_suffix(".url").or(n.strip_suffix(".pushurl")));
+        if let Some(name) = url {
             found.push((format!("refs/remotes/{name}/"), network(value)));
         }
     }
@@ -109,13 +118,35 @@ fn fetched(dir: &Path) -> Result<Vec<String>> {
     Ok(lines.collect())
 }
 
+/// Is the missing checkout with this `.git` file still next to its old place, only
+/// marked? The item with the clone itself can have such a name too.
+fn marked(gitfile: &Path, clone: &Path, marker: &str) -> Result<bool> {
+    let old = gitfile.parent().ok_or_else(|| Error::other(UNKNOWN))?;
+    let (Some(parent), Some(name)) = (old.parent(), old.file_name()) else {
+        return Err(Error::other(UNKNOWN));
+    };
+    let entries = match fs::read_dir(parent) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        entries => entries?,
+    };
+    let start = [marker.as_bytes(), name.as_bytes()].concat();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().as_bytes().starts_with(&start) && !clone.starts_with(entry.path()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `dir` is the `.git` folder in `fd`.
-pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
+pub fn inspect(fd: &File, dir: &Path, marker: &str, end: Instant) -> Result<()> {
     let admin = child(fd, Path::new(".git"), OFlags::PATH | OFlags::DIRECTORY)?;
     check(file_id(&admin)? == file_id(&directory(dir)?)?, UNKNOWN)?;
     unused(dir)?;
     no_submodules(dir)?;
     let oid = head(dir, end)?;
+    let temp = private(&oid)?;
     let mut own = vec![oid.clone()];
     match fs::read_dir(dir.join("worktrees")) {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -124,13 +155,18 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
                 let entry = entry?.path();
                 let checkout = PathBuf::from(line(&entry.join("gitdir"))?);
                 check(
-                    checkout.is_absolute() && !checkout.try_exists()?,
-                    "Another checkout needs {}.",
+                    checkout.is_absolute()
+                        && !checkout.try_exists()?
+                        && !marked(&checkout, dir, marker)?,
+                    NEEDED,
                 )?;
                 unused(&entry)?;
                 no_submodules(&entry)?;
                 no_own_refs(&entry, end)?;
-                own.push(head(&entry, end)?);
+                let commit = head(&entry, end)?;
+                // Somebody can have moved the checkout, and only this has what they staged.
+                check(!staged(temp.path(), &entry, dir, &commit, end)?, NEEDED)?;
+                own.push(commit);
             }
         }
     }
@@ -140,10 +176,8 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
     let mut saved = fetched(dir)?;
     saved.extend(clone.iter().map(|(commit, _)| commit.clone()));
     let mut tags = vec![];
-    let refs = output(git(dir, end).args([
-        "for-each-ref",
-        "--format=%(objectname) %(objecttype) %(*objecttype) %(refname)",
-    ]))?;
+    let format = "--format=%(objectname) %(objecttype) %(*objecttype) %(refname)";
+    let refs = refs(dir, &[format], end)?;
     for entry in refs.lines() {
         let fields: Vec<_> = entry.split(' ').collect();
         let [id, kind, target, name] = fields[..] else {
@@ -167,7 +201,6 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         list.push(id.to_owned());
     }
 
-    let temp = private(&oid)?;
     copy(dir, temp.path(), "shallow")?;
     let unsaved = |ids: &[String], wanted: &dyn Fn(&[u8]) -> bool| {
         let mut list = String::new();
@@ -206,6 +239,7 @@ fn addresses() {
         "ssh://git@example.invalid/x",
         "git://example.invalid/x",
         "git@example.invalid:x/y.git",
+        "https://git.localhost.invalid:80/x",
     ] {
         assert!(network(url), "{url}");
     }
@@ -222,6 +256,11 @@ fn addresses() {
         "ssh://git@127.0.0.1/x",
         "http://[::1]/x",
         "git@localhost:x",
+        "http://0.0.0.0:3000/x",
+        "https://localhost./x",
+        "https://git.localhost/x",
+        "https://git.localhost.:3000/x",
+        "git@git.localhost:x",
         "git@[::1]:x",
         "ext::sh -c x@y:z",
         "x::https://example.invalid/x",

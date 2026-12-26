@@ -328,9 +328,11 @@ impl Item {
 enum Git {
     /// Remember each repository. `repositories` checks them later.
     Find,
+    /// The same, below a folder with a cache tag. People work in checkouts there too.
+    Tagged,
     /// This is in the `.git` folder of the last repository.
     Admin,
-    /// This is in a cache, where nothing is the only copy.
+    /// This is what Cargo or uv fetched, so nothing is the only copy.
     Cache,
 }
 
@@ -355,6 +357,22 @@ fn cache(dir: &File) -> bool {
         Ok::<_, Error>(start)
     };
     read().is_ok_and(|start| start == TAG) && matches!(settings::exists(dir, ".git"), Ok(false))
+}
+
+/// Is this one of the folders with the repositories that Cargo (`git/db`) or uv
+/// (`git-v0/db`) fetched?
+fn fetched(at: &Path) -> bool {
+    let mut names = at.iter().rev().map(OsStr::as_bytes);
+    matches!(names.next(), Some(b"db" | b"checkouts"))
+        && names
+            .next()
+            .is_some_and(|name| name == b"git" || name.starts_with(b"git-v"))
+}
+
+/// uv puts an empty `.git` file into its cache, which is no checkout.
+fn placeholder(file: &File, git: Git) -> Result<bool> {
+    let st = fs::fstat(file)?;
+    Ok(git == Git::Tagged && kind(&st) == FileType::RegularFile && st.st_size == 0)
 }
 
 fn owned(st: &Stat) -> bool {
@@ -548,8 +566,10 @@ impl Run<'_> {
                 "Other users can write to this folder.",
             )?;
             writable(fd)?;
-            if git == Git::Find && !item.loose && cache(fd) {
+            if git == Git::Tagged && fetched(&item.at) {
                 git = Git::Cache;
+            } else if git == Git::Find && !item.loose && cache(fd) {
+                git = Git::Tagged;
             }
             // The check of the clone covers these folders. Any other could be a
             // repository that somebody put there.
@@ -572,8 +592,8 @@ impl Run<'_> {
                 )?;
                 let sub = child(fd, name, OFlags::PATH)?;
                 let mut git = git;
-                if name == Path::new(".git") && git != Git::Cache {
-                    check(git == Git::Find, INTERNAL)?;
+                if name == Path::new(".git") && git != Git::Cache && !placeholder(&sub, git)? {
+                    check(git != Git::Admin, INTERNAL)?;
                     let clone = kind(&fs::fstat(&sub)?) == FileType::Directory;
                     if item.loose && clone {
                         item.reason = Some("This folder contains a full Git clone.".into());

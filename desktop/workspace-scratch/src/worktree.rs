@@ -6,7 +6,7 @@ use crate::{
 use rustix::fs::{fstat, renameat_with, OFlags, RenameFlags};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Error, ErrorKind, Read};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -49,7 +49,7 @@ pub fn inspect(
             .is_dir()
         {
             what = "this clone";
-            clone::inspect(&fd, &path.join(rest).join(".git"), end)?;
+            clone::inspect(&fd, &path.join(rest).join(".git"), marker, end)?;
             return Ok(None);
         }
         Worktree::inspect(item, &fd, path, rest, marker, end).map(Some)
@@ -104,6 +104,26 @@ pub fn output(cmd: &mut Command) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::other(UNKNOWN))
 }
 
+/// The refs of a repository. Git leaves out a damaged one and says so only in a
+/// warning, and nobody can tell which commit it had.
+pub fn refs(admin: &Path, args: &[&str], end: Instant) -> Result<String> {
+    let mut warnings = tempfile::tempfile()?;
+    let mut cmd = git(admin, end);
+    cmd.arg("for-each-ref").args(args);
+    let refs = output(cmd.stderr(warnings.try_clone()?))?;
+    let mut text = vec![];
+    warnings.rewind()?;
+    warnings.take(1 << 20).read_to_end(&mut text)?;
+    check(text.len() < 1 << 20, UNKNOWN)?;
+    let text = String::from_utf8_lossy(&text);
+    let damaged = ["ignoring broken ref", "ignoring ref with broken name"];
+    check(
+        !damaged.iter().any(|warning| text.contains(warning)),
+        "{} has a damaged Git ref.",
+    )?;
+    Ok(refs)
+}
+
 /// The first entry of a list that `wanted` accepts. The list can have any length.
 pub fn first(
     cmd: &mut Command,
@@ -147,14 +167,14 @@ pub fn no_submodules(admin: &Path) -> Result<()> {
 /// `refs/worktree/saved` and its like belong to one worktree and go with its
 /// registration. No branch or remote has to contain what they point to.
 pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
-    let refs = output(git(admin, end).args([
-        "for-each-ref",
+    let args = [
         "--count=1",
         "--format=%(refname)",
         "refs/worktree",
         "refs/bisect",
         "refs/rewritten",
-    ]))?;
+    ];
+    let refs = refs(admin, &args, end)?;
     check(refs.is_empty(), "{} has Git refs of its own.")
 }
 
@@ -218,6 +238,20 @@ fn secret(name: &[u8]) -> bool {
     }
 }
 
+/// Does the index in `admin` have changes that the commit does not have? The
+/// private Git directory in `temp` keeps the settings of the repository out.
+pub fn staged(temp: &Path, admin: &Path, common: &Path, oid: &str, end: Instant) -> Result<bool> {
+    let index = admin.join("index");
+    check(index.symlink_metadata()?.is_file(), UNKNOWN)?;
+    let same = git(temp, end)
+        .env("GIT_OBJECT_DIRECTORY", common.join("objects"))
+        .env("GIT_INDEX_FILE", index)
+        .args(["diff-index", "--cached", "--quiet", oid, "--"])
+        .status()?
+        .success();
+    Ok(!same)
+}
+
 /// Fails when a checkout has files that its commit does not have. `admin` holds
 /// its index and `common` its objects.
 pub fn no_own_files(
@@ -238,16 +272,7 @@ pub fn no_own_files(
             .arg("--work-tree=.");
         cmd
     };
-    let index = admin.join("index");
-    check(index.symlink_metadata()?.is_file(), UNKNOWN)?;
-    check(
-        cmd()
-            .env("GIT_INDEX_FILE", index)
-            .args(["diff-index", "--cached", "--quiet", oid, "--"])
-            .status()?
-            .success(),
-        DIRTY,
-    )?;
+    check(!staged(temp.path(), admin, common, oid, end)?, DIRTY)?;
     check(cmd().args(["read-tree", oid]).status()?.success(), UNKNOWN)?;
     let mut diff = cmd();
     diff.args(["diff", "--quiet", "--no-ext-diff", "--no-textconv"]);
@@ -397,14 +422,14 @@ impl Worktree {
         let own = line(&admin.join("HEAD"))?;
         let branch = own.strip_prefix("ref: ").unwrap_or("");
         let oid = head(&admin, end)?;
-        let refs = output(git(&common, end).args([
-            "for-each-ref",
+        let args = [
             "--format=%(refname)",
             "--contains",
             &oid,
             "refs/heads",
             "refs/remotes",
-        ]))?;
+        ];
+        let refs = refs(&common, &args, end)?;
         check(refs.lines().any(|r| r != branch), UNIQUE)?;
 
         no_own_files(fd, &admin, &common, &oid, !marker.is_empty(), end)?;

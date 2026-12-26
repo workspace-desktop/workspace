@@ -142,6 +142,12 @@ fn saved_commits() {
         assert_eq!(read(&tag, &["for-each-ref", "refs/remotes"]), "");
         f.clone("below/one", &[]);
         f.clone("below/deep/two", &[]);
+        // This ref points at a branch that went away, so it held nothing.
+        let dangling = f.clone("dangling", &[]);
+        git(
+            &dangling,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/x"],
+        );
         // Nothing but the last fetch has this commit.
         let fetched = f.clone("fetched", &[]);
         let commit_id = read(&f.home.join("origin"), &["rev-parse", "loose"]);
@@ -161,6 +167,7 @@ fn saved_commits() {
             ("full", ""),
             ("shallow", ""),
             ("cut", ""),
+            ("dangling", ""),
             ("tag", ""),
             ("below", ""),
             ("fetched", ""),
@@ -228,8 +235,32 @@ fn unsaved_commits() {
         );
         let instead = f.clone("instead", &[]);
         git(&instead, &["config", "url./home/.insteadOf", "https://"]);
+        let push = f.clone("push", &[]);
+        git(&push, &["config", "url.x.pushInsteadOf", "https://"]);
+        // A push moves the refs of a remote too, wherever it goes.
+        let pushed = f.clone("pushed", &[]);
+        git(&pushed, &["config", "remote.origin.pushurl", "../x"]);
+        commit(&pushed, "mine");
+        git(&pushed, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // Git skips an empty ref and lists the others.
+        for (name, file) in [("work", "refs/heads/work"), ("stashed", "refs/stash")] {
+            let path = f.clone(name, &[]);
+            commit(&path, "mine");
+            git(&path, &["update-ref", file, "HEAD"]);
+            git(&path, &["reset", "-q", "--hard", "origin/main"]);
+            fs::write(path.join(".git").join(file), "").unwrap();
+        }
+        let named = f.clone("named", &[]);
+        let heads = named.join(".git/refs/heads");
+        fs::copy(heads.join("main"), heads.join("a..b")).unwrap();
         commit(&f.clone("below/one", &[]), "mine");
+        let damaged = "This clone has a damaged Git ref.";
         f.expect(&[
+            ("work", damaged),
+            ("stashed", damaged),
+            ("named", damaged),
+            ("push", "Could not verify this clone."),
+            ("pushed", COMMITS),
             ("branch", COMMITS),
             ("other", COMMITS),
             ("detached", COMMITS),
@@ -300,6 +331,9 @@ fn files() {
         let hidden = f.clone("hidden", &[]);
         git(&hidden, &["update-index", "--assume-unchanged", "tracked"]);
         put(&hidden.join("tracked"), "mine");
+        let skipped = f.clone("skipped", &[]);
+        git(&skipped, &["update-index", "--skip-worktree", "tracked"]);
+        put(&skipped.join("tracked"), "mine");
         // A submodule that nobody fetched. Git says nothing about files in there.
         for (name, file) in [("unfetched", None), ("stray", Some("sub/deep/mine"))] {
             let path = f.clone(name, &[]);
@@ -351,6 +385,7 @@ fn files() {
             ("exclude", ""),
             ("user", "an untracked file, mine."),
             ("hidden", CHANGES),
+            ("skipped", CHANGES),
             ("unfetched", ""),
             (
                 "stray",
@@ -392,7 +427,7 @@ fn nested_worktrees() {
         );
         // The same in a cache, where nothing checks the repository itself.
         let cached = f.folder.join("delete-me--cached");
-        let clone = f.clone("delete-me--cached/cache/repo", &[]);
+        let clone = f.clone("delete-me--cached/cache/git/db/repo", &[]);
         put(&cached.join("cache/CACHEDIR.TAG"), TAG);
         commit(&clone, "mine");
         let last = cached.join("lib-k");
@@ -459,6 +494,22 @@ fn clones_in_use() {
             git(at, &["update-ref", "refs/worktree/mine", "HEAD"]);
             git(at, &["reset", "-q", "--hard", "origin/main"]);
         });
+        // Only the index of the missing worktree has this.
+        gone("staged", &|_, at| {
+            put(&at.join("tracked"), "mine");
+            git(at, &["add", "tracked"]);
+        });
+        // This one is only marked, and goes later.
+        let waits = add(&f.clone("waits", &[]), "waits-tree");
+        fs::rename(waits, f.home.join("delete-me--waits-tree-2")).unwrap();
+        // Here the item itself has the mark and the name of the missing worktree.
+        let same = f.clone("same-main", &[]);
+        fs::remove_dir_all(add(&same, "Scratch/same")).unwrap();
+        gone("damaged", &|clone, at| {
+            git(at, &["update-ref", "refs/worktree/mine", "HEAD"]);
+            let entry = clone.join(".git/worktrees/damaged-tree");
+            fs::write(entry.join("refs/worktree/mine"), "").unwrap();
+        });
         gone("locked", &|clone, at| {
             git(clone, &["worktree", "lock", at.to_str().unwrap()]);
         });
@@ -484,8 +535,13 @@ fn clones_in_use() {
             fs::create_dir_all(f.folder.join(format!("many/{n}/.git"))).unwrap();
         }
         let internal = "This folder contains Git's internal files.";
+        let needed = "Another checkout needs this clone.";
         f.expect(&[
-            ("linked", "Another checkout needs this clone."),
+            ("linked", needed),
+            ("staged", needed),
+            ("waits", needed),
+            ("same-main", ""),
+            ("damaged", "This clone has a damaged Git ref."),
             ("gone", ""),
             ("commit", COMMITS),
             ("refs", "This clone has Git refs of its own."),
@@ -521,12 +577,36 @@ fn caches() {
         put(&f.home.join("tag"), TAG);
         let link = f.folder.join("linked/git/CACHEDIR.TAG");
         symlink(f.home.join("tag"), link).unwrap();
+        // The tag of uv is further up. It also has an empty `.git` file.
+        let uv = f.folder.join("uv");
+        git(
+            &f.home,
+            &["init", "-q", "--bare", "Scratch/uv/git-v0/db/one"],
+        );
+        commit(&f.clone("uv/git-v0/checkouts/one/two", &[]), "any");
+        put(&uv.join("sdists-v9/.git"), "");
+        put(&uv.join("CACHEDIR.TAG"), TAG);
+        // Without a tag such a file says nothing.
+        put(&f.folder.join("empty/.git"), "");
+        // People work below a tag too. Only the names of Cargo and uv are enough.
+        for name in ["tree", "unpushed", "saved", "store", "other"] {
+            put(&f.folder.join(name).join("target/CACHEDIR.TAG"), TAG);
+        }
+        put(&f.worktree("tree/target/try").join("tracked"), "mine");
+        commit(&f.clone("unpushed/target/src/one", &[]), "mine");
+        f.clone("saved/target/src/one", &[]);
+        f.worktree("saved/target/two");
+        for path in ["store/target/db/one", "other/target/git/mine/one"] {
+            let path = f.folder.join(path);
+            git(&f.home, &["init", "-q", "--bare", path.to_str().unwrap()]);
+        }
         // A checkout is no cache, whatever is in it.
         let checkout = f.clone("checkout", &[]);
         put(&checkout.join("CACHEDIR.TAG"), TAG);
+        git(&checkout, &["init", "-q", "--bare", "ignored/git/db/one"]);
         // A cache can be in use like everything else.
         put(&f.folder.join("busy/CACHEDIR.TAG"), TAG);
-        let open = f.folder.join("busy/one/.git/file");
+        let open = f.folder.join("busy/git/db/one/.git/file");
         put(&open, "");
         let mut user = Command::new("/usr/bin/sleep")
             .arg("60")
@@ -539,7 +619,14 @@ fn caches() {
             ("untagged", internal),
             ("wrong", internal),
             ("linked", internal),
-            ("checkout", "an untracked file, CACHEDIR.TAG."),
+            ("uv", ""),
+            ("empty", "Could not verify this worktree."),
+            ("tree", "target/try has uncommitted changes."),
+            ("unpushed", "target/src/one has commits that no remote has."),
+            ("saved", ""),
+            ("store", internal),
+            ("other", internal),
+            ("checkout", internal),
             ("busy", "A process is using this item."),
         ]);
         user.kill().unwrap();
@@ -610,6 +697,23 @@ fn settings_run_nothing() {
     });
 }
 
+#[test]
+fn damaged_branch() {
+    in_home("sweep::tests::repos::damaged_branch", || {
+        let f = Fixture::new();
+        f.worktree("tree");
+        let own = f.worktree("own");
+        git(&own, &["update-ref", "refs/worktree/mine", "HEAD"]);
+        let entry = f.home.join("repo/.git/worktrees/own");
+        fs::write(entry.join("refs/worktree/mine"), "").unwrap();
+        let damaged = "This worktree has a damaged Git ref.";
+        f.expect(&[("tree", ""), ("own", damaged)]);
+        f.worktree("late");
+        fs::write(f.home.join("repo/.git/refs/heads/work"), "").unwrap();
+        f.expect(&[("late", damaged)]);
+    });
+}
+
 /// Something changes between the check and the end of a long one.
 #[test]
 fn late_changes() {
@@ -666,7 +770,7 @@ fn git_folder_goes_last() {
             if name.starts_with("cache") {
                 put(&path.join("CACHEDIR.TAG"), TAG);
                 put(&path.join("deep/file"), "");
-                git(&path, &["init", "-q", "--bare", "ignored/one"]);
+                git(&path, &["init", "-q", "--bare", "ignored/git/db/one"]);
             }
             for n in 0..50 {
                 put(&path.join(format!("ignored/{n}")), "");
