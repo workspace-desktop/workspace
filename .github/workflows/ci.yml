@@ -380,6 +380,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- bash desktop/workspace-notifications/tests/daemon.test.sh
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/pins.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-wallpaper/tests/desktop-menu.test.js
+          $AS_RUNNER gjs -m desktop/workspace-wallpaper/tests/upright.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-widgets/tests/time.mjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/drive-health.test.gjs
           $AS_RUNNER dbus-run-session -- sh -c 'WORKSPACE_TEST_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" exec gjs -m desktop/workspace-settings/tests/bluetooth-pairing.test.gjs'

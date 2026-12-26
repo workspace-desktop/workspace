@@ -37,6 +37,15 @@ export function staleTextureKeys(keys, { used, retain, mode, shapes }) {
     return out;
 }
 
+// The picture that `load(w, h)` decodes for a box of that size, the way up the camera held
+// it. A camera can store a picture on its side and note that. The note is known after the
+// first decode, so such a picture is decoded once more, for the box on its side.
+export function upright(load, w, h) {
+    let picture = load(w, h);
+    if (Number(picture.get_option('orientation')) >= 5) picture = load(h, w);
+    return picture.apply_embedded_orientation();
+}
+
 // An Outputs1 entry's size in device pixels after its rotation, or null. The
 // mode is exact. Logical size times scale is not, because the Core rounds the
 // logical size: 2560x1440 at 1.5 is logical 1707x960, which gives 2561 and an
