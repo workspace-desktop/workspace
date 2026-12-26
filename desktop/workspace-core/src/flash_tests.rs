@@ -21,7 +21,7 @@ use smithay::reexports::wayland_server::Display;
 use smithay::utils::{Rectangle, Transform};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_registry, wl_shm, wl_shm_pool::WlShmPool,
-    wl_surface::WlSurface,
+    wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
@@ -34,6 +34,7 @@ use crate::CalloopData;
 #[derive(Default)]
 struct App {
     compositor: Option<WlCompositor>,
+    subcompositor: Option<WlSubcompositor>,
     shell: Option<XdgWmBase>,
     shm: Option<wl_shm::WlShm>,
     /// The last size each toplevel was told, by its slot in `Desk::windows`.
@@ -55,6 +56,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
         {
             match interface.as_str() {
                 "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
+                "wl_subcompositor" => app.subcompositor = Some(reg.bind(name, 1, q, ())),
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
                 _ => {}
@@ -97,6 +99,8 @@ impl Dispatch<XdgToplevel, usize> for App {
 
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
+wayland_client::delegate_noop!(App: ignore WlSubcompositor);
+wayland_client::delegate_noop!(App: ignore WlSubsurface);
 wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(App: ignore WlShmPool);
 wayland_client::delegate_noop!(App: ignore WlBuffer);
@@ -1245,9 +1249,12 @@ fn a_bare_desktop_keeps_its_color_in_the_overview() {
     }
 }
 
+/// The width, the height and the pixels of what an app draws.
+type Picture = (i32, i32, Vec<u8>);
+
 /// A dark app of `size` with corners of `radius` and its own shadow around it, `margin` wide.
 /// The shadow gets weaker with the distance from the app's edge.
-fn app_with_shadow(size: (i32, i32), margin: i32, radius: f32) -> (i32, i32, Vec<u8>) {
+fn app_with_shadow(size: (i32, i32), margin: i32, radius: f32) -> Picture {
     let (w, h) = (size.0 + 2 * margin, size.1 + 2 * margin);
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
     for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
@@ -1266,6 +1273,22 @@ fn app_with_shadow(size: (i32, i32), margin: i32, radius: f32) -> (i32, i32, Vec
     (w, h, pixels)
 }
 
+/// A see-through app of 300 by 200 without a shadow. Around these points, counted from each
+/// corner, it has a letter.
+fn glass_app(letters: &[(i32, i32)]) -> Picture {
+    let mut pixels = Vec::new();
+    for (y, x) in (0..200).flat_map(|y| (0..300).map(move |x| (y, x))) {
+        let (x, y) = (x.min(299 - x), y.min(199 - y));
+        let letter = |(a, b): &(i32, i32)| (x - a).abs() < 3 && (y - b).abs() < 3;
+        pixels.extend(if letters.iter().any(letter) {
+            [60, 60, 60, 255]
+        } else {
+            [42, 42, 42, 180]
+        });
+    }
+    (300, 200, pixels)
+}
+
 impl Desk {
     /// A desktop in the light style without motion.
     fn light() -> Option<Self> {
@@ -1275,39 +1298,72 @@ impl Desk {
         Some(desk)
     }
 
-    /// A window with this picture at `at`. `margin` of it on every side is shadow.
-    fn place(&mut self, at: (i32, i32), margin: i32, (w, h, pixels): &(i32, i32, Vec<u8>)) {
-        let slot = self.open(PAPER);
+    /// Give a surface this picture, and say that these parts of it are new.
+    fn paint(&self, surface: &WlSurface, picture: &Picture, new: &[(i32, i32, i32, i32)]) {
+        let (w, h, pixels) = picture;
         let q = self.queue.handle();
         let file = std::fs::File::from(memfd_create("pixels", MemfdFlags::CLOEXEC).unwrap());
         std::io::Write::write_all(&mut &file, pixels).unwrap();
         let shm = self.app.shm.as_ref().unwrap();
         let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, &q, ());
         let buffer = pool.create_buffer(0, *w, *h, 4 * w, wl_shm::Format::Argb8888, &q, ());
-        let (surface, xdg, ..) = &self.windows[slot];
-        xdg.set_window_geometry(margin, margin, w - 2 * margin, h - 2 * margin);
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, *w, *h);
+        for (x, y, w, h) in new {
+            surface.damage(*x, *y, *w, *h);
+        }
         surface.commit();
+    }
+
+    /// A window with this picture at `at`. `margin` of it on every side is shadow.
+    fn place(&mut self, at: (i32, i32), margin: i32, picture: &Picture) -> usize {
+        let slot = self.open(PAPER);
+        let (surface, xdg, ..) = &self.windows[slot];
+        let (w, h, _) = *picture;
+        xdg.set_window_geometry(margin, margin, w - 2 * margin, h - 2 * margin);
+        self.paint(surface, picture, &[(0, 0, w, h)]);
         self.pump();
         let space = &mut self.data.state.space;
         let window = space.elements().last().cloned().unwrap();
         space.map_element(window, at, true);
+        slot
     }
 
-    /// Each screen with this app of 300 by 200 at 60, 60 on it.
-    fn with_app(margin: i32, radius: f32) -> Option<Vec<Vec<u8>>> {
+    /// One more surface of this window, at `at` from its corner, above or below its own.
+    fn part(&mut self, slot: usize, at: (i32, i32), below: bool, picture: &Picture) {
+        let q = self.queue.handle();
+        let window = self.windows[slot].0.clone();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let parts = self.app.subcompositor.as_ref().unwrap();
+        let part = parts.get_subsurface(&surface, &window, &q, ());
+        part.set_position(at.0, at.1);
+        if below {
+            part.place_below(&window);
+        }
+        self.paint(&surface, picture, &[(0, 0, picture.0, picture.1)]);
+        window.commit();
+        self.pump();
+    }
+
+    /// Each screen with an app at 60, 60 on it.
+    fn with(app: impl Fn(&mut Self, (i32, i32))) -> Option<Vec<Vec<u8>>> {
         let mut desk = Self::light()?;
         for screen in 0..3 {
-            let app = app_with_shadow((300, 200), margin, radius);
-            desk.place((640 * screen + 60, 60), margin, &app);
+            app(&mut desk, (640 * screen + 60, 60));
         }
         desk.styled();
         Some(desk.styled())
     }
+
+    /// The same with this app of 300 by 200.
+    fn with_app(margin: i32, radius: f32) -> Option<Vec<Vec<u8>>> {
+        let app = app_with_shadow((300, 200), margin, radius);
+        Self::with(|desk, at| {
+            desk.place(at, margin, &app);
+        })
+    }
 }
 
-/// The pixels beside the rounded corners of the app in [`Desk::with_app`] on the screen with
+/// The pixels beside the rounded corners of the app in [`Desk::with`] on the screen with
 /// this scale, and how far outside of the arc each one is.
 fn beside_the_corners(scale: f32) -> Vec<(usize, f32)> {
     let [x0, y0, x1, y1, r] = [60., 60., 360., 260., 12.].map(|v| v * scale);
@@ -1330,49 +1386,154 @@ fn an_apps_shadow_goes_around_the_rounded_corners() {
     let Some(round) = Desk::with_app(30, 12.) else {
         return;
     };
-    for radius in [0., 8.] {
-        let shown = Desk::with_app(30, radius).unwrap();
-        for ((shown, round), scale) in shown.iter().zip(&round).zip([1., 1.25, 1.5]) {
+    // Some apps have the shadow in a surface of its own below the window.
+    let body = app_with_shadow((300, 200), 0, 0.);
+    let mut below = app_with_shadow((300, 200), 30, 0.);
+    for px in below.2.chunks_exact_mut(4).filter(|px| px[3] == 255) {
+        px.copy_from_slice(&[0, 0, 0, 128]);
+    }
+    let apart = Desk::with(|desk, at| {
+        let slot = desk.place(at, 0, &body);
+        desk.part(slot, (-30, -30), true, &below);
+    });
+    let square = Desk::with_app(30, 0.);
+    let nearly = Desk::with_app(30, 8.);
+    for (app, shown) in [("square", square), ("nearly", nearly), ("apart", apart)] {
+        for ((shown, round), scale) in shown.unwrap().iter().zip(&round).zip([1., 1.25, 1.5]) {
             // Closer to the arc they may differ: at 125 % the app's edge is between two pixels.
             let most = beside_the_corners(scale)
                 .into_iter()
                 .filter(|(_, out)| *out > 2.5)
                 .map(|(at, _)| shown[at].abs_diff(round[at]))
                 .max();
-            assert!(most <= Some(8), "corners of {radius} at {scale}: {most:?}");
+            assert!(most <= Some(8), "{app} at {scale}: {most:?}");
         }
     }
 }
 
 #[test]
 fn an_app_with_rounder_corners_is_shown_as_it_drew_itself() {
-    let Some(shown) = Desk::with_app(30, 20.) else {
-        return;
-    };
-    let (w, _, app) = app_with_shadow((300, 200), 30, 20.);
-    for (i, px) in app.chunks_exact(4).enumerate() {
-        let (x, y) = (30 + i % w as usize, 30 + i / w as usize);
-        let own = f32::from(px[1]) + 218. * (1. - f32::from(px[3]) / 255.);
-        let got = shown[0][y * 640 + x];
-        assert!(
-            got.abs_diff(own.round() as u8) <= 1,
-            "{got} for {own} at {x}, {y}"
-        );
+    for radius in [20., 34.] {
+        let Some(shown) = Desk::with_app(30, radius) else {
+            return;
+        };
+        let (w, _, app) = app_with_shadow((300, 200), 30, radius);
+        for (i, px) in app.chunks_exact(4).enumerate() {
+            let (x, y) = (30 + i % w as usize, 30 + i / w as usize);
+            let own = f32::from(px[1]) + 218. * (1. - f32::from(px[3]) / 255.);
+            let got = shown[0][y * 640 + x];
+            assert!(
+                got.abs_diff(own.round() as u8) <= 1,
+                "{got} for {own} at {x}, {y} with {radius}"
+            );
+        }
     }
 }
 
+/// Also when the window is see-through and there are letters where the shader looks.
 #[test]
 fn a_rounded_corner_without_a_shadow_shows_the_desktop() {
-    let Some(shown) = Desk::with_app(0, 0.) else {
+    let (inside, top, left) = ((12, 12), (36, 1), (1, 36));
+    let mut apps = vec![app_with_shadow((300, 200), 0, 0.)];
+    for letters in [[inside, top], [inside, left], [top, left]] {
+        apps.push(glass_app(&letters));
+    }
+    for (i, app) in apps.iter().enumerate() {
+        let Some(shown) = Desk::with(|desk, at| {
+            desk.place(at, 0, app);
+        }) else {
+            return;
+        };
+        for (shown, scale) in shown.iter().zip([1., 1.25, 1.5]) {
+            for (at, out) in beside_the_corners(scale) {
+                assert!(
+                    out < 1. || shown[at].abs_diff(218) <= 1,
+                    "{} at {scale}, app {i}",
+                    shown[at]
+                );
+            }
+        }
+    }
+}
+
+/// A menu that hangs over the corner of its window, or a strip of the shadow, is not smeared
+/// around the arc.
+#[test]
+fn a_part_of_a_window_keeps_its_pixels_beside_the_window() {
+    let shade = |x: i32, y: i32| (40 + 3 * (x % 16) + 5 * (y % 16)) as u8;
+    let pixels = (0..80 * 80).flat_map(|i| {
+        let shade = shade(i % 80, i / 80);
+        [shade, shade, shade, 255]
+    });
+    let menu = (80, 80, pixels.collect());
+    let body = app_with_shadow((300, 200), 0, 0.);
+    let Some(shown) = Desk::with(|desk, at| {
+        let slot = desk.place(at, 0, &body);
+        desk.part(slot, (260, 160), false, &menu);
+    }) else {
         return;
     };
-    for (shown, scale) in shown.iter().zip([1., 1.25, 1.5]) {
-        for (at, out) in beside_the_corners(scale) {
-            assert!(
-                out < 1. || shown[at].abs_diff(218) <= 1,
-                "{} at {scale}",
-                shown[at]
-            );
+    for (y, x) in (0..80).flat_map(|y| (0..80).map(move |x| (y, x))) {
+        let got = shown[0][((220 + y) * 640 + 320 + x) as usize];
+        if x >= 40 || y >= 40 {
+            assert_eq!(got, shade(x, y), "at {x}, {y}");
+        } else if x == 39 && y == 39 {
+            assert_eq!(got, 218, "the corner of the window");
+        }
+    }
+}
+
+/// A commit that says it changed only pixels beside a corner changes the corner too.
+#[test]
+fn a_corner_follows_the_pixels_beside_it() {
+    let active = app_with_shadow((300, 200), 30, 0.);
+    let mut idle = active.clone();
+    for px in idle.2.chunks_exact_mut(4).filter(|px| px[3] < 255) {
+        px[3] /= 3;
+    }
+    let shadow = [
+        (0, 0, 360, 30),
+        (0, 230, 360, 30),
+        (0, 30, 30, 200),
+        (330, 30, 30, 200),
+    ];
+    // The last letter that keeps the shader from taking the corner for one the app rounded.
+    let (inside, top, left) = ((12, 12), (36, 1), (1, 36));
+    let two = glass_app(&[inside, left]);
+    let three = glass_app(&[inside, left, top]);
+    let letter = [
+        (33, 0, 6, 4),
+        (261, 0, 6, 4),
+        (33, 196, 6, 4),
+        (261, 196, 6, 4),
+    ];
+    for (name, margin, before, after, new) in [
+        ("shadow", 30, &active, &idle, &shadow),
+        ("letter", 0, &two, &three, &letter),
+    ] {
+        let Some(mut desk) = Desk::light() else {
+            return;
+        };
+        let slots = [0, 1, 2].map(|screen| desk.place((640 * screen + 60, 60), margin, before));
+        desk.styled();
+        let old = desk.styled();
+        for slot in slots {
+            desk.paint(&desk.windows[slot].0, after, new);
+        }
+        let shown = desk.styled();
+        let fresh = Desk::with(|desk, at| {
+            desk.place(at, margin, after);
+        });
+        let fresh = fresh.unwrap();
+        for (i, scale) in [1., 1.25, 1.5].into_iter().enumerate() {
+            let most = |shown: &[Vec<u8>]| {
+                let corners = beside_the_corners(scale).into_iter();
+                corners
+                    .map(|(at, _)| shown[i][at].abs_diff(fresh[i][at]))
+                    .max()
+            };
+            assert!(most(&old) > Some(20), "{name} at {scale}: nothing to see");
+            assert!(most(&shown) <= Some(1), "{name} at {scale}");
         }
     }
 }

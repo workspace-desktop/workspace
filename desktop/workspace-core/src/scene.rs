@@ -4,8 +4,8 @@
 //! Both backends and the screenshot path used to hand `space_render_elements` the
 //! whole space. They now take [`scene_elements`], which walks the same layers and
 //! windows in the same order but draws every window surface through [`Clipped`].
-//! `Clipped` uses a texture shader that fades out the corner pixels outside a
-//! rounded rectangle, and carries a fade for a closing window. A window in
+//! `Clipped` uses a texture shader that cuts the corners round, with the app's own
+//! shadow around them, and carries a fade for a closing window. A window in
 //! flight (opening, gliding between two arrangements, or closing) is scaled and
 //! moved around the rectangle the layout gave it, so input keeps going by the
 //! real rectangle while the picture catches up.
@@ -577,7 +577,8 @@ varying vec2 v_coords;
 
 // The drawn size in pixels, the source crop in texture units (x, y, w, h), the
 // rounded rectangle and the whole surface relative to the drawn rectangle (x, y, w, h),
-// the corner radius, and an extra fade for an opening or closing window.
+// the corner radius, and an extra fade for an opening or closing window. `whole` is
+// empty for a surface that is only a part of the window.
 uniform vec2 size;
 uniform vec4 src_uv;
 uniform vec4 clip;
@@ -619,18 +620,32 @@ void main() {
     vec2 v = p - c;
     float d = length(v) - r;
     if (r > 0.0 && v.x != 0.0 && v.y != 0.0 && d > -0.5) {
-        vec2 s = sign(v);
-        // An app that rounds this corner as much itself, or more, has drawn the shadow
-        // for it too. It has less than all of the window on the arc.
-        if (drawn(c + s * 0.7071 * r).a > 0.92 * drawn(c).a) {
-            // The app drew the shadow of a square corner. Bend the shadow beside the two
-            // edges around the arc, each point as far away from it as from the edge.
-            float e = r + max(d, 0.5);
-            vec2 w = v * v / dot(v, v);
-            vec4 shadow = w.x * drawn(vec2(c.x + s.x * e, c.y))
-                + w.y * drawn(vec2(c.x, c.y + s.y * e));
-            color = mix(color, shadow, smoothstep(-0.5, 0.5, d));
+        float gone = smoothstep(-0.5, 0.5, d);
+        vec4 beside = vec4(0.0);
+        if (whole.z > 0.0) {
+            vec2 s = sign(v);
+            // The window inside of the corner, and at both edges a little further along. In
+            // a see-through window one of them can be on a letter.
+            vec2 along = min(vec2(2.0 * r), 0.5 * clip.zw - r);
+            float body = min(drawn(c).a, min(drawn(c + s * vec2(-along.x, r - 1.5)).a,
+                                             drawn(c + s * vec2(r - 1.5, -along.y)).a));
+            if (drawn(c + s * 0.7071 * r).a < 0.92 * body) {
+                // Less than all of it on the arc: the app rounds this corner as much itself,
+                // or more, and has drawn the shadow for it too.
+                gone = 0.0;
+            } else {
+                // The app drew the shadow of a square corner. Bend the shadow beside the two
+                // edges around the arc, each point as far away from it as from the edge.
+                float e = r + max(d, 0.5);
+                vec2 w = v * v / dot(v, v);
+                beside = w.x * drawn(vec2(c.x + s.x * e, c.y))
+                    + w.y * drawn(vec2(c.x, c.y + s.y * e));
+            }
+        } else if (p.x < 0.0 || p.y < 0.0 || p.x > clip.z || p.y > clip.w) {
+            // A strip of the shadow, or a menu that hangs over the corner.
+            gone = 0.0;
         }
+        color = mix(color, beside, gone);
     }
     color = color * alpha * fade;
 
@@ -730,6 +745,15 @@ impl Clipped {
             own_id: None,
         }
     }
+
+    /// Whether this surface is as large as the window, give or take a rounded pixel. Only
+    /// then the shader can take the shadow for a corner from beside the edges.
+    fn covers(&self) -> bool {
+        let clip = self.clip;
+        self.natural
+            .intersection(clip)
+            .is_some_and(|s| s.size.w + 2 >= clip.size.w && s.size.h + 2 >= clip.size.h)
+    }
 }
 
 /// `clip` in pixels of a drawn rectangle of size `dst`, and how much smaller
@@ -789,7 +813,31 @@ impl Element for Clipped {
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        self.inner.damage_since(scale, commit)
+        let damage = self.inner.damage_since(scale, commit);
+        let r = self.radius.ceil() as i32;
+        if r <= 0 || damage.is_empty() || !self.covers() {
+            return damage;
+        }
+        // The shader draws a corner from pixels beside it, so it changes along with them.
+        let geo = self.inner.geometry(scale);
+        let start = self.clip.loc - geo.loc;
+        let end = start + self.clip.size;
+        let size = geo.size.to_point();
+        let mut all: Vec<_> = damage.into_iter().collect();
+        let given = all.len();
+        for (x0, x1) in [(0, start.x + r + 1), (end.x - r - 1, size.x)] {
+            for (y0, y1) in [(0, start.y + r + 1), (end.y - r - 1, size.y)] {
+                // It looks up to 3 r along the edges.
+                let near = Rectangle::<i32, Physical>::from_extremities(
+                    (x0 - 2 * r, y0 - 2 * r),
+                    (x1 + 2 * r, y1 + 2 * r),
+                );
+                if all[..given].iter().any(|d| d.overlaps(near)) {
+                    all.push(Rectangle::from_extremities((x0, y0), (x1, y1)));
+                }
+            }
+        }
+        DamageSet::from_slice(&all)
     }
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
@@ -853,7 +901,10 @@ impl RenderElement<GlesRenderer> for Clipped {
             return self.inner.draw(frame, src, dst, damage, opaque_regions);
         };
         let tex = match self.inner.texture() {
-            smithay::backend::renderer::element::surface::WaylandSurfaceTexture::Texture(t) => {
+            // The same goes for one that is upside down.
+            smithay::backend::renderer::element::surface::WaylandSurfaceTexture::Texture(t)
+                if !t.is_y_inverted() =>
+            {
                 smithay::backend::renderer::Texture::size(t)
             }
             _ => return self.inner.draw(frame, src, dst, damage, opaque_regions),
@@ -869,7 +920,11 @@ impl RenderElement<GlesRenderer> for Clipped {
         // clip follows the same scaling and the same crop.
         let full = self.inner.src();
         let (clip, rx, ry) = clip_in(full, src, dst.size, self.natural, self.clip);
-        let (whole, ..) = clip_in(full, src, dst.size, self.natural, self.natural);
+        let whole = if self.covers() {
+            clip_in(full, src, dst.size, self.natural, self.natural).0
+        } else {
+            Rectangle::default()
+        };
         let uniforms = vec![
             Uniform::new("size", (dst.size.w as f32, dst.size.h as f32)),
             Uniform::new("src_uv", src_uv),
