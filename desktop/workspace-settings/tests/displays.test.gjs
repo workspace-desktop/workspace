@@ -300,13 +300,25 @@ async function runChild() {
     await until(() => !d.question() && !d.isDirty(), 'Go back shows the old arrangement');
     assert(called.at(-1) === 'Revert', 'Go back reverts');
 
+    // Closing the question goes back too. It stays until the Core has done so.
+    d.dragTile('DP-2', 400, 0);
+    d.apply();
+    await until(() => d.question(), 'one more question');
+    answers.push('error: no connection');
+    d.question().close();
+    await until(() => problems.length === 3, 'an answer that did not arrive is told again');
+    assert(d.question(), 'and the closed question is still there');
+    d.question().close();
+    await until(() => !d.question() && !d.isDirty(), 'closing it shows the old arrangement');
+    assert(called.slice(2).join() === 'Revert,Revert,Revert', 'closing it reverts');
+
     // Closing Settings takes the question along. The Core goes back by itself.
     d.dragTile('DP-2', 400, 0);
     d.apply();
     await until(() => d.question(), 'the last question');
 
     for (const fn of teardowns) fn();
-    assert(!d.question() && called.length === 3, 'no answer from a closed page');
+    assert(!d.question() && called.length === 5, 'no answer from a closed page');
     win.destroy();
     print('displays.test.gjs: all assertions passed');
 }

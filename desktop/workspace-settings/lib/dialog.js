@@ -11,8 +11,9 @@ import Pango from 'gi://Pango';
 /**
  * A window with a question, a text under it and a row of buttons.
  * `buttons` is a list of [label, style class or null, clicked]. `escape` runs when
- * the user presses Escape or closes the window. Returns the window, not shown yet,
- * with the parts as `_text` (the label) and `_body` (add more below the text).
+ * the user presses Escape or closes the window, and takes the window away. Returns the
+ * window, not shown yet, with the parts as `_text` (the label) and `_body` (add more
+ * below the text).
  */
 export function questionWindow(parent, { title, text = '', buttons, escape, width = 400 }) {
     const win = new Gtk.Window({
@@ -64,7 +65,7 @@ export function questionWindow(parent, { title, text = '', buttons, escape, widt
     win.add_controller(keys);
     win.connect('close-request', () => {
         escape();
-        return false;
+        return true; // `escape` closes it, maybe only once its call has landed
     });
     return win;
 }

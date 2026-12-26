@@ -547,6 +547,9 @@ export function currentThemeId(cur = readFile(THEME_TARGET)) {
     return THEMES.find((t) => file && t.file === `config/${file}`)?.id ?? 'custom';
 }
 
+/** Whether this theme file gives the accent color a value of its own. */
+export const setsAccent = (css) => /--workspace-accent\s*:/.test(css ?? '');
+
 export function applyTheme(t) {
     try {
         // Written through a symlinked dotfile (stow, chezmoi) rather than replacing
@@ -1020,6 +1023,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     });
     const customNote = dim('A custom theme.css is active. Picking a theme above replaces it.');
     const oneLookNote = dim('');
+    const ownAccentNote = dim('');
     const rebuildCards = (cur = currentThemeId()) => {
         themePreview.adaptive.length = 0;
         clearCard(cards);
@@ -1030,6 +1034,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             oneLookNote.set_label(`The ${oneLook.name} theme is always ${oneLook.always}. `
                 + 'The color scheme still changes your apps and the wallpaper.');
         }
+        const theme = THEMES.find((t) => t.id === cur);
+        ownAccentNote.set_visible(setsAccent(theme ? themeSource(theme) : readFile(THEME_TARGET)));
+        ownAccentNote.set_label(`${theme ? `The ${theme.name} theme` : 'Your theme.css'} has its own accent color. `
+            + 'The one you pick here only reaches apps that follow the system setting.');
         for (const t of THEMES) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, themePreview, (picked) => {
@@ -1157,6 +1165,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         syncAccent(shellConfig());
     }
     styleGroup.append(accentRow);
+    styleGroup.append(ownAccentNote);
 
     // --- Apply appearance to apps ---
     // `shell.applyAppearanceToApps`, on unless it is false. While on, workspace-portal
