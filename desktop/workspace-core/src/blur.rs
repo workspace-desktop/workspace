@@ -561,6 +561,9 @@ const LONE_FRAME_MAX: Duration = Duration::from_secs(1);
 /// costs a few slow frames, so the wait doubles while the tries fail.
 const RETRY_FIRST: Duration = Duration::from_secs(5 * 60);
 const RETRY_LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// A try that held for this long did not fail, however long the waits had become. What
+/// is slow after that is something new and starts at the first wait.
+const RETRY_HELD: Duration = Duration::from_secs(60 * 60);
 
 impl Guard {
     pub fn level(&self) -> GuardLevel {
@@ -622,7 +625,7 @@ impl Guard {
     /// One level down, with a fresh window.
     fn step_down(&mut self, at: Instant) -> GuardLevel {
         // The last try held for longer than this step would wait: it did not fail.
-        let held = |t| at.saturating_duration_since(t) > self.wait;
+        let held = |t| at.saturating_duration_since(t) > self.wait.min(RETRY_HELD);
         if self.tried_at.is_some_and(held) {
             self.wait = RETRY_FIRST;
         }
@@ -1825,9 +1828,8 @@ impl BlurState {
         }
     }
 
-    /// Blur work from before a config or screen change still waiting for its
-    /// sync point would land on the freshly retried guard: drop it with the
-    /// rest of the history.
+    /// Blur work from before another try still waiting for its sync point would
+    /// land on the freshly retried guard: drop it with the rest of the history.
     fn drop_pending_work(&mut self) {
         self.capture_fences.clear();
         self.chain_sync = None;
@@ -1862,8 +1864,7 @@ impl BlurState {
         }
     }
 
-    /// `output`'s flip events came back: a config or screen change may give
-    /// blur another try again.
+    /// `output`'s flip events came back: blur may get another try again.
     pub fn flips_resumed(&mut self, output: &str) {
         self.degraded.remove(output);
     }
@@ -1873,6 +1874,11 @@ impl BlurState {
     /// frames time only the CPU and would not show the overload again.
     fn may_retry(&self) -> bool {
         self.degraded.is_empty()
+    }
+
+    /// Full blur again when the guard has waited long enough. True when it had.
+    fn retry(&mut self, now: Instant) -> bool {
+        self.may_retry() && self.guard.retry(now)
     }
 
     /// Blur work on a screen that lost its flips to blur, a whole guard window
@@ -2696,7 +2702,7 @@ where
         let screens_changed = note_screens(state);
         if cfg_changed || screens_changed {
             retry_after_change(state);
-        } else if state.blur.may_retry() && state.blur.guard.retry(now) {
+        } else if cfg.enabled && state.blur.retry(now) {
             tracing::info!("blur: trying full blur again");
             state.blur.drop_pending_work();
             state.queue_redraw(); // see `retry_after_change`
@@ -4081,6 +4087,7 @@ mod tests {
         st.flips_lost_at("DP-1", t0, true);
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
         assert!(!st.may_retry(), "no retry while the screen self-paces");
+        assert!(!st.retry(t0 + RETRY_LONGEST), "however long that takes");
         // Blur work on it within the window: no further step yet.
         st.still_degraded("DP-1", t0 + Duration::from_millis(500));
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
@@ -4090,6 +4097,8 @@ mod tests {
         // Other screens are not affected by it, and flips coming back allow a retry.
         st.flips_resumed("DP-1");
         assert!(st.may_retry());
+        assert!(st.retry(t0 + RETRY_LONGEST));
+        assert_eq!(st.guard.level(), GuardLevel::Full);
     }
 
     #[test]
@@ -4254,7 +4263,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_steps_down_once_per_window_and_never_back_up() {
+    fn the_guard_steps_down_once_per_window() {
         let mut g = Guard::default();
         let t0 = Instant::now();
         // Fast frames: nothing happens.
@@ -4304,6 +4313,15 @@ mod tests {
         g.force_step(at);
         assert_eq!(g.level(), GuardLevel::Reduced);
         assert!(!g.retry(at + mins(4)));
+        assert!(g.retry(at + mins(5)));
+        // So is what comes a good hour after a try, also when the waits had grown to a day.
+        for _ in 0..12 {
+            g.force_step(at);
+            at += RETRY_LONGEST;
+            assert!(g.retry(at));
+        }
+        at += mins(61);
+        g.force_step(at);
         assert!(g.retry(at + mins(5)));
         // A saved config starts over, too.
         g.force_step(at + mins(6));
