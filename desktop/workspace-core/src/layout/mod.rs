@@ -449,6 +449,15 @@ pub struct LayoutSnapshot {
     pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
 }
 
+impl LayoutSnapshot {
+    /// The windows that have not drawn yet. A layout built from this places them once
+    /// they do, as the one before would have.
+    fn undrawn(&self) -> std::collections::HashSet<WinId> {
+        let undrawn = self.items.iter().filter(|(_, rect, _)| rect.is_empty());
+        undrawn.map(|(id, _, _)| *id).collect()
+    }
+}
+
 /// One entry of a [`LayoutSnapshot`]: which window, where it was, and how it was placed.
 pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
 
@@ -631,6 +640,13 @@ pub trait Layout {
     ) {
         let _ = floating;
         self.map_new(space, area, window);
+    }
+
+    /// `win` is back on this screen and floats at the place and size it has, which
+    /// [`Self::adopt`] would fit to the screen first. Returns false when nothing can
+    /// float here.
+    fn keep_float(&mut self, _win: WinId) -> bool {
+        self.allows_floating()
     }
 
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
@@ -1338,19 +1354,19 @@ pub fn mode_for_output(
 /// as Floating each time a home opened and back when it closed, with every window
 /// floating (report). `in_home` is true while the workspace was opened as such a
 /// home (also after a drag made it an ordinary workspace) and that setting is on: a
-/// side screen then keeps `held()`, the kind its layout already has, unless
-/// `layout.outputs` names a kind for it. Pure.
+/// side screen then keeps `held`, the kind it had before, unless `layout.outputs`
+/// names a kind for it. Pure.
 pub fn screen_kind(
     ws_kind: LayoutKind,
     is_primary: bool,
     output: &str,
     modes: &[(String, LayoutKind)],
     in_home: bool,
-    held: impl FnOnce() -> LayoutKind,
+    held: LayoutKind,
 ) -> LayoutKind {
     let named = modes.iter().any(|(n, _)| n == output || n == "secondary");
     if in_home && !is_primary && !named {
-        return held();
+        return held;
     }
     mode_for_output(ws_kind, is_primary, output, modes)
 }
@@ -1368,7 +1384,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         return Box::new(smeary::Smeary::from_snapshot(&snap, axis));
     }
     if kind == LayoutKind::Chill {
-        return Box::new(chill::Chill::default());
+        return Box::new(chill::Chill::from_snapshot(&snap));
     }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
@@ -1384,7 +1400,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
-        None => Box::new(floating::Floating::default()),
+        None => Box::new(floating::Floating::from_snapshot(&snap)),
     }
 }
 
@@ -1564,7 +1580,7 @@ pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) 
         return;
     };
     let snap = crate::snap::record(window).filter(|r| r.placed.loc == loc);
-    let rect = Rectangle::new(loc, window.geometry().size);
+    let rect = Rectangle::new(loc, planned_size(window));
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
@@ -1723,15 +1739,18 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
     })
 }
 
+/// The size `window` was asked for last, whatever its app has made of it.
+pub fn asked_size(window: &Window) -> Option<Size<i32, Logical>> {
+    let size = window.toplevel()?.with_pending_state(|state| state.size)?;
+    (size.w > 0 && size.h > 0).then_some(size)
+}
+
 /// The size `window` is about to have: the last one it was asked for, until its app has
 /// drawn with it.
 pub fn planned_size(window: &Window) -> Size<i32, Logical> {
-    let asked = window.toplevel().and_then(|t| {
-        let asked = t.with_pending_state(|state| state.size);
-        asked.filter(|_| t.current_state().size != asked)
-    });
-    asked
-        .filter(|size| size.w > 0 && size.h > 0)
+    let drawn_with = window.toplevel().and_then(|t| t.current_state().size);
+    asked_size(window)
+        .filter(|size| drawn_with != Some(*size))
         .unwrap_or_else(|| window.geometry().size)
 }
 
@@ -2224,7 +2243,7 @@ mod home_kind_tests {
     fn a_home_keeps_the_side_screens_kind() {
         let mixed = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
         let home = LayoutKind::Floating;
-        let held = || mixed;
+        let held = mixed;
         assert_eq!(
             screen_kind(home, false, "DP-1", &[], true, held),
             mixed,
@@ -2254,9 +2273,6 @@ mod home_kind_tests {
         // Not a home, or workspacesOnlyOnPrimary off (the caller passes false): the
         // workspace's kind, as before.
         assert_eq!(screen_kind(home, false, "DP-1", &[], false, held), home);
-        assert_eq!(
-            screen_kind(mixed, false, "DP-1", &[], false, || home),
-            mixed
-        );
+        assert_eq!(screen_kind(mixed, false, "DP-1", &[], false, home), mixed);
     }
 }

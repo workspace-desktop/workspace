@@ -102,7 +102,7 @@ impl Mixed {
             // EVERY snapshot placement is already-decided — including dialogs the user
             // manually tiled — so the auto-float check must not re-evaluate any of them.
             auto_handled: snap.items.iter().map(|(id, _, _)| *id).collect(),
-            needs_recenter: HashSet::new(),
+            needs_recenter: &floating & &snap.undrawn(),
             floating,
         }
     }
@@ -352,6 +352,12 @@ impl Layout for Mixed {
             self.sync_cover(space);
             self.tiled.map_new(space, area, window);
         }
+    }
+
+    fn keep_float(&mut self, win: WinId) -> bool {
+        self.floating.insert(win);
+        self.auto_handled.insert(win);
+        true
     }
 
     fn forget(&mut self, window: &Window) {

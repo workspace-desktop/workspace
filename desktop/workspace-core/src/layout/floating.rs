@@ -61,6 +61,13 @@ fn kept_place(
 }
 
 impl Floating {
+    pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
+        Self {
+            awaiting_size: snap.undrawn(),
+            ..Self::default()
+        }
+    }
+
     /// Place the windows that got their size while nothing here could place
     /// them: on a hidden workspace, or while the user dragged something.
     fn place_waiting(&mut self, space: &mut Space<Window>, area: LayoutArea) {

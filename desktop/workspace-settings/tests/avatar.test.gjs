@@ -69,24 +69,23 @@ const note = [0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x49, 0x49, 42, 0
 GLib.file_set_contents(path('turned.jpg'), new Uint8Array([...data.subarray(0, 2), ...note, ...data.subarray(2)]));
 const turned = await loadAvatar(path('turned.jpg'));
 check('a picture with a note to turn it stands upright', turned.get_width() === 32 && turned.get_height() === 64);
-// The same for a picture that covers a frame, if its caller asks for it. The start menu
-// does, a wallpaper's preview shows it like the desktop.
+// The same for a picture that covers a frame, like the one in the start menu and a
+// wallpaper's preview.
 const halves = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, 512, 256);
 halves.fill(0xff0000ff);
 halves.new_subpixbuf(256, 0, 256, 256).fill(0x0000ffff);
 halves.savev(path('halves.jpg'), 'jpeg', [], []);
 const [, two] = GLib.file_get_contents(path('halves.jpg'));
 GLib.file_set_contents(path('halves.jpg'), new Uint8Array([...two.subarray(0, 2), ...note, ...two.subarray(2)]));
-const colors = async (turn, ...points) => {
-    const data = (await imagePixels(path('halves.jpg'), 64, 64, null, 128, { turn })).get_data();
+const colors = async (...points) => {
+    const data = (await imagePixels(path('halves.jpg'), 64, 64, null, 128)).get_data();
     return points.map(([x, y]) => ['red', 'green', 'blue'].filter((_, i) => data[(y * 64 + x) * 4 + i] > 200).join()).join(' ');
 };
-check('a picture that covers a frame stands upright too', await colors(true, [32, 4], [32, 59]) === 'red blue');
-check('and lies as it is stored in a preview', await colors(false, [4, 32], [59, 32]) === 'red blue');
+check('a picture that covers a frame stands upright too', await colors([32, 4], [32, 59]) === 'red blue');
 const clear = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, 64, 64);
 clear.fill(0);
 clear.savev(path('clear.png'), 'png', [], []);
-const seen = async (...under) => [...(await imagePixels(path('clear.png'), 64, 64, null, 128, ...under.map((color) => ({ under: color })))).get_data().subarray(0, 4)];
+const seen = async (...under) => [...(await imagePixels(path('clear.png'), 64, 64, null, 128, ...under)).get_data().subarray(0, 4)];
 check('a see-through picture is dark in a preview and stays see-through in the menu',
     `${await seen()} ${(await seen(0))[3]}` === '30,30,34,255 0');
 const preview = await loadAvatar(path('source.jpg'));

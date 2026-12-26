@@ -480,6 +480,9 @@ pub struct WorkspaceCore {
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
+    /// The mode of the ordinary workspace that was open last. The side screens run it
+    /// while a fullscreen or maximise home is open ([`WorkspaceCore::kind_for_output`]).
+    pub side_kind: crate::layout::LayoutKind,
     /// Windows the user minimised (see [`crate::layout::Minimized`]). The taskbar
     /// lists them from the Windows1 snapshot with state `minimized`; `Activate`
     /// or `SetState(id, "minimized", false)` puts one back.
@@ -1173,6 +1176,7 @@ impl WorkspaceCore {
             unconfirmed: None,
             copies: std::collections::HashSet::new(),
             main_screen: String::new(),
+            side_kind: layout_config().new_workspaces,
             minimized: Vec::new(),
             pointers: std::collections::HashMap::new(),
             swallowed_buttons: std::collections::HashSet::new(),
@@ -2712,6 +2716,14 @@ impl WorkspaceCore {
         })
     }
 
+    /// Move `window`, which is hidden, to `loc`: it is there once its workspace is shown.
+    pub(crate) fn move_stashed(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        let mut stashed = self.workspaces.iter_mut().flat_map(|ws| &mut ws.stashed);
+        if let Some(entry) = stashed.find(|(w, _)| w == window) {
+            entry.1 = loc;
+        }
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     /// The rotation the user sees on `output` — its transform, except under the
     /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
@@ -2999,30 +3011,46 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
-    /// global location and no output of its own, so ownership is decided the same way
-    /// as for live windows: the screen its centre lands on.
+    /// The screen a STASHED window is on. A stash entry carries a global location and no
+    /// output of its own, so ownership is decided the same way as for live windows: the
+    /// screen its centre lands on. One in `reconcile_exempt` was put there for a size it
+    /// has not drawn yet, and goes by that. One that fills its screen goes by its corner,
+    /// as in `crate::screenfit`.
+    pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
+        let on = |at: Point<i32, Logical>| {
+            let mut outputs = self.space.outputs();
+            let output = outputs.find(|o| {
+                !self.displays.mirrors.contains_key(&o.name())
+                    && self
+                        .space
+                        .output_geometry(o)
+                        .is_some_and(|g| g.contains(at))
+            });
+            output.map(|o| o.name())
+        };
+        let exempt = crate::layout::window_state(window)
+            .is_some_and(|s| self.reconcile_exempt.contains_key(&s.id));
+        let size = if exempt {
+            crate::layout::planned_size(window)
+        } else {
+            window.geometry().size
+        };
+        let fills = crate::screenfit::fill_of(window).is_some();
+        fills
+            .then(|| on(loc))
+            .flatten()
+            .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// Whether a STASHED window belongs to `output_name`.
     pub fn stash_belongs_to(
         &self,
         window: &Window,
         loc: Point<i32, Logical>,
         output_name: &str,
     ) -> bool {
-        let size = crate::layout::planned_size(window);
-        let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
-        let owner = self
-            .space
-            .outputs()
-            .find(|o| {
-                !self.displays.mirrors.contains_key(&o.name())
-                    && self
-                        .space
-                        .output_geometry(o)
-                        .is_some_and(|g| g.contains(centre))
-            })
-            .map(|o| o.name())
-            .unwrap_or_else(|| self.layout_output_name());
-        owner == output_name
+        self.stash_screen(window, loc) == output_name
     }
 
     /// Whether `window` is on the main screen, so that it belongs to a workspace with
@@ -3516,9 +3544,13 @@ impl WorkspaceCore {
     /// Inside a callback of Smithay that cannot be done, so it happens right after.
     fn refresh_screen_kinds(&mut self, in_callback: bool) {
         let idx = self.active_workspace;
-        let Some(ws_kind) = self.workspaces.get(idx).map(|w| w.kind) else {
+        let Some(ws) = self.workspaces.get(idx) else {
             return;
         };
+        let ws_kind = ws.kind;
+        if !ws.opened_as_home {
+            self.side_kind = ws_kind;
+        }
         // Only screens that run a layout of their own: a mirror shows its source's
         // pixels and must not be rebuilt around the source's windows.
         let laid_out: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
@@ -3667,7 +3699,9 @@ impl WorkspaceCore {
     /// `layout.outputs`. While `idx` was opened as a fullscreen or maximise home (also
     /// after a drag turned it into an ordinary workspace) and
     /// `layout.workspacesOnlyOnPrimary` is on, a side screen with no `layout.outputs`
-    /// entry keeps the kind its layout already has (see [`crate::layout::screen_kind`]).
+    /// entry keeps the kind of the last ordinary workspace (see
+    /// [`crate::layout::screen_kind`]). The kind its layout has does not tell: the screen
+    /// can have been the home's main one while the main monitor was off.
     pub fn kind_for_output(
         &self,
         idx: usize,
@@ -3684,45 +3718,8 @@ impl WorkspaceCore {
             output,
             &cfg.output_modes,
             in_home,
-            || {
-                self.workspaces[idx]
-                    .kinds
-                    .get(output)
-                    .copied()
-                    .unwrap_or_else(|| self.home_side_kind(idx))
-            },
+            self.side_kind,
         )
-    }
-
-    /// The kind a side screen's layout takes when it has to be created while home
-    /// `idx` is active: the kind of the workspace the home's window came from, which is
-    /// what the side screens were running before the home opened. A home whose origin
-    /// is unknown or gone (or is another home) falls back to `layout.newWorkspaces`.
-    /// Only runs when a side layout is missing, so the walk over the home's few
-    /// windows is rare.
-    fn home_side_kind(&self, idx: usize) -> crate::layout::LayoutKind {
-        let ids: Vec<crate::layout::WinId> = if idx == self.active_workspace {
-            self.space
-                .elements()
-                .filter_map(|w| crate::layout::window_state(w).map(|s| s.id))
-                .collect()
-        } else {
-            self.workspaces[idx]
-                .stashed
-                .iter()
-                .filter_map(|(w, _)| crate::layout::window_state(w).map(|s| s.id))
-                .collect()
-        };
-        ids.iter()
-            .find_map(|id| self.fullscreen_origins.get(id))
-            .and_then(|origin| {
-                self.workspaces
-                    .iter()
-                    .chain(&self.parked_origins)
-                    .find(|w| w.stable_id == *origin && !w.fullscreen_home)
-            })
-            .map(|w| w.kind)
-            .unwrap_or_else(|| layout_config().new_workspaces)
     }
 
     /// The mapped windows of the active workspace by stable id, for re-deciding a

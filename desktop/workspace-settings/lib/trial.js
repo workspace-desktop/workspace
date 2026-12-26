@@ -13,6 +13,8 @@ import GLib from 'gi://GLib';
 import { questionWindow } from './dialog.js';
 import { applySnapshot, removeSnapshotDir, takeSnapshot } from './snapshots.js';
 
+// The Core goes back after the same time when nobody confirms a display change
+// (REVERT_TIMEOUT_SECS in its displays.rs).
 const TRIAL_SECONDS = 30;
 
 // One trial at a time: a second snapshot taken mid-countdown would make the first

@@ -25,6 +25,7 @@ if (!GLib.getenv(CHILD)) {
 }
 privateBuses();
 const root = GLib.getenv('WORKSPACE_TEST_ROOT');
+const DESKTOP = GLib.build_filenamev([GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]), '..', '..']);
 if (GLib.get_user_config_dir() !== `${root}/xdg_config_home`) throw new Error('Expected the private Settings fixture');
 const config = `${root}/xdg_config_home/workspace/config.json`;
 GLib.mkdir_with_parents(GLib.path_get_dirname(config), 0o755);
@@ -51,11 +52,12 @@ const until = async (ready, ms) => {
 };
 // Appearance puts its groups in one by one once it shows. This one is its last.
 const LAST = { appearance: 'Intro' };
-const hasLabel = (w, text) => {
-    if (w instanceof Gtk.Label && w.label === text) return true;
-    for (let c = w.get_first_child(); c; c = c.get_next_sibling()) if (hasLabel(c, text)) return true;
-    return false;
+const children = (w) => {
+    const all = [];
+    for (let c = w.get_first_child(); c; c = c.get_next_sibling()) all.push(c);
+    return all;
 };
+const hasLabel = (w, text) => w instanceof Gtk.Label && w.label === text || children(w).some((c) => hasLabel(c, text));
 
 for (const [name, text] of Object.entries(CONFIGS)) {
     GLib.file_set_contents(config, text);
@@ -112,6 +114,26 @@ for (const [name, text] of Object.entries(CONFIGS)) {
     const { _dropdown: dd } = comboRow('One', null, ['a', 'b'], 0, (i) => { if (++asked < 9) dd.set_selected(1 - i); });
     dd.set_selected(1);
     if (dd.get_selected() !== 0 || asked !== 1) failures.push(`a choice that could not be saved asked ${asked} times and is ${dd.get_selected()}`);
+}
+
+// Appearance says when the theme has an accent color of its own.
+{
+    GLib.file_set_contents(config, CONFIGS.good);
+    const { default: page } = await PAGES.find((p) => p.id === 'appearance').load();
+    const shows = (w, text) => w.get_visible() && (w instanceof Gtk.Label && w.label.includes(text) || children(w).some((c) => shows(c, text)));
+    for (const [file, own] of [['workspace', false], ['meadow', true]]) {
+        const [, css] = GLib.file_get_contents(GLib.build_filenamev([DESKTOP, 'config', 'themes', `${file}.css`]));
+        GLib.file_set_contents(`${root}/xdg_config_home/workspace/theme.css`, css);
+        const teardowns = [];
+        const win = new Gtk.Window();
+        const widget = page.build({ getWindow: () => win, oops: () => {}, onTeardown: (fn) => teardowns.push(fn), hasPage: () => true, hasRow: () => false, openPage: () => {}, labsChanged: () => {} });
+        win.set_child(widget);
+        win.present();
+        await until(() => hasLabel(widget, LAST.appearance), 10000);
+        if (shows(widget, 'has its own accent color') !== own) failures.push(`appearance: ${own ? 'no' : 'a'} note about the accent color of ${file}`);
+        teardowns.forEach((fn) => fn());
+        win.destroy();
+    }
 }
 
 // Another page comes up while the shortcut page waits for a key. Coming back shows its buttons.

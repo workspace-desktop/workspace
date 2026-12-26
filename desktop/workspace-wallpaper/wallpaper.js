@@ -29,7 +29,7 @@ import { attachDesktopMenu } from './desktop-menu.js';
 import { enterEditMode, resumeEditModeIfActive } from './edit-mode.js';
 import { attachDesktopIcons, closeDesktopPopovers } from './desktop-icons.js';
 import { fileMtime } from './mtime.js';
-import { devicePixels, staleTextureKeys } from './texture-cache.js';
+import { devicePixels, staleTextureKeys, upright } from './texture-cache.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const SETTINGS_PATH = GLib.build_filenamev([SELF_DIR, 'settings.js']);
@@ -212,26 +212,24 @@ function decodeForScreen(path, mode, target) {
         const info = GdkPixbuf.Pixbuf.get_file_info(path);
         const iw = info ? info[1] : 0;
         const ih = info ? info[2] : 0;
-        let pb;
-        if (mode === 'fill') {
+        const { Pixbuf } = GdkPixbuf;
+        let pb = upright((w, h) => {
             // Stretched to the screen: the screen's pixels are exactly what is drawn.
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, false);
-        } else if (mode === 'center') {
+            if (mode === 'fill') return Pixbuf.new_from_file_at_scale(path, w, h, false);
             // Natural size, only ever scaled DOWN. An image already smaller than the
             // screen must not be blown up to fill it.
-            pb = iw > 0 && ih > 0 && iw <= w && ih <= h
-                ? GdkPixbuf.Pixbuf.new_from_file(path)
-                : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, true);
-        } else if (mode === 'contain') {
+            if (mode === 'center' && iw > 0 && ih > 0 && iw <= w && ih <= h) return Pixbuf.new_from_file(path);
             // Letterboxed: the whole image inside the screen box.
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, true);
-        } else {
+            if (mode === 'center' || mode === 'contain') return Pixbuf.new_from_file_at_scale(path, w, h, true);
             // cover: scale so the image covers the screen, constraining whichever edge
-            // would otherwise fall short, then centre-crop to exactly the screen. The
-            // crop is what the compositor would have shown anyway.
-            pb = iw > 0 && ih > 0 && iw / ih > w / h
-                ? GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, h, true)
-                : GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, -1, true);
+            // would otherwise fall short.
+            return iw > 0 && ih > 0 && iw / ih > w / h
+                ? Pixbuf.new_from_file_at_scale(path, -1, h, true)
+                : Pixbuf.new_from_file_at_scale(path, w, -1, true);
+        }, w, h);
+        if (!['fill', 'center', 'contain'].includes(mode)) {
+            // cover: centre-crop to exactly the screen. The crop is what the compositor
+            // would have shown anyway.
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
             // copy_area into a FRESH pixbuf, not new_subpixbuf.
@@ -324,7 +322,7 @@ function decodeTile(path, target) {
     }
     try {
         if (!imageSizeSane(path)) return null;
-        let pb = GdkPixbuf.Pixbuf.new_from_file(path);
+        let pb = GdkPixbuf.Pixbuf.new_from_file(path).apply_embedded_orientation();
         if (pb.get_width() > w || pb.get_height() > h) {
             const cw = Math.min(w, pb.get_width());
             const ch = Math.min(h, pb.get_height());
@@ -345,7 +343,7 @@ function decodeTile(path, target) {
 // the bound is on pixels, not on either edge: a 20000×2000 panorama for five
 // screens is 40 Mpx and fine, a 16384×16384 square is 268 Mpx (a gigabyte) and
 // is not a wallpaper. 100 Mpx is well above any spanning image and caps the
-// transient at 400 MB.
+// transient at 400 MB, or twice that for a tiled photo that has to be turned.
 const MAX_IMAGE_PIXELS = 100_000_000;
 function imageSizeSane(path) {
     const info = GdkPixbuf.Pixbuf.get_file_info(path);

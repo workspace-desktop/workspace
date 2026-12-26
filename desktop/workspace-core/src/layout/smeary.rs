@@ -287,6 +287,7 @@ impl Smeary {
             }
             s.auto_handled.insert(*id);
         }
+        s.needs_recenter = &s.floating & &snap.undrawn();
         s.lanes = by_node
             .into_iter()
             .map(|(_, wins)| Lane {
@@ -852,6 +853,12 @@ impl Layout for Smeary {
                 space.map_element(window, area.rect.loc, false);
             }
         }
+    }
+
+    fn keep_float(&mut self, win: WinId) -> bool {
+        self.floating.insert(win);
+        self.auto_handled.insert(win);
+        true
     }
 
     fn forget(&mut self, window: &Window) {

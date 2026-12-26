@@ -37,6 +37,10 @@ let _themeMonitor = null; // keeps the theme file watch alive
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 
+// A question window takes its app id from here. Without it the window would be another
+// app in the bars, named "gjs".
+GLib.set_prgname('org.workspacedesktop.Settings');
+
 // HANDLES_COMMAND_LINE so `run-settings.sh sound` reaches the PRIMARY
 // instance even when Settings is already running: the remote invocation's
 // arguments are forwarded and the existing window switches page.

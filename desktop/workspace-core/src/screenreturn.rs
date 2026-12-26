@@ -297,6 +297,12 @@ pub fn remember_away(
         if let Some((id, mut away)) = there {
             let layouts = workspace.layouts.values().map(|l| l.as_ref());
             away.floats = crate::layout::tracked_floats(layouts, id);
+            if away.floats == Some(false) {
+                // A tile gets back the size its layout asked for, also when its app has
+                // not drawn it yet or drew another one: the layout does not ask twice.
+                let asked = crate::layout::asked_size(window);
+                away.rect.size = asked.unwrap_or(away.rect.size);
+            }
             note(book, id, away);
         }
     };
@@ -633,11 +639,14 @@ impl WorkspaceCore {
             state.is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating))
         });
         // A tile takes its size from the layout of its screen; everything else
-        // gets its old size back.
-        let tile = !floats
-            && away.fill.is_none()
-            && away.snap.is_none()
-            && !self.screen_kind(name).floats_everything();
+        // gets its old size back. So does a tile of a hidden workspace: until its
+        // layout places it, its size says which screen it is on.
+        let kind = match self.workspace_of(window) {
+            Some(i) => self.kind_for_output(i, self.workspaces[i].kind, name),
+            None => self.screen_kind(name),
+        };
+        let tile =
+            !floats && away.fill.is_none() && away.snap.is_none() && !kind.floats_everything();
         let target = if tile {
             // Its layout maps it again only when its tile changes, so it waits right there.
             let place = id.zip(self.workspace_of(window)).and_then(|(id, i)| {
@@ -648,8 +657,9 @@ impl WorkspaceCore {
         } else {
             return_rect(away, screen, self.maximize_area_for(name))
         };
+        let mapped = self.space.elements().any(|w| w == window);
         if let Some(t) = window.toplevel() {
-            if !tile {
+            if !tile || !mapped {
                 t.with_pending_state(|st| st.size = Some(target.size));
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
@@ -666,7 +676,6 @@ impl WorkspaceCore {
             }
             crate::snap::set_snap_record(window, Some(rec));
         }
-        let mapped = self.space.elements().any(|w| w == window);
         if mapped {
             crate::grabs::resize_grab::cancel(window);
             self.space.map_element(window.clone(), target.loc, false);
@@ -674,11 +683,7 @@ impl WorkspaceCore {
             self.minimized[i].loc = target.loc;
             self.minimized[i].output = name.to_string();
         } else {
-            for ws in &mut self.workspaces {
-                if let Some(entry) = ws.stashed.iter_mut().find(|(w, _)| w == window) {
-                    entry.1 = target.loc;
-                }
-            }
+            self.move_stashed(window, target.loc);
         }
         if let Some(id) = id {
             // Placed, not glided: a screen that flaps would otherwise send every
@@ -701,7 +706,10 @@ impl WorkspaceCore {
             } else {
                 target.size != size
             };
-            if resized && !held {
+            if !mapped {
+                // It may not draw the size it got before it is shown.
+                self.hold_on_screen(window, target.size);
+            } else if resized && !held {
                 self.reconcile_exempt.insert(id, size);
             } else {
                 self.reconcile_exempt.remove(&id);

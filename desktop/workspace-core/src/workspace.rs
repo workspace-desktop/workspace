@@ -347,11 +347,12 @@ impl WorkspaceCore {
                             to = target,
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
-                        // That screen was the main one for a while. The windows it had
-                        // then are back on this one, and still need a layout.
+                        // It has windows of this workspace when that screen was the main
+                        // one for a while. They still need a layout.
                         for (window, _) in &self.workspaces[target].stashed {
                             let id = crate::layout::window_state(window).map(|s| s.id);
-                            if let Some(id) = id.filter(|id| stale.tracks(*id)) {
+                            let id = id.filter(|id| window.alive() && stale.tracks(*id));
+                            if let Some(id) = id {
                                 unheld.push((window.clone(), stale.floats(id)));
                             }
                         }
@@ -402,8 +403,17 @@ impl WorkspaceCore {
         // Let the target workspace's layout reflow on entry. Floating places the
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
-        for (window, floats) in unheld {
-            self.hand_window_to_output_as(&window, &primary, Some(floats));
+        if !unheld.is_empty() {
+            let stack: Vec<Window> = self.space.elements().cloned().collect();
+            // A layout puts each new tile after the last one.
+            unheld.sort_by_key(|(w, _)| self.space.element_location(w).map(|at| (at.x, at.y)));
+            for (window, floats) in unheld {
+                self.hand_back(&window, Some(floats));
+            }
+            // A layout raises the tiles it takes in: put the stack back.
+            for window in &stack {
+                self.space.raise_element(window, false);
+            }
         }
         self.arrange_all();
 
@@ -504,6 +514,29 @@ impl WorkspaceCore {
         if let Some(tx) = &self.bus_signal_tx {
             let json = serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into());
             let _ = tx.send(crate::bus::BusSignal::LayoutsChanged(json));
+        }
+    }
+
+    /// `window` is back where it was on the open workspace, and no layout has it: give
+    /// it to the one of its screen. `floats` says what it was, if that is known. A float
+    /// keeps its place and size. The next arrange sets the mark.
+    fn hand_back(&mut self, window: &Window, floats: Option<bool>) {
+        let Some(st) = layout::window_state(window) else {
+            return;
+        };
+        let loc = self.space.element_location(window).unwrap_or_default();
+        let on = self.stash_screen(window, loc);
+        let kind = self.screen_kind(&on);
+        let floats = kind.floats_everything()
+            || floats.unwrap_or_else(|| layout::window_rule_floats(window));
+        if kind == LayoutKind::Chill {
+            // Its group makes room for it like for a new window.
+            let window = window.clone();
+            self.with_layout_on(&on, |layout, space, area| {
+                layout.map_new(space, area, window)
+            });
+        } else if !floats || !self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
+            self.hand_window_to_output_as(window, &on, Some(false));
         }
     }
 
@@ -709,22 +742,15 @@ impl WorkspaceCore {
                 .filter_map(|(w, loc)| {
                     let st = layout::window_state(w)?;
                     let geo = Rectangle::new(*loc, w.geometry().size);
-                    let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-                        (loc.x + geo.size.w / 2) as f64,
-                        (loc.y + geo.size.h / 2) as f64,
-                    ));
-                    Some(((st.id, geo, st.placement), centre))
+                    Some(((st.id, geo, st.placement), self.stash_screen(w, *loc)))
                 })
                 .collect();
             // Split the stash by the screen each window was last on, so every output
             // gets a layout that tracks its own windows.
             let mut per_output: std::collections::BTreeMap<String, Vec<_>> =
                 std::collections::BTreeMap::new();
-            for (item, centre) in items {
-                per_output
-                    .entry(self.output_name_at(centre))
-                    .or_default()
-                    .push(item);
+            for (item, on) in items {
+                per_output.entry(on).or_default().push(item);
             }
             let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
             // Read before the layouts are cleared: the kind each screen had (a floating
@@ -2619,10 +2645,17 @@ impl WorkspaceCore {
 
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, true);
-            let (out, at) = self.layout_target_at(window, loc);
-            self.with_layout_in(&out, at, |layout, space, area| {
-                layout.map_new(space, area, window.clone())
-            });
+            if has_restore {
+                let floats = layout::window_state(window)
+                    .filter(|_| decided)
+                    .map(|s| matches!(s.placement, layout::Placement::Floating));
+                self.hand_back(window, floats);
+            } else {
+                let (out, at) = self.layout_target_at(window, loc);
+                self.with_layout_in(&out, at, |layout, space, area| {
+                    layout.map_new(space, area, window.clone())
+                });
+            }
             if restore_snap {
                 self.cancel_pending_centre(window);
             }
