@@ -785,9 +785,9 @@ pub trait Layout {
     }
 
     /// Where `win` has its tile or its place in the group, for [`Self::put_back`]. None for
-    /// any other window. `away` are the others that have left this workspace and will be back,
-    /// with their spots.
-    fn spot(&self, _win: WinId, _away: &[(WinId, &Spot)]) -> Option<Spot> {
+    /// any other window. It is still in `space`. `away` are the others that have left this
+    /// workspace and will be back, with their spots.
+    fn spot(&self, _space: &Space<Window>, _win: WinId, _away: &[(WinId, &Spot)]) -> Option<Spot> {
         None
     }
 

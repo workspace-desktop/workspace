@@ -2574,7 +2574,7 @@ impl WorkspaceCore {
         let mut away: Vec<_> = away.map(|(id, spot)| (*id, spot)).collect();
         away.sort_by_key(|(id, _)| *id);
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
-        if let Some(spot) = layouts.find_map(|l| l.spot(st.id, &away)) {
+        if let Some(spot) = layouts.find_map(|l| l.spot(&self.space, st.id, &away)) {
             self.home_spots.insert(st.id, spot);
         }
         // The placement it leaves with, and whether that was a decision here,

@@ -908,7 +908,7 @@ impl Layout for Smeary {
         }
     }
 
-    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+    fn spot(&self, _space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
         let (own, _) = self.lane_of(win)?;
         let mut lanes = self.lanes.clone();
         for (other, spot) in away {
@@ -1466,7 +1466,7 @@ mod tests {
                 for win in &leave {
                     let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
                     others.sort_by_key(|(win, _)| *win);
-                    let spot = s.spot(*win, &others).unwrap();
+                    let spot = s.spot(&Space::default(), *win, &others).unwrap();
                     s.remove_tile(*win);
                     away.push((*win, spot));
                 }
@@ -1482,7 +1482,7 @@ mod tests {
         }
         // The only one.
         let mut s = strip(Axis::Horizontal, &[&[1]]);
-        let spot = s.spot(1, &[]).unwrap();
+        let spot = s.spot(&Space::default(), 1, &[]).unwrap();
         s.remove_tile(1);
         assert!(s.put_back(1, &spot, false));
         assert_eq!((s.lanes.len(), s.active), (1, 0));

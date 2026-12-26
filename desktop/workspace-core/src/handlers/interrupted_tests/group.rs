@@ -5,6 +5,10 @@ use crate::state::with_test_layout;
 
 type Rect = Rectangle<i32, Logical>;
 
+fn bottom(rect: Rect) -> i32 {
+    rect.loc.y + rect.size.h
+}
+
 /// The middles of the two screens.
 const MAIN: (f64, f64) = (640.0, 400.0);
 const SIDE: (f64, f64) = (1920.0, 400.0);
@@ -256,6 +260,31 @@ fn two_windows_come_back_to_their_places_in_the_group() {
     });
 }
 
+/// The first one has only the second beside it when it fills the screen. Then a third one opens
+/// and the second fills the screen too.
+#[test]
+fn a_window_comes_back_beside_one_that_is_away_itself() {
+    in_place(|screen| {
+        for back in [&[0, 1][..], &[1, 0], &[0], &[1]] {
+            let mut group = Group::new(screen, &THREE[..2]);
+            group.fills(0, Maximised);
+            group.opens(THREE[2]);
+            group.fills(1, Maximised);
+            for i in back {
+                group.ends(*i, Maximised);
+            }
+            let places = group.rects().into_iter().enumerate();
+            let places = places.filter_map(|(i, rect)| Some((rect?, i)));
+            let mut row: Vec<_> = places.filter(|(rect, _)| rect.size.w < 1000).collect();
+            row.sort_by_key(|(rect, _)| rect.loc.x);
+            let row: Vec<_> = row.into_iter().map(|(_, i)| i).collect();
+            let mut there: Vec<usize> = back.iter().copied().chain([2]).collect();
+            there.sort();
+            assert_eq!(row, there, "{screen:?}, back {back:?}");
+        }
+    });
+}
+
 /// Windows have opened meanwhile, so the others stand elsewhere now. Yet another one is sent
 /// there just before it comes back.
 #[test]
@@ -440,6 +469,32 @@ fn an_app_changes_the_size_of_its_window() {
         group.ends(1, Fullscreen);
         assert_eq!(group.rect(1), before, "{screen:?}");
     });
+}
+
+/// It grows over another one, and that gets a workspace of its own before anything else happens.
+#[test]
+fn an_app_makes_its_window_larger_before_another_one_leaves() {
+    on_its_own(|| {
+        for how in [Fullscreen, Maximised, Compositor] {
+            let mut group = Group::new(MAIN, &THREE);
+            group.stands_apart(MAIN);
+            group.desk.draw_as(0, (800, 500));
+            let before = group.rects();
+            group.fills(1, how);
+            group.ends(1, how);
+            assert_eq!(group.rects(), before, "{how:?}");
+        }
+    });
+}
+
+/// An app has not drawn with the size it was asked for, and it need not ever do that.
+#[test]
+fn a_new_window_does_not_lie_on_one_that_was_asked_to_shrink() {
+    let mut group = Group::new(MAIN, &[(600, 200)]);
+    let first = group.windows[0].clone();
+    group.desk.ask(&first, (200, 200));
+    group.opens((300, 200));
+    assert_eq!(group.row(), [0, 1]);
 }
 
 /// A dialog is not part of the group, also when it fills the screen.
@@ -713,6 +768,96 @@ fn a_window_is_dropped_into_the_group_meanwhile() {
         group.settle();
         group.ends(0, Fullscreen);
         assert_eq!(group.row(), [3, 0, 1, 2], "{screen:?}");
+    });
+}
+
+/// It is dropped with its middle below the screen, into a row of its own, just after another
+/// one has ended its fullscreen.
+#[test]
+fn a_window_stays_where_it_is_dropped_past_the_edge() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE);
+        group.fills(2, Fullscreen);
+        group.opens((100, 200));
+        let window = group.windows[1].clone();
+        group.desk.drag(&window, (screen.0, 795.0));
+        group.ends(2, Fullscreen);
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        let dropped = group.rects();
+        let low = dropped[1].unwrap().loc.y;
+        for i in [0, 2, 3] {
+            assert!(bottom(dropped[i].unwrap()) < low, "{dropped:?}");
+        }
+        crate::layout::chill::take_waiting_recentre();
+        group.settle();
+        assert_eq!(group.rects(), dropped, "{screen:?}");
+    });
+}
+
+/// A window goes while it fills the screen, and its app takes the surface away first. Or it
+/// becomes a dialog. Another one that fills the screen comes back to the ones that are left.
+#[test]
+fn a_window_that_filled_the_screen_leaves_nothing_behind() {
+    in_place(|screen| {
+        for dialog in [false, true] {
+            let mut group = Group::new(screen, &THREE);
+            group.fills(0, Maximised);
+            group.fills(2, Maximised);
+            if dialog {
+                let parent = group.desk.windows[1].2.clone();
+                group.desk.windows[2].2.set_parent(Some(&parent));
+                group.desk.draw(2);
+                group.ends(2, Maximised);
+            } else {
+                group.desk.windows[2].0.destroy();
+                group.desk.pump();
+                group.desk.state().space.refresh();
+                group.settle();
+            }
+            group.windows.pop();
+            group.ends(0, Maximised);
+            assert_eq!(group.row(), [0, 1], "{screen:?}, dialog {dialog}");
+        }
+    });
+}
+
+/// One closes while the user drags a window on the other screen, which puts off the others.
+/// Another one gets a workspace of its own then.
+#[test]
+fn a_gap_from_before_is_closed_when_a_window_comes_back() {
+    on_its_own(|| {
+        let mut group = Group::new(MAIN, &THREE);
+        group.desk.point(SIDE);
+        group.opens((300, 200));
+        let window = group.windows[3].clone();
+        group.desk.drag(&window, (SIDE.0 + 60.0, 330.0));
+        group.closes(1);
+        group.fills(0, Fullscreen);
+        group.ends(0, Fullscreen);
+        group.windows.pop();
+        assert_eq!(group.row(), [0, 2]);
+    });
+}
+
+/// So many others that not all of them may move at once.
+#[test]
+fn a_window_that_comes_back_to_a_large_group_does_not_cover_it() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &[(40, 20); 128]);
+        let window = group.windows[0].clone();
+        group.desk.drag(&window, (screen.0, 100.0));
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.settle();
+        group.fills(0, Fullscreen);
+        group.opens((40, 20));
+        group.ends(0, Fullscreen);
+        let rects = group.rects();
+        let first = rects[0].unwrap();
+        for other in &rects[1..] {
+            assert!(!first.overlaps(other.unwrap()), "{first:?} {other:?}");
+        }
     });
 }
 

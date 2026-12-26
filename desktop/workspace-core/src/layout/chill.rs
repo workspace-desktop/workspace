@@ -244,6 +244,8 @@ pub struct GroupSpot {
     place: RowPlace,
     /// The whole group as it was then, with this window.
     group: BTreeMap<WinId, Rect>,
+    /// Another window had left a gap by then, which was still to be closed.
+    gap: bool,
 }
 
 /// A placement a grab put off: where the window stood and its planned size.
@@ -295,6 +297,21 @@ impl Chill {
         whole
     }
 
+    /// The group with the sizes its windows have now: an app can have changed one since the
+    /// last arrange.
+    fn group_now(&self, space: &Space<Window>) -> BTreeMap<WinId, Rect> {
+        let now = space.elements().filter_map(|w| {
+            let id = window_state(w)?.id;
+            let last = self.members.get(&id)?;
+            let rect = match size_in_group(w) {
+                Some(size) => Rectangle::new(last.loc, size),
+                None => place_before(w).unwrap_or(*last),
+            };
+            Some((id, rect))
+        });
+        now.collect()
+    }
+
     /// Where `wins` have their places in `group`. The others that have left it and will be
     /// back count as if they were there: those that fill the screen, and `away`.
     fn places_of(
@@ -310,7 +327,7 @@ impl Chill {
             _ => None,
         }));
         let rects: Vec<_> = group.iter().map(|(id, r)| (*id, *r)).collect();
-        let (rows, _) = rows_with(&rects, &back);
+        let rows = rows_with(&rects, &back);
         let seats = seats(&rows);
         let place = |win: &WinId| {
             if let Some(spot) = self.places.get(win) {
@@ -319,13 +336,14 @@ impl Chill {
             let (row, at) = *seats.get(win)?;
             let place = RowPlace::of(rows.clone(), row, at);
             let group = group.clone();
-            Some((*win, GroupSpot { place, group }))
+            let gap = false;
+            Some((*win, GroupSpot { place, group, gap }))
         };
         wins.iter().filter_map(place).collect()
     }
 
     /// The rows of the group `rects`, whose windows are `wins`. One that filled the screen has
-    /// its old place in them, or the last one when none of those around it is left.
+    /// its old place in them.
     fn rows(&self, wins: &[Window], rects: &[Rect]) -> Vec<Vec<usize>> {
         let ids = wins.iter().map(|w| window_state(w).map(|s| s.id));
         let all = ids.zip(rects).enumerate();
@@ -333,18 +351,11 @@ impl Chill {
         let (numbers, group): (Vec<usize>, Vec<(WinId, Rect)>) = all.unzip();
         let ids = group.iter().map(|(id, _)| *id);
         let seats: HashMap<WinId, usize> = ids.zip(numbers).collect();
-        let back = self.places.iter().map(|(id, spot)| (*id, spot));
-        let (mut rows, lost) = rows_with(
-            &group,
-            &back.filter(|(id, _)| seats.contains_key(id)).collect(),
-        );
-        match rows.last_mut() {
-            Some(row) => row.extend(lost),
-            None if lost.is_empty() => {}
-            None => rows.push(lost),
-        }
-        let rows = rows.into_iter();
-        rows.map(|row| row.iter().map(|id| seats[id]).collect())
+        // Those that still fill the screen show the others their places.
+        let back = self.places.iter().map(|(id, spot)| (*id, spot)).collect();
+        let rows = rows_with(&group, &back).into_iter();
+        rows.map(|row| row.iter().filter_map(|id| seats.get(id).copied()).collect())
+            .filter(|row: &Vec<usize>| !row.is_empty())
             .collect()
     }
 
@@ -393,8 +404,7 @@ impl Chill {
         if self.places.is_empty() {
             return;
         }
-        let fill = space.elements().filter(|w| is_to_fill_screen(w));
-        let fill: HashSet<WinId> = fill.filter_map(|w| Some(window_state(w)?.id)).collect();
+        let fill = ids_of(space, is_to_fill_screen);
         self.places.retain(|id, _| fill.contains(id));
     }
 
@@ -570,9 +580,12 @@ impl Chill {
             }
             filling = self.places_of(&whole, &ids, &[]);
         }
-        // One that is back has its place now, unless the recentre still waits.
+        // One that is back has its place now, unless the recentre still waits. One that ended
+        // it elsewhere, became a dialog or closed has none here.
+        let fill = ids_of(space, |w| is_fullscreen_or_maximized(w) && !is_dialog(w));
+        let recentre = self.recentre;
         self.places
-            .retain(|id, _| self.recentre || !group.contains_key(id));
+            .retain(|id, _| fill.contains(id) || (recentre && group.contains_key(id)));
         self.places.extend(filling);
         self.members = group;
     }
@@ -697,20 +710,22 @@ impl Layout for Chill {
         self.inner.forget(window);
     }
 
-    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
-        let place = self
-            .places_of(&self.whole(&self.members), &[win], away)
-            .pop();
-        place.map(|(_, spot)| Spot::Group(spot))
+    fn spot(&self, space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        let group = self.whole(&self.group_now(space));
+        let (_, mut spot) = self.places_of(&group, &[win], away).pop()?;
+        // The gap of one that will be back is none.
+        let left = |spot: &Spot| matches!(spot, Spot::Group(other) if other.group.contains_key(&win) && !other.gap);
+        spot.gap = self.recentre && !away.iter().any(|(_, spot)| left(spot));
+        Some(Spot::Group(spot))
     }
 
     fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {
         let Spot::Group(spot) = spot else {
             return false;
         };
+        // Its own gap needs no closing. The next arrange sees whether another one left since.
+        self.recentre &= spot.gap;
         self.places.insert(win, spot.clone());
-        // Its own gap needs no closing. The next arrange sees whether another one left.
-        self.recentre = false;
         true
     }
 
@@ -815,6 +830,10 @@ impl Layout for Chill {
         if snapped_at(window, loc) {
             return false;
         }
+        // Its centre can be on no screen, so nothing has handed it over.
+        if why == Settled::Dropped {
+            self.as_they_stand(space);
+        }
         let now = Rectangle::new(loc, window.geometry().size);
         // The drop or resize arranges the whole group in the space the snaps
         // leave free now, so the arrange after it has nothing left to re-centre.
@@ -876,21 +895,21 @@ impl Layout for Chill {
                 let (wins, rects) = neighbours(space, area, None);
                 burst_charge(group_work(rects.len()));
                 let rows = self.rows(&wins, &rects);
-                match recentre_beside(area, &self.snapped, &rects, &rows) {
-                    Some((into, centred)) => {
-                        apply_moves(space, into, &wins, &rects, &centred);
-                    }
-                    // The group does not fit with the windows that are back in it.
-                    None => {
-                        let mut places = std::mem::take(&mut self.places);
-                        for window in &wins {
-                            let id = window_state(window).map(|s| s.id);
-                            if let Some(spot) = id.and_then(|id| places.remove(&id)) {
-                                self.keep_in_view(space, area, window, &spot);
-                            }
+                let centred = recentre_beside(area, &self.snapped, &rects, &rows);
+                let done = centred.is_some_and(|(into, centred)| {
+                    centred == rects || apply_moves(space, into, &wins, &rects, &centred)
+                });
+                // The group does not fit with the windows that are back in it, or that would
+                // move too many.
+                if !done {
+                    let mut places = std::mem::take(&mut self.places);
+                    for window in &wins {
+                        let id = window_state(window).map(|s| s.id);
+                        if let Some(spot) = id.and_then(|id| places.remove(&id)) {
+                            self.keep_in_view(space, area, window, &spot);
                         }
-                        self.places.append(&mut places);
                     }
+                    self.places.append(&mut places);
                 }
             }
         }
@@ -1151,14 +1170,22 @@ fn as_it_was(id: WinId, then: &BTreeMap<WinId, Rect>, now: &BTreeMap<WinId, Rect
     then.len() == now.len() && now.iter().all(stays)
 }
 
-/// The size `window` has in the group: the one it is about to have, as its app can still draw
-/// it filling the screen. None while it is to do that or has no size yet.
+/// The size `window` has in the group. While its app still draws it filling the screen it is
+/// the one it is about to have. None while it is to do that or has no size yet.
 fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
-    let filled = fills_screen(&window.toplevel()?.current_state());
-    if is_to_fill_screen(window) || (filled && super::asked_size(window).is_none()) {
+    if is_to_fill_screen(window) || !Mixed::has_size(window) {
         return None;
     }
-    Mixed::has_size(window).then(|| super::planned_size(window))
+    if fills_screen(&window.toplevel()?.current_state()) {
+        return super::asked_size(window);
+    }
+    Some(window.geometry().size)
+}
+
+/// The ids of the windows in `space` that `test` holds for.
+fn ids_of(space: &Space<Window>, test: impl Fn(&Window) -> bool) -> HashSet<WinId> {
+    let wins = space.elements().filter(|w| w.alive() && test(w));
+    wins.filter_map(|w| Some(window_state(w)?.id)).collect()
 }
 
 /// The whole screen whose work area is `area`: a window belongs to the screen its
@@ -1563,9 +1590,10 @@ fn apply_moves(
     // up. Other screens' windows keep their order among themselves; this screen's
     // end up above them in the shared stack, which no screen shows.
     let on_screen = |w: &Window| {
+        let size = size_in_group(w).unwrap_or_else(|| w.geometry().size);
         space
             .element_location(w)
-            .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, super::planned_size(w)))))
+            .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, size))))
     };
     let restack: Vec<Window> = order[lowest..]
         .iter()
@@ -1623,28 +1651,39 @@ fn seats(rows: &[Vec<WinId>]) -> HashMap<WinId, (usize, usize)> {
 }
 
 /// The rows of `group` ([`rows_of`]), with the windows in `back` at their old places, whether
-/// they are in `group` or not. Those of them with none of the windows that were around them
-/// left come second.
-fn rows_with(
-    group: &[(WinId, Rect)],
-    back: &BTreeMap<WinId, &GroupSpot>,
-) -> (Vec<Vec<WinId>>, Vec<WinId>) {
+/// they are in `group` or not. When none of the windows that were around any of them is left,
+/// the oldest goes to the end, and the others find their places by it.
+fn rows_with(group: &[(WinId, Rect)], back: &BTreeMap<WinId, &GroupSpot>) -> Vec<Vec<WinId>> {
     let stay = group.iter().filter(|(id, _)| !back.contains_key(id));
     let (ids, rects): (Vec<WinId>, Vec<Rect>) = stay.copied().unzip();
     let rows = rows_of(&rects).into_iter();
     let mut rows: Vec<Vec<WinId>> = rows
         .map(|row| row.into_iter().map(|i| ids[i]).collect())
         .collect();
-    let mut lost = Vec::new();
-    for (win, spot) in back {
-        let seats = seats(&rows);
-        match spot.place.now(|other| seats.get(other).copied()) {
-            Some((row, Some(at))) => rows[row].insert(at, *win),
-            Some((row, None)) => rows.insert(row, vec![*win]),
-            None => lost.push(*win),
+    let mut found = seats(&rows);
+    // The newest first: each knows the older ones that were there, but not every newer one.
+    let mut left: Vec<_> = back.iter().rev().collect();
+    while !left.is_empty() {
+        let before = left.len();
+        left.retain(|(win, spot)| {
+            match spot.place.now(|other| found.get(other).copied()) {
+                Some((row, Some(at))) => rows[row].insert(at, **win),
+                Some((row, None)) => rows.insert(row, vec![**win]),
+                None => return true,
+            }
+            found = seats(&rows);
+            false
+        });
+        if left.len() == before {
+            let oldest = left.pop().map(|(win, _)| *win);
+            match rows.last_mut() {
+                Some(row) => row.extend(oldest),
+                None => rows.push(oldest.into_iter().collect()),
+            }
+            found = seats(&rows);
         }
     }
-    (rows, lost)
+    rows
 }
 
 /// The width a row takes with its windows `gap` apart. In i64: a client can make
@@ -4192,7 +4231,8 @@ mod tests {
         chill.members.insert(7, rect(0, 0, 300, 200));
         let place = RowPlace::of(vec![vec![8]], 0, 0);
         let group = BTreeMap::new();
-        chill.places.insert(8, GroupSpot { place, group });
+        let gap = false;
+        chill.places.insert(8, GroupSpot { place, group, gap });
         for id in [7, 8] {
             assert!(chill.leave(id));
             assert!(!chill.leave(id), "nothing of window {id} is left");
@@ -4214,8 +4254,7 @@ mod tests {
         let settle = |chill: &mut Chill| {
             let group: Vec<_> = chill.members.iter().map(|(id, r)| (*id, *r)).collect();
             let back = chill.places.iter().map(|(id, spot)| (*id, spot)).collect();
-            let (rows, lost) = rows_with(&group, &back);
-            assert!(lost.is_empty());
+            let rows = rows_with(&group, &back);
             let at = |id: &WinId| group.iter().position(|(other, _)| other == id).unwrap();
             let rows = rows.iter().map(|row| row.iter().map(at).collect());
             let rects: Vec<Rect> = group.iter().map(|(_, r)| *r).collect();
@@ -4236,10 +4275,13 @@ mod tests {
                 for win in &leave {
                     let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
                     others.sort_by_key(|(win, _)| *win);
-                    let spot = chill.spot(*win, &others).unwrap();
+                    let spot = chill
+                        .places_of(&chill.members, &[*win], &others)
+                        .remove(0)
+                        .1;
                     assert!(chill.leave(*win));
                     settle(&mut chill);
-                    away.push((*win, spot));
+                    away.push((*win, Spot::Group(spot)));
                 }
                 for win in &back {
                     let (_, spot) = away.iter().find(|(w, _)| w == win).unwrap();
@@ -4249,6 +4291,15 @@ mod tests {
                 }
                 let case = format!("{rows:?}, leave {leave:?}, back {back:?}");
                 assert_eq!(chill.members, before, "{case}");
+                // All at once, and the ones that stayed are gone.
+                let spots = away.iter().filter_map(|(win, spot)| match spot {
+                    Spot::Group(spot) => Some((*win, spot)),
+                    _ => None,
+                });
+                let ours = rows.iter().map(|row| row.iter().map(|i| *i as WinId + 1));
+                let ours = ours.map(|row| row.filter(|win| leave.contains(win)).collect());
+                let ours: Vec<Vec<WinId>> = ours.filter(|row: &Vec<_>| !row.is_empty()).collect();
+                assert_eq!(rows_with(&[], &spots.collect()), ours, "{case}");
             }
         }
     }
