@@ -119,24 +119,29 @@ fn fetched(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Is the missing checkout with this `.git` file still next to its old place, only
-/// marked? The item with the clone itself can have such a name too.
+/// marked, or a folder that it is in? The item with the clone itself can have such a
+/// name too.
 fn marked(gitfile: &Path, clone: &Path, marker: &str) -> Result<bool> {
-    let old = gitfile.parent().ok_or_else(|| Error::other(UNKNOWN))?;
-    let (Some(parent), Some(name)) = (old.parent(), old.file_name()) else {
-        return Err(Error::other(UNKNOWN));
-    };
-    let entries = match fs::read_dir(parent) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        entries => entries?,
-    };
-    let start = [marker.as_bytes(), name.as_bytes()].concat();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().as_bytes().starts_with(&start) && !clone.starts_with(entry.path()) {
-            return Ok(true);
+    for old in gitfile.ancestors().skip(1) {
+        let (Some(parent), Some(name)) = (old.parent(), old.file_name()) else {
+            break;
+        };
+        let entries = match fs::read_dir(parent) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        let start = [marker.as_bytes(), name.as_bytes()].concat();
+        for entry in entries {
+            let entry = entry?;
+            let named = entry.file_name().as_bytes().starts_with(&start);
+            if named && !clone.starts_with(entry.path()) {
+                return Ok(true);
+            }
         }
+        // This is the folder that it went from.
+        return Ok(false);
     }
-    Ok(false)
+    Err(Error::other(UNKNOWN))
 }
 
 /// `dir` is the `.git` folder in `fd`.

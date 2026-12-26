@@ -502,6 +502,10 @@ fn clones_in_use() {
         // This one is only marked, and goes later.
         let waits = add(&f.clone("waits", &[]), "waits-tree");
         fs::rename(waits, f.home.join("delete-me--waits-tree-2")).unwrap();
+        // Here a folder around it is marked, and stays because of an unsaved file.
+        let deep = add(&f.clone("inside", &[]), "Scratch/around/deep/tree");
+        put(&deep.join("mine"), "");
+        f.mark("around");
         // Here the item itself has the mark and the name of the missing worktree.
         let same = f.clone("same-main", &[]);
         fs::remove_dir_all(add(&same, "Scratch/same")).unwrap();
@@ -540,6 +544,7 @@ fn clones_in_use() {
             ("linked", needed),
             ("staged", needed),
             ("waits", needed),
+            ("inside", needed),
             ("same-main", ""),
             ("damaged", "This clone has a damaged Git ref."),
             ("gone", ""),

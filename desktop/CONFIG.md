@@ -277,8 +277,8 @@ somebody's work.
   computer does not count, and neither does a clone made from one. A tag on no
   branch is fine when its commits are older than the clone, because `git clone`
   fetches such tags. A clone stays while one of its worktrees is at the place
-  that Git has on record, or is marked next to it. It also stays while a
-  missing worktree has staged changes. Cleanup cannot find a worktree that was
+  that Git has on record, or is marked next to it, alone or in a marked folder.
+  It also stays while a missing worktree has staged changes. Cleanup cannot find a worktree that was
   moved without `git worktree move`.
 * Both stay with changed, staged or untracked files, with repositories of
   submodules, and while Git is in the middle of something such as a merge.
