@@ -1074,6 +1074,11 @@ impl XdgShellHandler for WorkspaceCore {
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
+            // Its monitor does not maximise it again when it comes back. What the monitor
+            // noted about a fullscreen or an ordinary window still holds.
+            if self.maximised_away(&window) {
+                self.forget_away(&window);
+            }
             // No-op unless maximising actually moved it. A window still fullscreen
             // keeps the home, which from here on is fullscreen's.
             if let Some(st) = crate::layout::window_state(&window) {

@@ -11,7 +11,8 @@
 //!
 //! A window the user moves, resizes, snaps or sends to another workspace in the
 //! meantime stays where the user put it ([`WorkspaceCore::forget_away`]), and so does
-//! one whose fullscreen or maximised state changed. Closing a window drops its
+//! one whose fullscreen or maximised state changed. A maximise that ended only because the
+//! window shared a tiled screen meanwhile comes back with it. Closing a window drops its
 //! entry. A screen that flaps off and on is handled the same way, with no glide:
 //! the windows are placed, not animated, on the way back.
 
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 
 use smithay::desktop::{Space, Window};
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
@@ -41,6 +43,8 @@ pub struct Away<W = Window> {
     pub rect: Rectangle<i32, Logical>,
     /// Fullscreen or maximised, as asked for at the time.
     pub fill: Option<Fill>,
+    /// Where it goes when it is no longer maximised, counted like `rect`.
+    pub before_maximise: Option<Rectangle<i32, Logical>>,
     /// In the compositor's own full screen.
     pub compositor_fullscreen: bool,
     /// Its edge snap, with the rectangles relative to the screen's corner.
@@ -99,6 +103,7 @@ pub fn entry<W>(
         workspace,
         rect: Rectangle::new(loc - corner, size),
         fill,
+        before_maximise: None,
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
         mark: None,
@@ -167,9 +172,12 @@ fn inside(
 
 /// Whether the window's fullscreen or maximised state is still what it was when
 /// its screen went away. A change means the user (or the app) decided something
-/// since, and the window stays where it is.
+/// since, and the window stays where it is. A maximise that is gone was not their decision:
+/// `unmaximize_request` drops the entry. A layout ended it for a tile that got company
+/// (`crate::layout::end_maximise`).
 pub fn state_kept<W>(away: &Away<W>, fill: Option<Fill>, compositor_fullscreen: bool) -> bool {
-    away.fill == fill && away.compositor_fullscreen == compositor_fullscreen
+    let ended = away.fill == Some(Fill::Maximized) && fill.is_none();
+    (away.fill == fill || ended) && away.compositor_fullscreen == compositor_fullscreen
 }
 
 /// Note every window on the screen at `dead` (identity `identity`) before the
@@ -215,6 +223,8 @@ pub fn remember_away(
             snap.as_ref(),
         );
         away.mark = mark;
+        away.before_maximise = crate::layout::premaximize_geometry(window)
+            .map(|r| Rectangle::new(r.loc - dead.loc, r.size));
         note(book, state.id, away);
     };
     let Some(shown) = workspaces.get(active) else {
@@ -245,6 +255,13 @@ impl WorkspaceCore {
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             self.away.remove(&id);
         }
+    }
+
+    /// Whether `window` was maximised on the screen that is gone, and not fullscreen.
+    pub(crate) fn maximised_away(&self, window: &Window) -> bool {
+        crate::layout::window_state(window)
+            .and_then(|s| self.away.get(&s.id))
+            .is_some_and(|a| a.fill == Some(Fill::Maximized))
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).
@@ -346,10 +363,20 @@ impl WorkspaceCore {
         // gets its old size back. So does a tile of a hidden workspace: until its
         // layout places it, its size says which screen it is on.
         let mapped = self.space.elements().any(|w| w == window);
-        let tile = !floats && fill.is_none() && away.snap.is_none();
+        let tile = !floats && away.fill.is_none() && away.snap.is_none();
+        let ended = away.fill.is_some() && fill.is_none();
+        if let (true, Some(r)) = (ended, away.before_maximise) {
+            let before = Rectangle::new(screen.loc + r.loc, r.size);
+            crate::layout::set_premaximize_geometry(window, Some(before));
+        }
         if let Some(t) = window.toplevel() {
             if !tile || !mapped {
-                t.with_pending_state(|st| st.size = Some(target.size));
+                t.with_pending_state(|st| {
+                    if ended {
+                        st.states.set(XdgState::Maximized);
+                    }
+                    st.size = Some(target.size);
+                });
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
                 }
@@ -392,9 +419,12 @@ impl WorkspaceCore {
             // One that another screen's layout holds would be moved over by reconcile,
             // to a place of that layout's choice.
             let held = !tile && mapped && self.held_elsewhere(window, name);
+            // Beside other tiles its layout has just made it one of them.
+            let fills = || crate::screenfit::fill_of(window).is_some();
             if (elsewhere || unheld || held)
                 && self.hand_window_to_output_as(window, name, away.floats())
                 && !tile
+                && (away.fill.is_none() || fills())
             {
                 // The layout chose a place and size for a newcomer.
                 if let Some(t) = window.toplevel() {
@@ -578,7 +608,8 @@ mod tests {
     }
 
     /// A game that left fullscreen while its screen was gone, or went into the
-    /// compositor's full screen, stays as it is now.
+    /// compositor's full screen, stays as it is now. A browser that is no longer maximised
+    /// goes back: only a layout ends that and keeps the entry.
     #[test]
     fn a_window_whose_state_changed_meanwhile_stays() {
         let state = desk();
@@ -586,7 +617,8 @@ mod tests {
         assert!(!state_kept(&book[&1], None, false));
         assert!(!state_kept(&book[&1], Some(Fill::Maximized), false));
         assert!(!state_kept(&book[&1], Some(Fill::Fullscreen), true));
-        assert!(!state_kept(&book[&2], None, false));
+        assert!(!state_kept(&book[&2], Some(Fill::Fullscreen), false));
+        assert!(state_kept(&book[&2], None, false));
         assert!(state_kept(&book[&3], None, false));
     }
 

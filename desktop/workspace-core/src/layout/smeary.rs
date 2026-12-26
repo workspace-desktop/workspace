@@ -999,6 +999,10 @@ impl Layout for Smeary {
             let Some(window) = by_id.get(id) else {
                 continue;
             };
+            // With company it gets its lane, as in a tree (see Tiled's arrange).
+            if geo.tiles.len() > 1 && super::end_maximise(window) {
+                self.configured.remove(id);
+            }
             set_placement(
                 window,
                 Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)),

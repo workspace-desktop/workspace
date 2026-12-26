@@ -364,14 +364,16 @@ fn a_dragged_window_stays_in_its_strip() {
 
 /// A window that opens while a tile is dragged gives that tile another place, and the tile
 /// stays at the pointer until the drop. It leaves the pointer when its app goes fullscreen.
+/// When its app maximises it, it stays a tile, because it has company.
 #[test]
 fn a_dragged_tile_stays_at_the_pointer_when_a_window_opens() {
-    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false, "maximize": "inPlace" });
     crate::state::with_test_layout(in_place, || {
-        for (mode, covers) in ["tiled", "mixed", "smeary"]
+        for (mode, fills) in ["tiled", "mixed", "smeary"]
             .into_iter()
-            .flat_map(|mode| [(mode, false), (mode, true)])
+            .flat_map(|mode| ["no", "maximised", "fullscreen"].map(|fills| (mode, fills)))
         {
+            let covers = fills == "fullscreen";
             let mut desk = Desk::new(mode);
             let windows = [0, 1].map(|_| {
                 let (slot, window) = desk.open();
@@ -389,17 +391,20 @@ fn a_dragged_tile_stays_at_the_pointer_when_a_window_opens() {
             desk.draw(slot);
             desk.state().arrange_all();
             assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
-            if covers {
-                desk.windows[0].2.set_fullscreen(None);
-                desk.pump();
-                desk.state().arrange_all();
-                assert_eq!(desk.at(&windows[0]), Some((0, 0).into()), "{mode}");
+            match fills {
+                "fullscreen" => desk.windows[0].2.set_fullscreen(None),
+                "maximised" => desk.windows[0].2.set_maximized(),
+                _ => {}
             }
+            desk.pump();
+            desk.state().arrange_all();
+            let there = if covers { (0, 0).into() } else { held };
+            assert_eq!(desk.at(&windows[0]), Some(there), "{mode}, {fills}");
             desk.state().cancel_pointer_grab();
             desk.glide();
             let at = desk.at(&windows[0]);
             assert_ne!(at, Some(held), "{mode}: from {from:?}");
-            assert_eq!(at == Some((0, 0).into()), covers, "{mode}: {at:?}");
+            assert_eq!(at == Some((0, 0).into()), covers, "{mode}, {fills}: {at:?}");
         }
     });
 }

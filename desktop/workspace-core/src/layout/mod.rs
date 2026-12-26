@@ -1831,6 +1831,20 @@ pub fn clamp_into(
     ))
 }
 
+/// `window` shares its screen with another tile from now on: it is no longer maximised, and
+/// its layout gives it its place. Returns whether it was. One in fullscreen stays as it is.
+pub(crate) fn end_maximise(window: &Window) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    if premaximize_geometry(window).is_none() || is_fullscreen(window) {
+        return false;
+    }
+    set_premaximize_geometry(window, None);
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| state.states.unset(State::Maximized));
+    }
+    true
+}
+
 pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
     let toplevel = window.toplevel()?;
     with_states(toplevel.wl_surface(), |states| {

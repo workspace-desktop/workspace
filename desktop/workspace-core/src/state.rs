@@ -3401,10 +3401,11 @@ impl WorkspaceCore {
                 // "the primary" for those, and acting on that answer would drag windows
                 // onto the primary that nobody asked to move.
                 let on = self.output_under_window(w)?;
-                if self.workspaces[idx]
-                    .layout(&on)
-                    .is_some_and(|l| l.tracks(id))
-                {
+                let holds = |on: &str| {
+                    let layout = self.workspaces[idx].layout(on);
+                    layout.is_some_and(|l| l.tracks(id))
+                };
+                if holds(&on) {
                     return None; // already this screen's window
                 }
                 // Only move a window that some OTHER screen is holding. "This layout
@@ -3419,7 +3420,17 @@ impl WorkspaceCore {
                 if !misfiled {
                     return None;
                 }
-                Some((w.clone(), on))
+                // Its app may have yet to draw the size it was asked for. The right one of two
+                // tiles that was maximised before reaches over the edge until then. One that a
+                // returned monitor put back starts on that monitor, not on the one that holds it.
+                let at = self.space.element_location(w)?;
+                let size = crate::layout::planned_size(w);
+                let middle = at + Point::from((size.w / 2, size.h / 2));
+                let stays = self.layout_outputs().iter().any(|o| {
+                    let geo = self.space.output_geometry(o);
+                    geo.is_some_and(|g| g.contains(at) && g.contains(middle)) && holds(&o.name())
+                });
+                (!stays).then(|| (w.clone(), on))
             })
             .collect();
         for (window, output) in strays {
