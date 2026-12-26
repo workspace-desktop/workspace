@@ -276,7 +276,10 @@ somebody's work.
   commits that came from a remote on the network. A remote in a folder on this
   computer does not count, and neither does a clone made from one. A tag on no
   branch is fine when its commits are older than the clone, because `git clone`
-  fetches such tags. A clone stays while a worktree of it is somewhere else.
+  fetches such tags. A clone stays while one of its worktrees is at the place
+  that Git has on record, or is marked next to it. It also stays while a
+  missing worktree has staged changes. Cleanup cannot find a worktree that was
+  moved without `git worktree move`.
 * Both stay with changed, staged or untracked files, with repositories of
   submodules, and while Git is in the middle of something such as a merge.
   A tracked file that is missing keeps nothing, because the commit has it.
@@ -287,13 +290,21 @@ somebody's work.
   `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
   `id_rsa`, `id_ecdsa` and `id_ed25519`. Cleanup does not look for these in a
   folder that Git ignores as a whole, such as `node_modules`.
-* Git data below a folder with a valid `CACHEDIR.TAG`, such as Cargo's `git`
-  folder, needs no check.
+* What Cargo and uv fetched needs no check. These are the folders `db` and
+  `checkouts` in a folder that is named `git` or starts with `git-v`, when that
+  folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
+  everything else below such a tag.
 * An item with more than 256 repositories stays.
 
-A commit that only the history of a clone or worktree knows goes with it.
-Cleanup cannot see when a repository elsewhere borrows objects from a clone,
-as after `git clone --shared`.
+A commit that only the history of a clone or worktree knows goes with it, and
+so does the message of a tag that was made here and never pushed. Cleanup does
+not ask the remote whether it still has the commits. It cannot see
+
+* a repository elsewhere that borrows objects from a clone, as after
+  `git clone --shared`,
+* an `insteadOf` in your own Git settings, which can send an address to a
+  folder on this computer,
+* that the address of a remote was a folder on this computer before.
 
 An unmarked item in an `untouched` space stays when it has a clone, a worktree
 below the top, or a worktree with a missing or ignored file.

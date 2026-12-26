@@ -864,7 +864,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             auto._subtitle.label = [
                 saved.drive ? (names.length ? `Cleans ${list(names)}.` : 'No folder is on, so nothing gets cleaned.') : '',
                 cleanupText(saved, now.reads),
-                level === 'marked' ? 'Marked items in use stay too, and so does work in Git that is saved nowhere else.' : '',
+                level === 'marked' ? 'Marked items in use stay too, and so does work in Git that is saved nowhere else. Files that Git ignores go with the item.' : '',
                 on().some(a => a.shared) ? SHARED : '',
             ].filter(Boolean).join(' ');
             frequency._dropdown.selected = intervals.indexOf(saved.interval);
