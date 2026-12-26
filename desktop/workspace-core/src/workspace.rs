@@ -568,41 +568,49 @@ impl WorkspaceCore {
         }
     }
 
-    /// The app of `window` has changed it, which brought it to the front. If it covers the
-    /// window the user works in now, it goes behind that one, and its dialogs with it. It
-    /// stays in front while it is fullscreen, when it floats over a tile, and when it is a
-    /// dialog of that one.
+    /// The app of `window` has changed it, which brought it and its dialogs to the front. When
+    /// one of them covers the window the user works in now, they go behind that one. They stay
+    /// in front while `window` is fullscreen, when it floats over a tile, and when it is a
+    /// dialog of the window in use.
     pub(crate) fn keep_behind_focused(&mut self, window: &Window) {
         let Some(focused) = self.focused_window() else {
             return;
         };
-        let mut stack: Vec<Window> = self.space.elements().cloned().collect();
-        let at = |w: &Window| stack.iter().position(|other| other == w);
-        let (Some(front), Some(changed)) = (at(&focused), at(window)) else {
-            return;
+        let is_dialog_of = |w: &Window, of: &Window| {
+            let parent = w.toplevel().and_then(|t| t.parent());
+            parent.is_some() && parent.as_ref() == of.toplevel().map(|t| t.wl_surface())
         };
         let tile = |w: &Window| {
             let mut layouts = self.workspaces[self.active_workspace].layouts.values();
             layout::window_state(w)
                 .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
         };
+        let on_a_tile = tile(&focused) && !layout::is_fullscreen(&focused);
+        let stays = |w: &Window| layout::is_fullscreen(w) || (on_a_tile && !tile(w));
+        let mut stack: Vec<Window> = self.space.elements().cloned().collect();
+        let Some(front) = stack.iter().position(|w| *w == focused) else {
+            return;
+        };
+        if *window == focused
+            || !stack.contains(window)
+            || stays(window)
+            || is_dialog_of(window, &focused)
+        {
+            return;
+        }
+        // Not its dialogs when the user works in one of them.
+        let alone = is_dialog_of(&focused, window);
+        let goes = |w: &Window| w == window || (!alone && is_dialog_of(w, window) && !stays(w));
         let rect = |w: &Window| {
             let loc = self.space.element_location(w).unwrap_or_default();
             Rectangle::new(loc, layout::planned_size(w))
         };
-        let is_dialog_of = |w: &Window, of: &Window| {
-            let parent = w.toplevel().and_then(|t| t.parent());
-            parent.is_some() && parent.as_ref() == of.toplevel().map(|t| t.wl_surface())
-        };
-        if changed <= front
-            || layout::is_fullscreen(window)
-            || (tile(&focused) && !tile(window))
-            || is_dialog_of(window, &focused)
-            || !rect(window).overlaps(rect(&focused))
-        {
+        let used = rect(&focused);
+        let covers = |w: &Window| goes(w) && rect(w).overlaps(used);
+        if !stack[front..].iter().any(covers) {
             return;
         }
-        stack[front..=changed].sort_by_key(|w| (w != window, !is_dialog_of(w, window)));
+        stack[front..].sort_by_key(|w| (!goes(w), w != window));
         layout::restore_stacking(&mut self.space, &stack, |_| false);
         // The next click goes to the one in front, also when the pointer has not moved.
         self.refresh_pointer_focus();

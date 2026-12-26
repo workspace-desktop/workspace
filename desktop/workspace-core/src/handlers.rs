@@ -2517,7 +2517,8 @@ impl WorkspaceCore {
         });
         if floated {
             self.arrange_all();
-            self.space.raise_element(&window, true);
+            // The keyboard stays where it is, and with it the mark of the active window.
+            self.space.raise_element(&window, false);
             self.queue_redraw();
             // Auto-floating moved the window out from under the cursor; without this a
             // click/scroll before the next motion would hit the wrong (old) surface.

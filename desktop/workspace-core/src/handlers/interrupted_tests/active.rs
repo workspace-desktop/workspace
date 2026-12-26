@@ -15,6 +15,22 @@ fn work_in(desk: &mut Desk, window: &Window) {
     works_in(desk, window, "after the click");
 }
 
+/// Opens a window at `at` that floats over the tiles, and works in it.
+fn float(desk: &mut Desk, at: (f64, f64)) -> (usize, Window) {
+    desk.point(at);
+    let (slot, window) = desk.open();
+    work_in(desk, &window);
+    desk.state().toggle_focused_window_float();
+    desk.pump();
+    desk.draw(slot);
+    (slot, window)
+}
+
+/// The windows from the lowest to the one in front.
+fn stack(desk: &mut Desk) -> Vec<Window> {
+    desk.state().space.elements().cloned().collect()
+}
+
 /// Only `window` looks active, and it has the keyboard.
 fn works_in(desk: &mut Desk, window: &Window, case: &str) {
     let looks_active = |w: &&Window| {
@@ -175,21 +191,12 @@ fn a_window_that_comes_back_is_not_put_behind_others() {
         let stack: Vec<_> = desk.state().space.elements().cloned().collect();
         move |w: &Window| stack.iter().position(|other| other == w).unwrap()
     };
-    let float = |desk: &mut Desk, at: (f64, f64)| {
-        desk.point(at);
-        let (slot, window) = desk.open();
-        work_in(desk, &window);
-        desk.state().toggle_focused_window_float();
-        desk.pump();
-        desk.draw(slot);
-        window
-    };
     with_test_layout(config, || {
         // All of them float, the one in use on the other screen.
         let mut desk = Desk::new("mixed");
-        let used = float(&mut desk, MIDDLE);
-        let below = float(&mut desk, (1920.0, 400.0));
-        let above = float(&mut desk, (1920.0, 400.0));
+        let (_, used) = float(&mut desk, MIDDLE);
+        let (_, below) = float(&mut desk, (1920.0, 400.0));
+        let (_, above) = float(&mut desk, (1920.0, 400.0));
         work_in(&mut desk, &used);
         let at = full_and_back(&mut desk, 2);
         assert!(at(&above) > at(&below), "floats");
@@ -199,8 +206,8 @@ fn a_window_that_comes_back_is_not_put_behind_others() {
         let mut desk = Desk::new("mixed");
         desk.point(MIDDLE);
         let (slot, tile) = desk.open();
-        let other = float(&mut desk, MIDDLE);
-        let used = float(&mut desk, MIDDLE);
+        let (_, other) = float(&mut desk, MIDDLE);
+        let (_, used) = float(&mut desk, MIDDLE);
         let at = full_and_back(&mut desk, slot);
         assert_eq!([&tile, &other, &used].map(at), [0, 1, 2], "a tile");
         works_in(&mut desk, &used, "a tile");
@@ -251,25 +258,152 @@ fn dialogs_stay_in_front_of_their_own_window() {
             let front = desk.state().space.elements().last().cloned();
             assert_eq!(front, Some(dialog), "{mode}");
         }
-        for mode in ["floating", "stack"] {
+        for (mode, beside) in [
+            ("floating", false),
+            ("floating", true),
+            ("stack", false),
+            ("mixed", false),
+            ("smeary", false),
+        ] {
+            let case = format!("{mode}, beside {beside}");
             let mut desk = Desk::new(mode);
             desk.point(MIDDLE);
-            let (_, used) = desk.open();
             let (parent, back) = desk.open();
             let (slot, dialog) = desk.create_over(Some(parent));
             desk.draw(slot);
+            let (_, used) = if matches!(mode, "mixed" | "smeary") {
+                float(&mut desk, MIDDLE)
+            } else {
+                desk.open()
+            };
+            desk.glide();
+            if mode != "stack" {
+                // The dialog covers the window in use, its own window only without `beside`.
+                let at = desk.at(&used).unwrap();
+                desk.state().space.map_element(dialog.clone(), at, false);
+                let to = at + Point::from(if beside { (300, 200) } else { (0, 0) });
+                desk.state().space.map_element(back.clone(), to, false);
+            }
             work_in(&mut desk, &used);
+            desk.windows[parent].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(parent);
+            assert_eq!(stack(&mut desk).last(), Some(&dialog), "{case}");
+            desk.windows[parent].2.unset_fullscreen();
+            desk.pump();
+            assert_eq!(stack(&mut desk), [back, dialog, used], "{case}");
+        }
+        // A dialog floats over the tile in use.
+        for mode in ["mixed", "smeary"] {
+            let mut desk = Desk::new(mode);
+            desk.point(MIDDLE);
+            let (_, used) = desk.open();
+            let (parent, _) = desk.open();
+            let (slot, dialog) = desk.create_over(Some(parent));
+            desk.draw(slot);
+            desk.glide();
+            work_in(&mut desk, &used);
+            let at = desk.at(&used).unwrap();
+            desk.state().space.map_element(dialog.clone(), at, false);
             desk.windows[parent].2.set_fullscreen(None);
             desk.pump();
             desk.draw(parent);
             desk.windows[parent].2.unset_fullscreen();
             desk.pump();
-            let stack: Vec<_> = desk.state().space.elements().cloned().collect();
-            let at = |w: &Window| stack.iter().position(|other| other == w).unwrap();
-            assert!(at(&back) < at(&dialog), "{mode}");
-            assert!(at(&dialog) < at(&used), "{mode}");
+            assert_eq!(stack(&mut desk).last(), Some(&dialog), "{mode}");
+        }
+        // The window is on a hidden workspace, and its dialog is here.
+        let mut desk = Desk::new("floating");
+        desk.point(MIDDLE);
+        let (_, used) = desk.open();
+        let (parent, hidden) = desk.open();
+        let (slot, dialog) = desk.create_over(Some(parent));
+        desk.draw(slot);
+        desk.windows[parent].2.set_maximized();
+        desk.pump();
+        desk.draw(parent);
+        desk.state().move_window_to_workspace(&hidden, 1);
+        work_in(&mut desk, &used);
+        desk.state().space.raise_element(&dialog, false);
+        desk.windows[parent].2.unset_maximized();
+        desk.pump();
+        assert_eq!(stack(&mut desk), [used, dialog], "hidden");
+    });
+}
+
+/// The user works in a dialog, and the app maximises the window it belongs to. That one goes
+/// behind the dialog, and everything else stays as it was.
+#[test]
+fn a_window_goes_behind_the_dialog_in_use() {
+    let config = serde_json::json!({"maximize": "inPlace"});
+    with_test_layout(config, || {
+        let mut desk = Desk::new("floating");
+        desk.point(MIDDLE);
+        let (parent, window) = desk.open();
+        let (slot, used) = desk.create_over(Some(parent));
+        desk.draw(slot);
+        let (_, other) = desk.open();
+        let (slot, second) = desk.create_over(Some(parent));
+        desk.draw(slot);
+        work_in(&mut desk, &used);
+        for window in [&other, &second] {
+            desk.state().space.raise_element(window, false);
+        }
+        desk.windows[parent].2.set_maximized();
+        desk.pump();
+        assert_eq!(stack(&mut desk), [window, used, other, second]);
+    });
+}
+
+/// The tile in use fills the screen. What floats over the tiles stays behind it when its app
+/// changes it.
+#[test]
+fn a_float_stays_behind_the_fullscreen_tile_in_use() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false, "maximize": "inPlace"});
+    with_test_layout(config, || {
+        for mode in ["mixed", "smeary"] {
+            let mut desk = Desk::new(mode);
+            desk.point(MIDDLE);
+            let (slot, used) = desk.open();
+            let (behind, _) = float(&mut desk, MIDDLE);
+            work_in(&mut desk, &used);
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            for change in [(|top| top.set_maximized()) as fn(&XdgToplevel), |top| {
+                top.unset_maximized()
+            }] {
+                change(&desk.windows[behind].2);
+                desk.pump();
+                desk.draw(behind);
+                works_in(&mut desk, &used, mode);
+                in_front(&mut desk, &used, mode);
+            }
         }
     });
+}
+
+/// A tile turns into the dialog of another window while the user works elsewhere.
+#[test]
+fn a_tile_that_becomes_a_dialog_does_not_take_over() {
+    let mut desk = Desk::new("mixed");
+    desk.point(MIDDLE);
+    let (_, used) = desk.open();
+    let (parent, _) = desk.open();
+    let (slot, dialog) = desk.open();
+    work_in(&mut desk, &used);
+    let floats = |desk: &mut Desk| {
+        let id = window_state(&dialog).unwrap().id;
+        desk.state()
+            .with_layout_on("DP-1", |layout, _, _| layout.floats(id))
+    };
+    assert!(!floats(&mut desk));
+    let top = &desk.windows[slot].2;
+    top.set_parent(Some(&desk.windows[parent].2));
+    desk.windows[slot].0.commit();
+    desk.pump();
+    assert!(floats(&mut desk));
+    works_in(&mut desk, &used, "the other one floats now");
 }
 
 /// It is fullscreen in front of the window in use, and only no longer maximised below that.
