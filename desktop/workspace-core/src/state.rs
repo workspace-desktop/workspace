@@ -3658,6 +3658,8 @@ impl WorkspaceCore {
     /// after a drag turned it into an ordinary workspace) and
     /// `layout.workspacesOnlyOnPrimary` is on, a side screen with no `layout.outputs`
     /// entry keeps the kind its layout already has (see [`crate::layout::screen_kind`]).
+    /// One with the kind of the home itself got that as its main screen, while the main
+    /// monitor was off. It goes back to the kind it had.
     pub fn kind_for_output(
         &self,
         idx: usize,
@@ -3675,22 +3677,19 @@ impl WorkspaceCore {
             &cfg.output_modes,
             in_home,
             || {
-                self.workspaces[idx]
-                    .kinds
-                    .get(output)
-                    .copied()
-                    .unwrap_or_else(|| self.home_side_kind(idx))
+                let has = self.workspaces[idx].kinds.get(output).copied();
+                has.filter(|kind| *kind != ws_kind)
+                    .or_else(|| self.home_side_kind(idx))
+                    .or(has)
+                    .unwrap_or(cfg.new_workspaces)
             },
         )
     }
 
-    /// The kind a side screen's layout takes when it has to be created while home
-    /// `idx` is active: the kind of the workspace the home's window came from, which is
-    /// what the side screens were running before the home opened. A home whose origin
-    /// is unknown or gone (or is another home) falls back to `layout.newWorkspaces`.
-    /// Only runs when a side layout is missing, so the walk over the home's few
-    /// windows is rare.
-    fn home_side_kind(&self, idx: usize) -> crate::layout::LayoutKind {
+    /// The kind of the workspace the window of home `idx` came from, which is what the
+    /// side screens were running before the home opened. `None` when that one is unknown
+    /// or gone, or is another home.
+    fn home_side_kind(&self, idx: usize) -> Option<crate::layout::LayoutKind> {
         let ids: Vec<crate::layout::WinId> = if idx == self.active_workspace {
             self.space
                 .elements()
@@ -3712,7 +3711,6 @@ impl WorkspaceCore {
                     .find(|w| w.stable_id == *origin && !w.fullscreen_home)
             })
             .map(|w| w.kind)
-            .unwrap_or_else(|| layout_config().new_workspaces)
     }
 
     /// The mapped windows of the active workspace by stable id, for re-deciding a
