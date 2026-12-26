@@ -4440,10 +4440,10 @@ pub(crate) fn rehome_target(
 /// workspace keeps its windows in `stashed` with the position they will be put
 /// back at. Left alone, those positions still pointed into the dead screen, and
 /// switching to such a workspace after an unplug brought its windows back where
-/// nothing is displayed.
+/// nothing is displayed. `held` is [`WorkspaceCore::reconcile_exempt`].
 pub(crate) fn rehome_stashed(
     workspaces: &mut [crate::layout::Workspace],
-    held: &HashMap<crate::layout::WinId, crate::layout::Held>,
+    held: &mut HashMap<crate::layout::WinId, crate::layout::Held>,
     screens: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
@@ -4453,6 +4453,14 @@ pub(crate) fn rehome_stashed(
             // Same rule as the mapped windows.
             if goes_with(dead_geo, box_at(held, window, *loc), screens) {
                 *loc = shifted_into(*loc, window.bbox().size, dead_geo, target_geo);
+                // The size it was given for the other screen can be too large for this one.
+                let given = crate::layout::held_size(held, window)
+                    .map(|size| smithay::utils::Rectangle::new(*loc, size));
+                if given.is_some_and(|given| !target_geo.contains(rect_center(given))) {
+                    if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
+                        held.remove(&id);
+                    }
+                }
             }
         }
     }
@@ -5075,7 +5083,7 @@ fn reconcile_connectors_inner(
                     let screens = screens(&state.space);
                     rehome_stashed(
                         &mut state.workspaces,
-                        &state.reconcile_exempt,
+                        &mut state.reconcile_exempt,
                         &screens,
                         dead_geo,
                         target_geo,
@@ -5186,7 +5194,7 @@ fn reconcile_connectors_inner(
                 let screens = screens(&state.space);
                 rehome_stashed(
                     &mut state.workspaces,
-                    &state.reconcile_exempt,
+                    &mut state.reconcile_exempt,
                     &screens,
                     dead_geo,
                     target_geo,
@@ -5302,7 +5310,7 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
                 let screens = screens(&state.space);
                 rehome_stashed(
                     &mut state.workspaces,
-                    &state.reconcile_exempt,
+                    &mut state.reconcile_exempt,
                     &screens,
                     dead_geo,
                     target_geo,

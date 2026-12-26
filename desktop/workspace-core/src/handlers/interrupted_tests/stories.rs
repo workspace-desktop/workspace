@@ -356,7 +356,7 @@ impl World {
                 held,
                 waits: state.away.get(&id).map(|a| {
                     let monitor = a.identity.split('|').next_back().unwrap_or_default();
-                    format!("{monitor} {:?} of {:?} {:?}", a.rect, a.screen, a.floats)
+                    format!("{monitor} {:?} of {:?} {:?}", a.rect, a.screen, a.mark)
                 }),
             }
         });
