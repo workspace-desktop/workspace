@@ -621,6 +621,7 @@ impl WorkspaceCore {
             .layout(&output)
             .is_none_or(|l| !l.tracks(id) || l.floats(id));
         let loc = self.space.element_location(window).unwrap_or_default();
+        let loc = self.unscrolled(window, loc);
         let had_focus = self
             .seat
             .get_keyboard()
@@ -847,12 +848,8 @@ impl WorkspaceCore {
             return false;
         };
         let (w, loc) = self.workspaces[ws].stashed.remove(pos);
-        let size = w.geometry().size;
-        let center = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-            (loc.x + size.w / 2) as f64,
-            (loc.y + size.h / 2) as f64,
-        ));
-        let output = self.output_name_at(center);
+        let output = self.stash_screen(&w, loc);
+        let loc = self.unscrolled(&w, loc);
         let floating = self.workspaces[ws]
             .layout(&output)
             .is_none_or(|l| !l.tracks(st.id) || l.floats(st.id));

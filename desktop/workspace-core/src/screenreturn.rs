@@ -2,7 +2,7 @@
 //!
 //! When a screen goes away (unplugged, switched off, or a dock that keeps the
 //! link up and loses the EDID, see `udev::phantom_reason`), `udev` moves its
-//! windows to the biggest screen left. Before that, [`remember_away`] notes for
+//! windows to another one (`udev::rehome_target`). Before that, [`remember_away`] notes for
 //! each of them which monitor it was on (the EDID identity, not the connector,
 //! which can change), its workspace, its place relative to that monitor's corner,
 //! and whether it was fullscreen, maximised or snapped. When a monitor with that
@@ -11,7 +11,8 @@
 //!
 //! A window the user moves, resizes, snaps or sends to another workspace in the
 //! meantime stays where the user put it ([`WorkspaceCore::forget_away`]), and so does
-//! one whose fullscreen or maximised state changed. Closing a window drops its
+//! one whose fullscreen or maximised state changed. A maximise that ended only because the
+//! window shared a tiled screen meanwhile comes back with it. Closing a window drops its
 //! entry. A screen that flaps off and on is handled the same way, with no glide:
 //! the windows are placed, not animated, on the way back.
 
@@ -19,10 +20,12 @@ use std::collections::HashMap;
 
 use smithay::desktop::{Space, Window};
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
-use crate::layout::{WinId, Workspace};
+use crate::displays::DisplayState;
+use crate::layout::{Held, Placement, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -32,8 +35,7 @@ use crate::state::WorkspaceCore;
 #[derive(Clone, Debug)]
 pub struct Away<W = Window> {
     pub window: W,
-    /// The monitor's identity key (`MonitorIdentity::key`), or the connector name
-    /// for a screen without one.
+    /// Which monitor that was, see [`output_identity`].
     pub identity: String,
     /// The workspace it was on (`Workspace::stable_id`).
     pub workspace: u64,
@@ -41,22 +43,31 @@ pub struct Away<W = Window> {
     pub rect: Rectangle<i32, Logical>,
     /// Fullscreen or maximised, as asked for at the time.
     pub fill: Option<Fill>,
+    /// Where it goes when it is no longer maximised, counted like `rect`.
+    pub before_maximise: Option<Rectangle<i32, Logical>>,
     /// In the compositor's own full screen.
     pub compositor_fullscreen: bool,
     /// Its edge snap, with the rectangles relative to the screen's corner.
     pub snap: Option<SnapRecord>,
+    /// Its placement mark, if a layout kept track of it.
+    pub mark: Option<Placement>,
+}
+
+impl<W> Away<W> {
     /// Whether it floated, if a layout kept track of that.
-    pub floats: Option<bool>,
+    fn floats(&self) -> Option<bool> {
+        self.mark.map(|m| matches!(m, Placement::Floating))
+    }
 }
 
 /// The identity a returning screen is matched by: the EDID identity, else the
-/// connector name.
-pub fn output_identity(output: &Output) -> String {
-    output
-        .user_data()
-        .get::<crate::displays::OutputMeta>()
-        .map(|m| m.identity.key())
-        .unwrap_or_else(|| output.name())
+/// connector name. Two monitors can have the same EDID, and then the windows of one
+/// would be back at once, on the other. `session_key` tells those apart.
+pub fn output_identity(output: &Output, displays: &DisplayState) -> String {
+    let Some(meta) = output.user_data().get::<crate::displays::OutputMeta>() else {
+        return output.name();
+    };
+    displays.session_key(&output.name(), &meta.identity)
 }
 
 fn snap_moved(rec: &SnapRecord, by: Point<i32, Logical>) -> SnapRecord {
@@ -92,9 +103,10 @@ pub fn entry<W>(
         workspace,
         rect: Rectangle::new(loc - corner, size),
         fill,
+        before_maximise: None,
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
-        floats: None,
+        mark: None,
     }
 }
 
@@ -160,17 +172,21 @@ fn inside(
 
 /// Whether the window's fullscreen or maximised state is still what it was when
 /// its screen went away. A change means the user (or the app) decided something
-/// since, and the window stays where it is.
+/// since, and the window stays where it is. A maximise that is gone was not their decision:
+/// `unmaximize_request` drops the entry. A layout ended it for a tile that got company
+/// (`crate::layout::end_maximise`).
 pub fn state_kept<W>(away: &Away<W>, fill: Option<Fill>, compositor_fullscreen: bool) -> bool {
-    away.fill == fill && away.compositor_fullscreen == compositor_fullscreen
+    let ended = away.fill == Some(Fill::Maximized) && fill.is_none();
+    (away.fill == fill || ended) && away.compositor_fullscreen == compositor_fullscreen
 }
 
 /// Note every window on the screen at `dead` (identity `identity`) before the
 /// rehome moves it: the mapped ones of the active workspace and the stashed ones
 /// of every other. Picks the same windows `udev::rehome_stranded` and
-/// `udev::rehome_stashed` move.
+/// `udev::rehome_stashed` move. `held` is [`WorkspaceCore::reconcile_exempt`].
 pub fn remember_away(
     book: &mut HashMap<WinId, Away>,
+    held: &HashMap<WinId, Held>,
     space: &Space<Window>,
     workspaces: &[Workspace],
     active: usize,
@@ -179,27 +195,37 @@ pub fn remember_away(
 ) {
     book.retain(|_, a| a.window.alive());
     let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
-        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+        let Some(state) = crate::layout::window_state(window) else {
             return;
         };
         let (fill, compositor) = crate::screenfit::fill_of(window)
             .map(|(f, _)| (Some(f), crate::compositor_fullscreen::is_on(window)))
             .unwrap_or((None, false));
         let snap = crate::snap::record(window);
+        let tracked = workspace.layouts.values().any(|l| l.tracks(state.id));
+        let mark = tracked.then_some(state.placement);
+        // A tile gets back the size its layout asked for, also when its app has not drawn
+        // it yet or drew another one: the layout does not ask twice.
+        let tile = matches!(mark, Some(Placement::Tiled(_)));
+        let size = crate::layout::asked_size(window)
+            .filter(|_| tile)
+            .or_else(|| crate::layout::held_size(held, window))
+            .unwrap_or_else(|| crate::layout::planned_size(window));
         let mut away = entry(
             window.clone(),
             identity,
             workspace.stable_id,
             dead,
             loc,
-            window.geometry().size,
+            size,
             fill,
             compositor,
             snap.as_ref(),
         );
-        away.floats =
-            crate::layout::tracked_floats(workspace.layouts.values().map(|l| l.as_ref()), id);
-        note(book, id, away);
+        away.mark = mark;
+        away.before_maximise = crate::layout::premaximize_geometry(window)
+            .map(|r| Rectangle::new(r.loc - dead.loc, r.size));
+        note(book, state.id, away);
     };
     let Some(shown) = workspaces.get(active) else {
         return;
@@ -231,6 +257,13 @@ impl WorkspaceCore {
         }
     }
 
+    /// Whether `window` was maximised on the screen that is gone, and not fullscreen.
+    pub(crate) fn maximised_away(&self, window: &Window) -> bool {
+        crate::layout::window_state(window)
+            .and_then(|s| self.away.get(&s.id))
+            .is_some_and(|a| a.fill == Some(Fill::Maximized))
+    }
+
     /// A window closed: drop its entry (and any other whose window is gone).
     pub(crate) fn forget_away_surface(&mut self, surface: &WlSurface) {
         self.away.retain(|_, a| {
@@ -253,7 +286,10 @@ impl WorkspaceCore {
         let screens: Vec<(String, String, Rectangle<i32, Logical>)> = self
             .layout_outputs()
             .iter()
-            .filter_map(|o| Some((output_identity(o), o.name(), self.space.output_geometry(o)?)))
+            .filter_map(|o| {
+                let identity = output_identity(o, &self.displays);
+                Some((identity, o.name(), self.space.output_geometry(o)?))
+            })
             .collect();
         let back = due(&self.away, &screens);
         if back.is_empty() {
@@ -305,7 +341,7 @@ impl WorkspaceCore {
                 .iter()
                 .position(|w| w.stable_id == away.workspace)
             {
-                self.move_window_to_workspace_with(window, target, None);
+                self.send_to_workspace(window, target);
             }
         }
         let target = return_rect(away, screen, self.maximize_area_for(name));
@@ -317,15 +353,30 @@ impl WorkspaceCore {
                 .iter()
                 .any(|ws| ws.layouts.values().any(|l| l.tracks(s.id)))
         });
-        let floats = away.floats.filter(|_| !tracked).unwrap_or_else(|| {
-            state.is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating))
-        });
+        let before = away.mark.filter(|_| !tracked);
+        if let Some(mark) = before {
+            crate::layout::set_placement(window, mark);
+        }
+        let mark = before.or(state.map(|s| s.placement));
+        let floats = matches!(mark, Some(Placement::Floating));
         // A tile takes its size from the layout of its screen; everything else
-        // gets its old size back.
-        let tile = !floats && fill.is_none() && away.snap.is_none();
+        // gets its old size back. So does a tile of a hidden workspace: until its
+        // layout places it, its size says which screen it is on.
+        let mapped = self.space.elements().any(|w| w == window);
+        let tile = !floats && away.fill.is_none() && away.snap.is_none();
+        let ended = away.fill.is_some() && fill.is_none();
+        if let (true, Some(r)) = (ended, away.before_maximise) {
+            let before = Rectangle::new(screen.loc + r.loc, r.size);
+            crate::layout::set_premaximize_geometry(window, Some(before));
+        }
         if let Some(t) = window.toplevel() {
-            if !tile {
-                t.with_pending_state(|st| st.size = Some(target.size));
+            if !tile || !mapped {
+                t.with_pending_state(|st| {
+                    if ended {
+                        st.states.set(XdgState::Maximized);
+                    }
+                    st.size = Some(target.size);
+                });
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
                 }
@@ -342,34 +393,38 @@ impl WorkspaceCore {
             crate::snap::set_snap_record(window, Some(rec));
         }
         let id = crate::layout::window_state(window).map(|s| s.id);
-        if self.space.elements().any(|w| w == window) {
+        if mapped {
             self.space.map_element(window.clone(), target.loc, false);
         } else {
-            for ws in &mut self.workspaces {
-                if let Some(entry) = ws.stashed.iter_mut().find(|(w, _)| w == window) {
-                    entry.1 = target.loc;
-                }
-            }
+            self.move_stashed(window, target.loc);
         }
         if let Some(id) = id {
             // Placed, not glided: a screen that flaps would otherwise send every
             // window on a trip across the desk and back.
             self.polish.forget(id);
-            // It sits on its screen now; reconcile files it there on the arrange.
-            self.reconcile_exempt.remove(&id);
+            // It sits on its screen now; reconcile files it there on the arrange. No
+            // arrange runs for a hidden one, and it may not draw its size until it shows.
+            if mapped {
+                self.reconcile_exempt.remove(&id);
+            } else {
+                self.hold_on_screen(window, target.size);
+                self.file_hidden(window, name);
+            }
             // Reconcile goes by the centre. A window that is still as large as the
             // other screen can have it there, and would be taken back.
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             // It only moves windows some layout holds. The one that floated this
             // window until now holds none, and the layout here starts out empty.
-            let mapped = self.space.elements().any(|w| w == window);
             let unheld = !tracked && mapped && !self.screen_kind(name).floats_everything();
             // One that another screen's layout holds would be moved over by reconcile,
             // to a place of that layout's choice.
             let held = !tile && mapped && self.held_elsewhere(window, name);
+            // Beside other tiles its layout has just made it one of them.
+            let fills = || crate::screenfit::fill_of(window).is_some();
             if (elsewhere || unheld || held)
-                && self.hand_window_to_output_as(window, name, away.floats)
+                && self.hand_window_to_output_as(window, name, away.floats())
                 && !tile
+                && (away.fill.is_none() || fills())
             {
                 // The layout chose a place and size for a newcomer.
                 if let Some(t) = window.toplevel() {
@@ -401,7 +456,7 @@ impl WorkspaceCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screenfit::desk::{desk, plug, plug_dp3, DP2_ID};
+    use crate::screenfit::desk::{desk, plug, plug_dp3, DP2_ID, DP3_ID};
     use crate::snap::Edges;
     use smithay::output::Scale;
     use smithay::utils::Transform;
@@ -418,7 +473,7 @@ mod tests {
             .iter()
             .map(|o| {
                 (
-                    output_identity(o),
+                    output_identity(o, &state.displays),
                     o.name(),
                     state.space.output_geometry(o).unwrap(),
                 )
@@ -440,7 +495,7 @@ mod tests {
     fn noted(state: &WorkspaceCore) -> HashMap<WinId, Away<&'static str>> {
         let dp3 = state.space.output_geometry(&output(state, "DP-3")).unwrap();
         let max3 = state.maximize_area_for("DP-3");
-        let id = output_identity(&output(state, "DP-3"));
+        let id = output_identity(&output(state, "DP-3"), &state.displays);
         assert_eq!(id, DP3_KEY);
         let mut book = HashMap::new();
         note(
@@ -553,7 +608,8 @@ mod tests {
     }
 
     /// A game that left fullscreen while its screen was gone, or went into the
-    /// compositor's full screen, stays as it is now.
+    /// compositor's full screen, stays as it is now. A browser that is no longer maximised
+    /// goes back: only a layout ends that and keeps the entry.
     #[test]
     fn a_window_whose_state_changed_meanwhile_stays() {
         let state = desk();
@@ -561,7 +617,8 @@ mod tests {
         assert!(!state_kept(&book[&1], None, false));
         assert!(!state_kept(&book[&1], Some(Fill::Maximized), false));
         assert!(!state_kept(&book[&1], Some(Fill::Fullscreen), true));
-        assert!(!state_kept(&book[&2], None, false));
+        assert!(!state_kept(&book[&2], Some(Fill::Fullscreen), false));
+        assert!(state_kept(&book[&2], None, false));
         assert!(state_kept(&book[&3], None, false));
     }
 
@@ -583,6 +640,35 @@ mod tests {
         assert!(due(&book, &live(&state)).is_empty());
     }
 
+    /// Two monitors of one model without a serial number have the same identity. The
+    /// one that stays is not the one that went.
+    #[test]
+    fn a_window_does_not_go_back_to_the_twin_of_its_screen() {
+        let mut state = desk();
+        for name in ["DP-1", "DP-2"] {
+            let gone = output(&state, name);
+            state.space.unmap_output(&gone);
+        }
+        let (mode, scale) = ((2560, 1440), Scale::Fractional(1.25));
+        let normal = Transform::Normal;
+        plug(&mut state, "DP-5", DP3_ID, mode, normal, scale, (0, 0));
+        let places = ["DP-3", "DP-5"].map(String::from).to_vec();
+        state.displays.places.insert(DP3_KEY.into(), places);
+        let main = output(&state, "DP-3");
+        let dead = state.space.output_geometry(&main).unwrap();
+        let key = output_identity(&main, &state.displays);
+        let mut book = HashMap::new();
+        let away = entry(
+            "game", &key, 7, dead, dead.loc, dead.size, None, false, None,
+        );
+        note(&mut book, 1, away);
+        state.space.unmap_output(&main);
+        assert!(due(&book, &live(&state)).is_empty());
+        plug_dp3(&mut state, "DP-3");
+        let back = due(&book, &live(&state));
+        assert_eq!(back, vec![(1, "DP-3".to_string(), dead)]);
+    }
+
     /// A dock that loses the EDID and gets it back flaps the screen off and on.
     /// A window moved off two screens in a row keeps its first entry, and goes
     /// back to the screen it came from.
@@ -594,7 +680,7 @@ mod tests {
             .space
             .output_geometry(&output(&state, "DP-2"))
             .unwrap();
-        let dp2_key = output_identity(&output(&state, "DP-2"));
+        let dp2_key = output_identity(&output(&state, "DP-2"), &state.displays);
         note(
             &mut book,
             1,

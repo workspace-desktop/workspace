@@ -15,7 +15,7 @@
 
 import { makeRefresher } from '../../winlist.js';
 
-const WS_FALLBACK = 4; // used until Workspaces1 answers (and without a Core)
+const WS_FALLBACK = 1; // used until Workspaces1 answers (and without a Core)
 
 const WINDOWS_IFACE = `
 <node>
@@ -68,10 +68,12 @@ export function enable(ctx) {
         ctx.onBarChanged(({ edge }) => applyEdge(edge));
     }
 
-    let active = ctx.currentWorkspace() || 0;
+    // As the Core last said, which may be past `count` until that is known.
+    let current = ctx.currentWorkspace() || 0;
     let count = WS_FALLBACK; // live-updated from Workspaces1 (dynamic policy)
 
     const clamp = (ws) => Math.max(0, Math.min(count - 1, ws));
+    let active = clamp(current);
     const switchTo = (ws) => ctx.activateWorkspace(clamp(ws));
 
     // Scroll anywhere on the widget walks workspaces (GNOME pill behavior).
@@ -281,6 +283,7 @@ export function enable(ctx) {
     }
 
     ctx.onActiveChanged((id) => {
+        current = id;
         active = clamp(id);
         if (style === 'dots') syncDots();
         else syncPager();
@@ -294,7 +297,7 @@ export function enable(ctx) {
         const applyCount = (n) => {
             if (!Number.isInteger(n) || n < 1 || n > 64 || n === count) return;
             count = n;
-            active = clamp(active);
+            active = clamp(current);
             if (rebuildDots) rebuildDots();
             if (rebuildCells) rebuildCells();
         };

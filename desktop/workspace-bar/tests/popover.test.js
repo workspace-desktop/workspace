@@ -53,6 +53,15 @@ assert.deepEqual(open(button, 'top').offset, [0, -4 - MENU_GAP]);
 assert.equal(open(button, 'bottom').options.has_arrow, false);
 assert.equal(open(button, 'bottom').options.autohide, false);
 
+// A menu that sits on the bar.
+{
+    const pop = barPopover(Gtk, { gap: () => 0 });
+    Object.assign(pop, { parent: button, side: 'top' });
+    pop.signals.realize();
+    assert.deepEqual(pop.offset, [0, -4]);
+    assert.equal('gap' in pop.options, false, 'GTK does not know this option');
+}
+
 const side = new Widget(null, [0, 0, 60, 800], ['bar-surface']);
 const icon = new Widget(side, [6, 300, 48, 48]);
 assert.deepEqual(open(icon, 'right').offset, [6 + MENU_GAP, 0]);

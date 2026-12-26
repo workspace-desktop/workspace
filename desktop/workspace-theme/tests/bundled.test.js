@@ -25,6 +25,12 @@ for (const sum of all) assert.match(sum, /^[0-9a-f]{64}$/);
 const preset = JSON.parse(readFileSync(new URL('presets/workspace-2.json', config), 'utf8'));
 assert.ok(preset.theme_css === readFileSync(new URL('themes/workspace.css', config), 'utf8'),
     'presets/workspace-2.json theme_css must equal themes/workspace.css');
+// So does Experience with Meadow. Olive and Silver differ from Meadow in the palette only.
+const theme = (name) => readFileSync(new URL(`themes/${name}.css`, config), 'utf8');
+const experience = JSON.parse(readFileSync(new URL('presets/experience.json', config), 'utf8'));
+assert.ok(experience.theme_css === theme('meadow'), 'presets/experience.json theme_css must equal themes/meadow.css');
+const rules = (name) => theme(name).slice(theme(name).indexOf('\n}\n'));
+for (const name of ['olive', 'silver']) assert.ok(rules(name) === rules('meadow'), `${name}.css has the rules of meadow.css`);
 assert.equal(bundledThemeFile('', sha256), null);
 assert.equal(bundledThemeFile('window { color: red; }', sha256), null);
 

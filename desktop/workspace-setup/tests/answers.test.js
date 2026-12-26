@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import { composeAnswers, layoutPicture, runnersOn, setRunners } from '../answers.js';
+import { workspaceModes } from '../../workspace-theme/profile-layout.js';
 
 const read = (path) => JSON.parse(readFileSync(new URL(`../../config/${path}`, import.meta.url), 'utf8'));
 const preset = (id) => read(`presets/${id}.json`);
@@ -23,6 +24,11 @@ test('a layout keeps what belongs to the person', () => {
     assert.deepEqual(out.bars, preset('garden').config.bars);
     for (const key of ['labs', 'agent', 'input', 'usage', 'voice', 'shell']) assert.deepEqual(out[key], own[key], key);
     assert.equal(out.wallpaper.default, '/home/alex/pic.png');
+    const rio = compose({ ...own, layout: { gap: 12 } }, 'river');
+    assert.deepEqual(rio.layout, { gap: 12, newWorkspaces: 'rio' });
+    const back = compose(rio, 'garden');
+    assert.deepEqual(back.layout, { gap: 12 }, 'the next layout takes nothing over');
+    assert.deepEqual(workspaceModes(() => ['rio', 'mixed'], preset('garden').config, rio, back), ['chill', null], 'nor do the open workspaces');
     assert.deepEqual(own, before, 'the baseline stays as it was');
 });
 

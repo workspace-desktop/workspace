@@ -213,7 +213,8 @@ const messages = (text) => translateTheme(text).warnings.map((w) => w.message);
         const { css, warnings } = translateTheme(readFileSync(file, 'utf8'), dark);
         assert.doesNotMatch(css, /light-dark\(/, file);
         assert.deepEqual(warnings, [], file);
-        assert.ok(!css.includes('var(--workspace-') && !css.includes(':root'), file);
+        // A theme's own properties stay in :root, a token never does.
+        assert.ok(!css.includes('var(--workspace-') && !/:root \{[^}]*--workspace-/.test(css), file);
     }
 }
 {

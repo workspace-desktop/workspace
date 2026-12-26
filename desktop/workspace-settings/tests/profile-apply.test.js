@@ -1,5 +1,6 @@
 // Headless check of the document applyProfile writes (pages/profiles.js
-// arrangementToApply): what a profile carries wins whole, what it does not carry
+// arrangementToApply): what a saved profile carries wins whole, what a profile that
+// ships with the desktop carries lasts until the next one, what neither carries
 // stays the user's, the personal keys are never taken from a profile, and the
 // wallpaper follows ownership — picture by owner, the rest by mention.
 //
@@ -7,7 +8,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import System from 'system';
-import { arrangementToApply } from '../../workspace-theme/profile-layout.js';
+import { arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
 
 let failures = 0;
 function check(name, cond) {
@@ -219,6 +220,82 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         && applied.input?.mouse?.speed === 0.4
         && applied.wallpaper?.default === '/home/me/pic.png'
         && applied.wallpaper?.desktop?.icons === true);
+}
+
+// A profile that ships with the desktop goes over the user's layout, hot corners and desktop
+// icons, and the next one gives back what it changed there.
+{
+    const here = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
+    const folder = GLib.build_filenamev([here, '..', '..', 'config', 'presets']);
+    const shipped = {};
+    const files = Gio.File.new_for_path(folder).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+    for (const info of files) {
+        const path = GLib.build_filenamev([folder, info.get_name()]);
+        shipped[info.get_name().replace('.json', '')] = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(path)[1]));
+    }
+    const apply = (config, id) => arrangementToApply(config, shipped[id].config, shipped[id].name, { shipped: true });
+    const text = (v) => JSON.stringify(v, (_key, x) => (x && typeof x === 'object' && !Array.isArray(x)
+        ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+    const own = {
+        ...clone(current),
+        layout: { newWorkspaces: 'mixed', workspacesOnlyOnPrimary: true, gap: 12, workspaceStrip: 'right' },
+        hotCorner: { screens: { 'DP-1': { 'top-left': 'overview' } } },
+    };
+    own.wallpaper.desktop = { icons: false, stacks: true };
+    const before = text(own);
+
+    const river = apply(own, 'river');
+    check('River sets its mode and keeps the other layout keys', text(river.layout)
+        === text({ ...own.layout, newWorkspaces: 'rio' }) && text(river.hotCorner) === text(own.hotCorner));
+    const experience = apply(river, 'experience');
+    check('Experience sets how windows open and turns the hot corners off', text(experience.layout)
+        === text({ ...own.layout, ...shipped.experience.config.layout }) && text(experience.hotCorner) === '{"action":"off"}');
+    check('Experience shows the files on the desktop and keeps the stacks',
+        text(experience.wallpaper.desktop) === '{"icons":true,"stacks":true}');
+    const after = apply(experience, 'garden');
+    check('the next profile gives the layout, the hot corners and the desktop icons back',
+        text(after.layout) === text(own.layout) && text(after.hotCorner) === text(own.hotCorner)
+        && text(after.wallpaper.desktop) === text(own.wallpaper.desktop) && !('fromProfile' in after));
+    check('the user config is not mutated', text(own) === before);
+    // Whatever was on in between, the result is that of the profile alone.
+    const ids = Object.keys(shipped);
+    const wrong = ids.flatMap((a) => ids.filter((b) => text(apply(apply(own, a), b)) !== text(apply(own, b))).map((b) => `${a} then ${b}`));
+    check(`a profile leaves nothing behind for the next one (${wrong.join(', ')})`, ids.length > 9 && !wrong.length);
+
+    const bare = apply(apply({ version: 1 }, 'experience'), 'garden');
+    check('a user without those settings has none afterwards',
+        ['layout', 'hotCorner'].every((key) => !(key in bare)) && !('desktop' in bare.wallpaper));
+
+    const changed = clone(experience);
+    changed.layout.maximize = 'ownWorkspace';
+    changed.hotCorner.screens = { 'DP-2': { 'top-right': 'app-grid' } };
+    const kept = apply(changed, 'garden');
+    check('a value changed while the profile was on stays', kept.layout.maximize === 'ownWorkspace'
+        && kept.layout.newWorkspaces === 'mixed' && text(kept.hotCorner) === text(changed.hotCorner));
+
+    const work = arrangementToApply(experience, { ...clone(preset), layout: { gap: 4 } }, 'Work');
+    check('a saved profile replaces the layout and gives the hot corners back', text(work.hotCorner) === text(own.hotCorner)
+        && work.layout.gap === 4 && !('newWorkspaces' in work.layout) && !('fromProfile' in work));
+    const copy = arrangementToApply(own, clone(experience), 'Copy');
+    check('a saved copy of a shipped profile is the arrangement itself, without its record', !('fromProfile' in copy)
+        && copy.layout.newWorkspaces === 'floating' && text(apply(copy, 'garden').hotCorner) === '{"action":"off"}');
+
+    // The open workspaces. `asked` counts how often the Core is asked for their modes.
+    let asked = 0;
+    const modes = (id, from, ...open) => {
+        const read = () => { asked++; return open; };
+        return JSON.stringify(workspaceModes(read, shipped[id].config, from, apply(from, id)));
+    };
+    check('a profile with a mode switches every open workspace that is in another one',
+        modes('river', own, 'mixed', 'rio', 'tiled') === '["rio",null,"rio"]' && asked === 1);
+    check('the next one switches those back that are still in that mode',
+        modes('garden', river, 'rio', 'tiled', 'mixed') === '["mixed",null,null]' && asked === 2);
+    check('and to Chill for a user who never chose one',
+        modes('garden', apply({ version: 1 }, 'river'), 'rio') === '["chill"]' && asked === 3);
+    const picked = { ...river, layout: { ...river.layout, newWorkspaces: 'tiled' } };
+    check('also when the user picked another one for new workspaces since then',
+        modes('garden', picked, 'rio', 'mixed', 'tiled') === '["tiled",null,null]' && asked === 4);
+    check('without a change of mode nobody asks the Core', modes('garden', own, 'rio') === '[]' && asked === 4);
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }

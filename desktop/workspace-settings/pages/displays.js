@@ -3,7 +3,8 @@
 // two models: `current` (the compositor's last-reported state) and `working`
 // (the user's edits). Apply sends `working` with confirm:true; the Core holds
 // the previous config and runs its own 30 s revert watchdog, so a closed
-// settings app can never strand a broken layout.
+// settings app can never strand a broken layout. A window over Settings asks for the
+// answer: the page can be too short to show it after a change of the scale.
 //
 // Rows are built once and updated in place so GTK does not re-run initial CSS
 // transitions on every screen pick.
@@ -25,11 +26,10 @@ try {
 
 import { page, group, row, dim, segmentedControl, shellConfig, setRowVisible, addRow, clearCard } from '../lib/widgets.js';
 import { screenNumber } from '../../workspace-theme/screen-numbers.js';
+import { askToKeep } from '../lib/trial.js';
 import { nightLightGroup } from './night-light.js';
 
 const OUTPUTS_BUS = ['org.workspacedesktop.Core', '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1'];
-// Matches the COMPOSITOR's revert watchdog (displays::REVERT_TIMEOUT_SECS).
-const REVERT_SECONDS = 30;
 // How long Identify keeps the badges up.
 const IDENTIFY_SECONDS = 5;
 // Gap between a badge and the corner of its screen, in logical px.
@@ -49,14 +49,17 @@ const SCALES = [1.0, 1.25, 1.5, 1.75, 2.0];
 
 // --- model helpers (pure, exported for tests) ------------------------------------
 
-/** Logical size: mode / scale, rotated. Positions live in logical space. */
+/**
+ * Logical size: mode / scale, rotated. Positions live in logical space. Rounded up, as in
+ * the Core: a screen that starts one pixel early would share that pixel with this one.
+ */
 export function logicalSize(o) {
     const m = o.mode || { width: 1920, height: 1080 };
     const portrait = o.orientation === '90' || o.orientation === '270' ||
         o.orientation === 'flipped-90' || o.orientation === 'flipped-270';
     const sc = o.scale > 0 ? o.scale : 1.0;
-    const w = Math.round((portrait ? m.height : m.width) / sc);
-    const h = Math.round((portrait ? m.width : m.height) / sc);
+    const w = Math.ceil((portrait ? m.height : m.width) / sc);
+    const h = Math.ceil((portrait ? m.width : m.height) / sc);
     return { w, h };
 }
 
@@ -125,10 +128,85 @@ export function mirrorAll(working) {
     return true;
 }
 
+// How much of an edge two screens share at least, so that the pointer gets across.
+const EDGE = 64; // logical px
+
+/** The place nearest to where `o` is that touches one of `placed` and overlaps none. */
+function nearestPlace(o, placed) {
+    const { w, h } = logicalSize(o);
+    const rects = placed.map((p) => ({ x: p.x, y: p.y, ...logicalSize(p) }));
+    const shared = (a, aLen, b, bLen) => Math.min(a + aLen, b + bLen) - Math.max(a, b);
+    const fits = (x, y) => {
+        const all = rects.map((r) => [shared(x, w, r.x, r.w), shared(y, h, r.y, r.h)]);
+        return all.every(([i, j]) => i <= 0 || j <= 0)
+            && all.some(([i, j]) => (i === 0 && j >= EDGE) || (j === 0 && i >= EDGE));
+    };
+    const xs = [o.x, ...rects.flatMap((r) => [r.x - w, r.x - w + EDGE, r.x + r.w - EDGE, r.x + r.w])];
+    const ys = [o.y, ...rects.flatMap((r) => [r.y - h, r.y - h + EDGE, r.y + r.h - EDGE, r.y + r.h])];
+    let best = null;
+    for (const x of xs) {
+        for (const y of ys) {
+            const far = Math.hypot(x - o.x, y - o.y);
+            if ((!best || far < best.far) && fits(x, y)) best = { x, y, far };
+        }
+    }
+    return best;
+}
+
 /**
- * Snap a dragged screen's edges to its neighbours, move it out of the way where it
- * overlaps, along the shorter side, then put the layout's corner at (0,0).
+ * Put the screens side by side: each touches another, none overlap, and each moves as
+ * little as it can. `fixed` (the primary if not given) stays, `last` takes what is left.
+ * Then the layout's corner goes to (0,0).
  */
+export function settle(working, { fixed = null, last = null } = {}) {
+    const on = enabledExtending(working);
+    const todo = on.filter((o) => o !== last);
+    fixed ??= todo.find((o) => o.primary) ?? todo[0] ?? last;
+    if (!fixed) return;
+    const placed = [fixed];
+    const put = (o, at) => {
+        o.x = at.x;
+        o.y = at.y;
+        placed.push(o);
+    };
+    let rest = todo.filter((o) => o !== fixed);
+    while (rest.length) {
+        const [o, at] = rest.map((r) => [r, nearestPlace(r, placed)]).reduce((a, b) => (b[1].far < a[1].far ? b : a));
+        put(o, at);
+        rest = rest.filter((r) => r !== o);
+    }
+    if (last && last !== fixed) put(last, nearestPlace(last, placed));
+    const minX = Math.min(...on.map((o) => o.x));
+    const minY = Math.min(...on.map((o) => o.y));
+    for (const o of on) { o.x -= minX; o.y -= minY; }
+}
+
+/** `o` had the size `before`. The screens right of it and below it move along. */
+export function followSize(working, o, before) {
+    if (!enabledExtending(working).includes(o)) return;
+    const now = logicalSize(o);
+    for (const other of enabledExtending(working)) {
+        if (other.x >= o.x + before.w) other.x += now.w - before.w;
+        if (other.y >= o.y + before.h) other.y += now.h - before.h;
+    }
+    settle(working, { fixed: o });
+}
+
+/** `o` has its own area again. When another screen is there by now, it goes to the right end. */
+export function joinIn(working, o) {
+    const right = (s) => s.x + logicalSize(s).w;
+    const bottom = (s) => s.y + logicalSize(s).h;
+    const others = enabledExtending(working).filter((s) => s !== o);
+    settle(others);
+    if (others.some((s) => o.x < right(s) && s.x < right(o) && o.y < bottom(s) && s.y < bottom(o))) {
+        const end = others.reduce((a, b) => (right(b) > right(a) ? b : a));
+        o.x = right(end);
+        o.y = end.y;
+    }
+    settle(working, { last: o });
+}
+
+/** Snap a dragged screen's edges to its neighbours, then put it beside them. */
 export function snapAndResolve(working, moved) {
     const others = enabledExtending(working).filter((o) => o !== moved);
     const ms = logicalSize(moved);
@@ -142,21 +220,7 @@ export function snapAndResolve(working, moved) {
         if (Math.abs((moved.y + ms.h) - other.y) < SNAP) moved.y = other.y - ms.h;
         if (Math.abs(moved.y - other.y) < SNAP) moved.y = other.y;
     }
-    for (const other of others) {
-        const os = logicalSize(other);
-        const ox = Math.min(moved.x + ms.w, other.x + os.w) - Math.max(moved.x, other.x);
-        const oy = Math.min(moved.y + ms.h, other.y + os.h) - Math.max(moved.y, other.y);
-        if (ox > 0 && oy > 0) {
-            // To the edge of the other screen. The overlap alone is too little
-            // when one screen lies inside the other.
-            if (ox < oy) moved.x = moved.x >= other.x ? other.x + os.w : other.x - ms.w;
-            else moved.y = moved.y >= other.y ? other.y + os.h : other.y - ms.h;
-        }
-    }
-    const ext = enabledExtending(working);
-    const minX = Math.min(...ext.map((o) => o.x));
-    const minY = Math.min(...ext.map((o) => o.y));
-    for (const o of ext) { o.x -= minX; o.y -= minY; }
+    settle(working, { last: moved });
 }
 
 /** Distinct resolutions, largest first. */
@@ -377,7 +441,7 @@ function buildPanel(ctx) {
     let working = null; // editable copies of current.outputs
     let selectedName = null;
     let readOnly = false; // nested (winit) backend: view, no Apply
-    let revertTimerId = 0;
+    let question = null; // the window that asks to keep an applied change
     let dragging = null;
     let dirty = false; // unsaved edits: a Changed-signal reload must not eat them
     let destroyed = false;
@@ -442,24 +506,12 @@ function buildPanel(ctx) {
     const detailTitle = detailGroup.get_first_child(); // group()'s title label
     content.append(detailGroup);
 
-    // --- Apply / Keep / Revert --------------------------------------------------
+    // --- Apply --------------------------------------------------------------------
     const applyBox = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END, margin_top: 4 });
     const applyBtn = new Gtk.Button({ label: 'Apply', sensitive: false });
     applyBtn.add_css_class('suggested-action');
     applyBox.append(applyBtn);
     content.append(applyBox);
-
-    const keepBtn = new Gtk.Button({ label: 'Keep changes' });
-    keepBtn.add_css_class('suggested-action');
-    const revertBtn = new Gtk.Button({ label: 'Revert' });
-    const revertControls = new Gtk.Box({ spacing: 8 });
-    revertControls.append(revertBtn);
-    revertControls.append(keepBtn);
-    const revertRow = row('', null, revertControls);
-    const revertLabel = revertRow._title;
-    const revertGroup = group(null, [revertRow]);
-    revertGroup.set_visible(false);
-    content.append(revertGroup);
 
     // --- Night light: needs no screen list, so it shows from the start ---------
     const nightCard = nightLightGroup((fn) => ctx?.onTeardown?.(fn), (text) => ctx?.oops?.(text));
@@ -616,6 +668,8 @@ function buildPanel(ctx) {
             // What it copied before is off or a copy itself by now.
             o.mirror_of = null;
         }
+        if (o.enabled && !o.mirror_of) joinIn(working, o);
+        else settle(working);
         markDirty();
         syncAll();
     }
@@ -630,6 +684,8 @@ function buildPanel(ctx) {
         }
         o.mirror_of = next;
         if (next) o.primary = false;
+        if (o.enabled && !next) joinIn(working, o);
+        else settle(working);
         markDirty();
         syncAll();
     }
@@ -640,7 +696,9 @@ function buildPanel(ctx) {
         if (!o || !s) return;
         const rates = o.modes.filter((m) => m.width === s.width && m.height === s.height)
             .sort((a, b) => b.refresh_mhz - a.refresh_mhz);
+        const before = logicalSize(o);
         o.mode = { width: s.width, height: s.height, refresh_mhz: (rates.find((r) => r.preferred) || rates[0]).refresh_mhz };
+        followSize(working, o, before);
         markDirty();
         syncList();
         syncDetails(); // the refresh rates follow the resolution
@@ -658,7 +716,9 @@ function buildPanel(ctx) {
     function pickOrientation(idx) {
         const o = selected();
         if (!o || !ORIENTATIONS[idx]) return;
+        const before = logicalSize(o);
         o.orientation = ORIENTATIONS[idx][0];
+        followSize(working, o, before);
         markDirty();
     }
 
@@ -666,7 +726,9 @@ function buildPanel(ctx) {
         const o = selected();
         const v = scaleDd.scales?.[idx];
         if (!o || !v) return;
+        const before = logicalSize(o);
         o.scale = v;
+        followSize(working, o, before);
         markDirty();
     }
 
@@ -831,7 +893,7 @@ function buildPanel(ctx) {
 
     // --- bus plumbing ---------------------------------------------------------------
     const buildRequest = (list) => ({
-        // confirm: the Core arms its own revert watchdog; Confirm/Revert below.
+        // confirm: the Core arms its own revert watchdog; askQuestion() below.
         confirm: true,
         outputs: list.map((o) => {
             const out = { name: o.name, enabled: o.enabled, primary: o.primary };
@@ -843,12 +905,6 @@ function buildPanel(ctx) {
             return out;
         }),
     });
-    const stopRevertTimer = () => {
-        if (revertTimerId) GLib.source_remove(revertTimerId);
-        revertTimerId = 0;
-        revertGroup.set_visible(false);
-        applyBox.set_visible(true);
-    };
     const call = (method, args, onDone) => {
         if (!proxy) return;
         proxy.call(method, args, Gio.DBusCallFlags.NONE, -1, null, (p, res) => {
@@ -861,60 +917,42 @@ function buildPanel(ctx) {
             }
         });
     };
-    // Hide the Keep/Revert row only when the call actually LANDED (ok, or the
-    // benign "nothing to confirm/revert" after the watchdog already acted): a
-    // transport error must keep the controls up, since the Core watchdog is
-    // still armed and would revert with no way for the user to retry.
-    const settled = (result) => result === 'ok' || `${result}`.includes('nothing to');
-    keepBtn.connect('clicked', () => {
-        call('Confirm', null, (result) => {
-            if (settled(result)) {
-                stopRevertTimer();
-                if (!dirty) reload(); // a screen may have come or gone during the countdown
+    const failed = (result) => ctx?.oops?.(`${result}`.replace(/^error: /, ''), 'Could not change the displays');
+    const endQuestion = () => {
+        question?._end();
+        question = null;
+    };
+    const askQuestion = () => {
+        endQuestion();
+        // The question goes away only when the call LANDED (ok, or the benign "nothing
+        // to confirm/revert" after the watchdog already acted): after a transport error
+        // the watchdog is still armed, and the user can try again.
+        const answer = (method) => () => call(method, null, (result) => {
+            if (result !== 'ok' && !`${result}`.includes('nothing to')) {
+                failed(result);
+                return;
             }
-            if (result !== 'ok') status.set_label(result);
+            endQuestion();
+            reload(); // a screen may have come or gone during the countdown
         });
-    });
-    revertBtn.connect('clicked', () => {
-        call('Revert', null, (result) => {
-            if (settled(result)) {
-                stopRevertTimer();
+        question = askToKeep(ctx?.getWindow?.() ?? null, {
+            title: 'Keep these display settings?', text: (left) => `The old ones come back in ${left}.`,
+            keep: answer('Confirm'), back: answer('Revert'),
+            late: () => { // the Core reverted on its own timeout
+                endQuestion();
                 reload();
-            } else {
-                status.set_label(result);
-            }
-        });
-    });
-    const revertText = (left) => `Keep these display settings? They go back in ${left} s.`;
-    const startRevertCountdown = () => {
-        stopRevertTimer();
-        let left = REVERT_SECONDS;
-        revertLabel.set_label(revertText(left));
-        revertGroup.set_visible(true);
-        applyBox.set_visible(false);
-        revertTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
-            left -= 1;
-            if (left <= 0) {
-                revertTimerId = 0; // this source ends itself
-                revertGroup.set_visible(false);
-                applyBox.set_visible(true);
-                reload(); // the Core reverted on its own timeout
-                return GLib.SOURCE_REMOVE;
-            }
-            revertLabel.set_label(revertText(left));
-            return GLib.SOURCE_CONTINUE;
+            },
         });
     };
     applyBtn.connect('clicked', () => {
         if (!proxy || !current || !working) return;
         call('Apply', new GLib.Variant('(s)', [JSON.stringify(buildRequest(working))]), (result) => {
-            if (result === 'ok') {
-                status.set_label('Applied.');
-                startRevertCountdown();
-                reload();
-            } else {
-                status.set_label(result);
+            if (result !== 'ok') {
+                failed(result);
+                return;
             }
+            askQuestion();
+            reload();
         });
     });
 
@@ -955,7 +993,7 @@ function buildPanel(ctx) {
                     // Hotplug etc.: refresh unless the user is mid-drag, mid-
                     // countdown, or has UNSAVED EDITS (a reload would silently
                     // discard them; they see fresh state after Apply/Revert).
-                    if (signal === 'Changed' && !dragging && !revertTimerId && !dirty) reload();
+                    if (signal === 'Changed' && !dragging && !question && !dirty) reload();
                     else if (signal === 'Changed' && dirty) status.set_label('Displays changed. Apply your edits, or close and reopen Settings to refresh.');
                 });
                 reload();
@@ -977,8 +1015,7 @@ function buildPanel(ctx) {
     const teardown = () => {
         if (destroyed) return;
         destroyed = true;
-        if (revertTimerId) GLib.source_remove(revertTimerId);
-        revertTimerId = 0;
+        endQuestion();
         badges?.destroy();
         if (proxy && signalId) proxy.disconnect(signalId);
         signalId = 0;
@@ -995,9 +1032,9 @@ function buildPanel(ctx) {
             endDrag();
         },
         apply: () => applyBtn.emit('clicked'), applySensitive: () => applyBtn.get_sensitive(),
-        revertShown: () => revertGroup.get_visible(),
+        question: () => question,
         enabledSwitch: enabledSw.widget, primarySwitch: primarySw.widget,
-        resolution: resolutionDd.widget, modeControl, detailTitle, identifyRow,
+        resolution: resolutionDd.widget, scale: scaleDd, modeControl, detailTitle, identifyRow,
         screenRows: () => screenRows, working: () => working, isDirty: () => dirty,
     };
     return scroller;

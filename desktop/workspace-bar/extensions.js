@@ -479,7 +479,7 @@ function bumpHotReloadGen(dir) {
 export class ExtensionHost {
     // `slots` = { start, center, end } persistent Gtk.Box already set on the bar.
     // `core` / `ws` = the shared workspace-core D-Bus proxies (built once in bar.js).
-    constructor({ hostKey, slots, core, ws, getBarEdge, getBarSize, getBarMargin, getBarNamespace, onItemsChanged }) {
+    constructor({ hostKey, slots, core, ws, getBarEdge, getBarSize, getBarMargin, getBarNamespace, barFill, onItemsChanged }) {
         this._hostKey = typeof hostKey === 'string' && hostKey.length
             ? hostKey
             : `host-${++_nextHostKey}`;
@@ -487,6 +487,7 @@ export class ExtensionHost {
         this._core = core;
         this._ws = ws;
         this._getBarEdge = typeof getBarEdge === 'function' ? getBarEdge : () => 'top';
+        this._barFill = barFill === true;
         this._getBarNamespace = getBarNamespace ?? (() => '');
         this._getBarSize = typeof getBarSize === 'function' ? getBarSize : () => 0;
         this._onItemsChanged = typeof onItemsChanged === 'function' ? onItemsChanged : () => {};
@@ -1527,6 +1528,10 @@ export class ExtensionHost {
             get barMargin() {
                 return getBarMargin();
             },
+
+            // True when the bar runs along its whole edge, false when it is only as
+            // long as its items. A bar that changes this is built anew.
+            barFill: this._barFill,
 
             // Raw proxies — a documented escape hatch, NOT an enforcement boundary.
             core: this._core,

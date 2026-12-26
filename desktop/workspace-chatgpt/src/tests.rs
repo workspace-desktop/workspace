@@ -69,6 +69,7 @@ fn signed(nonce: &str, case: &str) -> String {
         "nonce" | "aud" | "iss" | "sub" => claims[case] = json!("wrong"),
         "exp" => claims["exp"] = json!(now() - 120),
         "iat" | "nbf" => claims[case] = json!(now() + 120),
+        "nbf text" => claims["nbf"] = json!((now() + 120).to_string()),
         "skew" => {
             claims["iat"] = json!(now() + 30);
             claims["nbf"] = json!(now() + 30);
@@ -290,6 +291,7 @@ fn invalid_authorizations() {
         "exp",
         "iat",
         "nbf",
+        "nbf text",
         "denied",
         "scope",
         "cancel",

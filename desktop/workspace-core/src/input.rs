@@ -47,7 +47,7 @@ impl WorkspaceCore {
             return;
         }
         let client_owns_cursor =
-            self.space.element_under(pos).is_some() || self.chrome_surface_under(pos).is_some();
+            self.window_under(pos).is_some() || self.chrome_surface_under(pos).is_some();
         let icon = if client_owns_cursor {
             None
         } else {
@@ -1780,7 +1780,7 @@ impl WorkspaceCore {
                         && (button == BTN_LEFT || button == BTN_RIGHT)
                     {
                         if let Some((window, _)) =
-                            self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
+                            self.window_under(loc).map(|(w, l)| (w.clone(), l))
                         {
                             self.space.raise_element(&window, true);
                             keyboard.set_focus(
@@ -1905,7 +1905,7 @@ impl WorkspaceCore {
                             Focus::Clear,
                         );
                     } else if let Some((window, _loc)) =
-                        self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
+                        self.window_under(loc).map(|(w, l)| (w.clone(), l))
                     {
                         self.space.raise_element(&window, true);
                         keyboard.set_focus(
@@ -2067,7 +2067,7 @@ impl WorkspaceCore {
                         .unwrap_or_default();
                     // Empty desktop: no window and no bar or other top layer under
                     // the pointer (the wallpaper itself does not count).
-                    let over_desktop = self.space.element_under(pointer_loc).is_none()
+                    let over_desktop = self.window_under(pointer_loc).is_none()
                         && self.chrome_surface_under(pointer_loc).is_none();
                     if !self.overview_showing()
                         && shell_wheel

@@ -44,7 +44,7 @@ export function setRunners(cfg, on) {
 export function composeAnswers(baseline, preset, choice, touched) {
     const before = isObject(baseline) ? baseline : { version: 1 };
     const cfg = JSON.parse(JSON.stringify(
-        preset ? arrangementToApply(before, preset.config, preset.name) : before));
+        preset ? arrangementToApply(before, preset.config, preset.name, { shipped: true }) : before));
     const sub = (key) => {
         cfg[key] = isObject(cfg[key]) ? cfg[key] : {};
         return cfg[key];

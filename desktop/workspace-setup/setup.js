@@ -42,6 +42,7 @@ import { segmentedControl } from '../workspace-settings/lib/widgets.js';
 import { modePick, themedPair, withPick } from '../workspace-settings/lib/mode-pick.js';
 import { agentConfig } from '../workspace-assistant/config.js';
 import { composeAnswers, layoutPicture, runnersOn } from './answers.js';
+import { workspaceModes } from '../workspace-theme/profile-layout.js';
 
 const SELF_DIR = GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path());
 const ROOT = GLib.getenv('WORKSPACE_ROOT') || GLib.build_filenamev([SELF_DIR, '..']);
@@ -580,23 +581,26 @@ async function restoreStyle() {
 }
 
 /**
- * config.json decides the tiling of workspaces made later. A layout that names one
- * (River) means the workspaces that exist too, as in Settings > Shell profiles.
+ * config.json decides the tiling of workspaces made later. A layout can change that of
+ * the open ones too, as in Settings > Shell profiles.
  */
 function arrangeWorkspaces() {
-    const mode = chosenPreset()?.data.config.layout?.newWorkspaces;
+    const preset = chosenPreset();
     // Settings may have changed it from the last page. That choice is newer.
-    if (!mode || DRY_RUN || !sameBytes(readBytes(configPath), lastWritten)) return;
+    if (!preset || DRY_RUN || !sameBytes(readBytes(configPath), lastWritten)) return;
+    const core = (iface, method, args, reply = null) => Gio.DBus.session.call_sync('org.workspacedesktop.Core',
+        '/org/workspacedesktop/Workspaces', iface, method, args, reply, Gio.DBusCallFlags.NO_AUTO_START, 1000, null);
+    const readModes = () => {
+        const [value] = core('org.freedesktop.DBus.Properties', 'Get',
+            new GLib.Variant('(ss)', ['org.workspacedesktop.Workspaces1', 'Layouts']), new GLib.VariantType('(v)')).deep_unpack();
+        return JSON.parse(value.deep_unpack());
+    };
     try {
-        const [value] = Gio.DBus.session.call_sync('org.workspacedesktop.Core', '/org/workspacedesktop/Workspaces',
-            'org.freedesktop.DBus.Properties', 'Get', new GLib.Variant('(ss)', ['org.workspacedesktop.Workspaces1', 'WorkspaceCount']),
-            new GLib.VariantType('(v)'), Gio.DBusCallFlags.NO_AUTO_START, 1000, null).deep_unpack();
-        for (let i = 0; i < value.deep_unpack(); i++) {
-            Gio.DBus.session.call_sync('org.workspacedesktop.Core', '/org/workspacedesktop/Workspaces', 'org.workspacedesktop.Workspaces1',
-                'SetLayout', new GLib.Variant('(us)', [i, mode]), null, Gio.DBusCallFlags.NO_AUTO_START, 1000, null);
-        }
+        workspaceModes(readModes, preset.data.config, baseline, compose()).forEach((mode, i) => {
+            if (mode) core('org.workspacedesktop.Workspaces1', 'SetLayout', new GLib.Variant('(us)', [i, mode]));
+        });
     } catch (e) {
-        printerr(`workspace-setup: could not switch the workspaces to ${mode}: ${e}`);
+        printerr(`workspace-setup: could not switch the open workspaces: ${e}`);
     }
 }
 

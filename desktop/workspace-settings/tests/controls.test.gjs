@@ -256,7 +256,7 @@ async function run() {
     write(theme, '');
     const watches = installUserTheme({ Gtk, Gdk, Gio, GLib });
     expect(gtk.gtk_theme_name === 'Default', `The shell draws its controls on the app theme ${gtk.gtk_theme_name}`);
-    const names = ['stock', 'garden', 'workspace', 'nord', 'sunset', 'mono', 'river'].filter((n) => !only || n === only);
+    const names = ['stock', 'garden', 'workspace', 'nord', 'sunset', 'mono', 'river', 'meadow', 'olive', 'silver'].filter((n) => !only || n === only);
     for (const name of names) {
         write(theme, name === 'stock' ? '' : read(`${themes}/${name}.css`));
         await settle(400); // the theme watch waits 150 ms

@@ -388,8 +388,7 @@ impl WorkspaceCore {
                     let at = inside(work, side, drag.at - drag.offset);
                     let body = Rect::new(at, (side, side).into());
                     let over = self.space.elements().any(|w| {
-                        self.space
-                            .element_geometry(w)
+                        self.shown_rect(w, &output)
                             .is_some_and(|r| r.overlaps(body))
                     });
                     c.places.set(&name, work, side, at, over);
@@ -525,10 +524,11 @@ impl WorkspaceCore {
                 .space
                 .elements()
                 .filter(|w| !crate::layout::is_covered(w))
-                .filter_map(|w| self.space.element_geometry(w))
+                .filter_map(|w| self.shown_rect(w, scene.output))
                 .collect();
             let window = self.focused_window();
-            let focused = window.as_ref().and_then(|w| self.space.element_geometry(w));
+            let focused = window.as_ref();
+            let focused = focused.and_then(|w| self.shown_rect(w, scene.output));
             let caret = window.as_ref().zip(focused).and_then(|(w, r)| {
                 let mut caret = self.live.fields.cursor(w)?;
                 caret.loc += r.loc - w.geometry().loc;

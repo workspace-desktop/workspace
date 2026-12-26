@@ -16,6 +16,7 @@ export const BUNDLED = {
     ],
     'themes/workspace.css': [
         '6a32bfcc9304b9ce33ddc81a98e025b7e89cff31410c56de7a4ece2ee7787503',
+        'e99f880127b37e755982681b6d411565b3f925f5297aec22ba6aefa28c11c4bc',
     ],
     'themes/garden.css': [
         'f5481331f5ef36309e6a6506ee0e8192aef075c70a8b55a26501975faf502b25',
@@ -36,6 +37,15 @@ export const BUNDLED = {
     'themes/sunset.css': [
         '602a17fa5ef60e485a726321184163316056d85b37c6731e9ff58f5d01d79cf1',
         '5f465fba008e007b43ab636a15069de6bae90fb47834f11688b397c816db4bc9',
+    ],
+    'themes/meadow.css': [
+        '7519e76d144e2b0c5c762df4ce003899c4dd1be206cd393eb993f0bc763b0270',
+    ],
+    'themes/olive.css': [
+        '8c4c552c71207373b78cb1864a98734cec194c376e6445ca4cc1ed31e6fcd90d',
+    ],
+    'themes/silver.css': [
+        '66bc4e9ea234c405ce17f0d5ccf896985089fc252b2de35af8c7048b3dfa4ba6',
     ],
 };
 

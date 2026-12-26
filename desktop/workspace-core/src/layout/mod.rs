@@ -270,6 +270,43 @@ pub struct WindowState {
     pub home_placement: Option<(Placement, bool)>,
 }
 
+/// Where a window has its tile, told by the windows around it: the ids of the nodes and the
+/// numbers of the lanes change while it is away ([`Layout::spot`], [`Layout::put_back`]).
+#[derive(Debug)]
+pub enum Spot {
+    Tile(tiled::TileSpot),
+    Lane(smeary::LaneSpot),
+}
+
+/// What lies before and after something in a row, the nearest first.
+#[derive(Debug, Default)]
+struct Beside<T> {
+    before: Vec<T>,
+    after: Vec<T>,
+}
+
+impl<T> Beside<T> {
+    /// What lies beside number `at` of `row`.
+    fn of(mut row: Vec<T>, at: usize) -> Self {
+        let after = row.split_off((at + 1).min(row.len()));
+        row.pop();
+        row.reverse();
+        Self { before: row, after }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.before.iter().chain(&self.after)
+    }
+
+    /// The nearest one that `find` finds something for, and whether it lies after.
+    fn nearest<F>(&self, find: impl Fn(&T, bool) -> Option<F>) -> Option<(F, bool)> {
+        (0..self.before.len().max(self.after.len())).find_map(|i| {
+            let look = |row: &[T], after| Some((find(row.get(i)?, after)?, after));
+            look(&self.before, false).or_else(|| look(&self.after, true))
+        })
+    }
+}
+
 /// The bounded area a layout may use.
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutArea {
@@ -449,6 +486,15 @@ pub struct LayoutSnapshot {
     pub items: Vec<(WinId, Rectangle<i32, Logical>, Placement)>,
 }
 
+impl LayoutSnapshot {
+    /// The windows that have not drawn yet. A layout built from this places them once
+    /// they do, as the one before would have.
+    fn undrawn(&self) -> std::collections::HashSet<WinId> {
+        let undrawn = self.items.iter().filter(|(_, rect, _)| rect.is_empty());
+        undrawn.map(|(id, _, _)| *id).collect()
+    }
+}
+
 /// One entry of a [`LayoutSnapshot`]: which window, where it was, and how it was placed.
 pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
 
@@ -491,6 +537,70 @@ where
             .push((id, geo, placement));
     }
     per_output
+}
+
+/// Put the windows in the lanes of the strips on `screen`, which is at `geo`, inside it, or
+/// only those that reach over `over`. For a strip or a screen that is about to go: after
+/// that, the place of a window says which screen it is on. `space` has the windows of the
+/// workspace `open`.
+pub(crate) fn unscroll(
+    workspaces: &mut [Workspace],
+    space: &mut Space<Window>,
+    open: Option<usize>,
+    screen: &str,
+    geo: Rectangle<i32, Logical>,
+    over: Option<Rectangle<i32, Logical>>,
+) {
+    for (i, ws) in workspaces.iter_mut().enumerate() {
+        let Some(strip) = ws.layouts.get(screen) else {
+            continue;
+        };
+        let inside = |window: &Window, loc, size| {
+            let rect = Rectangle::new(loc, size);
+            let lane = strip.lane_place(window_state(window)?.id) == Some(loc)
+                && over.is_none_or(|over| over.overlaps(rect));
+            lane.then(|| crate::screenfit::moved_inside(rect, geo).loc)
+        };
+        for (window, loc) in &mut ws.stashed {
+            *loc = inside(window, *loc, planned_size(window)).unwrap_or(*loc);
+        }
+        if open != Some(i) {
+            continue;
+        }
+        let place = |w: &Window| inside(w, space.element_location(w)?, w.geometry().size);
+        let windows: Vec<_> = space.elements().map(|w| (w.clone(), place(w))).collect();
+        if windows.iter().all(|(_, place)| place.is_none()) {
+            continue;
+        }
+        // Mapping a window raises it: raise the others too, to keep the order.
+        for (window, place) in windows {
+            match place {
+                Some(loc) => space.map_element(window, loc, false),
+                None => space.raise_element(&window, false),
+            }
+        }
+    }
+}
+
+/// Before the screen `gone` at `geo` goes: the windows of its strips are put inside it, and
+/// those that another strip has scrolled over it inside their own screen. The next arrange
+/// scrolls the strips that stay to where they were. `space` has the windows of the
+/// workspace `open`.
+pub(crate) fn unscroll_from(
+    workspaces: &mut [Workspace],
+    space: &mut Space<Window>,
+    open: usize,
+    gone: &str,
+    geo: Rectangle<i32, Logical>,
+) {
+    let screens = space.outputs();
+    let screens = screens.filter_map(|o| Some((o.name(), space.output_geometry(o)?)));
+    let others = screens.filter(|(name, _)| name != gone);
+    let others: Vec<_> = others.map(|(name, at)| (name, at, Some(geo))).collect();
+    let all = others.into_iter().chain([(gone.to_string(), geo, None)]);
+    for (name, at, over) in all {
+        unscroll(workspaces, space, Some(open), &name, at, over);
+    }
 }
 
 /// Re-decide the snapshot items that came from a layout which floats EVERY window.
@@ -631,6 +741,28 @@ pub trait Layout {
     ) {
         let _ = floating;
         self.map_new(space, area, window);
+    }
+
+    /// `win` is back on this screen and floats at the place and size it has, which
+    /// [`Self::adopt`] would fit to the screen first. Returns false when nothing can
+    /// float here.
+    fn keep_float(&mut self, _win: WinId) -> bool {
+        self.allows_floating()
+    }
+
+    /// Where `win` has its tile, for [`Self::put_back`]. None for a window that floats. `away`
+    /// are the others that have left this workspace and will be back, with their spots.
+    fn spot(&self, _win: WinId, _away: &[(WinId, &Spot)]) -> Option<Spot> {
+        None
+    }
+
+    /// `win` had its tile at `spot`, left the workspace for one of its own and is back: gives
+    /// it that place and size among the windows around it again. What the user looks at stays
+    /// in view, a tab in front of it too. With `view` a strip scrolls to where it was then.
+    /// Returns false when none of those windows is left, or the layout is another one by now.
+    /// The next arrange places the window.
+    fn put_back(&mut self, _win: WinId, _spot: &Spot, _view: bool) -> bool {
+        false
     }
 
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
@@ -800,6 +932,14 @@ pub trait Layout {
         false
     }
 
+    /// Where this layout's strip has put `win`, if it is in a lane. A strip scrolls its
+    /// lanes past the edge of its screen, over the next one or out of view, so where such a
+    /// window lies does not say whose it is. Defaults to none: the other layouts keep their
+    /// windows on their screen.
+    fn lane_place(&self, _win: WinId) -> Option<Point<i32, Logical>> {
+        None
+    }
+
     /// Whether `win` opened on this screen and waits for its first placement
     /// there, so its first sized commit must come here even when its centre lies
     /// on another screen. Defaults to false.
@@ -900,6 +1040,12 @@ pub struct Workspace {
     /// [`screen_kind`]). Cleared once the user gives that workspace a mode
     /// (`WorkspaceCore::set_workspace_layout_by_user`).
     pub opened_as_home: bool,
+    /// A screen's layout was made anew while the workspace was hidden
+    /// (`WorkspaceCore::file_hidden`), and has not placed its windows yet.
+    pub renewed: bool,
+    /// The window that gets the keyboard when the workspace opens the next time. Without
+    /// one it is the topmost.
+    pub front: Option<WinId>,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
     /// boxed layout.
@@ -916,6 +1062,8 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
+            front: None,
             kind: LayoutKind::Floating,
         }
     }
@@ -931,6 +1079,8 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
+            front: None,
             kind,
         }
     }
@@ -946,6 +1096,8 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
+            front: None,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
@@ -1022,6 +1174,27 @@ pub fn place_like(space: &mut Space<Window>, area: LayoutArea, old: &Window, new
         toplevel.send_pending_configure();
     }
     space.map_element(new.clone(), loc, true);
+}
+
+/// Every order in which up to three of the windows 1 to 5 can leave a layout, each with every
+/// order in which they can come back.
+#[cfg(test)]
+fn ways_to_leave() -> impl Iterator<Item = (Vec<WinId>, Vec<WinId>)> {
+    let mut orders: Vec<Vec<WinId>> = Vec::new();
+    for a in 1..=5 {
+        orders.push(vec![a]);
+        for b in (1..=5).filter(|b| *b != a) {
+            orders.push(vec![a, b]);
+            let more = (1..=5).filter(|c| *c != a && *c != b);
+            orders.extend(more.map(|c| vec![a, b, c]));
+        }
+    }
+    orders.clone().into_iter().flat_map(move |leave| {
+        let mut backs = orders.clone();
+        backs
+            .retain(|back| back.len() == leave.len() && back.iter().all(|win| leave.contains(win)));
+        backs.into_iter().map(move |back| (leave.clone(), back))
+    })
 }
 
 #[cfg(test)]
@@ -1283,6 +1456,12 @@ impl LayoutKind {
         matches!(self, Self::Floating | Self::Rio)
     }
 
+    /// Whether a layout of this kind keeps a list of its windows ([`Layout::tracks`]). The
+    /// others go by what is on their screen.
+    pub fn tracks_windows(&self) -> bool {
+        !self.floats_everything() && *self != Self::Chill
+    }
+
     pub fn from_mode(mode: &str) -> Option<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "floating" => Some(Self::Floating),
@@ -1332,19 +1511,19 @@ pub fn mode_for_output(
 /// as Floating each time a home opened and back when it closed, with every window
 /// floating (report). `in_home` is true while the workspace was opened as such a
 /// home (also after a drag made it an ordinary workspace) and that setting is on: a
-/// side screen then keeps `held()`, the kind its layout already has, unless
-/// `layout.outputs` names a kind for it. Pure.
+/// side screen then keeps `held`, the kind it had before, unless `layout.outputs`
+/// names a kind for it. Pure.
 pub fn screen_kind(
     ws_kind: LayoutKind,
     is_primary: bool,
     output: &str,
     modes: &[(String, LayoutKind)],
     in_home: bool,
-    held: impl FnOnce() -> LayoutKind,
+    held: LayoutKind,
 ) -> LayoutKind {
     let named = modes.iter().any(|(n, _)| n == output || n == "secondary");
     if in_home && !is_primary && !named {
-        return held();
+        return held;
     }
     mode_for_output(ws_kind, is_primary, output, modes)
 }
@@ -1362,7 +1541,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
         return Box::new(smeary::Smeary::from_snapshot(&snap, axis));
     }
     if kind == LayoutKind::Chill {
-        return Box::new(chill::Chill::default());
+        return Box::new(chill::Chill::from_snapshot(&snap));
     }
     let strategy = match kind {
         LayoutKind::Tiled => Some(S::Bsp),
@@ -1378,7 +1557,7 @@ pub fn build(kind: LayoutKind, snap: LayoutSnapshot, _area: LayoutArea) -> Box<d
     };
     match strategy {
         Some(strategy) => Box::new(tiled::Tiled::from_snapshot_with(&snap, strategy)),
-        None => Box::new(floating::Floating::default()),
+        None => Box::new(floating::Floating::from_snapshot(&snap)),
     }
 }
 
@@ -1553,12 +1732,11 @@ pub(crate) struct PreFullscreen {
 
 type FullscreenCell = RefCell<Option<PreFullscreen>>;
 
-pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) {
+pub(crate) fn remember_prefullscreen(window: &Window, rect: Rectangle<i32, Logical>) {
     let Some(toplevel) = window.toplevel() else {
         return;
     };
-    let snap = crate::snap::record(window).filter(|r| r.placed.loc == loc);
-    let rect = Rectangle::new(loc, window.geometry().size);
+    let snap = crate::snap::record(window).filter(|r| r.placed.loc == rect.loc);
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
@@ -1570,6 +1748,31 @@ pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) 
                 .get_or_insert(PreFullscreen { rect, snap });
         }
     });
+}
+
+/// `window` was maximised, or is not any more, while it is fullscreen: it goes to `rect`
+/// when that ends. Nothing for one that did not go fullscreen.
+pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, Logical>) {
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    with_states(toplevel.wl_surface(), |states| {
+        if let Some(cell) = states.data_map.get::<FullscreenCell>() {
+            if let Some(prev) = cell.borrow_mut().as_mut() {
+                prev.rect = rect;
+            }
+        }
+    });
+}
+
+/// Where `window` was before it went fullscreen, while it is. The note itself can be older:
+/// nobody takes it from a minimised window that leaves fullscreen.
+pub(crate) fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let toplevel = window.toplevel().filter(|_| is_fullscreen(window))?;
+    with_states(toplevel.wl_surface(), |states| {
+        let cell = states.data_map.get::<FullscreenCell>()?;
+        cell.borrow().as_ref().map(|p| p.rect)
+    })
 }
 
 pub(crate) fn take_prefullscreen(window: &Window) -> Option<PreFullscreen> {
@@ -1707,6 +1910,20 @@ pub fn clamp_into(
     ))
 }
 
+/// `window` shares its screen with another tile from now on: it is no longer maximised, and
+/// its layout gives it its place. Returns whether it was. One in fullscreen stays as it is.
+pub(crate) fn end_maximise(window: &Window) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    if premaximize_geometry(window).is_none() || is_fullscreen(window) {
+        return false;
+    }
+    set_premaximize_geometry(window, None);
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| state.states.unset(State::Maximized));
+    }
+    true
+}
+
 pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
     let toplevel = window.toplevel()?;
     with_states(toplevel.wl_surface(), |states| {
@@ -1715,6 +1932,41 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
             .get::<PreMaximize>()
             .and_then(|cell| *cell.0.borrow())
     })
+}
+
+/// The size `window` was asked for last, whatever its app has made of it.
+pub fn asked_size(window: &Window) -> Option<Size<i32, Logical>> {
+    let size = window.toplevel()?.with_pending_state(|state| state.size)?;
+    (size.w > 0 && size.h > 0).then_some(size)
+}
+
+/// The size `window` is about to have: the last one it was asked for, until its app has
+/// drawn with it.
+pub fn planned_size(window: &Window) -> Size<i32, Logical> {
+    let drawn_with = window.toplevel().and_then(|t| t.current_state().size);
+    asked_size(window)
+        .filter(|size| drawn_with != Some(*size))
+        .unwrap_or_else(|| window.geometry().size)
+}
+
+/// A window that keeps the screen it was put on, see `WorkspaceCore::reconcile_exempt`.
+#[derive(Clone, Copy)]
+pub struct Held {
+    /// The size its app had drawn by then.
+    pub drawn: Size<i32, Logical>,
+    /// Whether it was given a size with its place.
+    pub sized: bool,
+}
+
+/// The size `window` was given with its place, while `held` has it: its app has not drawn
+/// another one since. That it took note of the size does not count, it can do so long
+/// before its next picture.
+pub fn held_size(
+    held: &std::collections::HashMap<WinId, Held>,
+    window: &Window,
+) -> Option<Size<i32, Logical>> {
+    let sized = held.get(&window_state(window)?.id)?.sized;
+    asked_size(window).filter(|_| sized)
 }
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.
@@ -2206,7 +2458,7 @@ mod home_kind_tests {
     fn a_home_keeps_the_side_screens_kind() {
         let mixed = LayoutKind::Mixed(tiled::TilingStrategy::Bsp);
         let home = LayoutKind::Floating;
-        let held = || mixed;
+        let held = mixed;
         assert_eq!(
             screen_kind(home, false, "DP-1", &[], true, held),
             mixed,
@@ -2236,9 +2488,6 @@ mod home_kind_tests {
         // Not a home, or workspacesOnlyOnPrimary off (the caller passes false): the
         // workspace's kind, as before.
         assert_eq!(screen_kind(home, false, "DP-1", &[], false, held), home);
-        assert_eq!(
-            screen_kind(mixed, false, "DP-1", &[], false, || home),
-            mixed
-        );
+        assert_eq!(screen_kind(mixed, false, "DP-1", &[], false, home), mixed);
     }
 }

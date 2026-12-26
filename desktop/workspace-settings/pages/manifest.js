@@ -675,6 +675,8 @@ export const PAGE_META = [
           "plan9",
           "continuous",
           "eleven",
+          "experience",
+          "two columns",
           "infinite loop",
           "deskbar",
           "beos",

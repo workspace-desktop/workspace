@@ -34,6 +34,7 @@ import {
 } from '../extensions/system-control@workspace/extension.js';
 import { lineSplitter, MAX_LINE_BYTES } from '../subprocess.js';
 import { msToNextMinute } from '../extensions/clock@workspace/extension.js';
+import { enable as workspaceSwitcher } from '../extensions/workspace-switcher@workspace/extension.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -464,6 +465,52 @@ const here = dirname(fileURLToPath(import.meta.url));
     assert.equal(msToNextMinute(at(59.5)), 550);
     assert.equal(msToNextMinute(at(59.999999)), 51);
     assert.ok(msToNextMinute(at(61)) >= 50, 'leap second never yields a negative delay');
+}
+
+// --- the workspace dots before the Core has said how many workspaces there are -----
+
+{
+    class Widget {
+        kids = [];
+        css = new Set();
+        append(kid) { this.kids.push(kid); }
+        remove(kid) { this.kids = this.kids.filter((k) => k !== kid); }
+        set_child(kid) { this.kids = [kid]; }
+        get_first_child() { return this.kids[0] ?? null; }
+        add_css_class(name) { this.css.add(name); }
+        remove_css_class(name) { this.css.delete(name); }
+        connect() {}
+        add_controller() {}
+        set_tooltip_text() {}
+        update_property() {}
+    }
+    const Gtk = {
+        Box: Widget, Button: Widget, EventControllerScroll: Widget,
+        Align: {}, AccessibleProperty: {}, EventControllerScrollFlags: {},
+        Orientation: { HORIZONTAL: 0, VERTICAL: 1 },
+    };
+    const proxy = { WorkspaceCount: 5, State: 0 };
+    let answer = null;
+    const makeProxyWrapper = () => (_bus, _name, _path, ready) => {
+        if (ready) answer = () => ready(proxy, null);
+        return proxy;
+    };
+    let activeChanged = null;
+    const row = workspaceSwitcher({
+        Gtk, Gdk: {}, GLib: {}, Gio: { DBus: {}, DBusProxy: { makeProxyWrapper } },
+        barEdge: 'top',
+        currentWorkspace: () => 2,
+        activateWorkspace() {},
+        onActiveChanged(fn) { activeChanged = fn; },
+        onCleanup() {}, subscribeSignal() {}, connect() {},
+        logError(e) { throw e; },
+    });
+    const lit = () => row.kids[0].kids[0].kids.map((dot) => dot.css.has('active'));
+    assert.deepEqual(lit(), [true]);
+    activeChanged(4);
+    assert.deepEqual(lit(), [true]);
+    answer();
+    assert.deepEqual(lit(), [false, false, false, false, true]);
 }
 
 console.log('ext-helpers: all assertions passed');

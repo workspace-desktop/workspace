@@ -598,6 +598,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             getBarEdge: () => liveEdge,
             getBarSize: () => liveSize,
             getBarMargin: () => liveMargin,
+            barFill: isFill,
             onItemsChanged: () => queueFit(),
             getBarNamespace: () => liveNamespace,
         });
@@ -1308,11 +1309,20 @@ function installHandleCss() {
             '.quick-settings .qs-seg > qstab:checked { background: alpha(currentColor, 0.16); opacity: 1; font-weight: 600; }' +
             '.quick-settings .qs-mixer-row { padding: 4px 8px; }' +
             '.quick-settings .qs-mixer-name { font-size: 0.9em; }' +
+            '.quick-settings .qs-mixer-title { font-size: 0.8em; opacity: 0.6; }' +
+            // The name, the slider and the bar that shows how loud the app is
+            // right now start and end at the same place.
+            '.quick-settings .qs-mixer-row scale { padding-left: 8px; padding-right: 8px; }' +
+            '.quick-settings .qs-mixer-labels { margin: 0 8px; }' +
+            '.quick-settings .qs-mixer-level { margin: -6px 8px 3px; color: inherit; }' +
+            '.quick-settings .qs-mixer-level trough { min-width: 0; min-height: 4px; border: none; border-radius: 99px; background: alpha(currentColor, 0.12); }' +
+            '.quick-settings .qs-mixer-level progress { min-width: 0; min-height: 4px; margin: 0; border: none; border-radius: 99px; background: alpha(currentColor, 0.7); }' +
             '.quick-settings .qs-pill:hover { background: alpha(currentColor, 0.16); }' +
             '.quick-settings .qs-pill:checked { background: @workspace_accent; color: @workspace_accent_fg; }' +
             '.quick-settings .qs-pill:checked:hover { background: mix(@workspace_accent, @workspace_accent_fg, 0.12); }' +
             // A focus ring in the accent would vanish on an accent fill.
-            '.quick-settings .qs-pill:checked:focus-visible, .workspace-menu button.suggested-action:focus-visible,' +
+            '.quick-settings .qs-pill:checked:focus-visible, .quick-settings .qs-media-play:focus-visible,' +
+                ' .workspace-menu button.suggested-action:focus-visible,' +
                 ' .bar-surface button.suggested-action:focus-visible { outline-color: alpha(@workspace_accent_fg, 0.8); }' +
             // The chevron half of an ON split pill: the accent, a step darker.
             '.quick-settings .qs-chev.on { background: shade(@workspace_accent, 0.82); color: @workspace_accent_fg; }' +

@@ -22,8 +22,9 @@
 //!
 //! Blur is off on software GL (llvmpipe, softpipe, swrast), and a frame-time
 //! guard first halves the strength, then turns blur off, when frames with blur
-//! work (a chain redraw or a composited backdrop) stay slow. It only retries after a config change or a change of
-//! outputs. `Core1.BlurActive` tells the shell's GTK clients whether blur is on.
+//! work (a chain redraw or a composited backdrop) stay slow. It tries again after a
+//! while, and after a config change or a change of outputs. `Core1.BlurActive` tells
+//! the shell's GTK clients whether blur is on.
 //!
 //! Settings come from `config.json`: `shell.blur`, `shell.blurStrength`,
 //! `shell.transparency` and per bar `bars[].blur` / `bars[].transparency`
@@ -472,11 +473,17 @@ const SHARE: f32 = 0.8;
 ///   frames in between cannot hide slow redraws), or
 /// - frames with blur work take more than [`SHARE`] of the window together.
 ///
-/// Each step starts a new window. It never steps back up by itself:
-/// [`Guard::reset`] runs on a config or output change.
+/// Each step starts a new window. Blur gets another try on a config or output
+/// change ([`Guard::reset`]) and some time after a step ([`Guard::retry`]).
 #[derive(Debug)]
 pub struct Guard {
     level: GuardLevel,
+    /// When blur gets another try, once it stepped down.
+    retry_at: Option<Instant>,
+    /// When it got the last one, until the step that ended it.
+    tried_at: Option<Instant>,
+    /// How long the next step waits for a try.
+    wait: Duration,
     samples: HashMap<String, VecDeque<(Instant, Duration, Work)>>,
     /// Every output's samples together: blur frames spread over several
     /// screens still share one compositor thread.
@@ -487,6 +494,9 @@ impl Default for Guard {
     fn default() -> Self {
         Self {
             level: GuardLevel::Full,
+            retry_at: None,
+            tried_at: None,
+            wait: RETRY_FIRST,
             samples: HashMap::new(),
             global: VecDeque::new(),
         }
@@ -546,6 +556,15 @@ fn slow_and_sustained(samples: &[(Instant, Duration)]) -> bool {
 /// the guard's window.
 const LONE_FRAME_MAX: Duration = Duration::from_secs(1);
 
+/// How long blur waits for another try. The frames may have been slow only because
+/// another program kept the card busy. On a card that is too slow for blur each try
+/// costs a few slow frames, so the wait doubles while the tries fail.
+const RETRY_FIRST: Duration = Duration::from_secs(5 * 60);
+const RETRY_LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// A try that held for this long did not fail, however long the waits had become. What
+/// is slow after that is something new and starts at the first wait.
+const RETRY_HELD: Duration = Duration::from_secs(60 * 60);
+
 impl Guard {
     pub fn level(&self) -> GuardLevel {
         self.level
@@ -564,7 +583,7 @@ impl Guard {
             return None;
         }
         if took >= LONE_FRAME_MAX {
-            return Some(self.step_down());
+            return Some(self.step_down(at));
         }
         let window = self.samples.entry(output.to_string()).or_default();
         window.push_back((at, took, work));
@@ -595,16 +614,23 @@ impl Guard {
         if !(slow_and_sustained(&all) || slow_and_sustained(&redraws) || hogging || hogging_all) {
             return None;
         }
-        Some(self.step_down())
+        Some(self.step_down(at))
     }
 
     /// Step down now, whatever the window holds. `None` when blur is off already.
-    pub fn force_step(&mut self) -> Option<GuardLevel> {
-        (self.level != GuardLevel::Off).then(|| self.step_down())
+    pub fn force_step(&mut self, at: Instant) -> Option<GuardLevel> {
+        (self.level != GuardLevel::Off).then(|| self.step_down(at))
     }
 
     /// One level down, with a fresh window.
-    fn step_down(&mut self) -> GuardLevel {
+    fn step_down(&mut self, at: Instant) -> GuardLevel {
+        // The last try held long enough: it did not fail. Only the first step after it
+        // says so, the next one is about half the strength.
+        let held = |t| at.saturating_duration_since(t) > self.wait.min(RETRY_HELD);
+        if self.tried_at.take().is_some_and(held) {
+            self.wait = RETRY_FIRST;
+        }
+        self.retry_at = Some(at + self.wait);
         self.level = match self.level {
             GuardLevel::Full => GuardLevel::Reduced,
             _ => GuardLevel::Off,
@@ -622,9 +648,20 @@ impl Guard {
 
     /// Back to full blur, with no history.
     pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Full blur again when a stepped-down guard has waited long enough. True when
+    /// it had.
+    pub fn retry(&mut self, now: Instant) -> bool {
+        if self.level == GuardLevel::Full || self.retry_at.is_none_or(|t| now < t) {
+            return false;
+        }
         self.level = GuardLevel::Full;
-        self.samples.clear();
-        self.global.clear();
+        self.tried_at = Some(now);
+        self.wait = (self.wait * 2).min(RETRY_LONGEST);
+        self.clear_samples();
+        true
     }
 }
 
@@ -1784,7 +1821,7 @@ impl BlurState {
                 } else {
                     tracing::warn!(
                         output,
-                        "blur: frames still too slow at half strength; blur is off until the config or the screens change"
+                        "blur: frames still too slow at half strength; blur is off for now"
                     );
                 }
                 true
@@ -1792,9 +1829,8 @@ impl BlurState {
         }
     }
 
-    /// Blur work from before a config or screen change still waiting for its
-    /// sync point would land on the freshly retried guard: drop it with the
-    /// rest of the history.
+    /// Blur work from before another try still waiting for its sync point would
+    /// land on the freshly retried guard: drop it with the rest of the history.
     fn drop_pending_work(&mut self) {
         self.capture_fences.clear();
         self.chain_sync = None;
@@ -1820,7 +1856,7 @@ impl BlurState {
         if !step {
             return;
         }
-        if let Some(level) = self.guard.force_step() {
+        if let Some(level) = self.guard.force_step(now) {
             tracing::warn!(
                 output,
                 ?level,
@@ -1829,17 +1865,21 @@ impl BlurState {
         }
     }
 
-    /// `output`'s flip events came back: a config or screen change may give
-    /// blur another try again.
+    /// `output`'s flip events came back: blur may get another try again.
     pub fn flips_resumed(&mut self, output: &str) {
         self.degraded.remove(output);
     }
 
-    /// Whether a config or screen change may reset a stepped-down guard: not
+    /// Whether a stepped-down guard may get another try: not
     /// while a screen that lost its flips to blur still self-paces, since its
     /// frames time only the CPU and would not show the overload again.
     fn may_retry(&self) -> bool {
         self.degraded.is_empty()
+    }
+
+    /// Full blur again when the guard has waited long enough. True when it had.
+    fn retry(&mut self, now: Instant) -> bool {
+        self.may_retry() && self.guard.retry(now)
     }
 
     /// Blur work on a screen that lost its flips to blur, a whole guard window
@@ -1852,9 +1892,9 @@ impl BlurState {
             .is_some_and(|since| now.saturating_duration_since(*since) >= GUARD_WINDOW)
             && self.guard.level() != GuardLevel::Off
         {
-            self.guard.force_step();
+            self.guard.force_step(now);
             if self.guard.level() != GuardLevel::Off {
-                self.guard.force_step();
+                self.guard.force_step(now);
             }
             tracing::warn!(
                 output,
@@ -2663,6 +2703,10 @@ where
         let screens_changed = note_screens(state);
         if cfg_changed || screens_changed {
             retry_after_change(state);
+        } else if cfg.enabled && state.blur.retry(now) {
+            tracing::info!("blur: trying full blur again");
+            state.blur.drop_pending_work();
+            state.queue_redraw(); // see `retry_after_change`
         }
         // Mirrors are mapped in the space too (at their source's place). A
         // screen that went away takes its textures along; [`apply`] has the
@@ -2780,28 +2824,24 @@ where
     // front-most of them. A translucent surface drawn between two blurred ones
     // would show in the back one's blur and again in front of it, so when one
     // lies within the blur's reach of a surface behind it, the surfaces behind
-    // the back-most such one get a blur of their own. Two at most per screen:
-    // surfaces that would need a third get none, and count as refused.
+    // the back-most such one get a blur of their own. Two at most per screen: a
+    // surface that would need a third shares the front one. What lies in front
+    // of it then shows in its blur too, as the dimmed screen of the Magic Cursor
+    // does in the bar's. Without blur, the whole shell would turn opaque.
     let targets_reach: Vec<(usize, Rectangle<i32, Physical>)> = found
         .iter()
         .map(|f| (f.index, expand(f.geo, reach)))
         .collect();
     let target_set: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let (first, last) = (found[0].index, found[found.len() - 1].index);
-    let between: Vec<(usize, Rectangle<i32, Physical>)> = (first + 1..last)
-        .filter(|i| !target_set.contains(i))
-        .map(|i| (i, elements[i].geometry(Scale::from(scale))))
-        .collect();
-    let (split, dropped) = plan_groups(&targets_reach, &between);
-    if !dropped.is_empty() {
-        log_skip_once("blurred surfaces that would need a third blur");
-        refused |= found
-            .iter()
-            .any(|f| dropped.contains(&f.index) && !f.target.widget);
-        found.retain(|f| !dropped.contains(&f.index));
-    }
-    // Surfaces that keep their backdrop are left out of the scenes; a dropped
-    // one is drawn like any other surface, and shows in the blur behind it.
+    let between = on_screen(
+        (first + 1..last)
+            .filter(|i| !target_set.contains(i))
+            .map(|i| (i, elements[i].geometry(Scale::from(scale)))),
+        full,
+    );
+    let split = split_at(&targets_reach, between.into_iter());
+    // The blurred surfaces themselves are left out of the scenes.
     let skip: std::collections::HashSet<usize> = found.iter().map(|f| f.index).collect();
     let groups: Vec<(String, Vec<Found>)> = match split {
         None => vec![(name.clone(), std::mem::take(&mut found))],
@@ -3016,6 +3056,19 @@ fn screen_of(cache: &str) -> &str {
     cache.strip_suffix(BACK_GROUP).unwrap_or(cache)
 }
 
+/// The elements (index, geometry) that show on a screen of size `full`. The
+/// others are in no blur, however near the edge they are: a hidden dock that
+/// starts to slide in is still past the edge for its first frames.
+fn on_screen(
+    elements: impl Iterator<Item = (usize, Rectangle<i32, Physical>)>,
+    full: (i32, i32),
+) -> Vec<(usize, Rectangle<i32, Physical>)> {
+    let screen = Rectangle::from_size(full.into());
+    elements
+        .filter(|(_, geo)| overlaps64(*geo, screen))
+        .collect()
+}
+
 /// Where to split the blurred surfaces into a front and a back group, if at all:
 /// the index of the back-most element `between` them (index, geometry) that
 /// lies within the blur's reach of a blurred surface behind it. `targets` are
@@ -3039,36 +3092,6 @@ fn split_at(
         }
     }
     split
-}
-
-/// How to split the blurred surfaces (`targets`, index and reach, front-most
-/// first) into at most two groups, given the other elements `between` them:
-/// the split of [`split_at`], and the surfaces that would need a third group.
-/// Those are the front group's surfaces behind an element that still sits
-/// between two front surfaces within the reach of the one behind it; they get
-/// no backdrop. Applied until the front group needs no further split.
-fn plan_groups(
-    targets: &[(usize, Rectangle<i32, Physical>)],
-    between: &[(usize, Rectangle<i32, Physical>)],
-) -> (Option<usize>, Vec<usize>) {
-    let Some(split) = split_at(targets, between.iter().copied()) else {
-        return (None, Vec::new());
-    };
-    let mut front: Vec<(usize, Rectangle<i32, Physical>)> = targets
-        .iter()
-        .copied()
-        .filter(|(i, _)| *i < split)
-        .collect();
-    let mut dropped = Vec::new();
-    while let Some(&(end, _)) = front.last() {
-        let inner = between.iter().copied().filter(|(i, _)| *i < end);
-        let Some(again) = split_at(&front, inner) else {
-            break;
-        };
-        dropped.extend(front.iter().filter(|(i, _)| *i > again).map(|(i, _)| *i));
-        front.retain(|(i, _)| *i < again);
-    }
-    (Some(split), dropped)
 }
 
 /// What [`chain`] needs to know about the blur it is to get.
@@ -3984,30 +4007,20 @@ mod tests {
     }
 
     #[test]
-    fn a_third_group_is_not_made() {
-        let reach = 80;
-        let near = |i: usize, x: i32| (i, expand(r(x, 0, 100, 40), reach));
-        // Three blurred surfaces (2, 5, 8), each behind a translucent element
-        // within its reach (4 and 7): the back one gets its own blur, the
-        // middle one would need a third and gets none, the front one keeps its.
-        let targets = [near(2, 0), near(5, 0), near(8, 0)];
-        let between = [(4, r(10, 10, 20, 20)), (7, r(10, 10, 20, 20))];
-        assert_eq!(plan_groups(&targets, &between), (Some(7), vec![5]));
-        // Only the back-most separation: two groups, nothing dropped.
-        assert_eq!(plan_groups(&targets, &between[1..]), (Some(7), vec![]));
-        // Nothing between: one group.
-        assert_eq!(plan_groups(&targets, &[]), (None, vec![]));
-        // Four surfaces, three separations: only the front one keeps a
-        // backdrop in the front group.
-        let four = [near(1, 0), near(3, 0), near(5, 0), near(7, 0)];
-        let seps = [
-            (2, r(10, 10, 20, 20)),
-            (4, r(10, 10, 20, 20)),
-            (6, r(10, 10, 20, 20)),
+    fn a_dock_past_the_edge_splits_nothing() {
+        let reach = 542;
+        // Super+Space with a hidden dock: the launcher (0) and the bar (2) want
+        // blur, and Super starts to bring the dock (1) back between them.
+        let targets = [
+            (0, expand(r(560, 241, 480, 560), reach)),
+            (2, expand(r(6, 6, 1588, 36), reach)),
         ];
-        let (split, mut dropped) = plan_groups(&four, &seps);
-        dropped.sort();
-        assert_eq!((split, dropped), (Some(6), vec![3, 5]));
+        let split = |dock| {
+            let between = on_screen([(1, dock)].into_iter(), (1600, 1000));
+            split_at(&targets, between.into_iter())
+        };
+        assert_eq!(split(r(-66, 326, 66, 391)), None);
+        assert_eq!(split(r(-65, 326, 66, 391)), Some(1));
     }
 
     #[test]
@@ -4051,10 +4064,14 @@ mod tests {
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
         st.flips_lost("DP-1", true);
         assert_eq!(st.guard.level(), GuardLevel::Off);
-        assert_eq!(st.guard.force_step(), None, "nothing below off");
+        assert_eq!(
+            st.guard.force_step(Instant::now()),
+            None,
+            "nothing below off"
+        );
         // When the lost flip's own sample already stepped down, no second step.
         let mut st = BlurState::default();
-        st.guard.force_step();
+        st.guard.force_step(Instant::now());
         st.flips_lost("DP-1", false);
         assert_eq!(
             st.guard.level(),
@@ -4071,6 +4088,7 @@ mod tests {
         st.flips_lost_at("DP-1", t0, true);
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
         assert!(!st.may_retry(), "no retry while the screen self-paces");
+        assert!(!st.retry(t0 + RETRY_LONGEST), "however long that takes");
         // Blur work on it within the window: no further step yet.
         st.still_degraded("DP-1", t0 + Duration::from_millis(500));
         assert_eq!(st.guard.level(), GuardLevel::Reduced);
@@ -4080,6 +4098,8 @@ mod tests {
         // Other screens are not affected by it, and flips coming back allow a retry.
         st.flips_resumed("DP-1");
         assert!(st.may_retry());
+        assert!(st.retry(t0 + RETRY_LONGEST));
+        assert_eq!(st.guard.level(), GuardLevel::Full);
     }
 
     #[test]
@@ -4244,7 +4264,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_steps_down_once_per_window_and_never_back_up() {
+    fn the_guard_steps_down_once_per_window() {
         let mut g = Guard::default();
         let t0 = Instant::now();
         // Fast frames: nothing happens.
@@ -4270,6 +4290,66 @@ mod tests {
         assert_eq!(g.level(), GuardLevel::Off);
         g.reset();
         assert_eq!(g.level(), GuardLevel::Full);
+    }
+
+    #[test]
+    fn blur_gets_another_try_after_a_slow_time() {
+        let mins = |m: u64| Duration::from_secs(60 * m);
+        let mut g = Guard::default();
+        let mut at = Instant::now();
+        assert!(!g.retry(at + mins(600)), "blur is on");
+        // Every try fails within seconds, so the next one waits twice as long.
+        for wait in [5, 10, 20, 40] {
+            g.force_step(at);
+            g.force_step(at + Duration::from_secs(2));
+            assert_eq!(g.level(), GuardLevel::Off);
+            at += Duration::from_secs(2) + mins(wait);
+            assert!(!g.retry(at - Duration::from_secs(1)));
+            assert!(g.retry(at));
+            assert_eq!(g.level(), GuardLevel::Full);
+            at += Duration::from_secs(2);
+        }
+        // This one held for two hours. What is slow now is something new.
+        at += mins(120);
+        g.force_step(at);
+        assert_eq!(g.level(), GuardLevel::Reduced);
+        assert!(!g.retry(at + mins(4)));
+        assert!(g.retry(at + mins(5)));
+        // The waits have grown to a day.
+        for _ in 0..12 {
+            g.force_step(at);
+            at += RETRY_LONGEST;
+            assert!(g.retry(at));
+        }
+        // This try fails at half strength more than an hour after it failed at full.
+        g.force_step(at + mins(1));
+        at += mins(70);
+        g.force_step(at);
+        assert_eq!(g.level(), GuardLevel::Off);
+        assert!(!g.retry(at + mins(60)));
+        at += RETRY_LONGEST;
+        assert!(g.retry(at));
+        // An hour is what a try has to hold for.
+        at += mins(59);
+        g.force_step(at);
+        assert!(!g.retry(at + mins(60)));
+        at += RETRY_LONGEST;
+        assert!(g.retry(at));
+        at += mins(61);
+        g.force_step(at);
+        assert!(!g.retry(at + mins(4)));
+        assert!(g.retry(at + mins(5)));
+        // A saved config starts over, too.
+        g.force_step(at + mins(6));
+        g.reset();
+        g.force_step(at + mins(7));
+        assert!(g.retry(at + mins(12)));
+        // A card that never manages gets a try a day, not none.
+        for _ in 0..40 {
+            g.force_step(at);
+            at += RETRY_LONGEST;
+            assert!(g.retry(at));
+        }
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub(super) struct Identity {
     #[serde(default, deserialize_with = "super::optional_string")]
     pub name: String,
     iat: Option<u64>,
+    // Checked here: jsonwebtoken before 10.3 skips a "not before" that is not a number.
+    nbf: Option<u64>,
     nonce: String,
     azp: Option<String>,
     aud: Value,
@@ -80,14 +82,15 @@ fn verify(http: &Http, token: &str, client: &str, nonce: &str) -> Result<Identit
     .map_err(|_| Authentication)?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.leeway = 60;
-    validation.validate_nbf = true;
     validation.set_issuer(&[ISSUER]);
     validation.set_audience(&[client]);
     validation.set_required_spec_claims(&["iss", "sub", "exp", "aud"]);
     let id = decode::<Identity>(token, &key, &validation)
         .map_err(|_| Authentication)?
         .claims;
-    if id.iat.is_some_and(|t| t > super::now() + validation.leeway)
+    let latest = super::now() + validation.leeway;
+    if id.iat.is_some_and(|t| t > latest)
+        || id.nbf.is_some_and(|t| t > latest)
         || id.nonce != nonce
         || id.sub.is_empty()
         || id.azp.as_deref().is_some_and(|s| s != client)

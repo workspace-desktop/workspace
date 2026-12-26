@@ -27,9 +27,11 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
-            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes,
         },
+        dmabuf::get_dmabuf,
         output::OutputHandler,
         selection::{
             data_device::{
@@ -105,6 +107,37 @@ impl CompositorHandler for WorkspaceCore {
                     pending.anchor = Anchor::all();
                 }
             });
+        });
+        // An app can hand over a picture before the graphics card has finished it.
+        // Drawn right away, the whole screen would wait for it, half a second with
+        // four browser windows on one workspace. The commit waits instead, and the
+        // window keeps its last picture until then.
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let dmabuf = with_states(surface, |states| {
+                resize_grab::note_ack(states);
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                match attributes.pending().buffer.as_ref()? {
+                    BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).ok().cloned(),
+                    BufferAssignment::Removed => None,
+                }
+            });
+            let (Some(dmabuf), Some(client)) = (dmabuf, surface.client()) else {
+                return;
+            };
+            let Ok((blocker, done)) = dmabuf.generate_blocker(calloop::Interest::READ) else {
+                return; // finished already
+            };
+            let waits = state.loop_handle.insert_source(done, move |_, _, data| {
+                let dh = data.display_handle.clone();
+                let state = &mut data.state;
+                state
+                    .client_compositor_state(&client)
+                    .blocker_cleared(state, &dh);
+                Ok(())
+            });
+            if waits.is_ok() {
+                add_blocker(surface, blocker);
+            }
         });
     }
 
@@ -203,7 +236,7 @@ impl CompositorHandler for WorkspaceCore {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|size| window.geometry().size != *size)
+                        .is_some_and(|held| window.geometry().size != held.drawn)
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -250,6 +283,15 @@ impl CompositorHandler for WorkspaceCore {
                         // It now has a size, which its layout needs to place it.
                         stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
+                    }
+                }
+                // It was given a size with its place: its exemption ends as above.
+                if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
+                    if let Some(held) = self.reconcile_exempt.get(&id).copied() {
+                        stashed.on_commit();
+                        if stashed.geometry().size != held.drawn {
+                            self.reconcile_exempt.remove(&id);
+                        }
                     }
                 }
             } else if self
@@ -664,6 +706,7 @@ impl XdgShellHandler for WorkspaceCore {
         self.with_layout_in(&out, at, |layout, space, area| {
             layout.map_new(space, area, window)
         });
+        self.keep_tile_in_hand();
         let animate = self.window_animations();
         self.polish.note_opened(id, animate);
         // The neighbours a tiled map just reflowed glide to their new tiles.
@@ -739,6 +782,7 @@ impl XdgShellHandler for WorkspaceCore {
         if let Some(st) = crate::layout::surface_state(surface.wl_surface()) {
             self.unpark_origin(st.id);
             self.fullscreen_origins.remove(&st.id);
+            self.home_spots.remove(&st.id);
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
             self.reconcile_exempt.remove(&st.id);
@@ -770,22 +814,25 @@ impl XdgShellHandler for WorkspaceCore {
             // the first output's: a window parked on a portrait side screen was
             // configured to the primary's size) — without yanking the user
             // there. It shows fullscreen when its workspace is next activated.
-            let size = self
+            let screen = self
                 .stashed_output(surface.wl_surface())
                 .or_else(|| self.space.outputs().next().cloned())
-                .and_then(|o| self.space.output_geometry(&o))
-                .map(|g| g.size);
+                .and_then(|o| self.space.output_geometry(&o));
             // As for maximise: remember the parked geometry for the return leg.
             if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
                 // Full screen in the compositor's own mode already: the app takes
                 // over with real fullscreen, in the home it has.
                 crate::compositor_fullscreen::hand_over_to_real_fullscreen(&w);
                 self.remember_fullscreen_placement(&w, loc);
+                // In the corner of that screen, as an open one, which says whose it is.
+                if let Some(screen) = screen {
+                    self.move_stashed(&w, screen.loc);
+                }
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
-                if let Some(size) = size {
-                    st.size = Some(size);
+                if let Some(screen) = screen {
+                    st.size = Some(screen.size);
                 }
             });
             surface.send_configure();
@@ -894,9 +941,9 @@ impl XdgShellHandler for WorkspaceCore {
             // take effect when that workspace is next activated, rather than yanking
             // the user across (mirrors fullscreen_request). Sized for the work area
             // of the screen it is stashed on, not the primary's.
-            let size = match self.stashed_output(surface.wl_surface()) {
-                Some(out) => self.maximize_area_for(&out.name()).size,
-                None => crate::state::maximize_area(self.non_exclusive_geometry()).size,
+            let area = match self.stashed_output(surface.wl_surface()) {
+                Some(out) => self.maximize_area_for(&out.name()),
+                None => crate::state::maximize_area(self.non_exclusive_geometry()),
             };
             // Remember where it was parked, as the mapped branch does below: a genuine
             // unmaximise later needs a size to give back.
@@ -904,14 +951,13 @@ impl XdgShellHandler for WorkspaceCore {
                 // A maximised window is not snapped; this configure clears the
                 // snap's tiled states.
                 self.snap_forget(&w);
-                if crate::layout::premaximize_geometry(&w).is_none() {
-                    let rect = Rectangle::new(loc, w.geometry().size);
-                    crate::layout::set_premaximize_geometry(&w, Some(rect));
-                }
+                self.remember_maximize_placement(&w, loc);
+                crate::layout::set_prefullscreen_geometry(&w, area);
+                self.move_stashed(&w, area.loc);
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
-                st.size = Some(size);
+                st.size = Some(area.size);
             });
             surface.send_configure();
             return;
@@ -919,15 +965,8 @@ impl XdgShellHandler for WorkspaceCore {
         // A maximised window is no longer its snap rectangle, even when maximise
         // keeps its origin: drop the record and close the assist it owns.
         self.snap_forget(&window);
-        // Remember where it was, but only the FIRST time — a re-request while
-        // maximised must not overwrite the original with the maximised geometry.
-        if crate::layout::premaximize_geometry(&window).is_none() {
-            let prev = Rectangle::new(
-                self.space.element_location(&window).unwrap_or_default(),
-                window.geometry().size,
-            );
-            crate::layout::set_premaximize_geometry(&window, Some(prev));
-        }
+        let loc = self.space.element_location(&window).unwrap_or_default();
+        self.remember_maximize_placement(&window, loc);
 
         // The screen it is ON, by its centre — resolved BEFORE the move below, which
         // remaps the window at the home's origin with its old size (see
@@ -966,6 +1005,7 @@ impl XdgShellHandler for WorkspaceCore {
         // bar; the home workspace (if any) was built on that same screen. With
         // `layout.maximizeGap` on it keeps the screen edge margin.
         let area = self.maximize_area_for(&home_name);
+        crate::layout::set_prefullscreen_geometry(&window, area);
         surface.with_pending_state(|st| {
             st.states.set(XdgState::Maximized);
             st.size = Some(area.size);
@@ -1035,6 +1075,11 @@ impl XdgShellHandler for WorkspaceCore {
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
+            // Its monitor does not maximise it again when it comes back. What the monitor
+            // noted about a fullscreen or an ordinary window still holds.
+            if self.maximised_away(&window) {
+                self.forget_away(&window);
+            }
             // No-op unless maximising actually moved it. A window still fullscreen
             // keeps the home, which from here on is fullscreen's.
             if let Some(st) = crate::layout::window_state(&window) {
@@ -1048,8 +1093,14 @@ impl XdgShellHandler for WorkspaceCore {
                 return;
             }
             if let Some(prev) = prev {
+                crate::layout::set_prefullscreen_geometry(&window, prev);
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
+                } else if !still_fullscreen {
+                    self.move_stashed(&window, prev.loc);
+                }
+                if !still_fullscreen {
+                    self.hold_on_screen(&window, prev.size);
                 }
             }
             self.arrange_all();
@@ -1569,7 +1620,8 @@ fn layer_popup_bounds(
 /// each axis picks inset or full `bounds` on its own: an axis falls back to
 /// full `bounds` if the inset result reaches outside `bounds` on that axis, or
 /// if full `bounds` flips on that axis while the inset does not (which would
-/// otherwise drop the flip and slide over the anchor or shrink the popup).
+/// otherwise drop the flip and slide over the anchor or shrink the popup). A popup
+/// placed exactly at the left edge stays there: the Start menu of a taskbar.
 fn place_popup_geometry(
     positioner: PositionerState,
     bounds: Rectangle<i32, Logical>,
@@ -1608,7 +1660,8 @@ fn place_popup_geometry(
 
     let full_flipped_x = flip_full.loc.x != base.loc.x;
     let inset_flipped_x = flip_inset.loc.x != base.loc.x;
-    let use_full_x = !inset_x_fits || (full_flipped_x && !inset_flipped_x);
+    let asked_for_edge = base.loc.x == full.loc.x;
+    let use_full_x = !inset_x_fits || (full_flipped_x && !inset_flipped_x) || asked_for_edge;
 
     let full_flipped_y = flip_full.loc.y != base.loc.y;
     let inset_flipped_y = flip_inset.loc.y != base.loc.y;
@@ -1741,10 +1794,13 @@ impl WorkspaceCore {
             // Mirrors are excluded from the ranking: a mirror maps at its
             // source's location (possibly larger) and can beat the real output,
             // constraining the popup against the wrong display (bot review).
+            // A window that a strip has scrolled over the edge shows on its own screen only.
+            let strip = self.strip_screen(window, g.loc);
             let Some(output) = self
                 .space
                 .outputs()
                 .filter(|o| !self.displays.mirrors.contains_key(&o.name()))
+                .filter(|o| strip.is_none_or(|name| name == o.name()))
                 .filter_map(|o| {
                     let og = self.space.output_geometry(o)?;
                     let ov = og.intersection(g)?;
@@ -2300,6 +2356,7 @@ impl WorkspaceCore {
                 // collapsing when it empties like any other. A fixed number of
                 // workspaces has no room for another, so there it stays temporary.
                 self.maximize_homes.remove(&id);
+                self.home_spots.remove(&id);
                 if self.fullscreen_origins.remove(&id).is_some()
                     && self.workspace_policy == crate::workspace::WorkspacePolicy::Dynamic
                 {
@@ -2359,6 +2416,9 @@ impl WorkspaceCore {
                 applied: false,
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
+            // After set_grab, whose teardown of another drag clears this.
+            let id = crate::layout::window_state(&moved).map(|s| s.id);
+            self.tile_in_hand = id.map(|id| (id, initial_window_location));
         }
         // The user moves it now: a late commit of an earlier resize must not pull
         // it back. After set_grab, whose teardown of a live resize starts a wait.
@@ -2889,17 +2949,27 @@ impl WorkspaceCore {
             .cloned()
     }
 
+    /// Remember where `window` was before it is maximised, but only the FIRST time: a
+    /// re-request while maximised must not overwrite the original with the maximised
+    /// geometry. One that is fullscreen already goes back to where it was before that.
+    fn remember_maximize_placement(&self, window: &Window, loc: Point<i32, Logical>) {
+        if crate::layout::premaximize_geometry(window).is_some() {
+            return;
+        }
+        let rect = crate::layout::prefullscreen_geometry(window).unwrap_or_else(|| {
+            Rectangle::new(self.unscrolled(window, loc), self.size_to_come(window))
+        });
+        crate::layout::set_premaximize_geometry(window, Some(rect));
+    }
+
     /// The screen a window stashed on an inactive workspace sits on, from its saved
     /// location — by its toplevel surface. `None` when it is not stashed anywhere
     /// (or its location is on no live screen).
     fn stashed_output(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
         let (window, loc) = self.stashed_entry(surface)?;
-        // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
-        // decide ownership — a window straddling two screens must resolve to the
-        // same one everywhere.
-        let size = window.geometry().size;
-        let centre = Point::<i32, Logical>::from((loc.x + size.w / 2, loc.y + size.h / 2));
-        let name = self.output_name_at(centre.to_f64());
+        // As the stash bookkeeping decides ownership: a window straddling two screens
+        // must resolve to the same one everywhere.
+        let name = self.stash_screen(&window, loc);
         self.space.outputs().find(|o| o.name() == name).cloned()
     }
 
@@ -3660,6 +3730,24 @@ mod layer_popup_bounds_tests {
     #[test]
     fn layer_popovers_stop_short_of_screen_edges_on_all_bar_edges() {
         assert_bar_edges_keep_gap(ALL_ADJUSTMENTS, ALL_ADJUSTMENTS);
+    }
+
+    #[test]
+    fn a_popup_placed_at_the_left_edge_stays_there() {
+        let output = Rectangle::new((1920, 0).into(), (1280, 800).into());
+        let bar = Point::<i32, Logical>::from((1920, 760));
+        for (x, left) in [(0, 1920), (1, 1920 + LAYER_POPUP_EDGE_GAP)] {
+            let start = popover_positioner(
+                Rectangle::new((x, 0).into(), (100, 40).into()),
+                (420, 500),
+                Anchor::TopLeft,
+                Gravity::TopRight,
+                GTK_VERTICAL_HINTS,
+            );
+            let (placed, _) = place_popup_geometry(start, output, bar, true);
+            assert_eq!(bar.x + placed.loc.x, left);
+            assert_eq!(bar.y + placed.loc.y + placed.size.h, 760);
+        }
     }
 
     #[test]
