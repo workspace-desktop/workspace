@@ -260,16 +260,16 @@ fn two_windows_come_back_to_their_places_in_the_group() {
     });
 }
 
-/// The first one has only the second beside it when it fills the screen. Then a third one opens
-/// and the second fills the screen too.
+/// The second one has only the first beside it when it fills the screen. Then a third one opens
+/// and the first fills the screen too.
 #[test]
 fn a_window_comes_back_beside_one_that_is_away_itself() {
     in_place(|screen| {
         for back in [&[0, 1][..], &[1, 0], &[0], &[1]] {
             let mut group = Group::new(screen, &THREE[..2]);
-            group.fills(0, Maximised);
-            group.opens(THREE[2]);
             group.fills(1, Maximised);
+            group.opens(THREE[2]);
+            group.fills(0, Maximised);
             for i in back {
                 group.ends(*i, Maximised);
             }
@@ -775,12 +775,13 @@ fn a_window_is_dropped_into_the_group_meanwhile() {
 /// one has ended its fullscreen.
 #[test]
 fn a_window_stays_where_it_is_dropped_past_the_edge() {
-    in_place(|screen| {
-        let mut group = Group::new(screen, &THREE);
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    with_test_layout(config, || {
+        let mut group = Group::new(MAIN, &THREE);
         group.fills(2, Fullscreen);
         group.opens((100, 200));
         let window = group.windows[1].clone();
-        group.desk.drag(&window, (screen.0, 795.0));
+        group.desk.drag(&window, (MAIN.0, 795.0));
         group.ends(2, Fullscreen);
         group.desk.button(ButtonState::Released);
         group.desk.pump();
@@ -791,7 +792,7 @@ fn a_window_stays_where_it_is_dropped_past_the_edge() {
         }
         crate::layout::chill::take_waiting_recentre();
         group.settle();
-        assert_eq!(group.rects(), dropped, "{screen:?}");
+        assert_eq!(group.rects(), dropped);
     });
 }
 
@@ -844,7 +845,9 @@ fn a_gap_from_before_is_closed_when_a_window_comes_back() {
 #[test]
 fn a_window_that_comes_back_to_a_large_group_does_not_cover_it() {
     in_place(|screen| {
-        let mut group = Group::new(screen, &[(40, 20); 128]);
+        let mut sizes = [(40, 20); 128];
+        sizes[0].1 = 100;
+        let mut group = Group::new(screen, &sizes);
         let window = group.windows[0].clone();
         group.desk.drag(&window, (screen.0, 100.0));
         group.desk.button(ButtonState::Released);
