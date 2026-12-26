@@ -952,6 +952,40 @@ fn a_tile_maximised_before_it_took_its_size_gets_it_afterwards() {
     assert_eq!((desk.at(&w), desk.app.sizes[&slot]), tile);
 }
 
+/// A maximised window gets company, and later the user maximises it beside the other one. It
+/// is one of the tiles each time, in the scrolling layout as in a tree.
+#[test]
+fn a_maximised_window_with_company_is_a_tile() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    let in_place = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(in_place, || {
+        for mode in ["tiled", "smeary"] {
+            let mut desk = Desk::new(mode);
+            let maximised = |w: &Window| {
+                let top = w.toplevel().unwrap();
+                top.with_pending_state(|s| s.states.contains(State::Maximized))
+            };
+            let (slot, window) = desk.open();
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            assert!(maximised(&window), "{mode}");
+            let alone = desk.app.sizes[&slot];
+            desk.open();
+            for case in ["company", "maximised beside it"] {
+                desk.draw(slot);
+                desk.state().arrange_all();
+                desk.pump();
+                assert!(!maximised(&window), "{mode}, {case}");
+                assert!(desk.app.sizes[&slot].0 <= alone.0 / 2, "{mode}, {case}");
+                assert_eq!(desk.at(&window), Some((8, 8).into()), "{mode}, {case}");
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+            }
+        }
+    });
+}
+
 #[test]
 fn rio_leaves_fullscreen_alone_and_the_release_to_nobody() {
     let mut desk = Desk::new("rio");
