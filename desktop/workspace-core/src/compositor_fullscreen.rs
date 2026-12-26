@@ -286,7 +286,8 @@ impl WorkspaceCore {
         home: Option<&Output>,
         out_geo: Rectangle<i32, Logical>,
     ) {
-        self.space.map_element(window.clone(), out_geo.loc, true);
+        // The keyboard stays where it is, and with it the mark of the active window.
+        self.space.map_element(window.clone(), out_geo.loc, false);
         // The screen it goes fullscreen on owns it from now on. A float dragged
         // here from another screen can still be tracked there until the next
         // reconcile, which would hand it over inside the arrange below; doing it
@@ -375,7 +376,7 @@ impl WorkspaceCore {
                 crate::snap::set_snap_record(window, snap);
             }
             if mapped {
-                self.space.map_element(window.clone(), prev.loc, true);
+                self.space.map_element(window.clone(), prev.loc, false);
                 if restore_snap {
                     self.cancel_pending_centre(window);
                 }
@@ -393,6 +394,7 @@ impl WorkspaceCore {
             // neighbours may have changed while it covered the screen. Also without a
             // remembered geometry.
             self.arrange_all();
+            self.keep_behind_focused(window);
             // The bars come back now, not at the client's next commit (`crate::barhide`).
             crate::barhide::note_change(self);
             if let Some(output) = self.home_output_for(window) {
