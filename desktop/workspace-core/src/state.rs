@@ -470,11 +470,6 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
-    /// Hidden windows that the layout of their screen may not have when their workspace
-    /// opens, and whether each floats. Most came back to a screen that had been gone: if
-    /// their workspace was open meanwhile, the layout of the screen that stood in has them,
-    /// or none.
-    pub returned: std::collections::HashMap<crate::layout::WinId, bool>,
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
@@ -1171,7 +1166,6 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
-            returned: std::collections::HashMap::new(),
             main_screen: String::new(),
             side_kind: layout_config().new_workspaces,
             minimized: Vec::new(),
@@ -3160,7 +3154,6 @@ impl WorkspaceCore {
                 layout.forget(window);
             }
         }
-        let coming = crate::layout::held_size(&self.reconcile_exempt, window);
         let w = window.clone();
         self.with_layout_on(output_name, |layout, space, area| {
             layout.adopt(space, area, w, was_floating)
@@ -3178,9 +3171,12 @@ impl WorkspaceCore {
         // Set HERE so every hand-over + arrange_all path is covered — a tile drop, an
         // overview drop across screens — not just the one that was reported.
         let drawn = window.geometry().size;
-        // A float can keep its size, and the one it was asked for last can be an old one.
-        let sized = crate::layout::planned_size(window) != drawn
-            || coming.is_some_and(|size| crate::layout::asked_size(window) == Some(size));
+        // A tile gets its size from the layout, some only at the next arrange. A float can
+        // keep its own, and the one it was asked for last can be an old one.
+        let layout = self.workspaces[idx].layout(output_name);
+        let sized = layout.is_some_and(|l| l.tracks(id) && !l.floats(id))
+            || crate::layout::planned_size(window) != drawn
+            || self.reconcile_exempt.get(&id).is_some_and(|h| h.sized);
         let held = crate::layout::Held { drawn, sized };
         self.reconcile_exempt.insert(id, held);
         true
@@ -3244,8 +3240,8 @@ impl WorkspaceCore {
                     layout.forget(&w);
                 }
             }
+            let name = self.stash_screen(&w, loc);
             self.space.map_element(w.clone(), loc, false);
-            let name = self.output_name_for_window(&w);
             let adopted = w.clone();
             self.with_layout_on(&name, |layout, space, area| {
                 layout.adopt(space, area, adopted, was_floating)

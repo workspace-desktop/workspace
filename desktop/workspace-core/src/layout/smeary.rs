@@ -984,6 +984,10 @@ impl Layout for Smeary {
             let Some(window) = by_id.get(id) else {
                 continue;
             };
+            set_placement(
+                window,
+                Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)),
+            );
             // A lone maximised window keeps its maximise rectangle when it
             // leaves fullscreen. Forget the lane so unmaximising restores it.
             if super::is_fullscreen(window)
@@ -992,10 +996,6 @@ impl Layout for Smeary {
                 self.configured.remove(id);
                 continue;
             }
-            set_placement(
-                window,
-                Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)),
-            );
             let target = if *in_view {
                 rect.loc
             } else {

@@ -784,7 +784,6 @@ impl XdgShellHandler for WorkspaceCore {
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
             self.reconcile_exempt.remove(&st.id);
-            self.returned.remove(&st.id);
         }
         // A minimised window that closes must not stay restorable as a ghost.
         self.minimized.retain(|m| {

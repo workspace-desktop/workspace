@@ -916,6 +916,9 @@ pub struct Workspace {
     /// [`screen_kind`]). Cleared once the user gives that workspace a mode
     /// (`WorkspaceCore::set_workspace_layout_by_user`).
     pub opened_as_home: bool,
+    /// A screen's layout was made anew while the workspace was hidden
+    /// (`WorkspaceCore::file_hidden`), and has not placed its windows yet.
+    pub renewed: bool,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
     /// boxed layout.
@@ -932,6 +935,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind: LayoutKind::Floating,
         }
     }
@@ -947,6 +951,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind,
         }
     }
@@ -962,6 +967,7 @@ impl Workspace {
             stable_id: next_workspace_id(),
             fullscreen_home: false,
             opened_as_home: false,
+            renewed: false,
             kind: LayoutKind::Mixed(tiled::TilingStrategy::Bsp),
         }
     }
@@ -1594,7 +1600,7 @@ pub(crate) fn remember_prefullscreen(window: &Window, rect: Rectangle<i32, Logic
 }
 
 /// `window` was maximised, or is not any more, while it is fullscreen: it goes to `rect`
-/// when that ends. Nothing for one that is not fullscreen.
+/// when that ends. Nothing for one that did not go fullscreen.
 pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, Logical>) {
     let Some(toplevel) = window.toplevel() else {
         return;
@@ -1608,9 +1614,10 @@ pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, L
     });
 }
 
-/// Where `window` was before it went fullscreen, while it is.
+/// Where `window` was before it went fullscreen, while it is. The note itself can be older:
+/// nobody takes it from a minimised window that leaves fullscreen.
 pub(crate) fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
-    let toplevel = window.toplevel()?;
+    let toplevel = window.toplevel().filter(|_| is_fullscreen(window))?;
     with_states(toplevel.wl_surface(), |states| {
         let cell = states.data_map.get::<FullscreenCell>()?;
         cell.borrow().as_ref().map(|p| p.rect)
