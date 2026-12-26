@@ -1029,3 +1029,6 @@ mod many;
 
 #[path = "use_tests.rs"]
 mod used;
+
+#[path = "git_tests.rs"]
+mod repos;
