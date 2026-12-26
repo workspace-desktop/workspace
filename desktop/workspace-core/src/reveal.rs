@@ -429,10 +429,9 @@ impl Reveal {
 }
 
 impl WorkspaceCore {
-    fn bar_overlaps_window(&self, screen: Rect, rect: Rect) -> bool {
+    pub(crate) fn bar_overlaps_window(&self, output: &Output, screen: Rect, rect: Rect) -> bool {
         self.space.elements().any(|w| {
-            self.space
-                .element_geometry(w)
+            self.shown_rect(w, output)
                 .is_some_and(|r| overlaps(screen, rect, r))
         })
     }
@@ -464,7 +463,7 @@ impl WorkspaceCore {
                     continue;
                 };
                 rect.loc += screen.loc;
-                let should_hide = !dodge || self.bar_overlaps_window(screen, rect);
+                let should_hide = !dodge || self.bar_overlaps_window(output, screen, rect);
                 let (slide, has_popup, barrier) = old
                     .iter()
                     .position(|b| b.layer == *layer)
@@ -503,21 +502,15 @@ impl WorkspaceCore {
             return false;
         }
         let mut changed = false;
-        let space = &self.space;
-        for b in &mut self.reveal.bars {
-            if !b.dodge {
-                continue;
-            }
-            let should_hide = space.elements().any(|w| {
-                space
-                    .element_geometry(w)
-                    .is_some_and(|r| overlaps(b.screen, b.rect, r))
-            });
+        let mut bars = std::mem::take(&mut self.reveal.bars);
+        for b in bars.iter_mut().filter(|b| b.dodge) {
+            let should_hide = self.bar_overlaps_window(&b.output, b.screen, b.rect);
             if should_hide != b.should_hide {
                 b.should_hide = should_hide;
                 changed = true;
             }
         }
+        self.reveal.bars = bars;
         changed
     }
 

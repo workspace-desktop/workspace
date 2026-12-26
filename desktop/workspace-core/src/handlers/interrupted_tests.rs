@@ -5,6 +5,8 @@ use smithay::input::pointer::{ButtonEvent, GrabStartData, MotionEvent};
 use smithay::output::{Output, Scale};
 use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
 use smithay::reexports::wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
@@ -31,6 +33,8 @@ use crate::snap::SnapZone;
 use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
+mod strip;
+
 const LEFT: u32 = 0x110;
 
 #[derive(Default)]
@@ -40,6 +44,8 @@ struct App {
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
+    /// Where in its window the last menu was put.
+    menu: Option<Rectangle<i32, Logical>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -95,6 +101,28 @@ impl Dispatch<XdgToplevel, usize> for App {
     }
 }
 
+impl Dispatch<XdgPopup, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            app.menu = Some(Rectangle::new((x, y).into(), (width, height).into()));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
 wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
@@ -239,12 +267,39 @@ impl Desk {
         self.pump();
     }
 
+    /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.
+    fn menu(&mut self, slot: usize, at: Point<i32, Logical>) -> Rectangle<i32, Logical> {
+        let q = self.queue.handle();
+        let shell = self.app.shell.as_ref().unwrap();
+        let place = shell.create_positioner(&q, ());
+        place.set_size(200, 100);
+        place.set_anchor_rect(at.x, at.y, 1, 1);
+        place.set_gravity(xdg_positioner::Gravity::BottomRight);
+        use xdg_positioner::ConstraintAdjustment as Adjust;
+        place.set_constraint_adjustment(Adjust::SlideX | Adjust::SlideY);
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let xdg = shell.get_xdg_surface(&surface, &q, ());
+        xdg.get_popup(Some(&self.windows[slot].1), &place, &q, ());
+        surface.commit();
+        self.pump();
+        self.app.menu.take().unwrap()
+    }
+
     /// Asks the app for a size. It has that after the next [`Self::draw`].
     fn ask(&mut self, window: &Window, size: (i32, i32)) {
         let top = window.toplevel().unwrap();
         top.with_pending_state(|state| state.size = Some(size.into()));
         top.send_pending_configure();
         self.pump();
+    }
+
+    /// Waits until a strip has stopped.
+    fn glide(&mut self) {
+        while self.state().layout_anim_active() {
+            self.state().arrange_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.state().arrange_all();
     }
 
     fn at(&self, window: &Window) -> Option<Point<i32, Logical>> {
@@ -335,6 +390,8 @@ impl Desk {
         let was_main = name == state.main_screen;
         let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
         let left = left.unwrap();
+        let (all_ws, open) = (&mut state.workspaces, state.active_workspace);
+        crate::layout::unscroll_from(all_ws, &mut state.space, open, name, dead);
         crate::screenreturn::remember_away(
             &mut state.away,
             &state.reconcile_exempt,
@@ -621,6 +678,12 @@ fn a_prompt_puts_a_dragged_tile_back() {
     let (_, a) = desk.open();
     let (_, b) = desk.open();
     let before = (desk.at(&a), desk.at(&b));
+    // Over the other screen it keeps its place here until the drop.
+    desk.drag(&a, (1900.0, 400.0));
+    desk.state().arrange_all();
+    desk.state().cancel_pointer_grab();
+    desk.button(ButtonState::Released);
+    assert_eq!((desk.at(&a), desk.at(&b)), before);
     let over = before.1.unwrap() + Point::from((60, 60));
     desk.drag(&a, (over.x.into(), over.y.into()));
     assert_ne!(desk.at(&a), before.0);
@@ -1608,10 +1671,7 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
             windows.push(desk.open());
             desk.draw(windows[i as usize].0);
         }
-        // A strip loses a lane that glides in to the screen beside it: one is enough there.
-        if mode != "smeary" {
-            windows.push(desk.open());
-        }
+        windows.push(desk.open());
         desk.point((side.current_location().x as f64 + 100.0, 400.0));
         let own = desk.open();
         let own_id = window_state(&own.1).unwrap().id;
@@ -1649,7 +1709,7 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
         }
         // The user goes on with the first tile.
         desk.state().space.raise_element(&tile, true);
-        desk.state().arrange_all();
+        desk.glide();
         let seen = |desk: &Desk| {
             let state = &desk.data.state;
             let one = |(slot, w): &(usize, Window)| {
@@ -1703,6 +1763,7 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
             }
         }
         visit(&mut desk, 1);
+        desk.glide();
         assert_eq!(seen(&desk), before, "{case}");
         desk.state().arrange_all();
         desk.pump();
@@ -2091,9 +2152,16 @@ fn hidden_windows_of_a_screen_that_is_no_main_one_any_more_are_what_they_were() 
 
 /// Only the main screen has workspaces. A window of a hidden one leaves fullscreen in place, on
 /// the right of its screen, and its app has not drawn the old size yet. The user makes the
-/// other screen the main one: the window comes into view, in the layout of the screen it is on.
+/// other screen the main one, or fetches the window: it comes into view, in the layout of the
+/// screen it is on.
 #[test]
 fn a_hidden_window_joins_the_layout_of_its_own_screen() {
+    for fetched in [false, true] {
+        a_hidden_window_comes_into_view(fetched);
+    }
+}
+
+fn a_hidden_window_comes_into_view(fetched: bool) {
     let config = serde_json::json!({
         "workspacesOnlyOnPrimary": true,
         "fullscreenToNewWorkspace": false,
@@ -2118,15 +2186,21 @@ fn a_hidden_window_joins_the_layout_of_its_own_screen() {
         desk.pump();
         assert!(desk.at(&w).is_none());
 
-        desk.state().displays.primary = Some("DP-2".into());
-        desk.state().arrange_all();
-        assert!(desk.at(&w).is_some());
         let id = window_state(&w).unwrap().id;
+        let state = desk.state();
+        if fetched {
+            state.move_window_to_workspace(&w, 1);
+        } else {
+            state.displays.primary = Some("DP-2".into());
+        }
+        state.arrange_all();
+        assert!(desk.at(&w).is_some());
         let state = desk.state();
         let layouts = &state.workspaces[state.active_workspace].layouts;
         let held = layouts.iter().filter(|(_, l)| l.tracks(id));
         let held: Vec<_> = held.map(|(on, l)| (on.as_str(), l.floats(id))).collect();
-        assert_eq!(held, [("DP-1", true)]);
+        // The window rules place a window that is fetched, so it is a tile there.
+        assert_eq!(held, [("DP-1", !fetched)]);
     });
 }
 
