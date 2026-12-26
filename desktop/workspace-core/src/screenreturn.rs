@@ -445,9 +445,7 @@ impl WorkspaceCore {
         let Some(mut before) = self.unconfirmed.take() else {
             return;
         };
-        // One on another screen by now is back on its own, which is on again.
-        let now = self.note_places().windows;
-        before.retain(|id, away| now.get(id).is_some_and(|w| w.identity == away.identity));
+        before.retain(|_, away| away.window.alive());
         let back = due(&before, &self.screens_by_name());
         if self.put_back(back, true, |_, id| before.remove(&id)) {
             self.arrange_all();
@@ -471,7 +469,18 @@ impl WorkspaceCore {
             let Some(away) = take(self, id) else {
                 continue;
             };
-            moved |= self.return_one(&away, &name, screen, in_place);
+            if !self.return_one(&away, &name, screen, in_place) {
+                continue;
+            }
+            moved = true;
+            // Its own screen is on again before the user said yes. From now on its place
+            // there counts, not the one on the screen that had it in between.
+            if let Some(before) = self.unconfirmed.as_mut().filter(|_| !in_place) {
+                if before.get(&id).is_none_or(|had| had.identity != name) {
+                    let identity = name;
+                    before.insert(id, Away { identity, ..away });
+                }
+            }
         }
         if moved {
             // `map_element` raised each window it placed: put the stack back.

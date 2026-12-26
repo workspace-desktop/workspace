@@ -1421,10 +1421,13 @@ impl WorkspaceCore {
                                             return;
                                         }
                                     }
-                                    if hit != crate::overview::OverviewHit::Ignore
-                                        && target_out != self.output_name_for_window(&window)
-                                        && self.hand_window_to_output(&window, &target_out)
-                                    {
+                                    let moves = hit != crate::overview::OverviewHit::Ignore
+                                        && target_out != self.output_name_for_window(&window);
+                                    if moves {
+                                        // The user chose its screen, so it stays there.
+                                        self.forget_away(&window);
+                                    }
+                                    if moves && self.hand_window_to_output(&window, &target_out) {
                                         // Its miniature glides in from the ghost.
                                         self.note_overview_drop(&drag, &window);
                                         // Settle geometry BEFORE any workspace move: the

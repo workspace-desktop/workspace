@@ -23,6 +23,21 @@ fn set(state: &mut WorkspaceCore, screens: &[(&str, f64, (i32, i32))]) {
     }
 }
 
+/// A mouse button, as the input devices send it.
+fn click(state: &mut WorkspaceCore, pressed: bool) {
+    use crate::gamepad::backend::{Button, PadBackend, PadDevice, PadEvent};
+    let event = PadEvent {
+        device: PadDevice("mouse".into()),
+        usec: 0,
+        what: Button {
+            code: LEFT,
+            pressed,
+        },
+    };
+    let event = smithay::backend::input::InputEvent::PointerButton { event };
+    state.process_input_event::<PadBackend>(event);
+}
+
 impl Desk {
     /// As after a change in Settings.
     fn change(&mut self, screens: &[(&str, f64, (i32, i32))]) {
@@ -31,15 +46,16 @@ impl Desk {
         self.pump();
     }
 
-    /// One change that turns the first screen on or off, too.
-    fn apply(&mut self, first: &Output, on: bool, second: (f64, (i32, i32))) {
+    /// One change that turns the first screen on at this scale or off, too.
+    fn apply(&mut self, first: &Output, on: Option<f64>, second: (f64, (i32, i32))) {
         crate::udev::with_windows(self.state(), |state| {
             let was_on = state.space.outputs().any(|o| o == first);
             set(state, &[("DP-2", second.0, second.1)]);
-            if on && !was_on {
+            if let Some(scale) = on {
                 state.displays.primary = Some("DP-1".into());
                 state.space.map_output(first, (0, 0));
-            } else if was_on && !on {
+                set(state, &[("DP-1", scale, (0, 0))]);
+            } else if was_on {
                 unplug(state, "DP-1", Some("DP-2"));
             }
         });
@@ -434,20 +450,29 @@ fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
     const FULL: (f64, (i32, i32)) = (1.0, (1280, 0));
     const LARGE: (f64, (i32, i32)) = (1.5, (0, 0));
     type Story = fn(&mut Desk, &Output);
-    let stories: [(&str, bool, Story); 4] = [
-        ("off", true, |desk, first| desk.apply(first, false, LARGE)),
+    let stories: [(&str, bool, Story); 6] = [
+        ("off", true, |desk, first| desk.apply(first, None, LARGE)),
         ("off, then on", true, |desk, first| {
-            desk.apply(first, false, LARGE);
-            desk.apply(first, true, (1.5, (1280, 0)));
+            desk.apply(first, None, LARGE);
+            desk.apply(first, Some(1.0), (1.5, (1280, 0)));
+        }),
+        ("off, then on at another scale", true, |desk, first| {
+            desk.apply(first, None, LARGE);
+            desk.apply(first, Some(3.0), (1.5, (427, 0)));
+        }),
+        ("smaller, off, then on", true, |desk, first| {
+            desk.apply(first, Some(3.0), (1.0, (427, 0)));
+            desk.apply(first, None, LARGE);
+            desk.apply(first, Some(1.0), (1.5, (1280, 0)));
         }),
         ("on", false, |desk, first| {
-            desk.apply(first, true, (1.5, (1280, 0)))
+            desk.apply(first, Some(1.0), (1.5, (1280, 0)))
         }),
         ("asleep, then awake", true, |desk, first| {
             desk.state().unconfirmed = None;
             desk.screen_goes("DP-1", Some("DP-2"));
             desk.state().unconfirmed = Some(Default::default());
-            desk.apply(first, false, LARGE);
+            desk.apply(first, None, LARGE);
         }),
     ];
     main_screen_only(|| {
@@ -466,14 +491,14 @@ fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
                 let mut place = desk.at(&hidden.1).unwrap();
                 desk.state().activate_workspace(0);
                 if !on {
-                    desk.apply(&first, false, FULL);
+                    desk.apply(&first, None, FULL);
                     place.x += 1280;
                 }
                 let before = desk.rect(&shown);
                 desk.state().unconfirmed = Some(Default::default());
                 trial(&mut desk, &first);
 
-                desk.apply(&first, on, FULL);
+                desk.apply(&first, on.then_some(1.0), FULL);
                 desk.state().undo_unconfirmed();
                 desk.pump();
                 let what = format!("{story} {mode}");
@@ -485,6 +510,70 @@ fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
             }
         }
     });
+}
+
+/// An app that cannot get as narrow as its tile lies half on the next screen, and that
+/// one takes its window. Nobody says yes, so it comes back.
+#[test]
+fn a_wide_window_comes_back_from_the_next_screen() {
+    for mode in ["tiled", "mixed", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let tiles = [desk.tile(), desk.tile()];
+        let before = tiles.each_ref().map(|w| desk.rect(w));
+        desk.state().unconfirmed = Some(Default::default());
+        desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+        desk.draw_as(tiles[1].0, (700, 384));
+        desk.state().arrange_all();
+        desk.pump();
+        let id = desk.id(&tiles[1]);
+        let holds = |desk: &Desk, name: &str| {
+            let layout = desk.data.state.workspaces[0].layout(name);
+            layout.is_some_and(|l| l.tracks(id))
+        };
+        assert!(holds(&desk, "DP-2"), "{mode}");
+        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        assert!(holds(&desk, "DP-1") && !holds(&desk, "DP-2"), "{mode}");
+        assert_eq!(tiles.each_ref().map(|w| desk.rect(w)), before, "{mode}");
+    }
+}
+
+/// Nobody says yes, but the user put this window on the other screen meanwhile.
+#[test]
+fn a_window_the_user_sent_to_another_screen_stays_there() {
+    let in_overview = |desk: &mut Desk| {
+        desk.state().set_overview(true, false);
+        desk.point((512.0, 340.0));
+        click(desk.state(), true);
+        for to in [(600.0, 400.0), (1664.0, 400.0)] {
+            desk.state().update_overview_drag(to.into());
+            desk.point(to);
+        }
+        click(desk.state(), false);
+        desk.state().set_overview(false, false);
+    };
+    let with_voice = |desk: &mut Desk| {
+        use crate::voice::tools::{dispatch_snapshot, Snapshot};
+        let target = voice_protocol::Screen::Right;
+        let tool = voice_protocol::Tool::MoveToScreen { target };
+        let now = Snapshot::capture(desk.state());
+        dispatch_snapshot(desk.state(), &now, tool).unwrap();
+    };
+    for send in [in_overview as fn(&mut Desk), with_voice] {
+        let mut desk = Desk::new("floating");
+        let it = desk.float((900, 600), (190, 100));
+        desk.state().unconfirmed = Some(Default::default());
+        desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
+        let id = desk.id(&it);
+        let noted = |desk: &mut Desk| desk.state().unconfirmed.as_ref().unwrap().contains_key(&id);
+        assert!(noted(&mut desk));
+        send(&mut desk);
+        assert!(!noted(&mut desk));
+        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+        desk.state().undo_unconfirmed();
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+    }
 }
 
 /// The tile beside it closed during the countdown, so it has more room when it goes back.

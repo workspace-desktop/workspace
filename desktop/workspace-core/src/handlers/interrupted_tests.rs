@@ -219,7 +219,12 @@ impl Desk {
     /// The app draws `slot` at the size it was last asked for.
     fn draw(&mut self, slot: usize) {
         let size = self.app.sizes.get(&slot).copied();
-        let (w, h) = size.filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((300, 200));
+        let size = size.filter(|s| s.0 > 0 && s.1 > 0);
+        self.draw_as(slot, size.unwrap_or((300, 200)));
+    }
+
+    /// The app draws `slot` at a size of its own.
+    fn draw_as(&mut self, slot: usize, (w, h): (i32, i32)) {
         let q = self.queue.handle();
         let format = wl_shm::Format::Xrgb8888;
         let buffer = self.pool.create_buffer(0, w, h, 4 * w, format, &q, ());
