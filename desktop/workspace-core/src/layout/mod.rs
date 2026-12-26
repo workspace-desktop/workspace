@@ -1574,7 +1574,7 @@ pub(crate) fn remember_prefullscreen(window: &Window, loc: Point<i32, Logical>) 
         return;
     };
     let snap = crate::snap::record(window).filter(|r| r.placed.loc == loc);
-    let rect = Rectangle::new(loc, window.geometry().size);
+    let rect = Rectangle::new(loc, planned_size(window));
     with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
@@ -1733,15 +1733,18 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
     })
 }
 
+/// The size `window` was asked for last, whatever its app has made of it.
+pub fn asked_size(window: &Window) -> Option<Size<i32, Logical>> {
+    let size = window.toplevel()?.with_pending_state(|state| state.size)?;
+    (size.w > 0 && size.h > 0).then_some(size)
+}
+
 /// The size `window` is about to have: the last one it was asked for, until its app has
 /// drawn with it.
 pub fn planned_size(window: &Window) -> Size<i32, Logical> {
-    let asked = window.toplevel().and_then(|t| {
-        let asked = t.with_pending_state(|state| state.size);
-        asked.filter(|_| t.current_state().size != asked)
-    });
-    asked
-        .filter(|size| size.w > 0 && size.h > 0)
+    let drawn_with = window.toplevel().and_then(|t| t.current_state().size);
+    asked_size(window)
+        .filter(|size| drawn_with != Some(*size))
         .unwrap_or_else(|| window.geometry().size)
 }
 

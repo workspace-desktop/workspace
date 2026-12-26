@@ -2704,6 +2704,14 @@ impl WorkspaceCore {
         })
     }
 
+    /// Move `window`, which is hidden, to `loc`: it is there once its workspace is shown.
+    pub(crate) fn move_stashed(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        let mut stashed = self.workspaces.iter_mut().flat_map(|ws| &mut ws.stashed);
+        if let Some(entry) = stashed.find(|(w, _)| w == window) {
+            entry.1 = loc;
+        }
+    }
+
     /// The output under `pos` (global logical), else the layout output.
     /// The rotation the user sees on `output` — its transform, except under the
     /// nested backend, whose `Flipped180` is a scanout arrangement, not a rotation
@@ -2993,10 +3001,9 @@ impl WorkspaceCore {
 
     /// The screen a STASHED window is on. A stash entry carries a global location and no
     /// output of its own, so ownership is decided the same way as for live windows: the
-    /// screen its centre lands on. That goes by the size it is about to have. A hidden app
-    /// does not draw, and can still have the size of a screen that stood in for this one.
-    /// One that fills its screen goes by its corner, as in `crate::screenfit`. It can have
-    /// been asked to while it was hidden, and lies at its old place until it is shown.
+    /// screen its centre lands on. One in `reconcile_exempt` was put there for a size it
+    /// has not drawn yet, and goes by that. One that fills its screen goes by its corner,
+    /// as in `crate::screenfit`.
     pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
         let on = |at: Point<i32, Logical>| {
             let mut outputs = self.space.outputs();
@@ -3009,7 +3016,13 @@ impl WorkspaceCore {
             });
             output.map(|o| o.name())
         };
-        let size = crate::layout::planned_size(window);
+        let exempt = crate::layout::window_state(window)
+            .is_some_and(|s| self.reconcile_exempt.contains_key(&s.id));
+        let size = if exempt {
+            crate::layout::planned_size(window)
+        } else {
+            window.geometry().size
+        };
         let fills = crate::screenfit::fill_of(window).is_some();
         fills
             .then(|| on(loc))

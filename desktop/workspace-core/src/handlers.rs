@@ -285,6 +285,15 @@ impl CompositorHandler for WorkspaceCore {
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }
+                // It was given a size with its place: its exemption ends as above.
+                if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
+                    if let Some(size) = self.reconcile_exempt.get(&id).copied() {
+                        stashed.on_commit();
+                        if stashed.geometry().size != size {
+                            self.reconcile_exempt.remove(&id);
+                        }
+                    }
+                }
             } else if self
                 .minimized
                 .iter()
@@ -803,22 +812,25 @@ impl XdgShellHandler for WorkspaceCore {
             // the first output's: a window parked on a portrait side screen was
             // configured to the primary's size) — without yanking the user
             // there. It shows fullscreen when its workspace is next activated.
-            let size = self
+            let screen = self
                 .stashed_output(surface.wl_surface())
                 .or_else(|| self.space.outputs().next().cloned())
-                .and_then(|o| self.space.output_geometry(&o))
-                .map(|g| g.size);
+                .and_then(|o| self.space.output_geometry(&o));
             // As for maximise: remember the parked geometry for the return leg.
             if let Some((w, loc)) = self.stashed_entry(surface.wl_surface()) {
                 // Full screen in the compositor's own mode already: the app takes
                 // over with real fullscreen, in the home it has.
                 crate::compositor_fullscreen::hand_over_to_real_fullscreen(&w);
                 self.remember_fullscreen_placement(&w, loc);
+                // In the corner of that screen, as an open one, which says whose it is.
+                if let Some(screen) = screen {
+                    self.move_stashed(&w, screen.loc);
+                }
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Fullscreen);
-                if let Some(size) = size {
-                    st.size = Some(size);
+                if let Some(screen) = screen {
+                    st.size = Some(screen.size);
                 }
             });
             surface.send_configure();
@@ -927,9 +939,9 @@ impl XdgShellHandler for WorkspaceCore {
             // take effect when that workspace is next activated, rather than yanking
             // the user across (mirrors fullscreen_request). Sized for the work area
             // of the screen it is stashed on, not the primary's.
-            let size = match self.stashed_output(surface.wl_surface()) {
-                Some(out) => self.maximize_area_for(&out.name()).size,
-                None => crate::state::maximize_area(self.non_exclusive_geometry()).size,
+            let area = match self.stashed_output(surface.wl_surface()) {
+                Some(out) => self.maximize_area_for(&out.name()),
+                None => crate::state::maximize_area(self.non_exclusive_geometry()),
             };
             // Remember where it was parked, as the mapped branch does below: a genuine
             // unmaximise later needs a size to give back.
@@ -938,13 +950,14 @@ impl XdgShellHandler for WorkspaceCore {
                 // snap's tiled states.
                 self.snap_forget(&w);
                 if crate::layout::premaximize_geometry(&w).is_none() {
-                    let rect = Rectangle::new(loc, w.geometry().size);
+                    let rect = Rectangle::new(loc, crate::layout::planned_size(&w));
                     crate::layout::set_premaximize_geometry(&w, Some(rect));
                 }
+                self.move_stashed(&w, area.loc);
             }
             surface.with_pending_state(|st| {
                 st.states.set(XdgState::Maximized);
-                st.size = Some(size);
+                st.size = Some(area.size);
             });
             surface.send_configure();
             return;
@@ -1083,6 +1096,11 @@ impl XdgShellHandler for WorkspaceCore {
             if let Some(prev) = prev {
                 if self.space.elements().any(|w| w == &window) {
                     self.space.map_element(window.clone(), prev.loc, true);
+                } else if !still_fullscreen {
+                    self.move_stashed(&window, prev.loc);
+                }
+                if !still_fullscreen {
+                    self.hold_on_screen(&window, prev.size);
                 }
             }
             self.arrange_all();

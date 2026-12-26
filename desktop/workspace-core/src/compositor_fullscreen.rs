@@ -378,12 +378,14 @@ impl WorkspaceCore {
                 if restore_snap {
                     self.cancel_pending_centre(window);
                 }
-                // Until the client commits its old size, the fullscreen buffer sits
-                // at the old corner, and its centre can be on the next screen.
-                // Reconcile waits for that commit, or the arrange below would hand
-                // the window to that screen instead of its tile.
-                self.hold_on_screen(window, prev.size);
+            } else {
+                self.move_stashed(window, prev.loc);
             }
+            // Until the client commits its old size, the fullscreen buffer sits
+            // at the old corner, and its centre can be on the next screen.
+            // Reconcile waits for that commit, or the arrange below would hand
+            // the window to that screen instead of its tile.
+            self.hold_on_screen(window, prev.size);
         }
         if mapped {
             // A window that was fullscreen in place gets its tile back now: its

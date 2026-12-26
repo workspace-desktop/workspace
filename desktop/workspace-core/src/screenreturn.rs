@@ -186,19 +186,23 @@ pub fn remember_away(
             .map(|(f, _)| (Some(f), crate::compositor_fullscreen::is_on(window)))
             .unwrap_or((None, false));
         let snap = crate::snap::record(window);
+        let layouts = workspace.layouts.values().map(|l| l.as_ref());
+        let floats = crate::layout::tracked_floats(layouts, id);
+        // A tile gets back the size its layout asked for, also when its app has not drawn
+        // it yet or drew another one: the layout does not ask twice.
+        let tile = crate::layout::asked_size(window).filter(|_| floats == Some(false));
         let mut away = entry(
             window.clone(),
             identity,
             workspace.stable_id,
             dead,
             loc,
-            window.geometry().size,
+            tile.unwrap_or_else(|| crate::layout::planned_size(window)),
             fill,
             compositor,
             snap.as_ref(),
         );
-        away.floats =
-            crate::layout::tracked_floats(workspace.layouts.values().map(|l| l.as_ref()), id);
+        away.floats = floats;
         note(book, id, away);
     };
     let Some(shown) = workspaces.get(active) else {
@@ -350,18 +354,19 @@ impl WorkspaceCore {
         if mapped {
             self.space.map_element(window.clone(), target.loc, false);
         } else {
-            for ws in &mut self.workspaces {
-                if let Some(entry) = ws.stashed.iter_mut().find(|(w, _)| w == window) {
-                    entry.1 = target.loc;
-                }
-            }
+            self.move_stashed(window, target.loc);
         }
         if let Some(id) = id {
             // Placed, not glided: a screen that flaps would otherwise send every
             // window on a trip across the desk and back.
             self.polish.forget(id);
-            // It sits on its screen now; reconcile files it there on the arrange.
-            self.reconcile_exempt.remove(&id);
+            // It sits on its screen now; reconcile files it there on the arrange. A hidden
+            // one may not draw the size it got before it is shown.
+            if mapped {
+                self.reconcile_exempt.remove(&id);
+            } else {
+                self.hold_on_screen(window, target.size);
+            }
             // Reconcile goes by the centre. A window that is still as large as the
             // other screen can have it there, and would be taken back.
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);

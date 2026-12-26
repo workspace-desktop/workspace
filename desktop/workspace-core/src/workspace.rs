@@ -403,8 +403,17 @@ impl WorkspaceCore {
         // Let the target workspace's layout reflow on entry. Floating places the
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
-        for (window, floats) in unheld {
-            self.hand_back(&window, Some(floats));
+        if !unheld.is_empty() {
+            let stack: Vec<Window> = self.space.elements().cloned().collect();
+            // A layout puts each new tile after the last one.
+            unheld.sort_by_key(|(w, _)| self.space.element_location(w).map(|at| (at.x, at.y)));
+            for (window, floats) in unheld {
+                self.hand_back(&window, Some(floats));
+            }
+            // A layout raises the tiles it takes in: put the stack back.
+            for window in &stack {
+                self.space.raise_element(window, false);
+            }
         }
         self.arrange_all();
 
@@ -516,11 +525,7 @@ impl WorkspaceCore {
             return;
         };
         let loc = self.space.element_location(window).unwrap_or_default();
-        // By the size it is about to have. One that just left fullscreen is still as
-        // large as the screen.
-        let size = layout::planned_size(window);
-        let centre = loc + Point::from((size.w / 2, size.h / 2));
-        let on = self.output_name_at(centre.to_f64());
+        let on = self.stash_screen(window, loc);
         let kind = self.screen_kind(&on);
         let floats = kind.floats_everything()
             || floats.unwrap_or_else(|| layout::window_rule_floats(window));
@@ -530,9 +535,7 @@ impl WorkspaceCore {
             self.with_layout_on(&on, |layout, space, area| {
                 layout.map_new(space, area, window)
             });
-        } else if floats && self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
-            self.hold_on_screen(window, size);
-        } else {
+        } else if !floats || !self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
             self.hand_window_to_output_as(window, &on, Some(false));
         }
     }
