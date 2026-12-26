@@ -568,8 +568,10 @@ impl WorkspaceCore {
         }
     }
 
-    /// The app of `window` has changed it, which brought it to the front. When the user works
-    /// in another window that one stays in front, unless it is a tile and `window` floats.
+    /// The app of `window` has changed it, which brought it to the front. If it covers the
+    /// window the user works in now, it goes behind that one, and its dialogs with it. It
+    /// stays in front while it is fullscreen, when it floats over a tile, and when it is a
+    /// dialog of that one.
     pub(crate) fn keep_behind_focused(&mut self, window: &Window) {
         let Some(focused) = self.focused_window() else {
             return;
@@ -584,10 +586,26 @@ impl WorkspaceCore {
             layout::window_state(w)
                 .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
         };
-        if changed > front && (tile(window) || !tile(&focused)) {
-            stack[front..=changed].rotate_right(1);
-            layout::restore_stacking(&mut self.space, &stack, |_| false);
+        let rect = |w: &Window| {
+            let loc = self.space.element_location(w).unwrap_or_default();
+            Rectangle::new(loc, layout::planned_size(w))
+        };
+        let is_dialog_of = |w: &Window, of: &Window| {
+            let parent = w.toplevel().and_then(|t| t.parent());
+            parent.is_some() && parent.as_ref() == of.toplevel().map(|t| t.wl_surface())
+        };
+        if changed <= front
+            || layout::is_fullscreen(window)
+            || (tile(&focused) && !tile(window))
+            || is_dialog_of(window, &focused)
+            || !rect(window).overlaps(rect(&focused))
+        {
+            return;
         }
+        stack[front..=changed].sort_by_key(|w| (w != window, !is_dialog_of(w, window)));
+        layout::restore_stacking(&mut self.space, &stack, |_| false);
+        // The next click goes to the one in front, also when the pointer has not moved.
+        self.refresh_pointer_focus();
     }
 
     /// `window` is back in the stash of the hidden workspace `idx`, at `loc`. Its layout
