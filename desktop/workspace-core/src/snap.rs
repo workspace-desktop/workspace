@@ -1749,6 +1749,11 @@ impl WorkspaceCore {
             // screen and not snapped, so the snap below is all it needs. Adopting
             // would place the window in the group first and move everyone twice.
             let kind = self.screen_kind(&target.output);
+            // The snap below gives it its size.
+            let held = crate::layout::Held {
+                drawn: window.geometry().size,
+                sized: false,
+            };
             if matches!(kind, LayoutKind::Floating | LayoutKind::Chill) {
                 let held_elsewhere = self.workspaces[idx].layouts.values().any(|l| l.tracks(id));
                 if held_elsewhere && kind == LayoutKind::Chill {
@@ -1756,7 +1761,7 @@ impl WorkspaceCore {
                     // has to leave the layout that holds it, and the reconcile
                     // must not file it back by its old centre.
                     self.forget_window_everywhere(window);
-                    self.reconcile_exempt.insert(id, window.geometry().size);
+                    self.reconcile_exempt.insert(id, held);
                 } else if held_elsewhere {
                     self.hand_window_to_output(window, &target.output);
                 }
@@ -1766,7 +1771,7 @@ impl WorkspaceCore {
                 self.with_layout_on(&target.output, |layout, space, area| {
                     layout.adopt(space, area, w, true)
                 });
-                self.reconcile_exempt.insert(id, window.geometry().size);
+                self.reconcile_exempt.insert(id, held);
             }
         }
         // A Chill group on another screen that held the window closes the gap
@@ -1830,10 +1835,13 @@ impl WorkspaceCore {
     /// Until the client commits `size` its old one may put its centre on
     /// another screen; the snap decided where it lives.
     pub(crate) fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
-        let before = window.geometry().size;
+        // A hidden one can have drawn without its box being updated.
+        window.on_commit();
+        let drawn = window.geometry().size;
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
-            if before != size {
-                self.reconcile_exempt.insert(id, before);
+            if drawn != size {
+                let held = crate::layout::Held { drawn, sized: true };
+                self.reconcile_exempt.insert(id, held);
             } else {
                 // No commit will change the size, so an older entry would never end.
                 self.reconcile_exempt.remove(&id);

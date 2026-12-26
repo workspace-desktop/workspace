@@ -4338,12 +4338,14 @@ pub(crate) fn goes_with(
     dead.contains(centre) || (dead.overlaps(window) && !screens.iter().any(|s| s.contains(centre)))
 }
 
-/// The box that says which screen `window` is on when it is at `loc`.
+/// The box that says which screen `window` is on when it is at `loc`. `held` is
+/// [`WorkspaceCore::reconcile_exempt`].
 pub(crate) fn box_at(
+    held: &HashMap<crate::layout::WinId, crate::layout::Held>,
     window: &smithay::desktop::Window,
     loc: smithay::utils::Point<i32, smithay::utils::Logical>,
 ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
-    smithay::utils::Rectangle::new(loc, crate::layout::planned_size(window))
+    smithay::utils::Rectangle::new(loc, crate::layout::size_to_come(held, window))
 }
 
 /// Move every window that goes with `dead_geo` ([`goes_with`]) to the same relative
@@ -4351,6 +4353,7 @@ pub(crate) fn box_at(
 /// would otherwise sit outside every remaining output, inaccessible.
 pub(crate) fn rehome_stranded(
     space: &mut smithay::desktop::Space<smithay::desktop::Window>,
+    held: &HashMap<crate::layout::WinId, crate::layout::Held>,
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 ) -> Vec<crate::layout::WinId> {
@@ -4360,7 +4363,7 @@ pub(crate) fn rehome_stranded(
         .filter(|w| {
             space
                 .element_location(w)
-                .is_some_and(|loc| goes_with(dead_geo, box_at(w, loc), &screens))
+                .is_some_and(|loc| goes_with(dead_geo, box_at(held, w, loc), &screens))
         })
         .cloned()
         .collect();
@@ -4440,6 +4443,7 @@ pub(crate) fn rehome_target(
 /// nothing is displayed.
 pub(crate) fn rehome_stashed(
     workspaces: &mut [crate::layout::Workspace],
+    held: &HashMap<crate::layout::WinId, crate::layout::Held>,
     screens: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
     dead_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     target_geo: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
@@ -4447,7 +4451,7 @@ pub(crate) fn rehome_stashed(
     for ws in workspaces {
         for (window, loc) in &mut ws.stashed {
             // Same rule as the mapped windows.
-            if goes_with(dead_geo, box_at(window, *loc), screens) {
+            if goes_with(dead_geo, box_at(held, window, *loc), screens) {
                 *loc = shifted_into(*loc, window.bbox().size, dead_geo, target_geo);
             }
         }
@@ -5051,6 +5055,7 @@ fn reconcile_connectors_inner(
                     let name = surface.output.name();
                     crate::screenreturn::remember_away(
                         &mut state.away,
+                        &state.reconcile_exempt,
                         &state.space,
                         &state.workspaces,
                         state.active_workspace,
@@ -5059,11 +5064,22 @@ fn reconcile_connectors_inner(
                     );
                     // Placed, not glided: a screen that flaps would send them across
                     // the desk and back (`crate::screenreturn`).
-                    for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                    for id in rehome_stranded(
+                        &mut state.space,
+                        &state.reconcile_exempt,
+                        dead_geo,
+                        target_geo,
+                    ) {
                         state.polish.forget(id);
                     }
                     let screens = screens(&state.space);
-                    rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
+                    rehome_stashed(
+                        &mut state.workspaces,
+                        &state.reconcile_exempt,
+                        &screens,
+                        dead_geo,
+                        target_geo,
+                    );
                 }
             }
             state.space.unmap_output(&surface.output);
@@ -5159,11 +5175,22 @@ fn reconcile_connectors_inner(
                     ?dead_geo,
                     "udev: mode rebuild failed; rehoming stranded windows"
                 );
-                for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                for id in rehome_stranded(
+                    &mut state.space,
+                    &state.reconcile_exempt,
+                    dead_geo,
+                    target_geo,
+                ) {
                     state.polish.forget(id);
                 }
                 let screens = screens(&state.space);
-                rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
+                rehome_stashed(
+                    &mut state.workspaces,
+                    &state.reconcile_exempt,
+                    &screens,
+                    dead_geo,
+                    target_geo,
+                );
             }
         }
     }
@@ -5257,17 +5284,29 @@ fn device_removed(state: &mut WorkspaceCore, device_id: u64) {
             if let (Some(dead_geo), Some(target_geo), false) = (dead_geo, target_geo, is_mirror) {
                 crate::screenreturn::remember_away(
                     &mut state.away,
+                    &state.reconcile_exempt,
                     &state.space,
                     &state.workspaces,
                     state.active_workspace,
                     &crate::screenreturn::output_identity(&surface.output, &state.displays),
                     &surface.output,
                 );
-                for id in rehome_stranded(&mut state.space, dead_geo, target_geo) {
+                for id in rehome_stranded(
+                    &mut state.space,
+                    &state.reconcile_exempt,
+                    dead_geo,
+                    target_geo,
+                ) {
                     state.polish.forget(id);
                 }
                 let screens = screens(&state.space);
-                rehome_stashed(&mut state.workspaces, &screens, dead_geo, target_geo);
+                rehome_stashed(
+                    &mut state.workspaces,
+                    &state.reconcile_exempt,
+                    &screens,
+                    dead_geo,
+                    target_geo,
+                );
             }
             state_unmap(&mut state.space, &surface.output);
             state.reveal.layers_changed = true;

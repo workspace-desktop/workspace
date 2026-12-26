@@ -519,6 +519,7 @@ fn round_trip(mode: &str, start: &str, policy: WorkspacePolicy, pixels: &std::fs
         let snap = crate::snap::record(&window);
         crate::screenreturn::remember_away(
             &mut state.away,
+            &state.reconcile_exempt,
             &state.space,
             &state.workspaces,
             0,

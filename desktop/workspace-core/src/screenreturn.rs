@@ -33,7 +33,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
 use crate::displays::DisplayState;
-use crate::layout::{WinId, Workspace};
+use crate::layout::{Held, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -245,6 +245,7 @@ fn as_noted(away: &Away) -> bool {
 /// `window` at `loc` on `output`, as it is now.
 fn noted(
     window: &Window,
+    held: &HashMap<WinId, Held>,
     identity: &str,
     workspace: u64,
     space: &Space<Window>,
@@ -262,7 +263,7 @@ fn noted(
         workspace,
         screen,
         loc,
-        crate::layout::planned_size(window),
+        crate::layout::size_to_come(held, window),
         fill,
         compositor,
         crate::snap::record(window).as_ref(),
@@ -275,9 +276,11 @@ fn noted(
 
 /// Note every window on `output` (identity `identity`) before the rehome moves it:
 /// the mapped ones of the active workspace and the stashed ones of every other. Picks
-/// the same windows `udev::rehome_stranded` and `udev::rehome_stashed` move.
+/// the same windows `udev::rehome_stranded` and `udev::rehome_stashed` move. `held` is
+/// [`WorkspaceCore::reconcile_exempt`].
 pub fn remember_away(
     book: &mut HashMap<WinId, Away>,
+    held: &HashMap<WinId, Held>,
     space: &Space<Window>,
     workspaces: &[Workspace],
     active: usize,
@@ -290,10 +293,11 @@ pub fn remember_away(
     };
     let screens = crate::udev::screens(space);
     let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
-        if !crate::udev::goes_with(dead, crate::udev::box_at(window, loc), &screens) {
+        if !crate::udev::goes_with(dead, crate::udev::box_at(held, window, loc), &screens) {
             return;
         }
-        let there = noted(window, identity, workspace.stable_id, space, output, loc);
+        let id = workspace.stable_id;
+        let there = noted(window, held, identity, id, space, output, loc);
         if let Some((id, mut away)) = there {
             let layouts = workspace.layouts.values().map(|l| l.as_ref());
             away.floats = crate::layout::tracked_floats(layouts, id);
@@ -389,10 +393,11 @@ impl WorkspaceCore {
                 }
             }
             let (space, workspaces) = (&self.space, &self.workspaces);
-            let active = self.active_workspace;
-            remember_away(&mut places, space, workspaces, active, &name, output);
+            let (active, held) = (self.active_workspace, &self.reconcile_exempt);
+            remember_away(&mut places, held, space, workspaces, active, &name, output);
             for m in self.minimized.iter().filter(|m| m.output == name) {
-                let there = noted(&m.window, &name, m.workspace_id, space, output, m.loc);
+                let id = m.workspace_id;
+                let there = noted(&m.window, held, &name, id, space, output, m.loc);
                 if let Some((id, mut away)) = there {
                     away.floats = Some(m.floating);
                     note(&mut places, id, away);
@@ -707,10 +712,12 @@ impl WorkspaceCore {
                 target.size != size
             };
             if !mapped {
-                // It may not draw the size it got before it is shown.
+                // It may not draw the size it got before it is shown, and gets its layout then.
                 self.hold_on_screen(window, target.size);
+                self.returned.insert(id, floats);
             } else if resized && !held {
-                self.reconcile_exempt.insert(id, size);
+                let (drawn, sized) = (size, true);
+                self.reconcile_exempt.insert(id, Held { drawn, sized });
             } else {
                 self.reconcile_exempt.remove(&id);
             }
