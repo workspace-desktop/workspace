@@ -217,6 +217,8 @@ impl CompositorHandler for WorkspaceCore {
         // previously touched.
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
+        let mut opened_hidden = None;
+
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
             let mut root = surface.clone();
@@ -269,8 +271,8 @@ impl CompositorHandler for WorkspaceCore {
                 // Its FIRST BUFFER may arrive here too — the user switched away between
                 // new_toplevel and the client's first frame. The startup marker is
                 // consumed all the same, so a later maximise there is the user's, not
-                // the app restoring its state. Focus is not touched: the
-                // window is off-screen.
+                // the app restoring its state. The window is off-screen, so it gets the
+                // keyboard when its workspace opens.
                 if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
                     if f.0.get()
                         && smithay::backend::renderer::utils::with_renderer_surface_state(
@@ -283,6 +285,7 @@ impl CompositorHandler for WorkspaceCore {
                         // It now has a size, which its layout needs to place it.
                         stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
+                        opened_hidden = Some(stashed.clone());
                     }
                 }
                 // It was given a size with its place: its exemption ends as above.
@@ -304,6 +307,10 @@ impl CompositorHandler for WorkspaceCore {
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
             }
+        }
+
+        if let Some(window) = opened_hidden {
+            self.comes_first(&window);
         }
 
         handle_commit(&mut self.popups, &self.space, surface);

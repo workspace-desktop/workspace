@@ -388,16 +388,17 @@ impl WorkspaceCore {
             self.space.unmap_elem(w);
         }
         // The window with the keyboard gets it back when this workspace opens again. While
-        // the overview or the launcher is open, that has it instead.
+        // the app grid or the launcher is open, that has it instead: then it is the window
+        // that has opened behind it, or the one that had the keyboard before.
+        let opened = self.pending_map_focus.as_ref().and_then(|w| w.toplevel());
+        let opened = opened.map(|t| t.wl_surface().clone());
         let keyboard = self.seat.get_keyboard().and_then(|k| k.current_focus());
-        let front = [keyboard.as_ref(), self.focus_before_layer.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|surface| {
-                let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
-                let (window, _) = current.iter().find(|(w, _)| is(w))?;
-                Some(layout::window_state(window)?.id)
-            });
+        let used = [opened, keyboard, self.focus_before_layer.clone()];
+        let front = used.iter().flatten().find_map(|surface| {
+            let is = |w: &Window| w.toplevel().is_some_and(|t| t.wl_surface() == surface);
+            let (window, _) = current.iter().find(|(w, _)| is(w))?;
+            Some(layout::window_state(window)?.id)
+        });
         let left = &mut self.workspaces[self.active_workspace];
         left.front = front;
         left.stashed = current;
@@ -405,11 +406,25 @@ impl WorkspaceCore {
         // Restore the target workspace's windows at their previous locations,
         // skipping any that died while stashed (belt-and-suspenders alongside
         // toplevel_destroyed reaping).
-        let restore = std::mem::take(&mut self.workspaces[target].stashed);
+        let mut restore = std::mem::take(&mut self.workspaces[target].stashed);
+        restore.retain(|(w, _)| w.alive());
+        let front = self.workspaces[target].front.take();
+        let first = front.and_then(|id| {
+            let is = |(w, _): &(Window, _)| layout::window_state(w).is_some_and(|s| s.id == id);
+            let at = restore.iter().position(is)?;
+            let rect = |(w, loc): &(Window, Point<i32, Logical>)| {
+                Rectangle::new(*loc, layout::planned_size(w))
+            };
+            // One in front of it that is fullscreen hides it and stays there.
+            let hides = |other: &&(Window, Point<i32, Logical>)| {
+                layout::is_fullscreen(&other.0) && rect(other).overlaps(rect(&restore[at]))
+            };
+            let hiding = restore[at..].iter().rev().find(hides);
+            Some(hiding.unwrap_or(&restore[at]).0.clone())
+        });
+        let came: Vec<Window> = restore.iter().map(|(w, _)| w.clone()).collect();
         for (w, loc) in restore {
-            if w.alive() {
-                self.space.map_element(w, loc, false);
-            }
+            self.space.map_element(w, loc, false);
         }
 
         // Let the target workspace's layout reflow on entry. Floating places the
@@ -436,14 +451,16 @@ impl WorkspaceCore {
         // focus is set to None — preserving the old clear-on-empty behaviour.
         // Clone `top` + the focus surface up front so the &mut self in
         // keyboard.set_focus does not conflict with borrowing self.space.
-        let first = self.workspaces[target].front.take().and_then(|id| {
-            let is = |w: &&Window| layout::window_state(w).is_some_and(|s| s.id == id);
-            self.space.elements().find(is).cloned()
-        });
         if let Some(first) = &first {
             self.raise_in_layout(first);
         }
-        let top = first.or_else(|| self.space.elements().last().cloned());
+        // The windows on a screen without workspaces have been there all the time.
+        let top = first
+            .or_else(|| {
+                let mut stack = self.space.elements().rev();
+                stack.find(|w| came.contains(w)).cloned()
+            })
+            .or_else(|| self.space.elements().last().cloned());
         let serial = SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {
             w.set_activated(Some(w) == top.as_ref());
@@ -1466,6 +1483,15 @@ impl WorkspaceCore {
         // The user chose its workspace: it stays there when its old screen returns.
         self.forget_away(window);
         self.send_to_workspace(window, target);
+        self.comes_first(window);
+    }
+
+    /// `window` gets the keyboard when the hidden workspace that it is on opens.
+    pub(crate) fn comes_first(&mut self, window: &Window) {
+        let has = |ws: &&mut layout::Workspace| ws.stashed.iter().any(|(w, _)| w == window);
+        if let Some(ws) = self.workspaces.iter_mut().find(has) {
+            ws.front = layout::window_state(window).map(|s| s.id);
+        }
     }
 
     /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
@@ -1590,7 +1616,6 @@ impl WorkspaceCore {
                 .filter(|_| !decided);
             self.set_workspace_layout_importing(target, kind, imported);
             self.note_incoming(target, window);
-            self.workspaces[target].front = layout::window_state(window).map(|s| s.id);
         }
 
         // Re-anchor keyboard focus if the moved window had it: the new top window on
