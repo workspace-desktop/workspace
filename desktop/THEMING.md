@@ -14,11 +14,14 @@ stays inside the contract keeps working if the toolkit changes.
 Create `~/.config/workspace/theme.css` (or point `$WORKSPACE_THEME` at a file) and
 save. Edits apply **live** to every running component, no restarts. Delete the
 file to go back to stock. A starter theme ships at `config/theme.example.css`. Settings → Appearance offers
-Workspace, Garden, Nord, Sunset, Mono and River from `config/themes/`. Workspace
+Workspace, Garden, Nord, Sunset, Mono, River, Meadow, Olive and Silver from
+`config/themes/`. Workspace
 is the default: a new user's first login copies it to `theme.css`. It uses panes
 of glass and was called Bouncepad until December 2026. A copy of Bouncepad you
 never edited loads as Workspace. Garden uses flat panels and pill buttons.
-Both follow the color scheme and accent. Picking a theme leaves your bars in
+Both follow the color scheme and accent. Meadow, Olive and Silver have a glossy
+bar, a green start button and raised buttons. They follow the color scheme and
+set an accent of their own. Picking a theme leaves your bars in
 place. Settings restores the previous theme after 30 seconds unless you keep it.
 
 Picking a theme copies it to your `theme.css`. As long as you do not edit that
@@ -69,10 +72,17 @@ Widgets:
 | `.qs-volume` | The volume group in Quick Settings: its rows sit on the panel with no card of their own |
 | `switch .switch-thumb` | The moving handle inside a switch |
 | `.taskbar-item` | dock icon squares (pinned dock, taskbar, app-grid button) |
+| `.ws-dot` / `.ws-dot.active` | the workspace switcher's dots and the current one |
+| `.dock-indicator` | the dot or line under an open app's icon |
+| `.taskbar-named` / `.taskbar-focused` | a taskbar button with the window's name (the setting `titles`), and the one of the focused window. Keep the corner radius the same for both |
 | `.taskbar-active` / `.taskbar-active-v` | focused-window accent (horizontal / vertical bars) |
 | `.dock-magnify` / `.dock-mag-1` / `.dock-mag-2` | a dock row with `magnify` on; the hovered icon's image and its neighbours' images (the size comes from `-gtk-icon-transform`) |
-| `.start-tiles` / `.start-centered` / `.start-kickoff` | the app menu's popover in each style |
+| `.start-tiles` / `.start-centered` / `.start-columns` / `.start-kickoff` | the app menu's popover in each style |
 | `.start-tile` / `.start-cell` / `.start-list` / `.start-heading` | the app menu's pinned tiles (tiles style), pinned cells (centered style), A to Z list and section headings |
+| `.start-button` / `.start-labelled` / `.start-word` | the app menu's button, the same button while it shows a word, and that word. The menu is a child of the button, so set text styles on `.start-word` |
+| `.start-on-bottom` / `.start-on-top` | the columns popover while it sits on its bar. The shell makes the corners at the bar square |
+| `.start-header` / `.start-face` / `.start-user` | the columns style: the strip at the top, the user's picture and name |
+| `.start-apps` / `.start-app` / `.start-places` | the columns style: the left side, one of its rows, and the right side with folders, Settings and Search |
 | `.start-search-field` | the search field the app menu adds next to its button |
 | `.window-title-app` / `.window-title-menu` | window-title's bold app name and its app menu |
 | `.clock-stacked-line` | each line of the two-line clock |
@@ -95,7 +105,7 @@ Widgets:
 | `scale .scale-track` / `scale .scale-fill` / `scale .scale-thumb` | the rail, filled section and handle of a slider. Use the complete selector ending in the part name |
 | `.menu-item` / `.menu-item-destructive` | a menu action and its destructive variant |
 | `.day-name` / `.day-number` / `.day-number.today` / `.day-number.other-month` | weekday headings and date cells in the calendar |
-| `.kickoff-app` / `.start-footer` | an app in the category menu and the footer of the centered menu |
+| `.kickoff-app` / `.start-footer` | an app in the category menu and the footer of the centered and columns menus |
 | `.folder-head` / `.page-dot.current` | the app grid folder header and active page marker |
 | `.search-header` / `.search-subtitle` | launcher result groups and secondary text |
 | `.settings-sidebar` / `.settings-search` / `.settings-nav-group` / `.settings-nav-row` | Settings navigation and search |
@@ -119,7 +129,7 @@ Widgets:
 | `.workspace-widget .dot` / `.dot-on` / `.dot-future` / `.letter` / `.act` / `.act.accent` / `.note` | day dots, a letter tile, a button, the main button, and the line that says why the content is old |
 | `.notif-badge` | the unread count next to the bar's bell |
 | `.notif-row` / `.notif-app` / `.notif-when` / `.notif-title` / `.notif-body` / `.notif-dot` | the bell's history rows: the card, app name, time, title, body and unread dot |
-| `.notif-dismiss` / `.notif-clear` | a history row's dismiss button and the Clear all button |
+| `.notif-dismiss` / `.notif-clear` / `.notif-empty` | a history row's dismiss button, the Clear all button, and what the bell shows without notifications |
 
 The built-in styles load at APPLICATION priority; your theme loads at USER
 priority, so plain rules win without `!important` fights.

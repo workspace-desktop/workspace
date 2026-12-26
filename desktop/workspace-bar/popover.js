@@ -3,11 +3,11 @@ export const MENU_GAP = 8;
 
 /**
  * How far a menu moves away from what it points at, so that it starts
- * MENU_GAP past the edge of the bar. A button can be smaller than the bar it
+ * `gap` past the edge of the bar. A button can be smaller than the bar it
  * sits in, so the gap counts from the bar and not from the button. A menu that
  * opens from another menu keeps the place GTK gives it.
  */
-export function gapOffset(Gtk, pop) {
+export function gapOffset(Gtk, pop, gap = MENU_GAP) {
     const parent = pop.get_parent();
     let bar = parent;
     while (bar && !bar.has_css_class('bar-surface')) {
@@ -27,7 +27,7 @@ export function gapOffset(Gtk, pop) {
     const y = bounds.get_y() + (pointing ? rect.y : 0);
     const width = pointing ? rect.width : bounds.get_width();
     const height = pointing ? rect.height : bounds.get_height();
-    const past = room => Math.round(Math.max(0, room)) + MENU_GAP;
+    const past = room => Math.round(Math.max(0, room)) + gap;
     const { TOP, LEFT, RIGHT } = Gtk.PositionType;
     switch (pop.get_position()) {
     case TOP: return [0, -past(y)];
@@ -37,11 +37,14 @@ export function gapOffset(Gtk, pop) {
     }
 }
 
-/** A menu of the bar. It has no arrow, because it does not touch the bar. */
-export function barPopover(Gtk, options = {}) {
+/**
+ * A menu of the bar. It has no arrow, because it does not touch the bar.
+ * `gap` returns the space to the bar, for the one menu that sits on it.
+ */
+export function barPopover(Gtk, { gap = () => MENU_GAP, ...options } = {}) {
     const pop = new Gtk.Popover({ ...options, has_arrow: false });
     const place = () => {
-        const [x, y] = gapOffset(Gtk, pop);
+        const [x, y] = gapOffset(Gtk, pop, gap());
         const [oldX, oldY] = pop.get_offset();
         if (x !== oldX || y !== oldY) pop.set_offset(x, y);
     };

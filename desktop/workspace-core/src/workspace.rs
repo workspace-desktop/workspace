@@ -1189,11 +1189,10 @@ impl WorkspaceCore {
         if !self.hand_window_to_output_as(window, &out, stale_floats) {
             return;
         }
-        // A floating layout adopts at the screen's origin; the user put this window
-        // somewhere, so it goes back there, moved just far enough to lie inside the
-        // screen's work area at the size the adoption capped it to. Restored as it was,
-        // a window wider than its new screen could have its centre back on the old one
-        // once the client shrank, owned by no layout.
+        // The user put this window somewhere, so it goes back there, moved just far
+        // enough to lie inside the screen's work area at the size the adoption capped
+        // it to. Restored as it was, a window wider than its new screen could have its
+        // centre back on the old one once the client shrank, owned by no layout.
         if target_kind.floats_everything() {
             if let Some(loc) = dropped_at {
                 let area = self.work_area_for(&out).rect;
@@ -1329,8 +1328,8 @@ impl WorkspaceCore {
         }
 
         self.cancel_pointer_grab();
-        // Another workspace places it afresh (a Floating one at the work-area
-        // origin, which may be where a snap put it): the snap does not follow.
+        // Another workspace places it afresh (a Floating one leaves it where a snap
+        // put it): the snap does not follow.
         self.snap_forget(window);
 
         // If the departing window holds keyboard focus, it must not keep it while

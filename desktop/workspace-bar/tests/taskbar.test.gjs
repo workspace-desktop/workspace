@@ -88,6 +88,7 @@ async function runFakeCore() {
 <interface name="org.workspacedesktop.Windows1">
   <method name="Activate"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
   <method name="Close"><arg type="u" direction="in"/></method>
+  <method name="SetState"><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
   <property name="Windows" type="aa{sv}" access="read"/>
   <signal name="Changed"/>
   <signal name="FocusChanged"><arg type="u"/></signal>
@@ -97,9 +98,11 @@ async function runFakeCore() {
   <method name="SetWindows"><arg type="s" direction="in"/></method>
   <method name="Emit"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
   <method name="TakeReads"><arg type="u" direction="out"/></method>
+  <method name="TakeCalls"><arg type="s" direction="out"/></method>
 </interface></node>`;
     let windows = [];
     let reads = 0;
+    let calls = [];
     const exported = Gio.DBusExportedObject.wrapJSObject(XML, {
         get Windows() {
             reads += 1;
@@ -109,13 +112,14 @@ async function runFakeCore() {
                 app_id: new GLib.Variant('s', w.app_id),
                 workspace: new GLib.Variant('u', 0),
                 focused: new GLib.Variant('b', !!w.focused),
-                states: new GLib.Variant('as', []),
+                states: new GLib.Variant('as', w.states ?? []),
                 geometry: new GLib.Variant('(iiii)', w.geometry ?? [0, 0, 100, 100]),
                 pid: new GLib.Variant('u', 0),
             })));
         },
-        Activate() {},
+        Activate(id) { calls.push(`activate ${id}`); },
         Close() {},
+        SetState(id, state, value) { calls.push(`${state} ${value} ${id}`); },
     });
     const control = Gio.DBusExportedObject.wrapJSObject(TEST_XML, {
         SetWindows(json) {
@@ -129,6 +133,11 @@ async function runFakeCore() {
             const n = reads;
             reads = 0;
             return n;
+        },
+        TakeCalls() {
+            const list = calls.join(', ');
+            calls = [];
+            return list;
         },
     });
     const core = Gio.DBusExportedObject.wrapJSObject(CORE_XML, {});
@@ -350,6 +359,102 @@ async function runChild() {
             answers[1]();
             await until(() => icons()[0] instanceof Gdk.Texture, 'the new answer paints');
             Gio._LocalFilePrototype.query_info_async = ask;
+        }
+
+        // With `titles`: every window has a button with its name, all equally wide. The
+        // focused one is marked, and a click on it minimises its window.
+        {
+            const dir = GLib.build_filenamev([state, 'titles-data']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            const takeCalls = async () => (await call('TakeCalls', null, '(s)')).deepUnpack()[0];
+            const open = async (extra) => {
+                const { widget } = enable({ ...ctx, dataDir: dir, barFill: true, extensionEnabled: () => true, settings: { titles: true }, ...extra });
+                await wait(300);
+                return widget;
+            };
+            const list = (w) => {
+                const out = [];
+                for (let c = w.get_first_child(); c; c = c.get_next_sibling()) out.push(c);
+                return out;
+            };
+            const show = async () => {
+                await setWindows(windows);
+                await emit(1);
+                await wait(300);
+            };
+            // The dock on this bar has a pin for gimp. Its window gets a button too.
+            GLib.mkdir_with_parents(GLib.build_filenamev([state, 'workspace', 'bar', 'pinned-dock@workspace']), 0o700);
+            GLib.file_set_contents(GLib.build_filenamev([state, 'workspace', 'bar', 'pinned-dock@workspace', 'pins.json']),
+                JSON.stringify([{ kind: 'app', app: 'gimp' }]));
+            windows = [win(1, 'foot', 'a'), win(2, 'foot', 'A name that is much too long for one button', { focused: true }),
+                win(3, 'gimp', 'c', { states: ['minimized'] })];
+            await setWindows(windows);
+            const names = await open();
+            const before = list(names);
+            assert(before.length === 3, `a button per window (got ${before.length})`);
+            const text = (btn) => btn.get_child().get_first_child().get_next_sibling().get_last_child();
+            const wide = () => list(names).map((b) => b.measure(Gtk.Orientation.HORIZONTAL, -1).slice(0, 2).join('/')).join(' ');
+            const widths = wide();
+            assert(new Set(widths.split(' ')).size === 1, `equally wide: ${widths}`);
+            const [min, natural] = widths.split(' ')[0].split('/').map(Number);
+            assert(min <= 48 && natural >= 120 && natural <= 220, `width ${min} to ${natural}`);
+            assert(before.map((b) => b.has_css_class('taskbar-focused')).join() === 'false,true,false', 'the focused one is marked');
+            assert(before[2].has_css_class('taskbar-minimized') && before[2].get_opacity() === 1, 'a minimised name stays readable');
+
+            await takeCalls();
+            for (const btn of before) btn.emit('clicked');
+            await wait(200);
+            assert(await takeCalls() === 'activate 1, minimized true 2, activate 3', 'what the clicks ask for');
+
+            // The press takes the focus from the window, and its click comes after that. A
+            // press that ends beside the button has none, and the next click is no part of it.
+            const press = (name, ...args) => {
+                const all = before[1].observe_controllers();
+                for (let i = 0; i < all.get_n_items(); i++)
+                    if (all.get_item(i) instanceof Gtk.GestureClick) all.get_item(i).emit(name, ...args);
+            };
+            const focus = async (on) => {
+                windows[1].focused = on;
+                await show();
+            };
+            const clicks = [];
+            for (const inside of [true, false]) {
+                await focus(true);
+                press('pressed', 1, 1, 1);
+                await focus(false);
+                press('end', null);
+                if (!inside) await wait(100);
+                before[1].emit('clicked');
+                await wait(200);
+                clicks.push(await takeCalls());
+            }
+            assert(clicks.join() === 'minimized true 2,activate 2', `clicks after a press: ${clicks}`);
+            await focus(true);
+
+            windows[0].title = 'A new name,\nlonger than the old one';
+            await show();
+            const after = list(names);
+            assert(after.length === 3 && after.every((b, i) => b === before[i]), 'a new name keeps the buttons');
+            assert(text(after[0]).get_text() === 'A new name, longer than the old one', `name: ${text(after[0]).get_text()}`);
+            assert(wide() === widths, 'a new name moves nothing');
+
+            // On a full bar a button shows its icon only, before the name is a letter or two.
+            const shown = async (width) => {
+                const bar = new Gtk.Window({ child: names, default_width: width, default_height: 48 });
+                bar.present();
+                await wait(300);
+                const seen = list(names).map((b) => text(b).visible).join();
+                bar.child = null;
+                bar.destroy();
+                return seen;
+            };
+            const [narrow, roomy] = [await shown(240), await shown(330)];
+            assert(narrow === 'false,false,false' && roomy === 'true,true,true', `names with little room: ${narrow}, with more: ${roomy}`);
+
+            for (const extra of [{ barEdge: 'left' }, { barFill: false }]) {
+                const icons = list(await open(extra));
+                assert(icons.length === 1 && !icons[0].has_css_class('taskbar-named'), `icons with ${JSON.stringify(extra)}`);
+            }
         }
 
         // The two on one bar: the same marks, also when the dock's own file has old

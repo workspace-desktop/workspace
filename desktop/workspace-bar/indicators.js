@@ -176,6 +176,11 @@ export function installDockCss({ Gtk, Gdk }) {
         '.taskbar-item { padding: 4px; min-width: 16px; min-height: 16px; border-radius: 10px; }' +
             '.taskbar-active { border-bottom: 2px solid @workspace_accent; }' +
             '.taskbar-active-v { border-left: 2px solid @workspace_accent; }' +
+            // Buttons with the window's name (`titles`). The corners stay the same in
+            // every state, only the fill changes.
+            '.bar-surface button.taskbar-named { padding: 4px 8px; border-radius: 8px; }' +
+            '.bar-surface button.taskbar-named.taskbar-focused { background: alpha(currentColor, 0.2); }' +
+            '.bar-surface button.taskbar-named.taskbar-focused:hover { background: alpha(currentColor, 0.26); }' +
             // A click leaves the focus on the icon. Only the keyboard shows it.
             '.taskbar-item:focus:not(:focus-visible) { background: transparent; outline: none; }'
     );

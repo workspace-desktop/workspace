@@ -33,7 +33,8 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
   },
   "shortcuts": { /* shell and custom shortcuts, below */ },
   "gestures": { /* custom touchpad gestures, below */ },
-  "gamepad": { /* using the desktop with a game controller, below */ }
+  "gamepad": { /* using the desktop with a game controller, below */ },
+  "fromProfile": { /* what the last shell profile changed, and what was there before */ }
   // Additional sections are documented below.
 }
 ```
@@ -686,6 +687,18 @@ A macOS-style dock = `mode:dock` + `edge:bottom`. The GNOME dash = `mode:dock` +
   opens on. The Dash stays at least three tiles wide and one row of tiles tall,
   and never larger than that room. Settings → Extensions → Dash size writes the same keys.
   `separator: true` draws a thin line between the Dash button and the icons before it.
+  The app menu (`app-menu@workspace`) reads `style`: `"kickoff"` (categories, the
+  default), `"tiles"` (an A to Z list and pinned tiles), `"columns"` (pinned apps
+  on the left, your folders, Settings and Search on the right) or `"centered"`.
+  The columns menu sits directly on a bar that runs along the whole top or bottom
+  edge. Every other menu keeps a small gap to its bar.
+  `label` puts a word of up to 16 characters next to the button's icon. A bar on
+  the left or right edge shows the icon alone.
+  The taskbar (`taskbar@workspace`) reads `titles`: `true` gives every open window
+  its own button with its icon and name, also windows of pinned apps. Buttons get
+  narrower when there are many. A click on the focused window's button minimises
+  the window, and another click brings it back. This needs a bar along the whole
+  top or bottom edge (`"length": "fill"`). Other bars show icons.
 
 The clock reads `format` (`"12h"` or `"24h"`), `seconds` and `weeks` from each
 item's `settings`. It defaults to 24 hours, no seconds and no calendar week
@@ -1221,9 +1234,19 @@ column on a side bar. Super + wheel walks workspaces either way.
 
 Workspace and Workspace Classic set the strip to `top`. Settings records the profile's
 value and your previous choice in `layout.workspaceStripFromProfile`. Switching
-to a profile without a strip restores your choice. A profile that has other `layout` keys but
-no strip clears a strip you picked yourself, and the strip is automatic again. Changing the strip in
-Settings > Multitasking clears this record.
+to a profile without a strip restores your choice. Changing the strip in Settings > Multitasking
+clears this record.
+
+River and Experience set other `layout` keys. Experience also turns the hot corners off and shows
+the files on the desktop. The keys they do not set stay yours. Settings and the first setup record
+what such a profile set, and what you had there, in the top-level `fromProfile`. The next profile
+gives yours back, except for a value that changed in the meantime. The open workspaces go to a
+profile's `newWorkspaces` too. A next profile without one switches those back that are still in
+that mode.
+
+A profile you saved replaces `layout`, `hotCorner` and `wallpaper.desktop` as a whole. If it has
+other `layout` keys but no strip, it clears a strip you picked yourself, and the strip is
+automatic again.
 
 The overview follows GNOME's proportions. In the window picker the current workspace
 is a rounded card under the thumbnail strip, with the room GNOME's dash would take
@@ -1463,8 +1486,9 @@ Missing, unknown, or wrong-typed fields fall back to the defaults (`top-left` an
 }
 ```
 
-The compositor rounds every app window's corners with a texture shader; popups and
-a window's own shadow outside its geometry are not touched, and a rounded window
+The compositor rounds every app window's corners with a texture shader. The shadow an
+app drew for its square corners goes around the rounded ones. An app that rounds a corner
+as much itself, or more, is shown as it drew it. Popups are not touched, and a rounded window
 does not go on a hardware plane. A fullscreen or maximised window stays square (and
 free to go on a plane), except a maximised one that keeps the edge gap (`layout.maximizeGap`), as does the rare window with a rotated or flipped buffer,
 and a subsurface that is a single-pixel buffer (a solid fill) is drawn plain. `radius` is clamped to 0..64 and applies as soon as

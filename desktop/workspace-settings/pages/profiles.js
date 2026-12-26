@@ -15,7 +15,7 @@ import Gio from 'gi://Gio';
 
 import { confirmDialog } from '../lib/dialog.js';
 import { page, group, row, dim, readFile, activeConfig, replaceConfig, addRow, clearCard, ROOT } from '../lib/widgets.js';
-import { PERSONAL_KEYS, arrangementToApply } from '../../workspace-theme/profile-layout.js';
+import { PERSONAL_KEYS, arrangementToApply, workspaceModes } from '../../workspace-theme/profile-layout.js';
 import { listSnapshots, applySnapshot, takeSnapshot } from '../lib/snapshots.js';
 import { burstText, burstWhen, clockText, foldBursts, pointTime, reasonText, sentenceWhen } from '../lib/restore-points.js';
 import { trialApply } from '../lib/trial.js';
@@ -44,7 +44,7 @@ function listPresets() {
             try {
                 const p = JSON.parse(readFile(path));
                 if (p && typeof p === 'object' && p.config) {
-                    out.push({ path, name: p.name || fname, description: p.description || '', data: p });
+                    out.push({ path, name: p.name || fname, description: p.description || '', data: p, shipped: true });
                 }
             } catch (e) { /* skip unparseable preset */ }
         }
@@ -94,7 +94,7 @@ function saveProfile(name) {
             return `A profile named "${name}" already exists. Delete it first or pick another name.`;
         }
         const arrangement = { ...config };
-        for (const key of PERSONAL_KEYS) delete arrangement[key];
+        for (const key of [...PERSONAL_KEYS, 'fromProfile']) delete arrangement[key];
         const snapshot = {
             version: 1,
             name,
@@ -119,11 +119,12 @@ const WS_IFACE = `
   <method name="SetLayout"><arg type="u" direction="in"/><arg type="s" direction="in"/></method>
 </interface></node>`;
 function setWorkspaceLayouts(modes) {
+    if (!modes.some(Boolean)) return;
     try {
         const Proxy = Gio.DBusProxy.makeProxyWrapper(WS_IFACE);
         const proxy = Proxy(Gio.DBus.session, 'org.workspacedesktop.Core', '/org/workspacedesktop/Workspaces');
         modes.forEach((mode, ws) => {
-            if (typeof mode !== 'string' || !mode) return;
+            if (!mode) return;
             proxy.call('SetLayout', new GLib.Variant('(us)', [ws, mode]), Gio.DBusCallFlags.NONE, -1, null, (pr, res) => {
                 try { pr.call_finish(res); } catch (e) { logError(e, `workspace-settings: SetLayout ${ws} ${mode}`); }
             });
@@ -131,12 +132,6 @@ function setWorkspaceLayouts(modes) {
     } catch (e) {
         logError(e, 'workspace-settings: could not switch the workspaces\' layout');
     }
-}
-
-function switchWorkspacesTo(mode) {
-    if (typeof mode !== 'string' || !mode) return;
-    const count = readWorkspaceLayouts().length;
-    setWorkspaceLayouts(Array.from({ length: count }, () => mode));
 }
 
 // The layout mode of every workspace right now, oldest first (`Workspaces1.Layouts`),
@@ -156,20 +151,24 @@ function readWorkspaceLayouts() {
 }
 
 // Apply a profile behind the keep-or-revert countdown. The per-workspace layout
-// switch is part of the trial: a revert puts every workspace's previous mode back,
+// switch is part of the trial: a revert puts back the mode of each workspace it switched,
 // since config.json only decides the mode of workspaces made later.
 function applyProfileOnTrial(ctx, p) {
-    const mode = p.data?.config?.layout?.newWorkspaces;
-    const before = mode ? readWorkspaceLayouts() : [];
+    let undo = [];
     return trialApply(ctx, {
         reason: 'pre-profile',
         what: `the "${p.name}" profile`,
         apply: () => {
+            const before = activeConfig();
             const err = applyProfile(p);
-            if (!err) switchWorkspacesTo(mode);
-            return err;
+            if (err) return err;
+            let had = [];
+            const modes = workspaceModes(() => (had = readWorkspaceLayouts()), p.data.config, before, activeConfig());
+            undo = modes.map((mode, i) => mode && had[i]);
+            setWorkspaceLayouts(modes);
+            return null;
         },
-        onRevert: before.length ? () => setWorkspaceLayouts(before) : null,
+        onRevert: () => setWorkspaceLayouts(undo),
     });
 }
 
@@ -197,7 +196,8 @@ function applyProfile(profile) {
     }
     // Compute the merged document inside replaceConfig's race guard so a
     // concurrent edit (such as setInputOption) cannot be dropped.
-    if (!replaceConfig((current) => arrangementToApply(current, cfg, profile.name))) {
+    const { name, shipped } = profile;
+    if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped }))) {
         if (changeTheme) {
             try {
                 if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);
@@ -472,7 +472,7 @@ export default {
     sections: [
         { title: 'Save current setup', keywords: ['snapshot', 'backup'] },
         { title: 'Apply a saved profile', label: 'Saved profiles', keywords: ['restore', 'switch setup'] },
-        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'river', 'rio', 'plan9', 'continuous', 'eleven', 'infinite loop', 'deskbar', 'beos', 'haiku', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
+        { title: 'Pre-made workspaces', keywords: ['preset', 'workspace', 'floating', 'garden', 'asthma', 'united', 'headcanon', 'river', 'rio', 'plan9', 'continuous', 'eleven', 'experience', 'two columns', 'infinite loop', 'deskbar', 'beos', 'haiku', 'taskbar', 'start menu', 'dock', 'menu bar', 'gnome', 'plasma', 'unity', 'ubuntu', 'layout'] },
         { title: 'Restore points', keywords: ['restore', 'recover', 'undo', 'rollback', 'broken', 'stuck', 'snapshot', 'backup'] },
     ],
     build,

@@ -1701,20 +1701,8 @@ fn create_connector_surface(
     tracing::info!(connector = ?info.interface(), width = w, height = h, "udev: scanout output up");
     // Advance the running edge past WHATEVER we just placed — a pinned mode-rebuild at
     // its old spot must not be overlapped by a brand-new connector in the same event.
-    // A portrait transform swaps the logical footprint's dimensions.
-    let logical_w = {
-        let px = if transform == smithay::utils::Transform::_90
-            || transform == smithay::utils::Transform::_270
-            || transform == smithay::utils::Transform::Flipped90
-            || transform == smithay::utils::Transform::Flipped270
-        {
-            h as i32
-        } else {
-            w as i32
-        };
-        // The running edge is LOGICAL: a 4K panel at 200% occupies 1920.
-        (px as f64 / scale).round() as i32
-    };
+    // The running edge is LOGICAL: a 4K panel at 200% occupies 1920.
+    let logical_w = space.output_geometry(&output).map_or(0, |geo| geo.size.w);
     *next_x = (*next_x).max(output_location.0.saturating_add(logical_w));
     let gamma = crate::gamma::probe(drm.device_fd(), crtc, drm.is_atomic());
     tracing::info!(output = %output.name(), ?gamma, "night light: gamma on this screen");

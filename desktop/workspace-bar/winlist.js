@@ -106,6 +106,24 @@ export function taskbarEntries(wins, { group = false, reverse = false, pinned = 
     return reverse ? entries.reverse() : entries;
 }
 
+// The window of a taskbar entry that has the focus, or 0.
+export const focusedIn = (entry) => entry.wins.find((x) => x.focused)?.id ?? 0;
+
+// What a click on a taskbar entry asks the Core for: the window's id, and whether
+// to minimise it instead of bringing it to the front. `focused` is the entry's
+// focused window from when the button went down. `minimize` turns on minimising it.
+export function taskbarClick(entry, { focused = focusedIn(entry), minimize = false } = {}) {
+    const { wins } = entry;
+    const cur = wins.findIndex((x) => x.id === focused);
+    // Repeated clicks on a group go through its windows.
+    if (wins.length > 1 && cur >= 0) return { id: wins[(cur + 1) % wins.length].id, minimize: false };
+    // A visible member first: in a mixed group the snapshot may list a minimised
+    // window before a shown one, and a click should not pull the hidden one back.
+    // A fully minimised group restores.
+    const target = wins.find((x) => !x.minimized) || wins[0];
+    return { id: target.id, minimize: minimize && cur >= 0 && !target.minimized };
+}
+
 // Running windows per app for the pinned dock's indicators, keyed by idKey.
 // Windows without an app_id are not counted (no pin can match them).
 export function runningByApp(wins) {

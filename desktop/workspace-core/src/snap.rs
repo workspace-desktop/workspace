@@ -1386,8 +1386,8 @@ impl WorkspaceCore {
     }
 
     /// A layout just adopted `window` back onto a screen (a minimised window
-    /// restored, a stash reclaimed) and may have moved it: a float goes to the
-    /// work area's origin or is clamped into it. A snapped window that was at
+    /// restored, a stash reclaimed) and may have moved it: a float is clamped
+    /// into the work area. A snapped window that was at
     /// its snap's origin before goes back there, so the refit in the next
     /// arrange finds its snap and fits it to the screen as it is now.
     /// Only when that refit will place it: `output`, the screen that adopted

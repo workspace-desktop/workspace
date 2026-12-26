@@ -1603,7 +1603,8 @@ fn layer_popup_bounds(
 /// each axis picks inset or full `bounds` on its own: an axis falls back to
 /// full `bounds` if the inset result reaches outside `bounds` on that axis, or
 /// if full `bounds` flips on that axis while the inset does not (which would
-/// otherwise drop the flip and slide over the anchor or shrink the popup).
+/// otherwise drop the flip and slide over the anchor or shrink the popup). A popup
+/// placed exactly at the left edge stays there: the Start menu of a taskbar.
 fn place_popup_geometry(
     positioner: PositionerState,
     bounds: Rectangle<i32, Logical>,
@@ -1642,7 +1643,8 @@ fn place_popup_geometry(
 
     let full_flipped_x = flip_full.loc.x != base.loc.x;
     let inset_flipped_x = flip_inset.loc.x != base.loc.x;
-    let use_full_x = !inset_x_fits || (full_flipped_x && !inset_flipped_x);
+    let asked_for_edge = base.loc.x == full.loc.x;
+    let use_full_x = !inset_x_fits || (full_flipped_x && !inset_flipped_x) || asked_for_edge;
 
     let full_flipped_y = flip_full.loc.y != base.loc.y;
     let inset_flipped_y = flip_inset.loc.y != base.loc.y;
@@ -3709,6 +3711,24 @@ mod layer_popup_bounds_tests {
     #[test]
     fn layer_popovers_stop_short_of_screen_edges_on_all_bar_edges() {
         assert_bar_edges_keep_gap(ALL_ADJUSTMENTS, ALL_ADJUSTMENTS);
+    }
+
+    #[test]
+    fn a_popup_placed_at_the_left_edge_stays_there() {
+        let output = Rectangle::new((1920, 0).into(), (1280, 800).into());
+        let bar = Point::<i32, Logical>::from((1920, 760));
+        for (x, left) in [(0, 1920), (1, 1920 + LAYER_POPUP_EDGE_GAP)] {
+            let start = popover_positioner(
+                Rectangle::new((x, 0).into(), (100, 40).into()),
+                (420, 500),
+                Anchor::TopLeft,
+                Gravity::TopRight,
+                GTK_VERTICAL_HINTS,
+            );
+            let (placed, _) = place_popup_geometry(start, output, bar, true);
+            assert_eq!(bar.x + placed.loc.x, left);
+            assert_eq!(bar.y + placed.loc.y + placed.size.h, 760);
+        }
     }
 
     #[test]

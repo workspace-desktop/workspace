@@ -73,8 +73,8 @@ function logicalSize(o) {
         o.orientation === 'flipped-270';
     const sc = o.scale > 0 ? o.scale : 1.0;
     return {
-        w: Math.round((portrait ? m.height : m.width) / sc),
-        h: Math.round((portrait ? m.width : m.height) / sc),
+        w: Math.ceil((portrait ? m.height : m.width) / sc),
+        h: Math.ceil((portrait ? m.width : m.height) / sc),
     };
 }
 
