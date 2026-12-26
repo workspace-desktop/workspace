@@ -403,7 +403,7 @@ impl WorkspaceCore {
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
         for (window, floats) in sent.into_iter().filter(|(w, _)| w.alive()) {
-            self.hand_back(&window, Some(floats));
+            self.hand_back(&window, Some(floats), None);
         }
         if std::mem::take(&mut self.workspaces[target].renewed) {
             // The first time, a layout raises its tiles in its own order.
@@ -416,13 +416,21 @@ impl WorkspaceCore {
         self.arrange_all();
 
         // Activate the topmost restored window (space.elements() yields
-        // back-to-front z-order, so the last element is on top) and give it
+        // back-to-front z-order, so the last element is on top), or the one that is
+        // to come first (`Workspace::front`), and give it
         // keyboard focus; configure the rest inactive. Mirrors input.rs
         // click-to-focus. When the target workspace is empty, `top` is None and
         // focus is set to None — preserving the old clear-on-empty behaviour.
         // Clone `top` + the focus surface up front so the &mut self in
         // keyboard.set_focus does not conflict with borrowing self.space.
-        let top = self.space.elements().last().cloned();
+        let first = self.workspaces[target].front.take().and_then(|id| {
+            let is = |w: &&Window| layout::window_state(w).is_some_and(|s| s.id == id);
+            self.space.elements().find(is).cloned()
+        });
+        if let Some(first) = &first {
+            self.raise_in_layout(first);
+        }
+        let top = first.or_else(|| self.space.elements().last().cloned());
         let serial = SERIAL_COUNTER.next_serial();
         for w in self.space.elements() {
             w.set_activated(Some(w) == top.as_ref());
@@ -516,14 +524,19 @@ impl WorkspaceCore {
     }
 
     /// `window` is back where it was on the open workspace, and no layout has it: give
-    /// it to the one of its screen. `floats` says what it was, if that is known. A float
-    /// keeps its place and size. The next arrange sets the mark.
-    fn hand_back(&mut self, window: &Window, floats: Option<bool>) {
+    /// it to the one of its screen. `floats` says what it was, if that is known, and `spot`
+    /// where it had its tile. A float keeps its place and size. The next arrange sets the mark.
+    fn hand_back(&mut self, window: &Window, floats: Option<bool>, spot: Option<&layout::Spot>) {
         let Some(st) = layout::window_state(window) else {
             return;
         };
         let loc = self.space.element_location(window).unwrap_or_default();
         let on = self.stash_screen(window, loc);
+        if let Some(spot) = spot {
+            if self.with_layout_on(&on, |layout, _, _| layout.put_back(st.id, spot, false)) {
+                return;
+            }
+        }
         let kind = self.screen_kind(&on);
         let floats = kind.floats_everything()
             || floats.unwrap_or_else(|| layout::window_rule_floats(window));
@@ -535,6 +548,47 @@ impl WorkspaceCore {
             });
         } else if !floats || !self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
             self.hand_window_to_output_as(window, &on, Some(false));
+        }
+    }
+
+    /// Raises `window`: a tile over the other tiles of its layout, below what floats over
+    /// them, any other window to the top.
+    fn raise_in_layout(&mut self, window: &Window) {
+        let tile_in = |w: &Window, layout: &dyn layout::Layout| {
+            layout::window_state(w).is_some_and(|s| layout.tracks(s.id) && !layout.floats(s.id))
+        };
+        let mut layouts = self.workspaces[self.active_workspace].layouts.values();
+        let layout = layouts.find(|l| tile_in(window, l.as_ref()));
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        let tile = layout.and_then(|l| stack.iter().rposition(|w| tile_in(w, l.as_ref())));
+        let over = tile.map_or(stack.len(), |top| top + 1);
+        self.space.raise_element(window, false);
+        for window in &stack[over..] {
+            self.space.raise_element(window, false);
+        }
+    }
+
+    /// `window` is back in the stash of the hidden workspace `idx`, at `loc`. Its layout
+    /// takes it in where it had its tile (`spot`), or as the float it was, and leaves the
+    /// other windows as they are. Returns false when that layout cannot.
+    fn put_back_hidden(
+        &mut self,
+        idx: usize,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        spot: Option<&layout::Spot>,
+    ) -> bool {
+        let Some(st) = layout::window_state(window) else {
+            return false;
+        };
+        let on = self.stash_screen(window, loc);
+        let Some(layout) = self.workspaces[idx].layouts.get_mut(&on) else {
+            return false;
+        };
+        match (st.placement, spot) {
+            (layout::Placement::Floating, _) => layout.keep_float(st.id),
+            (_, Some(spot)) => layout.put_back(st.id, spot, true),
+            _ => false,
         }
     }
 
@@ -1350,19 +1404,11 @@ impl WorkspaceCore {
     pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
         // The user chose its workspace: it stays there when its old screen returns.
         self.forget_away(window);
-        self.move_window_to_workspace_with(window, target, None);
+        self.send_to_workspace(window, target);
     }
 
-    /// [`Self::move_window_to_workspace`]; `recorded` is whether the window's placement
-    /// mark is a decision, as saved when it left for its fullscreen or maximise home:
-    /// the return leg, which has just restored the placement the window left with
-    /// (see `layout::move_keeps_mark`).
-    pub(crate) fn move_window_to_workspace_with(
-        &mut self,
-        window: &Window,
-        target: usize,
-        recorded: Option<bool>,
-    ) {
+    /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
+    pub(crate) fn send_to_workspace(&mut self, window: &Window, target: usize) {
         if target >= self.workspaces.len() {
             // Both callers pre-validate (drag via hit(), the bus via workspaces.len());
             // a silent wrap would land the window somewhere unexpected if that ever
@@ -1417,13 +1463,12 @@ impl WorkspaceCore {
                 == window.toplevel().map(|t| t.wl_surface().clone());
 
         // Whether its placement mark is a decision (see `layout::mark_is_decision`):
-        // a layout where it is now tracks it, or the mark says tile. A window coming
-        // back from its fullscreen or maximise home is tracked by nothing there, and
-        // its tile mark is what brings it back as the tile it was. Read
+        // a layout where it is now tracks it, or the mark says tile. A window on its
+        // fullscreen or maximise home is tracked by nothing there, and
+        // its tile mark is what makes it a tile again. Read
         // before the detach forgets it.
         let decided = layout::window_state(window).is_some_and(|s| {
-            layout::move_keeps_mark(
-                recorded,
+            layout::mark_is_decision(
                 s.placement,
                 self.workspaces[from]
                     .layouts
@@ -2474,6 +2519,15 @@ impl WorkspaceCore {
         self.cancel_pointer_grab();
         let origin_id = self.workspaces[self.active_workspace].stable_id;
         self.fullscreen_origins.insert(st.id, origin_id);
+        // The others that are away can be back before it is. The neighbours of those from
+        // another workspace are not here.
+        let away = self.home_spots.iter();
+        let mut away: Vec<_> = away.map(|(id, spot)| (*id, spot)).collect();
+        away.sort_by_key(|(id, _)| *id);
+        let mut layouts = self.workspaces[self.active_workspace].layouts.values();
+        if let Some(spot) = layouts.find_map(|l| l.spot(st.id, &away)) {
+            self.home_spots.insert(st.id, spot);
+        }
         // The placement it leaves with, and whether that was a decision here,
         // restored on the way back (see `WindowState::home_placement`).
         let tracked = self.workspaces[self.active_workspace]
@@ -2530,6 +2584,7 @@ impl WorkspaceCore {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
+        self.home_spots.remove(&id);
         if self.fullscreen_origins.remove(&id).is_none() {
             return;
         }
@@ -2583,6 +2638,7 @@ impl WorkspaceCore {
         };
         self.maximize_homes.remove(&st.id);
         self.unpark_origin(st.id);
+        let spot = self.home_spots.remove(&st.id);
         let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
             return false;
         };
@@ -2603,9 +2659,8 @@ impl WorkspaceCore {
         }
         let recorded = left_as.map(|(_, decided)| decided);
 
-        let minimized = self.minimized.iter().any(|m| &m.window == window);
-        if self.workspace_held() || minimized {
-            self.move_window_to_workspace_with(window, target, recorded);
+        if self.minimized.iter().any(|m| &m.window == window) {
+            self.send_to_workspace(window, target);
             self.activate_workspace(target as u32);
             self.ensure_workspace_invariant();
             return false;
@@ -2687,7 +2742,7 @@ impl WorkspaceCore {
                 let floats = layout::window_state(window)
                     .filter(|_| decided)
                     .map(|s| matches!(s.placement, layout::Placement::Floating));
-                self.hand_back(window, floats);
+                self.hand_back(window, floats, spot.as_ref());
             } else {
                 let (out, at) = self.layout_target_at(window, loc);
                 self.with_layout_in(&out, at, |layout, space, area| {
@@ -2708,11 +2763,13 @@ impl WorkspaceCore {
         // Put `window` in `target`'s stash at its restored location without
         // sending a transient deactivated configure before activating `target`.
         self.workspaces[target].stashed.push((window.clone(), loc));
-        let kind = self.workspaces[target].kind;
-        let imported = layout::window_state(window)
-            .map(|s| s.id)
-            .filter(|_| !decided);
-        self.set_workspace_layout_importing(target, kind, imported);
+        if !decided || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
+            let kind = self.workspaces[target].kind;
+            let imported = layout::window_state(window)
+                .map(|s| s.id)
+                .filter(|_| !decided);
+            self.set_workspace_layout_importing(target, kind, imported);
+        }
         if !has_restore {
             self.note_incoming(target, window);
         }
@@ -2720,6 +2777,18 @@ impl WorkspaceCore {
         // `activate_workspace` runs its single arrange pass.
         for layout in self.workspaces[target].layouts.values_mut() {
             layout.focus(st.id);
+        }
+        // That pass can raise the tiles that move above it.
+        self.workspaces[target].front = Some(st.id);
+        if self.workspace_held() {
+            // The workspace opens when the prompt or the lock screen is gone.
+            window.set_activated(false);
+            if let Some(t) = window.toplevel() {
+                t.send_pending_configure();
+            }
+            self.queue_redraw();
+            self.refresh_windows_snapshot();
+            return true;
         }
         self.activate_workspace(target as u32);
         self.move_with_slide(window, st.id, source, output);

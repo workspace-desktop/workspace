@@ -782,6 +782,7 @@ impl XdgShellHandler for WorkspaceCore {
         if let Some(st) = crate::layout::surface_state(surface.wl_surface()) {
             self.unpark_origin(st.id);
             self.fullscreen_origins.remove(&st.id);
+            self.home_spots.remove(&st.id);
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
             self.reconcile_exempt.remove(&st.id);
@@ -2355,6 +2356,7 @@ impl WorkspaceCore {
                 // collapsing when it empties like any other. A fixed number of
                 // workspaces has no room for another, so there it stays temporary.
                 self.maximize_homes.remove(&id);
+                self.home_spots.remove(&id);
                 if self.fullscreen_origins.remove(&id).is_some()
                     && self.workspace_policy == crate::workspace::WorkspacePolicy::Dynamic
                 {

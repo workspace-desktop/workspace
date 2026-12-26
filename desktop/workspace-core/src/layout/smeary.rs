@@ -22,8 +22,8 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::mixed::Mixed;
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
-    Orientation, Placement, PointerAction, WinId,
+    set_placement, window_state, Beside, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot,
+    NodeId, Orientation, Placement, PointerAction, Spot, WinId,
 };
 
 /// Which way the strip runs.
@@ -184,6 +184,55 @@ struct Lane {
     size: LaneSize,
 }
 
+/// Where a window has its place in the strip, for [`Layout::put_back`].
+#[derive(Debug)]
+pub struct LaneSpot {
+    /// The other windows of its lane.
+    mates: Beside<WinId>,
+    /// The windows of the other lanes.
+    lanes: Beside<Vec<WinId>>,
+    size: LaneSize,
+    /// Its own extent across the strip, if the user gave it one.
+    cross: Option<i32>,
+    /// The view, relative to its lane, if that was the active one.
+    view: Option<f64>,
+}
+
+/// The lane of `win`, and its number in that.
+fn lane_of(lanes: &[Lane], win: WinId) -> Option<(usize, usize)> {
+    lanes
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| l.wins.iter().position(|w| *w == win).map(|j| (i, j)))
+}
+
+/// Puts `win` back to `spot`. Returns its lane, and whether that is a new one. None when
+/// other windows are there, but none of those that were around it, or it is there already.
+fn put_back(lanes: &mut Vec<Lane>, win: WinId, spot: &LaneSpot) -> Option<(usize, bool)> {
+    if lane_of(lanes, win).is_some() {
+        return None;
+    }
+    let mate = spot.mates.nearest(|w, _| lane_of(lanes, *w));
+    if let Some(((lane, at), after)) = mate {
+        let at = if after { at } else { at + 1 };
+        lanes[lane].wins.insert(at, win);
+        return Some((lane, false));
+    }
+    let find = |wins: &Vec<WinId>, _| wins.iter().find_map(|w| lane_of(lanes, *w));
+    let lane = match spot.lanes.nearest(find) {
+        Some(((lane, _), after)) if after => lane,
+        Some(((lane, _), _)) => lane + 1,
+        None if lanes.is_empty() => 0,
+        None => return None,
+    };
+    let back = Lane {
+        wins: vec![win],
+        size: spot.size,
+    };
+    lanes.insert(lane, back);
+    Some((lane, true))
+}
+
 /// An in-flight glide of the view offset.
 #[derive(Clone, Copy, Debug)]
 struct Glide {
@@ -307,10 +356,7 @@ impl Smeary {
     }
 
     fn lane_of(&self, win: WinId) -> Option<(usize, usize)> {
-        self.lanes
-            .iter()
-            .enumerate()
-            .find_map(|(i, l)| l.wins.iter().position(|w| *w == win).map(|j| (i, j)))
+        lane_of(&self.lanes, win)
     }
 
     fn remove_tile(&mut self, win: WinId) {
@@ -868,6 +914,47 @@ impl Layout for Smeary {
         }
     }
 
+    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        let (own, _) = self.lane_of(win)?;
+        let mut lanes = self.lanes.clone();
+        for (other, spot) in away {
+            if let Spot::Lane(spot) = spot {
+                put_back(&mut lanes, *other, spot);
+            }
+        }
+        let (lane, at) = lane_of(&lanes, win)?;
+        Some(Spot::Lane(LaneSpot {
+            size: lanes[lane].size,
+            mates: Beside::of(lanes[lane].wins.clone(), at),
+            lanes: Beside::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane),
+            cross: self.fixed_cross.get(&win).copied(),
+            view: (own == self.active).then_some(self.view_off),
+        }))
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
+        let Spot::Lane(spot) = spot else {
+            return false;
+        };
+        let empty = self.lanes.is_empty();
+        let Some((lane, new)) = put_back(&mut self.lanes, win, spot) else {
+            return false;
+        };
+        if new && lane <= self.active && !empty {
+            self.active += 1;
+        }
+        if let Some(cross) = spot.cross {
+            self.fixed_cross.insert(win, cross);
+        }
+        if let Some(view) = spot.view.filter(|_| view) {
+            self.active = lane;
+            self.view_off = view;
+            self.glide = None;
+        }
+        self.auto_handled.insert(win);
+        true
+    }
+
     fn keep_float(&mut self, win: WinId) -> bool {
         self.floating.insert(win);
         self.auto_handled.insert(win);
@@ -1357,6 +1444,55 @@ mod tests {
             });
         }
         s
+    }
+
+    /// Up to three of five windows leave the strip one after the other and are put back in any
+    /// order. Then the lanes are as they were, and the active one is the same all the time.
+    #[test]
+    fn windows_that_are_put_back_have_their_old_lanes() {
+        let strips: [&[&[WinId]]; 3] = [
+            &[&[1], &[2], &[3], &[4], &[5]],
+            &[&[1], &[2, 3, 4], &[5]],
+            &[&[1, 2], &[3], &[4, 5]],
+        ];
+        for lanes in strips {
+            for (leave, back) in crate::layout::ways_to_leave() {
+                let case = format!("{lanes:?}, leave {leave:?}, back {back:?}");
+                let mut s = strip(Axis::Horizontal, lanes);
+                for (i, lane) in s.lanes.iter_mut().enumerate() {
+                    lane.size = LaneSize::Fixed(300 + i as i32);
+                }
+                let sizes = |s: &Smeary| {
+                    let lanes = s.lanes.iter();
+                    lanes.map(|l| (l.wins.clone(), l.size)).collect::<Vec<_>>()
+                };
+                let before = sizes(&s);
+                let stays = (1..=5).find(|win| !leave.contains(win)).unwrap();
+                s.active = s.lane_of(stays).unwrap().0;
+                let mut away: Vec<(WinId, Spot)> = Vec::new();
+                for win in &leave {
+                    let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
+                    others.sort_by_key(|(win, _)| *win);
+                    let spot = s.spot(*win, &others).unwrap();
+                    s.remove_tile(*win);
+                    away.push((*win, spot));
+                }
+                for win in &back {
+                    let (_, spot) = away.iter().find(|(w, _)| w == win).unwrap();
+                    assert!(s.put_back(*win, spot, false), "{case}");
+                    assert_eq!(s.active, s.lane_of(stays).unwrap().0, "{case}");
+                }
+                let (win, spot) = &away[0];
+                assert!(!s.put_back(*win, spot, false), "it is there already");
+                assert_eq!(sizes(&s), before, "{case}");
+            }
+        }
+        // The only one.
+        let mut s = strip(Axis::Horizontal, &[&[1]]);
+        let spot = s.spot(1, &[]).unwrap();
+        s.remove_tile(1);
+        assert!(s.put_back(1, &spot, false));
+        assert_eq!((s.lanes.len(), s.active), (1, 0));
     }
 
     #[test]
