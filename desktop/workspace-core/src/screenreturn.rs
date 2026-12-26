@@ -257,11 +257,11 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether `window` was fullscreen on the screen that is gone.
-    pub(crate) fn covered_away(&self, window: &Window) -> bool {
+    /// Whether `window` was maximised on the screen that is gone, and not fullscreen.
+    pub(crate) fn maximised_away(&self, window: &Window) -> bool {
         crate::layout::window_state(window)
             .and_then(|s| self.away.get(&s.id))
-            .is_some_and(|a| a.fill == Some(Fill::Fullscreen))
+            .is_some_and(|a| a.fill == Some(Fill::Maximized))
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).

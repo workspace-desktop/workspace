@@ -3316,14 +3316,6 @@ impl WorkspaceCore {
                 if holds(&on) {
                     return None; // already this screen's window
                 }
-                // So is one that its app has yet to draw in the size it was asked for. One that
-                // was maximised and is the right one of two tiles reaches over the edge until
-                // then.
-                let size = crate::layout::planned_size(w).to_f64();
-                let at = self.space.element_location(w)?.to_f64();
-                if holds(&self.output_name_at(at + size.downscale(2.0).to_point())) {
-                    return None;
-                }
                 // Only move a window that some OTHER screen is holding. "This layout
                 // does not track it" is not evidence of anything on its own: a purely
                 // floating layout tracks nothing at all by design, and treating that as
@@ -3336,7 +3328,17 @@ impl WorkspaceCore {
                 if !misfiled {
                     return None;
                 }
-                Some((w.clone(), on))
+                // Its app may have yet to draw the size it was asked for. The right one of two
+                // tiles that was maximised before reaches over the edge until then. One that a
+                // returned monitor put back starts on that monitor, not on the one that holds it.
+                let at = self.space.element_location(w)?;
+                let size = crate::layout::planned_size(w);
+                let middle = at + Point::from((size.w / 2, size.h / 2));
+                let stays = self.layout_outputs().iter().any(|o| {
+                    let geo = self.space.output_geometry(o);
+                    geo.is_some_and(|g| g.contains(at) && g.contains(middle)) && holds(&o.name())
+                });
+                (!stays).then(|| (w.clone(), on))
             })
             .collect();
         for (window, output) in strays {

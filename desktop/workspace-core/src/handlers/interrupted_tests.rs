@@ -2918,28 +2918,100 @@ fn two_maximised_windows_come_back_as_tiles() {
     }
 }
 
-/// A window that the user no longer has maximised since its monitor sleeps stays where it is,
-/// also when it was fullscreen in between.
+/// A tile's monitor is back before its app has drawn the size for the wider one beside it. It
+/// is a tile of its own monitor again.
+#[test]
+fn a_tile_goes_back_before_its_app_has_drawn() {
+    let wide = |output: &Output| {
+        let size = (2600, 800).into();
+        let mode = smithay::output::Mode {
+            size,
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        smithay::desktop::layer_map_for_output(output).arrange();
+    };
+    for (mode, sleeps) in ["tiled", "mixed", "smeary"]
+        .into_iter()
+        .flat_map(|mode| [(mode, "DP-1"), (mode, "DP-2")])
+    {
+        let mut desk = Desk::new(mode);
+        let side = desk.side.clone();
+        if sleeps == "DP-1" {
+            wide(&side);
+        } else {
+            let state = desk.state();
+            let main = state.space.outputs().find(|o| o.name() == "DP-1").cloned();
+            wide(&main.unwrap());
+            side.change_current_state(None, None, None, Some((2600, 0).into()));
+            state.space.map_output(&side, (2600, 0));
+            desk.point((3000.0, 400.0));
+        }
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        let before = (desk.app.sizes[&slot], desk.at(&w));
+        assert_eq!(desk.screen(&w).as_deref(), Some(sleeps), "{mode}");
+        let gone = desk.screen_goes(sleeps, None);
+        assert_ne!(desk.app.sizes[&slot], before.0, "{mode}, {sleeps}");
+        let state = desk.state();
+        state.space.map_output(&gone, gone.current_location());
+        state.return_away();
+        state.arrange_all();
+        desk.pump();
+        let back = (desk.app.sizes[&slot], desk.at(&w));
+        assert_eq!(back, before, "{mode}, {sleeps}");
+    }
+}
+
+/// A floating window goes to the next screen when its app makes it so wide that its middle
+/// lies there.
+#[test]
+fn a_float_that_grows_over_the_edge_goes_to_the_next_screen() {
+    let mut desk = Desk::new("mixed");
+    let (slot, w) = desk.open();
+    desk.focus(&w);
+    desk.state().toggle_focused_window_float();
+    desk.ask(&w, (300, 200));
+    let state = desk.state();
+    state.space.map_element(w.clone(), (1000, 100), false);
+    state.arrange_all();
+    let id = window_state(&w).unwrap().id;
+    let holds = |desk: &mut Desk, name| {
+        let layout = desk.state().workspaces[0].layout(name);
+        layout.is_some_and(|l| l.tracks(id))
+    };
+    assert!(holds(&mut desk, "DP-1") && !holds(&mut desk, "DP-2"));
+    desk.draw_as(slot, (900, 200));
+    desk.state().arrange_all();
+    assert!(!holds(&mut desk, "DP-1") && holds(&mut desk, "DP-2"));
+}
+
+/// A window that was maximised when its monitor went to sleep, and that the user no longer
+/// has maximised since, stays where it is, also when it was fullscreen in between. One that
+/// was an ordinary window goes back, also when it was maximised in between.
 #[test]
 fn a_window_the_user_unmaximised_meanwhile_stays() {
     let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
     crate::state::with_test_layout(in_place, || {
-        for (mode, covers) in [
-            ("tiled", false),
-            ("tiled", true),
-            ("smeary", false),
-            ("smeary", true),
-            ("floating", false),
-            ("floating", true),
-        ] {
+        for (mode, (before, covers)) in ["tiled", "smeary", "floating"]
+            .into_iter()
+            .flat_map(|mode| [(true, false), (true, true), (false, false)].map(|how| (mode, how)))
+        {
             let mut desk = Desk::new(mode);
             let (slot, w) = desk.open();
             desk.draw(slot);
-            desk.windows[slot].2.set_maximized();
-            desk.pump();
-            desk.draw(slot);
+            if before {
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+                desk.draw(slot);
+            }
             let main = desk.screen_goes("DP-1", None);
             desk.draw(slot);
+            if !before {
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+                desk.draw(slot);
+            }
             if covers {
                 desk.windows[slot].2.set_fullscreen(None);
                 desk.pump();
@@ -2950,8 +3022,9 @@ fn a_window_the_user_unmaximised_meanwhile_stays() {
             desk.pump();
             desk.draw(slot);
             desk.screen_returns(&main);
+            let stays = if before { "DP-2" } else { "DP-1" };
             let screen = desk.screen(&w);
-            assert_eq!(screen.as_deref(), Some("DP-2"), "{mode}, {covers}");
+            assert_eq!(screen.as_deref(), Some(stays), "{mode}, {before}, {covers}");
         }
     });
 }
