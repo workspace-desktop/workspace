@@ -568,6 +568,46 @@ impl WorkspaceCore {
         }
     }
 
+    /// The app of `window` has changed it, which brought it to the front. If it covers the
+    /// window the user works in now, it goes behind that one, and its dialogs with it. It
+    /// stays in front while it is fullscreen, when it floats over a tile, and when it is a
+    /// dialog of that one.
+    pub(crate) fn keep_behind_focused(&mut self, window: &Window) {
+        let Some(focused) = self.focused_window() else {
+            return;
+        };
+        let mut stack: Vec<Window> = self.space.elements().cloned().collect();
+        let at = |w: &Window| stack.iter().position(|other| other == w);
+        let (Some(front), Some(changed)) = (at(&focused), at(window)) else {
+            return;
+        };
+        let tile = |w: &Window| {
+            let mut layouts = self.workspaces[self.active_workspace].layouts.values();
+            layout::window_state(w)
+                .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
+        };
+        let rect = |w: &Window| {
+            let loc = self.space.element_location(w).unwrap_or_default();
+            Rectangle::new(loc, layout::planned_size(w))
+        };
+        let is_dialog_of = |w: &Window, of: &Window| {
+            let parent = w.toplevel().and_then(|t| t.parent());
+            parent.is_some() && parent.as_ref() == of.toplevel().map(|t| t.wl_surface())
+        };
+        if changed <= front
+            || layout::is_fullscreen(window)
+            || (tile(&focused) && !tile(window))
+            || is_dialog_of(window, &focused)
+            || !rect(window).overlaps(rect(&focused))
+        {
+            return;
+        }
+        stack[front..=changed].sort_by_key(|w| (w != window, !is_dialog_of(w, window)));
+        layout::restore_stacking(&mut self.space, &stack, |_| false);
+        // The next click goes to the one in front, also when the pointer has not moved.
+        self.refresh_pointer_focus();
+    }
+
     /// `window` is back in the stash of the hidden workspace `idx`, at `loc`. Its layout
     /// takes it in where it had its tile (`spot`), or as the float it was, and leaves the
     /// other windows as they are. Returns false when that layout cannot.
@@ -1189,7 +1229,7 @@ impl WorkspaceCore {
         self.with_layout_on(&output, |layout, _space, _area| {
             layout.resize_gutter(&gutter, delta)
         });
-        self.arrange_all_in_grab();
+        self.arrange_all_in_callback();
         self.queue_redraw();
     }
 
@@ -1232,7 +1272,7 @@ impl WorkspaceCore {
         // straight back (a 2560-wide browser dropped on a 1080-wide portrait
         // screen bounced to the primary). The hand-over above set `reconcile_exempt`
         // for exactly this; a same-screen drop needs none.
-        self.arrange_all_in_grab();
+        self.arrange_all_in_callback();
         self.queue_redraw();
         // Tiles moved under a possibly-stationary cursor, but we're inside the grab's
         // pointer dispatch — defer the focus refresh to after it returns.
@@ -2737,7 +2777,7 @@ impl WorkspaceCore {
         };
 
         if target == self.active_workspace {
-            self.space.map_element(window.clone(), loc, true);
+            self.space.map_element(window.clone(), loc, false);
             if has_restore {
                 let floats = layout::window_state(window)
                     .filter(|_| decided)
@@ -2753,6 +2793,7 @@ impl WorkspaceCore {
                 self.cancel_pending_centre(window);
             }
             self.arrange_all();
+            self.keep_behind_focused(window);
             self.queue_redraw();
             self.refresh_pointer_focus();
             self.refresh_windows_snapshot();
