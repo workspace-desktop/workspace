@@ -1121,6 +1121,31 @@ fn a_new_floating_window_opens_in_the_middle() {
     assert_eq!(desk.at(&w), Some(middle));
 }
 
+/// Where everything floats, a window that is open already stays where the user had it.
+#[test]
+fn an_open_window_keeps_its_place_in_a_floating_layout() {
+    for mode in ["floating", "rio"] {
+        let mut desk = Desk::new(mode);
+        let (_, window) = desk.open();
+        let id = crate::layout::window_state(&window).unwrap().id as u32;
+        // On its screen, over the edge of it, and on the other one.
+        for at in [(200, 150), (1100, 650), (1500, 90)] {
+            let state = desk.state();
+            state.space.map_element(window.clone(), at, false);
+            assert!(state.minimize_window(&window));
+            assert!(state.restore_window_by_id(id));
+            assert_eq!(desk.at(&window), Some(at.into()), "{mode}, minimised");
+            let state = desk.state();
+            state.move_window_to_workspace(&window, 1);
+            state.move_window_to_workspace(&window, 0);
+            assert_eq!(desk.at(&window), Some(at.into()), "{mode}, moved back");
+        }
+        // The other screen takes it over: it lies inside that one.
+        assert!(desk.state().hand_window_to_output(&window, "DP-1"));
+        assert_eq!(desk.at(&window), Some((980, 90).into()), "{mode}");
+    }
+}
+
 /// Workspaces on the main screen only, and a maximised window gets its own.
 fn main_screen_only<R>(f: impl FnOnce() -> R) -> R {
     let layout = serde_json::json!({
