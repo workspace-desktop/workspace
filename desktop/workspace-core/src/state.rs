@@ -471,10 +471,9 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
-    /// Where the windows on changed screens were before an arrangement that still waits
-    /// for the user's yes (`DisplayState::pending_revert`).
-    pub unconfirmed:
-        Option<std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>>,
+    /// The windows before an arrangement that still waits for the user's yes
+    /// (`DisplayState::pending_revert`).
+    pub unconfirmed: Option<crate::screenreturn::Before>,
     /// The screens that are placed as copies of another one. `DisplayState::mirrors`
     /// already has the next arrangement while this one still stands.
     pub copies: std::collections::HashSet<String>,

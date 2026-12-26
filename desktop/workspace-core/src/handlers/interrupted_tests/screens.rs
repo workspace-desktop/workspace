@@ -406,12 +406,13 @@ fn an_unconfirmed_change_leaves_no_trace() {
         let moved = desk.float((1100, 500), (1500, 200));
         let before = [&large, &other].map(|w| desk.rect(w));
 
-        desk.state().unconfirmed = Some(Default::default());
+        desk.state().note_before();
         desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.5, (640, 0))]);
         for (slot, _) in [&large, &other, &moved] {
             desk.draw(*slot);
         }
         // Another try before the answer.
+        desk.state().note_before();
         desk.change(&[("DP-1", 4.0, (0, 0)), ("DP-2", 1.0, (320, 0))]);
         for (slot, _) in [&large, &other, &moved] {
             desk.draw(*slot);
@@ -422,7 +423,13 @@ fn an_unconfirmed_change_leaves_no_trace() {
         desk.button(ButtonState::Released);
         desk.pump();
         let id = desk.id(&moved);
-        assert!(!desk.state().unconfirmed.as_ref().unwrap().contains_key(&id));
+        assert!(!desk
+            .state()
+            .unconfirmed
+            .as_ref()
+            .unwrap()
+            .places
+            .contains_key(&id));
 
         desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
         desk.state().undo_unconfirmed();
@@ -436,21 +443,23 @@ fn an_unconfirmed_change_leaves_no_trace() {
         assert!(desk.state().restore_window_by_id(id));
         desk.pump();
         assert_eq!(desk.rect(&minimized).size, (1000, 700).into(), "{mode}");
-        if mode == "mixed" {
-            assert_eq!(desk.at(&minimized.1), Some((100, 30).into()));
+        if mode != "chill" {
+            assert_eq!(desk.at(&minimized.1), Some((100, 30).into()), "{mode}");
         }
     }
 }
 
 /// The arrangement nobody confirms has the first screen off or on. A monitor can wake up
 /// during the countdown, too. The windows end up on the screen they had, also the ones of
-/// a hidden workspace.
+/// a hidden workspace, and wait for the first one if it was off.
 #[test]
 fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
     const FULL: (f64, (i32, i32)) = (1.0, (1280, 0));
     const LARGE: (f64, (i32, i32)) = (1.5, (0, 0));
+    // The second screen while the first one is off from the start.
+    const ALONE: (f64, (i32, i32)) = (1.25, (1280, 0));
     type Story = fn(&mut Desk, &Output);
-    let stories: [(&str, bool, Story); 6] = [
+    let stories: [(&str, bool, Story); 8] = [
         ("off", true, |desk, first| desk.apply(first, None, LARGE)),
         ("off, then on", true, |desk, first| {
             desk.apply(first, None, LARGE);
@@ -468,16 +477,23 @@ fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
         ("on", false, |desk, first| {
             desk.apply(first, Some(1.0), (1.5, (1280, 0)))
         }),
+        ("on at another scale", false, |desk, first| {
+            desk.apply(first, Some(3.0), (1.5, (427, 0)))
+        }),
+        ("on, and nothing else", false, |desk, first| {
+            desk.apply(first, Some(3.0), ALONE)
+        }),
         ("asleep, then awake", true, |desk, first| {
             desk.state().unconfirmed = None;
             desk.screen_goes("DP-1", Some("DP-2"));
-            desk.state().unconfirmed = Some(Default::default());
+            desk.state().note_before();
             desk.apply(first, None, LARGE);
         }),
     ];
     main_screen_only(|| {
         for (story, on, trial) in stories {
             for mode in ["floating", "mixed", "tiled"] {
+                let what = format!("{story} {mode}");
                 let mut desk = Desk::new(mode);
                 let first = desk.state().space.outputs().next().unwrap().clone();
                 assert_eq!(first.name(), "DP-1");
@@ -487,40 +503,119 @@ fn going_back_leaves_windows_on_the_screen_that_is_on_again() {
                 };
                 let shown = open(&mut desk, (500, 400), (30, 350));
                 desk.state().activate_workspace(1);
+                let kind = LayoutKind::from_mode(mode).unwrap();
+                desk.state().set_workspace_layout(1, kind);
                 let hidden = open(&mut desk, (400, 300), (700, 90));
-                let mut place = desk.at(&hidden.1).unwrap();
-                desk.state().activate_workspace(0);
+                // The hidden one first: the workspace of the other one is open in between.
+                let look = |desk: &mut Desk| {
+                    [(1, &hidden), (0, &shown)].map(|(workspace, window)| {
+                        desk.state().activate_workspace(workspace);
+                        desk.pump();
+                        assert_eq!(desk.state().space.elements().count(), 1);
+                        desk.rect(window)
+                    })
+                };
+                let both = look(&mut desk);
+                let rest = if on { FULL } else { ALONE };
                 if !on {
-                    desk.apply(&first, None, FULL);
-                    place.x += 1280;
+                    desk.apply(&first, None, rest);
                 }
-                let before = desk.rect(&shown);
-                desk.state().unconfirmed = Some(Default::default());
+                let before = look(&mut desk);
+                desk.state().note_before();
                 trial(&mut desk, &first);
 
-                desk.apply(&first, on.then_some(1.0), FULL);
+                desk.apply(&first, on.then_some(1.0), rest);
                 desk.state().undo_unconfirmed();
                 desk.pump();
-                let what = format!("{story} {mode}");
-                assert_eq!(desk.rect(&shown), before, "{what}");
-                assert_eq!(desk.state().space.elements().count(), 1, "{what}");
-                desk.state().activate_workspace(1);
-                desk.pump();
-                assert_eq!(desk.at(&hidden.1), Some(place), "{what}");
+                assert_eq!(look(&mut desk), before, "{what}");
+                desk.apply(&first, Some(1.0), FULL);
+                let after = look(&mut desk);
+                assert_eq!(after[1], both[1], "{what}");
+                if mode != "tiled" {
+                    // No layout takes a tile of a hidden workspace back yet.
+                    assert_eq!(after[0], both[0], "{what}");
+                }
             }
         }
     });
 }
 
+/// Its own monitor sleeps, so this window waits on the first screen. That one goes off
+/// and on again: the window is there again, and it still waits for its monitor.
+#[test]
+fn a_window_that_waits_for_another_screen_goes_back_too() {
+    let mut desk = Desk::new("floating");
+    let first = desk.state().space.outputs().next().unwrap().clone();
+    let it = desk.float((500, 400), (30, 350));
+    let before = desk.rect(&it);
+    let id = desk.id(&it);
+    desk.state().note_before();
+    let mut waits = desk.state().unconfirmed.take().unwrap().places;
+    waits.get_mut(&id).unwrap().identity = "DP-3".into();
+    desk.state().away = waits;
+    desk.state().note_before();
+    desk.apply(&first, None, (1.5, (0, 0)));
+    desk.apply(&first, Some(1.0), (1.0, (1280, 0)));
+    assert_ne!(desk.rect(&it), before);
+    desk.state().undo_unconfirmed();
+    desk.pump();
+    assert_eq!(desk.rect(&it), before);
+    assert_eq!(desk.state().away[&id].identity, "DP-3");
+    // It does not wait any more once the user has moved it.
+    desk.state().note_before();
+    desk.drag(&it.1, (60.0, 60.0));
+    desk.button(ButtonState::Released);
+    desk.state().undo_unconfirmed();
+    assert!(desk.state().away.is_empty());
+}
+
+/// The first screen cannot show the new mode and goes dark. The countdown is over before
+/// it is back, and then its windows are as they were before the change.
+#[test]
+fn a_screen_that_is_back_after_the_countdown_has_its_windows_as_before() {
+    for mode in ["floating", "mixed", "tiled"] {
+        let mut desk = Desk::new(mode);
+        let it = match mode {
+            "tiled" => desk.tile(),
+            _ => desk.float((1000, 600), (100, 90)),
+        };
+        let before = desk.rect(&it);
+        desk.state().note_before();
+        desk.change(&[("DP-1", 3.0, (0, 0)), ("DP-2", 1.0, (427, 0))]);
+        desk.draw(it.0);
+        let first = desk.screen_goes("DP-1", Some("DP-2"));
+        desk.draw(it.0);
+        desk.apply(&first, None, (1.0, (1280, 0)));
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"), "{mode}");
+        desk.apply(&first, Some(1.0), (1.0, (1280, 0)));
+        assert_eq!(desk.rect(&it), before, "{mode}");
+        assert!(desk.state().away.is_empty(), "{mode}");
+    }
+}
+
 /// An app that cannot get as narrow as its tile lies half on the next screen, and that
-/// one takes its window. Nobody says yes, so it comes back.
+/// one takes its window. Nobody says yes, so it comes back, also from a screen where
+/// every window floats.
 #[test]
 fn a_wide_window_comes_back_from_the_next_screen() {
     for mode in ["tiled", "mixed", "smeary"] {
+        wide_window(mode, serde_json::json!({}));
+        wide_window(
+            mode,
+            serde_json::json!({ "outputs": { "DP-2": "floating" } }),
+        );
+    }
+}
+
+fn wide_window(mode: &str, layout: serde_json::Value) {
+    let what = format!("{mode} {layout}");
+    crate::state::with_test_layout(layout, || {
         let mut desk = Desk::new(mode);
         let tiles = [desk.tile(), desk.tile()];
         let before = tiles.each_ref().map(|w| desk.rect(w));
-        desk.state().unconfirmed = Some(Default::default());
+        desk.state().note_before();
         desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
         desk.draw_as(tiles[1].0, (700, 384));
         desk.state().arrange_all();
@@ -530,13 +625,58 @@ fn a_wide_window_comes_back_from_the_next_screen() {
             let layout = desk.data.state.workspaces[0].layout(name);
             layout.is_some_and(|l| l.tracks(id))
         };
-        assert!(holds(&desk, "DP-2"), "{mode}");
+        assert!(!holds(&desk, "DP-1"), "{what}");
+        assert_eq!(desk.screen(&tiles[1].1).as_deref(), Some("DP-2"), "{what}");
         desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
         desk.state().undo_unconfirmed();
         desk.pump();
-        assert!(holds(&desk, "DP-1") && !holds(&desk, "DP-2"), "{mode}");
-        assert_eq!(tiles.each_ref().map(|w| desk.rect(w)), before, "{mode}");
-    }
+        assert!(holds(&desk, "DP-1") && !holds(&desk, "DP-2"), "{what}");
+        assert_eq!(tiles.each_ref().map(|w| desk.rect(w)), before, "{what}");
+    });
+}
+
+/// The same, and the next screen goes dark during the countdown. The window is at home
+/// again, so it does not go there when that screen is back.
+#[test]
+fn a_wide_window_does_not_wait_for_the_next_screen() {
+    let mut desk = Desk::new("tiled");
+    let it = desk.tile();
+    let before = desk.rect(&it);
+    desk.state().note_before();
+    desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+    desk.draw_as(it.0, (1300, 384));
+    desk.state().arrange_all();
+    desk.pump();
+    assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+    let second = desk.screen_goes("DP-2", Some("DP-1"));
+    desk.change(&[("DP-1", 1.0, (0, 0))]);
+    desk.state().undo_unconfirmed();
+    desk.pump();
+    assert_eq!(desk.rect(&it), before);
+    desk.state().space.map_output(&second, (1280, 0));
+    desk.state().return_away();
+    desk.state().arrange_all();
+    desk.pump();
+    assert_eq!(desk.rect(&it), before);
+}
+
+/// Nobody says yes to a change of the first screen. What happened on the other one in
+/// the meantime has nothing to do with it.
+#[test]
+fn going_back_leaves_the_other_screen_alone() {
+    let mut desk = Desk::new("chill");
+    let one = desk.float((500, 400), (1500, 200));
+    desk.state().note_before();
+    desk.change(&[("DP-1", 2.0, (0, 0))]);
+    desk.point((1900.0, 700.0));
+    let two = desk.tile();
+    assert_eq!(desk.screen(&two.1).as_deref(), Some("DP-2"));
+    let beside = desk.rect(&one);
+    assert_ne!(beside.loc, (1500, 200).into());
+    desk.change(&[("DP-1", 1.0, (0, 0))]);
+    desk.state().undo_unconfirmed();
+    desk.pump();
+    assert_eq!(desk.rect(&one), beside);
 }
 
 /// Nobody says yes, but the user put this window on the other screen meanwhile.
@@ -563,10 +703,17 @@ fn a_window_the_user_sent_to_another_screen_stays_there() {
     for send in [in_overview as fn(&mut Desk), with_voice] {
         let mut desk = Desk::new("floating");
         let it = desk.float((900, 600), (190, 100));
-        desk.state().unconfirmed = Some(Default::default());
+        desk.state().note_before();
         desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
         let id = desk.id(&it);
-        let noted = |desk: &mut Desk| desk.state().unconfirmed.as_ref().unwrap().contains_key(&id);
+        let noted = |desk: &mut Desk| {
+            desk.state()
+                .unconfirmed
+                .as_ref()
+                .unwrap()
+                .places
+                .contains_key(&id)
+        };
         assert!(noted(&mut desk));
         send(&mut desk);
         assert!(!noted(&mut desk));
@@ -583,7 +730,7 @@ fn a_tile_goes_back_to_the_room_it_has_by_now() {
     let [closes, stays] = [desk.open(), desk.open()];
     desk.draw(closes.0);
     desk.draw(stays.0);
-    desk.state().unconfirmed = Some(Default::default());
+    desk.state().note_before();
     desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
     let (_, xdg, top) = &desk.windows[closes.0];
     top.destroy();

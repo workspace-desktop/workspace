@@ -1146,7 +1146,7 @@ impl crate::state::WorkspaceCore {
             .take()
             .unwrap_or_else(|| self.displays.desired.clone());
 
-        self.unconfirmed.get_or_insert_with(HashMap::new);
+        self.note_before();
         self.displays.apply_request(&validated);
         crate::udev::realize_output_config(self);
         if let Some(problem) = crate::udev::verify_realized(self) {

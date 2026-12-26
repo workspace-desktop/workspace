@@ -18,11 +18,14 @@
 //! A screen that stays can get another scale, mode, rotation or place. Its windows are
 //! noted the same way before that, the hidden and minimised ones too, and
 //! [`WorkspaceCore::follow_screens`] puts them back on it. A float keeps its share of
-//! the free room around it and shrinks only if it no longer fits. A change that nobody
-//! confirms leaves no trace: [`WorkspaceCore::undo_unconfirmed`]. The pointer stays at
+//! the free room around it and shrinks only if it no longer fits. The pointer stays at
 //! its spot on the screen too.
+//!
+//! A change that waits for the user's yes can take several steps, and screens can come
+//! and go in between. So [`Before`] has every window as it was before the first one, and
+//! [`WorkspaceCore::undo_unconfirmed`] goes back to that when nobody confirms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smithay::desktop::{Space, Window};
 use smithay::output::Output;
@@ -63,6 +66,16 @@ pub struct Away<W = Window> {
 pub(crate) struct Places {
     windows: HashMap<WinId, Away>,
     pointer: Option<PointerPlace>,
+}
+
+/// The windows as they were before a change that waits for the user's yes.
+pub struct Before {
+    /// Where each one was. The identity is the name of its screen.
+    pub(crate) places: HashMap<WinId, Away>,
+    /// The ones that waited for a screen to come back.
+    away: HashMap<WinId, Away>,
+    /// The ones whose screen went or changed since.
+    moved: HashSet<WinId>,
 }
 
 struct PointerPlace {
@@ -295,7 +308,8 @@ impl WorkspaceCore {
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             self.away.remove(&id);
             if let Some(before) = &mut self.unconfirmed {
-                before.remove(&id);
+                before.places.remove(&id);
+                before.away.remove(&id);
             }
         }
     }
@@ -373,6 +387,18 @@ impl WorkspaceCore {
         }
     }
 
+    /// A change is about to come that waits for the user's yes: note every window. A
+    /// second one before the answer goes back to the same notes.
+    pub(crate) fn note_before(&mut self) {
+        if self.unconfirmed.is_none() {
+            self.unconfirmed = Some(Before {
+                places: self.note_places().windows,
+                away: self.away.clone(),
+                moved: HashSet::new(),
+            });
+        }
+    }
+
     /// Screens changed in place, and `places` is from before that. Puts the windows of
     /// each one back on it, and the pointer. An arrange has to follow: the layouts still
     /// have to place their tiles. Returns whether a window moved.
@@ -385,17 +411,17 @@ impl WorkspaceCore {
         let pointer = places.pointer.as_ref();
         let pointer = pointer.and_then(|p| Some((p, moved(&p.on, p.screen)?)));
         let mut windows = places.windows;
+        if let Some(before) = &mut self.unconfirmed {
+            let same = |a: &Away| screens.iter().any(|s| s.0 == a.identity && s.2 == a.screen);
+            let other = windows.iter().filter(|(_, a)| !same(a));
+            before.moved.extend(other.map(|(id, _)| *id));
+        }
         windows.retain(|_, away| moved(&away.identity, away.screen).is_some());
         if pointer.is_some() || !windows.is_empty() {
             self.end_stale_grab();
         }
         if let Some((place, now)) = pointer {
             self.pointer_follows(place, now);
-        }
-        if let Some(before) = &mut self.unconfirmed {
-            for (id, away) in &windows {
-                note(before, *id, away.clone());
-            }
         }
         let back = due(&windows, &screens);
         self.put_back(back, true, |_, id| windows.remove(&id))
@@ -442,14 +468,34 @@ impl WorkspaceCore {
         if self.displays.pending_revert.is_some() {
             return;
         }
-        let Some(mut before) = self.unconfirmed.take() else {
+        let Some(before) = self.unconfirmed.take() else {
             return;
         };
-        before.retain(|_, away| away.window.alive());
-        let back = due(&before, &self.screens_by_name());
-        if self.put_back(back, true, |_, id| before.remove(&id)) {
-            self.arrange_all();
+        let mut places = before.places;
+        // The screen of these went during the change and is still off. They wait for the
+        // place from before the change, not for the one it gave them.
+        for (id, away) in &mut self.away {
+            if let Some(was) = places.get(id) {
+                let identity = std::mem::take(&mut away.identity);
+                *away = was.clone();
+                away.identity = identity;
+            }
         }
+        // These waited for a screen already. They go there if it is on by now. If not,
+        // they wait on, for the place they had there.
+        let waited: HashSet<WinId> = before.away.keys().copied().collect();
+        self.away.extend(before.away);
+        self.return_away();
+        let home = |id: &WinId| waited.contains(id) && !self.away.contains_key(id);
+        places.retain(|id, a| a.window.alive() && before.moved.contains(id) && !home(id));
+        let back = due(&places, &self.screens_by_name());
+        self.put_back(back, true, |core, id| {
+            if !waited.contains(&id) {
+                core.away.remove(&id);
+            }
+            places.remove(&id)
+        });
+        self.arrange_all();
     }
 
     /// Put each window of `back` on its screen, with what `take` has noted about it.
@@ -469,18 +515,7 @@ impl WorkspaceCore {
             let Some(away) = take(self, id) else {
                 continue;
             };
-            if !self.return_one(&away, &name, screen, in_place) {
-                continue;
-            }
-            moved = true;
-            // Its own screen is on again before the user said yes. From now on its place
-            // there counts, not the one on the screen that had it in between.
-            if let Some(before) = self.unconfirmed.as_mut().filter(|_| !in_place) {
-                if before.get(&id).is_none_or(|had| had.identity != name) {
-                    let identity = name;
-                    before.insert(id, Away { identity, ..away });
-                }
-            }
+            moved |= self.return_one(&away, &name, screen, in_place);
         }
         if moved {
             // `map_element` raised each window it placed: put the stack back.
@@ -618,9 +653,12 @@ impl WorkspaceCore {
             // too: that layout would choose another place for it.
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             // Reconcile only moves windows some layout holds. The one that floated this
-            // window until now holds none, and the layout here starts out empty.
+            // window until now holds none, and the layout here starts out empty or lost it.
             let unheld = !tracked && !self.screen_kind(name).floats_everything();
-            let arrives = !in_place && (elsewhere || unheld);
+            let arrives = match in_place {
+                true => unheld && away.floats.is_some(),
+                false => unheld || elsewhere,
+            };
             let moves_over = held && (elsewhere || !tile);
             let handed = mapped
                 && (arrives || moves_over)
