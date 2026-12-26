@@ -1305,6 +1305,116 @@ fn a_maximised_window_on_a_side_screen_leaves_no_workspace_behind() {
     });
 }
 
+/// The main monitor goes to sleep while a window there has a workspace for itself. The other
+/// screen is the main one meanwhile, and has its old layout once that monitor is back.
+#[test]
+fn a_side_screen_that_was_the_main_one_gets_its_layout_back() {
+    main_screen_only(|| {
+        for mode in ["chill", "mixed", "tiled", "smeary"] {
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            let mut desk = Desk::new(mode);
+            let (slot, _) = desk.open();
+            desk.point((1500.0, 400.0));
+            let (beside, w) = desk.open();
+            desk.draw(beside);
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            assert_eq!(desk.state().fullscreen_origins.len(), 1);
+            let id = window_state(&w).unwrap().id;
+            let seen = |desk: &Desk| {
+                let state = &desk.data.state;
+                let ws = &state.workspaces[state.active_workspace];
+                let layout = ws.layout("DP-2").unwrap();
+                let held = layout.tracks(id).then(|| layout.floats(id));
+                (ws.kinds["DP-2"], held, desk.at(&w), desk.app.sizes[&beside])
+            };
+            let before = seen(&desk);
+            assert_eq!(before.0, kind);
+
+            let main = desk.screen_goes("DP-1", None);
+            for slot in [slot, beside] {
+                desk.draw(slot);
+            }
+            assert_eq!(seen(&desk).0, LayoutKind::Floating);
+            desk.screen_returns(&main);
+            for slot in [slot, beside] {
+                desk.draw(slot);
+            }
+            assert_eq!(seen(&desk), before, "{mode}");
+
+            // The window beside it goes fullscreen while its screen is the main one, and
+            // stays there.
+            desk.windows[slot].2.unset_fullscreen();
+            desk.pump();
+            desk.screen_goes("DP-1", None);
+            desk.windows[beside].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(beside);
+            assert_eq!(seen(&desk).0, LayoutKind::Floating);
+            desk.screen_returns(&main);
+            assert_eq!(seen(&desk).0, kind);
+        }
+    });
+}
+
+/// The other screen keeps the mode of the ordinary workspace that was open last, also
+/// when the window with a workspace for itself came from another one.
+#[test]
+fn a_side_screen_keeps_the_mode_of_the_last_ordinary_workspace() {
+    main_screen_only(|| {
+        for mode in ["floating", "tiled"] {
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            let mut desk = Desk::new(mode);
+            desk.open();
+            desk.point((1500.0, 400.0));
+            let (beside, w) = desk.open();
+            desk.draw(beside);
+            // The next workspace groups its windows. One of them goes fullscreen.
+            desk.state().activate_workspace(1);
+            desk.point((600.0, 400.0));
+            desk.open();
+            let (slot, _) = desk.open();
+            desk.draw(slot);
+            assert_eq!(desk.state().workspaces[1].kinds["DP-2"], LayoutKind::Chill);
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            let home = desk.state().active_workspace;
+            assert_eq!(home, 2);
+
+            desk.state().activate_workspace(0);
+            if mode == "floating" {
+                desk.state().snap_to_zone(&w, crate::snap::SnapZone::Left);
+            }
+            desk.pump();
+            desk.draw(beside);
+            let seen = |desk: &Desk| {
+                let state = &desk.data.state;
+                let ws = &state.workspaces[state.active_workspace];
+                let snap = crate::snap::record(&w).map(|r| r.placed);
+                (ws.kinds["DP-2"], snap, desk.at(&w), desk.app.sizes[&beside])
+            };
+            let before = seen(&desk);
+            assert_eq!((before.0, before.1.is_some()), (kind, mode == "floating"));
+
+            desk.state().activate_workspace(home as u32);
+            desk.pump();
+            assert_eq!(seen(&desk), before, "{mode}");
+            // Also when the window's own workspace or its old one gets another mode.
+            desk.state().set_workspace_layout_by_user(home, kind);
+            desk.state()
+                .set_workspace_layout_by_user(1, LayoutKind::Rows);
+            desk.pump();
+            assert_eq!(seen(&desk), before, "{mode}");
+            let main = desk.screen_goes("DP-1", None);
+            desk.screen_returns(&main);
+            desk.draw(beside);
+            assert_eq!(seen(&desk), before, "{mode}");
+        }
+    });
+}
+
 /// A monitor that sleeps can drop off its port for a moment. The windows wait on the
 /// screen that is the main one meanwhile, each on its workspace, and go back.
 #[test]
