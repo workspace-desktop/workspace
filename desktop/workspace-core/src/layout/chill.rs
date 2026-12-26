@@ -253,6 +253,14 @@ fn crowded(space: &Space<Window>) -> bool {
 }
 
 impl Chill {
+    pub fn from_snapshot(snap: &LayoutSnapshot) -> Self {
+        Self {
+            inner: Floating::from_snapshot(snap),
+            awaiting: snap.undrawn(),
+            ..Self::default()
+        }
+    }
+
     /// Whether an adopted window `id` is one this group already holds, so it
     /// stays where it is: a member of the group, and (`here`) not a dialog and
     /// still with its centre on this screen.
@@ -274,6 +282,7 @@ impl Chill {
             .collect();
         for (id, w) in found {
             self.joining.remove(&id);
+            self.awaiting.remove(&id);
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
@@ -282,6 +291,8 @@ impl Chill {
                 continue;
             }
             if Mixed::has_size(&w) && !is_fullscreen_or_maximized(&w) {
+                // The group gives it its place, not the floating layout.
+                self.inner.cancel_recenter(id);
                 // Too big for this screen: shrunk to fit it, as adopt does.
                 let fitted = super::fit_within(size, area.rect.size);
                 if fitted != size {

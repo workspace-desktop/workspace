@@ -287,6 +287,7 @@ impl Smeary {
             }
             s.auto_handled.insert(*id);
         }
+        s.needs_recenter = &s.floating & &snap.undrawn();
         s.lanes = by_node
             .into_iter()
             .map(|(_, wins)| Lane {
