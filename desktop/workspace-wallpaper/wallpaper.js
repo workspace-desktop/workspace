@@ -261,7 +261,7 @@ function decodeForScreen(path, mode, target) {
 }
 
 // The image widget for a mode: a tiled DrawingArea, or a Gtk.Picture. Returns null if the
-// image can't be loaded (caller falls back to the solid color).
+// image can't be loaded (the caller then shows the desktop without an image).
 function makeImageWidget(path, mode, target) {
     if (mode === 'tile') {
         const pixbuf = decodeTile(path, target);
@@ -311,7 +311,7 @@ function decodeTile(path, target) {
     // No screen size means no monitor has been reported, so nothing is visible
     // that a tile could cover. Decoding anyway would either hold the whole source
     // (a valid 100 Mpx file is 400 MB) or guess a crop that is wrong on a large
-    // screen. The caller falls back to the solid colour, and the rebuild that
+    // screen. The caller shows the desktop without an image, and the rebuild that
     // follows the first monitor decodes at that monitor's size.
     if (!(w > 0 && h > 0)) return null;
     const key = `${path}|tile|${w}x${h}|${textureMtime(path)}`;
@@ -534,7 +534,7 @@ function globalFolderPick(wp, theme) {
 
 // The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
 // set, else the global folder slideshow/random/static or single image. Returns null when
-// nothing is available (caller shows the solid color).
+// nothing is available (the caller then shows the desktop without an image).
 function makeContent(wp, theme, mode, connector, ws, target) {
     // A per-workspace image override wins over the global source — it's always a single
     // static image for that workspace. A missing file falls through to the global source
@@ -574,11 +574,13 @@ function makeContent(wp, theme, mode, connector, ws, target) {
     return path ? makeImageWidget(path, mode, target) : null;
 }
 
-// A subtle solid background when no image is set, so the desktop isn't bare.
+// What shows without an image: the accent color, darker towards the bottom. Beside an
+// image that leaves margins, a quiet solid color.
 function installFallbackCss() {
     const css = new Gtk.CssProvider();
     css.load_from_data(
         '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }' +
+        '.wp-none { background-image: linear-gradient(to bottom, @workspace_accent, mix(@workspace_accent, black, 0.6)); }' +
         // The edit-mode HUD: a floating dark card matching the shell's menus. The
         // panel colours follow shell.transparency, and workspace-core blurs behind the
         // HUD's namespace like the other shell surfaces (blur.rs).
@@ -914,7 +916,6 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     // The wallpaper image rides ABOVE it as an overlay child, so a per-workspace swap can
     // add the new image on top before removing the old one (no color flash between).
     const base = new Gtk.Box();
-    base.add_css_class(theme === 'dark' ? 'wp-dark' : 'wp-light');
     const overlay = new Gtk.Overlay();
     overlay.set_child(base);
     win.set_child(overlay);
@@ -923,6 +924,9 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
     let curKey = null;
     let closed = false;
     let iconsWidget = null; // set below; must stay ABOVE every content swap
+    const paintBase = () => {
+        base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light', ...(curContent ? [] : ['wp-none'])];
+    };
     // Swap this monitor's wallpaper to workspace `wsIdx`, unless it resolves to the same
     // wallpaper (then keep the current widget so a running slideshow isn't restarted).
     const applyWorkspace = (wsIdx) => {
@@ -936,7 +940,8 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
             if (curContent._slideTimer) GLib.source_remove(curContent._slideTimer);
             overlay.remove_overlay(curContent);
         }
-        curContent = next; // null → the base color shows through
+        curContent = next; // null → the base shows through
+        paintBase();
         // The image just landed on top of everything — Overlay has no raise
         // API, so re-adding the icons layer is how it stays above the content.
         // An open icon popover must not ride through the unparent (criticals);
@@ -987,7 +992,7 @@ function buildOne(wp, theme, mode, monitor, connector, ws, primary, target = nul
             get closed() { return closed; },
             get current() { return curKey; },
             due: () => contentKey(wp, theme, connector, activeWs),
-            look: () => { base.css_classes = [theme === 'dark' ? 'wp-dark' : 'wp-light']; },
+            look: paintBase,
             show,
             drop: content => { if (content?._slideTimer) GLib.source_remove(content._slideTimer); },
         }, key, next);

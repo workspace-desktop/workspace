@@ -780,7 +780,8 @@ monitor, behind all windows. Rendered by `workspace-wallpaper`.
 - `default` and each `outputs.<connector>` entry is **either** a string (one image) **or**
   `{ "light": …, "dark": … }`.
 - Per monitor, the image resolves: the `outputs.<connector>` override → `default`. No image
-  set → a subtle solid color.
+  set → your accent color, darker towards the bottom, or the color a theme gives
+  `.wp-dark` and `.wp-light`.
 - `theme: "auto"` follows the GNOME color-scheme (dark/light); set `dark`/`light` to force it.
 
 ### Per-workspace wallpaper
@@ -837,7 +838,7 @@ Set `"source": "folder"` to draw from a directory of images instead of a fixed f
   directory (usually `~/Pictures`); `~` is expanded in explicit paths. A missing/empty dark
   folder falls back to the light one.
 - All images use the same `mode`. `slideshow` crossfades on a timer; `random` picks one at
-  startup; `static` shows the first (sorted by name). Empty folder → the solid color.
+  startup; `static` shows the first (sorted by name). Empty folder → as without an image.
 - Folder mode applies to every monitor; the per-output `outputs.<connector>` overrides only
   apply in the single-image (`source: "image"`) mode.
 
@@ -1705,7 +1706,7 @@ using the machine.
 
 ```jsonc
 "shell": {
-  "accent": "#3584e4",   // accent color of switches, sliders and highlights
+  "accent": "#3584e4",   // color of switches, sliders, highlights and the desktop without a wallpaper
   "applyAppearanceToApps": true, // hand the accent to other apps (see below)
   "styleGtkApps": false, // restyle other GTK apps (see "Styles for other apps")
   "styleQtApps": false,  // restyle other Qt apps, needs qt6ct
