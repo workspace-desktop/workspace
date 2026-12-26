@@ -1,5 +1,6 @@
 use super::auth::User;
-use image::{imageops::FilterType, DynamicImage, ImageReader};
+use image::metadata::Orientation;
+use image::{imageops::FilterType, DynamicImage, ImageDecoder, ImageReader};
 use std::{
     ffi::CStr,
     fs::OpenOptions,
@@ -75,7 +76,9 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn read_image(path: &Path) -> Option<DynamicImage> {
+/// The picture in a file, and how to turn it the way up the camera held it. Scale it down
+/// before that: turning a large one takes as much memory again.
+fn read_image(path: &Path) -> Option<(DynamicImage, Orientation)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -92,8 +95,13 @@ fn read_image(path: &Path) -> Option<DynamicImage> {
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().ok()
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    // The rest is what `ImageReader::decode` does.
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Some((DynamicImage::from_decoder(decoder).ok()?, turn))
 }
 
 fn wallpaper(wp: &serde_json::Value, output: &str) -> Option<PathBuf> {
@@ -158,9 +166,10 @@ impl Ui {
         let [r, g, b] = workspace_core::accent::parse(Some(&doc));
         let avatar = read_image(&Path::new("/var/lib/AccountsService/icons").join(user.login()))
             .or_else(|| read_image(&home()?.join(".face")))
-            .map(|img| {
-                img.resize_to_fill(94, 94, FilterType::Triangle)
-                    .into_rgba8()
+            .map(|(img, turn)| {
+                let mut small = img.resize_to_fill(94, 94, FilterType::Triangle);
+                small.apply_orientation(turn);
+                small.into_rgba8()
             });
         let accent = Color::from_rgba(r, g, b, 1.0).unwrap_or(Color::WHITE);
         let initials = user
@@ -198,8 +207,8 @@ impl Ui {
         if self.blurred_wall.as_ref().is_some_and(|(p, _)| p == &path) {
             return self.blurred_wall.as_ref().map(|(_, img)| img);
         }
-        let image = read_image(&path)?;
-        let small = fast_thumbnail_rgba(&image, 152, 152);
+        let (image, turn) = read_image(&path)?;
+        let mut small = DynamicImage::ImageRgba8(fast_thumbnail_rgba(&image, 152, 152));
         // Free the full-resolution decoded wallpaper immediately and return
         // freed heap pages to the OS before allocating anything else.
         drop(image);
@@ -207,6 +216,7 @@ impl Ui {
         unsafe {
             libc::malloc_trim(0);
         }
+        small.apply_orientation(turn);
         let mut rgba = image::imageops::blur(&small, 5.5);
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 255;
@@ -416,6 +426,30 @@ mod tests {
         assert_eq!(background_buffer_size(1440, 2560), (90, 160));
         assert_eq!(background_buffer_size(100, 80), (100, 80));
         assert_eq!(background_buffer_size(1, 4000), (1, 160));
+    }
+
+    /// A camera held upright stores the picture on its side and notes that.
+    #[test]
+    fn a_picture_comes_with_the_way_to_turn_it() {
+        use image::ImageEncoder;
+        let stored = image::RgbImage::new(64, 32);
+        let name = format!("workspace-lock-picture-{}.jpg", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        for (note, turn) in [(1, Orientation::NoTransforms), (6, Orientation::Rotate90)] {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
+            // One entry: tag 0x0112, a short.
+            let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend([note, 0, 0, 0, 0, 0, 0, 0]);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder
+                .write_image(&stored, 64, 32, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let (picture, turned) = read_image(&path).unwrap();
+            assert_eq!((picture.width(), picture.height()), (64, 32));
+            assert_eq!(turned, turn);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
