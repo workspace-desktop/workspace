@@ -322,6 +322,7 @@ impl WorkspaceCore {
         // or drag-retiled, the next window opened there tiled full-screen on top of
         // them, and switching back re-tiled them from the old tree so they jumped.
         // Hand the entry over so the tree follows the windows it describes.
+        let mut unheld = Vec::new();
         if only_primary && target != self.active_workspace {
             let moving: Vec<String> = self.workspaces[self.active_workspace]
                 .layouts
@@ -339,13 +340,21 @@ impl WorkspaceCore {
                     // only way to get one is an out-of-band write (Workspaces1.SetLayout
                     // against an inactive workspace) and silence would make that
                     // impossible to explain.
-                    if self.workspaces[target].layouts.contains_key(&name) {
+                    if let Some(stale) = self.workspaces[target].layouts.get(&name) {
                         tracing::debug!(
                             output = %name,
                             from = self.active_workspace,
                             to = target,
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
+                        // That screen was the main one for a while. The windows it had
+                        // then are back on this one, and still need a layout.
+                        for (window, _) in &self.workspaces[target].stashed {
+                            let id = crate::layout::window_state(window).map(|s| s.id);
+                            if let Some(id) = id.filter(|id| stale.tracks(*id)) {
+                                unheld.push((window.clone(), stale.floats(id)));
+                            }
+                        }
                     }
                     // A layout without a recorded kind was built in the workspace's own.
                     let kind = moved_kind.unwrap_or(self.workspaces[self.active_workspace].kind);
@@ -393,6 +402,9 @@ impl WorkspaceCore {
         // Let the target workspace's layout reflow on entry. Floating places the
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
+        for (window, floats) in unheld {
+            self.hand_window_to_output_as(&window, &primary, Some(floats));
+        }
         self.arrange_all();
 
         // Activate the topmost restored window (space.elements() yields
@@ -2466,6 +2478,7 @@ impl WorkspaceCore {
     pub(crate) fn leave_side_screen_homes(&mut self) {
         if self.fullscreen_origins.is_empty()
             || !crate::state::layout_config().workspaces_only_on_primary
+            || self.unconfirmed.is_some()
         {
             return;
         }

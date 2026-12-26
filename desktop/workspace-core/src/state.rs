@@ -3167,7 +3167,9 @@ impl WorkspaceCore {
             Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         >,
     ) {
-        if !layout_config().workspaces_only_on_primary {
+        // Which screen is the main one can still change back. The workspace of a window
+        // that left it would be gone by then.
+        if !layout_config().workspaces_only_on_primary || self.unconfirmed.is_some() {
             return;
         }
         let active = self.active_workspace;

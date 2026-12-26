@@ -76,6 +76,10 @@ pub struct Before {
     away: HashMap<WinId, Away>,
     /// The ones whose screen went or changed since.
     moved: HashSet<WinId>,
+    /// Which monitor each screen was, see [`output_identity`].
+    monitors: HashMap<String, String>,
+    /// The main screen.
+    main: String,
 }
 
 struct PointerPlace {
@@ -231,6 +235,13 @@ pub fn state_kept<W>(away: &Away<W>, fill: Option<Fill>, compositor_fullscreen: 
     away.fill == fill && away.compositor_fullscreen == compositor_fullscreen
 }
 
+/// [`state_kept`] for the window as it is now.
+fn as_noted(away: &Away) -> bool {
+    let fill = crate::screenfit::fill_of(&away.window).map(|(fill, _)| fill);
+    let compositor = fill.is_some() && crate::compositor_fullscreen::is_on(&away.window);
+    state_kept(away, fill, compositor)
+}
+
 /// `window` at `loc` on `output`, as it is now.
 fn noted(
     window: &Window,
@@ -333,24 +344,25 @@ impl WorkspaceCore {
             return false;
         }
         self.away.retain(|_, a| a.window.alive());
-        let screens: Vec<(String, String, Rectangle<i32, Logical>)> = self
-            .layout_outputs()
-            .iter()
-            .filter_map(|o| {
-                let identity = output_identity(o, &self.displays);
-                Some((identity, o.name(), self.space.output_geometry(o)?))
-            })
-            .collect();
-        let back = due(&self.away, &screens);
+        let back = due(&self.away, &self.live_screens(|o| self.monitor_of(o)));
         self.put_back(back, false, |core, id| core.away.remove(&id))
     }
 
-    /// Every live screen by its connector, for [`due`].
-    fn screens_by_name(&self) -> Vec<(String, String, Rectangle<i32, Logical>)> {
-        self.layout_outputs()
-            .iter()
-            .filter_map(|o| Some((o.name(), o.name(), self.space.output_geometry(o)?)))
-            .collect()
+    /// Every live screen by what `identity` says, for [`due`].
+    fn live_screens(
+        &self,
+        identity: impl Fn(&Output) -> String,
+    ) -> Vec<(String, String, Rectangle<i32, Logical>)> {
+        let live = self.layout_outputs();
+        let live = live.iter().filter_map(|o| {
+            let screen = self.space.output_geometry(o)?;
+            Some((identity(o), o.name(), screen))
+        });
+        live.collect()
+    }
+
+    fn monitor_of(&self, output: &Output) -> String {
+        output_identity(output, &self.displays)
     }
 
     /// Where every window is and the pointer, for [`Self::follow_screens`]. A screen
@@ -391,10 +403,16 @@ impl WorkspaceCore {
     /// second one before the answer goes back to the same notes.
     pub(crate) fn note_before(&mut self) {
         if self.unconfirmed.is_none() {
+            let screens = self.live_screens(|o| self.monitor_of(o));
+            let monitors = screens
+                .into_iter()
+                .map(|(monitor, name, _)| (name, monitor));
             self.unconfirmed = Some(Before {
                 places: self.note_places().windows,
                 away: self.away.clone(),
                 moved: HashSet::new(),
+                monitors: monitors.collect(),
+                main: self.main_screen.clone(),
             });
         }
     }
@@ -403,7 +421,7 @@ impl WorkspaceCore {
     /// each one back on it, and the pointer. An arrange has to follow: the layouts still
     /// have to place their tiles. Returns whether a window moved.
     pub(crate) fn follow_screens(&mut self, places: Places) -> bool {
-        let screens = self.screens_by_name();
+        let screens = self.live_screens(Output::name);
         let moved = |name: &str, was: Rectangle<i32, Logical>| {
             let on = screens.iter().find(|(on, _, _)| on == name);
             on.map(|(_, _, now)| *now).filter(|now| *now != was)
@@ -412,8 +430,12 @@ impl WorkspaceCore {
         let pointer = pointer.and_then(|p| Some((p, moved(&p.on, p.screen)?)));
         let mut windows = places.windows;
         if let Some(before) = &mut self.unconfirmed {
+            // With a screen more or less, windows come to the others or leave them. Chill
+            // moves the ones that were there then.
+            let known = |name: &String| before.monitors.contains_key(name);
+            let all = screens.len() == before.monitors.len() && screens.iter().all(|s| known(&s.0));
             let same = |a: &Away| screens.iter().any(|s| s.0 == a.identity && s.2 == a.screen);
-            let other = windows.iter().filter(|(_, a)| !same(a));
+            let other = windows.iter().filter(|(_, a)| !all || !same(a));
             before.moved.extend(other.map(|(id, _)| *id));
         }
         windows.retain(|_, away| moved(&away.identity, away.screen).is_some());
@@ -461,40 +483,74 @@ impl WorkspaceCore {
         self.queue_redraw();
     }
 
+    /// The change stays. What waited for that comes now, see
+    /// `WorkspaceCore::reclaim_side_screen_stashes`.
+    pub(crate) fn keep_screens(&mut self) {
+        if self.unconfirmed.take().is_some() {
+            self.arrange_all();
+        }
+    }
+
     /// The arrangement that waited for the user's yes is gone again. Every window it
-    /// moved goes back where it was, unless the user moved it since. Not before the
-    /// arrange: Chill centres its windows once more there.
+    /// moved goes back where it was, unless the user moved it since. If its screen is off
+    /// by now, it goes where it would have gone without the change, and waits for that
+    /// screen. Not before the arrange: Chill centres its windows once more there.
     pub(crate) fn undo_unconfirmed(&mut self) {
         if self.displays.pending_revert.is_some() {
             return;
         }
-        let Some(before) = self.unconfirmed.take() else {
+        let Some(mut before) = self.unconfirmed.take() else {
             return;
         };
-        let mut places = before.places;
-        // The screen of these went during the change and is still off. They wait for the
-        // place from before the change, not for the one it gave them.
-        for (id, away) in &mut self.away {
-            if let Some(was) = places.get(id) {
-                let identity = std::mem::take(&mut away.identity);
-                *away = was.clone();
-                away.identity = identity;
+        let screens = self.live_screens(|o| self.monitor_of(o));
+        let is_on = |a: &Away| screens.iter().any(|s| s.0 == a.identity);
+        let (mut places, mut back) = (HashMap::new(), Vec::new());
+        for (id, mut was) in before.places {
+            if !was.window.alive() || !before.moved.contains(&id) || !as_noted(&was) {
+                continue;
             }
+            let name = was.identity;
+            was.identity = before.monitors.get(&name).unwrap_or(&name).clone();
+            let minimized = self.minimized.iter().any(|m| m.window == was.window);
+            // The screen it waited for before comes first. It goes there if that is on.
+            let waited = before.away.remove(&id);
+            let waited = waited.filter(|a| !is_on(a) || (!minimized && as_noted(a)));
+            let home = waited.as_ref().is_some_and(is_on);
+            let waits = waited.or_else(|| (!minimized && !is_on(&was)).then(|| was.clone()));
+            match waits {
+                Some(away) => self.away.insert(id, away),
+                None => self.away.remove(&id),
+            };
+            if home {
+                continue;
+            }
+            let (name, screen) = if let Some(on) = screens.iter().find(|s| s.0 == was.identity) {
+                (on.1.clone(), on.2)
+            } else if minimized {
+                (name, was.screen)
+            } else {
+                let (main, none) = (name == before.main, HashSet::new());
+                let next = crate::udev::rehome_target(&self.space, &self.displays, &none, main);
+                let Some(next) = next.and_then(|to| screens.iter().find(|s| s.2 == to)) else {
+                    continue;
+                };
+                let at = was.screen.loc + was.rect.loc;
+                let mut at = crate::udev::shifted_into(at, was.rect.size, was.screen, next.2);
+                if was.floats == Some(true) {
+                    // The layout there would have fitted it into its room.
+                    let room = self.work_area_for(&next.1).rect;
+                    was.rect.size = crate::layout::fit_within(was.rect.size, room.size);
+                    at = crate::layout::clamp_into(at, was.rect.size, room);
+                }
+                (was.rect.loc, was.screen) = (at - next.2.loc, next.2);
+                (next.1.clone(), next.2)
+            };
+            back.push((id, name, screen));
+            places.insert(id, was);
         }
-        // These waited for a screen already. They go there if it is on by now. If not,
-        // they wait on, for the place they had there.
-        let waited: HashSet<WinId> = before.away.keys().copied().collect();
-        self.away.extend(before.away);
         self.return_away();
-        let home = |id: &WinId| waited.contains(id) && !self.away.contains_key(id);
-        places.retain(|id, a| a.window.alive() && before.moved.contains(id) && !home(id));
-        let back = due(&places, &self.screens_by_name());
-        self.put_back(back, true, |core, id| {
-            if !waited.contains(&id) {
-                core.away.remove(&id);
-            }
-            places.remove(&id)
-        });
+        back.sort_by_key(|(id, _, _)| *id);
+        self.put_back(back, true, |_, id| places.remove(&id));
         self.arrange_all();
     }
 
@@ -542,10 +598,7 @@ impl WorkspaceCore {
         in_place: bool,
     ) -> bool {
         let window = &away.window;
-        let (fill, compositor) = crate::screenfit::fill_of(window)
-            .map(|(f, _)| (Some(f), crate::compositor_fullscreen::is_on(window)))
-            .unwrap_or((None, false));
-        if !state_kept(away, fill, compositor) {
+        if !as_noted(away) {
             tracing::info!(output = %name, "window not returned: its state changed meanwhile");
             return false;
         }
@@ -554,8 +607,7 @@ impl WorkspaceCore {
         // workspace still exists.
         let current = self.workspace_of(window);
         // A minimised window goes back where `Minimized` says.
-        let hidden = |m: &crate::layout::Minimized| m.window == *window && m.output == name;
-        let minimized = self.minimized.iter().position(hidden);
+        let minimized = self.minimized.iter().position(|m| m.window == *window);
         if current.is_none() && (minimized.is_none() || !in_place) {
             return false; // it restores on its own, or is gone
         }
@@ -582,7 +634,10 @@ impl WorkspaceCore {
         });
         // A tile takes its size from the layout of its screen; everything else
         // gets its old size back.
-        let tile = !floats && fill.is_none() && away.snap.is_none();
+        let tile = !floats
+            && away.fill.is_none()
+            && away.snap.is_none()
+            && !self.screen_kind(name).floats_everything();
         let target = if tile {
             // Its layout maps it again only when its tile changes, so it waits right there.
             let place = id.zip(self.workspace_of(window)).and_then(|(id, i)| {
@@ -617,6 +672,7 @@ impl WorkspaceCore {
             self.space.map_element(window.clone(), target.loc, false);
         } else if let Some(i) = minimized {
             self.minimized[i].loc = target.loc;
+            self.minimized[i].output = name.to_string();
         } else {
             for ws in &mut self.workspaces {
                 if let Some(entry) = ws.stashed.iter_mut().find(|(w, _)| w == window) {
@@ -628,18 +684,20 @@ impl WorkspaceCore {
             // Placed, not glided: a screen that flaps would otherwise send every
             // window on a trip across the desk and back.
             self.polish.forget(id);
-            // It sits on its screen now; reconcile files it there on the arrange, by the
-            // centre. One that another screen's layout holds is still to move over. Any
-            // other stays, also if its app has not drawn the new size yet.
+            // The layout of the screen it was on can still hold it. That one places all of
+            // its windows again when another arrives there, and would take this one back.
             let held = self.workspace_of(window).is_some_and(|i| {
                 let mut layouts = self.workspaces[i].layouts.iter();
                 layouts.any(|(on, layout)| on != name && layout.tracks(id))
             });
+            // It still has the size it had there, so its centre can lie over that screen.
+            // Reconcile leaves it alone until its app has drawn the new one.
+            let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             let size = window.geometry().size;
             let resized = if tile {
                 // Or its app has not drawn since an earlier change.
                 let waits = in_place && self.reconcile_exempt.contains_key(&id);
-                screen.size != away.screen.size || waits
+                screen.size != away.screen.size || waits || elsewhere
             } else {
                 target.size != size
             };
@@ -648,22 +706,18 @@ impl WorkspaceCore {
             } else {
                 self.reconcile_exempt.remove(&id);
             }
-            // A window that is still as large as the other screen can have its centre
-            // there, and reconcile would leave it to that one. A float goes over here
-            // too: that layout would choose another place for it.
-            let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
-            // Reconcile only moves windows some layout holds. The one that floated this
-            // window until now holds none, and the layout here starts out empty or lost it.
+            // A layout that floats every window holds none. The one here can be another
+            // kind, and starts out empty.
             let unheld = !tracked && !self.screen_kind(name).floats_everything();
             let arrives = match in_place {
                 true => unheld && away.floats.is_some(),
                 false => unheld || elsewhere,
             };
-            let moves_over = held && (elsewhere || !tile);
             let handed = mapped
-                && (arrives || moves_over)
+                && (held || arrives)
                 && self.hand_window_to_output_as(window, name, away.floats);
-            if handed && !tile {
+            // A maximised window is a tile again where another tile is.
+            if handed && !tile && as_noted(away) {
                 // The layout chose a place and size for a newcomer.
                 if let Some(t) = window.toplevel() {
                     t.with_pending_state(|st| st.size = Some(target.size));

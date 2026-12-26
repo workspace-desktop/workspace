@@ -31,6 +31,7 @@ use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
 mod screens;
+mod stories;
 
 const LEFT: u32 = 0x110;
 
@@ -154,7 +155,7 @@ impl Desk {
             pump(&mut events, &mut data, &conn, &mut queue, &mut app);
         }
         let pixels = std::fs::File::from(memfd_create(c"pixels", MemfdFlags::CLOEXEC).unwrap());
-        let len = 1280 * 800 * 4;
+        let len = 1600 * 900 * 4;
         pixels.set_len(len as u64).unwrap();
         let shm = app.shm.as_ref().unwrap();
         let pool = shm.create_pool(pixels.as_fd(), len, &queue.handle(), ());
