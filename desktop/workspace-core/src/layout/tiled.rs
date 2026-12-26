@@ -1506,7 +1506,7 @@ impl Layout for Tiled {
         // tile's geometry (including this one) and configures the changed ones.
         // A fullscreen window handed over from another screen stays where it is.
         if !crate::layout::keeps_fullscreen_place(space, &window) {
-            space.map_element(window, area.rect.loc, true);
+            space.map_element(window, area.rect.loc, false);
         }
         self.arrange(space, area);
     }

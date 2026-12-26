@@ -33,6 +33,7 @@ use crate::snap::SnapZone;
 use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
+mod active;
 mod places;
 mod strip;
 
