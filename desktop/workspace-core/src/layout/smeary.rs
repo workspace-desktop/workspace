@@ -236,7 +236,8 @@ pub struct Smeary {
     needs_recenter: HashSet<WinId>,
     /// Geometry each tile was last configured to, for the configure diff.
     configured: HashMap<WinId, Rectangle<i32, Logical>>,
-    /// Where each tile's window was put, for [`Layout::has_lane_at`].
+    /// Where each tile's window was put, for [`Layout::lane_place`]. One that has left its
+    /// lane goes with the next arrange.
     placed: HashMap<WinId, Point<i32, Logical>>,
     gutters: Vec<Gutter>,
     tiles: Vec<(WinId, Rectangle<i32, Logical>)>,
@@ -324,7 +325,6 @@ impl Smeary {
         }
         self.fixed_cross.remove(&win);
         self.configured.remove(&win);
-        self.placed.remove(&win);
     }
 
     /// `rect` moved the shortest way to lie inside `area` (aligned to the area's
@@ -547,7 +547,12 @@ impl Smeary {
     fn clamp_view(&mut self, view_len: i32) {
         let lanes = self.lane_positions(view_len);
         if let Some(&(anchor, _)) = lanes.get(self.active) {
-            self.view_off = Self::clamp_off(self.view_off, anchor, &lanes, view_len);
+            let to = Self::clamp_off(self.view_off, anchor, &lanes, view_len);
+            // The strip got shorter on the way: from here on to its new end.
+            if self.glide.is_some_and(|g| (g.to - to).abs() >= 0.5) {
+                self.glide_to(to);
+            }
+            self.view_off = to;
         }
     }
 
@@ -922,7 +927,6 @@ impl Layout for Smeary {
         }
         self.configured.remove(&o);
         self.configured.remove(&n);
-        self.placed.remove(&o);
         self.auto_handled.remove(&o);
         self.needs_recenter.remove(&o);
         self.auto_handled.insert(n);
@@ -947,6 +951,8 @@ impl Layout for Smeary {
             self.remove_tile(w);
         }
         self.floating.retain(|w| live.contains(w));
+        self.placed
+            .retain(|w, _| self.lanes.iter().any(|l| l.wins.contains(w)));
 
         let working = Self::working(area);
         self.working = working;
@@ -993,6 +999,10 @@ impl Layout for Smeary {
             let Some(window) = by_id.get(id) else {
                 continue;
             };
+            // With company it gets its lane, as in a tree (see Tiled's arrange).
+            if geo.tiles.len() > 1 && super::end_maximise(window) {
+                self.configured.remove(id);
+            }
             set_placement(
                 window,
                 Placement::Tiled(self.lane_of(*id).map(|(i, _)| i as NodeId).unwrap_or(0)),
@@ -1062,7 +1072,7 @@ impl Layout for Smeary {
     }
 
     fn anim_active(&self) -> bool {
-        self.glide.is_some_and(|g| g.progress() < 1.0)
+        self.glide.is_some()
     }
 
     fn focus(&mut self, win: WinId) -> bool {
@@ -1199,8 +1209,8 @@ impl Layout for Smeary {
         self.floating.contains(&win) || self.lane_of(win).is_some()
     }
 
-    fn has_lane_at(&self, win: WinId, at: Point<i32, Logical>) -> bool {
-        self.placed.get(&win) == Some(&at)
+    fn lane_place(&self, win: WinId) -> Option<Point<i32, Logical>> {
+        self.lane_of(win).and(self.placed.get(&win).copied())
     }
 
     fn shift_lanes(&mut self, by: Point<i32, Logical>) {
@@ -1219,11 +1229,19 @@ impl Layout for Smeary {
             let view_len = self.axis.main_len(Self::working(area).size);
             self.insert_new_lane(id, view_len);
         } else {
+            let lane = self.lane_place(id);
             self.remove_tile(id);
             self.floating.insert(id);
             set_placement(window, Placement::Floating);
             super::shed_tiled_states(window);
-            let _ = space;
+            // The strip can have scrolled it past the edge of the screen, or out of view.
+            if let Some(at) = lane {
+                let rect = Rectangle::new(at, super::planned_size(window));
+                let inside = Self::inside(rect, Self::working(area)).loc;
+                if inside != at {
+                    space.map_element(window.clone(), inside, false);
+                }
+            }
         }
     }
 
@@ -1453,6 +1471,41 @@ mod tests {
             assert!(!t.focus(1));
             assert!(!t.anim_active());
         }
+    }
+
+    /// The last picture of a glide comes a little before its end. One more arrange puts the
+    /// windows there.
+    #[test]
+    fn a_glide_lasts_until_an_arrange_has_seen_its_end() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        s.focus(3);
+        let long_ago = Instant::now() - std::time::Duration::from_secs(60);
+        s.glide.as_mut().unwrap().since = long_ago;
+        assert!(s.anim_active());
+        s.arrange(&mut Space::default(), area(1000, 600));
+        assert!(!s.anim_active());
+    }
+
+    #[test]
+    fn a_glide_ends_inside_a_strip_that_got_shorter() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        s.focus(3);
+        s.remove_tile(1);
+        s.remove_tile(2);
+        s.clamp_view(s.view_len);
+        assert_eq!((s.glide.unwrap().to, s.view_off), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_window_has_its_place_in_the_strip_until_it_leaves_the_lanes() {
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2]]);
+        s.placed.insert(1, (8, 8).into());
+        s.apply_drop(1, DropZone::NewLane { index: 2 });
+        assert_eq!(s.lane_place(1), Some((8, 8).into()));
+        s.remove_tile(1);
+        assert_eq!(s.lane_place(1), None);
     }
 
     #[test]

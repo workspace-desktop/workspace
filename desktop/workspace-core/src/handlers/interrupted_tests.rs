@@ -5,6 +5,8 @@ use smithay::input::pointer::{ButtonEvent, GrabStartData, MotionEvent};
 use smithay::output::{Output, Scale};
 use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
 use smithay::reexports::wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
@@ -44,6 +46,8 @@ struct App {
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
+    /// Where in its window the last menu was put.
+    menu: Option<Rectangle<i32, Logical>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -99,6 +103,28 @@ impl Dispatch<XdgToplevel, usize> for App {
     }
 }
 
+impl Dispatch<XdgPopup, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            app.menu = Some(Rectangle::new((x, y).into(), (width, height).into()));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
 wayland_client::delegate_noop!(App: ignore wl_shm::WlShm);
@@ -243,12 +269,39 @@ impl Desk {
         self.pump();
     }
 
+    /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.
+    fn menu(&mut self, slot: usize, at: Point<i32, Logical>) -> Rectangle<i32, Logical> {
+        let q = self.queue.handle();
+        let shell = self.app.shell.as_ref().unwrap();
+        let place = shell.create_positioner(&q, ());
+        place.set_size(200, 100);
+        place.set_anchor_rect(at.x, at.y, 1, 1);
+        place.set_gravity(xdg_positioner::Gravity::BottomRight);
+        use xdg_positioner::ConstraintAdjustment as Adjust;
+        place.set_constraint_adjustment(Adjust::SlideX | Adjust::SlideY);
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let xdg = shell.get_xdg_surface(&surface, &q, ());
+        xdg.get_popup(Some(&self.windows[slot].1), &place, &q, ());
+        surface.commit();
+        self.pump();
+        self.app.menu.take().unwrap()
+    }
+
     /// Asks the app for a size. It has that after the next [`Self::draw`].
     fn ask(&mut self, window: &Window, size: (i32, i32)) {
         let top = window.toplevel().unwrap();
         top.with_pending_state(|state| state.size = Some(size.into()));
         top.send_pending_configure();
         self.pump();
+    }
+
+    /// Waits until a strip has stopped.
+    fn glide(&mut self) {
+        while self.state().layout_anim_active() {
+            self.state().arrange_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.state().arrange_all();
     }
 
     fn at(&self, window: &Window) -> Option<Point<i32, Logical>> {
@@ -631,6 +684,12 @@ fn a_prompt_puts_a_dragged_tile_back() {
     let (_, a) = desk.open();
     let (_, b) = desk.open();
     let before = (desk.at(&a), desk.at(&b));
+    // Over the other screen it keeps its place here until the drop.
+    desk.drag(&a, (1900.0, 400.0));
+    desk.state().arrange_all();
+    desk.state().cancel_pointer_grab();
+    desk.button(ButtonState::Released);
+    assert_eq!((desk.at(&a), desk.at(&b)), before);
     let over = before.1.unwrap() + Point::from((60, 60));
     desk.drag(&a, (over.x.into(), over.y.into()));
     assert_ne!(desk.at(&a), before.0);
@@ -645,6 +704,26 @@ fn a_prompt_puts_a_dragged_tile_back() {
     desk.button(ButtonState::Released);
     desk.pump();
     assert_ne!((desk.at(&a), desk.at(&b)), before);
+}
+
+/// A screen becomes a copy of another one while its strip glides. Nothing arranges that
+/// strip any more, and the frame loop does not wait for it.
+#[test]
+fn a_strip_that_is_not_shown_does_not_keep_the_frames_coming() {
+    let mut desk = Desk::new("smeary");
+    let side = desk.side.clone();
+    desk.state().space.map_output(&side, (0, 800));
+    desk.point((600.0, 1200.0));
+    let windows = [(); 3].map(|_| desk.open().1);
+    while desk.state().layout_anim_active() {
+        desk.state().arrange_all();
+    }
+    desk.focus(&windows[0]);
+    assert!(desk.state().layout_anim_active());
+    let mirrors = &mut desk.state().displays.mirrors;
+    mirrors.insert("DP-2".into(), "DP-1".into());
+    desk.state().arrange_all();
+    assert!(!desk.state().layout_anim_active());
 }
 
 #[test]
@@ -960,6 +1039,40 @@ fn a_tile_maximised_before_it_took_its_size_gets_it_afterwards() {
     desk.windows[slot].2.unset_maximized();
     desk.pump();
     assert_eq!((desk.at(&w), desk.app.sizes[&slot]), tile);
+}
+
+/// A maximised window gets company, and later the user maximises it beside the other one. It
+/// is one of the tiles each time, in the scrolling layout as in a tree.
+#[test]
+fn a_maximised_window_with_company_is_a_tile() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    let in_place = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(in_place, || {
+        for mode in ["tiled", "smeary"] {
+            let mut desk = Desk::new(mode);
+            let maximised = |w: &Window| {
+                let top = w.toplevel().unwrap();
+                top.with_pending_state(|s| s.states.contains(State::Maximized))
+            };
+            let (slot, window) = desk.open();
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            assert!(maximised(&window), "{mode}");
+            let alone = desk.app.sizes[&slot];
+            desk.open();
+            for case in ["company", "maximised beside it"] {
+                desk.draw(slot);
+                desk.state().arrange_all();
+                desk.pump();
+                assert!(!maximised(&window), "{mode}, {case}");
+                assert!(desk.app.sizes[&slot].0 <= alone.0 / 2, "{mode}, {case}");
+                assert_eq!(desk.at(&window), Some((8, 8).into()), "{mode}, {case}");
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+            }
+        }
+    });
 }
 
 #[test]
@@ -1602,15 +1715,7 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
         }
         // The user goes on with the first tile.
         desk.state().space.raise_element(&tile, true);
-        // A lane glides in.
-        let glide = |desk: &mut Desk| loop {
-            desk.state().arrange_all();
-            if !desk.state().layout_anim_active() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        glide(&mut desk);
+        desk.glide();
         let seen = |desk: &Desk| {
             let state = &desk.data.state;
             let one = |(slot, w): &(usize, Window)| {
@@ -1664,7 +1769,7 @@ fn hidden_windows_are_as_they_were_when_the_main_screen_is_back() {
             }
         }
         visit(&mut desk, 1);
-        glide(&mut desk);
+        desk.glide();
         assert_eq!(seen(&desk), before, "{case}");
         desk.state().arrange_all();
         desk.pump();

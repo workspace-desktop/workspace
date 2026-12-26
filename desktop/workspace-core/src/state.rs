@@ -158,6 +158,9 @@ pub struct WorkspaceCore {
     /// `start_time`-relative instant the current preview ZONE appeared, for the
     /// pill's fade/scale-in animation. Reset when the drop zone changes.
     pub drag_preview_since: Option<std::time::Duration>,
+    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries. Until the drop it
+    /// stays with the layout it was taken from, whatever screen it is over.
+    pub tile_in_hand: Option<crate::layout::WinId>,
     /// Persistent solid-color buffer backing the drop pill — reused across frames so
     /// its render-element id is stable for damage tracking.
     pub drop_pill: SolidColorBuffer,
@@ -1082,6 +1085,7 @@ impl WorkspaceCore {
             winit_capture_dmabuf: None,
             drag_preview: None,
             drag_preview_since: None,
+            tile_in_hand: None,
             drop_pill: SolidColorBuffer::new((0, 0), [0.0, 0.0, 0.0, 0.0]),
             tab_buffers: std::collections::HashMap::new(),
             constraint_buffers: std::collections::HashMap::new(),
@@ -2551,10 +2555,14 @@ impl WorkspaceCore {
 
     /// Whether a layout on the active workspace is mid-animation (a Smeary view
     /// glide): the render loops then re-arrange and keep painting until it settles.
+    /// Only an arrange ends it, so the layout of a screen that shows a copy of another one,
+    /// which gets none, does not count.
     pub fn layout_anim_active(&self) -> bool {
-        self.workspaces
-            .get(self.active_workspace)
-            .is_some_and(|ws| ws.layouts.values().any(|l| l.anim_active()))
+        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            return false;
+        };
+        let mut moving = ws.layouts.iter().filter(|(_, l)| l.anim_active());
+        moving.any(|(name, _)| self.layout_outputs().iter().any(|o| o.name() == *name))
     }
 
     /// Keyboard focus landed on `window`: tell its screen's layout, which may bring
@@ -3367,6 +3375,9 @@ impl WorkspaceCore {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
                 if self.reconcile_exempt.contains_key(&id) {
                     return None; // the drop decided; its committed size is not yet the truth
+                }
+                if self.tile_in_hand == Some(id) {
+                    return None; // the drop decides
                 }
                 // A snap whose screen moved (outputs rearranged, the window did
                 // not) belongs to the screen it was snapped on: the refit right

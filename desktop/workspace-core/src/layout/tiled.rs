@@ -1440,21 +1440,9 @@ impl Layout for Tiled {
                 let Some(window) = by_id.get(id) else {
                     continue;
                 };
-                if crate::layout::premaximize_geometry(window).is_none()
-                    || crate::layout::is_fullscreen(window)
-                {
-                    continue;
+                if crate::layout::end_maximise(window) {
+                    self.configured.remove(id);
                 }
-                crate::layout::set_premaximize_geometry(window, None);
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.with_pending_state(|state| {
-                        state.states.unset(
-                            smithay::reexports::wayland_protocols::xdg::shell::server::
-                                xdg_toplevel::State::Maximized,
-                        );
-                    });
-                }
-                self.configured.remove(id);
             }
         }
 

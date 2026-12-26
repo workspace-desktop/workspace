@@ -427,7 +427,7 @@ fn a_minimised_window_that_is_still_large_comes_back_on_its_screen() {
                     "{mode} {name}: {held:?}"
                 );
                 desk.draw(w.0);
-                desk.state().arrange_all();
+                desk.glide();
                 let screen = rect(0, 0, 320, 200);
                 assert!(
                     screen.contains_rect(desk.rect(w)),
@@ -644,10 +644,10 @@ fn a_screen_that_is_back_after_the_countdown_has_its_windows_as_before() {
 
 /// An app that cannot get as narrow as its tile lies half on the next screen, and that
 /// one takes its window. Nobody says yes, so it comes back, also from a screen where
-/// every window floats.
+/// every window floats. (A strip keeps such a window.)
 #[test]
 fn a_wide_window_comes_back_from_the_next_screen() {
-    for mode in ["tiled", "mixed", "smeary"] {
+    for mode in ["tiled", "mixed"] {
         wide_window(mode, serde_json::json!({}));
         wide_window(
             mode,

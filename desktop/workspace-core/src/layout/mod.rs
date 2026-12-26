@@ -502,7 +502,7 @@ where
     per_output
 }
 
-/// The screen whose strip has `win` in a lane at `at` ([`Layout::has_lane_at`]), on any
+/// The screen whose strip has `win` in a lane at `at` ([`Layout::lane_place`]), on any
 /// workspace.
 pub(crate) fn strip_of(
     workspaces: &[Workspace],
@@ -510,7 +510,7 @@ pub(crate) fn strip_of(
     at: Point<i32, Logical>,
 ) -> Option<&str> {
     let mut layouts = workspaces.iter().flat_map(|ws| &ws.layouts);
-    let (name, _) = layouts.find(|(_, layout)| layout.has_lane_at(win, at))?;
+    let (name, _) = layouts.find(|(_, layout)| layout.lane_place(win) == Some(at))?;
     Some(name)
 }
 
@@ -532,7 +532,7 @@ pub(crate) fn unscroll(
         };
         let inside = |window: &Window, loc, size| {
             let rect = Rectangle::new(loc, size);
-            let lane = strip.has_lane_at(window_state(window)?.id, loc)
+            let lane = strip.lane_place(window_state(window)?.id) == Some(loc)
                 && over.is_none_or(|over| over.overlaps(rect));
             lane.then(|| crate::screenfit::moved_inside(rect, geo).loc)
         };
@@ -898,12 +898,12 @@ pub trait Layout {
         false
     }
 
-    /// Whether `win` is in a lane of this layout's strip and `at` is the place the strip
-    /// gave it. A strip scrolls its lanes past the edge of its screen, over the next one or
-    /// out of view, so where such a window lies does not say whose it is. Defaults to
-    /// false: the other layouts keep their windows on their screen.
-    fn has_lane_at(&self, _win: WinId, _at: Point<i32, Logical>) -> bool {
-        false
+    /// Where this layout's strip has put `win`, if it is in a lane. A strip scrolls its
+    /// lanes past the edge of its screen, over the next one or out of view, so where such a
+    /// window lies does not say whose it is. Defaults to none: the other layouts keep their
+    /// windows on their screen.
+    fn lane_place(&self, _win: WinId) -> Option<Point<i32, Logical>> {
+        None
     }
 
     /// The screen of a hidden workspace moved by `by`, and the windows in the lanes of
@@ -1851,6 +1851,20 @@ pub fn clamp_into(
         loc.x.clamp(area.loc.x, max_x),
         loc.y.clamp(area.loc.y, max_y),
     ))
+}
+
+/// `window` shares its screen with another tile from now on: it is no longer maximised, and
+/// its layout gives it its place. Returns whether it was. One in fullscreen stays as it is.
+pub(crate) fn end_maximise(window: &Window) -> bool {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    if premaximize_geometry(window).is_none() || is_fullscreen(window) {
+        return false;
+    }
+    set_premaximize_geometry(window, None);
+    if let Some(toplevel) = window.toplevel() {
+        toplevel.with_pending_state(|state| state.states.unset(State::Maximized));
+    }
+    true
 }
 
 pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {

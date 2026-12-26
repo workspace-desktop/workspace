@@ -490,7 +490,7 @@ impl WorkspaceCore {
             };
             for (window, loc) in &mut ws.stashed {
                 let id = crate::layout::window_state(window).map(|s| s.id);
-                if id.is_some_and(|id| layout.has_lane_at(id, *loc)) {
+                if id.and_then(|id| layout.lane_place(id)) == Some(*loc) {
                     *loc += by;
                 }
             }
