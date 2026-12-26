@@ -1036,8 +1036,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         }
         const theme = THEMES.find((t) => t.id === cur);
         ownAccentNote.set_visible(setsAccent(theme ? themeSource(theme) : readFile(THEME_TARGET)));
-        ownAccentNote.set_label(`${theme ? `The ${theme.name} theme` : 'Your theme.css'} has its own accent color. `
-            + 'The one you pick here only reaches apps that follow the system setting.');
+        ownAccentNote.set_label(`${theme ? `The ${theme.name} theme` : 'Your theme.css'} has its own accent color for the `
+            + 'bars, menus and windows of Workspace. The one you pick here still goes to the lock screen and to apps '
+            + 'that follow the system setting.');
         for (const t of THEMES) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, themePreview, (picked) => {
