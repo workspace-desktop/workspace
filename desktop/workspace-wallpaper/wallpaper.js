@@ -261,7 +261,7 @@ function decodeForScreen(path, mode, target) {
 }
 
 // The image widget for a mode: a tiled DrawingArea, or a Gtk.Picture. Returns null if the
-// image can't be loaded (caller falls back to the solid color).
+// image can't be loaded (the caller then shows the desktop without an image).
 function makeImageWidget(path, mode, target) {
     if (mode === 'tile') {
         const pixbuf = decodeTile(path, target);
@@ -311,7 +311,7 @@ function decodeTile(path, target) {
     // No screen size means no monitor has been reported, so nothing is visible
     // that a tile could cover. Decoding anyway would either hold the whole source
     // (a valid 100 Mpx file is 400 MB) or guess a crop that is wrong on a large
-    // screen. The caller falls back to the solid colour, and the rebuild that
+    // screen. The caller shows the desktop without an image, and the rebuild that
     // follows the first monitor decodes at that monitor's size.
     if (!(w > 0 && h > 0)) return null;
     const key = `${path}|tile|${w}x${h}|${textureMtime(path)}`;
@@ -534,7 +534,7 @@ function globalFolderPick(wp, theme) {
 
 // The content widget for an output on workspace `ws`: a PER-WORKSPACE image override if
 // set, else the global folder slideshow/random/static or single image. Returns null when
-// nothing is available (caller shows the solid color).
+// nothing is available (the caller then shows the desktop without an image).
 function makeContent(wp, theme, mode, connector, ws, target) {
     // A per-workspace image override wins over the global source — it's always a single
     // static image for that workspace. A missing file falls through to the global source
@@ -574,13 +574,13 @@ function makeContent(wp, theme, mode, connector, ws, target) {
     return path ? makeImageWidget(path, mode, target) : null;
 }
 
-// What shows without an image: a gradient, the one behind the setup's small layout
-// pictures. Beside an image that leaves margins, a quiet solid color.
+// What shows without an image: the accent color, darker towards the bottom. Beside an
+// image that leaves margins, a quiet solid color.
 function installFallbackCss() {
     const css = new Gtk.CssProvider();
     css.load_from_data(
         '.wp-dark { background-color: #1b1d22; } .wp-light { background-color: #d7dade; }' +
-        '.wp-none { background-image: linear-gradient(to bottom right, #33405e, #6e4573); }' +
+        '.wp-none { background-image: linear-gradient(to bottom, @workspace_accent, mix(@workspace_accent, black, 0.6)); }' +
         // The edit-mode HUD: a floating dark card matching the shell's menus. The
         // panel colours follow shell.transparency, and workspace-core blurs behind the
         // HUD's namespace like the other shell surfaces (blur.rs).

@@ -780,7 +780,8 @@ monitor, behind all windows. Rendered by `workspace-wallpaper`.
 - `default` and each `outputs.<connector>` entry is **either** a string (one image) **or**
   `{ "light": …, "dark": … }`.
 - Per monitor, the image resolves: the `outputs.<connector>` override → `default`. No image
-  set → a gradient, or the solid color a theme gives `.wp-dark` and `.wp-light`.
+  set → your accent color, darker towards the bottom, or the color a theme gives
+  `.wp-dark` and `.wp-light`.
 - `theme: "auto"` follows the GNOME color-scheme (dark/light); set `dark`/`light` to force it.
 
 ### Per-workspace wallpaper
@@ -1705,7 +1706,7 @@ using the machine.
 
 ```jsonc
 "shell": {
-  "accent": "#3584e4",   // accent color of switches, sliders and highlights
+  "accent": "#3584e4",   // color of switches, sliders, highlights and the desktop without a wallpaper
   "applyAppearanceToApps": true, // hand the accent to other apps (see below)
   "styleGtkApps": false, // restyle other GTK apps (see "Styles for other apps")
   "styleQtApps": false,  // restyle other Qt apps, needs qt6ct
