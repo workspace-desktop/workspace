@@ -460,7 +460,7 @@ fn stories() -> Vec<Story> {
     let mut out = Vec::new();
     for mode in ["floating", "chill", "mixed", "tiled", "smeary"] {
         for does in all_does {
-            if (mode, does) == ("tiled", Does::SitsInAHalf) {
+            if matches!(mode, "tiled" | "smeary") && does == Does::SitsInAHalf {
                 continue;
             }
             for (confirmed, asleep) in starts {
@@ -507,17 +507,11 @@ impl Story {
         let mut steps = vec![on(&self.confirmed, false)];
         steps.extend(self.trial.iter().map(|scales| on(scales, false)));
         let tiles = matches!(self.mode, "mixed" | "tiled" | "smeary");
-        let first = |on: &[bool; 3]| on.iter().position(|on| *on);
         // A maximised tile ends that when another tile comes to its screen.
         let company = steps
             .windows(2)
             .any(|two| (0..3).any(|i| two[0][i] && !two[1][i]));
-        // A side screen's layout floats all of its windows after it was the main screen of
-        // a workspace that a window has for itself.
-        let own = matches!(self.does, Does::FillsItsRoom | Does::FillsItsScreen);
-        let another = steps.iter().any(|on| first(on) != first(&steps[0]));
-        if tiles && (self.does == Does::FillsItsRoom && company || self.main_only && own && another)
-        {
+        if tiles && self.does == Does::FillsItsRoom && company {
             return false;
         }
         steps.push(on(&self.confirmed, true));

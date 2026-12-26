@@ -3021,6 +3021,12 @@ impl WorkspaceCore {
     /// has not drawn yet, and goes by that. One that fills its screen goes by its corner,
     /// as in `crate::screenfit`.
     pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
+        self.screen_at(window, loc)
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// [`Self::stash_screen`], or `None` if `window` is on no screen at `loc`.
+    pub(crate) fn screen_at(&self, window: &Window, loc: Point<i32, Logical>) -> Option<String> {
         let on = |at: Point<i32, Logical>| {
             let mut outputs = self.space.outputs();
             let output = outputs.find(|o| {
@@ -3039,7 +3045,6 @@ impl WorkspaceCore {
             .then(|| on(loc))
             .flatten()
             .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
-            .unwrap_or_else(|| self.layout_output_name())
     }
 
     /// Whether a STASHED window belongs to `output_name`.

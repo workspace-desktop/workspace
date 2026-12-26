@@ -393,6 +393,53 @@ fn a_minimised_window_comes_back_on_its_screen() {
     assert_eq!(desk.rect(&float), rect(232, 792, 400, 300));
 }
 
+/// The app of a minimised window draws nothing. The window is still as large as its screen
+/// was, and its middle lies on the other one.
+#[test]
+fn a_minimised_window_that_is_still_large_comes_back_on_its_screen() {
+    for mode in ["floating", "chill", "mixed", "tiled", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let own = serde_json::json!({ "maximize": "inPlace", "fullscreenToNewWorkspace": false });
+        crate::state::with_test_layout(own, || {
+            let (max, full, plain) = (desk.tile(), desk.tile(), desk.tile());
+            desk.windows[max.0].2.set_maximized();
+            desk.windows[full.0].2.set_fullscreen(None);
+            desk.pump();
+            for w in [&max, &full, &plain] {
+                desk.draw(w.0);
+                assert!(desk.state().minimize_window(&w.1), "{mode}");
+            }
+            desk.change(&[("DP-1", 4.0, (0, 0)), ("DP-2", 1.0, (320, 0))]);
+            for (w, name) in [
+                (&max, "maximised"),
+                (&full, "fullscreen"),
+                (&plain, "plain"),
+            ] {
+                let id = desk.id(w) as u32;
+                assert!(desk.state().restore_window_by_id(id), "{mode} {name}");
+                desk.pump();
+                let state = &desk.data.state;
+                let layouts = &state.workspaces[state.active_workspace].layouts;
+                let held = layouts.iter().filter(|(_, l)| l.tracks(id as _));
+                let held: Vec<_> = held.map(|(on, _)| on.as_str()).collect();
+                assert!(
+                    held.iter().all(|on| *on == "DP-1"),
+                    "{mode} {name}: {held:?}"
+                );
+                desk.draw(w.0);
+                desk.state().arrange_all();
+                let screen = rect(0, 0, 320, 200);
+                assert!(
+                    screen.contains_rect(desk.rect(w)),
+                    "{mode} {name}: {:?}",
+                    desk.rect(w)
+                );
+                assert_eq!(desk.screen(&w.1).as_deref(), Some("DP-1"), "{mode} {name}");
+            }
+        });
+    }
+}
+
 /// Nobody says yes to the new arrangement, so the old one is back.
 #[test]
 fn an_unconfirmed_change_leaves_no_trace() {

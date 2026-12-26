@@ -788,7 +788,7 @@ impl WorkspaceCore {
         let on = if home {
             on
         } else {
-            self.output_under_window(&m.window).unwrap_or(on)
+            self.screen_at(&m.window, loc).unwrap_or(on)
         };
         let w = m.window.clone();
         let floating = m.floating;
