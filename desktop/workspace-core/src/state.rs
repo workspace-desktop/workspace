@@ -2715,6 +2715,13 @@ impl WorkspaceCore {
         strip.is_none_or(|screen| screen == name)
     }
 
+    /// The rectangle of `window`, if a part of it is to be seen on `output`.
+    pub fn shown_rect(&self, window: &Window, output: &Output) -> Option<Rectangle<i32, Logical>> {
+        let rect = self.space.element_geometry(window)?;
+        let screen = self.space.output_geometry(output)?;
+        (rect.overlaps(screen) && self.shown_on(window, &output.name())).then_some(rect)
+    }
+
     /// The top window that is shown at `pos`, and where its surface starts.
     /// `Space::element_under` also finds one that a strip scrolled over this screen.
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&Window, Point<i32, Logical>)> {
@@ -2911,9 +2918,19 @@ impl WorkspaceCore {
         // hidden or a window was minimised): fit them again before the layouts
         // run, so a layout and the sweep below see the snaps where they hold.
         let refitted = self.snap_refit_all();
+        // The tile in the user's hand stays where it is, on top of the others. A strip puts
+        // all its tiles back into their lanes, in every picture of a glide.
+        let hand = self.tile_in_hand.and_then(|id| {
+            let held = |w: &&Window| crate::layout::window_state(w).is_some_and(|s| s.id == id);
+            let window = self.space.elements().find(held)?;
+            Some((window.clone(), self.space.element_location(window)?))
+        });
         for output in self.layout_outputs() {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
+        }
+        if let Some((window, at)) = hand {
+            self.space.map_element(window, at, false);
         }
         self.reveal.windows_changed = true;
         // The tiled states follow OWNERSHIP, decided here where every layout is
@@ -3424,11 +3441,12 @@ impl WorkspaceCore {
         window: &Window,
         loc: smithay::utils::Point<i32, Logical>,
     ) -> (String, LayoutArea) {
-        // The window's CENTRE, not its top-left. A floating window straddling two
-        // screens has its corner on one and its body on the other, and ownership
-        // everywhere else in the compositor (output_name_for_window) is decided by the
-        // centre. Using the corner here adopted such a window into the wrong layout and
-        // made it jump on the next arrange.
+        // By the window's CENTRE or its strip (`stash_screen`), not its top-left. A
+        // floating window straddling two screens has its corner on one and its body on
+        // the other, and ownership everywhere else in the compositor
+        // (output_name_for_window) is decided by the centre. Using the corner here
+        // adopted such a window into the wrong layout and made it jump on the next
+        // arrange.
         let name = self.stash_screen(window, loc);
         if name.is_empty() {
             return self.pointer_layout_target();

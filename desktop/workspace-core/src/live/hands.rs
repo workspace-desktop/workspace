@@ -469,11 +469,12 @@ pub(super) fn lands(core: &WorkspaceCore, p: &Picture, at: Point) -> Option<(u64
 
 fn hit_at(core: &WorkspaceCore, p: &Picture, at: Position) -> Checked<Hit> {
     let target = core.pointer_target(at).ok_or(Outcome::Stale)?;
+    let on = core.output_name_at(at);
     for win in core.space.elements().rev() {
         let Some(bounds) = core.space.element_bbox(win) else {
             continue;
         };
-        if !bounds.to_f64().contains(at) {
+        if !bounds.to_f64().contains(at) || !core.shown_on(win, &on) {
             continue;
         }
         let id = crate::layout::window_state(win).ok_or(Outcome::Stale)?.id;
@@ -495,6 +496,23 @@ fn hit_at(core: &WorkspaceCore, p: &Picture, at: Position) -> Checked<Hit> {
         });
     }
     Err(Outcome::Stale)
+}
+
+/// The windows that Voice asks for and those it sees on a screen, and the one that a click
+/// of it at this place goes to.
+#[cfg(test)]
+pub(crate) fn finds(core: &WorkspaceCore, output: &Output, at: Position) -> [Vec<u64>; 3] {
+    let place = Place::Screen {
+        output: output.name(),
+    };
+    let (p, _) = super::eyes::scene(core, &place, output, super::eyes::FAST_EDGE).unwrap();
+    let ids = |windows: &[WindowInfo]| windows.iter().map(|w| w.window).collect();
+    let hit = hit_at(core, &p, at).ok().map(|hit| hit.id.into());
+    [
+        ids(&super::eyes::candidates(core, &place, p.bounds)),
+        ids(&p.windows),
+        hit.into_iter().collect(),
+    ]
 }
 
 fn pointer_step(core: &mut WorkspaceCore, p: &Picture, point: Point, step: &Step) -> Checked<()> {

@@ -5194,7 +5194,7 @@ pub fn slide_elements(
                 .space
                 .elements()
                 .rev()
-                .filter(|w| !is_moving(w))
+                .filter(|w| !is_moving(w) && state.shown_on(w, &own_name))
                 .cloned()
                 .collect();
             for w in &windows {

@@ -74,6 +74,7 @@ impl Strip {
             (vec![other], other.to_string()),
             "{case}"
         );
+        let [on_output, other_output] = self.outputs();
         let screen = |name: &str| {
             let output = state.space.outputs().find(|o| o.name() == name).unwrap();
             state.space.output_geometry(output).unwrap()
@@ -98,6 +99,62 @@ impl Strip {
         }
         let shown = [on, other].map(|name| state.shown_on(&self.beside, name));
         assert_eq!(shown, [false, true], "{case}");
+        // No bar over there makes room for them: the window there keeps its gap to the edge.
+        let area = screen(other);
+        let (w, h) = (area.size.w, area.size.h);
+        for (at, size) in [
+            ((0, 0), (w, 4)),
+            ((0, h - 4), (w, 4)),
+            ((0, 0), (4, h)),
+            ((w - 4, 0), (4, h)),
+        ] {
+            let bar = Rectangle::new(area.loc + Point::from(at), size.into());
+            let hides = state.bar_overlaps_window(&other_output, area, bar);
+            assert!(!hides, "{case}: {places:?}");
+        }
+        let bar = Rectangle::new(middle(beside), (4, 4).into());
+        let hides = state.bar_overlaps_window(&other_output, area, bar);
+        assert!(hides, "{case}");
+        // Voice finds the windows that each screen shows. Its click goes to one of them, also
+        // where a lane reaches over the other screen.
+        let part = |w: &Window, of| state.space.element_geometry(w)?.intersection(of);
+        let ids = |windows: &[&Window]| {
+            let ids = windows.iter().map(|w| window_state(w).unwrap().id);
+            ids.collect::<Vec<_>>()
+        };
+        let seen = |name| {
+            let windows = self.lanes.iter().chain([&self.beside]);
+            let part = move |w: &&Window| part(w, screen(name)).is_some();
+            windows.filter(part).collect::<Vec<_>>()
+        };
+        let lanes = seen(on);
+        let over = self.lanes.iter().find_map(|w| part(w, screen(other)));
+        let click = middle(over.unwrap_or(beside));
+        let hit = beside.contains(click).then_some(&self.beside);
+        for (output, windows, at, hit) in [
+            (&other_output, vec![&self.beside], click, hit),
+            (
+                &on_output,
+                lanes.clone(),
+                middle(part(lanes[0], screen(on)).unwrap()),
+                Some(lanes[0]),
+            ),
+        ] {
+            let mut windows = ids(&windows);
+            windows.sort();
+            let [mut asks, mut sees, hits] = crate::live::finds(state, output, at.to_f64());
+            asks.sort();
+            sees.sort();
+            assert_eq!([&asks, &sees], [&windows; 2], "{case}");
+            assert_eq!(hits, ids(hit.as_slice()), "{case}");
+        }
+    }
+
+    /// The strip's screen, and the other one.
+    fn outputs(&self) -> [Output; 2] {
+        let space = &self.desk.data.state.space;
+        self.screens
+            .map(|name| space.outputs().find(|o| o.name() == name).unwrap().clone())
     }
 
     /// The place of the strip's screen, and of the other one.
@@ -173,7 +230,7 @@ fn middle(rect: Rectangle<i32, Logical>) -> Point<i32, Logical> {
 }
 
 /// The other screen to the right, to the left, below and above.
-fn each(play: impl Fn(Strip, &str)) {
+fn each(mut play: impl FnMut(Strip, &str)) {
     let (first, second) = (["DP-1", "DP-2"], ["DP-2", "DP-1"]);
     for (mode, side, screens) in [
         ("smeary", (1280, 0), first),
@@ -237,8 +294,9 @@ fn a_strip_ends_at_the_edge_of_its_screen() {
     });
 }
 
-/// A window that reaches over the other screen is dragged. Its strip keeps it until the
-/// drop, and only a drop on the other screen moves it there.
+/// A window that reaches over the other screen is dragged. It stays at the pointer while its
+/// strip glides, its strip keeps it until the drop, and only a drop on the other screen moves
+/// it there.
 #[test]
 fn a_dragged_window_stays_in_its_strip() {
     // Where the drop is: nowhere for a click, and the last one ends without a drop.
@@ -258,12 +316,21 @@ fn a_dragged_window_stays_in_its_strip() {
             }
             let start = strip.desk.press((grip.x.into(), grip.y.into()));
             let serial = SERIAL_COUNTER.next_serial();
+            let pressed_at = strip.desk.at(&window).unwrap();
             let state = strip.desk.state();
             assert!(state.start_window_move(window.clone(), start, serial));
             if glides {
                 std::thread::sleep(Duration::from_millis(60));
-                strip.desk.state().arrange_all();
             }
+            // Nothing takes it out of the hand, and it is above the others.
+            let holds_at = |strip: &mut Strip, to: Point<f64, Logical>| {
+                let state = strip.desk.state();
+                state.arrange_all();
+                let at = pressed_at + (to - grip.to_f64()).to_i32_round();
+                assert_eq!(state.space.element_location(&window), Some(at), "{case}");
+                assert_eq!(state.space.elements().next_back(), Some(&window), "{case}");
+            };
+            holds_at(&mut strip, grip.to_f64());
             let id = window_state(&window).unwrap().id;
             let holds = |strip: &Strip| {
                 let layouts = &strip.desk.data.state.workspaces[0].layouts;
@@ -273,11 +340,12 @@ fn a_dragged_window_stays_in_its_strip() {
             let [on, other] = strip.areas().map(|area| middle(area).to_f64());
             if *way != "click" {
                 strip.desk.point((other.x, other.y));
-                strip.desk.state().arrange_all();
+                holds_at(&mut strip, other);
                 assert_eq!(holds(&strip), [strip.screens[0]], "{case}: in the hand");
             }
             if *way == "own screen" {
                 strip.desk.point((on.x, on.y));
+                holds_at(&mut strip, on);
             }
             if *way == "cancelled" {
                 strip.desk.state().cancel_pointer_grab();
@@ -292,6 +360,59 @@ fn a_dragged_window_stays_in_its_strip() {
             }
         });
     }
+}
+
+/// A window that opens while a tile is dragged gives that tile another place, and the tile
+/// stays at the pointer until the drop.
+#[test]
+fn a_dragged_tile_stays_at_the_pointer_when_a_window_opens() {
+    for mode in ["tiled", "mixed", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let windows = [0, 1].map(|_| {
+            let (slot, window) = desk.open();
+            desk.draw(slot);
+            window
+        });
+        desk.glide();
+        let from = desk.at(&windows[0]).unwrap();
+        desk.drag(&windows[0], (700.0, 300.0));
+        let held = Point::from((700 - 40, 300 - 40));
+        assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
+        let (slot, _) = desk.open();
+        desk.draw(slot);
+        desk.state().arrange_all();
+        assert_eq!(desk.at(&windows[0]), Some(held), "{mode}");
+        desk.state().cancel_pointer_grab();
+        desk.glide();
+        assert_ne!(desk.at(&windows[0]), Some(held), "{mode}: from {from:?}");
+    }
+}
+
+/// Neither the slide to another workspace nor the frame around a window the user is about to
+/// close shows a lane on the other screen.
+#[test]
+fn the_other_screen_draws_nothing_of_a_strip() {
+    let Some(mut renderer) = crate::switcher::tests::headless_renderer() else {
+        return;
+    };
+    each(|mut strip, case| {
+        strip.pan_over();
+        let [on, other] = strip.outputs();
+        let (_, grip) = strip.hanging();
+        strip.desk.point((grip.x.into(), grip.y.into()));
+        let state = strip.desk.state();
+        state.force_close_start(None);
+        let mut frame = |on| crate::forceclose::elements(state, &mut renderer, on, 1.0).len();
+        assert!(frame(&on) > 0, "{case}");
+        assert_eq!(frame(&other), 0, "{case}");
+        state.force_close_end();
+        state.reduced_animations = false;
+        state.activate_workspace(1);
+        state.activate_workspace(0);
+        let mut slide = |on| crate::overview::slide_elements(state, &mut renderer, on, false).len();
+        assert!(slide(&on) > 1, "{case}");
+        assert_eq!(slide(&other), 1, "{case}");
+    });
 }
 
 /// The menu of a window that reaches over the other screen opens where the window is seen.
@@ -583,6 +704,7 @@ fn a_strip_keeps_its_windows_when_a_screen_sleeps() {
             strip.desk.state().displays.primary = Some(main);
             strip.desk.state().activate_workspace(0);
             strip.pan(-5000.0);
+            strip.settle();
             strip.check(&format!("{case}, back"));
         });
     }
@@ -646,6 +768,7 @@ fn a_hidden_strip_has_its_order_when_its_monitor_is_back() {
         strip.desk.state().displays.primary = Some(main);
         strip.desk.state().activate_workspace(0);
         strip.pan(-5000.0);
+        strip.settle();
         strip.check(case);
         assert_eq!(lanes(&strip), before, "{case}");
     });
