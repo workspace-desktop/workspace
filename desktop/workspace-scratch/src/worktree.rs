@@ -1,6 +1,6 @@
 use crate::{
     check, clone, directory, file_id, read_small, settings,
-    sweep::{child, display, each},
+    sweep::{child, display, each, CHANGED},
     Result,
 };
 use rustix::fs::{fstat, renameat_with, OFlags, RenameFlags};
@@ -18,7 +18,23 @@ pub struct Worktree {
     admin: PathBuf,
     identity: String,
     old: PathBuf,
+    state: State,
     end: Instant,
+}
+
+/// What `git add`, a commit or a checkout changes in the registration of a worktree.
+#[derive(PartialEq)]
+struct State(String, u64, i64, i64, u64);
+
+fn state(admin: &Path) -> Result<State> {
+    let index = fs::symlink_metadata(admin.join("index"))?;
+    Ok(State(
+        line(&admin.join("HEAD"))?,
+        index.ino(),
+        index.mtime(),
+        index.mtime_nsec(),
+        index.size(),
+    ))
 }
 
 // `inspect` puts the name of the repository in place of the brackets.
@@ -49,7 +65,7 @@ pub fn inspect(
             .is_dir()
         {
             what = "this clone";
-            clone::inspect(&fd, &path.join(rest).join(".git"), marker, end)?;
+            clone::inspect(&fd, &path.join(rest).join(".git"), end)?;
             return Ok(None);
         }
         Worktree::inspect(item, &fd, path, rest, marker, end).map(Some)
@@ -419,7 +435,8 @@ impl Worktree {
         unused(&admin)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
-        let own = line(&admin.join("HEAD"))?;
+        let state = state(&admin)?;
+        let own = &state.0;
         let branch = own.strip_prefix("ref: ").unwrap_or("");
         let oid = head(&admin, end)?;
         let args = [
@@ -438,8 +455,15 @@ impl Worktree {
             admin,
             identity,
             old,
+            state,
             end,
         })
+    }
+
+    /// The registration is outside the item, so only this sees a change there.
+    pub fn unchanged(&self) -> Result<()> {
+        let same = unused(&self.admin).is_ok() && self.state == state(&self.admin)?;
+        check(same, CHANGED)
     }
 
     pub fn prune(self) -> Result<()> {
@@ -450,6 +474,7 @@ impl Worktree {
                 && self.old == Path::new(&line(&self.admin.join("gitdir"))?),
             msg,
         )?;
+        self.unchanged()?;
         no_submodules(&self.admin)?;
         no_own_refs(&self.admin, self.end)?;
         let name = self

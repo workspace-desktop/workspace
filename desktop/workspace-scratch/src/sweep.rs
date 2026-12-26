@@ -182,7 +182,7 @@ fn read_times() {
     assert_eq!(read_delay(RELATIME | 2), 86400);
     assert!(records_reads(RELATIME) && !records_reads(NOATIME));
 }
-const CHANGED: &str = "The item changed during the check.";
+pub const CHANGED: &str = "The item changed during the check.";
 const RECENT: &str = "The item changed too recently.";
 const USED: &str = "A process is using this item.";
 const UNSEEN: &str = "Workspace has not seen this item unchanged for long enough yet.";
@@ -983,6 +983,9 @@ impl Run<'_> {
                 git = Some(self.repositories(path, fd, repos.list, seen.is_some())?);
             }
         }
+        for worktree in git.iter().flat_map(|repos| &repos.worktrees) {
+            worktree.unchanged()?;
+        }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
             return Err(e);
@@ -1052,6 +1055,16 @@ impl Run<'_> {
                 self.safe(&before)?;
                 self.claim(fd, &path.join(name), &sub, &before, depth + 1)
             };
+            if settings::git_admin(fd)? {
+                // Without this file it is no repository any more, and what is left of it
+                // needs no check. The registrations of its worktrees are like that too.
+                for name in ["worktrees", "HEAD"] {
+                    if settings::exists(fd, name)? {
+                        delete(Path::new(name))?;
+                    }
+                }
+                recovery::sync_dir(fd)?;
+            }
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
             let last = ["CACHEDIR.TAG", ".gitignore", ".git"];

@@ -12,6 +12,7 @@ use crate::{
 use rustix::fs::OFlags;
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read};
+use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,24 +22,33 @@ const NEEDED: &str = "Another checkout needs {}.";
 
 /// Is this repository on another computer? A copy on this one can go next.
 fn network(url: &str) -> bool {
-    let host = if let Some((scheme, rest)) = url.split_once("://") {
+    let at = if let Some((scheme, rest)) = url.split_once("://") {
         if !["https", "http", "ssh", "git"].contains(&scheme) {
             return false;
         }
-        let host = rest.split('/').next().unwrap_or_default();
-        host.rsplit_once('@').map_or(host, |(_, host)| host)
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
     } else {
-        // Git takes `user@host:path` for a path when a slash comes first.
-        match url.split_once(':').and_then(|(at, _)| at.split_once('@')) {
-            Some((user, host)) if !user.contains('/') && !host.contains(['/', '[']) => host,
+        // Git takes `host:path` for a path when a slash comes first, and `name::` for a
+        // program. It leaves out the user when it writes down where a commit came from.
+        match url.split_once(':') {
+            Some((at, path)) if !at.contains(['/', '[']) && !path.starts_with(':') => at,
             _ => return false,
         }
     };
-    let local = ["localhost", "127.", "0.0.0.0", "[::1]"];
-    let name = host.split(':').next().unwrap_or_default();
-    !host.is_empty()
-        && !local.iter().any(|name| host.starts_with(name))
-        && !name.trim_end_matches('.').ends_with(".localhost")
+    let host = at.rsplit_once('@').map_or(at, |(_, host)| host);
+    let host = host.to_ascii_lowercase();
+    let name = match host.strip_prefix('[') {
+        Some(ip) => ip.split(']').next(),
+        None => host.split(':').next(),
+    };
+    let name = name.unwrap_or_default().trim_end_matches('.');
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        let ip = ip.to_canonical();
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    // Programs also read 127.1 and 0x7f000001 as addresses.
+    let last = name.rsplit('.').next().unwrap_or_default();
+    last.starts_with(|c: char| !c.is_ascii_digit()) && last != "localhost"
 }
 
 /// Each remote, and whether all its addresses are on the network.
@@ -111,45 +121,86 @@ fn fetched(dir: &Path) -> Result<Vec<String>> {
         } else {
             from
         };
-        // Git leaves out the user here. Only `host:path` still shows that it did.
-        let ssh = !url.contains("://") && network(&format!("git@{url}"));
-        (is_commit_id(id) && (network(url) || ssh)).then(|| id.to_owned())
+        (is_commit_id(id) && network(url)).then(|| id.to_owned())
     });
     Ok(lines.collect())
 }
 
-/// Is the missing checkout with this `.git` file still next to its old place, only
-/// marked, or a folder that it is in? The item with the clone itself can have such a
-/// name too.
-fn marked(gitfile: &Path, clone: &Path, marker: &str) -> Result<bool> {
+/// Is the missing checkout with this `.git` file still there under another name, or a
+/// folder that it is in? Marking renames it like that. `entry` is its registration. The
+/// item with the clone itself can have such a name too.
+fn renamed(gitfile: &Path, entry: &Path, clone: &Path) -> Result<bool> {
     for old in gitfile.ancestors().skip(1) {
         let (Some(parent), Some(name)) = (old.parent(), old.file_name()) else {
             break;
         };
-        let entries = match fs::read_dir(parent) {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            entries => entries?,
+        let below = gitfile
+            .strip_prefix(old)
+            .map_err(|_| Error::other(UNKNOWN))?;
+        // The folder can be there again, without the checkout. So look further up too.
+        let others = match fs::read_dir(parent) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                continue
+            }
+            others => others?,
         };
-        let start = [marker.as_bytes(), name.as_bytes()].concat();
-        for entry in entries {
-            let entry = entry?;
-            let named = entry.file_name().as_bytes().starts_with(&start);
-            if named && !clone.starts_with(entry.path()) {
+        for other in others {
+            let other = other?;
+            let file = other.file_name();
+            let mut parts = file.as_bytes().windows(name.len());
+            if !parts.any(|part| part == name.as_bytes()) || clone.starts_with(other.path()) {
+                continue;
+            }
+            let Ok(link) = line(&other.path().join(below)) else {
+                continue;
+            };
+            // Worktrees of other repositories can have the same names.
+            let admin = Path::new(link.strip_prefix("gitdir: ").unwrap_or(&link));
+            let ours = match directory(admin) {
+                Ok(dir) => file_id(&dir)? == file_id(&directory(entry)?)?,
+                Err(_) => admin.file_name() == entry.file_name(),
+            };
+            if ours {
                 return Ok(true);
             }
         }
-        // This is the folder that it went from.
-        return Ok(false);
     }
-    Err(Error::other(UNKNOWN))
+    Ok(false)
+}
+
+/// Did the remote have what its ref `name` points to? Somebody can also set such a ref by
+/// hand, or fetch it from a folder. The last line of its history says so. Refs from
+/// `git clone` have no history.
+fn received(dir: &Path, name: &str) -> Result<bool> {
+    let bytes = match read_small(&dir.join("logs").join(name), 1 << 20) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        bytes => bytes?,
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let last = text.lines().next_back().unwrap_or_default();
+    let what = last.split_once('\t').map_or("", |(_, what)| what);
+    let action = what.split(": ").next().unwrap_or_default();
+    let mut words = action.split(' ');
+    let known = ["clone", "fetch", "pull", "remote", "update"];
+    let folder = |word: &str| word.starts_with(['/', '.', '~']) || word.starts_with("file:");
+    Ok(words.next().is_some_and(|word| known.contains(&word)) && !words.any(folder))
 }
 
 /// `dir` is the `.git` folder in `fd`.
-pub fn inspect(fd: &File, dir: &Path, marker: &str, end: Instant) -> Result<()> {
+pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
     let admin = child(fd, Path::new(".git"), OFlags::PATH | OFlags::DIRECTORY)?;
     check(file_id(&admin)? == file_id(&directory(dir)?)?, UNKNOWN)?;
     unused(dir)?;
     no_submodules(dir)?;
+    // The files themselves can be in here.
+    check(
+        !dir.join("annex").try_exists()?,
+        "{} has files of git-annex.",
+    )?;
+    // The histories of its refs are in another format there.
+    check(!dir.join("reftable").try_exists()?, UNKNOWN)?;
+    // Its refs and files would be in another folder.
+    check(!dir.join("commondir").try_exists()?, UNKNOWN)?;
     let oid = head(dir, end)?;
     let temp = private(&oid)?;
     let mut own = vec![oid.clone()];
@@ -162,7 +213,7 @@ pub fn inspect(fd: &File, dir: &Path, marker: &str, end: Instant) -> Result<()> 
                 check(
                     checkout.is_absolute()
                         && !checkout.try_exists()?
-                        && !marked(&checkout, dir, marker)?,
+                        && !renamed(&checkout, &entry, dir)?,
                     NEEDED,
                 )?;
                 unused(&entry)?;
@@ -181,24 +232,29 @@ pub fn inspect(fd: &File, dir: &Path, marker: &str, end: Instant) -> Result<()> 
     let mut saved = fetched(dir)?;
     saved.extend(clone.iter().map(|(commit, _)| commit.clone()));
     let mut tags = vec![];
-    let format = "--format=%(objectname) %(objecttype) %(*objecttype) %(refname)";
+    let format = "--format=%(objectname) %(objecttype) %(*objecttype) %(refname) %(symref)";
     let refs = refs(dir, &[format], end)?;
     for entry in refs.lines() {
         let fields: Vec<_> = entry.split(' ').collect();
-        let [id, kind, target, name] = fields[..] else {
+        let [id, kind, target, name, other] = fields[..] else {
             return Err(Error::other(UNKNOWN));
         };
         check(
             is_commit_id(id) && (kind == "commit" || (kind == "tag" && target == "commit")),
             "{} has a Git ref that leads to no commit.",
         )?;
+        // The ref has only the newest stash.
+        check(name != "refs/stash", "{} has a stash.")?;
         // One remote can have the name of another at the start of its own.
         let mut from = remotes
             .iter()
             .filter(|(prefix, _)| name.starts_with(prefix));
-        let list = if from.clone().next().is_some() && from.all(|(_, network)| *network) {
+        let network = from.clone().next().is_some() && from.all(|(_, network)| *network);
+        // One that only names another ref says nothing itself.
+        let list = if network && other.is_empty() && received(dir, name)? {
             &mut saved
-        } else if name.starts_with("refs/tags/") {
+        } else if name.starts_with("refs/tags/") && !dir.join(name).try_exists()? {
+            // `git clone` puts all tags in one file. One that has its own came later.
             &mut tags
         } else {
             &mut own
@@ -233,6 +289,7 @@ pub fn inspect(fd: &File, dir: &Path, marker: &str, end: Instant) -> Result<()> 
         !matches!((time, &clone), (Some(time), Some((_, made))) if time < *made)
     };
     check(!unsaved(&tags, &new)?, UNIQUE)?;
+    // A clone that nobody marked stays, so nobody asks about it here.
     no_own_files(fd, dir, dir, &oid, true, end)
 }
 
@@ -244,7 +301,10 @@ fn addresses() {
         "ssh://git@example.invalid/x",
         "git://example.invalid/x",
         "git@example.invalid:x/y.git",
+        "example.invalid:x",
         "https://git.localhost.invalid:80/x",
+        "https://192.0.2.7/x",
+        "ssh://git@[2001:db8::7]:22/x",
     ] {
         assert!(network(url), "{url}");
     }
@@ -253,7 +313,7 @@ fn addresses() {
         "/home/a/x",
         "../x",
         "file:///home/a/x",
-        "example.invalid:x",
+        "a/b:c",
         "./a@b:c",
         "a/b@c:d",
         "https:///x",
@@ -261,6 +321,9 @@ fn addresses() {
         "ssh://git@127.0.0.1/x",
         "http://[::1]/x",
         "git@localhost:x",
+        "localhost:x",
+        "[::1]:x",
+        "ext::sh",
         "http://0.0.0.0:3000/x",
         "https://localhost./x",
         "https://git.localhost/x",
@@ -269,6 +332,18 @@ fn addresses() {
         "git@[::1]:x",
         "ext::sh -c x@y:z",
         "x::https://example.invalid/x",
+        "https://LocalHost/x",
+        "git@Localhost:x",
+        "https://user@/x",
+        "https://:80/x",
+        "https://?x@example.invalid",
+        "https://127.1/x",
+        "https://2130706433/x",
+        "https://0x7f000001/x",
+        "https://127.0.0.1./x",
+        "http://[::ffff:127.0.0.1]:80/x",
+        "http://[0:0:0:0:0:0:0:1]/x",
+        "http://[::]/x",
     ] {
         assert!(!network(url), "{url}");
     }

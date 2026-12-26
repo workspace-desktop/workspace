@@ -42,6 +42,12 @@ fn read(path: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+/// Git got this commit from the remote or sent it there.
+fn sent(path: &Path, name: &str, what: &str) {
+    let name = format!("refs/remotes/{name}");
+    git(path, &["update-ref", "-m", what, &name, "HEAD"]);
+}
+
 impl Fixture {
     fn new() -> Self {
         rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -110,6 +116,27 @@ impl Fixture {
         scan_at(&self.cfg, true, now() + 7200).unwrap()
     }
 
+    fn run(&self) -> Run<'_> {
+        let config = rustix::fs::stat(settings::config()).unwrap();
+        let folder = directory(&self.folder).unwrap();
+        start(&self.cfg, true, &moment(now() + 7200), config, folder, None).unwrap()
+    }
+
+    /// Clean up the marked item until one of these parts comes.
+    fn stop_at(&self, marked: &Path, parts: &[&str]) {
+        let mut run = self.run();
+        let parent = directory(&self.folder).unwrap();
+        let item = Path::new(marked.file_name().unwrap());
+        let fd = child(&parent, item, OFlags::PATH).unwrap();
+        let before = rustix::fs::fstat(&fd).unwrap();
+        for part in parts {
+            let part = rustix::fs::stat(marked.join(part)).unwrap();
+            run.own.insert(part.st_ino);
+        }
+        assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
+        run.restore().map_err(Error::from).unwrap();
+    }
+
     /// Mark these items and clean up. An item with an empty reason has to go.
     fn expect(&self, cases: &[(&str, &str)]) {
         let marked: Vec<_> = cases.iter().map(|(name, _)| self.mark(name)).collect();
@@ -130,6 +157,7 @@ impl Fixture {
 }
 
 const COMMITS: &str = "This clone has commits that no remote has.";
+const PUSH: &str = "update by push";
 const CHANGES: &str = "This clone has uncommitted changes.";
 
 #[test]
@@ -148,6 +176,21 @@ fn saved_commits() {
             &dangling,
             &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/x"],
         );
+        // Git leaves out the user when it writes down the address.
+        let ssh = f.clone("ssh", &[]);
+        git(
+            &ssh,
+            &["remote", "set-url", "origin", "git@example.invalid:x"],
+        );
+        let log = ssh.join(".git/logs/HEAD");
+        let text = fs::read_to_string(&log).unwrap();
+        fs::write(log, text.replace(URL, "example.invalid:x")).unwrap();
+        // A push moves the ref of its remote, and so does a fetch.
+        for what in [PUSH, "fetch -q origin main: fast-forward"] {
+            let path = f.clone(what.split(' ').next().unwrap(), &[]);
+            commit(&path, "mine");
+            sent(&path, "origin/main", what);
+        }
         // Nothing but the last fetch has this commit.
         let fetched = f.clone("fetched", &[]);
         let commit_id = read(&f.home.join("origin"), &["rev-parse", "loose"]);
@@ -155,18 +198,12 @@ fn saved_commits() {
         git(&fetched, &["tag", "-d", "loose", "signed"]);
         let line = format!("{commit_id}\t\ttag 'loose' of example.invalid:x\n");
         fs::write(fetched.join(".git/FETCH_HEAD"), line).unwrap();
-        // An old tag without its history, and nothing says any more who sent it.
-        let cut = f.clone("cut", &["--depth", "1"]);
-        let origin = format!("file://{}", f.home.join("origin").display());
-        git(
-            &cut,
-            &["fetch", "-q", "--depth", "1", &origin, "tag", "loose"],
-        );
-        fs::remove_file(cut.join(".git/FETCH_HEAD")).unwrap();
         f.expect(&[
             ("full", ""),
             ("shallow", ""),
-            ("cut", ""),
+            ("ssh", ""),
+            ("update", ""),
+            ("fetch", ""),
             ("dangling", ""),
             ("tag", ""),
             ("below", ""),
@@ -191,7 +228,40 @@ fn unsaved_commits() {
         let stash = f.clone("stash", &[]);
         put(&stash.join("tracked"), "mine");
         git(&stash, &["stash", "-q"]);
+        // Only the newest stash is a ref.
+        let stashes = f.clone("stashes", &[]);
+        for text in ["first", "second"] {
+            put(&stashes.join("tracked"), text);
+            git(&stashes, &["stash", "-q"]);
+        }
+        let wip = ["update-ref", "-m", PUSH, "refs/remotes/origin/wip", "stash"];
+        git(&stashes, &wip);
         git(&f.clone("note", &[]), &["notes", "add", "-m", "mine"]);
+        // Nobody sent this commit, whatever the ref is called.
+        let hand = f.clone("hand", &[]);
+        commit(&hand, "mine");
+        git(&hand, &["update-ref", "refs/remotes/origin/mine", "HEAD"]);
+        let symref = f.clone("symref", &[]);
+        commit(&symref, "mine");
+        let to = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/heads/main",
+        ];
+        git(&symref, &to);
+        let folder = f.clone("folder", &[]);
+        git(&folder, &["tag", "-d", "loose", "signed"]);
+        let to = "loose:refs/remotes/origin/loose";
+        let from = ["fetch", "-q", "--no-tags", origin.to_str().unwrap(), to];
+        git(&folder, &from);
+        // A tag that came after the clone, and nothing says any more who sent it.
+        let cut = f.clone("cut", &["--depth", "1"]);
+        let from = format!("file://{}", f.home.join("origin").display());
+        git(
+            &cut,
+            &["fetch", "-q", "--depth", "1", &from, "tag", "loose"],
+        );
+        fs::remove_file(cut.join(".git/FETCH_HEAD")).unwrap();
         for (name, to) in [("newtag", "refs/tags/mine"), ("ref", "refs/t3/mine")] {
             let path = f.clone(name, &[]);
             commit(&path, "mine");
@@ -229,10 +299,7 @@ fn unsaved_commits() {
         let nested = f.clone("nested", &[]);
         git(&nested, &["config", "remote.origin/mine.url", "../x"]);
         commit(&nested, "mine");
-        git(
-            &nested,
-            &["update-ref", "refs/remotes/origin/mine/x", "HEAD"],
-        );
+        sent(&nested, "origin/mine/x", PUSH);
         let instead = f.clone("instead", &[]);
         git(&instead, &["config", "url./home/.insteadOf", "https://"]);
         let push = f.clone("push", &[]);
@@ -241,7 +308,7 @@ fn unsaved_commits() {
         let pushed = f.clone("pushed", &[]);
         git(&pushed, &["config", "remote.origin.pushurl", "../x"]);
         commit(&pushed, "mine");
-        git(&pushed, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        sent(&pushed, "origin/main", PUSH);
         // Git skips an empty ref and lists the others.
         for (name, file) in [("work", "refs/heads/work"), ("stashed", "refs/stash")] {
             let path = f.clone(name, &[]);
@@ -264,7 +331,12 @@ fn unsaved_commits() {
             ("branch", COMMITS),
             ("other", COMMITS),
             ("detached", COMMITS),
-            ("stash", COMMITS),
+            ("stash", "This clone has a stash."),
+            ("stashes", "This clone has a stash."),
+            ("hand", COMMITS),
+            ("folder", COMMITS),
+            ("symref", COMMITS),
+            ("cut", COMMITS),
             ("note", COMMITS),
             ("newtag", COMMITS),
             ("ref", COMMITS),
@@ -340,7 +412,7 @@ fn files() {
             let link = "160000,1234567890123456789012345678901234567890,sub";
             git(&path, &["update-index", "--add", "--cacheinfo", link]);
             git(&path, &["commit", "-qm", "sub"]);
-            git(&path, &["update-ref", "refs/remotes/origin/sub", "HEAD"]);
+            sent(&path, "origin/sub", PUSH);
             fs::create_dir_all(path.join("sub")).unwrap();
             file.iter().for_each(|file| put(&path.join(file), "mine"));
         }
@@ -502,10 +574,20 @@ fn clones_in_use() {
         // This one is only marked, and goes later.
         let waits = add(&f.clone("waits", &[]), "waits-tree");
         fs::rename(waits, f.home.join("delete-me--waits-tree-2")).unwrap();
-        // Here a folder around it is marked, and stays because of an unsaved file.
+        // Another scratch space can have another mark.
+        let other = add(&f.clone("other", &[]), "other-tree");
+        fs::rename(other, f.home.join("trash.other-tree")).unwrap();
+        // The worktrees with these names belong to other repositories.
+        gone("similar", &|_, _| ());
+        add(&f.folder.join("linked"), "delete-me--similar-tree");
+        let link = f.home.join("delete-me--similar-trees/.git");
+        put(&link, "gitdir: /elsewhere/.git/worktrees/similar-trees");
+        // Here a folder around it is marked, and stays because of an unsaved file. There is
+        // a new one in its place.
         let deep = add(&f.clone("inside", &[]), "Scratch/around/deep/tree");
         put(&deep.join("mine"), "");
         f.mark("around");
+        put(&f.folder.join("around/new"), "");
         // Here the item itself has the mark and the name of the missing worktree.
         let same = f.clone("same-main", &[]);
         fs::remove_dir_all(add(&same, "Scratch/same")).unwrap();
@@ -517,6 +599,8 @@ fn clones_in_use() {
         gone("locked", &|clone, at| {
             git(clone, &["worktree", "lock", at.to_str().unwrap()]);
         });
+        fs::create_dir(f.clone("annex", &[]).join(".git/annex")).unwrap();
+        fs::create_dir(f.clone("reftable", &[]).join(".git/reftable")).unwrap();
         let modules = f.clone("modules", &[]);
         git(&modules, &["init", "-q", "--bare", ".git/modules/sub"]);
         fs::create_dir(f.clone("empty", &[]).join(".git/modules")).unwrap();
@@ -544,7 +628,11 @@ fn clones_in_use() {
             ("linked", needed),
             ("staged", needed),
             ("waits", needed),
+            ("other", needed),
+            ("similar", ""),
             ("inside", needed),
+            ("annex", "This clone has files of git-annex."),
+            ("reftable", "Could not verify this clone."),
             ("same-main", ""),
             ("damaged", "This clone has a damaged Git ref."),
             ("gone", ""),
@@ -685,7 +773,7 @@ fn settings_run_nothing() {
         let inner = f.clone("outer/inner", &[]);
         git(&outer, &["add", "inner"]);
         git(&outer, &["commit", "-qm", "inner"]);
-        git(&outer, &["update-ref", "refs/remotes/origin/inner", "HEAD"]);
+        sent(&outer, "origin/inner", PUSH);
         prepare(&inner);
         prepare(&outer);
         // They would run if Git got the chance.
@@ -735,6 +823,27 @@ fn late_changes() {
         assert_eq!(report.items[0].1, "Git is using lib.");
         fs::remove_file(lock).unwrap();
         assert_eq!(f.clean().ready, 1);
+
+        // The same in a check that was not long. This is also the last moment to see it.
+        put(&f.worktree("quick").join("ignored/mine"), "mine");
+        let marked = f.mark("quick");
+        let mut run = f.run();
+        let parent = directory(&f.folder).unwrap();
+        let item = Path::new("delete-me--quick");
+        let fd = child(&parent, item, OFlags::PATH).unwrap();
+        let before = rustix::fs::fstat(&fd).unwrap();
+        let check = |run: &Run| run.repositories(item, &fd, vec![PathBuf::new()], false);
+        let git_data = check(&run).unwrap();
+        let first = check(&run).unwrap().worktrees.remove(0);
+        git(&marked, &["add", "-f", "ignored/mine"]);
+        assert_eq!(run.used(item, &[]), None);
+        let result = run.remove(&parent, item, &fd, &before, Some(git_data), None);
+        assert_eq!(result.unwrap_err().to_string(), CHANGED);
+        assert!(marked.join("ignored/mine").exists());
+        drop(run);
+        fs::rename(&marked, f.home.join("quick")).unwrap();
+        assert!(first.prune().is_err());
+        assert!(f.home.join("repo/.git/worktrees/quick/index").exists());
 
         f.clone("clone/lib", &[]);
         let path = f.mark("clone").join("lib");
@@ -795,33 +904,40 @@ fn git_folder_goes_last() {
             let preview = scan_at(&f.cfg, false, now() + 7200).unwrap();
             assert_eq!(preview.ready, 1, "{:?}", preview.items);
             // Two folders that may not go stop the cleanup halfway.
-            let mut run = start(
-                &f.cfg,
-                true,
-                &moment(now() + 7200),
-                rustix::fs::stat(settings::config()).unwrap(),
-                directory(&f.folder).unwrap(),
-                None,
-            )
-            .unwrap();
-            let parent = directory(&f.folder).unwrap();
-            let item = Path::new(marked.file_name().unwrap());
-            let fd = child(&parent, item, OFlags::PATH).unwrap();
-            let before = rustix::fs::fstat(&fd).unwrap();
-            for part in ["deep", "ignored"] {
-                let part = rustix::fs::stat(marked.join(part)).unwrap();
-                run.own.insert(part.st_ino);
-            }
-            assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
-            run.restore().map_err(Error::from).unwrap();
+            f.stop_at(&marked, &["deep", "ignored"]);
             assert!(marked.join("deep/file").exists());
             assert_eq!(marked.join(".git").exists(), checkout);
-            drop(run);
             let report = f.clean();
             assert_eq!(report.ready, 1, "{:?}", report.items);
             assert!(!marked.exists());
         }
         assert!(!f.home.join("repo/.git/worktrees/tree").exists());
+    });
+}
+
+/// Taking away a large `.git` folder can end in the middle too.
+#[test]
+fn git_folder_goes_in_parts() {
+    in_home("sweep::tests::repos::git_folder_goes_in_parts", || {
+        let f = Fixture::new();
+        for (name, part) in [("before", ".git/worktrees"), ("after", ".git/objects")] {
+            let clone = f.clone(name, &[]);
+            let tree = f.home.join(format!("{name}-tree"));
+            let at = tree.to_str().unwrap();
+            git(&clone, &["worktree", "add", "-q", "--detach", at]);
+            fs::remove_dir_all(tree).unwrap();
+            let marked = f.mark(name);
+            f.stop_at(&marked, &[part]);
+            // What is left is a whole repository, or none.
+            let whole = name == "before";
+            assert_eq!(marked.join(".git/HEAD").exists(), whole);
+            assert_eq!(marked.join(".git").exists(), whole);
+            assert!(!marked.join("tracked").exists());
+            assert!(fs::read_dir(&marked).unwrap().next().is_some());
+            let report = f.clean();
+            assert_eq!(report.ready, 1, "{:?}", report.items);
+            assert!(!marked.exists());
+        }
     });
 }
 

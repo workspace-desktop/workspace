@@ -272,14 +272,17 @@ somebody's work.
 
 * A worktree needs a commit that another branch or a remote contains, and no
   Git refs of its own. Cleanup also removes its registration.
-* In a clone every branch, tag, stash, note and other ref has to lead to
-  commits that came from a remote on the network. A remote in a folder on this
-  computer does not count, and neither does a clone made from one. A tag on no
-  branch is fine when its commits are older than the clone, because `git clone`
-  fetches such tags. A clone stays while one of its worktrees is at the place
-  that Git has on record, or is marked next to it, alone or in a marked folder.
-  It also stays while a missing worktree has staged changes. Cleanup cannot find a worktree that was
-  moved without `git worktree move`.
+* In a clone every branch, tag, note and other ref has to lead to commits that
+  came from a remote on the network. A remote in a folder on this computer does
+  not count, and neither does a clone made from one. The history of a
+  remote-tracking ref has to say that a fetch or a push set it. A tag on no
+  branch is fine when `git clone` made it and its commits are older than the
+  clone. A clone with a stash stays.
+* A clone stays while one of its worktrees is at the place that Git has on
+  record, or next to it with more in its name, as after marking it or a folder
+  around it. It also stays while a missing worktree has staged changes. Cleanup
+  cannot find a worktree that somebody moved to another place without
+  `git worktree move`.
 * Both stay with changed, staged or untracked files, with repositories of
   submodules, and while Git is in the middle of something such as a merge.
   A tracked file that is missing keeps nothing, because the commit has it.
@@ -294,17 +297,21 @@ somebody's work.
   `checkouts` in a folder that is named `git` or starts with `git-v`, when that
   folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
   everything else below such a tag.
-* An item with more than 256 repositories stays.
+* An item with more than 256 repositories stays, and so does a clone with files
+  of git-annex, with reftable or with SHA-256.
 
-A commit that only the history of a clone or worktree knows goes with it, and
-so does the message of a tag that was made here and never pushed. Cleanup does
-not ask the remote whether it still has the commits. It cannot see
+A commit that only `git reflog` still shows goes with its clone or worktree.
+So do the hooks and settings of a clone, and the message of a tag that was made
+here and never pushed. Cleanup does not ask the remote whether it still has the
+commits. It cannot see
 
 * a repository elsewhere that borrows objects from a clone, as after
   `git clone --shared`,
 * an `insteadOf` in your own Git settings, which can send an address to a
   folder on this computer,
-* that the address of a remote was a folder on this computer before.
+* that the address of a remote was a folder on this computer before,
+* that a tag with old commits came from a folder on this computer, once
+  `git gc` has put it into one file with the tags of the clone.
 
 An unmarked item in an `untouched` space stays when it has a clone, a worktree
 below the top, or a worktree with a missing or ignored file.

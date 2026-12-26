@@ -330,7 +330,11 @@ impl Run<'_> {
             prefix.push(&hidden);
             let dir =
                 fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
-            stack.push((parent, prefix.clone(), fd, hidden, name));
+            // The checks of a clone have passed when its `.git` folder goes. They could not
+            // pass again, so what is left of it does not get the name back.
+            if !(dir && name == ".git" && !settings::exists(&fd, "HEAD")?) {
+                stack.push((parent, prefix.clone(), fd, hidden, name));
+            }
             if !dir {
                 break;
             }
