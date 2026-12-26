@@ -2993,14 +2993,16 @@ impl WorkspaceCore {
 
     /// Whether a STASHED window belongs to `output_name`. A stash entry carries a
     /// global location and no output of its own, so ownership is decided the same way
-    /// as for live windows: the screen its centre lands on.
+    /// as for live windows: the screen its centre lands on. That goes by the size it is
+    /// about to have. A hidden app does not draw, and can still have the size of a screen
+    /// that stood in for this one.
     pub fn stash_belongs_to(
         &self,
         window: &Window,
         loc: Point<i32, Logical>,
         output_name: &str,
     ) -> bool {
-        let size = window.geometry().size;
+        let size = crate::layout::planned_size(window);
         let centre = loc + Point::<i32, Logical>::from((size.w / 2, size.h / 2));
         let owner = self
             .space

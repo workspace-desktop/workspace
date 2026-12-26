@@ -642,6 +642,13 @@ pub trait Layout {
         self.map_new(space, area, window);
     }
 
+    /// `win` is back on this screen and floats at the place and size it has, which
+    /// [`Self::adopt`] would fit to the screen first. Returns false when nothing can
+    /// float here.
+    fn keep_float(&mut self, _win: WinId) -> bool {
+        self.allows_floating()
+    }
+
     /// Forget a window (closed / migrated). For tiling: remove the leaf, collapse a
     /// now-single-child split into its parent, and renormalize sizes. (graft:
     /// Design 2) The caller still owns `Space::unmap_elem`.
@@ -1724,6 +1731,18 @@ pub fn premaximize_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> 
             .get::<PreMaximize>()
             .and_then(|cell| *cell.0.borrow())
     })
+}
+
+/// The size `window` is about to have: the last one it was asked for, until its app has
+/// drawn with it.
+pub fn planned_size(window: &Window) -> Size<i32, Logical> {
+    let asked = window.toplevel().and_then(|t| {
+        let asked = t.with_pending_state(|state| state.size);
+        asked.filter(|_| t.current_state().size != asked)
+    });
+    asked
+        .filter(|size| size.w > 0 && size.h > 0)
+        .unwrap_or_else(|| window.geometry().size)
 }
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.

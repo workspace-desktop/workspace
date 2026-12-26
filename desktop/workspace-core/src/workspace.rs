@@ -347,8 +347,8 @@ impl WorkspaceCore {
                             to = target,
                             "workspaces-only-on-primary: replacing the target's stale side layout"
                         );
-                        // That screen was the main one for a while. The windows it had
-                        // then are back on this one, and still need a layout.
+                        // It has windows of this workspace when that screen was the main
+                        // one for a while. They still need a layout.
                         for (window, _) in &self.workspaces[target].stashed {
                             let id = crate::layout::window_state(window).map(|s| s.id);
                             let id = id.filter(|id| window.alive() && stale.tracks(*id));
@@ -404,7 +404,7 @@ impl WorkspaceCore {
         // windows that drew for the first time while hidden.
         self.active_workspace = target;
         for (window, floats) in unheld {
-            self.hand_window_to_output_as(&window, &primary, Some(floats));
+            self.hand_back(&window, Some(floats));
         }
         self.arrange_all();
 
@@ -505,6 +505,35 @@ impl WorkspaceCore {
         if let Some(tx) = &self.bus_signal_tx {
             let json = serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into());
             let _ = tx.send(crate::bus::BusSignal::LayoutsChanged(json));
+        }
+    }
+
+    /// `window` is back where it was on the open workspace, and no layout has it: give
+    /// it to the one of its screen. `floats` says what it was, if that is known. A float
+    /// keeps its place and size. The next arrange sets the mark.
+    fn hand_back(&mut self, window: &Window, floats: Option<bool>) {
+        let Some(st) = layout::window_state(window) else {
+            return;
+        };
+        let loc = self.space.element_location(window).unwrap_or_default();
+        // By the size it is about to have. One that just left fullscreen is still as
+        // large as the screen.
+        let size = layout::planned_size(window);
+        let centre = loc + Point::from((size.w / 2, size.h / 2));
+        let on = self.output_name_at(centre.to_f64());
+        let kind = self.screen_kind(&on);
+        let floats = kind.floats_everything()
+            || floats.unwrap_or_else(|| layout::window_rule_floats(window));
+        if kind == LayoutKind::Chill {
+            // Its group makes room for it like for a new window.
+            let window = window.clone();
+            self.with_layout_on(&on, |layout, space, area| {
+                layout.map_new(space, area, window)
+            });
+        } else if floats && self.with_layout_on(&on, |layout, _, _| layout.keep_float(st.id)) {
+            self.hold_on_screen(window, size);
+        } else {
+            self.hand_window_to_output_as(window, &on, Some(false));
         }
     }
 
@@ -710,9 +739,12 @@ impl WorkspaceCore {
                 .filter_map(|(w, loc)| {
                     let st = layout::window_state(w)?;
                     let geo = Rectangle::new(*loc, w.geometry().size);
+                    // One that just left fullscreen is still as large as the screen, and
+                    // its middle over the next one.
+                    let size = layout::planned_size(w);
                     let centre = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-                        (loc.x + geo.size.w / 2) as f64,
-                        (loc.y + geo.size.h / 2) as f64,
+                        (loc.x + size.w / 2) as f64,
+                        (loc.y + size.h / 2) as f64,
                     ));
                     Some(((st.id, geo, st.placement), centre))
                 })
@@ -2619,10 +2651,17 @@ impl WorkspaceCore {
 
         if target == self.active_workspace {
             self.space.map_element(window.clone(), loc, true);
-            let (out, at) = self.layout_target_at(window, loc);
-            self.with_layout_in(&out, at, |layout, space, area| {
-                layout.map_new(space, area, window.clone())
-            });
+            if has_restore {
+                let floats = layout::window_state(window)
+                    .filter(|_| decided)
+                    .map(|s| matches!(s.placement, layout::Placement::Floating));
+                self.hand_back(window, floats);
+            } else {
+                let (out, at) = self.layout_target_at(window, loc);
+                self.with_layout_in(&out, at, |layout, space, area| {
+                    layout.map_new(space, area, window.clone())
+                });
+            }
             if restore_snap {
                 self.cancel_pending_centre(window);
             }

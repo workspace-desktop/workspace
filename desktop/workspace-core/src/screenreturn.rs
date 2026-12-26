@@ -324,10 +324,12 @@ impl WorkspaceCore {
             state.is_some_and(|s| matches!(s.placement, crate::layout::Placement::Floating))
         });
         // A tile takes its size from the layout of its screen; everything else
-        // gets its old size back.
+        // gets its old size back. So does a tile of a hidden workspace: until its
+        // layout places it, its size says which screen it is on.
         let tile = !floats && fill.is_none() && away.snap.is_none();
+        let mapped = self.space.elements().any(|w| w == window);
         if let Some(t) = window.toplevel() {
-            if !tile {
+            if !tile || !mapped {
                 t.with_pending_state(|st| st.size = Some(target.size));
                 if t.is_initial_configure_sent() {
                     t.send_pending_configure();
@@ -345,7 +347,7 @@ impl WorkspaceCore {
             crate::snap::set_snap_record(window, Some(rec));
         }
         let id = crate::layout::window_state(window).map(|s| s.id);
-        if self.space.elements().any(|w| w == window) {
+        if mapped {
             self.space.map_element(window.clone(), target.loc, false);
         } else {
             for ws in &mut self.workspaces {
@@ -365,7 +367,6 @@ impl WorkspaceCore {
             let elsewhere = self.output_under_window(window).is_some_and(|o| o != name);
             // It only moves windows some layout holds. The one that floated this
             // window until now holds none, and the layout here starts out empty.
-            let mapped = self.space.elements().any(|w| w == window);
             let unheld = !tracked && mapped && !self.screen_kind(name).floats_everything();
             // One that another screen's layout holds would be moved over by reconcile,
             // to a place of that layout's choice.

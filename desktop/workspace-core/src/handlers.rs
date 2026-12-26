@@ -2932,7 +2932,7 @@ impl WorkspaceCore {
         // By its CENTRE, as `output_name_for_window` and the stash bookkeeping
         // decide ownership — a window straddling two screens must resolve to the
         // same one everywhere.
-        let size = window.geometry().size;
+        let size = crate::layout::planned_size(&window);
         let centre = Point::<i32, Logical>::from((loc.x + size.w / 2, loc.y + size.h / 2));
         let name = self.output_name_at(centre.to_f64());
         self.space.outputs().find(|o| o.name() == name).cloned()

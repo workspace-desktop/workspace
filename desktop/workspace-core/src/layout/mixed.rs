@@ -354,6 +354,12 @@ impl Layout for Mixed {
         }
     }
 
+    fn keep_float(&mut self, win: WinId) -> bool {
+        self.floating.insert(win);
+        self.auto_handled.insert(win);
+        true
+    }
+
     fn forget(&mut self, window: &Window) {
         if let Some(id) = window_state(window).map(|s| s.id) {
             self.floating.remove(&id);
