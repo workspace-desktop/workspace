@@ -34,6 +34,32 @@ fn on_screen_of(space: &Space<Window>, area: LayoutArea, window: &Window) -> boo
         .any(|screen| screen.contains(area.rect.loc) && screen.contains(at))
 }
 
+/// Where a window that is open already goes: it stays where the user had it, moved only
+/// as far as the screen of `area` needs. It may hang over an edge, but its title bar is
+/// never under a bar at the top.
+fn kept_place(
+    space: &Space<Window>,
+    area: LayoutArea,
+    window: &Window,
+) -> Option<Point<i32, Logical>> {
+    let at = space.element_location(window)?;
+    let size = window.geometry().size;
+    if size.is_empty() {
+        return None;
+    }
+    let fitted = super::fit_within(size, area.rect.size);
+    let centre = at + Point::from((size.w / 2, size.h / 2));
+    let here = space
+        .outputs()
+        .filter_map(|o| space.output_geometry(o))
+        .any(|screen| screen.contains(area.rect.loc) && screen.contains(centre));
+    Some(if here && fitted == size {
+        Point::from((at.x, at.y.max(area.rect.loc.y)))
+    } else {
+        super::clamp_into(at, fitted, area.rect)
+    })
+}
+
 impl Floating {
     /// Place the windows that got their size while nothing here could place
     /// them: on a hidden workspace, or while the user dragged something.
@@ -102,8 +128,8 @@ impl Layout for Floating {
     }
 
     fn map_new(&mut self, space: &mut Space<Window>, area: LayoutArea, window: Window) {
-        // Bit-for-bit the old new_toplevel: advertise the non-exclusive area as
-        // bounds (so the window does not overlap the bar) and map at its origin.
+        // Advertise the non-exclusive area as bounds (so the window does not overlap the
+        // bar) and map a new window at its origin.
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 crate::layout::set_tiled_states(state, false); // a float owns its size
@@ -133,7 +159,8 @@ impl Layout for Floating {
         set_placement(&window, Placement::Floating);
         // A fullscreen window moved here (another workspace) stays on the output origin.
         if !super::keeps_fullscreen_place(space, &window) {
-            space.map_element(window, area.rect.loc, false);
+            let at = kept_place(space, area, &window).unwrap_or(area.rect.loc);
+            space.map_element(window, at, false);
         }
     }
 

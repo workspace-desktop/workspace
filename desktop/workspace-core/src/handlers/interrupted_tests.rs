@@ -24,7 +24,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
-use crate::layout::{window_state, LayoutKind};
+use crate::layout::{window_state, LayoutArea, LayoutKind};
 use crate::rio::{RioAction, RioPhase, SweepPurpose};
 use crate::screenfit::desk::{plug, DP1_ID, DP2_ID};
 use crate::state::{ClientState, WorkspaceCore};
@@ -1119,6 +1119,39 @@ fn a_new_floating_window_opens_in_the_middle() {
     desk.app.sizes.insert(slot, (300, 200));
     desk.draw(slot);
     assert_eq!(desk.at(&w), Some(middle));
+}
+
+/// Where everything floats, a window that is open already stays where the user had it.
+#[test]
+fn an_open_window_keeps_its_place_in_a_floating_layout() {
+    for mode in ["floating", "rio"] {
+        let mut desk = Desk::new(mode);
+        let (_, window) = desk.open();
+        let id = crate::layout::window_state(&window).unwrap().id as u32;
+        // On its screen, over the edge of it, and on the other one.
+        for at in [(200, 150), (1100, 650), (1500, 90)] {
+            let state = desk.state();
+            state.space.map_element(window.clone(), at, false);
+            assert!(state.minimize_window(&window));
+            assert!(state.restore_window_by_id(id));
+            assert_eq!(desk.at(&window), Some(at.into()), "{mode}, minimised");
+            let state = desk.state();
+            state.move_window_to_workspace(&window, 1);
+            state.move_window_to_workspace(&window, 0);
+            assert_eq!(desk.at(&window), Some(at.into()), "{mode}, moved back");
+        }
+        // The other screen takes it over: it lies inside that one.
+        assert!(desk.state().hand_window_to_output(&window, "DP-1"));
+        assert_eq!(desk.at(&window), Some((980, 90).into()), "{mode}");
+        // It was fullscreen, or on a screen without a bar.
+        let state = desk.state();
+        state.space.map_element(window.clone(), (1100, 0), false);
+        let below = LayoutArea::new(Rectangle::new((0, 42).into(), (1280, 758).into()));
+        state.with_layout_in("DP-1", below, |layout, space, area| {
+            layout.adopt(space, area, window.clone(), true)
+        });
+        assert_eq!(desk.at(&window), Some((1100, 42).into()), "{mode}, a bar");
+    }
 }
 
 /// Workspaces on the main screen only, and a maximised window gets its own.
