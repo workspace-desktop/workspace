@@ -162,7 +162,7 @@ impl WorkspaceCore {
         {
             return None;
         }
-        let (window, _) = self.space.element_under(pos)?;
+        let (window, _) = self.window_under(pos)?;
         crate::layout::window_state(window).map(|s| s.id as u32)
     }
 

@@ -40,7 +40,7 @@ fn click(state: &mut WorkspaceCore, pressed: bool) {
 
 impl Desk {
     /// As after a change in Settings.
-    fn change(&mut self, screens: &[(&str, f64, (i32, i32))]) {
+    pub(super) fn change(&mut self, screens: &[(&str, f64, (i32, i32))]) {
         crate::udev::with_windows(self.state(), |state| set(state, screens));
         self.state().arrange_all();
         self.pump();

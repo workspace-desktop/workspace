@@ -283,8 +283,8 @@ fn noted(
 
 /// Note every window on `output` (identity `identity`) before the rehome moves it:
 /// the mapped ones of the active workspace and the stashed ones of every other. Picks
-/// the same windows `udev::rehome_stranded` and `udev::rehome_stashed` move. `held` is
-/// [`WorkspaceCore::reconcile_exempt`].
+/// the same windows `udev::rehome_stranded` and `udev::rehome_stashed` move, and the ones
+/// in the strip of a screen that stays. `held` is [`WorkspaceCore::reconcile_exempt`].
 pub fn remember_away(
     book: &mut HashMap<WinId, Away>,
     held: &HashMap<WinId, Held>,
@@ -300,7 +300,12 @@ pub fn remember_away(
     };
     let screens = crate::udev::screens(space);
     let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
-        if !crate::udev::goes_with(dead, crate::udev::box_at(held, window, loc), &screens) {
+        let strip = crate::layout::window_state(window)
+            .and_then(|s| crate::layout::strip_of(workspaces, s.id, loc));
+        let here = strip.map(|name| name == output.name()).unwrap_or_else(|| {
+            crate::udev::goes_with(dead, crate::udev::box_at(held, window, loc), &screens)
+        });
+        if !here {
             return;
         }
         let id = workspace.stable_id;
@@ -459,6 +464,11 @@ impl WorkspaceCore {
             before.moved.extend(other.map(|(id, _)| *id));
         }
         windows.retain(|_, away| moved(&away.identity, away.screen).is_some());
+        for (name, _, now) in &screens {
+            if let Some(away) = windows.values().find(|a| a.identity == *name) {
+                self.shift_hidden_strips(name, now.loc - away.screen.loc);
+            }
+        }
         if pointer.is_some() || !windows.is_empty() {
             self.end_stale_grab();
         }
@@ -467,6 +477,33 @@ impl WorkspaceCore {
         }
         let back = due(&windows, &screens);
         self.put_back(back, true, |_, id| windows.remove(&id))
+    }
+
+    /// The screen `name` moved by `by`. The strip of a hidden workspace goes along as it is,
+    /// and the lanes get their new size when the workspace opens.
+    fn shift_hidden_strips(&mut self, name: &str, by: Point<i32, Logical>) {
+        let open = self.active_workspace;
+        let hidden = self.workspaces.iter_mut().enumerate();
+        for (_, ws) in hidden.filter(|(i, _)| *i != open) {
+            let Some(layout) = ws.layouts.get_mut(name) else {
+                continue;
+            };
+            for (window, loc) in &mut ws.stashed {
+                let id = crate::layout::window_state(window).map(|s| s.id);
+                if id.is_some_and(|id| layout.has_lane_at(id, *loc)) {
+                    *loc += by;
+                }
+            }
+            layout.shift_lanes(by);
+        }
+    }
+
+    /// Whether the strip of the screen `name` has `window` in a lane.
+    fn in_strip_of(&self, window: &Window, name: &str) -> bool {
+        let mut hidden = self.workspaces.iter().flat_map(|ws| &ws.stashed);
+        let open = self.space.element_location(window);
+        let loc = open.or_else(|| hidden.find(|(w, _)| w == window).map(|(_, loc)| *loc));
+        loc.is_some_and(|loc| self.strip_screen(window, loc) == Some(name))
     }
 
     /// A resize or a tile in the hand goes by places from before the change, so it ends
@@ -642,6 +679,13 @@ impl WorkspaceCore {
         }
         let state = crate::layout::window_state(window);
         let id = state.as_ref().map(|s| s.id);
+        if in_place && self.in_strip_of(window, name) {
+            // The strip places it again on the next arrange. Not with a glide.
+            if let Some(id) = id {
+                self.polish.forget(id);
+            }
+            return true;
+        }
         // A layout that floats every window marks a tile as floating too. While
         // one of those has the window, what it was before counts.
         let tracked = state.as_ref().is_some_and(|s| {

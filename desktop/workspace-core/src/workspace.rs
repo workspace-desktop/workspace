@@ -565,8 +565,13 @@ impl WorkspaceCore {
             (st.id == id || has(st.id)).then_some((st.id, geo, st.placement))
         });
         let mut items: Vec<_> = items.collect();
-        // A layout puts each tile after the last one.
-        items.sort_by_key(|(_, geo, _)| (geo.loc.x, geo.loc.y));
+        // A layout puts each tile after the last one. The mark of a tile in a strip has its
+        // lane: those that were out of view all lie at the edge of the screen now.
+        let lane = |mark| match (kind, mark) {
+            (LayoutKind::Smeary(_), layout::Placement::Tiled(lane)) => lane,
+            _ => 0,
+        };
+        items.sort_by_key(|(_, geo, mark)| (lane(*mark), geo.loc.x, geo.loc.y));
         let area = self.work_area_for(name);
         let layout = layout::build(kind, LayoutSnapshot { items }, area);
         self.workspaces[idx].install_layout(name, kind, layout);
@@ -684,6 +689,7 @@ impl WorkspaceCore {
                         .map(|g| (n.clone(), g))
                 })
                 .collect();
+            self.unscroll(idx, |_, _| true);
             let mut per_output = layout::partition_by_output(all, &outputs, |centre| {
                 owners
                     .iter()
@@ -749,15 +755,7 @@ impl WorkspaceCore {
                         let out = crate::snap::record(w)
                             .and_then(|r| r.output)
                             .filter(|name| self.snap_screen_ok(name))
-                            .unwrap_or_else(|| {
-                                let size = w.geometry().size;
-                                let centre =
-                                    smithay::utils::Point::<f64, smithay::utils::Logical>::from((
-                                        (loc.x + size.w / 2) as f64,
-                                        (loc.y + size.h / 2) as f64,
-                                    ));
-                                self.output_name_at(centre)
-                            });
+                            .unwrap_or_else(|| self.stash_screen(w, *loc));
                         self.kind_for_output(idx, old, &out)
                             != self.kind_for_output(idx, kind, &out)
                     })
@@ -767,6 +765,15 @@ impl WorkspaceCore {
                     self.snap_forget(window);
                 }
             }
+            // The windows of a strip stay where it has scrolled them, for the next strip
+            // and for the picture in the overview. Any other layout needs them on the
+            // screen.
+            self.unscroll(idx, |state, name| {
+                !matches!(
+                    state.kind_for_output(idx, kind, name),
+                    LayoutKind::Smeary(_)
+                )
+            });
             // Inactive: windows are stashed (in no Space). Build the snapshot from
             // the stash + each window's per-window WinId.
             let items: Vec<_> = self.workspaces[idx]
@@ -1428,6 +1435,7 @@ impl WorkspaceCore {
         // Detach from the source…
         let loc = if in_active {
             let loc = self.space.element_location(window).unwrap_or_default();
+            let loc = self.unscrolled(window, loc);
             crate::grabs::resize_grab::cancel(window);
             self.forget_window_everywhere(window);
             self.space.unmap_elem(window);
@@ -1435,7 +1443,8 @@ impl WorkspaceCore {
             loc
         } else {
             let (i, j) = stash_pos.expect("checked above");
-            let (w, loc) = self.workspaces[i].stashed.remove(j);
+            let loc = self.unscrolled(window, self.workspaces[i].stashed[j].1);
+            let (w, _) = self.workspaces[i].stashed.remove(j);
             for layout in self.workspaces[i].layouts.values_mut() {
                 layout.forget(&w);
             }
@@ -2015,6 +2024,7 @@ impl WorkspaceCore {
                 let row = ordinary(&self.workspaces);
                 let held = row.iter().skip(count).any(|&i| i == self.active_workspace);
                 for &gone in row.iter().skip(count).rev().filter(|_| !held) {
+                    self.unscroll(gone, |_, _| true);
                     let ws = self.workspaces.remove(gone);
                     self.active_workspace -= usize::from(gone < self.active_workspace);
                     // Its minimised windows fold like its stashed ones: they restore
