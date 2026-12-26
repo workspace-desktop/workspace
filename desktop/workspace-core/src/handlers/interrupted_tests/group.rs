@@ -1,0 +1,808 @@
+//! A window of a Chill group fills the screen, on a workspace of its own or in place, and ends
+//! that.
+use super::*;
+use crate::state::with_test_layout;
+
+type Rect = Rectangle<i32, Logical>;
+
+/// The middles of the two screens.
+const MAIN: (f64, f64) = (640.0, 400.0);
+const SIDE: (f64, f64) = (1920.0, 400.0);
+
+/// Three windows that fit beside each other and are all different.
+const THREE: [(i32, i32); 3] = [(300, 200), (200, 300), (250, 100)];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    Fullscreen,
+    Maximised,
+    /// Fullscreen, but the app does not know.
+    Compositor,
+}
+use How::*;
+
+/// The window gets a workspace of its own.
+fn on_its_own<R>(f: impl FnOnce() -> R) -> R {
+    with_test_layout(serde_json::json!({"maximize": "ownWorkspace"}), f)
+}
+
+/// It stays between the others: on the side screen because that has no workspaces, on the main
+/// one by the settings. `f` gets the middle of the screen.
+fn in_place(f: impl Fn((f64, f64))) {
+    let config = serde_json::json!({"maximize": "inPlace", "fullscreenToNewWorkspace": false});
+    with_test_layout(config, || f(MAIN));
+    let config = serde_json::json!({"maximize": "ownWorkspace", "workspacesOnlyOnPrimary": true});
+    with_test_layout(config, || f(SIDE));
+}
+
+/// The windows of a group, in the order in which they opened.
+struct Group {
+    desk: Desk,
+    windows: Vec<Window>,
+}
+
+impl Group {
+    /// The group on the screen with the middle `screen`.
+    fn new(screen: (f64, f64), sizes: &[(i32, i32)]) -> Self {
+        let mut desk = Desk::new("chill");
+        desk.point(screen);
+        let windows = Vec::new();
+        let mut group = Self { desk, windows };
+        for size in sizes {
+            group.opens(*size);
+        }
+        group
+    }
+
+    fn opens(&mut self, size: (i32, i32)) {
+        let (slot, window) = self.desk.create();
+        self.windows.push(window);
+        self.desk.draw_as(slot, size);
+        self.settle();
+    }
+
+    fn closes(&mut self, i: usize) {
+        self.desk.windows[i].2.destroy();
+        self.desk.windows[i].1.destroy();
+        self.desk.pump();
+        self.settle();
+    }
+
+    /// The arrange that the event loop runs after a dispatch.
+    fn settle(&mut self) {
+        self.desk.state().arrange_all();
+        self.desk.pump();
+    }
+
+    fn fills(&mut self, i: usize, how: How) {
+        let top = &self.desk.windows[i].2;
+        match how {
+            Fullscreen => top.set_fullscreen(None),
+            Maximised => top.set_maximized(),
+            Compositor => self.compositor_fullscreen(i, true),
+        }
+        self.desk.pump();
+        self.desk.draw(i);
+    }
+
+    fn ends(&mut self, i: usize, how: How) {
+        let top = &self.desk.windows[i].2;
+        match how {
+            Fullscreen => top.unset_fullscreen(),
+            Maximised => top.unset_maximized(),
+            Compositor => self.compositor_fullscreen(i, false),
+        }
+        self.desk.pump();
+        let places = |group: &Self| -> Vec<_> {
+            let windows = group.windows.iter();
+            windows.map(|w| group.desk.at(w)).collect()
+        };
+        let at = places(self);
+        self.desk.draw(i);
+        self.settle();
+        assert_eq!(places(self), at, "nobody waits until the app has drawn");
+    }
+
+    fn compositor_fullscreen(&mut self, i: usize, on: bool) {
+        let window = self.windows[i].clone();
+        self.desk.state().set_compositor_fullscreen(&window, on);
+    }
+
+    /// The user looks at workspace `i`.
+    fn looks_at(&mut self, i: u32) {
+        self.desk.state().activate_workspace(i);
+        self.desk.pump();
+    }
+
+    fn rect(&self, i: usize) -> Option<Rect> {
+        self.desk
+            .data
+            .state
+            .space
+            .element_geometry(&self.windows[i])
+    }
+
+    fn rects(&self) -> Vec<Option<Rect>> {
+        (0..self.windows.len()).map(|i| self.rect(i)).collect()
+    }
+
+    /// The user drags it to the top edge of the screen with the middle `screen`.
+    fn dragged_to_the_top(&mut self, i: usize, screen: (f64, f64)) {
+        let window = self.windows[i].clone();
+        self.desk.drag(&window, (screen.0, 300.0));
+        self.desk.point((screen.0, 0.0));
+        self.desk.button(ButtonState::Released);
+        self.desk.pump();
+        self.desk.draw(i);
+        assert!(self.rect(i).unwrap().size.w > 1200);
+    }
+
+    /// The first three stand somewhere on the screen, as after a switch from another layout. Two
+    /// of them lie on each other.
+    fn stands_apart(&mut self, screen: (f64, f64)) {
+        let state = self.desk.state();
+        state.set_workspace_layout(0, LayoutKind::Floating);
+        for (window, x, y) in [(0, 40, 60), (1, 700, 420), (2, 600, 380)] {
+            let at = (x + screen.0 as i32 - 640, y);
+            state
+                .space
+                .map_element(self.windows[window].clone(), at, false);
+        }
+        state.set_workspace_layout(0, LayoutKind::Chill);
+        self.settle();
+        assert_eq!(self.rect(0).unwrap().loc.y, 60);
+    }
+
+    /// The windows from left to right: one row in the middle of the screen, without gaps.
+    fn row(&self) -> Vec<usize> {
+        let rects = self.rects().into_iter().enumerate();
+        let mut row: Vec<_> = rects.filter_map(|(i, rect)| Some((i, rect?))).collect();
+        row.sort_by_key(|(_, rect)| rect.loc.x);
+        for pair in row.windows(2) {
+            let gap = pair[1].1.loc.x - pair[0].1.loc.x - pair[0].1.size.w;
+            assert_eq!(gap, 8, "{row:?}");
+        }
+        for (_, rect) in &row {
+            assert_eq!(rect.loc.y + rect.size.h / 2, 400, "{row:?}");
+        }
+        let (first, last) = (row[0].1, row[row.len() - 1].1);
+        let middle = (first.loc.x + last.loc.x + last.size.w) / 2;
+        assert_eq!(middle % 1280, 640, "{row:?}");
+        row.into_iter().map(|(i, _)| i).collect()
+    }
+}
+
+/// Every window has its old place in the end, whether or not the user has been at the old
+/// workspace meanwhile. The others close the gap there.
+#[test]
+fn a_window_comes_back_to_its_place_in_the_group() {
+    let two_rows = [(500, 200), (500, 300), (500, 200), (400, 200)];
+    on_its_own(|| {
+        for sizes in [&THREE[..], &two_rows] {
+            for (i, how) in (0..sizes.len()).flat_map(|i| [(i, Fullscreen), (i, Maximised)]) {
+                for looks in ["at it", "at the others in between", "at the others"] {
+                    let case = format!("{sizes:?}, window {i}, {how:?}, looks {looks}");
+                    let mut group = Group::new(MAIN, sizes);
+                    let before = group.rects();
+                    group.fills(i, how);
+                    assert!(group.desk.state().workspaces[1].fullscreen_home, "{case}");
+                    if looks != "at it" {
+                        group.looks_at(0);
+                        let mut others = before.clone();
+                        others[i] = None;
+                        assert_ne!(group.rects(), others, "{case}");
+                    }
+                    if looks == "at the others in between" {
+                        group.looks_at(1);
+                    }
+                    group.ends(i, how);
+                    assert_eq!(group.rects(), before, "{case}");
+                }
+            }
+        }
+    });
+}
+
+/// Two windows leave the group one after the other and come back in any order.
+#[test]
+fn two_windows_come_back_to_their_places_in_the_group() {
+    let sizes = [(300, 200), (200, 300), (250, 100), (100, 200)];
+    let pairs = (0..4).flat_map(|a| (0..4).map(move |b| (a, b)));
+    let pairs: Vec<_> = pairs.filter(|(a, b)| a != b).collect();
+    on_its_own(|| {
+        for (a, b) in &pairs {
+            for back in [[*a, *b], [*b, *a]] {
+                let mut group = Group::new(MAIN, &sizes);
+                let before = group.rects();
+                for i in [*a, *b] {
+                    group.fills(i, Fullscreen);
+                    group.looks_at(0);
+                }
+                for i in back {
+                    group.ends(i, Fullscreen);
+                }
+                assert_eq!(group.rects(), before, "{a} and {b} leave, back {back:?}");
+            }
+        }
+    });
+    in_place(|screen| {
+        for (a, b) in &pairs {
+            for back in [[*a, *b], [*b, *a]] {
+                let mut group = Group::new(screen, &sizes);
+                for i in [*a, *b] {
+                    group.fills(i, Maximised);
+                }
+                group.opens((80, 100));
+                for i in back {
+                    group.ends(i, Maximised);
+                }
+                let mut row = group.row();
+                row.retain(|i| *i != 4);
+                assert_eq!(row, [0, 1, 2, 3], "{a} and {b} leave, back {back:?}");
+            }
+        }
+        // The first one closes in between, so the others move over the place of the second.
+        for back in [[1, 2], [2, 1]] {
+            let sizes = [(400, 200), (200, 300), (200, 100), (200, 200)];
+            let mut group = Group::new(screen, &sizes);
+            group.fills(1, Maximised);
+            group.closes(0);
+            group.fills(2, Maximised);
+            for i in back {
+                group.ends(i, Maximised);
+            }
+            assert_eq!(group.row(), [1, 2, 3], "{screen:?}, back {back:?}");
+        }
+    });
+}
+
+/// Windows have opened meanwhile, so the others stand elsewhere now. Yet another one is sent
+/// there just before it comes back.
+#[test]
+fn a_window_comes_back_together_with_another_one() {
+    on_its_own(|| {
+        let mut group = Group::new(MAIN, &[(150, 200); 3]);
+        group.looks_at(1);
+        group.opens((150, 200));
+        group.looks_at(0);
+        group.fills(0, Fullscreen);
+        group.looks_at(0);
+        for _ in 0..2 {
+            group.opens((150, 200));
+        }
+        group.looks_at(1);
+        let sent = group.windows[3].clone();
+        group.desk.state().move_window_to_workspace(&sent, 0);
+        group.ends(0, Fullscreen);
+        assert_eq!(group.row(), [0, 1, 2, 4, 5, 3]);
+    });
+}
+
+/// Another window opens, closes, or is sent there meanwhile, before or after the others have
+/// closed the gap.
+#[test]
+fn the_group_changes_while_a_window_fills_the_screen() {
+    let closed = |i: usize| (0..3).filter(|k| *k != (i + 1) % 3).collect::<Vec<_>>();
+    on_its_own(|| {
+        for (i, how) in (0..3).flat_map(|i| [Fullscreen, Maximised, Compositor].map(|h| (i, h))) {
+            for what in ["opens", "closes", "is sent there", "is sent there later"] {
+                let case = format!("window {i}, {how:?}, another one {what}");
+                let mut group = Group::new(MAIN, &THREE);
+                let sent = what.starts_with("is sent there");
+                if sent {
+                    group.looks_at(1);
+                    group.opens((100, 200));
+                    group.looks_at(0);
+                }
+                group.fills(i, how);
+                match what {
+                    _ if sent => {
+                        if what == "is sent there later" {
+                            group.looks_at(0);
+                            group.looks_at(1);
+                        }
+                        let sent = group.windows[3].clone();
+                        group.desk.state().move_window_to_workspace(&sent, 0);
+                    }
+                    "opens" => {
+                        group.looks_at(0);
+                        group.opens((100, 200));
+                    }
+                    _ => group.closes((i + 1) % 3),
+                }
+                group.ends(i, how);
+                let mut row = group.row();
+                match what {
+                    "closes" => assert_eq!(row, closed(i), "{case}"),
+                    "is sent there later" => {
+                        // It joins on the side with more room.
+                        row.retain(|k| *k != 3);
+                        assert_eq!(row, [0, 1, 2], "{case}");
+                    }
+                    _ => assert_eq!(row, [0, 1, 2, 3], "{case}"),
+                }
+            }
+        }
+    });
+    in_place(|screen| {
+        for (i, how) in (0..3).flat_map(|i| [Fullscreen, Maximised, Compositor].map(|h| (i, h))) {
+            for opens in [true, false] {
+                let case = format!("{screen:?}, window {i}, {how:?}, another one opens {opens}");
+                let mut group = Group::new(screen, &THREE);
+                group.fills(i, how);
+                let fills = group.rect(i);
+                assert!(fills.unwrap().size.w > 1200, "{case}");
+                if opens {
+                    group.opens((100, 200));
+                } else {
+                    group.closes((i + 1) % 3);
+                }
+                assert_eq!(group.rect(i), fills, "{case}");
+                group.ends(i, how);
+                match (opens, i) {
+                    // It opens on the side with more room.
+                    (true, 0) => assert_eq!(group.row(), [3, 0, 1, 2], "{case}"),
+                    (true, _) => assert_eq!(group.row(), [0, 1, 2, 3], "{case}"),
+                    _ => assert_eq!(group.row(), closed(i), "{case}"),
+                }
+            }
+        }
+    });
+}
+
+/// Nobody moves when nothing else has changed, also in a group that is not in the middle.
+#[test]
+fn a_group_that_did_not_change_stays_where_it_is() {
+    let play = |screen: (f64, f64)| {
+        for (i, how) in (0..3).flat_map(|i| [Fullscreen, Maximised, Compositor].map(|h| (i, h))) {
+            let mut group = Group::new(screen, &THREE);
+            group.stands_apart(screen);
+            let before = group.rects();
+            group.fills(i, how);
+            group.settle();
+            group.ends(i, how);
+            assert_eq!(group.rects(), before, "{screen:?}, window {i}, {how:?}");
+        }
+    };
+    on_its_own(|| play(MAIN));
+    in_place(play);
+}
+
+/// The same with two windows that fill the screen in place at the same time.
+#[test]
+fn two_windows_leave_a_group_as_it_is() {
+    in_place(|screen| {
+        for (a, b) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))) {
+            for back in [[a, b], [b, a]] {
+                if a == b {
+                    continue;
+                }
+                let mut group = Group::new(screen, &THREE);
+                group.stands_apart(screen);
+                let before = group.rects();
+                for i in [a, b] {
+                    group.fills(i, Maximised);
+                }
+                group.ends(back[0], Maximised);
+                assert_eq!(group.rect(back[0]), before[back[0]], "{screen:?}, {back:?}");
+                group.ends(back[1], Maximised);
+                assert_eq!(group.rects(), before, "{screen:?}, {back:?}");
+            }
+        }
+    });
+}
+
+/// An app changes the size of its window, which moves nobody. So it is when another one is back
+/// and then does not lie on it.
+#[test]
+fn an_app_changes_the_size_of_its_window() {
+    let itself = |screen: (f64, f64)| {
+        for (i, how) in (0..3).flat_map(|i| [(i, Fullscreen), (i, Maximised)]) {
+            let mut group = Group::new(screen, &THREE);
+            group.stands_apart(screen);
+            group.desk.draw_as(i, (THREE[i].0 + 10, THREE[i].1 + 10));
+            let before = group.rects();
+            group.fills(i, how);
+            group.ends(i, how);
+            assert_eq!(group.rects(), before, "{screen:?}, window {i}, {how:?}");
+        }
+    };
+    on_its_own(|| itself(MAIN));
+    in_place(itself);
+    in_place(|screen| {
+        for (width, moves) in [(304, false), (400, true)] {
+            let case = format!("{screen:?}, {width} wide");
+            let mut group = Group::new(screen, &THREE);
+            group.fills(1, Fullscreen);
+            group.desk.draw_as(0, (width, 200));
+            let before = group.rects();
+            group.ends(1, Fullscreen);
+            if moves {
+                assert_eq!(group.row(), [0, 1, 2], "{case}");
+            } else {
+                assert_eq!(
+                    [group.rect(0), group.rect(2)],
+                    [before[0], before[2]],
+                    "{case}"
+                );
+            }
+            // It is an ordinary window again: nobody moves when the other one grows over it now.
+            let before = group.rects();
+            group.desk.draw_as(0, (450, 200));
+            group.settle();
+            assert_eq!(group.rects()[1..], before[1..], "{case}");
+        }
+        // It is larger than the screen, so there is no room for a group.
+        let mut group = Group::new(screen, &[(1300, 900), (300, 200)]);
+        let before = group.rect(1);
+        group.fills(1, Fullscreen);
+        group.desk.draw_as(0, (1290, 890));
+        group.ends(1, Fullscreen);
+        assert_eq!(group.rect(1), before, "{screen:?}");
+    });
+}
+
+/// A dialog is not part of the group, also when it fills the screen.
+#[test]
+fn a_dialog_fills_the_screen_too() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE);
+        group.stands_apart(screen);
+        let before = group.rects();
+        let (slot, window) = group.desk.create_over(Some(0));
+        group.desk.draw_as(slot, (100, 80));
+        group.windows.push(window);
+        for i in [1, slot] {
+            group.fills(i, Maximised);
+        }
+        group.ends(1, Maximised);
+        assert_eq!(group.rects()[..3], before, "{screen:?}");
+    });
+}
+
+/// A window that is alone stays where the user drops it, until the other one is back.
+#[test]
+fn a_window_comes_back_to_one_that_was_moved() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE[..2]);
+        group.fills(1, Fullscreen);
+        let window = group.windows[0].clone();
+        group.desk.drag(&window, (screen.0 - 500.0, 640.0));
+        group.desk.button(ButtonState::Released);
+        group.settle();
+        assert_eq!(group.rect(0).unwrap().loc.y, 600, "{screen:?}");
+        group.ends(1, Fullscreen);
+        assert_eq!(group.row(), [0, 1], "{screen:?}");
+    });
+}
+
+/// The user maximises it with a drag to the top edge. Its place is the one from before that.
+#[test]
+fn a_window_dragged_to_the_top_edge_comes_back_to_its_place() {
+    in_place(|screen| {
+        for (i, apart) in (0..3).flat_map(|i| [(i, false), (i, true)]) {
+            let case = format!("{screen:?}, window {i}, apart {apart}");
+            let mut group = Group::new(screen, &THREE);
+            if apart {
+                group.stands_apart(screen);
+            }
+            let before = group.rects();
+            group.dragged_to_the_top(i, screen);
+            group.ends(i, Maximised);
+            assert_eq!(group.rects(), before, "{case}");
+        }
+        let mut group = Group::new(screen, &THREE);
+        group.dragged_to_the_top(1, screen);
+        group.closes(0);
+        group.ends(1, Maximised);
+        assert_eq!(group.row(), [1, 2], "{screen:?}");
+    });
+}
+
+/// It goes back to the screen that the drag came from. The group on the other one, where it
+/// was maximised, has no place for it, so nobody there moves when it closes.
+#[test]
+fn a_window_from_another_screen_leaves_no_place_behind() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE[..2]);
+        let other = if screen == MAIN { SIDE } else { MAIN };
+        group.desk.point(other);
+        group.opens(THREE[2]);
+        group.dragged_to_the_top(2, screen);
+        group.ends(2, Maximised);
+        assert_eq!(group.rect(2).unwrap().loc.x / 1280, other.0 as i32 / 1280);
+        group.desk.draw_as(0, (400, 200));
+        let before = group.rects();
+        group.closes(2);
+        assert_eq!(group.rects()[..2], before[..2], "{screen:?}");
+    });
+}
+
+/// The others close the gap when it closes, afterwards or while it fills the screen.
+#[test]
+fn the_group_closes_the_gap_of_a_window_that_filled_the_screen() {
+    let play = |screen| {
+        for (i, how) in (0..3).flat_map(|i| [Fullscreen, Maximised].map(|h| (i, h))) {
+            for back in [true, false] {
+                let mut group = Group::new(screen, &THREE);
+                group.fills(i, how);
+                if back {
+                    group.ends(i, how);
+                }
+                group.closes(i);
+                let left: Vec<_> = (0..3).filter(|k| *k != i).collect();
+                assert_eq!(group.row(), left, "{screen:?}, window {i}, {how:?}, {back}");
+            }
+        }
+    };
+    on_its_own(|| play(MAIN));
+    in_place(play);
+}
+
+/// It is maximised in place first, and then fullscreen on a workspace of its own.
+#[test]
+fn a_maximised_window_that_goes_fullscreen_keeps_its_place_in_the_group() {
+    with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+        for (i, looks) in (0..3).flat_map(|i| [(i, true), (i, false)]) {
+            let mut group = Group::new(MAIN, &THREE);
+            if !looks {
+                group.stands_apart(MAIN);
+            }
+            let before = group.rects();
+            group.fills(i, Maximised);
+            group.fills(i, Fullscreen);
+            if looks {
+                // The others close the gap.
+                group.looks_at(0);
+                assert_eq!(group.row().len(), 2);
+            }
+            group.ends(i, Fullscreen);
+            assert!(group.rect(i).unwrap().size.w > 1200);
+            group.ends(i, Maximised);
+            assert_eq!(group.rects(), before, "window {i}, looks {looks}");
+        }
+        // Another one closes before it goes fullscreen.
+        for i in 0..3 {
+            let mut group = Group::new(MAIN, &THREE);
+            group.fills(i, Maximised);
+            group.closes((i + 1) % 3);
+            group.fills(i, Fullscreen);
+            group.ends(i, Fullscreen);
+            group.ends(i, Maximised);
+            let left: Vec<_> = (0..3).filter(|k| *k != (i + 1) % 3).collect();
+            assert_eq!(group.row(), left, "window {i}");
+        }
+    });
+}
+
+/// None of the windows it stood beside is there any more: it goes to the end.
+#[test]
+fn a_window_whose_neighbours_are_gone_goes_to_the_end_of_the_group() {
+    on_its_own(|| {
+        let mut group = Group::new(MAIN, &THREE[..2]);
+        group.fills(0, Fullscreen);
+        group.looks_at(0);
+        group.opens((250, 100));
+        group.closes(1);
+        group.ends(0, Fullscreen);
+        assert_eq!(group.row(), [2, 0]);
+    });
+}
+
+/// The user sends it to another workspace while it fills the screen, and back later.
+#[test]
+fn a_window_that_was_sent_away_joins_like_a_new_one() {
+    let config = serde_json::json!({"maximize": "inPlace"});
+    with_test_layout(config, || {
+        let mut group = Group::new(MAIN, &THREE);
+        let window = group.windows[0].clone();
+        group.fills(0, Maximised);
+        group.desk.state().move_window_to_workspace(&window, 1);
+        group.settle();
+        assert_eq!(group.row(), [1, 2]);
+        group.looks_at(1);
+        group.desk.windows[0].2.unset_maximized();
+        group.desk.pump();
+        group.desk.draw(0);
+        group.settle();
+        assert_eq!(group.row(), [0]);
+        group.desk.state().move_window_to_workspace(&window, 0);
+        group.looks_at(0);
+        assert_eq!(group.row(), [1, 2, 0]);
+    });
+}
+
+/// Where the user drops it counts, not where it was before.
+#[test]
+fn a_window_dragged_out_of_its_maximise_stays_where_it_is_dropped() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE);
+        group.fills(0, Maximised);
+        group.opens((100, 200));
+        let window = group.windows[0].clone();
+        group.desk.drag(&window, (screen.0 + 250.0, 330.0));
+        group.settle();
+        group.desk.draw(0);
+        group.desk.button(ButtonState::Released);
+        group.settle();
+        assert_eq!(group.row(), [3, 1, 2, 0], "{screen:?}");
+    });
+}
+
+/// The user is dragging another window when it ends. The group waits for the drop, and that
+/// says on which side of it the other one goes.
+#[test]
+fn a_window_gets_its_place_after_a_drag() {
+    in_place(|screen| {
+        for (x, row, again) in [(40.0, [0, 2], -400.0), (-400.0, [2, 0], 300.0)] {
+            let mut group = Group::new(screen, &THREE);
+            group.fills(0, Fullscreen);
+            group.closes(1);
+            let window = group.windows[2].clone();
+            group.desk.drag(&window, (screen.0 + x, 420.0));
+            let dragged = group.desk.at(&window);
+            group.ends(0, Fullscreen);
+            assert_eq!(group.desk.at(&window), dragged, "{screen:?}, {x}");
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            assert_eq!(group.row(), row, "{screen:?}, {x}, dropped");
+            // The event loop runs the recentre that waited.
+            assert!(crate::layout::chill::take_waiting_recentre());
+            group.settle();
+            assert_eq!(group.row(), row, "{screen:?}, {x}");
+            // It is an ordinary window again, so the next drop beside it counts too.
+            group.desk.drag(&window, (screen.0 + again, 420.0));
+            group.desk.button(ButtonState::Released);
+            group.settle();
+            assert_eq!(group.row(), [row[1], row[0]], "{screen:?}, {x}, again");
+        }
+    });
+}
+
+/// The drag is on the other screen, or it moves a dialog. That says nothing about the place.
+#[test]
+fn a_window_gets_its_old_place_after_another_drag() {
+    in_place(|screen| {
+        for dialog in [false, true] {
+            let case = format!("{screen:?}, dialog {dialog}");
+            let mut group = Group::new(screen, &THREE);
+            let other = if screen == MAIN { SIDE } else { MAIN };
+            let (dragged, at) = if dialog {
+                let (slot, window) = group.desk.create_over(Some(0));
+                group.desk.draw_as(slot, (100, 80));
+                group.windows.push(window);
+                (3, screen)
+            } else {
+                group.desk.point(other);
+                group.opens((300, 200));
+                (3, other)
+            };
+            group.desk.point(screen);
+            group.fills(2, Fullscreen);
+            group.opens((100, 200));
+            group.opens((100, 200));
+            let window = group.windows[dragged].clone();
+            group.desk.drag(&window, (at.0 + 60.0, 330.0));
+            group.ends(2, Fullscreen);
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            assert!(crate::layout::chill::take_waiting_recentre(), "{case}");
+            group.settle();
+            let mut row: Vec<_> = [0, 1, 2, 4, 5].map(|i| (group.rect(i).unwrap(), i)).into();
+            row.sort_by_key(|(rect, _)| rect.loc.x);
+            let row: Vec<_> = row.into_iter().map(|(_, i)| i).collect();
+            assert_eq!(row, [0, 1, 2, 4, 5], "{case}");
+        }
+    });
+}
+
+/// The user drops a window there meanwhile. The place of the one that fills the screen stays.
+#[test]
+fn a_window_is_dropped_into_the_group_meanwhile() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE);
+        let other = if screen == MAIN { SIDE } else { MAIN };
+        group.desk.point(other);
+        group.opens((100, 200));
+        group.desk.point(screen);
+        group.fills(0, Fullscreen);
+        let window = group.windows[3].clone();
+        group.desk.drag(&window, (screen.0 - 300.0, 340.0));
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.settle();
+        group.ends(0, Fullscreen);
+        assert_eq!(group.row(), [3, 0, 1, 2], "{screen:?}");
+    });
+}
+
+/// The others move, and the window that the user has in front stays there.
+#[test]
+fn a_window_that_comes_back_stays_in_front_of_the_group() {
+    in_place(|screen| {
+        for how in [Fullscreen, Maximised, Compositor] {
+            let mut group = Group::new(screen, &THREE);
+            group.fills(2, how);
+            group.closes(0);
+            let last = group.windows[2].clone();
+            assert_eq!(group.desk.focused(), Some(window_state(&last).unwrap().id));
+            let top = &group.desk.windows[2].2;
+            match how {
+                Fullscreen => top.unset_fullscreen(),
+                Maximised => top.unset_maximized(),
+                Compositor => group.compositor_fullscreen(2, false),
+            }
+            group.desk.pump();
+            let front = group.desk.state().space.elements().last().cloned();
+            assert_eq!(front, Some(last), "{screen:?}, {how:?}");
+        }
+    });
+}
+
+/// A window is larger than the screen, so there is no room for a group. One that comes back
+/// stays where it was, but not on top of another one that has opened there.
+#[test]
+fn a_window_that_comes_back_does_not_cover_a_new_one() {
+    in_place(|screen| {
+        for how in [Fullscreen, Maximised, Compositor] {
+            for (i, sizes) in [
+                (0, [(300, 200), (1300, 900)]),
+                (1, [(1300, 900), (300, 200)]),
+            ] {
+                let mut group = Group::new(screen, &sizes);
+                let before = group.rects();
+                group.fills(i, how);
+                group.opens((300, 200));
+                let opened = group.rect(2);
+                group.ends(i, how);
+                assert_eq!(group.rect(2), opened);
+                let (back, opened) = (group.rect(i).unwrap(), opened.unwrap());
+                assert!(
+                    !back.overlaps(opened),
+                    "{screen:?}, {how:?}, {back:?}, {opened:?}"
+                );
+                assert_eq!(group.rect(i) == before[i], i == 0, "{screen:?}, {how:?}");
+            }
+        }
+        // Two fill it at the same time.
+        let mut group = Group::new(screen, &[(1300, 900), (300, 200), (300, 200)]);
+        for i in [1, 2] {
+            group.fills(i, Fullscreen);
+        }
+        for _ in 0..2 {
+            group.opens((300, 200));
+        }
+        for i in [1, 2] {
+            group.ends(i, Fullscreen);
+        }
+        let small = &group.rects()[1..];
+        for (i, rect) in small.iter().enumerate() {
+            let covered = small[..i]
+                .iter()
+                .find(|r| r.unwrap().overlaps(rect.unwrap()));
+            assert_eq!(covered, None, "{screen:?}, {small:?}");
+        }
+    });
+}
+
+/// An app that has started in fullscreen has not drawn another size yet. A window that opens
+/// just then is not in its way.
+#[test]
+fn a_window_that_opened_in_fullscreen_joins_when_it_has_a_size() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE[..2]);
+        let (slot, window) = group.desk.create();
+        group.windows.push(window);
+        group.desk.windows[slot].2.set_fullscreen(None);
+        group.desk.pump();
+        group.desk.draw(slot);
+        group.settle();
+        assert!(group.rect(slot).unwrap().size.w > 1200, "{screen:?}");
+        group.desk.windows[slot].2.unset_fullscreen();
+        group.desk.pump();
+        group.opens((100, 200));
+        group.desk.draw_as(slot, THREE[2]);
+        group.settle();
+        assert_eq!(group.row(), [0, 1, 3, 2], "{screen:?}");
+    });
+}

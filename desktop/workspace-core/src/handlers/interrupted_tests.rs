@@ -34,6 +34,7 @@ use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
 mod active;
+mod group;
 mod places;
 mod strip;
 

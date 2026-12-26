@@ -525,7 +525,8 @@ impl WorkspaceCore {
 
     /// `window` is back where it was on the open workspace, and no layout has it: give
     /// it to the one of its screen. `floats` says what it was, if that is known, and `spot`
-    /// where it had its tile. A float keeps its place and size. The next arrange sets the mark.
+    /// where it had its place. A float keeps its place and size. The next arrange sets the
+    /// mark.
     fn hand_back(&mut self, window: &Window, floats: Option<bool>, spot: Option<&layout::Spot>) {
         let Some(st) = layout::window_state(window) else {
             return;
@@ -617,7 +618,7 @@ impl WorkspaceCore {
     }
 
     /// `window` is back in the stash of the hidden workspace `idx`, at `loc`. Its layout
-    /// takes it in where it had its tile (`spot`), or as the float it was, and leaves the
+    /// takes it in where it had its place (`spot`), or as the float it was, and leaves the
     /// other windows as they are. Returns false when that layout cannot.
     fn put_back_hidden(
         &mut self,
@@ -633,9 +634,9 @@ impl WorkspaceCore {
         let Some(layout) = self.workspaces[idx].layouts.get_mut(&on) else {
             return false;
         };
-        match (st.placement, spot) {
-            (layout::Placement::Floating, _) => layout.keep_float(st.id),
-            (_, Some(spot)) => layout.put_back(st.id, spot, true),
+        match (spot, st.placement) {
+            (Some(spot), _) => layout.put_back(st.id, spot, true),
+            (None, layout::Placement::Floating) => layout.keep_float(st.id),
             _ => false,
         }
     }
@@ -2812,7 +2813,8 @@ impl WorkspaceCore {
         // Put `window` in `target`'s stash at its restored location without
         // sending a transient deactivated configure before activating `target`.
         self.workspaces[target].stashed.push((window.clone(), loc));
-        if !decided || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
+        let known = decided || spot.is_some();
+        if !known || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
             let kind = self.workspaces[target].kind;
             let imported = layout::window_state(window)
                 .map(|s| s.id)

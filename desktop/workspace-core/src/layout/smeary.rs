@@ -22,8 +22,8 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::mixed::Mixed;
 use super::{
-    set_placement, window_state, Beside, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot,
-    NodeId, Orientation, Placement, PointerAction, Spot, WinId,
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
+    Orientation, Placement, PointerAction, RowPlace, Spot, WinId,
 };
 
 /// Which way the strip runs.
@@ -187,10 +187,7 @@ struct Lane {
 /// Where a window has its place in the strip, for [`Layout::put_back`].
 #[derive(Debug)]
 pub struct LaneSpot {
-    /// The other windows of its lane.
-    mates: Beside<WinId>,
-    /// The windows of the other lanes.
-    lanes: Beside<Vec<WinId>>,
+    place: RowPlace,
     size: LaneSize,
     /// Its own extent across the strip, if the user gave it one.
     cross: Option<i32>,
@@ -212,25 +209,22 @@ fn put_back(lanes: &mut Vec<Lane>, win: WinId, spot: &LaneSpot) -> Option<(usize
     if lane_of(lanes, win).is_some() {
         return None;
     }
-    let mate = spot.mates.nearest(|w, _| lane_of(lanes, *w));
-    if let Some(((lane, at), after)) = mate {
-        let at = if after { at } else { at + 1 };
-        lanes[lane].wins.insert(at, win);
-        return Some((lane, false));
-    }
-    let find = |wins: &Vec<WinId>, _| wins.iter().find_map(|w| lane_of(lanes, *w));
-    let lane = match spot.lanes.nearest(find) {
-        Some(((lane, _), after)) if after => lane,
-        Some(((lane, _), _)) => lane + 1,
-        None if lanes.is_empty() => 0,
+    let (lane, at) = match spot.place.now(|w| lane_of(lanes, *w)) {
+        Some(place) => place,
+        None if lanes.is_empty() => (0, None),
         None => return None,
     };
-    let back = Lane {
-        wins: vec![win],
-        size: spot.size,
-    };
-    lanes.insert(lane, back);
-    Some((lane, true))
+    match at {
+        Some(at) => lanes[lane].wins.insert(at, win),
+        None => {
+            let back = Lane {
+                wins: vec![win],
+                size: spot.size,
+            };
+            lanes.insert(lane, back);
+        }
+    }
+    Some((lane, at.is_none()))
 }
 
 /// An in-flight glide of the view offset.
@@ -925,8 +919,7 @@ impl Layout for Smeary {
         let (lane, at) = lane_of(&lanes, win)?;
         Some(Spot::Lane(LaneSpot {
             size: lanes[lane].size,
-            mates: Beside::of(lanes[lane].wins.clone(), at),
-            lanes: Beside::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane),
+            place: RowPlace::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane, at),
             cross: self.fixed_cross.get(&win).copied(),
             view: (own == self.active).then_some(self.view_off),
         }))
