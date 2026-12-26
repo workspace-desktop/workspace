@@ -46,7 +46,7 @@ import {
     validIndicators,
 } from '../../indicators.js';
 import { appIcon, desktopAppInfo, onAppsChanged } from '../../appinfo.js';
-import { fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
+import { focusedIn, fullScreenEntry, idKey, makeRefresher, planKeyed, taskbarClick, taskbarEntries } from '../../winlist.js';
 import { touchedNames } from '../../filewatch.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, refreshMagnify, setMagnifyEdge } from '../../magnify.js';
 import { MAX_DROP, addPins, pinForPath, readPins } from '../../pins.js';
@@ -62,13 +62,24 @@ const CORE_IFACE = `
 // How wide a button with a name wants to be, in characters: about 160 px with its icon.
 const NAME_CHARS = 16;
 // Below this many px inside such a button there is room for the icon only, in the middle.
-const MIN_NAMED = 48;
+// With less than about 45 px beside the icon, a name is only a letter or two.
+const MIN_NAMED = 72;
 
-// These two find their widgets through the one that calls. A closure over the button
+// These three find their widgets through the one that calls. A closure over the button
 // would keep it alive after its window closed, see onMagnifyEnter in magnify.js.
 const rememberFocus = (press) => {
     const rec = press.get_widget()?._rec;
-    if (rec) rec.pressed = !!rec.entry.focused;
+    if (rec) rec.pressed = { focused: focusedIn(rec.entry) };
+};
+// After the click of this press, if there is one. A press that ends beside the button is no
+// click, and the next click without a pointer must not go by the focus from back then.
+const forgetFocus = (ctx) => (press) => {
+    const rec = press.get_widget()?._rec;
+    const pressed = rec?.pressed;
+    if (pressed) ctx.timeoutAdd(0, () => {
+        if (rec.pressed === pressed) rec.pressed = null;
+        return ctx.GLib.SOURCE_REMOVE;
+    });
 };
 const showName = (ctx) => (room, width) => {
     const row = room.get_prev_sibling();
@@ -283,10 +294,10 @@ export function enable(ctx) {
         // The press can take the focus from the window before the click arrives.
         const press = new Gtk.GestureClick({ propagation_phase: Gtk.PropagationPhase.CAPTURE });
         press.connect('pressed', rememberFocus);
+        press.connect('end', forgetFocus(ctx));
         btn.add_controller(press);
         btn.connect('clicked', () => {
-            const { id, minimize } = taskbarClick(rec.entry, { focused: rec.pressed ?? undefined, minimize: true });
-            rec.pressed = null;
+            const { id, minimize } = taskbarClick(rec.entry, { focused: rec.pressed?.focused, minimize: true });
             if (!minimize) activate(id);
             else proxy.SetStateRemote(id, 'minimized', true, (_r, err) => {
                 if (err) ctx.logError(err, 'taskbar: SetState failed');

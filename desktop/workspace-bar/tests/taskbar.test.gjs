@@ -406,12 +406,50 @@ async function runChild() {
             await wait(200);
             assert(await takeCalls() === 'activate 1, minimized true 2, activate 3', 'what the clicks ask for');
 
+            // The press takes the focus from the window, and its click comes after that. A
+            // press that ends beside the button has none, and the next click is no part of it.
+            const press = (name, ...args) => {
+                const all = before[1].observe_controllers();
+                for (let i = 0; i < all.get_n_items(); i++)
+                    if (all.get_item(i) instanceof Gtk.GestureClick) all.get_item(i).emit(name, ...args);
+            };
+            const focus = async (on) => {
+                windows[1].focused = on;
+                await show();
+            };
+            const clicks = [];
+            for (const inside of [true, false]) {
+                await focus(true);
+                press('pressed', 1, 1, 1);
+                await focus(false);
+                press('end', null);
+                if (!inside) await wait(100);
+                before[1].emit('clicked');
+                await wait(200);
+                clicks.push(await takeCalls());
+            }
+            assert(clicks.join() === 'minimized true 2,activate 2', `clicks after a press: ${clicks}`);
+            await focus(true);
+
             windows[0].title = 'A new name,\nlonger than the old one';
             await show();
             const after = list(names);
             assert(after.length === 3 && after.every((b, i) => b === before[i]), 'a new name keeps the buttons');
             assert(text(after[0]).get_text() === 'A new name, longer than the old one', `name: ${text(after[0]).get_text()}`);
             assert(wide() === widths, 'a new name moves nothing');
+
+            // On a full bar a button shows its icon only, before the name is a letter or two.
+            const shown = async (width) => {
+                const bar = new Gtk.Window({ child: names, default_width: width, default_height: 48 });
+                bar.present();
+                await wait(300);
+                const seen = list(names).map((b) => text(b).visible).join();
+                bar.child = null;
+                bar.destroy();
+                return seen;
+            };
+            const [narrow, roomy] = [await shown(240), await shown(330)];
+            assert(narrow === 'false,false,false' && roomy === 'true,true,true', `names with little room: ${narrow}, with more: ${roomy}`);
 
             for (const extra of [{ barEdge: 'left' }, { barFill: false }]) {
                 const icons = list(await open(extra));

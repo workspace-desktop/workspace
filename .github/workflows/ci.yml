@@ -398,6 +398,7 @@ jobs:
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/agent-instructions.test.js
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-settings/tests/dialog.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/menu-logo.test.gjs
+          $AS_RUNNER python3 -B "$settings_tests/private-buses.py" --broadway gjs -m desktop/workspace-bar/tests/start-menu.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/intro-wait.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/camera.test.gjs
           $AS_RUNNER dbus-run-session -- gjs -m desktop/workspace-bar/tests/microphone.test.gjs

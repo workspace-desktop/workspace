@@ -983,7 +983,7 @@ export function enable(ctx) {
                 }
                 if (key === faceShown) return;
                 const side = FACE * 2;
-                imagePixels(path, side, side, faceCancel, side * 2).then((bytes) => {
+                imagePixels(path, side, side, faceCancel, side * 2, { under: 0, turn: true }).then((bytes) => {
                     if (faceCancel.is_cancelled()) return;
                     image.set_from_paintable(Gdk.MemoryTexture.new(side, side, Gdk.MemoryFormat.R8G8B8A8, bytes, side * 4));
                     faceShown = key;

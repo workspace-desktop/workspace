@@ -35,7 +35,8 @@ export const TOKENS = Object.freeze([
  */
 export const POPOVER_CLASSES = Object.freeze([
     'workspace-menu', 'bar-editor', 'tiling-menu', 'quick-settings', 'shot-audio-menu',
-    'start-tiles', 'start-centered', 'start-kickoff', 'start-columns', 'window-title-menu',
+    'start-tiles', 'start-centered', 'start-kickoff', 'start-columns', 'start-on-bottom', 'start-on-top',
+    'window-title-menu',
 ]);
 
 /** Widget names a selector may use. Every toolkit has these widgets. */
