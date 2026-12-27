@@ -2874,10 +2874,11 @@ impl WorkspaceCore {
                 Some((w.clone(), on?))
             })
             .collect();
+        let mut rebuilt = false;
         if !orphans.is_empty() {
             // The next main screen can still have the layout it had beside the old one. It gets
             // its own first. A dead layout still holds these windows, so they stay out of that.
-            self.refresh_screen_kinds(in_callback);
+            rebuilt = self.refresh_screen_kinds(in_callback);
             // A layout puts a tile it gets on top, also of a window that fills the screen.
             let stack: Vec<Window> = self.space.elements().cloned().collect();
             for (window, output) in orphans {
@@ -2907,7 +2908,7 @@ impl WorkspaceCore {
         self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
-        self.refresh_screen_kinds(in_callback);
+        rebuilt |= self.refresh_screen_kinds(in_callback);
         // Which windows carry a floating mark before the layouts run: a tiled arrange
         // that takes one into its tree re-marks it, and Windows1 has to hear of that
         // too (see `marks_changed` below).
@@ -2999,6 +3000,11 @@ impl WorkspaceCore {
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
         self.note_windows_placed();
+        if rebuilt {
+            // Windows moved under a pointer that did not: the next click must go to
+            // what is under it now, as after a layout swap.
+            self.refresh_pointer_focus();
+        }
     }
 
     /// Where the layouts have every window now: a window whose rectangle moved
@@ -3660,10 +3666,11 @@ impl WorkspaceCore {
     /// start of [`Self::arrange_all`], never from a render pass. A grab in flight is
     /// cancelled first, since its gutter would point into the tree being replaced.
     /// Inside a callback of Smithay that cannot be done, so it happens right after.
-    fn refresh_screen_kinds(&mut self, in_callback: bool) {
+    /// Returns whether a layout was rebuilt: the pointer can be over another window then.
+    fn refresh_screen_kinds(&mut self, in_callback: bool) -> bool {
         let idx = self.active_workspace;
         let Some(ws) = self.workspaces.get(idx) else {
-            return;
+            return false;
         };
         let ws_kind = ws.kind;
         if !ws.opened_as_home {
@@ -3682,13 +3689,13 @@ impl WorkspaceCore {
             })
             .collect();
         if stale.is_empty() {
-            return;
+            return false;
         }
         if in_callback {
             let _ = self
                 .loop_handle
                 .insert_idle(|data| data.state.arrange_all());
-            return;
+            return false;
         }
         self.cancel_pointer_grab();
         self.unscroll(idx, |_, name| stale.iter().any(|(n, _)| n == name));
@@ -3808,9 +3815,7 @@ impl WorkspaceCore {
                 crate::layout::build(want, snap, area),
             );
         }
-        // Windows moved under a pointer that did not: the next click must go to
-        // what is under it now, as after a layout swap.
-        self.refresh_pointer_focus();
+        true
     }
 
     /// The layout kind screen `output` uses on workspace `idx`, whose own kind is (or

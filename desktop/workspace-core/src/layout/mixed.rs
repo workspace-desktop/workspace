@@ -247,7 +247,8 @@ impl Mixed {
         if super::keeps_fullscreen_place(space, &window) {
             return;
         }
-        let size = window.geometry().size;
+        // Its app can still have to draw that.
+        let size = super::chill::size_ahead(&window);
         let capped = super::capped(&window, size, area);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {

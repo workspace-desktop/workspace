@@ -1397,6 +1397,11 @@ fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
     super::asked_size(window).filter(|_| old).or(Some(size))
 }
 
+/// [`size_in_group`], or the size `window` was drawn with when it has none there.
+pub fn size_ahead(window: &Window) -> Size<i32, Logical> {
+    size_in_group(window).unwrap_or_else(|| window.geometry().size)
+}
+
 /// The ids of the windows in `space` that `test` holds for.
 fn ids_of(space: &Space<Window>, test: impl Fn(&Window) -> bool) -> HashSet<WinId> {
     let wins = space.elements().filter(|w| w.alive() && test(w));

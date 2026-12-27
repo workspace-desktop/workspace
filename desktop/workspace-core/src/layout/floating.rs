@@ -112,7 +112,8 @@ impl Layout for Floating {
             set_placement(&window, Placement::Floating);
             return;
         }
-        let size = window.geometry().size;
+        // Its app can still have to draw that.
+        let size = super::chill::size_ahead(&window);
         let capped = super::capped(&window, size, area);
         let toplevel = window.toplevel().cloned();
         if capped != size && capped.w > 0 && capped.h > 0 {
