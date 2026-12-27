@@ -2863,7 +2863,14 @@ impl WorkspaceCore {
                 if !tracked_by_dead {
                     return None;
                 }
-                Some((w.clone(), self.output_under_window(w)?))
+                // A large window can reach past the edge of a smaller screen with its middle.
+                // The move put its corner on the screen (`udev::shifted_into`).
+                let on = self.output_under_window(w).or_else(|| {
+                    let corner = self.space.element_location(w)?.to_f64();
+                    let mut screens = self.space.output_under(corner);
+                    Some(screens.find(|o| self.layout_outputs().contains(o))?.name())
+                });
+                Some((w.clone(), on?))
             })
             .collect();
         for (window, output) in orphans {

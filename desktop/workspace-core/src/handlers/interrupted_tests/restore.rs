@@ -1075,3 +1075,32 @@ fn a_window_maximised_during_a_drag_keeps_its_place_in_the_group() {
         }
     });
 }
+
+/// A monitor goes, and the next screen is so much smaller that the middle of a tile lies
+/// outside of it. The tiles still become tiles there.
+#[test]
+fn large_tiles_find_their_place_on_a_much_smaller_screen() {
+    for mode in ["mixed", "tiled", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let side = desk.side.clone();
+        let scale = smithay::output::Scale::Integer(3);
+        side.change_current_state(None, None, Some(scale), None);
+        smithay::desktop::layer_map_for_output(&side).arrange();
+        let windows = [desk.open(), desk.open()];
+        for (slot, _) in &windows {
+            desk.draw(*slot);
+        }
+        desk.screen_goes("DP-1", Some("DP-2"));
+        desk.state().arrange_all();
+        desk.pump();
+        for (slot, _) in &windows {
+            desk.draw(*slot);
+        }
+        for (_, window) in &windows {
+            let id = window_state(window).unwrap().id;
+            let layout = desk.state().workspaces[0].layout("DP-2").unwrap();
+            assert!(layout.tracks(id) && !layout.floats(id), "{mode}");
+            assert!(window.geometry().size.h <= 266, "{mode}");
+        }
+    }
+}
