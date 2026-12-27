@@ -244,8 +244,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const alone = gaps.length === 1;
         // Also while a part still loads: then sync() cannot take the gaps away yet.
         const hide = leaving || !showing();
-        // The open tray would lie over the tooltips.
-        for (const ghost of ghosts.values()) ghost.set_has_tooltip(!active);
+        const covered = !!(active || tray); // the tray would lie over the tooltips
+        for (const ghost of ghosts.values()) ghost.set_has_tooltip(!covered);
         for (const gap of gaps) {
             if (carry.holds(gap)) {
                 gap.size = gap.disc.jump(0).value;
@@ -257,7 +257,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             const length = hide ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
             if (on) gap.button.add_css_class('active');
             else gap.button.remove_css_class('active');
-            gap.button.set_tooltip_text(hide || active ? null : 'Add a part here');
+            gap.button.set_tooltip_text(hide || covered ? null : 'Add a part here');
             if (gap.disc.to !== size) motion.spring(gap.disc.go(size, wait), (v) => { gap.size = v; });
             if (gap.spring.to !== length) motion.spring(gap.spring.go(length, wait), (v) => { gap.length = v; });
         }
@@ -381,15 +381,15 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             });
     }
 
-    // The bar's top left now. A bar as long as its parts grows from the side it
-    // is aligned to while the tray is open.
+    // The bar's top left now. While the tray is open, a bar as long as its parts
+    // grows from the side it is aligned to, and a thicker one grows from its edge.
     function origin() {
-        const cfg = getBarCfg();
-        const [side, length] = horizontal() ? ['x', 'width'] : ['y', 'height'];
-        const now = horizontal() ? window.get_width() : window.get_height();
-        const spare = place[length] - now;
-        const share = !packed || cfg.mode === 'free' || cfg.align === 'start' ? 0 : cfg.align === 'end' ? 1 : 0.5;
-        return { ...place, [side]: place[side] + spare * share };
+        const { mode, align, edge } = getBarCfg();
+        const spare = { x: place.width - window.get_width(), y: place.height - window.get_height() };
+        const along = !packed || mode === 'free' || align === 'start' ? 0 : align === 'end' ? 1 : 0.5;
+        const across = mode !== 'free' && (edge === 'bottom' || edge === 'right') ? 1 : 0;
+        const [x, y] = horizontal() ? [along, across] : [across, along];
+        return { ...place, x: place.x + spare.x * x, y: place.y + spare.y * y };
     }
 
     // A side bar gets wider when a part does not fit into it.
@@ -449,12 +449,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
 
     function closeTray() {
         if (openTray === closeTray) openTray = null;
+        if (!tray && !active) return;
         tray?.close();
         tray = null;
-        if (active) {
-            active = null;
-            measure();
-        }
+        active = null;
+        measure();
     }
 
     function pick(id) {
