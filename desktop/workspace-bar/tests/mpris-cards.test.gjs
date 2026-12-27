@@ -49,8 +49,10 @@ const rules = () => {
         return 0;
     }
 };
-const settle = () => {
-    for (let i = 0; i < 4; i++) {
+// Match rules go when the garbage collector takes their proxies, which can need more than a few
+// rounds on a busy computer.
+const settle = done => {
+    for (let i = 0; i < 4 || (i < 40 && !done()); i++) {
         system.gc();
         spin(100);
     }
@@ -525,7 +527,7 @@ for (let round = 0; round < 3; round++) {
         Gio.DBusProxy.new = origNew;
     }
 }
-settle();
+settle(() => rules() - base <= 4);
 const afterChurn = rules();
 // The watcher's NameOwnerChanged rule plus one proxy's rules for the player left.
 check(!haveStats || afterChurn - base <= 4, `match rules do not grow with churn (base ${base}, now ${afterChurn})`);
@@ -541,7 +543,7 @@ good.own('org.mpris.MediaPlayer2.late');
 spin(300);
 check(events.length === nEvents, 'nothing reported after teardown');
 g = null;
-settle();
+settle(() => rules() <= base);
 check(!haveStats || rules() <= base, `teardown leaves no match rule (base ${base}, now ${rules()})`);
 
 // --- buildMedia: position ticks, close flush, and art texture release -------------
