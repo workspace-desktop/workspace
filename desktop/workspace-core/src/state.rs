@@ -2897,7 +2897,7 @@ impl WorkspaceCore {
             let stale = |have: &_| *have != self.kind_for_output(idx, ws.kind, on);
             !in_callback
                 && ws.kinds.get(on).is_some_and(stale)
-                && self.output_under_window(w).as_ref() != Some(on)
+                && self.output_under_window(w).is_none()
         });
         self.take_over(&orphans);
         // Prune the ACTIVE workspace only. An inactive workspace's windows are
