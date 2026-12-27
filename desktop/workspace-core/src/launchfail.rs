@@ -298,7 +298,7 @@ pub fn report(f: Failure, socket: &std::ffi::OsStr) {
     let body = telling_line(&output).unwrap_or_else(|| how.clone());
     static BUTTONS: AtomicUsize = AtomicUsize::new(0);
     let button = BUTTONS.fetch_add(1, Ordering::Relaxed) < MAX_BUTTONS;
-    let pressed = async_io::block_on(notify(
+    let pressed = zbus::block_on(notify(
         &format!("{name} did not start"),
         &crate::gpureset::escape_markup_long(&body),
         button,
@@ -314,14 +314,14 @@ pub fn report(f: Failure, socket: &std::ffi::OsStr) {
 /// Show the notification. `true` when the user asks for the details.
 async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<bool> {
     use futures_lite::StreamExt;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     const NAME: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
     let conn = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new(&conn, NAME, PATH, NAME).await?;
     let mut actions = proxy.receive_signal("ActionInvoked").await?;
     let mut closed = proxy.receive_signal("NotificationClosed").await?;
-    let hints = std::collections::HashMap::from([("urgency", Value::from(1u8))]);
+    let hints = std::collections::HashMap::from([("urgency", Variant::from(1u8))]);
     let keys = if button {
         vec!["default", "Show details", "details", "Show details"]
     } else {

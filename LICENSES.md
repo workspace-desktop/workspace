@@ -200,7 +200,7 @@ By Microsoft. Runs the speech models. <https://github.com/microsoft/onnxruntime>
 
 ## Rust packages
 
-The programs contain 432 packages from crates.io. Each text below stands under the packages it belongs to. Where a package offers a choice, Workspace uses it under the MIT licence. `deny.toml` lists the licences Workspace accepts.
+The programs contain 408 packages from crates.io. Each text below stands under the packages it belongs to. Where a package offers a choice, Workspace uses it under the MIT licence. `deny.toml` lists the licences Workspace accepts.
 
 - adler2 2.0.1 (0BSD OR MIT OR Apache-2.0)
 - ahash 0.8.12 (MIT OR Apache-2.0): Copyright (c) 2018 Tom Kaitchuck
@@ -210,15 +210,8 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - array-const-fn-init 0.1.1 (MIT/Apache-2.0): Copyright (c) 2016 - 2018 Red Hat, Inc.
 - arrayvec 0.7.7 (MIT OR Apache-2.0): Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 - as-raw-xcb-connection 1.0.1 (MIT OR Apache-2.0): Copyright 2019 as-raw-xcb-connection Contributers
-- async-broadcast 0.7.2 (MIT OR Apache-2.0): Copyright (c) 2020 Yoshua Wuyts
 - async-channel 2.5.0 (Apache-2.0 OR MIT)
-- async-executor 1.14.1 (Apache-2.0 OR MIT)
 - async-io 2.6.0 (Apache-2.0 OR MIT)
-- async-lock 3.4.2 (Apache-2.0 OR MIT)
-- async-process 2.5.0 (Apache-2.0 OR MIT)
-- async-recursion 1.1.1 (MIT OR Apache-2.0)
-- async-recursion 1.2.0 (MIT OR Apache-2.0)
-- async-signal 0.2.14 (Apache-2.0 OR MIT)
 - async-task 4.7.1 (Apache-2.0 OR MIT)
 - async-trait 0.1.89 (MIT OR Apache-2.0)
 - async-trait 0.1.92 (MIT OR Apache-2.0)
@@ -229,9 +222,9 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - bitflags 2.13.2 (MIT OR Apache-2.0): Copyright (c) 2014 The Rust Project Developers
 - block-buffer 0.10.4 (MIT OR Apache-2.0): Copyright (c) 2018-2019 The RustCrypto Project Developers
 - block-buffer 0.12.2 (MIT OR Apache-2.0): Copyright (c) 2018-2025 The RustCrypto Project Developers
-- blocking 1.6.2 (Apache-2.0 OR MIT)
 - bumpalo 3.20.4 (MIT OR Apache-2.0): Copyright (c) 2019 Nick Fitzgerald
 - byteorder-lite 0.1.0 (Unlicense OR MIT): Copyright (c) 2015 Andrew Gallant
+- bytes 1.12.0 (MIT): Copyright (c) 2018 Carl Lerche
 - bytes 1.12.1 (MIT): Copyright (c) 2018 Carl Lerche
 - bytes 1.12.2 (MIT): Copyright (c) 2018 Carl Lerche
 - calloop 0.13.0 (MIT): Copyright (c) 2018 Victor Berger
@@ -276,15 +269,12 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - drm-sys 0.8.1 (MIT)
 - either 1.18.0 (MIT OR Apache-2.0): Copyright (c) 2015
 - endi 1.1.1 (MIT)
-- enumflags2 0.7.12 (MIT OR Apache-2.0): Copyright (c) 2017-2023 Maik Klein, Maja Kądziołka
-- enumflags2_derive 0.7.12 (MIT OR Apache-2.0): Copyright (c) 2017 Maik Klein
 - equivalent 1.0.2 (Apache-2.0 OR MIT): Copyright (c) 2016--2023
 - equivalent 1.0.3 (Apache-2.0 OR MIT): Copyright (c) 2016--2023
 - errno 0.3.14 (MIT OR Apache-2.0): Copyright (c) 2014 Chris Wong
 - errno 0.3.15 (MIT OR Apache-2.0): Copyright (c) 2014 Chris Wong
 - euclid 0.22.14 (MIT OR Apache-2.0): Copyright (c) 2012-2013 Mozilla Foundation
 - event-listener 5.4.1 (Apache-2.0 OR MIT)
-- event-listener 5.4.2 (Apache-2.0 OR MIT)
 - event-listener-strategy 0.5.4 (Apache-2.0 OR MIT)
 - fallible-iterator 0.3.0 (MIT/Apache-2.0): Copyright (c) 2015 The rust-openssl-verify Developers
 - fallible-streaming-iterator 0.1.9 (MIT/Apache-2.0): Copyright (c) 2016 The fallible-streaming-iterator Developers
@@ -302,12 +292,9 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - fontdb 0.24.0 (MIT): Copyright (c) 2020 Yevhenii Reizner
 - form_urlencoded 1.2.3 (MIT OR Apache-2.0): Copyright (c) 2013-2016 The rust-url developers
 - futures-channel 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
-- futures-core 0.3.32 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
 - futures-core 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
-- futures-io 0.3.32 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
 - futures-io 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
 - futures-lite 2.6.1 (Apache-2.0 OR MIT)
-- futures-lite 2.7.0 (Apache-2.0 OR MIT)
 - futures-macro 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
 - futures-sink 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
 - futures-task 0.3.34 (MIT OR Apache-2.0): Copyright (c) 2016 Alex Crichton Copyright (c) 2017 The Tokio Authors
@@ -394,7 +381,6 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - percent-encoding 2.3.2 (MIT OR Apache-2.0): Copyright (c) 2013-2025 The rust-url developers
 - pico-args 0.5.0 (MIT): Copyright (c) 2019 Yevhenii Reizner
 - pin-project-lite 0.2.19 (Apache-2.0 OR MIT)
-- piper 0.2.5 (MIT OR Apache-2.0)
 - pixman 0.2.1 (MIT): Copyright (c) Christian Meissl
 - pixman-sys 0.1.0 (MIT): Copyright (c) Christian Meissl
 - png 0.18.1 (MIT OR Apache-2.0): Copyright (c) 2015 nwin
@@ -404,7 +390,6 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - powerfmt 0.2.0 (MIT OR Apache-2.0): Copyright (c) 2023 Jacob Pratt et al.
 - ppv-lite86 0.2.21 (MIT OR Apache-2.0): Copyright (c) 2019 The CryptoCorrosion Contributors
 - prefix-trie 0.10.2 (MIT OR Apache-2.0): Copyright 2022 Tibor Schneider
-- proc-macro-crate 3.5.0 (MIT OR Apache-2.0)
 - proc-macro2 1.0.106 (MIT OR Apache-2.0)
 - proc-macro2 1.0.107 (MIT OR Apache-2.0)
 - profiling 1.0.18 (MIT OR Apache-2.0): Copyright (c) Philip Degarmo
@@ -498,15 +483,10 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - tinyvec_macros 0.1.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) 2020 Soveu
 - tokio 1.54.1 (MIT): Copyright (c) Tokio Contributors
 - tokio 1.54.2 (MIT): Copyright (c) Tokio Contributors
+- tokio 1.55.0 (MIT): Copyright (c) Tokio Contributors
 - tokio-macros 2.7.2 (MIT): Copyright (c) 2019 Yoshua Wuyts Copyright (c) Tokio Contributors
 - tokio-rustls 0.26.4 (MIT OR Apache-2.0): Copyright (c) 2017 quininer kel
 - tokio-util 0.7.19 (MIT): Copyright (c) Tokio Contributors
-- toml_datetime 1.1.1+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
-- toml_datetime 1.1.3+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
-- toml_edit 0.25.12+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
-- toml_edit 0.25.21+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
-- toml_parser 1.1.2+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
-- toml_parser 1.1.7+spec-1.1.0 (MIT OR Apache-2.0): Copyright (c) Individual contributors
 - tracing 0.1.44 (MIT): Copyright (c) 2019 Tokio Contributors
 - tracing-attributes 0.1.31 (MIT): Copyright (c) 2019 Tokio Contributors
 - tracing-core 0.1.36 (MIT): Copyright (c) 2019 Tokio Contributors
@@ -561,11 +541,9 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - xkeysym 0.2.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) 2022-2023 John Nunley
 - xmlwriter 0.1.0 (MIT): Copyright (c) 2019 Reizner Evgeniy
 - yazi 0.2.1 (Apache-2.0 OR MIT): Copyright (c) 2020 Chad Brokaw
-- zbus 5.19.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zbus_macros 5.19.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zbus_names 4.3.4 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zbus_names 4.3.5 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zcheapstr 1.1.0 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
+- zbus 6.9.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+- zbus_macros 6.9.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+- zbus_utils 6.2.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 - zcheapstr 1.4.0 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 - zeno 0.3.3 (Apache-2.0 OR MIT): Copyright (c) 2020 Chad Brokaw
 - zerocopy 0.8.52 (BSD-2-Clause OR Apache-2.0 OR MIT): Copyright 2023 The Fuchsia Authors
@@ -574,13 +552,10 @@ The programs contain 432 packages from crates.io. Each text below stands under t
 - zeroize_derive 1.5.0 (Apache-2.0 OR MIT): Copyright (c) 2019-2026 The RustCrypto Project Developers
 - zip 9.9.0 (MIT): Copyright (c) 2014 Mathijs van de Nes
 - zmij 1.0.23 (MIT)
+- zocket 0.2.2 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+- zoter 0.3.0 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zoter contributors
 - zune-core 0.5.1 (MIT OR Apache-2.0 OR Zlib): Copyright (c) zune-image developers
 - zune-jpeg 0.5.15 (MIT OR Apache-2.0 OR Zlib): Copyright (c) zune-image developers
-- zvariant 5.15.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zvariant 5.15.1 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zvariant_derive 5.15.0 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zvariant_derive 5.15.1 (MIT): Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-- zvariant_utils 4.2.0 (MIT)
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -4261,4 +4236,38 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+```
+
+- zruntime 0.2.5 (MIT): Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+
+```
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
+benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
+(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+
+Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 ```

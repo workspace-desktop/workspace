@@ -2,10 +2,7 @@ use super::*;
 use futures_util::{stream, StreamExt};
 use std::collections::HashSet;
 use tokio::net::UnixStream;
-use zbus::{
-    zvariant::{OwnedObjectPath, OwnedValue, Type},
-    Connection,
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Type};
 
 const ACCESS: &str = "org.a11y.atspi.Accessible";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -68,7 +65,7 @@ impl Peer<'_> {
             .collect()
     }
     async fn name(&self, path: &str) -> Option<String> {
-        let v: OwnedValue = self
+        let v: OwnedVariant = self
             .call(
                 path,
                 "org.freedesktop.DBus.Properties",
@@ -339,7 +336,7 @@ pub(super) async fn walk(
     result: &mut Snapshot,
     current: &impl Fn() -> bool,
 ) -> Option<bool> {
-    let stream = UnixStream::connect(g.socket).await.ok()?;
+    let stream = UnixStream::connect(g.socket).await.ok()?.into_std().ok()?;
     let connection = zbus::connection::Builder::unix_stream(stream)
         .build()
         .await

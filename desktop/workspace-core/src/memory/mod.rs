@@ -521,7 +521,7 @@ fn notify(
             } else {
                 "Your desktop may slow down and apps may close."
             };
-            let result = async_io::block_on(futures_lite::future::race(
+            let result = zbus::block_on(futures_lite::future::race(
                 action(summary, body, &w, quiet, silent),
                 async {
                     async_io::Timer::after(Duration::from_secs(60)).await;
@@ -555,12 +555,12 @@ async fn action(
     let hints = HashMap::from([
         (
             "urgency",
-            zbus::zvariant::Value::from(if quiet { 0u8 } else { 2u8 }),
+            zbus::Variant::from(if quiet { 0u8 } else { 2u8 }),
         ),
-        ("suppress-sound", zbus::zvariant::Value::from(silent)),
+        ("suppress-sound", zbus::Variant::from(silent)),
         (
             "sound-file",
-            zbus::zvariant::Value::from(crate::sounds::warning_file()),
+            zbus::Variant::from(crate::sounds::warning_file()),
         ),
     ]);
     let id: u32 = proxy
