@@ -599,36 +599,45 @@ impl WorkspaceCore {
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
     }
 
-    /// A tile whose app has not drawn its size yet can reach over the next screen with its
-    /// picture. It stays on its own screen until the app draws, as after a move to it. A lane
-    /// can be out of view: what counts is where [`layout::unscroll`] would put it.
+    /// Holds each tile that [`Self::hold_picture`] is for.
     fn hold_tiles(&mut self) {
-        let mut tiles = Vec::new();
-        for window in self.space.elements().filter(|w| self.is_tile(w)) {
-            let drawn = window.geometry().size;
-            if layout::asked_size(window).is_none_or(|asked| asked == drawn) {
-                continue;
-            }
-            let name = self.layout_output_for_window(window);
-            let screen = self.space.outputs().find(|o| o.name() == name);
-            let screen = screen.and_then(|o| self.space.output_geometry(o));
-            let (Some(screen), Some(loc)) = (screen, self.space.element_location(window)) else {
-                continue;
-            };
-            let mut picture = Rectangle::new(loc, drawn);
-            if self.strip_screen(window, loc).is_some() {
-                picture = crate::screenfit::moved_inside(picture, screen);
-            }
-            if !screen.contains(crate::udev::rect_center(picture)) {
-                let held = layout::Held {
-                    drawn,
-                    sized: true,
-                    old_picture: false,
-                };
-                tiles.extend(layout::window_state(window).map(|s| (s.id, held)));
-            }
+        let mut windows: Vec<Window> = self.space.elements().cloned().collect();
+        windows.retain(|w| self.is_tile(w));
+        for window in &windows {
+            self.hold_picture(window);
         }
-        self.reconcile_exempt.extend(tiles);
+    }
+
+    /// A window whose app has not drawn the size of its tile yet can reach over the next
+    /// screen with its picture. It stays on its own screen until the app draws, as after a
+    /// move to it. A lane can be out of view: what counts is where [`layout::unscroll`] would
+    /// put it.
+    fn hold_picture(&mut self, window: &Window) {
+        let drawn = window.geometry().size;
+        if layout::asked_size(window).is_none_or(|asked| asked == drawn) {
+            return;
+        }
+        let name = self.layout_output_for_window(window);
+        let screen = self.space.outputs().find(|o| o.name() == name);
+        let screen = screen.and_then(|o| self.space.output_geometry(o));
+        let (Some(screen), Some(loc)) = (screen, self.space.element_location(window)) else {
+            return;
+        };
+        let mut picture = Rectangle::new(loc, drawn);
+        if self.strip_screen(window, loc).is_some() {
+            picture = crate::screenfit::moved_inside(picture, screen);
+        }
+        if screen.contains(crate::udev::rect_center(picture)) {
+            return;
+        }
+        if let Some(id) = layout::window_state(window).map(|s| s.id) {
+            let held = layout::Held {
+                drawn,
+                sized: true,
+                old_picture: false,
+            };
+            self.reconcile_exempt.insert(id, held);
+        }
     }
 
     /// Brings each dialog that is behind its window to right in front of it. A click, a drag or
@@ -1213,6 +1222,9 @@ impl WorkspaceCore {
         if floats_after != floats_before {
             layout::set_user_float(&window, Some(floats_after));
         }
+        if floats_after && !floats_before {
+            self.hold_picture(&window);
+        }
         self.arrange_all();
         if let Some(state) = layout::window_state(&window) {
             if floats_after != floats_before {
@@ -1314,6 +1326,7 @@ impl WorkspaceCore {
                 });
                 toggled.push(id);
                 if desired {
+                    self.hold_picture(w);
                     floated.push(w.clone());
                 }
             }
