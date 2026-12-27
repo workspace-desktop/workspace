@@ -2,7 +2,7 @@
 // screenshots go (config.json `screenshots`, read by workspace-shot at each capture).
 
 import { AskDialog, confirmDialog } from '../lib/dialog.js';
-import { delayControl, idleOptions, saveIdle } from '../lib/idle.js';
+import { delayControl, locksItself, saveIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -520,21 +520,27 @@ function build(ctx) {
             activeBadge()),
     ]));
     const lockDelay = delayControl(ctx, 'lockMinutes');
-    const enabled = () => idleOptions().automaticLock !== false;
-    lockDelay.set_sensitive(enabled());
+    lockDelay.set_sensitive(locksItself());
     let reverting = false;
-    const automatic = switchRow('Automatic screen lock', 'Require your password after inactivity', enabled(), (on, sw) => {
+    const automatic = switchRow('Automatic screen lock', 'Require your password after inactivity', locksItself(), (on, sw) => {
         if (reverting) return;
         if (!saveIdle(ctx, { automaticLock: on })) {
             reverting = true;
-            sw.set_active(enabled());
+            sw.set_active(locksItself());
             reverting = false;
         }
         lockDelay.set_sensitive(sw.get_active());
     }, on);
+    // Without an answer here, "Screen blank" on the Power page decides.
+    on(widget, 'map', () => {
+        reverting = true;
+        automatic._switch.set_active(locksItself());
+        reverting = false;
+        lockDelay.set_sensitive(locksItself());
+    });
     box.append(group('Screen lock', [
         automatic,
-        row('Lock after', 'Time since the last input', lockDelay),
+        row('Lock after', 'Time since the last input. The screen dims ten seconds before.', lockDelay),
         buttonRow('Video and sleep', 'Choose when apps can keep the screen on and what happens after locking.',
             'Power…', () => ctx.openPage('power', 'screen-blank'), on),
     ], 'Press Super+L to lock now. The screen also locks before suspend.'));

@@ -39,6 +39,9 @@ struct Policy {
     sleep: Option<Duration>,
 }
 
+/// How long the screen is dim before it turns off or locks. Any input in that time stops both.
+const DIM: Duration = Duration::from_secs(10);
+
 fn policy(doc: Option<&serde_json::Value>) -> Policy {
     let get = |key: &str| doc?.get("idle")?.get(key);
     let minutes = |key, allow_off| match get(key).and_then(|v| v.as_u64()) {
@@ -46,18 +49,21 @@ fn policy(doc: Option<&serde_json::Value>) -> Policy {
         Some(m @ (1 | 2 | 3 | 5 | 10 | 15)) => Some(Duration::from_secs(m * 60)),
         _ => Some(Duration::from_secs(300)),
     };
+    let blank = minutes("blankMinutes", true);
+    // Someone who keeps the screen on wants to see it. The lock then waits for a clear yes.
+    let locks = get("automaticLock").and_then(|v| v.as_bool());
     Policy {
-        blank: minutes("blankMinutes", true),
+        blank,
         video: get("keepScreenOn").and_then(|v| v.as_bool()) != Some(false),
         sleep: if get("sleep").and_then(|v| v.as_bool()) == Some(true) {
             minutes("sleepMinutes", false)
         } else {
             None
         },
-        lock: if get("automaticLock").and_then(|v| v.as_bool()) == Some(false) {
-            None
-        } else {
+        lock: if locks.unwrap_or(blank.is_some()) {
             minutes("lockMinutes", false)
+        } else {
+            None
         },
     }
 }
@@ -89,12 +95,16 @@ impl Policy {
             next = Some(next.map_or(remaining, |t: Duration| t.min(remaining)));
             false
         };
-        let light = match self.blank {
-            Some(off) if due(off) => Light::Off,
-            Some(off) if due(off.saturating_sub(Duration::from_secs(10))) => Light::Dim,
-            _ => Light::On,
+        let lock_at = self.lock.filter(|_| !locked);
+        let first = self.blank.into_iter().chain(lock_at).min();
+        let light = if self.blank.is_some_and(&mut due) {
+            Light::Off
+        } else if first.is_some_and(|first| due(first.saturating_sub(DIM))) {
+            Light::Dim
+        } else {
+            Light::On
         };
-        let lock = !locked && self.lock.is_some_and(due);
+        let lock = lock_at.is_some_and(due);
         (light, lock, next)
     }
 }
@@ -1180,6 +1190,32 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_dims_before_it_locks() {
+        let seen = |idle, at, locked| {
+            policy(Some(&json!({ "idle": idle }))).evaluate(D::from_secs(at), false, locked)
+        };
+        let stays_on = json!({"blankMinutes":0,"automaticLock":true,"lockMinutes":2});
+        let turns_off = json!({"blankMinutes":5,"lockMinutes":2});
+        for idle in [&stays_on, &turns_off] {
+            assert_eq!(seen(idle, 109, false).0, Light::On);
+            assert_eq!(seen(idle, 109, false).2, Some(D::from_secs(1)));
+            let (light, lock, next) = seen(idle, 110, false);
+            assert_eq!(
+                (light, lock, next),
+                (Light::Dim, false, Some(D::from_secs(10)))
+            );
+            assert_eq!(seen(idle, 120, false).0, Light::Dim);
+            assert!(seen(idle, 120, false).1);
+            // The lock screen is bright again.
+            assert_eq!(seen(idle, 120, true).0, Light::On);
+        }
+        assert_eq!(seen(&stays_on, 999, true), (Light::On, false, None));
+        assert_eq!(seen(&turns_off, 120, true).2, Some(D::from_secs(170)));
+        assert_eq!(seen(&turns_off, 290, true).0, Light::Dim);
+        assert_eq!(seen(&turns_off, 300, true).0, Light::Off);
+    }
+
+    #[test]
     fn inhibition_ends_when_the_session_locks() {
         let p = policy(None);
         assert_eq!(
@@ -1205,10 +1241,11 @@ mod tests {
             p.evaluate(D::from_secs(999), false, false),
             (Light::On, false, None)
         );
+        // A screen that stays on only locks when the user asked for that.
         let p = policy(Some(&json!({"idle":{"blankMinutes":0}})));
         assert_eq!(
-            p.evaluate(D::from_secs(301), false, false),
-            (Light::On, true, None)
+            p.evaluate(D::from_secs(999), false, false),
+            (Light::On, false, None)
         );
         assert_eq!(
             policy(Some(

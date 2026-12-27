@@ -44,11 +44,15 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
 Core applies changes to `idle` as soon as it reads them. Each delay defaults to
 five minutes. Choose 1, 2, 3, 5, 10 or 15 minutes.
 
-- Power sets `blankMinutes`. The screen dims ten seconds before it goes blank.
-  Set it to 0 to leave the screen on. Input wakes the displays.
-- Privacy & security sets `automaticLock` and `lockMinutes`. Set `automaticLock`
-  to false to disable the idle lock. Blanking and locking both count from the
-  last input. Neither waits for the other.
+- Power sets `blankMinutes`. Set it to 0 to leave the screen on. Input wakes the
+  displays.
+- Privacy & security sets `automaticLock` and `lockMinutes`. Without
+  `automaticLock` the session locks after inactivity, unless `blankMinutes` is 0.
+  Set it to true to lock a screen that stays on, or to false to disable the idle
+  lock. Blanking and locking both count from the last input. Neither waits for
+  the other.
+- The screen dims ten seconds before it goes blank or locks. Input in that time
+  stops both.
 
 In Power, "Keep the screen on while a video plays" sets `keepScreenOn`, on by
 default. Apps must request this. Workspace accepts Wayland idle inhibition,

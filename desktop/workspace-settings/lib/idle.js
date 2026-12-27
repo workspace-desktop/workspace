@@ -9,6 +9,13 @@ export function idleOptions() {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+/** Whether the screen locks by itself. Core decides the same way: without an answer from the
+ *  user it does, unless the screen stays on for good. */
+export function locksItself() {
+    const { automaticLock, blankMinutes } = idleOptions();
+    return typeof automaticLock === 'boolean' ? automaticLock : blankMinutes !== 0;
+}
+
 export function saveIdle(ctx, change) {
     if (mutateConfig((cfg) => {
         if (cfg.idle != null && (typeof cfg.idle !== 'object' || Array.isArray(cfg.idle)))
