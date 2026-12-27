@@ -1389,10 +1389,12 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
     with_test_layout(
         serde_json::json!({"fullscreenToNewWorkspace": false}),
         || {
-            for n in 0..12 {
+            for n in 0..16 {
                 let [ends_fullscreen, names] = [n & 1, n & 2].map(|bit| bit != 0);
                 // The button is let go, or the user ends its grab with the keyboard.
                 let [holds, cancels] = [n >= 4, n >= 8];
+                // The next press comes in the same turn of the event loop.
+                let presses = n >= 12;
                 let case = format!("case {n}, fullscreen {ends_fullscreen}, names {names}");
                 let mut desk = Desk::new("tiled");
                 let (first, left) = opens(&mut desk, "DP-1");
@@ -1439,6 +1441,10 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
                 draw(&mut desk);
                 if cancels {
                     desk.state().cancel_pointer_grab();
+                }
+                if presses {
+                    mouse_button(desk.state(), true);
+                } else if cancels {
                     desk.pump();
                 } else if holds {
                     mouse_button(desk.state(), false);
@@ -1448,6 +1454,22 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
             }
         },
     );
+}
+
+/// The Core is about to look again under the pointer when a press comes.
+#[test]
+fn a_press_does_not_go_to_a_window_that_is_not_there_any_more() {
+    let mut desk = Desk::new("floating");
+    let (_, window) = opens(&mut desk, "DP-1");
+    let at = rect_center(rect(&desk, &window)).to_f64();
+    desk.point((at.x, at.y));
+    desk.state().refresh_pointer_focus();
+    let pointer = desk.state().seat.get_pointer().unwrap();
+    assert!(pointer.current_focus().is_some());
+    desk.state().space.unmap_elem(&window);
+    desk.state().snap_refresh_pointer_soon();
+    mouse_button(desk.state(), true);
+    assert_eq!(pointer.current_focus(), None);
 }
 
 /// The app of a tile draws a smaller size while the window is hidden. The user has it back and

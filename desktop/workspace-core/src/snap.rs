@@ -948,7 +948,7 @@ pub struct SnapState {
     /// Buttons whose press the assist took: their releases are swallowed too.
     pub held: std::collections::HashSet<u32>,
     /// A pointer focus refresh is queued on an idle (the assist opened or closed).
-    refresh_pointer: bool,
+    pub refresh_pointer: bool,
     /// A Chill snap being resized from an inner edge: its record follows the
     /// window's commits until the resize ends ([`WorkspaceCore::snap_follow_resize`]).
     resizing: Option<Window>,

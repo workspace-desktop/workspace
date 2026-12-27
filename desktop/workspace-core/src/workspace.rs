@@ -1866,6 +1866,13 @@ impl WorkspaceCore {
         let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
     }
 
+    /// Before a press goes out: the refresh that still waits for its idle. The event loop can
+    /// hand over a key that ends a grab, or a new picture, and this press in one turn.
+    pub(crate) fn refresh_pointer_before_press(&mut self) {
+        self.needs_pointer_refresh |= self.snap.refresh_pointer;
+        self.refresh_pointer_after_button();
+    }
+
     /// After a button event: the refresh that could not be done while a grab had the
     /// pointer, unless one still has it.
     pub(crate) fn refresh_pointer_after_button(&mut self) {
