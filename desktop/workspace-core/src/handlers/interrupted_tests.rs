@@ -992,12 +992,22 @@ fn a_new_screen_mode_waits_for_the_end_of_a_callback() {
     assert_eq!(kind(&mut desk), LayoutKind::Tiled);
 }
 
-/// The user drags the border between two tiles to the right, which makes the left one wider.
+/// The user drags the border between two tiles to the right, which makes the left one wider. In
+/// the mixed layout there is a floating window too, which stays in front where it is.
 #[test]
 fn the_border_between_two_tiles_can_be_dragged() {
     for mode in ["tiled", "mixed", "smeary"] {
         let mut desk = Desk::new(mode);
         let windows = [desk.open(), desk.open()];
+        let float = (mode == "mixed").then(|| {
+            let (slot, window) = desk.open();
+            desk.focus(&window);
+            desk.state().toggle_focused_window_float();
+            desk.ask(&window, (200, 100));
+            desk.draw(slot);
+            desk.glide();
+            (desk.at(&window), window)
+        });
         let edge = windows.iter().map(|(_, w)| desk.at(w).unwrap().x).max();
         let (left, _) = windows
             .iter()
@@ -1019,9 +1029,13 @@ fn the_border_between_two_tiles_can_be_dragged() {
         pointer.set_grab(desk.state(), grab, serial, focus);
         desk.point((at.0 + 100.0, at.1));
         desk.button(ButtonState::Released);
-        desk.state().flush_gutter_resize();
+        assert!(!desk.state().seat.get_pointer().unwrap().is_grabbed());
         desk.glide();
         desk.pump();
+        if let Some((place, window)) = float {
+            assert_eq!(desk.at(&window), place);
+            assert_eq!(desk.state().space.elements().last(), Some(&window));
+        }
         let now = desk.app.sizes[left].0;
         assert!((now - before - 100).abs() < 4, "{mode}: {before} {now}");
     }

@@ -624,6 +624,7 @@ impl Smeary {
                 axis: self.axis.main_orientation(),
                 node: i as NodeId,
                 boundary: 0,
+                between: [self.lanes[i].wins[0], self.lanes[i + 1].wins[0]],
                 span: view_len,
             });
         }
@@ -647,6 +648,7 @@ impl Smeary {
                     axis: self.axis.cross_orientation(),
                     node: i as NodeId,
                     boundary: j + 1,
+                    between: [lane.wins[j], lane.wins[j + 1]],
                     span: cross_len,
                 });
             }
@@ -1248,10 +1250,10 @@ impl Layout for Smeary {
     }
 
     fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
-        let i = gutter.node as usize;
-        if i >= self.lanes.len() || gutter.span <= 0 {
+        let win = gutter.between[0];
+        let Some((i, _)) = lane_of(&self.lanes, win).filter(|_| gutter.span > 0) else {
             return;
-        }
+        };
         let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
         if gutter.axis == self.axis.main_orientation() {
             // A view can be shorter than the shortest lane.
@@ -1260,10 +1262,6 @@ impl Layout for Smeary {
             let len = cur.saturating_add(delta);
             self.lanes[i].size = LaneSize::Fixed(len.clamp(MIN_LANE.min(view_len), view_len));
         } else {
-            let j = gutter.boundary.saturating_sub(1);
-            let Some(win) = self.lanes[i].wins.get(j).copied() else {
-                return;
-            };
             let cur = self
                 .tiles
                 .iter()
@@ -1699,6 +1697,31 @@ mod tests {
             t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(),
             vec![vec![2], vec![1]]
         );
+    }
+
+    /// The border after the second lane is dragged while the first lane closes.
+    #[test]
+    fn a_drag_stays_with_its_border_when_a_lane_closes() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        let geo = s.geometry(a);
+        s.recompute_gutters(a, &geo);
+        let gutter = s.gutters[1];
+        s.lanes.remove(0);
+        let len = |s: &Smeary| -> Vec<i32> {
+            let lens = s.lanes.iter();
+            lens.map(|l| Smeary::lane_len(l.size, s.view_len)).collect()
+        };
+        let before = len(&s);
+        s.resize_gutter(&gutter, 0.1);
+        let after = len(&s);
+        assert!(after[0] > before[0], "{before:?} {after:?}");
+        assert_eq!(after[1], before[1]);
+        // Its own lane closes: nothing is left to resize.
+        s.lanes.remove(0);
+        s.resize_gutter(&gutter, 0.1);
+        assert_eq!(len(&s), before[1..]);
     }
 
     #[test]

@@ -1997,8 +1997,15 @@ impl Layout for Tiled {
         // The pointer grab that drives this (turning a pixel drag into
         // delta_fraction = drag_px / gutter.span) lands with the interactive part
         // of Phase 3.
-        self.tree
-            .resize_boundary(gutter.node, gutter.boundary, delta_fraction);
+        let Some(Node::Split { children, .. }) = self.tree.nodes.get(&gutter.node) else {
+            return;
+        };
+        // The border that still has one of the two beside it.
+        let [before, after] = gutter.between;
+        let mut pairs = children.windows(2);
+        if let Some(at) = pairs.position(|two| two[0] == before || two[1] == after) {
+            self.tree.resize_boundary(gutter.node, at, delta_fraction);
+        }
     }
 
     fn focus(&mut self, win: WinId) -> bool {
@@ -2216,6 +2223,7 @@ fn gutters_node(
                 axis: *orientation,
                 node: id,
                 boundary: i,
+                between: [child, children[i + 1]],
                 span,
             });
         }
@@ -2580,6 +2588,27 @@ mod tests {
             width_of(&after, 1) + width_of(&after, 2),
             "the two tiles' combined width is preserved",
         );
+    }
+
+    /// Four tiles in a row, and the border in the middle is dragged while one of them closes.
+    /// Nothing but that border moves.
+    #[test]
+    fn a_drag_stays_with_its_border_when_a_tile_closes() {
+        for (closes, wider, narrower) in [(1, 2, 3), (2, 1, 3), (3, 2, 4), (4, 2, 3)] {
+            let mut t = tiled_with(4);
+            let mut gutters = Vec::new();
+            let root = t.tree.root.unwrap();
+            gutters_node(&t.tree, root, area(1200, 800), &mut gutters, 0);
+            t.tree.remove(closes);
+            let before = t.compute(area(1200, 800));
+            t.resize_gutter(&gutters[1], 0.1);
+            let after = t.compute(area(1200, 800));
+            for win in (1..=4).filter(|win| *win != closes) {
+                let by = width_of(&after, win) - width_of(&before, win);
+                let grows = i32::from(win == wider) - i32::from(win == narrower);
+                assert_eq!(by.signum(), grows, "{closes} closed, {win} by {by}");
+            }
+        }
     }
 
     #[test]
