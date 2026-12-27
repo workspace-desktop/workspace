@@ -322,6 +322,7 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
                 return sameEntry && sameState ? fresh : null;
             };
             const run = (fn, what) => {
+                insert.closeTray(); // what the entry opens could come up behind the tray
                 try {
                     fn();
                 } catch (err) {

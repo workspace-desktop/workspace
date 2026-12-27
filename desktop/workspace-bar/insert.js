@@ -363,6 +363,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const cfg = getBarCfg();
         const [w, h] = [window.get_width(), window.get_height()];
         const m = cfg.margin ?? {};
+        if (cfg.mode === 'free') return { x: cfg.x || 0, y: cfg.y || 0 };
         return {
             top: { x: (on.width - w) / 2, y: m.top || 0 },
             bottom: { x: (on.width - w) / 2, y: on.height - h - (m.bottom || 0) },
@@ -463,6 +464,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function pick(id) {
         const gap = active ?? gaps[gaps.length - 1];
         if (!gap || !tray) return;
+        const from = tray; // a change of the bar's place, read along with the new part, closes it
         const slot = gap._slot;
         const spacer = id === SPACER;
         const across = horizontal();
@@ -502,28 +504,24 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             if (r && r.shown) return onScreen(host.extensionWidget(id) ?? r.room);
             return onScreen(r ? r.room : follow);
         };
-        const from = tray;
-        tray.fly(id, {
-            target: goal,
-            size: thickness(),
-            landed: () => {
-                if (r) {
-                    r.landed = true;
-                    show(id, r);
-                    // An extension that does not load gives its room back.
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
-                        if (rooms.get(id) === r && !r.shown) giveUp(id, r);
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-                if (tray === from) {
-                    if (active === gap && gaps.includes(follow)) active = follow;
-                    measure();
-                    tray.keepAway();
-                }
-            },
-            ready: () => !r || r.shown,
-        });
+        const landed = () => {
+            if (r) {
+                r.landed = true;
+                show(id, r);
+                // An extension that does not load gives its room back.
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+                    if (rooms.get(id) === r && !r.shown) giveUp(id, r);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            if (tray === from) {
+                if (active === gap && gaps.includes(follow)) active = follow;
+                measure();
+                tray.keepAway();
+            }
+        };
+        if (tray !== from) return landed();
+        tray.fly(id, { target: goal, size: thickness(), landed, ready: () => !r || r.shown });
     }
 
     // --- a part arrives -------------------------------------------------------
