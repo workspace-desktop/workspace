@@ -44,11 +44,16 @@ The bar loader lives in [`workspace-bar/config.js`](workspace-bar/config.js).
 Core applies changes to `idle` as soon as it reads them. Each delay defaults to
 five minutes. Choose 1, 2, 3, 5, 10 or 15 minutes.
 
-- Power sets `blankMinutes`. The screen dims ten seconds before it goes blank.
-  Set it to 0 to leave the screen on. Input wakes the displays.
-- Privacy & security sets `automaticLock` and `lockMinutes`. Set `automaticLock`
-  to false to disable the idle lock. Blanking and locking both count from the
-  last input. Neither waits for the other.
+- Power sets `blankMinutes`. Set it to 0 to leave the screen on. Input wakes the
+  displays.
+- Privacy & security sets `automaticLock` and `lockMinutes`. Without
+  `automaticLock` the session locks after inactivity, unless `blankMinutes` is 0
+  and `sleep` is off.
+  Set it to true to lock a screen that stays on, or to false to disable the idle
+  lock. Blanking and locking both count from the last input. Neither waits for
+  the other.
+- The screen dims ten seconds before it goes blank or locks. Input in that time
+  stops both.
 
 In Power, "Keep the screen on while a video plays" sets `keepScreenOn`, on by
 default. Apps must request this. Workspace accepts Wayland idle inhibition,
@@ -257,18 +262,69 @@ would lose its access list or attributes. It keeps the old version in `$XDG_STAT
 * `never`. Settings lists the marked items and deletes nothing.
 
 Every level keeps the same protections. Cleanup stays on one mount. It keeps
-items in use, read-only folders, Git metadata, bare repositories, Git clones,
-whole projects directly under `~/Projects`, and worktrees with uncommitted,
-untracked or ignored files, with a submodule repository, or with a commit
-that no other branch or remote contains. A commit that only the history of
-that worktree knows goes with it, as with `git worktree remove`. It looks for
-open files, working folders, running programs, loaded libraries and folders
-that a sandbox, container or overlay mount uses. While Bubblewrap runs with an
-overlay, or an overlay mount names a folder with a relative path, everything
-stays. It checks installed commands, app launchers, user
-services and scheduled jobs for paths to the item, with and without the mark.
-It checks again right before it deletes each item. When it cannot read an
-item, the item stays.
+items in use, read-only folders, bare repositories, other Git metadata and
+whole projects directly under `~/Projects`. It looks for open files, working
+folders, running programs, loaded libraries and folders that a sandbox,
+container or overlay mount uses. While Bubblewrap runs with an overlay, or an
+overlay mount names a folder with a relative path, everything stays. It checks
+installed commands, app launchers, user services and scheduled jobs for paths
+to the item, with and without the mark. It checks again right before it deletes
+each item. When it cannot read an item, the item stays.
+
+Cleanup checks each Git clone and worktree in a marked item, also in the
+folders below. The item goes when nothing in them is the only copy of
+somebody's work.
+
+* A worktree needs a commit that another branch or a remote contains, and no
+  Git refs of its own. Cleanup also removes its registration.
+* In a clone every branch, tag, note and other ref has to lead to commits that
+  came from a remote on the network. A remote in a folder on this computer does
+  not count, and neither does a clone made from one. The history of a
+  remote-tracking ref has to say that a fetch from the network or a push set it.
+  A ref that `git clone` made has none. When a clone also has a remote in a
+  folder, the history has to name the other remote. A tag on no branch is fine
+  when `git clone` made it and its commits are older than the clone. A clone
+  with a stash stays, and so does an old one in which `git gc` has emptied such
+  a history, or one whose remote has a new name since the last fetch.
+* A clone stays while one of its worktrees is at the place that Git has on
+  record, or next to it with more in its name, as after marking it or a folder
+  around it. It also stays while a missing worktree has staged changes. Cleanup
+  cannot find a worktree that somebody moved to another place without
+  `git worktree move`.
+* Both stay with changed, staged or untracked files, with repositories of
+  submodules, and while Git is in the middle of something such as a merge.
+  A tracked file that is missing keeps nothing, because the commit has it.
+* Files that Git ignores go with the item, as with `git worktree remove`. The
+  `.gitignore` files and `info/exclude` count, your global list does not. A
+  single ignored file that can hold settings or keys keeps the item: `.env`,
+  `.env.*` except `.example`, `.sample`, `.template` and `.dist`, `.envrc`,
+  `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
+  `id_rsa`, `id_ecdsa` and `id_ed25519`. Cleanup does not look for these in a
+  folder that Git ignores as a whole, such as `node_modules`.
+* What Cargo and uv fetched needs no check. These are the folders `db` and
+  `checkouts` in a folder that is named `git` or starts with `git-v`, when that
+  folder or one above it in the item has a valid `CACHEDIR.TAG`. Cleanup checks
+  everything else below such a tag.
+* An item with more than 256 repositories stays, and so does a clone with files
+  of git-annex, with reftable or with SHA-256.
+
+A commit that only `git reflog` still shows goes with its clone or worktree.
+So do the hooks and settings of a clone, and the message of a tag that was made
+here and never pushed. Cleanup does not ask the remote whether it still has the
+commits. It cannot see
+
+* a repository elsewhere that borrows objects from a clone, as after
+  `git clone --shared`,
+* an `insteadOf` in your own Git settings, which can send an address to a
+  folder on this computer,
+* that the address of a remote was a folder on this computer before,
+* that a name that only your router knows is this computer,
+* that a tag on an old commit was made here or came from a folder on this
+  computer, or that a remote-tracking ref was made by hand without a history,
+  once `git gc` has put it into one file with the refs of the clone.
+
+An unmarked item in an `untouched` space stays when it has a clone, a worktree
+below the top, or a worktree with a missing or ignored file.
 
 ### Risks of the untouched level
 

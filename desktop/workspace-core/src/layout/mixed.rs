@@ -20,7 +20,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::tiled::{Tiled, TilingStrategy};
 use super::{
-    set_placement, window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, Orientation,
+    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, Orientation,
     Placement, PointerAction, Spot, TabBar, WinId,
 };
 
@@ -529,6 +529,10 @@ impl Layout for Mixed {
     }
 
     // --- chrome + drag: delegate to the tiled subset (floating windows have none) ---
+
+    fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
+        self.tiled.resize_gutter(gutter, delta_fraction)
+    }
 
     fn gutter_axis_at(&self, pos: Point<f64, Logical>, slop: i32) -> Option<Orientation> {
         self.tiled.gutter_axis_at(pos, slop)

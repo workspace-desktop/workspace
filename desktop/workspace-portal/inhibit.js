@@ -88,8 +88,9 @@ export function exportInhibitors(bus, trustedFrontend, sendIdle) {
             if (![4, 8, 12].includes(requested))
                 return fail('NotSupported', 'Only idle and sleep requests are available');
             flags = requested;
-            // xdg-desktop-portal constructs the path with the original unique bus name.
-            const match = handle.match(/^\/org\/freedesktop\/portal\/desktop\/request\/(\d+)_(\d+)\/[a-zA-Z0-9_]+$/);
+            // xdg-desktop-portal constructs the path with the original unique bus name. It adds
+            // a random part when the app has used the token before, or never sends one.
+            const match = handle.match(/^\/org\/freedesktop\/portal\/desktop\/request\/(\d+)_(\d+)(?:\/[a-zA-Z0-9_]+){1,2}$/);
             if (!match || handle.length > 512 || app.length > 255 || window.length > 512 ||
                 (options.reason?.get_size() ?? 0) > 1025 || holds.has(handle))
                 return fail('InvalidArgs', 'Invalid idle request');

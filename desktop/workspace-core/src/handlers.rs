@@ -217,6 +217,8 @@ impl CompositorHandler for WorkspaceCore {
         // previously touched.
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
+        let mut opened_hidden = None;
+
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
             let mut root = surface.clone();
@@ -269,8 +271,8 @@ impl CompositorHandler for WorkspaceCore {
                 // Its FIRST BUFFER may arrive here too — the user switched away between
                 // new_toplevel and the client's first frame. The startup marker is
                 // consumed all the same, so a later maximise there is the user's, not
-                // the app restoring its state. Focus is not touched: the
-                // window is off-screen.
+                // the app restoring its state. The window is off-screen, so it gets the
+                // keyboard when its workspace opens.
                 if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
                     if f.0.get()
                         && smithay::backend::renderer::utils::with_renderer_surface_state(
@@ -283,6 +285,7 @@ impl CompositorHandler for WorkspaceCore {
                         // It now has a size, which its layout needs to place it.
                         crate::layout::chill::on_commit(&stashed);
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
+                        opened_hidden = Some(stashed.clone());
                     }
                 }
                 // It was given a size with its place: its exemption ends as above.
@@ -304,6 +307,10 @@ impl CompositorHandler for WorkspaceCore {
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
             }
+        }
+
+        if let Some(window) = opened_hidden {
+            self.comes_first(&window);
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
@@ -2916,15 +2923,17 @@ impl WorkspaceCore {
                         return;
                     }
                     let saved = self.focus_before_layer.take();
-                    let showing = |s: &WlSurface| {
-                        s.alive()
-                            && self
-                                .space
-                                .elements()
-                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    };
+                    let stack: Vec<Window> = self.space.elements().cloned().collect();
+                    let surface = |w: &Window| w.toplevel().map(|t| t.wl_surface().clone());
+                    let saved_window = saved.as_ref().filter(|s| s.alive()).and_then(|s| {
+                        let window = stack.iter().find(|w| surface(w).as_ref() == Some(s))?;
+                        // Another one can be fullscreen in front of it by now.
+                        Some(self.typed_in(&stack, window).unwrap_or(window.clone()))
+                    });
                     let restore = match saved {
-                        Some(s) if showing(&s) => Some(s),
+                        Some(_) if saved_window.is_some() => {
+                            saved_window.as_ref().and_then(surface)
+                        }
                         // The saved window is now on another workspace (a switch
                         // from inside the app grid): the top window of the
                         // workspace showing, on the pointer's screen first, as a

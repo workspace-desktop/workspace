@@ -142,8 +142,8 @@ sys.stdin.read()
         owner = client.get_unique_name()[1:].replace('.', '_')
         handle = f'{DESKTOP}/request/{owner}/token'
 
-        def hold(c, flags):
-            self.call(c, 'Inhibit', GLib.Variant('(ossua{sv})', (handle, '', '', flags, {})),
+        def hold(c, flags, at=handle):
+            self.call(c, 'Inhibit', GLib.Variant('(ossua{sv})', (at, '', '', flags, {})),
                       DESKTOP, INHIBIT)
 
         with self.assertRaisesRegex(GLib.Error, 'AccessDenied'):
@@ -161,6 +161,18 @@ sys.stdin.read()
             self.call(client, 'Close', None, handle, REQUEST)
         self.call(self.front, 'Close', None, handle, REQUEST)
         self.expect('IDLE')
+        # The second request of an app that names none gets a longer path.
+        hold(self.front, 8)
+        self.expect(f'IDLE {os.getpid()}')
+        hold(self.front, 4, f'{handle}/cYx_CbhiiRNuHaCxTOlA1A')
+        self.expect(f'IDLE {os.getpid()} SLEEP')
+        self.call(self.front, 'Close', None, handle, REQUEST)
+        self.expect('IDLE SLEEP')
+        self.call(self.front, 'Close', None, f'{handle}/cYx_CbhiiRNuHaCxTOlA1A', REQUEST)
+        self.expect('IDLE')
+        for wrong in [f'{handle}/a/b', f'{DESKTOP}/request/{owner}', f'{DESKTOP}/request/x/token']:
+            with self.assertRaisesRegex(GLib.Error, 'InvalidArgs'):
+                hold(self.front, 8, wrong)
         hold(self.front, 12)
         self.expect(f'IDLE {os.getpid()} SLEEP')
         client.close_sync(None)

@@ -314,7 +314,7 @@ if (ARGV[0] !== '--child') {
     // Add to my agents: nothing happens before the button, links start off.
     await press(button('Add to my agents…'), 'agents');
     has('~/.codex/AGENTS.md is a link to ~/dotfiles/AGENTS.md.', 'in the Git repository ~/dotfiles', 'This file does not exist yet', 'last rule');
-    check(!text().includes('Droid') && !text().includes('first'), 'only installed tools, only the end of the file');
+    check(!text().includes('Droid') && !text().includes('first\nsecond'), 'only installed tools, only the end of the file');
     fits('agents');
     const tick = name => line(name)._option;
     check(tick('Claude Code').active && tick('Gemini CLI').active && !tick('Codex').active, 'a managed file is not ticked');
@@ -334,7 +334,7 @@ if (ARGV[0] !== '--child') {
     calls.length = 0;
     await press(line('Builds'), 'open');
     check(named('preview').length === 1 && named('clean').length === 0, 'one preview');
-    has(GLib.format_size(500 * gb), `1 to delete, 1 to keep. ${GLib.format_size(3 * gb)}`, 'Keep', 'The item changed too recently.', 'Off. Workspace deletes nothing by itself. Marked items in use, Git clones');
+    has(GLib.format_size(500 * gb), `1 to delete, 1 to keep. ${GLib.format_size(3 * gb)}`, 'Keep', 'The item changed too recently.', 'Off. Workspace deletes nothing by itself. Marked items in use stay too, and so does work in Git', 'Files that Git ignores go with the item.');
     check(!line('Want a folder that deletes everything?'), 'this folder can do that itself');
     fits('space');
     const fold = all().find(w => w instanceof Gtk.Expander);

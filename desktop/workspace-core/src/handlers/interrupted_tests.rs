@@ -11,6 +11,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
 };
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
 use smithay::reexports::wayland_server::{Display, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
@@ -35,6 +39,7 @@ use crate::workspace::WorkspacePolicy;
 
 mod active;
 mod group;
+mod keyboard;
 mod places;
 mod strip;
 
@@ -44,6 +49,7 @@ const LEFT: u32 = 0x110;
 struct App {
     compositor: Option<WlCompositor>,
     shell: Option<XdgWmBase>,
+    layers: Option<ZwlrLayerShellV1>,
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
@@ -67,6 +73,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             match interface.as_str() {
                 "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
+                "zwlr_layer_shell_v1" => app.layers = Some(reg.bind(name, 4, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
@@ -125,6 +132,22 @@ impl Dispatch<XdgPopup, ()> for App {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer.ack_configure(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
@@ -169,8 +192,13 @@ impl Desk {
         state.displays.primary = Some("DP-1".into());
         state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
         let (server, client) = UnixStream::pair().unwrap();
+        // It plays the launcher too.
+        let client_state = ClientState {
+            layer_shell_allowed: true,
+            ..Default::default()
+        };
         display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(client_state))
             .unwrap();
         let mut data = crate::CalloopData {
             state,
@@ -276,6 +304,26 @@ impl Desk {
         }
         surface.commit();
         self.pump();
+    }
+
+    /// Opens the launcher, which has the keyboard as long as it is there.
+    fn launcher(&mut self) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.layers.as_ref().unwrap();
+        let name = "workspace-launcher".into();
+        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, name, &q, ());
+        layer.set_size(400, 300);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        surface.commit();
+        self.pump();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self.pool.create_buffer(0, 400, 300, 1600, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+        assert!(self.data.state.focused_layer.is_some());
+        (surface, layer)
     }
 
     /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.
@@ -999,6 +1047,56 @@ fn a_new_screen_mode_waits_for_the_end_of_a_callback() {
     assert_eq!(kind(&mut desk), LayoutKind::Rows);
     desk.pump();
     assert_eq!(kind(&mut desk), LayoutKind::Tiled);
+}
+
+/// The user drags the border between two tiles to the right, which makes the left one wider. In
+/// the mixed layout there is a floating window too, which stays in front where it is.
+#[test]
+fn the_border_between_two_tiles_can_be_dragged() {
+    for mode in ["tiled", "mixed", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let windows = [desk.open(), desk.open()];
+        let float = (mode == "mixed").then(|| {
+            let (slot, window) = desk.open();
+            desk.focus(&window);
+            desk.state().toggle_focused_window_float();
+            desk.ask(&window, (200, 100));
+            desk.draw(slot);
+            desk.glide();
+            (desk.at(&window), window)
+        });
+        let edge = windows.iter().map(|(_, w)| desk.at(w).unwrap().x).max();
+        let (left, _) = windows
+            .iter()
+            .find(|(_, w)| desk.at(w).unwrap().x < edge.unwrap())
+            .unwrap();
+        let before = desk.app.sizes[left].0;
+        let at = (f64::from(edge.unwrap()) - 4.0, 400.0);
+        let action = desk.state().with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, at.into())
+        });
+        let PointerAction::ResizeGutter { gutter } = action else {
+            panic!("{mode}: no border at {at:?}");
+        };
+        let start = desk.press(at);
+        let grab = crate::grabs::GutterResizeGrab::new(start, gutter, "DP-1".into(), at.into());
+        let pointer = desk.state().seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        let focus = smithay::input::pointer::Focus::Clear;
+        pointer.set_grab(desk.state(), grab, serial, focus);
+        desk.point((at.0 + 100.0, at.1));
+        desk.button(ButtonState::Released);
+        assert!(!desk.state().seat.get_pointer().unwrap().is_grabbed());
+        assert!(desk.state().gutter_pending.is_none(), "{mode}");
+        desk.glide();
+        desk.pump();
+        if let Some((place, window)) = float {
+            assert_eq!(desk.at(&window), place);
+            assert_eq!(desk.state().space.elements().last(), Some(&window));
+        }
+        let now = desk.app.sizes[left].0;
+        assert!((now - before - 100).abs() < 4, "{mode}: {before} {now}");
+    }
 }
 
 #[test]

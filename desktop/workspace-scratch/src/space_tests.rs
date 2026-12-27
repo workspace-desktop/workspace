@@ -642,6 +642,7 @@ fn unmarked_cases() {
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
+        cut: Default::default(),
         stuck: HashSet::new(),
         report: Report::default(),
     };

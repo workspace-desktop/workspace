@@ -1,5 +1,5 @@
 #[path = "recovery.rs"]
-mod recovery;
+pub mod recovery;
 pub use recovery::pending;
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     settings::{self, Level, Settings},
     spaces::Store,
     watch::{Moment, Watch},
-    worktree::Worktree,
+    worktree::{self, Worktree},
     Result,
 };
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ impl Report {
     }
 }
 
-fn display(path: &Path) -> String {
+pub fn display(path: &Path) -> String {
     let name = path.as_os_str().as_bytes();
     let mut label = String::new();
     for chunk in name.utf8_chunks() {
@@ -182,7 +182,7 @@ fn read_times() {
     assert_eq!(read_delay(RELATIME | 2), 86400);
     assert!(records_reads(RELATIME) && !records_reads(NOATIME));
 }
-const CHANGED: &str = "The item changed during the check.";
+pub const CHANGED: &str = "The item changed during the check.";
 const RECENT: &str = "The item changed too recently.";
 const USED: &str = "A process is using this item.";
 const UNSEEN: &str = "Workspace has not seen this item unchanged for long enough yet.";
@@ -191,6 +191,7 @@ const FULL: &str =
     "This folder has too many unmarked items to keep track of, so every wait started again.";
 const LINKS: &str = "Shared folders keep links and special files.";
 const SESSION: &str = "This looks like a session file.";
+const INTERNAL: &str = "This folder contains Git's internal files.";
 const OWN: &str = "Another scratch space is in this folder.";
 
 pub fn child(parent: &File, name: &Path, flags: OFlags) -> Result<File> {
@@ -262,6 +263,33 @@ struct Run<'a> {
     restoring: Cell<bool>,
     /// Folders with a name that could not be put back yet.
     stuck: HashSet<PathBuf>,
+    #[cfg(test)]
+    cut: PowerCut,
+}
+
+/// Stops a cleanup after so many steps. The recovery file then has only what was on the disk.
+#[cfg(test)]
+#[derive(Default)]
+struct PowerCut {
+    after: Cell<Option<usize>>,
+    on_disk: std::cell::RefCell<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl PowerCut {
+    fn step(&self) -> Result<()> {
+        let left = self.after.get();
+        self.after.set(left.map(|n| n.saturating_sub(1)));
+        check(left != Some(0), "The power went.")
+    }
+
+    fn on_disk(&self, journal: &File) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; journal.metadata()?.len() as usize];
+        journal.read_exact_at(&mut bytes, 0)?;
+        self.on_disk.replace(bytes);
+        Ok(())
+    }
 }
 
 /// Fails when any process has this file open. Some processes of the user hide
@@ -300,7 +328,9 @@ struct Item {
     /// Nobody marked it.
     loose: bool,
     reason: Option<String>,
-    worktree: bool,
+    /// Where the check is, and every folder with a `.git` so far, from the item.
+    at: PathBuf,
+    repos: Vec<PathBuf>,
     bytes: u64,
     /// When something last read a file in this item.
     read: i64,
@@ -313,11 +343,65 @@ impl Item {
     /// This number changes with any change inside, and with a read where reads count.
     fn state(&self) -> u64 {
         let mut state = self.state.clone();
-        if !self.worktree {
+        if self.repos.is_empty() {
             self.read.hash(&mut state);
         }
         state.finish()
     }
+}
+
+/// What the check of an item does with Git data.
+#[derive(Clone, Copy, PartialEq)]
+enum Git {
+    /// Remember each repository. `repositories` checks them later.
+    Find,
+    /// The same, below a folder with a cache tag. People work in checkouts there too.
+    Tagged,
+    /// This is in the `.git` folder of the last repository.
+    Admin,
+    /// This is what Cargo or uv fetched, so nothing is the only copy.
+    Cache,
+    /// This is in the rest of a `.git` folder after an interruption.
+    Rest,
+}
+
+/// The repositories of an item, after a check that nothing in them would be lost.
+struct Repos {
+    list: Vec<PathBuf>,
+    worktrees: Vec<Worktree>,
+    /// When the check started.
+    at: Instant,
+}
+
+/// Programs put this tag into a folder that they can fill again. A checkout with
+/// the tag is still a checkout.
+fn cache(dir: &File) -> bool {
+    const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let read = || {
+        let name = Path::new("CACHEDIR.TAG");
+        let file = child(dir, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
+        check(file.metadata()?.is_file(), CHANGED)?;
+        let mut start = vec![];
+        file.take(TAG.len() as u64).read_to_end(&mut start)?;
+        Ok::<_, Error>(start)
+    };
+    read().is_ok_and(|start| start == TAG) && matches!(settings::exists(dir, ".git"), Ok(false))
+}
+
+/// Is this one of the folders with the repositories that Cargo (`git/db`) or uv
+/// (`git-v0/db`) fetched?
+fn fetched(at: &Path) -> bool {
+    let mut names = at.iter().rev().map(OsStr::as_bytes);
+    matches!(names.next(), Some(b"db" | b"checkouts"))
+        && names
+            .next()
+            .is_some_and(|name| name == b"git" || name.starts_with(b"git-v"))
+}
+
+/// uv puts an empty `.git` file into its cache, which is no checkout.
+fn placeholder(file: &File, git: Git) -> Result<bool> {
+    let st = fs::fstat(file)?;
+    Ok(git == Git::Tagged && kind(&st) == FileType::RegularFile && st.st_size == 0)
 }
 
 fn owned(st: &Stat) -> bool {
@@ -484,7 +568,7 @@ impl Run<'_> {
         )
     }
 
-    fn inspect(&self, fd: &File, item: &mut Item, depth: u8) -> Result<()> {
+    fn inspect(&self, fd: &File, item: &mut Item, depth: u8, mut git: Git) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         self.checkpoint()?;
         let st = fs::fstat(fd)?;
@@ -511,27 +595,63 @@ impl Run<'_> {
                 "Other users can write to this folder.",
             )?;
             writable(fd)?;
-            check(
-                !settings::git_admin(fd)?,
-                "This folder contains Git's internal files.",
-            )?;
+            if git == Git::Tagged && fetched(&item.at) {
+                git = Git::Cache;
+            } else if git == Git::Find && !item.loose && cache(fd) {
+                git = Git::Tagged;
+            }
+            if !item.loose
+                && !matches!(git, Git::Admin | Git::Cache)
+                && recovery::rest_of_git(fd, item.at.file_name())?
+                && settings::exists(fd, "worktrees")?
+            {
+                git = Git::Rest;
+            }
+            // The check of the clone covers these folders. Any other could be a
+            // repository that somebody put there.
+            let known = git == Git::Cache
+                || git == Git::Rest && recovery::rest_of_registration(fd, &item.at)?
+                || git == Git::Admin
+                    && item
+                        .repos
+                        .last()
+                        .and_then(|repo| item.at.strip_prefix(repo).ok())
+                        .is_some_and(|at| {
+                            at == Path::new(".git")
+                                || at.parent() == Some(Path::new(".git/worktrees"))
+                                || at.starts_with(".git/modules")
+                        });
+            check(known || !settings::git_admin(fd)?, INTERNAL)?;
             each(fd, |name, _| {
                 check(
                     !self.shared || !session_name(name, &self.cfg.marker),
                     "This folder contains session files.",
                 )?;
                 let sub = child(fd, name, OFlags::PATH)?;
-                if name == Path::new(".git") {
-                    if kind(&fs::fstat(&sub)?) == FileType::Directory {
+                let mut git = git;
+                if name == Path::new(".git") && git != Git::Cache && !placeholder(&sub, git)? {
+                    check(git != Git::Admin, INTERNAL)?;
+                    let clone = kind(&fs::fstat(&sub)?) == FileType::Directory;
+                    if item.loose && clone {
                         item.reason = Some("This folder contains a full Git clone.".into());
                         return Ok(());
-                    } else if depth > 0 {
+                    } else if item.loose && depth > 0 {
                         item.reason = Some("This folder contains another Git worktree.".into());
                     } else {
-                        item.worktree = true;
+                        check(
+                            item.repos.len() < 256,
+                            "It has more than 256 Git repositories.",
+                        )?;
+                        item.repos.push(item.at.clone());
+                    }
+                    if clone {
+                        git = Git::Admin;
                     }
                 }
-                self.inspect(&sub, item, depth + 1)
+                item.at.push(name);
+                let result = self.inspect(&sub, item, depth + 1, git);
+                item.at.pop();
+                result
             })?;
         }
         Ok(())
@@ -540,11 +660,12 @@ impl Run<'_> {
     /// Nobody marked this item, so reading a file in it counts as using it.
     /// Checking a worktree reads its files, and Git can restore those.
     fn unread(&mut self, item: &Item) -> Result<()> {
-        let delay = if item.worktree { 0 } else { self.read_delay };
+        let worktree = !item.repos.is_empty();
+        let delay = if worktree { 0 } else { self.read_delay };
         let unchanged = self.watch.unchanged(item.state()) as i64;
         check(!self.delete || !self.watch.unsaved, UNSEEN)?;
         check(
-            item.worktree || item.read.saturating_add(delay) < self.cutoff,
+            worktree || item.read.saturating_add(delay) < self.cutoff,
             "Something read this item recently.",
         )?;
         check(
@@ -707,7 +828,9 @@ impl Run<'_> {
                 if let Some(reason) = self.used(&path, &aliases) {
                     item.reason = Some(reason);
                 }
-                if let Err(e) = writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0)) {
+                if let Err(e) =
+                    writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0, Git::Find))
+                {
                     self.report.skipped += 1;
                     item.reason = Some(format!("Could not check the whole item. {e}"));
                 } else if loose {
@@ -717,9 +840,8 @@ impl Run<'_> {
                 self.report.waiting = self.report.waiting.saturating_add(item.bytes);
                 if item.reason.is_none() {
                     let result = (|| {
-                        let git = item
-                            .worktree
-                            .then(|| self.worktree(&path, &fd, !marked))
+                        let git = (!item.repos.is_empty())
+                            .then(|| self.repositories(&path, &fd, item.repos.clone(), loose))
                             .transpose()?;
                         if self.delete {
                             let seen = loose.then(|| item.state());
@@ -818,7 +940,7 @@ impl Run<'_> {
             loose: seen.is_some(),
             ..Item::default()
         };
-        self.inspect(fd, &mut item, 0)?;
+        self.inspect(fd, &mut item, 0, Git::Find)?;
         if let Some(reason) = item.reason.take() {
             return Err(Error::other(reason));
         }
@@ -841,14 +963,28 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn worktree(&self, path: &Path, fd: &File, loose: bool) -> Result<Worktree> {
-        Worktree::inspect(
-            fd,
-            &self.cfg.folder.join(path),
-            if loose { "" } else { &self.cfg.marker },
-            self.start + Duration::from_secs(limit()),
-        )
-        .map_err(|e| self.current().err().unwrap_or(e))
+    /// Checks that nothing in these repositories would be lost with the item.
+    fn repositories(
+        &self,
+        path: &Path,
+        fd: &File,
+        list: Vec<PathBuf>,
+        loose: bool,
+    ) -> Result<Repos> {
+        let at = Instant::now();
+        let marker = if loose { "" } else { &self.cfg.marker };
+        let end = self.start + Duration::from_secs(limit());
+        let mut worktrees = vec![];
+        for rest in &list {
+            self.current()?;
+            let checked = worktree::inspect(fd, &self.cfg.folder.join(path), rest, marker, end);
+            worktrees.extend(checked.map_err(|e| self.current().err().unwrap_or(e))?);
+        }
+        Ok(Repos {
+            list,
+            worktrees,
+            at,
+        })
     }
 
     fn remove(
@@ -857,7 +993,7 @@ impl Run<'_> {
         path: &Path,
         fd: &File,
         before: &Stat,
-        mut git: Option<Worktree>,
+        mut git: Option<Repos>,
         seen: Option<u64>,
     ) -> Result<()> {
         check(
@@ -870,7 +1006,7 @@ impl Run<'_> {
         loop {
             let start = Instant::now();
             self.recheck(path, fd, seen)?;
-            let since = git.as_ref().map_or(start, |w| w.at);
+            let since = git.as_ref().map_or(start, |repos| repos.at);
             let long = since.elapsed().as_secs() >= LIMIT;
             #[cfg(test)]
             let long = tests::LONG_CHECK
@@ -880,16 +1016,19 @@ impl Run<'_> {
             if !long {
                 break;
             }
-            if git.is_some() {
-                git = Some(self.worktree(path, fd, seen.is_some())?);
+            if let Some(repos) = git {
+                git = Some(self.repositories(path, fd, repos.list, seen.is_some())?);
             }
+        }
+        for worktree in git.iter().flat_map(|repos| &repos.worktrees) {
+            worktree.unchanged()?;
         }
         if let Err(e) = self.claim(parent, path, fd, before, 0) {
             self.restore()?;
             return Err(e);
         }
         self.clear_journal()?;
-        if let Some(w) = git {
+        for w in git.into_iter().flat_map(|repos| repos.worktrees) {
             if self.current().and_then(|_| w.prune()).is_err() {
                 self.report.prune_failed += 1;
             }
@@ -930,6 +1069,10 @@ impl Run<'_> {
             CHANGED,
         )?;
         fs::renameat_with(parent, name, parent, &slot, RenameFlags::NOREPLACE)?;
+        #[cfg(test)]
+        if kind(before) == FileType::Directory {
+            self.cut.step()?;
+        }
         if depth == 0 && kind(before) == FileType::Directory {
             // Recovery needs this name on disk before anything inside can go.
             recovery::sync_dir(parent)?;
@@ -943,7 +1086,14 @@ impl Run<'_> {
         let st = fs::fstat(fd)?;
         let flags = if kind(&st) == FileType::Directory {
             check(settings::private_dir(fd, &st), CHANGED)?;
-            each(fd, |name, _| {
+            if settings::git_admin(fd)? {
+                // Recovery needs to find it as long as it is a repository.
+                recovery::sync_dir(parent)?;
+                recovery::no_repository(fd)?;
+                #[cfg(test)]
+                self.cut.step()?;
+            }
+            let mut delete = |name: &Path| {
                 check(
                     !self.shared || !session_name(name, &self.cfg.marker),
                     "This folder contains session files.",
@@ -952,7 +1102,22 @@ impl Run<'_> {
                 let before = fs::fstat(&sub)?;
                 self.safe(&before)?;
                 self.claim(fd, &path.join(name), &sub, &before, depth + 1)
+            };
+            // When the time ends in the middle of a checkout or a cache, the next
+            // cleanup needs these to check the rest.
+            let last = ["CACHEDIR.TAG", ".gitignore", ".git"];
+            each(fd, |name, _| {
+                if last.iter().any(|kept| name == Path::new(kept)) {
+                    Ok(())
+                } else {
+                    delete(name)
+                }
             })?;
+            for name in last {
+                if settings::exists(fd, name)? {
+                    delete(Path::new(name))?;
+                }
+            }
             AtFlags::REMOVEDIR
         } else {
             AtFlags::empty()
@@ -971,6 +1136,10 @@ impl Run<'_> {
             path.file_name().ok_or_else(|| Error::other(CHANGED))?,
             flags,
         )?;
+        #[cfg(test)]
+        if kind(&st) == FileType::Directory {
+            self.cut.step()?;
+        }
         // A file with another name elsewhere keeps its space.
         if kind(&st) == FileType::Directory || st.st_nlink <= 1 {
             self.report.freed += u64::try_from(st.st_blocks).unwrap_or(0) * 512;
@@ -1074,6 +1243,8 @@ fn start<'a>(
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
+        #[cfg(test)]
+        cut: PowerCut::default(),
         stuck: HashSet::new(),
         report: Report {
             free: vfs.f_bavail.saturating_mul(vfs.f_frsize),

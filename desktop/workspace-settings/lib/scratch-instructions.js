@@ -33,7 +33,11 @@ const PURPOSE = {
 };
 const UNSAVED = 'Never put anything here that is not saved somewhere else, such as source code, uncommitted changes, notes, results or keys.';
 const OWN = 'Mark only what you made. Never mark the scratch folder itself. Do not use rm.';
-const KEPT = 'Workspace keeps a marked item while a program uses it. It also keeps Git clones, and worktrees with work that no other branch or remote has. Stop your programs before you mark their files.';
+const KEPT = ['Workspace keeps a marked item while a program uses it, so stop your programs before you mark their files.',
+    'It also keeps a Git clone or worktree with changed files, untracked files or commits that are saved nowhere else.',
+    'A marked clone goes when everything in it is on its remote, so push your commits first.',
+    'Files that Git ignores go with the item. Before you mark it, look for files such as .env and copy the ones you still need.',
+    'What Cargo and uv fetched into their tagged cache goes without a check.'].join(' ');
 
 /** The folders of this space that agents may use. While its drive is not mounted,
  *  these are the folders that were on. Agents must not lose the rules then. */

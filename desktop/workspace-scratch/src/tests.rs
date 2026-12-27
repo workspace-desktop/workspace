@@ -499,6 +499,7 @@ fn cases() {
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
+        cut: Default::default(),
         stuck: HashSet::new(),
         report: Report::default(),
     };
@@ -942,6 +943,7 @@ fn drive_cases() {
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
+        cut: Default::default(),
         stuck: HashSet::new(),
         report: Report::default(),
     };
@@ -1029,3 +1031,6 @@ mod many;
 
 #[path = "use_tests.rs"]
 mod used;
+
+#[path = "git_tests.rs"]
+mod repos;
