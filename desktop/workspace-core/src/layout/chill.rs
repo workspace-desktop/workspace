@@ -569,9 +569,7 @@ impl Chill {
             };
             // Its app can still have to draw the size that it gets with this place, also when
             // it has taken note of that.
-            let drawn = w.geometry().size;
-            let size = size_in_group(&w).filter(|size| *size != drawn);
-            let size = size.unwrap_or_else(|| super::planned_size(&w));
+            let size = size_in_group(&w).unwrap_or_else(|| w.geometry().size);
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }

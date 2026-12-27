@@ -834,14 +834,15 @@ fn a_window_stays_on_the_workspace_that_the_user_chose() {
 
 /// A window goes to a hidden workspace on a smaller screen, and its app takes note of the size
 /// for that long before it draws. It joins the group there. `how`: it filled its screen until
-/// then.
+/// then, or until just `before` that.
 #[test]
 fn an_app_draws_long_after_its_window_went_to_another_screen() {
     let config = serde_json::json!({"maximize": "inPlace", "fullscreenToNewWorkspace": false,
         "workspacesOnlyOnPrimary": false});
-    for how in [None, Some(Maximised), Some(Fullscreen), Some(Compositor)] {
+    let ways = [None, Some(Maximised), Some(Fullscreen), Some(Compositor)];
+    for (how, before) in ways.map(|how| [(how, true), (how, false)]).concat() {
         with_test_layout(config.clone(), || {
-            let case = format!("{how:?}");
+            let case = format!("{how:?}, before {before}");
             let mut desk = two_sizes("chill");
             let wide = smithay::output::Mode {
                 size: (3400, 600).into(),
@@ -853,8 +854,9 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
             let (_, there) = opens(&mut desk, "DP-1");
             desk.state().activate_workspace(1);
             desk.pump();
-            let before: Vec<_> = (0..3).map(|_| opens(&mut desk, "DP-2")).collect();
-            let (slot, window) = before[2].clone();
+            let row: Vec<_> = (0..3).map(|_| opens(&mut desk, "DP-2")).collect();
+            let (slot, window) = row[2].clone();
+            let own = rect(&desk, &window).size;
             match how {
                 Some(how) => fills(&mut desk, slot, &window, how, true),
                 None => {
@@ -863,7 +865,9 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
                     settle(&mut desk);
                 }
             }
-            drops_on(&mut desk, &window, 0, "DP-1");
+            if !before {
+                drops_on(&mut desk, &window, 0, "DP-1");
+            }
             let top = &desk.windows[slot].2;
             match how {
                 Some(Fullscreen) => top.unset_fullscreen(),
@@ -874,6 +878,11 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
             desk.pump();
             desk.windows[slot].0.commit();
             desk.pump();
+            if before {
+                drops_on(&mut desk, &window, 0, "DP-1");
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
             desk.state().activate_workspace(0);
             settle(&mut desk);
             desk.draw(slot);
@@ -881,6 +890,7 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
             desk.glide();
             assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
             if how.is_some() {
+                assert_eq!(rect(&desk, &window).size, own, "{case}");
                 let on = rect_center(screen(&desk, "DP-1"));
                 assert_eq!(middle(&desk, &[&there, &window]), on, "{case}");
             } else {
