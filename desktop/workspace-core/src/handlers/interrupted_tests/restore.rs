@@ -1675,6 +1675,60 @@ fn a_window_that_grows_while_it_is_minimised_comes_back_on_its_screen() {
     }
 }
 
+/// The app of a minimised window asks for fullscreen while the picture the Core goes by is an old
+/// one, so the window takes the size of the new one. The middle of that is over the next screen,
+/// its corner is not. `moved`: it was given a lower height on a hidden workspace and has not drawn
+/// that. Otherwise it was maximised on a narrow screen.
+#[test]
+fn a_minimised_window_that_fills_its_screen_comes_back_there() {
+    let modes = ["floating", "chill", "mixed"];
+    for (mode, moved) in modes.map(|m| [(m, false), (m, true)]).concat() {
+        let config = serde_json::json!({
+            "fullscreenToNewWorkspace": false, "maximize": "inPlace",
+        });
+        with_test_layout(config, || {
+            let case = format!("{mode}, moved {moved}");
+            let mut desk = two_sizes(mode);
+            let (slot, window, home) = if moved {
+                let (slot, window) = floats(&mut desk, "DP-2");
+                desk.ask(&window, (300, 900));
+                desk.draw(slot);
+                desk.state()
+                    .space
+                    .map_element(window.clone(), (2230, 0), false);
+                drops_on(&mut desk, &window, 1, "DP-1");
+                assert!(desk.state().minimize_stashed(&window), "{case}");
+                (slot, window, "DP-1")
+            } else {
+                let narrow = smithay::output::Mode {
+                    size: (600, 800).into(),
+                    refresh: 60_000,
+                };
+                let side = desk.side.clone();
+                side.change_current_state(Some(narrow), None, None, None);
+                smithay::desktop::layer_map_for_output(&side).arrange();
+                let id = ("ACM", "Third", "SERIAL");
+                let (size, scale, at) = ((1280, 800), Scale::Integer(1), (1880, 0));
+                plug(desk.state(), "DP-4", id, size, Transform::Normal, scale, at);
+                settle(&mut desk);
+                let (slot, window) = floats(&mut desk, "DP-2");
+                fills(&mut desk, slot, &window, Maximised, true);
+                assert!(desk.state().minimize_window(&window), "{case}");
+                (slot, window, "DP-2")
+            };
+            desk.pump();
+            let id = crate::layout::window_state(&window).unwrap().id as u32;
+            fills(&mut desk, slot, &window, Fullscreen, true);
+            assert_eq!(desk.at(&window), None, "{case}");
+            assert!(desk.state().restore_window_by_id(id), "{case}");
+            settle(&mut desk);
+            desk.draw(slot);
+            settle(&mut desk);
+            assert_eq!(rect(&desk, &window), screen(&desk, home), "{case}");
+        });
+    }
+}
+
 /// The window of a slow app is maximised on a hidden workspace and gets its old size back at
 /// once. The app then draws the large size first, whose middle is over the next screen, and its
 /// own size after that. `notes`: it takes note of the maximise before that has ended.
