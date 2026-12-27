@@ -399,6 +399,9 @@ impl WorkspaceCore {
             let (window, _) = current.iter().find(|(w, _)| is(w))?;
             Some(layout::window_state(window)?.id)
         });
+        let stashed = |new: &mut Window| current.iter().any(|(w, _)| w == new);
+        // It is no longer the one that gets the keyboard when the app grid closes.
+        self.pending_map_focus.take_if(stashed);
         let left = &mut self.workspaces[self.active_workspace];
         left.front = front;
         left.stashed = current;
@@ -412,12 +415,10 @@ impl WorkspaceCore {
         let first = front.and_then(|id| {
             let is = |(w, _): &(Window, _)| layout::window_state(w).is_some_and(|s| s.id == id);
             let at = restore.iter().position(is)?;
-            let rect = |(w, loc): &(Window, Point<i32, Logical>)| {
-                Rectangle::new(*loc, layout::planned_size(w))
-            };
-            // One in front of it that is fullscreen hides it and stays there.
+            let screen = |(w, loc): &(Window, Point<i32, Logical>)| self.stash_screen(w, *loc);
+            // One in front of it that is fullscreen on its screen hides it and stays there.
             let hides = |other: &&(Window, Point<i32, Logical>)| {
-                layout::is_fullscreen(&other.0) && rect(other).overlaps(rect(&restore[at]))
+                layout::is_fullscreen(&other.0) && screen(other) == screen(&restore[at])
             };
             let hiding = restore[at..].iter().rev().find(hides);
             Some(hiding.unwrap_or(&restore[at]).0.clone())
@@ -1482,8 +1483,7 @@ impl WorkspaceCore {
     pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
         // The user chose its workspace: it stays there when its old screen returns.
         self.forget_away(window);
-        self.send_to_workspace(window, target);
-        self.comes_first(window);
+        self.put_on_workspace(window, target, true);
     }
 
     /// `window` gets the keyboard when the hidden workspace that it is on opens.
@@ -1496,6 +1496,11 @@ impl WorkspaceCore {
 
     /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
     pub(crate) fn send_to_workspace(&mut self, window: &Window, target: usize) {
+        self.put_on_workspace(window, target, false);
+    }
+
+    /// `first`: it gets the keyboard when `target` opens.
+    fn put_on_workspace(&mut self, window: &Window, target: usize, first: bool) {
         if target >= self.workspaces.len() {
             // Both callers pre-validate (drag via hit(), the bus via workspaces.len());
             // a silent wrap would land the window somewhere unexpected if that ever
@@ -1599,6 +1604,10 @@ impl WorkspaceCore {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
+            if first {
+                // Before the end of this, which can open `target`.
+                self.comes_first(window);
+            }
             // Deactivate while stashed, mirroring activate_workspace's stash path.
             window.set_activated(false);
             if let Some(t) = window.toplevel() {

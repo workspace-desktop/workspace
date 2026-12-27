@@ -60,7 +60,7 @@ fn the_window_used_last_gets_the_keyboard_back() {
 }
 
 /// An app has not drawn its new window yet when the user leaves, or it has opened behind the
-/// app grid.
+/// app grid. That can be open until the end.
 #[test]
 fn a_new_window_gets_the_keyboard_when_the_user_comes_back() {
     for (mode, grid) in MODES.map(|m| [(m, false), (m, true)]).concat() {
@@ -75,7 +75,7 @@ fn a_new_window_gets_the_keyboard_when_the_user_comes_back() {
             desk.state().pending_map_focus = Some(new.clone());
         }
         opens(&mut desk, 1);
-        desk.state().pending_map_focus = None;
+        assert!(desk.state().pending_map_focus.is_none(), "{case}");
         desk.draw(slot);
         opens(&mut desk, 0);
         works_in(&mut desk, &new, &case);
@@ -109,6 +109,104 @@ fn a_fullscreen_window_stays_in_front() {
             if !beside {
                 assert_eq!(desk.state().space.elements().last(), Some(&video), "{case}");
             }
+        }
+    });
+}
+
+/// It goes fullscreen while the workspace is hidden, and its app draws that. It was small and
+/// far from the one that the user types in.
+#[test]
+fn a_hidden_window_goes_fullscreen_in_front() {
+    for mode in MODES {
+        let mut desk = Desk::new(mode);
+        let (_, used) = desk.open();
+        let (slot, video) = desk.create();
+        desk.draw_as(slot, (100, 80));
+        work_in(&mut desk, &video);
+        if !desk.state().window_floats(&video) {
+            desk.state().toggle_focused_window_float();
+        }
+        work_in(&mut desk, &used);
+        desk.state().space.raise_element(&video, false);
+        opens(&mut desk, 1);
+        desk.windows[slot].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(slot);
+        opens(&mut desk, 0);
+        works_in(&mut desk, &video, mode);
+        assert_eq!(desk.state().space.elements().last(), Some(&video), "{mode}");
+    }
+}
+
+/// The lane that the user types in is scrolled partly past the edge, where another screen
+/// begins that has a fullscreen window. Or it is out of view, behind one on its own screen.
+#[test]
+fn a_scrolled_lane_goes_by_its_own_screen() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    crate::state::with_test_layout(config, || {
+        for (at, by) in [(1920.0, -300.0), (640.0, -5000.0)] {
+            let mut desk = Desk::new("smeary");
+            let [_, _, used] = [0; 3].map(|_| desk.open().1);
+            desk.point((at, 400.0));
+            let (slot, video) = desk.open();
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            let keyboard = desk.state().seat.get_keyboard().unwrap();
+            let surface = used.toplevel().unwrap().wl_surface().clone();
+            keyboard.set_focus(desk.state(), Some(surface), SERIAL_COUNTER.next_serial());
+            desk.glide();
+            assert!(desk.state().layout_scroll_at((640.0, 400.0).into(), by));
+            desk.glide();
+            let rect = desk.data.state.space.element_geometry(&used).unwrap();
+            let beside = at > 1280.0;
+            let there = Rectangle::new((1280, 0).into(), (1280, 800).into());
+            assert_eq!(rect.overlaps(there), beside, "{rect:?}");
+            assert_eq!(rect.loc.y < -800, !beside, "{rect:?}");
+            desk.state().space.raise_element(&video, false);
+            opens(&mut desk, 1);
+            opens(&mut desk, 0);
+            let front = if beside { &used } else { &video };
+            works_in(&mut desk, front, &format!("fullscreen at {at}"));
+        }
+    });
+}
+
+/// The user drops a hidden window on the workspace it is on.
+#[test]
+fn a_window_that_stays_does_not_get_the_keyboard() {
+    for mode in MODES {
+        let mut desk = Desk::new(mode);
+        let (_, other) = desk.open();
+        let (_, used) = desk.open();
+        work_in(&mut desk, &used);
+        opens(&mut desk, 1);
+        desk.state().move_window_to_workspace(&other, 0);
+        opens(&mut desk, 0);
+        works_in(&mut desk, &used, mode);
+    }
+}
+
+/// The user takes a maximised window off its own workspace, which goes then. They see the one
+/// where it is now.
+#[test]
+fn a_window_moved_off_its_own_workspace_gets_the_keyboard() {
+    let config = serde_json::json!({"maximize": "ownWorkspace"});
+    crate::state::with_test_layout(config, || {
+        for mode in MODES {
+            let mut desk = Desk::new(mode);
+            let (_, used) = desk.open();
+            let (slot, window) = desk.open();
+            work_in(&mut desk, &window);
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            assert!(desk.state().workspaces[1].fullscreen_home, "{mode}");
+            desk.state().workspaces[0].front = window_state(&used).map(|s| s.id);
+            desk.state().move_window_to_workspace(&window, 0);
+            desk.pump();
+            assert_eq!(desk.state().active_workspace, 0, "{mode}");
+            works_in(&mut desk, &window, mode);
         }
     });
 }
