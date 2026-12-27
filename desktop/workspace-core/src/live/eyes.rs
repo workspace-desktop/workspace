@@ -480,6 +480,15 @@ pub(super) fn described(window: u64, title: &str, app: &str) -> WindowInfo {
     }
 }
 
+/// Whether a picture of this place can show the window.
+fn belongs(core: &WorkspaceCore, place: &Place, win: &Window, id: u64) -> bool {
+    match place {
+        Place::Screen { output } => core.shown_on(win, output),
+        Place::Window { window } => *window == id,
+        Place::Hidden { .. } => true,
+    }
+}
+
 /// The windows that a picture of this place can show.
 pub(super) fn candidates(
     core: &WorkspaceCore,
@@ -492,9 +501,7 @@ pub(super) fn candidates(
             continue;
         };
         let here = core.space.element_geometry(win);
-        if here.is_some_and(|g| g.overlaps(bounds))
-            && !matches!(place, Place::Window { window } if *window != state.id)
-        {
+        if here.is_some_and(|g| g.overlaps(bounds)) && belongs(core, place, win, state.id) {
             let (title, app) = crate::overview::window_metadata(win);
             let mut w = described(state.id, &title, &app);
             w.focused = core.focused_window().as_ref() == Some(win);
@@ -554,7 +561,7 @@ pub(super) fn scene(
             continue;
         };
         let id = layout::window_state(win)?.id;
-        if matches!(place,Place::Window {window} if *window != id) {
+        if !belongs(core, place, win, id) {
             continue;
         }
         let (title, app) = crate::overview::window_metadata(win);

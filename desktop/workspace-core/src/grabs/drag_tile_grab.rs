@@ -66,9 +66,12 @@ impl PointerGrab<WorkspaceCore> for DragTileGrab {
         // Follow the cursor so the drag is visible; the engine re-tiles / snaps back
         // on release (end_drag_tile) — this free position is transient.
         let delta = event.location - self.start_data.location;
-        let new_location = self.initial_window_location.to_f64() + delta;
+        let new_location = (self.initial_window_location.to_f64() + delta).to_i32_round();
+        if let Some((_, at)) = &mut data.tile_in_hand {
+            *at = new_location;
+        }
         data.space
-            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+            .map_element(self.window.clone(), new_location, true);
         data.reveal.windows_changed = true;
         // Crossing onto a screen with another scale: tell the client now, not at
         // the next commit (it may not draw while it is dragged).

@@ -2413,3 +2413,5 @@ mod tests {
 
 #[cfg(test)]
 mod regression;
+#[cfg(test)]
+pub(crate) use hands::finds;

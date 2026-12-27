@@ -22,8 +22,8 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::mixed::Mixed;
 use super::{
-    set_placement, window_state, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot, NodeId,
-    Orientation, Placement, PointerAction, WinId,
+    set_placement, window_state, Beside, DropZone, Gutter, Layout, LayoutArea, LayoutSnapshot,
+    NodeId, Orientation, Placement, PointerAction, Spot, WinId,
 };
 
 /// Which way the strip runs.
@@ -184,6 +184,55 @@ struct Lane {
     size: LaneSize,
 }
 
+/// Where a window has its place in the strip, for [`Layout::put_back`].
+#[derive(Debug)]
+pub struct LaneSpot {
+    /// The other windows of its lane.
+    mates: Beside<WinId>,
+    /// The windows of the other lanes.
+    lanes: Beside<Vec<WinId>>,
+    size: LaneSize,
+    /// Its own extent across the strip, if the user gave it one.
+    cross: Option<i32>,
+    /// The view, relative to its lane, if that was the active one.
+    view: Option<f64>,
+}
+
+/// The lane of `win`, and its number in that.
+fn lane_of(lanes: &[Lane], win: WinId) -> Option<(usize, usize)> {
+    lanes
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| l.wins.iter().position(|w| *w == win).map(|j| (i, j)))
+}
+
+/// Puts `win` back to `spot`. Returns its lane, and whether that is a new one. None when
+/// other windows are there, but none of those that were around it, or it is there already.
+fn put_back(lanes: &mut Vec<Lane>, win: WinId, spot: &LaneSpot) -> Option<(usize, bool)> {
+    if lane_of(lanes, win).is_some() {
+        return None;
+    }
+    let mate = spot.mates.nearest(|w, _| lane_of(lanes, *w));
+    if let Some(((lane, at), after)) = mate {
+        let at = if after { at } else { at + 1 };
+        lanes[lane].wins.insert(at, win);
+        return Some((lane, false));
+    }
+    let find = |wins: &Vec<WinId>, _| wins.iter().find_map(|w| lane_of(lanes, *w));
+    let lane = match spot.lanes.nearest(find) {
+        Some(((lane, _), after)) if after => lane,
+        Some(((lane, _), _)) => lane + 1,
+        None if lanes.is_empty() => 0,
+        None => return None,
+    };
+    let back = Lane {
+        wins: vec![win],
+        size: spot.size,
+    };
+    lanes.insert(lane, back);
+    Some((lane, true))
+}
+
 /// An in-flight glide of the view offset.
 #[derive(Clone, Copy, Debug)]
 struct Glide {
@@ -307,10 +356,7 @@ impl Smeary {
     }
 
     fn lane_of(&self, win: WinId) -> Option<(usize, usize)> {
-        self.lanes
-            .iter()
-            .enumerate()
-            .find_map(|(i, l)| l.wins.iter().position(|w| *w == win).map(|j| (i, j)))
+        lane_of(&self.lanes, win)
     }
 
     fn remove_tile(&mut self, win: WinId) {
@@ -578,6 +624,7 @@ impl Smeary {
                 axis: self.axis.main_orientation(),
                 node: i as NodeId,
                 boundary: 0,
+                between: [self.lanes[i].wins[0], self.lanes[i + 1].wins[0]],
                 span: view_len,
             });
         }
@@ -601,6 +648,7 @@ impl Smeary {
                     axis: self.axis.cross_orientation(),
                     node: i as NodeId,
                     boundary: j + 1,
+                    between: [lane.wins[j], lane.wins[j + 1]],
                     span: cross_len,
                 });
             }
@@ -866,6 +914,47 @@ impl Layout for Smeary {
                 space.map_element(window, area.rect.loc, false);
             }
         }
+    }
+
+    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        let (own, _) = self.lane_of(win)?;
+        let mut lanes = self.lanes.clone();
+        for (other, spot) in away {
+            if let Spot::Lane(spot) = spot {
+                put_back(&mut lanes, *other, spot);
+            }
+        }
+        let (lane, at) = lane_of(&lanes, win)?;
+        Some(Spot::Lane(LaneSpot {
+            size: lanes[lane].size,
+            mates: Beside::of(lanes[lane].wins.clone(), at),
+            lanes: Beside::of(lanes.into_iter().map(|lane| lane.wins).collect(), lane),
+            cross: self.fixed_cross.get(&win).copied(),
+            view: (own == self.active).then_some(self.view_off),
+        }))
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {
+        let Spot::Lane(spot) = spot else {
+            return false;
+        };
+        let empty = self.lanes.is_empty();
+        let Some((lane, new)) = put_back(&mut self.lanes, win, spot) else {
+            return false;
+        };
+        if new && lane <= self.active && !empty {
+            self.active += 1;
+        }
+        if let Some(cross) = spot.cross {
+            self.fixed_cross.insert(win, cross);
+        }
+        if let Some(view) = spot.view.filter(|_| view) {
+            self.active = lane;
+            self.view_off = view;
+            self.glide = None;
+        }
+        self.auto_handled.insert(win);
+        true
     }
 
     fn keep_float(&mut self, win: WinId) -> bool {
@@ -1161,22 +1250,29 @@ impl Layout for Smeary {
     }
 
     fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
-        let i = gutter.node as usize;
-        if i >= self.lanes.len() || gutter.span <= 0 {
+        let [win, after] = gutter.between;
+        let place = |win| lane_of(&self.lanes, win).filter(|_| gutter.span > 0);
+        let (Some((i, j)), Some(after)) = (place(win), place(after)) else {
+            return;
+        };
+        let between_lanes = gutter.axis == self.axis.main_orientation();
+        // One of the two can have gone to another place since the drag started.
+        let beside = if between_lanes {
+            after.0 == i + 1
+        } else {
+            after == (i, j + 1)
+        };
+        if !beside {
             return;
         }
         let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
-        if gutter.axis == self.axis.main_orientation() {
+        if between_lanes {
             // A view can be shorter than the shortest lane.
             let view_len = self.view_len.max(gutter.span);
             let cur = Self::lane_len(self.lanes[i].size, view_len);
             let len = cur.saturating_add(delta);
             self.lanes[i].size = LaneSize::Fixed(len.clamp(MIN_LANE.min(view_len), view_len));
         } else {
-            let j = gutter.boundary.saturating_sub(1);
-            let Some(win) = self.lanes[i].wins.get(j).copied() else {
-                return;
-            };
             let cur = self
                 .tiles
                 .iter()
@@ -1363,6 +1459,55 @@ mod tests {
             });
         }
         s
+    }
+
+    /// Up to three of five windows leave the strip one after the other and are put back in any
+    /// order. Then the lanes are as they were, and the active one is the same all the time.
+    #[test]
+    fn windows_that_are_put_back_have_their_old_lanes() {
+        let strips: [&[&[WinId]]; 3] = [
+            &[&[1], &[2], &[3], &[4], &[5]],
+            &[&[1], &[2, 3, 4], &[5]],
+            &[&[1, 2], &[3], &[4, 5]],
+        ];
+        for lanes in strips {
+            for (leave, back) in crate::layout::ways_to_leave() {
+                let case = format!("{lanes:?}, leave {leave:?}, back {back:?}");
+                let mut s = strip(Axis::Horizontal, lanes);
+                for (i, lane) in s.lanes.iter_mut().enumerate() {
+                    lane.size = LaneSize::Fixed(300 + i as i32);
+                }
+                let sizes = |s: &Smeary| {
+                    let lanes = s.lanes.iter();
+                    lanes.map(|l| (l.wins.clone(), l.size)).collect::<Vec<_>>()
+                };
+                let before = sizes(&s);
+                let stays = (1..=5).find(|win| !leave.contains(win)).unwrap();
+                s.active = s.lane_of(stays).unwrap().0;
+                let mut away: Vec<(WinId, Spot)> = Vec::new();
+                for win in &leave {
+                    let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
+                    others.sort_by_key(|(win, _)| *win);
+                    let spot = s.spot(*win, &others).unwrap();
+                    s.remove_tile(*win);
+                    away.push((*win, spot));
+                }
+                for win in &back {
+                    let (_, spot) = away.iter().find(|(w, _)| w == win).unwrap();
+                    assert!(s.put_back(*win, spot, false), "{case}");
+                    assert_eq!(s.active, s.lane_of(stays).unwrap().0, "{case}");
+                }
+                let (win, spot) = &away[0];
+                assert!(!s.put_back(*win, spot, false), "it is there already");
+                assert_eq!(sizes(&s), before, "{case}");
+            }
+        }
+        // The only one.
+        let mut s = strip(Axis::Horizontal, &[&[1]]);
+        let spot = s.spot(1, &[]).unwrap();
+        s.remove_tile(1);
+        assert!(s.put_back(1, &spot, false));
+        assert_eq!((s.lanes.len(), s.active), (1, 0));
     }
 
     #[test]
@@ -1569,6 +1714,55 @@ mod tests {
             t.lanes.iter().map(|l| l.wins.clone()).collect::<Vec<_>>(),
             vec![vec![2], vec![1]]
         );
+    }
+
+    /// The border after the second lane is dragged while the first lane closes.
+    #[test]
+    fn a_drag_stays_with_its_border_when_a_lane_closes() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1], &[2], &[3]]);
+        s.view_len = 1000 - 2 * edge();
+        let geo = s.geometry(a);
+        s.recompute_gutters(a, &geo);
+        let gutter = s.gutters[1];
+        s.lanes.remove(0);
+        let len = |s: &Smeary| -> Vec<i32> {
+            let lens = s.lanes.iter();
+            lens.map(|l| Smeary::lane_len(l.size, s.view_len)).collect()
+        };
+        let before = len(&s);
+        s.resize_gutter(&gutter, 0.1);
+        let after = len(&s);
+        assert!(after[0] > before[0], "{before:?} {after:?}");
+        assert_eq!(after[1], before[1]);
+        // Its own lane closes: nothing is left to resize.
+        s.lanes.remove(0);
+        s.resize_gutter(&gutter, 0.1);
+        assert_eq!(len(&s), before[1..]);
+    }
+
+    /// A border is dragged, and one of the two windows on its sides closes, or takes the place of
+    /// another one in the first lane.
+    #[test]
+    fn a_drag_ends_when_the_two_are_not_beside_each_other() {
+        let a = area(1000, 600);
+        let play = |lanes: &[&[WinId]], between: [WinId; 2], then: &[&[WinId]]| {
+            let mut s = strip(Axis::Horizontal, lanes);
+            s.view_len = 1000 - 2 * edge();
+            let geo = s.geometry(a);
+            s.recompute_gutters(a, &geo);
+            let gutter = s.gutters.iter().find(|g| g.between == between).copied();
+            s.lanes = strip(Axis::Horizontal, then).lanes;
+            s.tiles = s.geometry(a).tiles;
+            let before = s.tiles.clone();
+            s.resize_gutter(&gutter.unwrap(), 0.1);
+            assert_eq!(s.geometry(a).tiles, before, "{lanes:?} {between:?}");
+        };
+        play(&[&[1, 2, 3]], [2, 3], &[&[1, 2]]);
+        play(&[&[1, 2, 3]], [2, 3], &[&[1, 3]]);
+        play(&[&[1], &[2]], [1, 2], &[&[1]]);
+        play(&[&[9], &[1, 2], &[3]], [1, 3], &[&[1], &[2], &[3]]);
+        play(&[&[9], &[1, 2, 3]], [1, 2], &[&[1], &[2, 3]]);
     }
 
     #[test]

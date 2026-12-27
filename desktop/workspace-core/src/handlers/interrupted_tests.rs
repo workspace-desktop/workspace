@@ -11,6 +11,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
 };
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
 use smithay::reexports::wayland_server::{Display, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
@@ -33,6 +37,9 @@ use crate::snap::SnapZone;
 use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
+mod active;
+mod keyboard;
+mod places;
 mod screens;
 mod stories;
 mod strip;
@@ -43,6 +50,7 @@ const LEFT: u32 = 0x110;
 struct App {
     compositor: Option<WlCompositor>,
     shell: Option<XdgWmBase>,
+    layers: Option<ZwlrLayerShellV1>,
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
@@ -66,6 +74,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             match interface.as_str() {
                 "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
+                "zwlr_layer_shell_v1" => app.layers = Some(reg.bind(name, 4, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
@@ -124,6 +133,22 @@ impl Dispatch<XdgPopup, ()> for App {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer.ack_configure(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
@@ -168,8 +193,13 @@ impl Desk {
         state.displays.primary = Some("DP-1".into());
         state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
         let (server, client) = UnixStream::pair().unwrap();
+        // It plays the launcher too.
+        let client_state = ClientState {
+            layer_shell_allowed: true,
+            ..Default::default()
+        };
         display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(client_state))
             .unwrap();
         let mut data = crate::CalloopData {
             state,
@@ -267,6 +297,26 @@ impl Desk {
         surface.attach(Some(&buffer), 0, 0);
         surface.commit();
         self.pump();
+    }
+
+    /// Opens the launcher, which has the keyboard as long as it is there.
+    fn launcher(&mut self) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.layers.as_ref().unwrap();
+        let name = "workspace-launcher".into();
+        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, name, &q, ());
+        layer.set_size(400, 300);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        surface.commit();
+        self.pump();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self.pool.create_buffer(0, 400, 300, 1600, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+        assert!(self.data.state.focused_layer.is_some());
+        (surface, layer)
     }
 
     /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.
@@ -994,6 +1044,56 @@ fn a_new_screen_mode_waits_for_the_end_of_a_callback() {
     assert_eq!(kind(&mut desk), LayoutKind::Rows);
     desk.pump();
     assert_eq!(kind(&mut desk), LayoutKind::Tiled);
+}
+
+/// The user drags the border between two tiles to the right, which makes the left one wider. In
+/// the mixed layout there is a floating window too, which stays in front where it is.
+#[test]
+fn the_border_between_two_tiles_can_be_dragged() {
+    for mode in ["tiled", "mixed", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let windows = [desk.open(), desk.open()];
+        let float = (mode == "mixed").then(|| {
+            let (slot, window) = desk.open();
+            desk.focus(&window);
+            desk.state().toggle_focused_window_float();
+            desk.ask(&window, (200, 100));
+            desk.draw(slot);
+            desk.glide();
+            (desk.at(&window), window)
+        });
+        let edge = windows.iter().map(|(_, w)| desk.at(w).unwrap().x).max();
+        let (left, _) = windows
+            .iter()
+            .find(|(_, w)| desk.at(w).unwrap().x < edge.unwrap())
+            .unwrap();
+        let before = desk.app.sizes[left].0;
+        let at = (f64::from(edge.unwrap()) - 4.0, 400.0);
+        let action = desk.state().with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, at.into())
+        });
+        let PointerAction::ResizeGutter { gutter } = action else {
+            panic!("{mode}: no border at {at:?}");
+        };
+        let start = desk.press(at);
+        let grab = crate::grabs::GutterResizeGrab::new(start, gutter, "DP-1".into(), at.into());
+        let pointer = desk.state().seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        let focus = smithay::input::pointer::Focus::Clear;
+        pointer.set_grab(desk.state(), grab, serial, focus);
+        desk.point((at.0 + 100.0, at.1));
+        desk.button(ButtonState::Released);
+        assert!(!desk.state().seat.get_pointer().unwrap().is_grabbed());
+        assert!(desk.state().gutter_pending.is_none(), "{mode}");
+        desk.glide();
+        desk.pump();
+        if let Some((place, window)) = float {
+            assert_eq!(desk.at(&window), place);
+            assert_eq!(desk.state().space.elements().last(), Some(&window));
+        }
+        let now = desk.app.sizes[left].0;
+        assert!((now - before - 100).abs() < 4, "{mode}: {before} {now}");
+    }
 }
 
 #[test]
@@ -2874,6 +2974,268 @@ fn a_maximised_window_is_still_a_tile_after_its_monitor_slept() {
     desk.screen_returns(&main);
     desk.state().activate_workspace(0);
     assert_eq!(tile(&mut desk), Some((true, false)));
+}
+
+/// A maximised window of a monitor that sleeps is a tile beside the window of the next one.
+/// It is maximised again when its monitor is back, also when its workspace is hidden then, and
+/// goes to its tile when the user ends that.
+#[test]
+fn a_maximised_window_that_had_company_meanwhile_is_maximised_again() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    for (mode, hidden) in [
+        ("tiled", false),
+        ("tiled", true),
+        ("mixed", false),
+        ("mixed", true),
+        ("smeary", false),
+        ("smeary", true),
+    ] {
+        let case = format!("{mode}, hidden: {hidden}");
+        let mut desk = Desk::new(mode);
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        let tile = desk.app.sizes[&slot];
+        desk.windows[slot].2.set_maximized();
+        desk.pump();
+        desk.draw(slot);
+        desk.point((1900.0, 400.0));
+        let (beside, _) = desk.open();
+        desk.draw(beside);
+        let look = |desk: &mut Desk| {
+            while desk.state().layout_anim_active() {
+                desk.state().arrange_all();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            desk.state().arrange_all();
+            desk.pump();
+            let top = w.toplevel().unwrap();
+            let max = top.with_pending_state(|s| s.states.contains(State::Maximized));
+            (desk.screen(&w), max, desk.app.sizes[&slot], desk.at(&w))
+        };
+        let full = desk.state().maximize_area_for("DP-1");
+        let on = |name: &str| Some(name.to_string());
+        let size = (full.size.w, full.size.h);
+        let maximised = (on("DP-1"), true, size, Some(full.loc));
+        assert_eq!(look(&mut desk), maximised, "{case}");
+
+        let main = desk.screen_goes("DP-1", None);
+        desk.draw(slot);
+        let (screen, max, size, at) = look(&mut desk);
+        assert_eq!((screen, max), (on("DP-2"), false), "{case}: {at:?}");
+        assert!(size.0 < full.size.w, "{case}: {size:?}");
+        if hidden {
+            desk.state().activate_workspace(1);
+        }
+        desk.screen_returns(&main);
+        if hidden {
+            desk.state().activate_workspace(0);
+        }
+        desk.draw(slot);
+        assert_eq!(look(&mut desk), maximised, "{case}");
+
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        let there = (on("DP-1"), false, tile, Some((8, 8).into()));
+        assert_eq!(look(&mut desk), there, "{case}");
+    }
+}
+
+/// Two windows are maximised on a monitor that sleeps, and their workspace gets a tiling
+/// layout meanwhile. They come back as two tiles.
+#[test]
+fn two_maximised_windows_come_back_as_tiles() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    for (mode, (hidden, draws)) in ["tiled", "mixed", "smeary"]
+        .into_iter()
+        .flat_map(|mode| [(false, false), (true, false), (true, true)].map(|how| (mode, how)))
+    {
+        let case = format!("{mode}, hidden: {hidden}, draws there: {draws}");
+        let kind = crate::layout::LayoutKind::from_mode(mode).unwrap();
+        // Where the two are after `play`, once their layout is at rest.
+        let tiles = |play: &dyn Fn(&mut Desk, &[usize])| {
+            let mut desk = Desk::new("floating");
+            let windows = [desk.open(), desk.open()];
+            let slots = windows.each_ref().map(|(slot, _)| *slot);
+            play(&mut desk, &slots);
+            for _ in 0..2 {
+                slots.iter().for_each(|slot| desk.draw(*slot));
+                while desk.state().layout_anim_active() {
+                    desk.state().arrange_all();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                desk.state().arrange_all();
+                desk.pump();
+            }
+            windows.map(|(slot, w)| {
+                let top = w.toplevel().unwrap();
+                let max = top.with_pending_state(|s| s.states.contains(State::Maximized));
+                (desk.screen(&w), max, desk.app.sizes[&slot], desk.at(&w))
+            })
+        };
+        let back = tiles(&|desk, slots| {
+            for slot in slots {
+                desk.draw(*slot);
+                desk.windows[*slot].2.set_maximized();
+                desk.pump();
+                desk.draw(*slot);
+            }
+            let main = desk.screen_goes("DP-1", None);
+            slots.iter().for_each(|slot| desk.draw(*slot));
+            desk.state().set_workspace_layout(0, kind);
+            if hidden {
+                desk.state().activate_workspace(1);
+            }
+            desk.screen_returns(&main);
+            if draws {
+                slots.iter().for_each(|slot| desk.draw(*slot));
+            }
+            if hidden {
+                desk.state().activate_workspace(0);
+            }
+        });
+        let plain = tiles(&|desk, slots| {
+            slots.iter().for_each(|slot| desk.draw(*slot));
+            desk.state().set_workspace_layout(0, kind);
+        });
+        assert_eq!(back, plain, "{case}");
+        assert_eq!(back[0].0.as_deref(), Some("DP-1"), "{case}");
+    }
+}
+
+/// A tile's monitor is back before its app has drawn the size for the wider one beside it. It
+/// is a tile of its own monitor again.
+#[test]
+fn a_tile_goes_back_before_its_app_has_drawn() {
+    let wide = |output: &Output| {
+        let size = (2600, 800).into();
+        let mode = smithay::output::Mode {
+            size,
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        smithay::desktop::layer_map_for_output(output).arrange();
+    };
+    for (mode, sleeps) in ["tiled", "mixed", "smeary"]
+        .into_iter()
+        .flat_map(|mode| [(mode, "DP-1"), (mode, "DP-2")])
+    {
+        let mut desk = Desk::new(mode);
+        let side = desk.side.clone();
+        if sleeps == "DP-1" {
+            wide(&side);
+        } else {
+            let state = desk.state();
+            let main = state.space.outputs().find(|o| o.name() == "DP-1").cloned();
+            wide(&main.unwrap());
+            side.change_current_state(None, None, None, Some((2600, 0).into()));
+            state.space.map_output(&side, (2600, 0));
+            desk.point((3000.0, 400.0));
+        }
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        let before = (desk.app.sizes[&slot], desk.at(&w));
+        assert_eq!(desk.screen(&w).as_deref(), Some(sleeps), "{mode}");
+        let gone = desk.screen_goes(sleeps, None);
+        assert_ne!(desk.app.sizes[&slot], before.0, "{mode}, {sleeps}");
+        let state = desk.state();
+        state.space.map_output(&gone, gone.current_location());
+        state.return_away();
+        state.arrange_all();
+        desk.pump();
+        let back = (desk.app.sizes[&slot], desk.at(&w));
+        assert_eq!(back, before, "{mode}, {sleeps}");
+    }
+}
+
+/// A floating window goes to the next screen when its app makes it so wide that its middle
+/// lies there.
+#[test]
+fn a_float_that_grows_over_the_edge_goes_to_the_next_screen() {
+    let mut desk = Desk::new("mixed");
+    let (slot, w) = desk.open();
+    desk.focus(&w);
+    desk.state().toggle_focused_window_float();
+    desk.ask(&w, (300, 200));
+    let state = desk.state();
+    state.space.map_element(w.clone(), (1000, 100), false);
+    state.arrange_all();
+    let id = window_state(&w).unwrap().id;
+    let holds = |desk: &mut Desk, name| {
+        let layout = desk.state().workspaces[0].layout(name);
+        layout.is_some_and(|l| l.tracks(id))
+    };
+    assert!(holds(&mut desk, "DP-1") && !holds(&mut desk, "DP-2"));
+    desk.draw_as(slot, (900, 200));
+    desk.state().arrange_all();
+    assert!(!holds(&mut desk, "DP-1") && holds(&mut desk, "DP-2"));
+}
+
+/// A window that was maximised when its monitor went to sleep, and that the user no longer
+/// has maximised since, stays where it is, also when it was fullscreen in between. One that
+/// was an ordinary window goes back, also when it was maximised in between.
+#[test]
+fn a_window_the_user_unmaximised_meanwhile_stays() {
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    crate::state::with_test_layout(in_place, || {
+        for (mode, (before, covers)) in ["tiled", "smeary", "floating"]
+            .into_iter()
+            .flat_map(|mode| [(true, false), (true, true), (false, false)].map(|how| (mode, how)))
+        {
+            let mut desk = Desk::new(mode);
+            let (slot, w) = desk.open();
+            desk.draw(slot);
+            if before {
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+                desk.draw(slot);
+            }
+            let main = desk.screen_goes("DP-1", None);
+            desk.draw(slot);
+            if !before {
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+                desk.draw(slot);
+            }
+            if covers {
+                desk.windows[slot].2.set_fullscreen(None);
+                desk.pump();
+                desk.draw(slot);
+            }
+            desk.windows[slot].2.unset_maximized();
+            desk.windows[slot].2.unset_fullscreen();
+            desk.pump();
+            desk.draw(slot);
+            desk.screen_returns(&main);
+            let stays = if before { "DP-2" } else { "DP-1" };
+            let screen = desk.screen(&w);
+            assert_eq!(screen.as_deref(), Some(stays), "{mode}, {before}, {covers}");
+        }
+    });
+}
+
+/// An app ends the maximise of its fullscreen window while the monitor sleeps. The window
+/// still covers that monitor afterwards.
+#[test]
+fn a_fullscreen_window_goes_back_when_its_app_no_longer_has_it_maximised() {
+    let in_place = serde_json::json!({ "fullscreenToNewWorkspace": false });
+    crate::state::with_test_layout(in_place, || {
+        let mut desk = Desk::new("tiled");
+        let (slot, w) = desk.open();
+        desk.draw(slot);
+        desk.windows[slot].2.set_maximized();
+        desk.windows[slot].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(slot);
+        let main = desk.screen_goes("DP-1", None);
+        desk.draw(slot);
+        desk.windows[slot].2.unset_maximized();
+        desk.pump();
+        desk.draw(slot);
+        assert_eq!(desk.at(&w), Some((1280, 0).into()));
+        desk.screen_returns(&main);
+        assert_eq!(desk.at(&w), Some((0, 0).into()));
+        assert!(crate::layout::is_fullscreen(&w));
+    });
 }
 
 /// While the main monitor sleeps, the user makes a tile float on the other screen and goes to

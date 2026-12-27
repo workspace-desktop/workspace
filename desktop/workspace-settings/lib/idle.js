@@ -9,6 +9,20 @@ export function idleOptions() {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+/** Whether config.json can be read. While it cannot, Core goes on with what it read last. */
+export function idleReadable() {
+    return activeConfig() !== 'corrupt';
+}
+
+export const UNREADABLE = 'Workspace cannot read config.json and keeps the settings it read last.';
+
+/** Whether the screen locks by itself. Core decides the same way: without an answer from the
+ *  user it does, unless the screen stays on for good and the computer never goes to sleep. */
+export function locksItself() {
+    const { automaticLock, blankMinutes, sleep } = idleOptions();
+    return automaticLock == null ? blankMinutes !== 0 || sleep === true : automaticLock !== false;
+}
+
 export function saveIdle(ctx, change) {
     if (mutateConfig((cfg) => {
         if (cfg.idle != null && (typeof cfg.idle !== 'object' || Array.isArray(cfg.idle)))

@@ -158,9 +158,9 @@ pub struct WorkspaceCore {
     /// `start_time`-relative instant the current preview ZONE appeared, for the
     /// pill's fade/scale-in animation. Reset when the drop zone changes.
     pub drag_preview_since: Option<std::time::Duration>,
-    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries. Until the drop it
-    /// stays with the layout it was taken from, whatever screen it is over.
-    pub tile_in_hand: Option<crate::layout::WinId>,
+    /// The tile a [`DragTileGrab`](crate::grabs::DragTileGrab) carries, and where. Until the
+    /// drop it stays with the layout it was taken from, whatever screen it is over.
+    pub tile_in_hand: Option<(crate::layout::WinId, Point<i32, Logical>)>,
     /// Persistent solid-color buffer backing the drop pill — reused across frames so
     /// its render-element id is stable for damage tracking.
     pub drop_pill: SolidColorBuffer,
@@ -463,6 +463,8 @@ pub struct WorkspaceCore {
     /// Where a macOS-style fullscreened window returns to: window id → the
     /// ORIGIN workspace's stable id (indexes shift; identities don't).
     pub fullscreen_origins: std::collections::HashMap<crate::layout::WinId, u64>,
+    /// Where such a window had its tile there, if it was one.
+    pub home_spots: std::collections::HashMap<crate::layout::WinId, crate::layout::Spot>,
     /// Origins that were left empty. They are out of the row until their window
     /// comes back (see [`WorkspaceCore::unpark_origin`]).
     pub parked_origins: Vec<crate::layout::Workspace>,
@@ -1173,6 +1175,7 @@ impl WorkspaceCore {
             active_workspace: 0,
             workspace_policy,
             fullscreen_origins: std::collections::HashMap::new(),
+            home_spots: std::collections::HashMap::new(),
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
@@ -2580,10 +2583,8 @@ impl WorkspaceCore {
             .unwrap_or_else(|| self.output_name_for_window(window));
         let moved = self.with_layout_on(&out, |layout, _space, _area| layout.focus(id));
         if moved {
-            // `focus_changed` holds Smithay's keyboard mutex, so pass the
-            // known focus surface instead of re-entering `current_focus()`.
-            let focused = window.toplevel().map(|t| t.wl_surface());
-            self.arrange_all_with_focus(Some(focused));
+            // `focus_changed` holds Smithay's keyboard mutex.
+            self.arrange_all_in_callback();
             self.queue_redraw();
         }
     }
@@ -2719,11 +2720,20 @@ impl WorkspaceCore {
     }
 
     /// Whether the screen `name` shows `window` where it lies. A strip ends at the edge
-    /// of its screen; any other window hangs over onto the next one.
+    /// of its screen; any other window hangs over onto the next one. A mirror shows what
+    /// its source shows.
     pub fn shown_on(&self, window: &Window, name: &str) -> bool {
         let loc = self.space.element_location(window);
         let strip = loc.and_then(|loc| self.strip_screen(window, loc));
-        strip.is_none_or(|screen| screen == name)
+        let source = self.displays.mirror_source(name);
+        strip.is_none_or(|screen| screen == source.map_or(name, String::as_str))
+    }
+
+    /// The rectangle of `window`, if a part of it is to be seen on `output`.
+    pub fn shown_rect(&self, window: &Window, output: &Output) -> Option<Rectangle<i32, Logical>> {
+        let rect = self.space.element_geometry(window)?;
+        let screen = self.space.output_geometry(output)?;
+        (rect.overlaps(screen) && self.shown_on(window, &output.name())).then_some(rect)
     }
 
     /// The top window that is shown at `pos`, and where its surface starts.
@@ -2824,36 +2834,18 @@ impl WorkspaceCore {
     /// Arrange EVERY output's layout. Replaces the old single `arrange`, which laid
     /// every window in the session out over one screen's rect.
     pub fn arrange_all(&mut self) {
-        self.arrange(None, false);
+        self.arrange(false);
     }
 
-    /// [`Self::arrange_all`] from inside a pointer grab's own callback, where Smithay
-    /// holds the pointer.
-    pub(crate) fn arrange_all_in_grab(&mut self) {
-        self.arrange(None, true);
-    }
-
-    /// Arrange every output's layout. When called inside Smithay's
-    /// `focus_changed` callback, pass `Some(focused)` so side-screen stash
-    /// reclamation re-asserts activation without locking the keyboard mutex.
-    pub(crate) fn arrange_all_with_focus(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-    ) {
-        self.arrange(known_focus, known_focus.is_some());
+    /// [`Self::arrange_all`] from inside a callback of a pointer grab or `focus_changed`,
+    /// where Smithay holds the pointer or the keyboard.
+    pub(crate) fn arrange_all_in_callback(&mut self) {
+        self.arrange(true);
     }
 
     /// `in_callback`: Smithay holds the pointer or the keyboard, and whoever touches
     /// it again waits for ever.
-    fn arrange(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-        in_callback: bool,
-    ) {
+    fn arrange(&mut self, in_callback: bool) {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.mark_inhibitors_dirty();
         // Prune layouts for monitors that are gone first, or every connector name ever
@@ -2904,7 +2896,7 @@ impl WorkspaceCore {
             crate::layout::set_covered(window, false);
         }
         self.main_screen = self.layout_output_name();
-        self.reclaim_side_screen_stashes(known_focus);
+        self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
         self.refresh_screen_kinds(in_callback);
         // Which windows carry a floating mark before the layouts run: a tiled arrange
@@ -2926,6 +2918,7 @@ impl WorkspaceCore {
             let name = output.name();
             self.with_layout_on(&name, |layout, space, area| layout.arrange(space, area));
         }
+        self.keep_tile_in_hand();
         self.reveal.windows_changed = true;
         // The tiled states follow OWNERSHIP, decided here where every layout is
         // visible: a window no tiled tree tracks is a float — on a floating screen
@@ -3111,6 +3104,42 @@ impl WorkspaceCore {
             .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
     }
 
+    /// Who gets the keyboard for `window`: itself, or the one above it in `stack` that is
+    /// fullscreen on its screen and hides it. Nobody while its app shows no picture.
+    pub(crate) fn typed_in(&self, stack: &[Window], window: &Window) -> Option<Window> {
+        let drawn = crate::switcher::window_has_buffer;
+        let at = stack.iter().position(|w| w == window && drawn(w))?;
+        let screen = self.shown_screen(window);
+        let hides = |other: &&Window| {
+            let full = crate::layout::is_fullscreen(other) && drawn(other);
+            full && self.shown_screen(other) == screen
+        };
+        stack[at..]
+            .iter()
+            .rev()
+            .find(hides)
+            .or(Some(window))
+            .cloned()
+    }
+
+    /// The screen that the MAPPED `window` belongs to: a tile to the one whose layout has it,
+    /// also while its app still draws it wider than that.
+    pub(crate) fn shown_screen(&self, window: &Window) -> String {
+        let id = crate::layout::window_state(window).map(|s| s.id);
+        let id = id.filter(|_| crate::screenfit::fill_of(window).is_none());
+        let mut layouts = self.workspaces[self.active_workspace].layouts.iter();
+        // A screen that has just become a copy of another one can still have its layout.
+        let own = |name: &String| !self.displays.mirrors.contains_key(name);
+        let tile = |id| {
+            layouts.find(|(name, layout)| own(name) && layout.tracks(id) && !layout.floats(id))
+        };
+        let tile = id.and_then(tile);
+        tile.map(|(name, _)| name.to_string()).unwrap_or_else(|| {
+            let loc = self.space.element_location(window).unwrap_or_default();
+            self.stash_screen(window, loc)
+        })
+    }
+
     /// Whether a STASHED window belongs to `output_name`.
     pub fn stash_belongs_to(
         &self,
@@ -3266,12 +3295,7 @@ impl WorkspaceCore {
     /// workspace again, and the window is simply gone (report: "the window is just
     /// gone and hidden"). Bring every such window back onto its screen, into the
     /// active layout there. Cheap when there is nothing to do; idempotent.
-    fn reclaim_side_screen_stashes(
-        &mut self,
-        known_focus: Option<
-            Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-        >,
-    ) {
+    fn reclaim_side_screen_stashes(&mut self) {
         // Which screen is the main one can still change back. The workspace of a window
         // that left it would be gone by then.
         if !layout_config().workspaces_only_on_primary || self.unconfirmed.is_some() {
@@ -3337,20 +3361,21 @@ impl WorkspaceCore {
         if let Some(top) = top {
             self.space.raise_element(&top, false);
         }
-        // `Tiled::map_new` maps with activate=true, and smithay's insert_elem then
-        // pending-clears Activated on every OTHER mapped window — the focused one
-        // would draw unfocused at its next configure. Re-assert the seat's focus
-        // (an unchanged state sends no configure).
-        let focus_owned;
-        let focus = match known_focus {
-            Some(known) => known,
-            None => {
-                focus_owned = self.seat.get_keyboard().and_then(|k| k.current_focus());
-                focus_owned.as_ref()
-            }
-        };
-        self.set_window_activation(focus);
         self.queue_redraw();
+    }
+
+    /// A layout that arranges puts the tile in the user's hand into its place too, a strip in
+    /// every picture of a glide. Puts it back into the hand, on top of the others. One that
+    /// fills the screen by now stays there.
+    pub(crate) fn keep_tile_in_hand(&mut self) {
+        let Some((id, at)) = self.tile_in_hand else {
+            return;
+        };
+        let held = |w: &&Window| crate::layout::window_state(w).is_some_and(|s| s.id == id);
+        let window = self.space.elements().find(held).cloned();
+        if let Some(window) = window.filter(|w| crate::screenfit::fill_of(w).is_none()) {
+            self.space.map_element(window, at, false);
+        }
     }
 
     /// Put every window in the layout of the screen it is actually ON.
@@ -3376,7 +3401,7 @@ impl WorkspaceCore {
                 if self.reconcile_exempt.contains_key(&id) {
                     return None; // the drop decided; its committed size is not yet the truth
                 }
-                if self.tile_in_hand == Some(id) {
+                if self.tile_in_hand.is_some_and(|(held, _)| held == id) {
                     return None; // the drop decides
                 }
                 // A snap whose screen moved (outputs rearranged, the window did
@@ -3390,10 +3415,11 @@ impl WorkspaceCore {
                 // "the primary" for those, and acting on that answer would drag windows
                 // onto the primary that nobody asked to move.
                 let on = self.output_under_window(w)?;
-                if self.workspaces[idx]
-                    .layout(&on)
-                    .is_some_and(|l| l.tracks(id))
-                {
+                let holds = |on: &str| {
+                    let layout = self.workspaces[idx].layout(on);
+                    layout.is_some_and(|l| l.tracks(id))
+                };
+                if holds(&on) {
                     return None; // already this screen's window
                 }
                 // Only move a window that some OTHER screen is holding. "This layout
@@ -3408,7 +3434,17 @@ impl WorkspaceCore {
                 if !misfiled {
                     return None;
                 }
-                Some((w.clone(), on))
+                // Its app may have yet to draw the size it was asked for. The right one of two
+                // tiles that was maximised before reaches over the edge until then. One that a
+                // returned monitor put back starts on that monitor, not on the one that holds it.
+                let at = self.space.element_location(w)?;
+                let size = crate::layout::planned_size(w);
+                let middle = at + Point::from((size.w / 2, size.h / 2));
+                let stays = self.layout_outputs().iter().any(|o| {
+                    let geo = self.space.output_geometry(o);
+                    geo.is_some_and(|g| g.contains(at) && g.contains(middle)) && holds(&o.name())
+                });
+                (!stays).then(|| (w.clone(), on))
             })
             .collect();
         for (window, output) in strays {
@@ -3441,11 +3477,12 @@ impl WorkspaceCore {
         window: &Window,
         loc: smithay::utils::Point<i32, Logical>,
     ) -> (String, LayoutArea) {
-        // The window's CENTRE, not its top-left. A floating window straddling two
-        // screens has its corner on one and its body on the other, and ownership
-        // everywhere else in the compositor (output_name_for_window) is decided by the
-        // centre. Using the corner here adopted such a window into the wrong layout and
-        // made it jump on the next arrange.
+        // By the window's CENTRE or its strip (`stash_screen`), not its top-left. A
+        // floating window straddling two screens has its corner on one and its body on
+        // the other, and ownership everywhere else in the compositor
+        // (output_name_for_window) is decided by the centre. Using the corner here
+        // adopted such a window into the wrong layout and made it jump on the next
+        // arrange.
         let name = self.stash_screen(window, loc);
         if name.is_empty() {
             return self.pointer_layout_target();
@@ -4923,7 +4960,9 @@ impl WorkspaceCore {
             return;
         };
         let geo = Rectangle::new(loc, window.geometry().size);
-        self.take_screenshot_on(Some(geo), name, None, from_shot, pointer);
+        // The middle of one in a strip can be over the next screen, which does not show it.
+        let screen = self.output_name_for_window(&window);
+        self.take_screenshot_on(Some(geo), name, Some(&screen), from_shot, pointer);
     }
 
     /// Turn "damage exists" into "exactly one upcoming [`WinitEvent::Redraw`]".

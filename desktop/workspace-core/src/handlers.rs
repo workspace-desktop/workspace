@@ -217,6 +217,8 @@ impl CompositorHandler for WorkspaceCore {
         // previously touched.
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
+        let mut opened_hidden = None;
+
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
             let mut root = surface.clone();
@@ -269,8 +271,8 @@ impl CompositorHandler for WorkspaceCore {
                 // Its FIRST BUFFER may arrive here too — the user switched away between
                 // new_toplevel and the client's first frame. The startup marker is
                 // consumed all the same, so a later maximise there is the user's, not
-                // the app restoring its state. Focus is not touched: the
-                // window is off-screen.
+                // the app restoring its state. The window is off-screen, so it gets the
+                // keyboard when its workspace opens.
                 if let Some(f) = stashed.user_data().get::<FocusOnMap>() {
                     if f.0.get()
                         && smithay::backend::renderer::utils::with_renderer_surface_state(
@@ -283,6 +285,7 @@ impl CompositorHandler for WorkspaceCore {
                         // It now has a size, which its layout needs to place it.
                         stashed.on_commit();
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
+                        opened_hidden = Some(stashed.clone());
                     }
                 }
                 // It was given a size with its place: its exemption ends as above.
@@ -305,6 +308,10 @@ impl CompositorHandler for WorkspaceCore {
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
             }
+        }
+
+        if let Some(window) = opened_hidden {
+            self.comes_first(&window);
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
@@ -707,6 +714,7 @@ impl XdgShellHandler for WorkspaceCore {
         self.with_layout_in(&out, at, |layout, space, area| {
             layout.map_new(space, area, window)
         });
+        self.keep_tile_in_hand();
         let animate = self.window_animations();
         self.polish.note_opened(id, animate);
         // The neighbours a tiled map just reflowed glide to their new tiles.
@@ -782,6 +790,7 @@ impl XdgShellHandler for WorkspaceCore {
         if let Some(st) = crate::layout::surface_state(surface.wl_surface()) {
             self.unpark_origin(st.id);
             self.fullscreen_origins.remove(&st.id);
+            self.home_spots.remove(&st.id);
             self.maximize_homes.remove(&st.id);
             self.note_window_removed(st.id);
             self.reconcile_exempt.remove(&st.id);
@@ -1027,9 +1036,10 @@ impl XdgShellHandler for WorkspaceCore {
         }
         surface.send_configure();
         if self.space.elements().any(|w| w == &window) {
-            self.space.map_element(window.clone(), area.loc, true);
+            self.space.map_element(window.clone(), area.loc, false);
         }
         self.arrange_all();
+        self.keep_behind_focused(&window);
         self.queue_redraw();
         self.refresh_windows_snapshot();
     }
@@ -1074,6 +1084,11 @@ impl XdgShellHandler for WorkspaceCore {
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
+            // Its monitor does not maximise it again when it comes back. What the monitor
+            // noted about a fullscreen or an ordinary window still holds.
+            if self.maximised_away(&window) {
+                self.forget_away(&window);
+            }
             // No-op unless maximising actually moved it. A window still fullscreen
             // keeps the home, which from here on is fullscreen's.
             if let Some(st) = crate::layout::window_state(&window) {
@@ -1089,7 +1104,7 @@ impl XdgShellHandler for WorkspaceCore {
             if let Some(prev) = prev {
                 crate::layout::set_prefullscreen_geometry(&window, prev);
                 if self.space.elements().any(|w| w == &window) {
-                    self.space.map_element(window.clone(), prev.loc, true);
+                    self.space.map_element(window.clone(), prev.loc, false);
                 } else if !still_fullscreen {
                     self.move_stashed(&window, prev.loc);
                 }
@@ -1098,6 +1113,7 @@ impl XdgShellHandler for WorkspaceCore {
                 }
             }
             self.arrange_all();
+            self.keep_behind_focused(&window);
         }
         self.queue_redraw();
         self.refresh_windows_snapshot();
@@ -2365,6 +2381,7 @@ impl WorkspaceCore {
                 // collapsing when it empties like any other. A fixed number of
                 // workspaces has no room for another, so there it stays temporary.
                 self.maximize_homes.remove(&id);
+                self.home_spots.remove(&id);
                 if self.fullscreen_origins.remove(&id).is_some()
                     && self.workspace_policy == crate::workspace::WorkspacePolicy::Dynamic
                 {
@@ -2425,7 +2442,8 @@ impl WorkspaceCore {
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
             // After set_grab, whose teardown of another drag clears this.
-            self.tile_in_hand = crate::layout::window_state(&moved).map(|s| s.id);
+            let id = crate::layout::window_state(&moved).map(|s| s.id);
+            self.tile_in_hand = id.map(|id| (id, initial_window_location));
         }
         // The user moves it now: a late commit of an earlier resize must not pull
         // it back. After set_grab, whose teardown of a live resize starts a wait.
@@ -2522,7 +2540,8 @@ impl WorkspaceCore {
         });
         if floated {
             self.arrange_all();
-            self.space.raise_element(&window, true);
+            // The keyboard stays where it is, and with it the mark of the active window.
+            self.space.raise_element(&window, false);
             self.queue_redraw();
             // Auto-floating moved the window out from under the cursor; without this a
             // click/scroll before the next motion would hit the wrong (old) surface.
@@ -2920,15 +2939,17 @@ impl WorkspaceCore {
                         return;
                     }
                     let saved = self.focus_before_layer.take();
-                    let showing = |s: &WlSurface| {
-                        s.alive()
-                            && self
-                                .space
-                                .elements()
-                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    };
+                    let stack: Vec<Window> = self.space.elements().cloned().collect();
+                    let surface = |w: &Window| w.toplevel().map(|t| t.wl_surface().clone());
+                    let saved_window = saved.as_ref().filter(|s| s.alive()).and_then(|s| {
+                        let window = stack.iter().find(|w| surface(w).as_ref() == Some(s))?;
+                        // Another one can be fullscreen in front of it by now.
+                        Some(self.typed_in(&stack, window).unwrap_or(window.clone()))
+                    });
                     let restore = match saved {
-                        Some(s) if showing(&s) => Some(s),
+                        Some(_) if saved_window.is_some() => {
+                            saved_window.as_ref().and_then(surface)
+                        }
                         // The saved window is now on another workspace (a switch
                         // from inside the app grid): the top window of the
                         // workspace showing, on the pointer's screen first, as a

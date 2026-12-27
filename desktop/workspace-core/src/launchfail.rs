@@ -404,16 +404,20 @@ fn details(f: Failure, name: &str, how: &str, output: &str, socket: &std::ffi::O
     }
 }
 
-/// Keep the log folder small, on a thread that sleeps while no app prints.
+/// Keep the log folder small, on a thread that sleeps while no app prints. The
+/// thread never ends, so there is one for the process. Tests start many Cores in it.
 pub fn watch_logs() {
-    let _ = std::thread::Builder::new()
-        .name("launch-logs".into())
-        .spawn(|| {
-            let Some(dir) = log_dir() else { return };
-            if let Err(e) = watch(&dir) {
-                tracing::warn!(error = %e, "the launch logs are not kept small");
-            }
-        });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("launch-logs".into())
+            .spawn(|| {
+                let Some(dir) = log_dir() else { return };
+                if let Err(e) = watch(&dir) {
+                    tracing::warn!(error = %e, "the launch logs are not kept small");
+                }
+            });
+    });
 }
 
 /// Tell about writes in `dir`.

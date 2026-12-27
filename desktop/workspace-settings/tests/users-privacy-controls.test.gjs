@@ -5,6 +5,7 @@ import GLib from 'gi://GLib';
 import System from 'system';
 import users from '../pages/users.js';
 import privacy from '../pages/privacy.js';
+import { locksItself, saveIdle } from '../lib/idle.js';
 import { Accounts, validPasswordHash } from '../lib/accounts.js';
 import { exportMocks } from './privacy-mocks.js';
 
@@ -156,6 +157,28 @@ print('ok - the home Trash switch is independent of GNOME Trash cleanup');
 runCleanup();
 if (GLib.file_test(expired, GLib.FileTest.EXISTS)) throw new Error('The installed cleanup entry point must honor the opt-in');
 print('ok - the cleanup entry point honors the Workspace setting');
+
+const lock = find(find(window, Gtk.Label, (label) => label.label === 'Automatic screen lock')
+    .get_parent().get_parent(), Gtk.Switch);
+const pageAgain = () => { window.child.visible = false; window.child.visible = true; };
+if (!lock.active || !saveIdle(ctx, { blankMinutes: 0 })) throw new Error('The screen locks by itself at first');
+pageAgain();
+if (lock.active) throw new Error('A screen that stays on does not lock by itself');
+const config = GLib.build_filenamev([GLib.get_user_config_dir(), 'workspace', 'config.json']);
+const [, good] = GLib.file_get_contents(config);
+GLib.file_set_contents(config, '{');
+lock.active = true;
+if (lock.active || lock.is_sensitive() || problems.length !== 1)
+    throw new Error('The switch must not promise a lock that nobody could save');
+problems.pop();
+pageAgain();
+if (lock.active || lock.is_sensitive()) throw new Error('The switch changed with a broken config');
+GLib.file_set_contents(config, good);
+pageAgain();
+if (lock.active || !lock.is_sensitive()) throw new Error('The switch must work again');
+lock.active = true;
+if (!lock.active || !locksItself()) throw new Error('The user can lock a screen that stays on');
+print('ok - the lock switch shows what applies, also with a broken config');
 click(window, 'Manage…');
 const permissions = await until(() => dialog('App permissions'));
 const revoke = await until(() => find(permissions, Gtk.Button, (b) => b.label === 'Revoke' && b.is_sensitive()));

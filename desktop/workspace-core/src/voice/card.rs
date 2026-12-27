@@ -1309,6 +1309,7 @@ impl WorkspaceCore {
         let marked = card
             .mark
             .and_then(|id| self.window_by_id(id))
+            .filter(|(w, _)| self.shown_on(w, &output.name()))
             .and_then(|(w, _)| self.space.element_geometry(&w));
         let origin = card.screens[index].rect.loc;
         let scale = card.screens[index].scale;
