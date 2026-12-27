@@ -260,13 +260,20 @@ impl Desk {
     }
 
     /// The app draws `slot` at a size of its own.
-    fn draw_as(&mut self, slot: usize, (w, h): (i32, i32)) {
+    fn draw_as(&mut self, slot: usize, size: (i32, i32)) {
+        self.draw_saying(slot, size, true);
+    }
+
+    /// [`Self::draw_as`]. The app can leave out what is new in its picture.
+    fn draw_saying(&mut self, slot: usize, (w, h): (i32, i32), damage: bool) {
         let q = self.queue.handle();
         let format = wl_shm::Format::Xrgb8888;
         let buffer = self.pool.create_buffer(0, w, h, 4 * w, format, &q, ());
         let surface = &self.windows[slot].0;
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, w, h);
+        if damage {
+            surface.damage_buffer(0, 0, w, h);
+        }
         surface.commit();
         self.pump();
     }
@@ -1241,7 +1248,7 @@ fn a_new_floating_window_opens_in_the_middle() {
     let there = Point::from((1280 + 90, 120));
     desk.state().unmaximize_request(top.clone());
     desk.state().space.map_element(w.clone(), there, true);
-    desk.state().end_floating_move(&w, Some("DP-1"));
+    desk.state().end_floating_move(&w, Some("DP-1"), false);
     desk.state().maximize_request(top);
     desk.pump();
     desk.draw(slot);

@@ -1,6 +1,9 @@
 //! Interactive move grab (drag a window by its titlebar / Super-drag). Lifted
 //! verbatim from smallvil, renamed for `WorkspaceCore`.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::WorkspaceCore;
 use smithay::{
     desktop::Window,
@@ -217,9 +220,12 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
         // It went fullscreen during the move: it stays on the output origin that
         // fullscreen put it on.
         let fullscreen = self.window.alive() && crate::layout::is_fullscreen(&self.window);
+        let to_snap = Rc::new(Cell::new(false));
         if !fullscreen {
+            let to_snap = to_snap.clone();
             let _ = data.loop_handle.insert_idle(move |d| {
-                d.state.end_floating_move(&window, Some(&from));
+                let to_snap = to_snap.get();
+                d.state.end_floating_move(&window, Some(&from), to_snap);
             });
         }
         // A drop in an armed zone snaps the window, from an idle queued after the
@@ -232,6 +238,7 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
             self.initial_window_location,
             self.restore_size,
         );
+        to_snap.set(snaps);
         // A snapped window leaves Chill's group, which then re-centres beside it:
         // the snap's arrange does that, so the drop makes no room of its own.
         if !released || snaps {

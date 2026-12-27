@@ -1303,18 +1303,21 @@ impl WorkspaceCore {
     /// screen's layout, does not hang over onto a neighbouring screen. Past a free
     /// edge it may, with part of it left to grab. Moved from another screen it is
     /// also shrunk to fit, the rule a hand-over follows.
-    pub fn end_floating_move(&mut self, window: &Window, from: Option<&str>) {
+    ///
+    /// `to_snap` says that a snap follows right away. In its own Chill group the window then
+    /// keeps the place from before the move.
+    pub fn end_floating_move(&mut self, window: &Window, from: Option<&str>, to_snap: bool) {
         // A switch or close may have come first: only a live window still in the
         // active workspace's Space is handed over.
         if !window.alive() || !self.space.elements().any(|w| w == window) {
             return;
         }
-        self.hand_over_float(window, from);
+        self.hand_over_float(window, from, to_snap);
         // The bar, the dock and Voice read where windows are from this list.
         self.refresh_windows_snapshot();
     }
 
-    fn hand_over_float(&mut self, window: &Window, from: Option<&str>) {
+    fn hand_over_float(&mut self, window: &Window, from: Option<&str>, to_snap: bool) {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
@@ -1346,6 +1349,9 @@ impl WorkspaceCore {
             .get(&out)
             .copied()
             .unwrap_or_else(|| self.kind_for_output(idx, ws.kind, &out));
+        if to_snap && target_kind == layout::LayoutKind::Chill && from == Some(&out) {
+            return;
+        }
         if let Some(floats) = ws
             .layout(&out)
             .filter(|l| l.tracks(id))
@@ -1904,6 +1910,7 @@ impl WorkspaceCore {
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned();
+        let was_mapped = window.is_some();
         if let Some(window) = window {
             // Let the active layout forget it, then unmap from the
             // authoritative Space, then re-arrange so the survivors fill the freed
@@ -1917,8 +1924,6 @@ impl WorkspaceCore {
             // click goes to the window that used to be there. This runs
             // from the client's destroy request, never inside a grab callback.
             self.refresh_pointer_focus();
-        } else {
-            crate::layout::chill::window_gone();
         }
         // A minimised window is in neither the Space nor a stash; every caller of
         // this reaper must drop its record too, or closes would grow the list
@@ -1954,6 +1959,9 @@ impl WorkspaceCore {
                     ws.stashed.push((w, loc));
                 }
             }
+        }
+        if !was_mapped && removed_ids.is_empty() {
+            crate::layout::chill::window_gone();
         }
         for id in removed_ids {
             self.note_window_removed(id);

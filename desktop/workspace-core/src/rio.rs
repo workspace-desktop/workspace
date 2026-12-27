@@ -718,7 +718,7 @@ impl WorkspaceCore {
     /// idle: this runs inside the pointer's dispatch (see `end_floating_move`).
     fn rio_hand_over_after_move(&mut self, window: Window) {
         let _ = self.loop_handle.insert_idle(move |d| {
-            d.state.end_floating_move(&window, None);
+            d.state.end_floating_move(&window, None, false);
         });
     }
 

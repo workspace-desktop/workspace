@@ -544,10 +544,12 @@ fn a_new_window_does_not_lie_on_one_that_was_asked_to_shrink() {
     assert_eq!(group.row(), [0, 1]);
 }
 
-/// The same after the first one has drawn the same size as a fullscreen window and since then.
+/// The same after the first one has drawn the same size as a fullscreen window and since then,
+/// also when the app does not say that the last picture is a new one, or draws it while the user
+/// looks at another workspace.
 #[test]
 fn a_window_that_kept_its_size_in_fullscreen_is_asked_to_shrink() {
-    in_place(|screen| {
+    let play = |screen, says_so: bool, hidden: bool| {
         let mut group = Group::new(screen, &[(600, 200)]);
         let first = group.windows[0].clone();
         group.desk.windows[0].2.set_fullscreen(None);
@@ -555,11 +557,22 @@ fn a_window_that_kept_its_size_in_fullscreen_is_asked_to_shrink() {
         group.desk.draw_as(0, (600, 200));
         group.desk.windows[0].2.unset_fullscreen();
         group.desk.pump();
-        group.desk.draw_as(0, (600, 200));
+        if hidden {
+            group.looks_at(1);
+        }
+        group.desk.draw_saying(0, (600, 200), says_so);
+        if hidden {
+            group.looks_at(0);
+        }
         group.settle();
         group.desk.ask(&first, (200, 200));
         group.opens((300, 200));
-        assert_eq!(group.row(), [0, 1], "{screen:?}");
+        assert_eq!(group.row(), [0, 1], "{screen:?}, {says_so}, {hidden}");
+    };
+    in_place(|screen| {
+        play(screen, true, false);
+        play(screen, false, false);
+        play(screen, true, true);
     });
 }
 
@@ -617,6 +630,39 @@ fn a_window_dragged_to_the_top_edge_comes_back_to_its_place() {
         group.closes(0);
         group.ends(1, Maximised);
         assert_eq!(group.row(), [1, 2], "{screen:?}");
+    });
+}
+
+/// The same while the one at the end of the row fills the screen too, or ends that during the
+/// drag.
+#[test]
+fn a_window_is_dragged_to_the_top_edge_while_another_one_is_missing() {
+    in_place(|screen| {
+        for during in [false, true] {
+            let mut group = Group::new(screen, &THREE);
+            let before = group.rects();
+            group.fills(2, Fullscreen);
+            let window = group.windows[1].clone();
+            group.desk.drag(&window, (screen.0, 300.0));
+            if during {
+                group.ends(2, Fullscreen);
+            }
+            group.desk.point((screen.0, 0.0));
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            group.desk.draw(1);
+            assert!(group.rect(1).unwrap().size.w > 1200);
+            group.settle();
+            group.ends(1, Maximised);
+            if !during {
+                group.ends(2, Fullscreen);
+            }
+            assert_eq!(
+                group.rects(),
+                before,
+                "{screen:?}, during the drag: {during}"
+            );
+        }
     });
 }
 
@@ -898,11 +944,12 @@ fn a_window_is_dropped_past_an_edge_while_another_one_waits() {
 }
 
 /// The neighbour of a window with a workspace of its own goes to the other end of the row, or
-/// into a row of its own. That window comes back to the ones that did not move.
+/// into a row of its own. That window comes back to the ones that did not move. Something can
+/// arrange the screen during the drag.
 #[test]
 fn the_neighbour_of_a_window_that_is_away_is_moved() {
     on_its_own(|| {
-        for below in [false, true] {
+        for (below, meanwhile) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut group = Group::new(MAIN, &[(200, 200); 3]);
             group.fills(2, Fullscreen);
             group.looks_at(0);
@@ -915,6 +962,9 @@ fn the_neighbour_of_a_window_that_is_away_is_moved() {
                 (150.0, 400.0)
             };
             group.desk.drag(&window, to);
+            if meanwhile {
+                group.settle();
+            }
             group.desk.button(ButtonState::Released);
             group.desk.pump();
             group.settle();
@@ -930,6 +980,41 @@ fn the_neighbour_of_a_window_that_is_away_is_moved() {
             }
         }
     });
+}
+
+/// The neighbour is dragged a little, or the drag is cancelled. Everybody is in the same order as
+/// before, so the one that is away comes back to its side.
+#[test]
+fn a_neighbour_that_is_dropped_where_it_was_changes_nothing() {
+    let play = |i: usize, own: bool, cancelled: bool| {
+        let mut group = Group::new(MAIN, &THREE);
+        group.fills(i, Fullscreen);
+        if own {
+            group.looks_at(0);
+        }
+        group.settle();
+        let window = group.windows[1].clone();
+        let at = group.desk.at(&window).unwrap();
+        let to = (f64::from(at.x + 60), f64::from(at.y + 50));
+        group.desk.drag(&window, to);
+        if cancelled {
+            group.desk.state().cancel_pointer_grab();
+        } else {
+            group.desk.button(ButtonState::Released);
+        }
+        group.desk.pump();
+        group.settle();
+        group.ends(i, Fullscreen);
+        assert_eq!(group.row(), [0, 1, 2], "{i}, {own}, {cancelled}");
+    };
+    for (i, cancelled) in [(0, false), (2, false), (0, true), (2, true)] {
+        on_its_own(|| play(i, true, cancelled));
+        in_place(|screen| {
+            if screen == MAIN {
+                play(i, false, cancelled);
+            }
+        });
+    }
 }
 
 /// It moves a little in the row that it shares with one that fills the screen.
