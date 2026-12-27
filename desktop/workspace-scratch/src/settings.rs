@@ -153,7 +153,7 @@ pub fn private_dir(dir: &File, st: &rustix::fs::Stat) -> bool {
     )
 }
 
-fn exists(dir: &File, name: &str) -> Result<bool> {
+pub fn exists(dir: &File, name: &str) -> Result<bool> {
     match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(rustix::io::Errno::NOENT) => Ok(false),
