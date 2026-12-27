@@ -1944,6 +1944,7 @@ pub fn undecided_floats(parked: bool, window: Option<&Window>) -> bool {
 }
 
 /// Placement restored when the window leaves either fullscreen mode.
+#[derive(Clone, Debug)]
 pub(crate) struct PreFullscreen {
     pub rect: Rectangle<i32, Logical>,
     pub snap: Option<crate::snap::SnapRecord>,
@@ -1987,10 +1988,15 @@ pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, L
 /// Where `window` was before it went fullscreen, while it is. The note itself can be older:
 /// nobody takes it from a minimised window that leaves fullscreen.
 pub(crate) fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    prefullscreen(window).map(|p| p.rect)
+}
+
+/// Where a fullscreen window goes back to, and its edge snap there.
+pub(crate) fn prefullscreen(window: &Window) -> Option<PreFullscreen> {
     let toplevel = window.toplevel().filter(|_| is_fullscreen(window))?;
     with_states(toplevel.wl_surface(), |states| {
         let cell = states.data_map.get::<FullscreenCell>()?;
-        cell.borrow().as_ref().map(|p| p.rect)
+        cell.borrow().clone()
     })
 }
 

@@ -60,6 +60,8 @@ enum Acts {
     TogglesFloat,
     HidesAWindow,
     FillsARoom,
+    /// The open workspace gets another layout.
+    LaysOutAnew,
 }
 
 /// What ends the wait for a yes.
@@ -148,15 +150,19 @@ fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
 fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Seen> {
     let touched = match story.acts {
         Acts::Nothing | Acts::OpensAnother | Acts::OpensAnotherAndComesBack => None,
-        Acts::EndsIt if story.does == Does::FillsItsRoom => None,
+        Acts::EndsIt if matches!(story.does, Does::FillsItsRoom | Does::FillsItsScreen) => None,
+        Acts::LaysOutAnew => None,
+        Acts::TogglesFloat if story.does == Does::SitsInAHalf => Some(1),
         _ => Some(0),
     };
     let all = all.iter().enumerate().map(|(n, w)| {
         let mut w = w.clone();
-        if w.on.is_none() && story.mode == "smeary" {
+        let lanes = story.mode == "smeary" || story.acts == Acts::LaysOutAnew;
+        if w.on.is_none() && lanes {
             // A lane out of view. Which ones are follows from their order.
             w.on = w.held.first().map(|(name, _)| name.clone());
         }
+        let lost = w.on.is_none();
         (w.at, w.asked, w.size) = Default::default();
         // The layout of a screen that is off still has a hidden window until its workspace
         // opens, and one of a float changes nothing.
@@ -169,7 +175,11 @@ fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Seen> {
         }
         w.waits = w.waits.map(|_| String::new());
         if Some(n) == touched {
-            return Seen::default();
+            // Wherever it is, it is on a screen.
+            return Seen {
+                hidden: lost,
+                ..Default::default()
+            };
         }
         w
     });
@@ -300,9 +310,20 @@ impl World {
                 self.desk.state().activate_workspace(0);
             }
             Acts::TogglesFloat => {
-                let (_, window) = self.windows[0].clone();
+                let (_, window) = self.doer(story.does);
                 self.desk.focus(&window);
                 self.desk.state().toggle_focused_window_float();
+            }
+            Acts::LaysOutAnew => {
+                let next = match story.mode {
+                    "floating" => "mixed",
+                    "chill" => "tiled",
+                    "tiled" => "smeary",
+                    _ => "floating",
+                };
+                let kind = LayoutKind::from_mode(next).unwrap();
+                let open = self.desk.state().active_workspace;
+                self.desk.state().set_workspace_layout_by_user(open, kind);
             }
             Acts::HidesAWindow => {
                 let (_, window) = self.windows[0].clone();
@@ -554,6 +575,7 @@ fn stories() -> Vec<Story> {
         Acts::TogglesFloat,
         Acts::HidesAWindow,
         Acts::FillsARoom,
+        Acts::LaysOutAnew,
     ];
     let mut out = Vec::new();
     for mode in ["floating", "chill", "mixed", "tiled", "smeary"] {
@@ -602,7 +624,8 @@ impl Story {
         let does = self.does != Does::Nothing;
         let can_act = match self.acts {
             Acts::EndsIt => does && self.does != Does::SitsInAHalf,
-            Acts::TogglesFloat | Acts::HidesAWindow | Acts::FillsARoom => !does,
+            Acts::TogglesFloat => !does || self.does == Does::SitsInAHalf,
+            Acts::HidesAWindow | Acts::FillsARoom => !does,
             _ => true,
         };
         if !can_act {
@@ -620,6 +643,14 @@ impl Story {
         // it. They do not always get their old tile back.
         let off = |i: usize| self.confirmed[i].is_none();
         if (0..3).any(|i| off(i) && self.trial.iter().any(|scales| scales[i].is_some())) {
+            return false;
+        }
+        // Another layout shares the windows out by their middle as drawn. One gets none while
+        // that is on no screen: before its app has drawn the new size, or when it is more than
+        // twice as large as the only screen left.
+        let small = on(&self.trial[0], false) == [false, false, true];
+        let small = small && self.trial[0][2] == Some(2.0);
+        if self.acts == Acts::LaysOutAnew && (small || !self.draws) {
             return false;
         }
         let tiles = matches!(self.mode, "mixed" | "tiled" | "smeary");

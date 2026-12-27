@@ -710,6 +710,59 @@ fn a_maximise_that_ended_during_the_countdown_stays_ended() {
     }
 }
 
+/// The user ends a fullscreen while the change waits for a yes. The place from before it is on
+/// the next screen meanwhile. Going back puts the window there again, on its own screen.
+#[test]
+fn a_fullscreen_that_ended_during_the_countdown_stays_ended() {
+    for (mode, own) in LAYOUTS.map(|mode| [(mode, false), (mode, true)]).concat() {
+        for compositor in [false, true] {
+            let config = serde_json::json!({
+                "fullscreenToNewWorkspace": own,
+                "maximize": "inPlace",
+            });
+            crate::state::with_test_layout(config, || {
+                let case = format!("{mode}, own workspace {own}, by the compositor {compositor}");
+                let mut desk = Desk::new(mode);
+                let other = desk.tile();
+                let it = desk.tile();
+                desk.draw(other.0);
+                if mode == "floating" {
+                    desk.state()
+                        .space
+                        .map_element(it.1.clone(), (800, 200), false);
+                }
+                desk.glide();
+                let before = desk.rect(&it);
+                let fullscreen = |desk: &mut Desk, on: bool| {
+                    let top = &desk.windows[it.0].2;
+                    match (compositor, on) {
+                        (true, _) => desk.state().set_compositor_fullscreen(&it.1, on),
+                        (false, true) => top.set_fullscreen(None),
+                        (false, false) => top.unset_fullscreen(),
+                    }
+                    desk.pump();
+                    desk.draw(it.0);
+                    desk.draw(other.0);
+                };
+                fullscreen(&mut desk, true);
+                desk.state().note_before();
+                desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+                desk.draw(it.0);
+                fullscreen(&mut desk, false);
+                desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+                desk.state().undo_unconfirmed();
+                desk.pump();
+                desk.draw(it.0);
+                desk.draw(other.0);
+                desk.glide();
+                assert!(crate::screenfit::fill_of(&it.1).is_none(), "{case}");
+                assert_eq!(desk.state().workspace_of(&it.1), Some(0), "{case}");
+                assert_eq!(desk.rect(&it), before, "{case}");
+            });
+        }
+    }
+}
+
 /// The window was maximised on a monitor that has gone since. Going back to the arrangement
 /// before puts it on the screen it is on.
 #[test]
@@ -770,6 +823,360 @@ fn a_maximise_that_ended_during_the_countdown_does_not_end_on_the_next_screen() 
             desk.pump();
             desk.draw(it.0);
             assert_eq!(desk.rect(&it), before, "{mode}");
+        }
+    });
+}
+
+const LAYOUTS: [&str; 5] = ["floating", "chill", "mixed", "tiled", "smeary"];
+
+/// What a window does before a change, for the tests in which the user lays out anew meanwhile.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Start {
+    Plain,
+    InAHalf,
+    Maximised,
+}
+
+/// Three windows on a workspace with the layout `from`. `acts` runs while the change waits for
+/// a yes. Returns each window's place at the end, and whether it is a tile there.
+fn laid_out_anew(
+    from: &str,
+    start: Start,
+    tried: bool,
+    acts: &dyn Fn(&mut Desk, &[Opened]),
+) -> Option<Vec<(Rectangle<i32, Logical>, bool)>> {
+    let mut desk = Desk::new(from);
+    let windows = [(); 3].map(|_| desk.tile());
+    for (slot, _) in &windows {
+        desk.draw(*slot);
+    }
+    let (slot, window) = windows[2].clone();
+    match start {
+        Start::Plain => {}
+        Start::InAHalf => {
+            if !desk.state().window_floats(&window) {
+                desk.focus(&window);
+                desk.state().toggle_focused_window_float();
+                desk.pump();
+            }
+            if !desk.state().snap_to_zone(&window, SnapZone::Left) {
+                return None;
+            }
+        }
+        Start::Maximised => desk.windows[slot].2.set_maximized(),
+    }
+    let draw = |desk: &mut Desk| {
+        for _ in 0..2 {
+            desk.pump();
+            for (slot, _) in &windows {
+                desk.draw(*slot);
+            }
+            desk.state().arrange_all();
+        }
+        desk.glide();
+        desk.pump();
+    };
+    draw(&mut desk);
+    if tried {
+        desk.state().note_before();
+        desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
+        draw(&mut desk);
+    }
+    acts(&mut desk, &windows);
+    draw(&mut desk);
+    if tried {
+        desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+        desk.state().undo_unconfirmed();
+        draw(&mut desk);
+    }
+    let end = windows.iter().map(|it| {
+        let layouts = desk.data.state.workspaces[0].layouts.values();
+        let floats = crate::layout::tracked_floats(layouts.map(|l| &**l), desk.id(it));
+        (desk.rect(it), floats == Some(false))
+    });
+    Some(end.collect())
+}
+
+/// Tiles end where they do without the change. The other windows are on their screen.
+fn same_as_without(case: &str, from: &str, start: Start, acts: &dyn Fn(&mut Desk, &[Opened])) {
+    let play = |tried| laid_out_anew(from, start, tried, acts);
+    let (Some(with), Some(without)) = (play(true), play(false)) else {
+        return;
+    };
+    for (n, (with, without)) in with.iter().zip(&without).enumerate() {
+        assert_eq!(with.1, without.1, "{case}, window {n}: a tile or not");
+        if with.1 {
+            assert_eq!(with.0, without.0, "{case}, window {n}");
+        } else {
+            let screen = rect(0, 0, 1280, 800);
+            assert!(screen.contains_rect(with.0), "{case}, window {n}: {with:?}");
+        }
+    }
+}
+
+/// The user picks another layout while the change waits for a yes.
+#[test]
+fn a_layout_picked_during_the_countdown_keeps_its_windows() {
+    crate::state::with_test_layout(serde_json::json!({ "maximize": "inPlace" }), || {
+        for from in LAYOUTS {
+            for to in LAYOUTS.into_iter().filter(|to| *to != from) {
+                for start in [Start::Plain, Start::InAHalf, Start::Maximised] {
+                    let kind = LayoutKind::from_mode(to).unwrap();
+                    let case = format!("{from} to {to}, {start:?}");
+                    same_as_without(&case, from, start, &|desk, _| {
+                        desk.state().set_workspace_layout_by_user(0, kind);
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// The user lets a window float, or makes it a tile, while the change waits for a yes.
+#[test]
+fn a_window_that_floats_or_not_since_the_countdown_began_stays_so() {
+    crate::state::with_test_layout(serde_json::json!({ "maximize": "inPlace" }), || {
+        for from in ["mixed", "smeary"] {
+            for start in [Start::Plain, Start::InAHalf] {
+                for n in 0..3 {
+                    let case = format!("{from}, {start:?}, window {n}");
+                    same_as_without(&case, from, start, &|desk, windows| {
+                        desk.focus(&windows[n].1);
+                        desk.state().toggle_focused_window_float();
+                    });
+                    same_as_without(
+                        &format!("{case}, its app"),
+                        from,
+                        start,
+                        &|desk, windows| {
+                            desk.focus(&windows[n].1);
+                            desk.windows[windows[n].0].2.set_app_id("test".into());
+                            desk.pump();
+                            desk.state().toggle_focused_app_always_float();
+                        },
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A lane is out of view when its monitor goes to sleep during the countdown. The user picks
+/// another layout before the monitor is back.
+#[test]
+fn a_lane_out_of_view_is_on_its_screen_again_in_another_layout() {
+    for to in ["floating", "chill", "mixed", "tiled"] {
+        let mut desk = Desk::new("smeary");
+        let first = desk.state().space.outputs().next().unwrap().clone();
+        let windows = [(); 3].map(|_| desk.tile());
+        desk.state().note_before();
+        desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
+        desk.apply(&first, None, (1.0, (1280, 0)));
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        let kind = LayoutKind::from_mode(to).unwrap();
+        desk.state().set_workspace_layout_by_user(0, kind);
+        desk.pump();
+        desk.apply(&first, Some(1.0), (1.0, (1280, 0)));
+        for (slot, _) in &windows {
+            desk.draw(*slot);
+        }
+        desk.state().arrange_all();
+        desk.glide();
+        for it in &windows {
+            let now = desk.rect(it);
+            assert!(rect(0, 0, 1280, 800).contains_rect(now), "{to}: {now:?}");
+        }
+    }
+}
+
+/// Only the main screen is another one during the countdown, and nothing moves. The user
+/// opens another workspace. Each window is on its own workspace again after that.
+#[test]
+fn another_main_screen_leaves_each_window_on_its_workspace() {
+    let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+    crate::state::with_test_layout(config, || {
+        for mode in LAYOUTS {
+            let mut desk = Desk::new(mode);
+            let main = |desk: &mut Desk, name: &str| {
+                crate::udev::with_windows(desk.state(), |state| {
+                    state.displays.primary = Some(name.into());
+                });
+                desk.state().arrange_all();
+                desk.pump();
+            };
+            main(&mut desk, "DP-1");
+            let first = desk.tile();
+            // It keeps the first workspace alive.
+            desk.point((1900.0, 400.0));
+            let side = desk.tile();
+            desk.point((600.0, 400.0));
+            desk.state().activate_workspace(1);
+            desk.pump();
+            desk.state()
+                .set_workspace_layout(1, LayoutKind::from_mode(mode).unwrap());
+            let second = desk.tile();
+            desk.state().activate_workspace(0);
+            desk.pump();
+            desk.state().note_before();
+            main(&mut desk, "DP-2");
+            desk.state().activate_workspace(1);
+            desk.pump();
+            main(&mut desk, "DP-1");
+            desk.state().undo_unconfirmed();
+            desk.pump();
+            let on = [&first, &second, &side].map(|it| desk.data.state.workspace_of(&it.1));
+            // The other screen shows its window on every workspace.
+            assert_eq!(on, [Some(0), Some(1), Some(1)], "{mode}");
+        }
+    });
+}
+
+/// The user holds a wide window near its right edge when its screen gets smaller. It is still
+/// at the pointer once its app has drawn the smaller size.
+#[test]
+fn a_dragged_window_that_gets_smaller_stays_at_the_pointer() {
+    for (size, from, to) in [
+        ((1200, 500), (1200.0, 60.0), (400.0, 60.0)),
+        ((500, 700), (60.0, 700.0), (60.0, 250.0)),
+    ] {
+        let mut desk = Desk::new("floating");
+        let it = desk.float(size, (40, 40));
+        let start = desk.press(from);
+        let serial = SERIAL_COUNTER.next_serial();
+        assert!(desk.state().start_window_move(it.1.clone(), start, serial));
+        desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+        desk.draw(it.0);
+        desk.point(to);
+        desk.button(ButtonState::Released);
+        desk.pump();
+        let now = desk.rect(&it);
+        assert!(now.size.w <= 624 && now.size.h <= 384, "{now:?}");
+        let end = now.loc + now.size;
+        assert!(end.x >= to.0 as i32 && end.y >= to.1 as i32, "{now:?}");
+    }
+}
+
+/// The window had a half of its screen, or was maximised, before its fullscreen. That is what
+/// it goes back to when the fullscreen ends while the change waits for a yes.
+#[test]
+fn a_fullscreen_that_ends_during_the_countdown_gives_back_what_was_before() {
+    for (mode, own) in ["floating", "chill", "mixed"]
+        .map(|mode| [(mode, false), (mode, true)])
+        .concat()
+    {
+        for (start, compositor) in [Start::InAHalf, Start::Maximised]
+            .map(|start| [(start, false), (start, true)])
+            .concat()
+        {
+            let config = serde_json::json!({
+                "fullscreenToNewWorkspace": own,
+                "maximize": "inPlace",
+            });
+            crate::state::with_test_layout(config, || {
+                let case = format!("{mode}, own {own}, {start:?}, compositor {compositor}");
+                let mut desk = Desk::new(mode);
+                let it = desk.float((500, 400), (300, 200));
+                match start {
+                    Start::InAHalf => {
+                        assert!(desk.state().snap_to_zone(&it.1, SnapZone::Left), "{case}");
+                    }
+                    _ => desk.windows[it.0].2.set_maximized(),
+                }
+                let draw = |desk: &mut Desk| {
+                    desk.pump();
+                    desk.draw(it.0);
+                    desk.pump();
+                };
+                draw(&mut desk);
+                let looks = |desk: &Desk| {
+                    let fill = crate::screenfit::fill_of(&it.1).map(|(fill, _)| fill);
+                    let half = crate::snap::record(&it.1).is_some();
+                    (desk.rect(&it), fill, half)
+                };
+                let before = looks(&desk);
+                let fullscreen = |desk: &mut Desk, on: bool| {
+                    let top = &desk.windows[it.0].2;
+                    match (compositor, on) {
+                        (true, _) => desk.state().set_compositor_fullscreen(&it.1, on),
+                        (false, true) => top.set_fullscreen(None),
+                        (false, false) => top.unset_fullscreen(),
+                    }
+                };
+                fullscreen(&mut desk, true);
+                draw(&mut desk);
+                desk.state().note_before();
+                desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+                draw(&mut desk);
+                fullscreen(&mut desk, false);
+                draw(&mut desk);
+                desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+                desk.state().undo_unconfirmed();
+                draw(&mut desk);
+                assert_eq!(looks(&desk), before, "{case}");
+            });
+        }
+    }
+}
+
+/// A monitor sleeps, with a maximised window and one in a half. The user picks a layout with
+/// tiles, also while a change waits for a yes. Both are tiles on the monitor when it is back.
+#[test]
+fn a_layout_picked_while_a_monitor_sleeps_is_there_when_it_is_back() {
+    crate::state::with_test_layout(serde_json::json!({ "maximize": "inPlace" }), || {
+        // From Chill to Mixed every window goes on floating.
+        for (from, to) in [
+            ("floating", "mixed"),
+            ("floating", "tiled"),
+            ("chill", "tiled"),
+        ] {
+            for tries in [false, true] {
+                let case = format!("{from} to {to}, tries {tries}");
+                let mut desk = Desk::new(from);
+                let other = desk.float((300, 200), (100, 100));
+                let half = desk.float((300, 200), (1400, 100));
+                let full = desk.float((300, 200), (1500, 300));
+                assert!(desk.state().snap_to_zone(&half.1, SnapZone::Left), "{case}");
+                desk.windows[full.0].2.set_maximized();
+                let draw = |desk: &mut Desk| {
+                    for (slot, _) in [&other, &half, &full] {
+                        desk.pump();
+                        desk.draw(*slot);
+                    }
+                    desk.state().arrange_all();
+                    desk.glide();
+                    desk.pump();
+                };
+                draw(&mut desk);
+                let side = desk.side.clone();
+                desk.screen_goes("DP-2", Some("DP-1"));
+                draw(&mut desk);
+                if tries {
+                    desk.state().note_before();
+                    desk.change(&[("DP-1", 1.25, (0, 0))]);
+                    draw(&mut desk);
+                }
+                let kind = LayoutKind::from_mode(to).unwrap();
+                desk.state().set_workspace_layout_by_user(0, kind);
+                draw(&mut desk);
+                if tries {
+                    desk.change(&[("DP-1", 1.0, (0, 0))]);
+                    desk.state().undo_unconfirmed();
+                    draw(&mut desk);
+                }
+                desk.screen_returns(&side);
+                draw(&mut desk);
+                for it in [&half, &full] {
+                    let layouts = &desk.data.state.workspaces[0].layouts;
+                    assert!(layouts["DP-2"].tracks(desk.id(it)), "{case}");
+                    let now = desk.rect(it);
+                    assert!(
+                        rect(1280, 0, 1280, 800).contains_rect(now),
+                        "{case}: {now:?}"
+                    );
+                    assert!(now.size.w < 700, "{case}: {now:?}");
+                }
+            }
         }
     });
 }

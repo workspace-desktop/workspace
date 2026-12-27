@@ -59,7 +59,13 @@ impl PointerGrab<WorkspaceCore> for MoveSurfaceGrab {
         }
 
         let delta = event.location - self.start_data.location;
-        let new_location = self.initial_window_location.to_f64() + delta;
+        let mut new_location = self.initial_window_location.to_f64() + delta;
+        // The window can get smaller than the part left of or above the pointer, on a screen
+        // that does. It stays at the pointer then.
+        let held = event.location - new_location;
+        let size = self.window.geometry().size.to_f64();
+        new_location.x += (held.x - size.w).max(0.0);
+        new_location.y += (held.y - size.h).max(0.0);
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
         data.reveal.windows_changed = true;

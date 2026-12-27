@@ -35,7 +35,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle};
 
 use crate::displays::DisplayState;
-use crate::layout::{Held, Placement, WinId, Workspace};
+use crate::layout::{Held, Placement, PreFullscreen, WinId, Workspace};
 use crate::screenfit::Fill;
 use crate::snap::SnapRecord;
 use crate::state::WorkspaceCore;
@@ -58,6 +58,8 @@ pub struct Away<W = Window> {
     pub fill: Option<Fill>,
     /// Where it goes when it is no longer maximised, counted like `rect`.
     pub before_maximise: Option<Rectangle<i32, Logical>>,
+    /// The same for a fullscreen, with the edge snap it had then.
+    pub before_fullscreen: Option<PreFullscreen>,
     /// In the compositor's own full screen.
     pub compositor_fullscreen: bool,
     /// Its edge snap, with the rectangles relative to the screen's corner.
@@ -70,6 +72,16 @@ impl<W> Away<W> {
     /// Whether it floated, if a layout kept track of that.
     fn floats(&self) -> Option<bool> {
         self.mark.map(|m| matches!(m, Placement::Floating))
+    }
+
+    /// It goes back to `there` and does not fill its screen any more.
+    fn no_longer_fills(&mut self, mut there: Rectangle<i32, Logical>) {
+        if !Rectangle::from_size(self.screen.size).contains(centre(there)) {
+            // That was on another screen.
+            there.size = crate::layout::fit_within(there.size, self.room.size);
+            there.loc = crate::layout::clamp_into(there.loc, there.size, self.room);
+        }
+        (self.fill, self.rect) = (None, there);
     }
 }
 
@@ -146,6 +158,7 @@ pub fn entry<W>(
         room: Rectangle::from_size(screen.size),
         fill,
         before_maximise: None,
+        before_fullscreen: None,
         compositor_fullscreen,
         snap: snap.map(|r| snap_moved(r, Point::from((-corner.x, -corner.y)))),
         mark: None,
@@ -285,6 +298,12 @@ fn noted(
     );
     away.before_maximise = crate::layout::premaximize_geometry(window)
         .map(|r| Rectangle::new(r.loc - screen.loc, r.size));
+    away.before_fullscreen = crate::layout::prefullscreen(window).map(|p| PreFullscreen {
+        rect: Rectangle::new(p.rect.loc - screen.loc, p.rect.size),
+        snap: p
+            .snap
+            .map(|rec| snap_moved(&rec, Point::default() - screen.loc)),
+    });
     let area = WorkspaceCore::layout_area_in(space, output)?;
     away.room = crate::layout::chill::room(area);
     away.room.loc -= screen.loc;
@@ -332,6 +351,12 @@ pub fn remember_away(
                 // not drawn it yet or drew another one: the layout does not ask twice.
                 let asked = crate::layout::asked_size(window);
                 away.rect.size = asked.unwrap_or(away.rect.size);
+            }
+            if strip.is_some() {
+                // A lane out of view is far outside of its screen. The user can take the
+                // window out of the strip before it comes back.
+                let screen = Rectangle::from_size(away.screen.size);
+                away.rect = crate::screenfit::moved_inside(away.rect, screen);
             }
             note(book, id, away);
         }
@@ -382,20 +407,57 @@ impl WorkspaceCore {
         let Some(note) = before.places.get_mut(&id).filter(|a| maximised(a)) else {
             return;
         };
-        let Some(mut there) = note.before_maximise.take() else {
+        let Some(there) = note.before_maximise.take() else {
             before.places.remove(&id);
             return;
         };
-        if !Rectangle::from_size(note.screen.size).contains(centre(there)) {
-            // That was on another screen.
-            there.size = crate::layout::fit_within(there.size, note.room.size);
-            there.loc = crate::layout::clamp_into(there.loc, there.size, note.room);
+        note.no_longer_fills(there);
+        self.note_leaves_home(id);
+    }
+
+    /// `window` is no longer fullscreen, and still maximised or not. `leaves_home`: it gives up
+    /// the workspace it had to itself. Going back to the arrangement before puts it where it was
+    /// before the fullscreen, as in [`Self::forget_maximise`].
+    pub(crate) fn forget_fullscreen(
+        &mut self,
+        window: &Window,
+        still_maximized: bool,
+        leaves_home: bool,
+    ) {
+        let id = crate::layout::window_state(window).map(|s| s.id);
+        let (Some(id), Some(before)) = (id, &mut self.unconfirmed) else {
+            return;
+        };
+        let fullscreen = |a: &&mut Away| a.fill == Some(Fill::Fullscreen);
+        let Some(note) = before.places.get_mut(&id).filter(fullscreen) else {
+            return;
+        };
+        note.compositor_fullscreen = false;
+        if still_maximized {
+            note.fill = Some(Fill::Maximized);
+        } else if let Some(there) = note.before_fullscreen.take() {
+            note.no_longer_fills(there.rect);
+            note.snap = there.snap;
+        } else {
+            before.places.remove(&id);
+            return;
         }
-        (note.fill, note.rect) = (None, there);
-        // It leaves the workspace it had to itself.
-        if let Some(from) = self.fullscreen_origins.get(&id) {
-            note.workspace = *from;
+        if leaves_home {
+            self.note_leaves_home(id);
         }
+    }
+
+    /// The window `id` leaves the workspace it had to itself while a change waits for a yes:
+    /// its note goes by the one it came from.
+    fn note_leaves_home(&mut self, id: WinId) {
+        let from = self.fullscreen_origins.get(&id).copied();
+        let note = self.unconfirmed.as_mut().map(|b| &mut b.places);
+        let Some((from, note)) = from.zip(note.and_then(|places| places.get_mut(&id))) else {
+            return;
+        };
+        note.workspace = from;
+        // Its own workspace had a layout of its own. What it was there says nothing.
+        note.mark = None;
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).
@@ -504,11 +566,15 @@ impl WorkspaceCore {
         let pointer = places.pointer.as_ref();
         let pointer = pointer.and_then(|p| Some((p, moved(&p.on, p.screen)?)));
         let mut windows = places.windows;
+        let main = self.layout_output_name();
         if let Some(before) = &mut self.unconfirmed {
             // With a screen more or less, windows come to the others or leave them. Chill
             // moves the ones that were there then.
             let known = |name: &String| before.monitors.contains_key(name);
             let all = screens.len() == before.monitors.len() && screens.iter().all(|s| known(&s.0));
+            // Another main screen can be the only change. Which windows a workspace takes
+            // along when the user opens another one goes by that.
+            let all = all && main == before.main;
             let same = |a: &Away| screens.iter().any(|s| s.0 == a.identity && s.2 == a.screen);
             let other = windows.iter().filter(|(_, a)| !all || !same(a));
             before.moved.extend(other.map(|(id, _)| *id));
@@ -588,6 +654,35 @@ impl WorkspaceCore {
         self.screencopy_cursor_moved(place.at, to);
         self.snap_refresh_pointer_soon();
         self.queue_redraw();
+    }
+
+    /// The user gave these windows another layout, or let one float or not. What is noted about
+    /// one that is now a tile, or no tile any more, goes by how it looks now. The rest stays,
+    /// so a float still gets back the place it had.
+    pub(crate) fn note_anew(&mut self, ids: &[WinId]) {
+        if self.away.is_empty() && self.unconfirmed.is_none() {
+            return;
+        }
+        let now = self.note_places().windows;
+        let mut books = vec![&mut self.away];
+        if let Some(before) = &mut self.unconfirmed {
+            books.extend([&mut before.places, &mut before.away]);
+        }
+        let looks = |a: &Away| {
+            let tile = a.floats() == Some(false);
+            (tile, a.fill, a.compositor_fullscreen, a.snap.is_some())
+        };
+        for now in ids.iter().filter_map(|id| Some((id, now.get(id)?))) {
+            for note in books.iter_mut().filter_map(|book| book.get_mut(now.0)) {
+                if looks(note) != looks(now.1) {
+                    *note = Away {
+                        identity: std::mem::take(&mut note.identity),
+                        workspace: note.workspace,
+                        ..now.1.clone()
+                    };
+                }
+            }
+        }
     }
 
     /// The change stays. What waited for that comes now, see
@@ -763,8 +858,8 @@ impl WorkspaceCore {
             Some(i) => self.kind_for_output(i, self.workspaces[i].kind, name),
             None => self.screen_kind(name),
         };
-        let tile =
-            !floats && away.fill.is_none() && away.snap.is_none() && !kind.floats_everything();
+        let snapped = away.snap.is_some();
+        let tile = !floats && away.fill.is_none() && !snapped && !kind.floats_everything();
         let target = if tile {
             // Its layout maps it again only when its tile changes, so it waits right there.
             let place = id.zip(self.workspace_of(window)).and_then(|(id, i)| {
