@@ -2,7 +2,7 @@
 // Run: node desktop/workspace-bar/tests/surface.test.js
 import assert from 'node:assert/strict';
 
-import { deriveSurface } from '../surface.js';
+import { deriveSurface, grownFrom } from '../surface.js';
 
 const base = {
     id: 't',
@@ -82,6 +82,29 @@ for (const reveal of ['autohide', 'dodge']) {
     assert.equal(d.exclusiveZone, 0);
     assert.equal(deriveSurface({ ...base, reveal, exclusive: 40 }).exclusiveZone, 0);
     assert.equal(deriveSurface({ ...base, reveal, layer: 'bottom' }).layer, 'top');
+}
+
+// Where a bar is after it got longer or thicker.
+{
+    const wide = { x: 100, y: 10, width: 400, height: 40 };
+    const tall = { x: 10, y: 100, width: 40, height: 400 };
+    const at = (place, size, bar, packed = true) => {
+        const { x, y } = grownFrom(place, size, { mode: 'bar', align: 'center', ...bar }, packed);
+        return [x, y];
+    };
+    // 60 longer: by alignment.
+    assert.deepEqual(at(wide, [460, 40], { edge: 'top', align: 'start' }), [100, 10]);
+    assert.deepEqual(at(wide, [460, 40], { edge: 'top' }), [70, 10]);
+    assert.deepEqual(at(wide, [460, 40], { edge: 'top', align: 'end' }), [40, 10]);
+    assert.deepEqual(at(tall, [40, 460], { edge: 'left' }), [10, 70]);
+    // 20 thicker: away from its edge.
+    assert.deepEqual(at(wide, [400, 60], { edge: 'top' }), [100, 10]);
+    assert.deepEqual(at(wide, [400, 60], { edge: 'bottom' }), [100, -10]);
+    assert.deepEqual(at(tall, [60, 400], { edge: 'left' }), [10, 100]);
+    assert.deepEqual(at(tall, [60, 400], { edge: 'right' }), [-10, 100]);
+    // A bar over the whole edge keeps its start, a free bar its corner.
+    assert.deepEqual(at(wide, [460, 60], { edge: 'bottom' }, false), [100, -10]);
+    assert.deepEqual(at(wide, [460, 60], { edge: 'bottom', mode: 'free' }), [100, 10]);
 }
 
 console.log('surface.test.js: all assertions passed');

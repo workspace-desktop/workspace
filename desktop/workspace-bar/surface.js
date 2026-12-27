@@ -90,6 +90,19 @@ export function applyLayerShell(LayerShell, win, bar) {
     return updateLayerShell(LayerShell, win, bar);
 }
 
+/**
+ * The top left of a bar that had the place `{ x, y, width, height }` and is now `[width, height]`
+ * large. A bar as long as its parts (`packed`) grows from the side it is aligned to, and a thicker
+ * one from its screen edge.
+ */
+export function grownFrom(place, [width, height], { mode, align, edge }, packed) {
+    const spare = { x: place.width - width, y: place.height - height };
+    const along = !packed || mode === 'free' || align === 'start' ? 0 : align === 'end' ? 1 : 0.5;
+    const across = mode !== 'free' && (edge === 'bottom' || edge === 'right') ? 1 : 0;
+    const [x, y] = edge === 'left' || edge === 'right' ? [across, along] : [along, across];
+    return { x: place.x + spare.x * x, y: place.y + spare.y * y };
+}
+
 // A corner anchor alone cannot tell the compositor which edge a dock uses.
 export function namespaceFor(bar) {
     if (bar.reveal === 'autohide' || bar.reveal === 'dodge')

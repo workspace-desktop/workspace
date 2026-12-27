@@ -15,6 +15,7 @@ import { inEditMode, endEditMode, onEditMode } from './edit-flag.js';
 import { extHide, insertAt, upsertExt } from './items.js';
 import { SPACER, firstSettings, partList, partPicture } from './parts.js';
 import { Gap, Motion, Room, Stage } from './stage.js';
+import { grownFrom } from './surface.js';
 import { Tray } from './tray.js';
 
 const SLOTS = ['start', 'center', 'end'];
@@ -376,7 +377,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                     const [, x, y, width, height] = all.find((p) => p[0] === on.name) ?? all[0];
                     answer({ x, y, width, height });
                 } catch (e) {
-                    answer(guess(on));
+                    answer({ ...guess(on), guessed: true });
                 }
             });
     }
@@ -384,12 +385,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     // The bar's top left now. While the tray is open, a bar as long as its parts
     // grows from the side it is aligned to, and a thicker one grows from its edge.
     function origin() {
-        const { mode, align, edge } = getBarCfg();
-        const spare = { x: place.width - window.get_width(), y: place.height - window.get_height() };
-        const along = !packed || mode === 'free' || align === 'start' ? 0 : align === 'end' ? 1 : 0.5;
-        const across = mode !== 'free' && (edge === 'bottom' || edge === 'right') ? 1 : 0;
-        const [x, y] = horizontal() ? [along, across] : [across, along];
-        return { ...place, x: place.x + spare.x * x, y: place.y + spare.y * y };
+        return { ...place, ...grownFrom(place, [window.get_width(), window.get_height()], getBarCfg(), packed) };
     }
 
     // A side bar gets wider when a part does not fit into it.
@@ -428,9 +424,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         if (tray) return tray.aim(along(onScreen(gap)));
         const on = screen();
         if (!on) return;
+        // From here on, so that a menu which opens before the answer can still stop it.
+        if (openTray !== closeTray) openTray?.();
+        openTray = closeTray;
         findPlace(on, (found) => {
             if (tray || active !== gap || !gap.get_parent()) return;
-            openTray?.();
             place = found;
             tray = new Tray({
                 app, LayerShell, still, screen: on, bar: () => ({ ...origin(), ...depth() }), at: along(onScreen(gap)),
@@ -443,7 +441,6 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                     endEditMode();
                 },
             });
-            openTray = closeTray;
         });
     }
 
@@ -713,10 +710,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         partAt,
         /**
          * Opens a menu for the point (x, y) of the bar in front of the tray. False when this bar
-         * has no tray. The tray of another bar closes, because it could lie over the menu.
+         * has no tray, or only a guess where on the screen it is. A tray that could lie over the
+         * menu closes then, also one of another bar.
          */
         openMenu(pop, x, y) {
-            if (!tray) {
+            if (!tray || place.guessed) {
                 openTray?.();
                 return false;
             }

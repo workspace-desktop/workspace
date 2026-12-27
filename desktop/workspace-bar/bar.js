@@ -730,6 +730,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // exist only after reconcileSurface is defined; no-ops until then).
         let inbarSync = () => {};
         let editorRefresh = () => {};
+        let closeTray = () => {};
         function reconcileSurface(cfg) {
             // Orientation follows the edge (top/bottom = horizontal); derive it without
             // the full surface update so spacers re-apply even on an early-return.
@@ -748,6 +749,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             const sig = surfaceSig(cfg);
             if (sig === _lastSig) return;
             _lastSig = sig;
+            closeTray(); // it opened for the old place
             // A live edit supersedes the login slide: cancel it so the animation
             // can't keep writing stale margins to a possibly-changed edge while
             // updateLayerShell applies the new surface. A bar still waiting for
@@ -910,6 +912,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             },
         });
         inbarSync = () => inbar.sync();
+        closeTray = () => inbar.closeTray();
         editorRefresh = (cfg) => editor.refreshBase(cfg);
         // The popup editor takes the place of the plus signs and the tray.
         editor.popover.connect('show', () => {
