@@ -1558,3 +1558,43 @@ fn a_hidden_window_has_the_size_it_has_drawn() {
         assert_eq!(window.geometry().size, (624, 384).into());
     }
 }
+
+/// The main monitor goes to sleep, and the next one is much smaller. The middle of a window that
+/// fills its screen is on the third one until its app has drawn the new size.
+#[test]
+fn a_window_that_fills_its_screen_goes_to_the_layout_of_a_small_one() {
+    let config = serde_json::json!({
+        "workspacesOnlyOnPrimary": true, "fullscreenToNewWorkspace": false, "maximize": "inPlace"
+    });
+    crate::state::with_test_layout(config, || {
+        for maximised in [false, true] {
+            let mut desk = Desk::new("mixed");
+            desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 2.0, (1280, 0))]);
+            plug(
+                desk.state(),
+                "DP-4",
+                ("ACM", "Third", "SERIAL"),
+                (1280, 800),
+                Transform::Normal,
+                Scale::Integer(1),
+                (1920, 0),
+            );
+            desk.state().arrange_all();
+            let it = desk.float((500, 400), (300, 200));
+            let top = &desk.windows[it.0].2;
+            if maximised {
+                top.set_maximized();
+            } else {
+                top.set_fullscreen(None);
+            }
+            desk.pump();
+            desk.draw(it.0);
+            desk.screen_goes("DP-1", Some("DP-2"));
+            let id = desk.id(&it);
+            let layouts = &desk.data.state.workspaces[0].layouts;
+            let has = layouts.iter().filter(|(_, l)| l.tracks(id));
+            let has: Vec<_> = has.map(|(name, l)| (name.as_str(), l.floats(id))).collect();
+            assert_eq!(has, [("DP-2", true)], "{maximised}");
+        }
+    });
+}
