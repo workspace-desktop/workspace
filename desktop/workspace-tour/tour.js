@@ -864,11 +864,14 @@ class Tour {
         const before = this.changing?.catch(() => null);
         const change = async () => {
             await before;
+            const accent = this.world.value('accent');
             const done = await this.world.change(key, value);
             const { undo } = this.state;
             // From here on it is this lesson's change, and no longer what an earlier one left.
-            if (done !== false && undo?.[key]?.left) {
-                delete undo[key].left;
+            // A theme can bring its accent.
+            const mine = [key, 'accent'].filter((k) => undo?.[k]?.left && (k === key || this.world.value('accent') !== accent));
+            if (done !== false && mine.length) {
+                for (const k of mine) delete undo[k].left;
                 this.save({ undo });
             }
             return done;

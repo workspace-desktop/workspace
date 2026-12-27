@@ -307,13 +307,24 @@ export class World {
             const before = accentNote(shell);
             const file = bundledThemeFile(value, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
             const after = back ? before : accentNote(shellForTheme(shell, THEME_ACCENTS[file] ?? null));
-            if (after !== before && await this.change('accent', after) === false) return false;
+            if (after !== before && this.note?.('accent', after) === false) return false;
             const { resolveLink } = await import('../workspace-settings/lib/snapshots.js');
-            const dest = resolveLink(THEME);
-            GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-            const done = writeText(dest, value);
-            if (done === false && after !== before) await this.change('accent', before);
-            return done;
+            const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
+            // Somebody may pick another color in the meantime. That one stays.
+            const swap = (from, to) => from === to || mutateConfig((cfg) => {
+                if (accentNote(cfg.shell) !== from) return false;
+                cfg.shell = withAccent(cfg.shell, to);
+                return true;
+            });
+            if (!swap(before, after)) return false;
+            try {
+                const dest = resolveLink(THEME);
+                GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+                return writeText(dest, value);
+            } catch (e) {
+                swap(after, before);
+                throw e;
+            }
         }
         const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
         return mutateConfig((cfg) => { cfg.shell = withAccent(cfg.shell, value); });

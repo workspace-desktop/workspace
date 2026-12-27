@@ -1,6 +1,7 @@
 // The tour notes a setting before it changes it. Without a note nothing changes.
 //
 //   dbus-run-session -- gjs -m desktop/workspace-tour/tests/world.test.gjs
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
 
@@ -50,6 +51,18 @@ async function run() {
     world.note = () => true;
     await world.change('accent', null);
     check(await world.change('theme', meadow) && await world.change('theme', garden) && shell() === '{"other":1}', 'no accent of one\'s own comes back as none');
+    // Another program picks a color right after the note.
+    world.note = (key) => { if (key === 'accent') write(config, '{"shell":{"other":1,"accent":"#444444"}}'); return true; };
+    check(await world.change('theme', meadow) === false && read(theme) === garden && shell() === '{"other":1,"accent":"#444444"}', 'a color picked in the meantime stays');
+    world.note = () => true;
+    // The theme cannot be written: a folder sits where its new text goes.
+    const inTheWay = Gio.File.new_for_path(`${theme}.tour-next`);
+    inTheWay.make_directory(null);
+    let failed = false;
+    try { await world.change('theme', meadow); } catch (e) { failed = true; }
+    inTheWay.delete(null);
+    check(failed && read(theme) === garden && shell() === '{"other":1,"accent":"#444444"}', 'without the theme there is no new accent');
+    await world.change('accent', null);
 
     // "Show me" arranges the practice windows and nobody's own.
     let calls = [];
@@ -102,7 +115,6 @@ async function run() {
     // A letter that arrives after its room closed, also behind the next room's letter.
     const replies = [];
     const closed = [];
-    const { Gio } = imports.gi;
     const real = Gio.DBus.session.call;
     Gio.DBus.session.call = (...a) => {
         if (a[3] === 'Notify') replies.push(a.at(-1));
