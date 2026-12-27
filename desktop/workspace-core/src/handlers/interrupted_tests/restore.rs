@@ -2075,8 +2075,19 @@ enum User {
     Stays,
     /// The tile floats from then on.
     FloatsIt,
+    /// So do all windows of its app.
+    FloatsTheApp,
     /// They go to another workspace, and this one is hidden.
     Leaves,
+}
+
+impl User {
+    const ALL: [Self; 4] = [
+        Self::Stays,
+        Self::FloatsIt,
+        Self::FloatsTheApp,
+        Self::Leaves,
+    ];
 }
 
 /// A narrow tile goes to the strip of a wider screen, which is scrolled so far that the tile
@@ -2090,7 +2101,7 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
         for ((kind, notes), user) in kinds
             .into_iter()
             .flat_map(|k| [(k, false), (k, true)])
-            .flat_map(|it| [User::Stays, User::FloatsIt, User::Leaves].map(|user| (it, user)))
+            .flat_map(|it| User::ALL.map(|user| (it, user)))
         {
             let case = format!("{kind:?}, {notes}, {user:?}");
             let mut desk = Desk::new("smeary");
@@ -2106,6 +2117,7 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
                 opens(&mut desk, "DP-1");
             }
             let (slot, tile) = opens(&mut desk, "DP-2");
+            desk.windows[slot].2.set_app_id("app".into());
             assert!(desk.state().move_window_to_screen(&tile, "DP-1"));
             settle(&mut desk);
             desk.glide();
@@ -2132,6 +2144,7 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
             match user {
                 User::Stays => {}
                 User::FloatsIt => desk.state().toggle_focused_window_float(),
+                User::FloatsTheApp => desk.state().toggle_focused_app_always_float(),
                 User::Leaves => desk.state().activate_workspace(1),
             }
             let id = window_state(&tile).unwrap().id;
@@ -2154,21 +2167,27 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
 
 /// A very large window becomes a tile, and the user picks more layouts before its app has drawn
 /// the size of the tile. It stays on its screen, also when the picture reaches over the next
-/// one. `notes`: the app has taken note of the size.
+/// one. `notes`: the app has taken note of the size. The middle of the smaller picture is just
+/// on the screen, and past it with the gap at the edge.
 #[test]
 fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
     let kinds = ["tiled", "smeary", "mixed", "chill", "floating"];
     with_test_layout(serde_json::json!({}), || {
-        for (((first, kind), notes), user) in ["tiled", "smeary", "mixed"]
+        for ((((first, kind), notes), user), wide) in ["tiled", "smeary", "mixed"]
             .into_iter()
             .flat_map(|first| kinds.map(|kind| (first, kind)))
             .flat_map(|it| [(it, false), (it, true)])
-            .flat_map(|it| [User::Stays, User::FloatsIt, User::Leaves].map(|user| (it, user)))
+            .flat_map(|it| User::ALL.map(|user| (it, user)))
+            .flat_map(|it| [2800, 2550].map(|wide| (it, wide)))
         {
-            let case = format!("{first}, {kind}, {notes}, {user:?}");
+            let case = format!("{first}, {kind}, {notes}, {user:?}, {wide}");
+            if first == "tiled" && matches!(user, User::FloatsIt | User::FloatsTheApp) {
+                continue; // nothing floats there
+            }
             let mut desk = Desk::new("floating");
             let (slot, window) = floats(&mut desk, "DP-1");
-            desk.draw_as(slot, (2800, 1100));
+            desk.windows[slot].2.set_app_id("app".into());
+            desk.draw_as(slot, (wide, 1100));
             let space = &mut desk.state().space;
             space.map_element(window.clone(), (490, 300), false);
             settle(&mut desk);
@@ -2178,6 +2197,10 @@ fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
                 if step == 1 && user == User::FloatsIt {
                     desk.focus(&window);
                     desk.state().toggle_focused_window_float();
+                    desk.pump();
+                } else if step == 1 && user == User::FloatsTheApp {
+                    desk.focus(&window);
+                    desk.state().toggle_focused_app_always_float();
                     desk.pump();
                 } else if step == 1 && user == User::Leaves {
                     desk.state().activate_workspace(1);
@@ -2199,6 +2222,42 @@ fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
             desk.glide();
             assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
             assert!(rect(&desk, &window).size.w <= 1280, "{case}");
+        }
+    });
+}
+
+/// The second lane of a strip has a picture much wider than the lane when the user makes it
+/// float, and its app takes note of the size only after that: it stays on its screen.
+#[test]
+fn a_lane_with_an_old_picture_floats_on_its_screen() {
+    with_test_layout(serde_json::json!({}), || {
+        for the_app in [false, true] {
+            let mut desk = Desk::new("floating");
+            floats(&mut desk, "DP-1");
+            let (slot, window) = floats(&mut desk, "DP-1");
+            desk.windows[slot].2.set_app_id("app".into());
+            desk.draw_as(slot, (1400, 600));
+            let space = &mut desk.state().space;
+            space.map_element(window.clone(), (-200, 100), false);
+            settle(&mut desk);
+            let kind = LayoutKind::from_mode("smeary").unwrap();
+            desk.state().set_workspace_layout_by_user(0, kind);
+            desk.pump();
+            desk.focus(&window);
+            desk.glide();
+            let lane = rect(&desk, &window).loc.x;
+            assert!((600..700).contains(&lane), "{lane}");
+            if the_app {
+                desk.state().toggle_focused_app_always_float();
+            } else {
+                desk.state().toggle_focused_window_float();
+            }
+            desk.pump();
+            desk.windows[slot].0.commit();
+            desk.pump();
+            desk.state().arrange_all();
+            let on = desk.state().layout_output_for_window(&window);
+            assert_eq!(on, "DP-1", "{the_app}");
         }
     });
 }
