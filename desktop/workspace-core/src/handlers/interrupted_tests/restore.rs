@@ -1080,29 +1080,35 @@ fn a_window_maximised_during_a_drag_keeps_its_place_in_the_group() {
 /// outside of it. The tiles still become tiles there.
 #[test]
 fn large_tiles_find_their_place_on_a_much_smaller_screen() {
-    for mode in ["mixed", "tiled", "smeary"] {
-        let mut desk = Desk::new(mode);
-        let side = desk.side.clone();
-        let scale = smithay::output::Scale::Integer(3);
-        side.change_current_state(None, None, Some(scale), None);
-        smithay::desktop::layer_map_for_output(&side).arrange();
-        let windows = [desk.open(), desk.open()];
-        for (slot, _) in &windows {
-            desk.draw(*slot);
-        }
-        desk.screen_goes("DP-1", Some("DP-2"));
-        desk.state().arrange_all();
-        desk.pump();
-        for (slot, _) in &windows {
-            desk.draw(*slot);
-        }
-        for (_, window) in &windows {
-            let id = window_state(window).unwrap().id;
-            let layout = desk.state().workspaces[0].layout("DP-2").unwrap();
-            assert!(layout.tracks(id) && !layout.floats(id), "{mode}");
-            let room = desk.state().space.output_geometry(&side).unwrap();
-            assert!(window.geometry().size.h <= room.size.h, "{mode}");
-        }
+    for (mode, side_kind) in ["mixed", "tiled", "smeary"]
+        .into_iter()
+        .flat_map(|mode| [mode, "floating", "chill"].map(|kind| (mode, kind)))
+    {
+        // The screen that stays has its own layout until it is the main one.
+        with_test_layout(serde_json::json!({"outputs": {"DP-2": side_kind}}), || {
+            let case = format!("{mode}, {side_kind} before");
+            let mut desk = Desk::new(mode);
+            let side = desk.side.clone();
+            let scale = smithay::output::Scale::Integer(3);
+            side.change_current_state(None, None, Some(scale), None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            let windows = [desk.open(), desk.open()];
+            for (slot, _) in &windows {
+                desk.draw(*slot);
+            }
+            desk.screen_goes("DP-1", Some("DP-2"));
+            settle(&mut desk);
+            for (slot, _) in &windows {
+                desk.draw(*slot);
+            }
+            for (_, window) in &windows {
+                let id = window_state(window).unwrap().id;
+                let layout = desk.state().workspaces[0].layout("DP-2").unwrap();
+                assert!(layout.tracks(id) && !layout.floats(id), "{case}");
+                let room = desk.state().space.output_geometry(&side).unwrap();
+                assert!(window.geometry().size.h <= room.size.h, "{case}");
+            }
+        });
     }
 }
 
@@ -1183,4 +1189,68 @@ fn a_maximised_float_fills_the_next_screen_when_its_monitor_goes() {
             assert_eq!(window.geometry().size, room.size, "{mode}, scale {scale}");
         }
     });
+}
+
+/// The monitor that goes tiles its windows, and the next screen does not. A maximised window
+/// fills that one too.
+#[test]
+fn a_maximised_window_fills_a_screen_with_another_layout() {
+    for (mode, kind) in ["chill", "floating", "mixed", "smeary"]
+        .into_iter()
+        .flat_map(|mode| ["mixed", "tiled", "smeary"].map(|kind| (mode, kind)))
+    {
+        let config = serde_json::json!({"maximize": "inPlace", "outputs": {"DP-2": kind}});
+        with_test_layout(config, || {
+            let case = format!("{kind} to {mode}");
+            let mut desk = Desk::new(mode);
+            let turned = smithay::output::Mode {
+                size: (700, 1900).into(),
+                refresh: 60_000,
+            };
+            let side = desk.side.clone();
+            side.change_current_state(Some(turned), None, None, None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            settle(&mut desk);
+            let (slot, window) = opens(&mut desk, "DP-2");
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            settle(&mut desk);
+            let layout = desk.state().workspaces[0].layout("DP-2").unwrap();
+            assert!(layout.tracks(window_state(&window).unwrap().id), "{case}");
+            desk.screen_goes("DP-2", Some("DP-1"));
+            settle(&mut desk);
+            desk.draw(slot);
+            let room = desk.state().maximize_area_for("DP-1");
+            assert_eq!(rect(&desk, &window), room, "{case}");
+        });
+    }
+}
+
+/// The user ends a maximise, and the monitor goes before the app has drawn that. The window is
+/// not larger than the next screen.
+#[test]
+fn a_float_that_just_ended_its_maximise_fits_the_next_screen() {
+    for mode in ["mixed", "smeary"] {
+        with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+            let mut desk = Desk::new(mode);
+            let side = desk.side.clone();
+            let scale = smithay::output::Scale::Fractional(1.6);
+            side.change_current_state(None, None, Some(scale), None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            settle(&mut desk);
+            let (slot, window) = floats(&mut desk, "DP-1");
+            desk.ask(&window, (1000, 700));
+            desk.draw(slot);
+            fills(&mut desk, slot, &window, Maximised, true);
+            desk.windows[slot].2.unset_maximized();
+            desk.pump();
+            desk.screen_goes("DP-1", Some("DP-2"));
+            settle(&mut desk);
+            desk.draw(slot);
+            settle(&mut desk);
+            let room = screen(&desk, "DP-2");
+            assert!(room.contains_rect(rect(&desk, &window)), "{mode}");
+        });
+    }
 }

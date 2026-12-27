@@ -113,7 +113,7 @@ impl Layout for Floating {
             return;
         }
         let size = window.geometry().size;
-        let capped = super::fit_within(size, area.rect.size);
+        let capped = super::capped(&window, size, area);
         let toplevel = window.toplevel().cloned();
         if capped != size && capped.w > 0 && capped.h > 0 {
             if let Some(t) = &toplevel {

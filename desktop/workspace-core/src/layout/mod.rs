@@ -2137,6 +2137,15 @@ pub fn asked_size(window: &Window) -> Option<Size<i32, Logical>> {
     (size.w > 0 && size.h > 0).then_some(size)
 }
 
+/// `size`, cut to what `area` has room for. A window that fills its screen keeps its size: it
+/// gets that of its room here from `refit_screen_filling`, which goes by the size it had.
+fn capped(window: &Window, size: Size<i32, Logical>, area: LayoutArea) -> Size<i32, Logical> {
+    if crate::screenfit::fill_of(window).is_some() {
+        return size;
+    }
+    fit_within(size, area.rect.size)
+}
+
 /// The size `window` is about to have: the last one it was asked for, until its app has
 /// drawn with it.
 pub fn planned_size(window: &Window) -> Size<i32, Logical> {

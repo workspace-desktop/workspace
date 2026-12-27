@@ -248,13 +248,7 @@ impl Mixed {
             return;
         }
         let size = window.geometry().size;
-        // A maximised one gets the size of its room here from `refit_screen_filling`, which
-        // goes by the size it had.
-        let capped = if Self::is_fullscreen_or_maximized(&window) {
-            size
-        } else {
-            super::fit_within(size, area.rect.size)
-        };
+        let capped = super::capped(&window, size, area);
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 crate::layout::set_tiled_states(state, false); // a float owns its size

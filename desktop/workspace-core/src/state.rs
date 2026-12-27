@@ -2875,6 +2875,9 @@ impl WorkspaceCore {
             })
             .collect();
         if !orphans.is_empty() {
+            // The next main screen can still have the layout it had beside the old one. It gets
+            // its own first. A dead layout still holds these windows, so they stay out of that.
+            self.refresh_screen_kinds(in_callback);
             // A layout puts a tile it gets on top, also of a window that fills the screen.
             let stack: Vec<Window> = self.space.elements().cloned().collect();
             for (window, output) in orphans {
