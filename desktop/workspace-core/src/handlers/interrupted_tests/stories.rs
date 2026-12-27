@@ -630,12 +630,6 @@ impl Story {
         if tiles && self.does == Does::FillsItsRoom && company {
             return false;
         }
-        // Nor does a tile stay one on its way over a screen so small that its middle lies
-        // outside of it, when the user opens another workspace meanwhile.
-        let small = self.trial.iter().flatten().any(|scale| *scale == Some(2.0));
-        if tiles && self.acts != Acts::Nothing && company && small {
-            return false;
-        }
         // A fullscreen window has a workspace of its own, so the others are hidden meanwhile.
         // Hidden tiles that move to another screen and back can end in another tile or lane.
         if self.does == Does::FillsItsScreen && (company || (0..3).any(off)) {
