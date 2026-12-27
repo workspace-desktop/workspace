@@ -567,7 +567,8 @@ impl Chill {
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
-            let size = w.geometry().size;
+            // Its app can still have to draw the size that it gets with this place.
+            let size = super::planned_size(&w);
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
@@ -794,8 +795,9 @@ impl Layout for Chill {
         if let (Some(id), Some(loc)) = (id, space.element_location(&window)) {
             let here = screen_of(space, area.rect)
                 .contains(centre(Rectangle::new(loc, window.geometry().size)));
-            // One that still fills the screen joins when it has its own size, see below.
-            let joins = is_dialog(&window) || is_fullscreen_or_maximized(&window);
+            // One whose app has yet to draw its own size again joins then, see below.
+            let filled = is_fullscreen_or_maximized(&window) && !is_to_fill_screen(&window);
+            let joins = is_dialog(&window) || filled;
             if self.stays(id, here && !joins) {
                 self.note_drop(space, area, &window);
                 return;

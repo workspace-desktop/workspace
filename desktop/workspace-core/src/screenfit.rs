@@ -224,9 +224,36 @@ impl WorkspaceCore {
     /// The user has moved `window` to the screen `name`. If it fills its screen, it fills that
     /// one from now on, and goes back to the same place there.
     pub(crate) fn fill_new_screen(&mut self, window: &Window, name: &str) {
-        let Some((fill, _)) = fill_of(window) else {
-            return;
+        if let Some((fill, target)) = self.new_fill(window, name) {
+            self.fill_screen(window, fill, name, target);
+        }
+    }
+
+    /// `window` is on its way from `loc` to a hidden workspace, on the screen `name`: its place
+    /// there. It gets the size for that, and its layout places it when the workspace opens.
+    pub(crate) fn place_on_screen(
+        &mut self,
+        window: &Window,
+        loc: Point<i32, Logical>,
+        name: &str,
+    ) -> Point<i32, Logical> {
+        let was = crate::layout::planned_size(window);
+        let new = match self.new_fill(window, name) {
+            Some((_, target)) => target,
+            None => self.same_place_on(Rectangle::new(loc, was), name),
         };
+        if let Some(toplevel) = window.toplevel().filter(|_| new.size != was) {
+            toplevel.with_pending_state(|st| st.size = Some(new.size));
+            toplevel.send_pending_configure();
+        }
+        self.hold_on_screen(window, new.size);
+        new.loc
+    }
+
+    /// What a window that fills its screen covers on the screen `name`. The place it goes back
+    /// to moves over there.
+    fn new_fill(&mut self, window: &Window, name: &str) -> Option<(Fill, Rectangle<i32, Logical>)> {
+        let (fill, _) = fill_of(window)?;
         let maximised = premaximize_geometry(window);
         if let Some(rect) = maximised {
             set_premaximize_geometry(window, Some(self.same_place_on(rect, name)));
@@ -247,9 +274,7 @@ impl WorkspaceCore {
             Fill::Fullscreen => screen,
             Fill::Maximized => Some(self.maximize_area_for(name)),
         };
-        if let Some(target) = target {
-            self.fill_screen(window, fill, name, target);
-        }
+        Some((fill, target?))
     }
 
     /// The screen with the middle of `rect`, else the one with most of it.

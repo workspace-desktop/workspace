@@ -70,6 +70,24 @@ fn fills(desk: &mut Desk, slot: usize, window: &Window, how: How, on: bool) {
     settle(desk);
 }
 
+/// The user drops the window on the picture of workspace `target`, on the screen `name`.
+fn drops_on(desk: &mut Desk, window: &Window, target: usize, name: &str) {
+    use crate::overview::{Dragged, OverviewDrag, OverviewHit};
+    let (on, hit) = (screen(desk, name), OverviewHit::Thumb(target));
+    let drag = OverviewDrag {
+        what: Dragged::Window(window.clone()),
+        press: (10.0, 10.0).into(),
+        pos: (400.0, 90.0).into(),
+        origin: on.loc,
+        out_size: on.size,
+        output: name.into(),
+        started: true,
+        hit,
+    };
+    desk.state().drop_in_overview(&drag, window, hit, name);
+    desk.pump();
+}
+
 /// The middle of the group that `windows` are, which do not lie on each other.
 fn middle(desk: &Desk, windows: &[&Window]) -> Point<i32, Logical> {
     let rects: Vec<Rect> = windows.iter().map(|w| rect(desk, w)).collect();
@@ -357,27 +375,14 @@ fn a_window_that_was_half_below_its_screen_stays_on_the_other_one() {
 /// empty then and goes, so the one it is dropped on has another number afterwards.
 #[test]
 fn a_window_dropped_on_a_workspace_of_another_screen_goes_there() {
-    use crate::overview::{Dragged, OverviewDrag, OverviewHit};
     for mode in ["chill", "floating", "mixed", "tiled", "smeary"] {
         let mut desk = two_sizes(mode);
         let (slot, window) = opens(&mut desk, "DP-1");
         desk.state().activate_workspace(1);
         desk.pump();
         let (_, there) = opens(&mut desk, "DP-1");
-        let hit = OverviewHit::Thumb(1);
-        let on = screen(&desk, "DP-2");
-        let drag = OverviewDrag {
-            what: Dragged::Window(window.clone()),
-            press: (10.0, 10.0).into(),
-            pos: (400.0, 90.0).into(),
-            origin: on.loc,
-            out_size: on.size,
-            output: "DP-2".into(),
-            started: true,
-            hit,
-        };
+        drops_on(&mut desk, &window, 1, "DP-2");
         let state = desk.state();
-        state.drop_in_overview(&drag, &window, hit, "DP-2");
         assert_eq!(state.active_workspace, 0, "{mode}: the first one has gone");
         assert_eq!(state.workspaces.len(), 2, "{mode}");
         desk.pump();
@@ -703,4 +708,176 @@ fn a_window_stays_on_the_screen_that_the_user_chose() {
             "{mode}, was on {on}"
         );
     }
+}
+
+/// Each screen has a group in Chill. A window goes from its own open workspace to the other
+/// screen and ends filling it there: it joins the group on that one, whichever is larger.
+#[test]
+fn a_window_from_its_own_workspace_joins_the_group_on_either_screen() {
+    let config = serde_json::json!({"maximize": "ownWorkspace", "workspacesOnlyOnPrimary": false});
+    for how in [Maximised, Fullscreen, Compositor] {
+        for ((from, to), same) in [("DP-1", "DP-2"), ("DP-2", "DP-1")]
+            .map(|way| [(way, true), (way, false)])
+            .concat()
+        {
+            with_test_layout(config.clone(), || {
+                let case = format!("{how:?}, {from} to {to}, same size {same}");
+                let mut desk = match same {
+                    true => Desk::new("chill"),
+                    false => two_sizes("chill"),
+                };
+                let (_, there) = opens(&mut desk, to);
+                let (slot, window) = opens(&mut desk, from);
+                fills(&mut desk, slot, &window, how, true);
+                assert!(desk.state().workspaces[1].fullscreen_home, "{case}");
+                assert!(desk.state().move_window_to_screen(&window, to), "{case}");
+                settle(&mut desk);
+                desk.draw(slot);
+                settle(&mut desk);
+                fills(&mut desk, slot, &window, how, false);
+                desk.glide();
+                assert_eq!(desk.state().active_workspace, 0, "{case}");
+                let on = rect_center(screen(&desk, to));
+                assert_eq!(middle(&desk, &[&there, &window]), on, "{case}");
+            });
+        }
+    }
+}
+
+/// A window in a half of the screen is maximised, on a workspace of its own, and ends that. It
+/// did not change its screen, so it goes back to its half.
+#[test]
+fn a_window_from_a_half_goes_back_to_it() {
+    use crate::snap::SnapZone;
+    let config = serde_json::json!({"maximize": "ownWorkspace"});
+    for (mode, zone) in [("chill", SnapZone::Right), ("floating", SnapZone::Right)] {
+        with_test_layout(config.clone(), || {
+            let mut desk = Desk::new(mode);
+            let _there = opens(&mut desk, "DP-2");
+            let (slot, window) = opens(&mut desk, "DP-1");
+            assert!(desk.state().snap_to_zone(&window, zone));
+            desk.pump();
+            desk.draw(slot);
+            settle(&mut desk);
+            let half = rect(&desk, &window);
+            fills(&mut desk, slot, &window, Maximised, true);
+            assert_ne!(rect(&desk, &window), half, "{mode}");
+            fills(&mut desk, slot, &window, Maximised, false);
+            desk.glide();
+            assert_eq!(rect(&desk, &window), half, "{mode}");
+        });
+    }
+}
+
+/// The user drops a window that has a workspace to itself on another one, on the same or the
+/// other screen. When it ends filling the screen it stays there.
+#[test]
+fn a_window_stays_on_the_workspace_that_the_user_chose() {
+    let config = serde_json::json!({"maximize": "ownWorkspace", "workspacesOnlyOnPrimary": false});
+    for mode in ["chill", "floating", "mixed", "tiled", "smeary"] {
+        for (how, to) in [Maximised, Fullscreen, Compositor]
+            .map(|how| [(how, "DP-1"), (how, "DP-2")])
+            .concat()
+        {
+            with_test_layout(config.clone(), || {
+                let case = format!("{mode}, {how:?}, to {to}");
+                let mut desk = two_sizes(mode);
+                let _first = opens(&mut desk, "DP-1");
+                let (slot, window) = opens(&mut desk, "DP-1");
+                desk.state().activate_workspace(1);
+                desk.state()
+                    .set_workspace_layout(1, LayoutKind::from_mode(mode).unwrap());
+                let (_, there) = opens(&mut desk, to);
+                desk.state().activate_workspace(0);
+                desk.pump();
+                fills(&mut desk, slot, &window, how, true);
+                assert_eq!(desk.state().active_workspace, 1, "{case}");
+                let chosen = desk.state().workspaces[2].stable_id;
+                drops_on(&mut desk, &window, 2, to);
+                let number = |desk: &mut Desk| {
+                    let all = &desk.state().workspaces;
+                    all.iter().position(|ws| ws.stable_id == chosen).unwrap()
+                };
+                let at = number(&mut desk) as u32;
+                desk.state().activate_workspace(at);
+                desk.pump();
+                desk.draw(slot);
+                settle(&mut desk);
+                let full = match how {
+                    Maximised => desk.state().maximize_area_for(to),
+                    _ => screen(&desk, to),
+                };
+                // The other window is a tile, and a tile next to it is not maximised.
+                let tile = how == Maximised && !matches!(mode, "chill" | "floating");
+                assert_eq!(rect(&desk, &window) == full, !tile, "{case}");
+                fills(&mut desk, slot, &window, how, false);
+                desk.glide();
+                let at = number(&mut desk);
+                assert_eq!(desk.state().active_workspace, at, "{case}");
+                assert!(desk.at(&there).is_some(), "{case}");
+                assert_eq!(desk.screen(&window).as_deref(), Some(to), "{case}");
+                assert_ne!(rect(&desk, &window), full, "{case}");
+            });
+        }
+    }
+}
+
+/// A maximised window goes from one hidden workspace to another one and to the other screen.
+/// The open workspace has tiles there, and nothing changes in it.
+#[test]
+fn a_window_does_not_pass_through_the_open_workspace() {
+    let config = serde_json::json!({"maximize": "inPlace", "workspacesOnlyOnPrimary": false});
+    with_test_layout(config, || {
+        let mut desk = two_sizes("floating");
+        let (slot, window) = opens(&mut desk, "DP-1");
+        fills(&mut desk, slot, &window, Maximised, true);
+        for (i, mode) in [(1, "floating"), (2, "tiled")] {
+            desk.state().activate_workspace(i);
+            let kind = LayoutKind::from_mode(mode).unwrap();
+            desk.state().set_workspace_layout(i as usize, kind);
+            desk.pump();
+            let (other, open) = opens(&mut desk, "DP-2");
+            fills(&mut desk, other, &open, Maximised, true);
+        }
+        let before: Vec<_> = desk.state().space.elements().cloned().collect();
+        let before: Vec<_> = before.iter().map(|w| (w.clone(), rect(&desk, w))).collect();
+        let full = desk.state().maximize_area_for("DP-2");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, full);
+        drops_on(&mut desk, &window, 1, "DP-2");
+        settle(&mut desk);
+        assert_eq!(rect(&desk, &before[0].0), full);
+        assert!(crate::layout::premaximize_geometry(&before[0].0).is_some());
+        let on = desk.state().workspace_of(&window).unwrap();
+        desk.state().activate_workspace(on as u32);
+        desk.pump();
+        desk.draw(slot);
+        settle(&mut desk);
+        assert_eq!(rect(&desk, &window), full);
+    });
+}
+
+/// The app maximises its window while the user drags it. When that ends the window goes back to
+/// its place in the group.
+#[test]
+fn a_window_maximised_during_a_drag_keeps_its_place_in_the_group() {
+    with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+        let mut desk = Desk::new("chill");
+        let all = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+        desk.glide();
+        let places = |desk: &Desk| all.each_ref().map(|(_, w)| rect(desk, w));
+        let before = places(&desk);
+        let (slot, first) = &all[0];
+        let at = before[0].loc + Point::from((40, 40));
+        desk.drag(first, (at.x.into(), at.y.into()));
+        desk.windows[*slot].2.set_maximized();
+        desk.pump();
+        desk.button(ButtonState::Released);
+        desk.pump();
+        desk.draw(*slot);
+        settle(&mut desk);
+        fills(&mut desk, *slot, first, Maximised, false);
+        desk.glide();
+        assert_eq!(places(&desk), before);
+    });
 }

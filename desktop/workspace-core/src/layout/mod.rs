@@ -277,6 +277,8 @@ pub enum Spot {
     Tile(tiled::TileSpot),
     Lane(smeary::LaneSpot),
     Group(chill::GroupSpot),
+    /// None any more: it went to another screen meanwhile, and joins the windows there.
+    Moved,
 }
 
 /// What lies before and after something in a row, the nearest first.
