@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { barPopover, gapOffset, MENU_GAP } from '../popover.js';
+import { acrossBar, barPopover, gapOffset, MENU_GAP } from '../popover.js';
 
 const Gtk = { PositionType: { LEFT: 'left', RIGHT: 'right', TOP: 'top', BOTTOM: 'bottom' } };
 class Widget {
@@ -73,3 +73,12 @@ assert.deepEqual(open(overlay, 'bottom', { x: 300, y: 20, width: 1, height: 1 })
 const menu = open(button, 'bottom');
 assert.deepEqual(open(new Widget(menu, [10, 10, 80, 30]), 'bottom').offset, [0, 0]);
 assert.deepEqual(gapOffset(Gtk, Object.assign(new Gtk.Popover({}), { parent: new Widget(null, [0, 0, 9, 9]) })), [0, 0]);
+
+// A menu that another window carries starts at the same place past the bar.
+{
+    const bar = { x: 100, y: 14, width: 800, height: 52 };
+    const rect = acrossBar(bar, { x: 300.4, y: 30 }, true);
+    assert.deepEqual(rect, { x: 300, y: 14 - MENU_GAP, width: 1, height: 52 + 2 * MENU_GAP });
+    const side = acrossBar({ x: 6, y: 200, width: 44, height: 600 }, { x: 20, y: 333.6 }, false);
+    assert.deepEqual(side, { x: 6 - MENU_GAP, y: 334, width: 44 + 2 * MENU_GAP, height: 1 });
+}

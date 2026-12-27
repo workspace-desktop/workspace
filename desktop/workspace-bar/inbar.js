@@ -222,10 +222,13 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
         const pop = barPopover(Gtk);
         pop.add_css_class('workspace-menu');
         pop.add_css_class('workspace-context-menu');
-        pop.set_parent(overlay);
         pop.set_autohide(true);
-        pop.set_position(positionAway(Gtk, edge()));
-        pop.set_pointing_to(new Gdk.Rectangle({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 }));
+        // The tray lies over the bar, so its window carries the menu while it is open.
+        if (!insert.openMenu(pop, x, y)) {
+            pop.set_parent(overlay);
+            pop.set_position(positionAway(Gtk, edge()));
+            pop.set_pointing_to(new Gdk.Rectangle({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 }));
+        }
         pop.connect('closed', () => pop.unparent());
         return pop;
     }

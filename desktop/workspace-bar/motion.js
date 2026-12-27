@@ -7,7 +7,7 @@
  * speed, so nothing jumps.
  */
 export class Spring {
-    constructor(value, { hz = 2.2, damping = 0.68 } = {}) {
+    constructor(value, { hz = 4, damping = 0.75 } = {}) {
         this.value = value;
         this.to = value;
         this.speed = 0;
@@ -66,8 +66,8 @@ export const easeInOut = (v) => {
 };
 
 /** How long a part is in the air, and how far apart several icons start. */
-export const FLY = 0.31;
-export const FLY_APART = 0.033;
+export const FLY = 0.2;
+export const FLY_APART = 0.02;
 
 /**
  * Where a flying part is after `t` seconds: `along` the bar it speeds up and
