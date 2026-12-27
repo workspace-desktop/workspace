@@ -2,7 +2,7 @@
 // screenshots go (config.json `screenshots`, read by workspace-shot at each capture).
 
 import { AskDialog, confirmDialog } from '../lib/dialog.js';
-import { delayControl, idleReadable, locksItself, saveIdle } from '../lib/idle.js';
+import { delayControl, idleReadable, locksItself, saveIdle, UNREADABLE } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -520,28 +520,27 @@ function build(ctx) {
             activeBadge()),
     ]));
     const lockDelay = delayControl(ctx, 'lockMinutes');
-    lockDelay.set_sensitive(locksItself());
+    const lockHint = 'Require your password after inactivity';
     let reverting = false;
-    const automatic = switchRow('Automatic screen lock', 'Require your password after inactivity', locksItself(), (on, sw) => {
+    const automatic = switchRow('Automatic screen lock', lockHint, locksItself(), (on) => {
         if (reverting) return;
-        if (!saveIdle(ctx, { automaticLock: on })) {
-            reverting = true;
-            sw.set_active(locksItself());
-            reverting = false;
-        }
-        lockDelay.set_sensitive(sw.get_active());
+        if (saveIdle(ctx, { automaticLock: on })) lockDelay.set_sensitive(on);
+        else showLock(!on);
     }, on);
-    // Without an answer here, "Screen blank" on the Power page decides.
-    on(widget, 'map', () => {
+    // Without an answer here, "Screen blank" on the Power page decides. While nobody can read
+    // config.json the switch says what it said before.
+    function showLock(before = automatic._switch.get_active()) {
         const readable = idleReadable();
-        automatic.set_sensitive(readable);
-        if (!readable) return;
-        const locks = locksItself();
+        const locks = readable ? locksItself() : before;
         reverting = true;
         automatic._switch.set_active(locks);
         reverting = false;
-        lockDelay.set_sensitive(locks);
-    });
+        automatic.set_sensitive(readable);
+        automatic._subtitle.set_label(readable ? lockHint : UNREADABLE);
+        lockDelay.set_sensitive(readable && locks);
+    }
+    showLock();
+    on(widget, 'map', () => showLock());
     box.append(group('Screen lock', [
         automatic,
         row('Lock after', 'Time since the last input. The screen dims ten seconds before it locks.', lockDelay),

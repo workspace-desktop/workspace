@@ -14,6 +14,8 @@ export function idleReadable() {
     return activeConfig() !== 'corrupt';
 }
 
+export const UNREADABLE = 'Workspace cannot read config.json and keeps the settings it read last.';
+
 /** Whether the screen locks by itself. Core decides the same way: without an answer from the
  *  user it does, unless the screen stays on for good and the computer never goes to sleep. */
 export function locksItself() {

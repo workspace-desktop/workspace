@@ -1,7 +1,7 @@
 // Power reads the battery status from UPower and switches profiles through
 // power-profiles-daemon. The compositor reads the idle delay from config.json.
 
-import { delayControl, idleOptions, idleReadable, locksItself, saveIdle, watchIdle } from '../lib/idle.js';
+import { delayControl, idleOptions, idleReadable, locksItself, saveIdle, UNREADABLE, watchIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -146,8 +146,8 @@ export function displayGroup(ctx) {
     let supported = false;
     let blocker = '';
     function syncBlank() {
-        if (!idleReadable()) return;
-        blank._subtitle.set_label(idleOptions().blankMinutes !== 0 ? blankHint
+        blank._subtitle.set_label(!idleReadable() ? UNREADABLE
+            : idleOptions().blankMinutes !== 0 ? blankHint
             : locksItself() ? 'The screen stays on. It still locks after inactivity, as set in Privacy & security.'
             : 'The screen stays on and does not lock by itself.');
     }
