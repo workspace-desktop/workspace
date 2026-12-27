@@ -1,7 +1,7 @@
 // Power reads the battery status from UPower and switches profiles through
 // power-profiles-daemon. The compositor reads the idle delay from config.json.
 
-import { delayControl, idleOptions, saveIdle, watchIdle } from '../lib/idle.js';
+import { delayControl, idleOptions, idleReadable, locksItself, saveIdle, UNREADABLE, watchIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -136,16 +136,23 @@ export function displayGroup(ctx) {
             }
             sync();
         });
-    const card = group('Display', [
-        row('Screen blank', 'Dim the screen ten seconds before turning it off after inactivity',
-            delayControl(ctx, 'blankMinutes', opts)),
-        video, action, delay,
-    ]);
+    const blankMenu = delayControl(ctx, 'blankMinutes', opts);
+    const blank = row('Screen blank', 'Dim the screen ten seconds before turning it off after inactivity',
+        blankMenu);
+    const blankHint = blank._subtitle.label;
+    const card = group('Display', [blank, video, action, delay]);
     action._dropdown.set_sensitive(false);
     setRowVisible(delay, false);
     let supported = false;
     let blocker = '';
+    function syncBlank() {
+        blank._subtitle.set_label(!idleReadable() ? UNREADABLE
+            : idleOptions().blankMinutes !== 0 ? blankHint
+            : locksItself() ? 'The screen stays on. It still locks after inactivity, as set in Privacy & security.'
+            : 'The screen stays on and does not lock by itself.');
+    }
     function sync() {
+        syncBlank();
         const sleep = action._dropdown.get_selected() === 1;
         const showDelay = sleep && supported;
         if (showDelay && !delayMenu) {
@@ -159,6 +166,8 @@ export function displayGroup(ctx) {
             : !sleep ? 'Programs can keep working while you are away.'
             : blocker || 'Workspace locks the screen before sleep. Programs resume when you wake the computer.');
     }
+    blankMenu.connect('notify::selected', syncBlank);
+    syncBlank();
     watchIdle(ctx, card, (app, canSleep, waiting) => {
         video._subtitle.set_label(app ? `${app} is keeping the screen on.` : hint);
         supported = !!canSleep;
