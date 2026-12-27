@@ -608,7 +608,7 @@ impl WorkspaceCore {
         }
     }
 
-    /// A window whose app has not drawn the size of its tile yet can reach over the next
+    /// A window whose app has not drawn the size of a tile yet can reach over the next
     /// screen with its picture. It stays on its own screen until the app draws, as after a
     /// move to it. A lane can be out of view: what counts is where [`layout::unscroll`] would
     /// put it.

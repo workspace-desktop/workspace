@@ -1330,7 +1330,7 @@ impl Layout for Smeary {
             super::shed_tiled_states(window);
             // The strip can have scrolled it past the edge of the screen, or out of view.
             if let Some(at) = lane {
-                let rect = Rectangle::new(at, super::planned_size(window));
+                let rect = Rectangle::new(at, super::larger_size(window));
                 let inside = Self::inside(rect, Self::working(area)).loc;
                 if inside != at {
                     space.map_element(window.clone(), inside, false);
