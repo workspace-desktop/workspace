@@ -611,23 +611,22 @@ impl WorkspaceCore {
             return;
         }
         let stack: Vec<Window> = self.space.elements().cloned().collect();
-        let parents = layout::parents(&stack);
+        let mut parent_of = layout::parents(&stack);
         let fills = |i: usize| crate::screenfit::fill_of(&stack[i]).is_some();
         let tile = |i: usize| self.is_tile(&stack[i]);
-        let covered = |i: usize| tile(i) && layout::is_covered(&stack[i]);
-        // Whether the tile comes in front with `filled`. Not over a dialog that stays.
-        let comes = |i: usize| {
-            filled.is_some_and(|f| {
-                let up = std::iter::successors(parents[i], |p| parents[*p]);
-                let mut up = up.take(stack.len());
-                let end = up.find(|p| stack[*p] == *f || fills(*p) || covered(*p));
-                end.is_some_and(|p| stack[p] == *f)
-            }) && !covered(i)
-        };
-        let stays = |i: usize| fills(i) || (tile(i) && !comes(i));
-        // First those behind their windows. When one of them comes in front, the others count
-        // too: a tile does not go along with its own window.
-        let mut parent_of = parents.clone();
+        // The tiles that come in front with `filled`: not a tab that is covered, and nothing
+        // over a dialog that stays.
+        let mut comes = vec![false; stack.len()];
+        if let Some(at) = filled.and_then(|f| stack.iter().position(|w| w == f)) {
+            let covered = |i: usize| layout::is_covered(&stack[i]) && tile(i);
+            let stay: Vec<_> = (0..stack.len()).map(|i| fills(i) || covered(i)).collect();
+            for (i, _) in layout::chill::dialog_tree(&parent_of, &stay, &[at], usize::MAX) {
+                comes[i] = true;
+            }
+        }
+        let stays = |i: usize| fills(i) || (tile(i) && !comes[i]);
+        // First those behind their window. Then the ones already in front, so that a tile does
+        // not go along when its window comes forward.
         for behind in [true, false] {
             for (i, parent) in parent_of.iter_mut().enumerate() {
                 if parent.is_some_and(|p| (p > i) == behind) && stays(i) {

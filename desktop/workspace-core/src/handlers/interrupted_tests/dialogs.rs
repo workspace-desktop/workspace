@@ -230,30 +230,42 @@ fn a_tile_stays_behind_its_floating_window() {
     });
 }
 
-/// The window and its dialog are tabs of one tile that is as large as the screen. Their apps do
-/// not say that they are opaque.
+/// A window and its dialog, tabs of one tile that is as large as the screen. The app of the
+/// window says that it is `opaque` or does not. The dialog is in front.
+fn tabs(opaque: bool) -> (Desk, [(usize, Window); 2]) {
+    let mut desk = Desk::new("tiled");
+    desk.point(MIDDLE);
+    let (slot, window) = desk.open();
+    let (over, dialog) = desk.open();
+    for slot in [slot, over] {
+        desk.draw(slot);
+    }
+    let area = desk.state().space.element_geometry(&window).unwrap();
+    let middle = area.loc + Point::from((area.size.w / 2, area.size.h / 2));
+    desk.state().end_drag_tile(&dialog, middle.to_f64());
+    desk.pump();
+    if opaque {
+        let (compositor, q) = (desk.app.compositor.clone().unwrap(), desk.queue.handle());
+        let region = compositor.create_region(&q, ());
+        region.add(0, 0, 2000, 2000);
+        desk.windows[slot].0.set_opaque_region(Some(&region));
+    }
+    for slot in [slot, over] {
+        desk.draw(slot);
+    }
+    assert_eq!(desk.at(&window), desk.at(&dialog), "tabs");
+    let parent = desk.windows[slot].2.clone();
+    desk.windows[over].2.set_parent(Some(&parent));
+    desk.windows[over].0.commit();
+    desk.pump();
+    (desk, [(slot, window), (over, dialog)])
+}
+
+/// The apps do not say that they are opaque.
 #[test]
 fn the_user_can_choose_between_a_fullscreen_window_and_a_tab() {
     with_test_layout(in_place(), || {
-        let mut desk = Desk::new("tiled");
-        desk.point(MIDDLE);
-        let (slot, window) = desk.open();
-        let (over, dialog) = desk.open();
-        for slot in [slot, over] {
-            desk.draw(slot);
-        }
-        let area = desk.state().space.element_geometry(&window).unwrap();
-        let middle = area.loc + Point::from((area.size.w / 2, area.size.h / 2));
-        desk.state().end_drag_tile(&dialog, middle.to_f64());
-        desk.pump();
-        for slot in [slot, over] {
-            desk.draw(slot);
-        }
-        assert_eq!(desk.at(&window), desk.at(&dialog), "tabs");
-        let parent = desk.windows[slot].2.clone();
-        desk.windows[over].2.set_parent(Some(&parent));
-        desk.windows[over].0.commit();
-        desk.pump();
+        let (mut desk, [(_, window), (_, dialog)]) = tabs(false);
         desk.state().set_compositor_fullscreen(&window, true);
         below(&mut desk, &window, &dialog, "fullscreen");
         assert!(!crate::layout::is_covered(&dialog));
@@ -261,6 +273,22 @@ fn the_user_can_choose_between_a_fullscreen_window_and_a_tab() {
         below(&mut desk, &dialog, &window, "chosen while fullscreen");
         click(&mut desk, &dialog);
         below(&mut desk, &window, &dialog, "the dialog is chosen");
+    });
+}
+
+/// The user has chosen the tab of the window, which hides that of the dialog.
+#[test]
+fn a_covered_tab_does_not_come_in_front_of_a_fullscreen_window() {
+    with_test_layout(in_place(), || {
+        let (mut desk, [(slot, window), (_, dialog)]) = tabs(true);
+        desk.focus(&window);
+        desk.state().arrange_all();
+        desk.pump();
+        desk.draw(slot);
+        desk.state().arrange_all();
+        assert!(crate::layout::is_covered(&dialog));
+        desk.state().set_compositor_fullscreen(&window, true);
+        below(&mut desk, &dialog, &window, "fullscreen");
     });
 }
 
