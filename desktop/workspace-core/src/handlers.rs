@@ -218,6 +218,7 @@ impl CompositorHandler for WorkspaceCore {
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
         let mut opened_hidden = None;
+        let mut out_of_sight = None;
         let mut new_size = false;
 
         if !is_sync_subsurface(surface) {
@@ -242,7 +243,7 @@ impl CompositorHandler for WorkspaceCore {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|held| window.geometry().size != held.drawn)
+                        .is_some_and(|held| held.ends(window))
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -287,34 +288,29 @@ impl CompositorHandler for WorkspaceCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
-                        // It now has a size, which its layout needs to place it.
-                        crate::layout::chill::on_commit(&stashed);
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                         opened_hidden = Some(stashed.clone());
                     }
                 }
-                // It was given a size with its place: its exemption ends as above.
-                if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
-                    if let Some(held) = self.reconcile_exempt.get(&id).copied() {
-                        crate::layout::chill::on_commit(&stashed);
-                        if stashed.geometry().size != held.drawn {
-                            self.reconcile_exempt.remove(&id);
-                        }
-                    }
-                }
-            } else if let Some(m) = self
+                out_of_sight = Some(stashed);
+            } else if let Some(minimized) = self
                 .minimized
                 .iter()
-                .find(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .map(|m| &m.window)
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
-                forget_last_size(&m.window);
+                forget_last_size(minimized);
                 // A minimised window is listed too, and can retitle itself while
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
+                out_of_sight = Some(minimized.clone());
             }
         }
 
+        if let Some(window) = out_of_sight {
+            self.committed_out_of_sight(&window, opened_hidden.is_some());
+        }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
         }
@@ -2947,6 +2943,27 @@ impl WorkspaceCore {
                     self.pending_forward = None;
                 }
             }
+        }
+    }
+
+    /// A stashed or minimised window has committed, its `first` picture or another one. The
+    /// layout needs its size to place it after the first one, and in place of a size that is an
+    /// old one. Its reconcile exemption ends as that of a window in sight does. That of a
+    /// minimised one can be left from an earlier move, and counts only for an old picture. In all
+    /// other cases the window keeps the size it was hidden with: one that grows could have its
+    /// middle on the next screen, and would come up there.
+    fn committed_out_of_sight(&mut self, window: &Window, first: bool) {
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        let held = self.reconcile_exempt.get(&id);
+        let minimized = self.minimized.iter().any(|m| m.window == *window);
+        let waits = held.is_some_and(|held| held.old_picture || !minimized);
+        if first || waits || crate::layout::chill::has_old_size(window) {
+            crate::layout::chill::on_commit(window);
+        }
+        if held.is_some_and(|held| held.ends(window)) {
+            self.reconcile_exempt.remove(&id);
         }
     }
 

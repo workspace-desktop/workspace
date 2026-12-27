@@ -2162,6 +2162,16 @@ pub struct Held {
     pub drawn: Size<i32, Logical>,
     /// Whether it was given a size with its place.
     pub sized: bool,
+    /// Whether it is about its app's old picture alone. A new one ends it at any size.
+    pub old_picture: bool,
+}
+
+impl Held {
+    /// Whether the app of `window` has drawn what this waited for.
+    pub fn ends(&self, window: &Window) -> bool {
+        window.geometry().size != self.drawn
+            || self.old_picture && !chill::shows_old_picture(window)
+    }
 }
 
 /// The size `window` was given with its place, while `held` has it: its app has not drawn

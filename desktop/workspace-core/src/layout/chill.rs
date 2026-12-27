@@ -683,7 +683,7 @@ impl Chill {
             let (was, size) = self
                 .deferred
                 .remove(&id)
-                .unwrap_or((None, w.geometry().size));
+                .unwrap_or_else(|| (None, size_ahead(&w)));
             self.place(space, area, &w, size, was);
         }
     }
@@ -809,7 +809,7 @@ impl Layout for Chill {
         // Back from being minimised, or handed over from another screen: it joins
         // the group like a new window, at the size Floating::adopt capped it to
         // (its configure asks the client for that size).
-        let size = super::fit_within(window.geometry().size, area.rect.size);
+        let size = super::fit_within(size_ahead(&window), area.rect.size);
         let was = space.element_location(&window);
         self.inner.adopt(space, area, window.clone(), floating);
         let sized = size.w > 0 && size.h > 0;
@@ -963,7 +963,7 @@ impl Layout for Chill {
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
         // Its app can have taken note of the end of a maximise long before it draws that.
-        let size = size_in_group(window).unwrap_or_else(|| window.geometry().size);
+        let size = size_ahead(window);
         self.place(space, area, window, size, was)
     }
 
@@ -998,7 +998,7 @@ impl Layout for Chill {
         if why == Settled::Dropped {
             self.note_drop(space, area, window);
         }
-        let now = Rectangle::new(loc, window.geometry().size);
+        let now = Rectangle::new(loc, size_ahead(window));
         // The drop or resize arranges the whole group in the space the snaps
         // leave free now, so the arrange after it has nothing left to re-centre.
         let snapped = snapped_on(space, area);
@@ -1368,7 +1368,17 @@ pub fn on_commit(window: &Window) {
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
         note_picture(window);
+    } else if !shows_old_picture(window) {
+        if let Some(drawn) = window.user_data().get::<DrawnFilling>() {
+            drawn.0.take();
+        }
     }
+}
+
+/// Whether the size that `window` has for the compositor is that of such an old picture.
+pub fn has_old_size(window: &Window) -> bool {
+    let drawn = window.user_data().get::<DrawnFilling>();
+    drawn.is_some_and(|d| d.0.borrow().is_some())
 }
 
 /// `window` is about to have another size than the one in the picture it has now.
@@ -1389,12 +1399,19 @@ fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
         return super::asked_size(window);
     }
     // An app that was not told a size can keep the one it has.
-    let filling = window.user_data().get::<DrawnFilling>();
-    let old = filling.is_some_and(|drawn| {
-        let drawn = drawn.0.borrow();
-        drawn.is_some() && *drawn == picture(window)
-    });
+    let old = shows_old_picture(window);
     super::asked_size(window).filter(|_| old).or(Some(size))
+}
+
+/// Whether the app of `window` still draws it filling the screen, or has not drawn since.
+pub fn shows_old_picture(window: &Window) -> bool {
+    let top = window.toplevel();
+    let filling = window.user_data().get::<DrawnFilling>();
+    top.is_some_and(|top| fills_screen(&top.current_state()))
+        || filling.is_some_and(|drawn| {
+            let drawn = drawn.0.borrow();
+            drawn.is_some() && *drawn == picture(window)
+        })
 }
 
 /// [`size_in_group`], or the size `window` was drawn with when it has none there.
@@ -1797,7 +1814,7 @@ fn apply_moves(
     // up. Other screens' windows keep their order among themselves; this screen's
     // end up above them in the shared stack, which no screen shows.
     let on_screen = |w: &Window| {
-        let size = size_in_group(w).unwrap_or_else(|| w.geometry().size);
+        let size = size_ahead(w);
         space
             .element_location(w)
             .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, size))))
