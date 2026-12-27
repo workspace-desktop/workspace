@@ -1472,6 +1472,45 @@ fn a_press_does_not_go_to_a_window_that_is_not_there_any_more() {
     assert_eq!(pointer.current_focus(), None);
 }
 
+/// An app has a menu open in one tile. The other one, under the resting pointer, closes, and
+/// the first gets its place. A press there is for the first tile, not for what was between.
+#[test]
+fn a_press_with_an_open_menu_goes_to_the_tile_that_grew() {
+    use smithay::desktop::{PopupManager, PopupPointerGrab};
+    use smithay::input::pointer::Focus;
+    let mut desk = Desk::new("tiled");
+    let (first, left) = opens(&mut desk, "DP-1");
+    let (second, _) = opens(&mut desk, "DP-1");
+    desk.draw(first);
+    desk.glide();
+    let surface = desk.new_menu(first, (100, 100).into());
+    let left = left.toplevel().unwrap().wl_surface().clone();
+    let (menu, _) = PopupManager::popups_for_surface(&left).next().unwrap();
+    let serial = SERIAL_COUNTER.next_serial();
+    let state = desk.state();
+    let seat = state.seat.clone();
+    let grab = state.popups.grab_popup(left.clone(), menu, &seat, serial);
+    let grab = grab.ok().unwrap();
+    let pointer = seat.get_pointer().unwrap();
+    pointer.set_grab(state, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+    state.popup_grab = Some(grab);
+    surface.commit();
+    desk.pump();
+    desk.point((960.0, 400.0));
+    desk.state().refresh_pointer_focus();
+    assert!(pointer.current_focus().is_some_and(|on| on != left));
+    desk.windows[second].2.destroy();
+    desk.windows[second].1.destroy();
+    desk.pump();
+    assert_eq!(pointer.current_focus(), None);
+    desk.draw(first);
+    desk.pump();
+    mouse_button(desk.state(), true);
+    assert_eq!(pointer.current_focus(), Some(left));
+    // A press that goes nowhere ends the grab, and only then is there a look under the pointer.
+    assert!(crate::popupfocus::menu_has(&pointer));
+}
+
 /// The app of a tile draws a smaller size while the window is hidden. The user has it back and
 /// opens another tile beside it. When that closes, the first draws the size it had the last time
 /// it was to be seen.

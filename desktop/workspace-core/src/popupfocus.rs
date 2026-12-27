@@ -111,6 +111,13 @@ pub fn press_leaves_menu<C: PartialEq>(
     }
 }
 
+/// Whether the grab of a menu has `pointer`, also one that its app has closed.
+pub(crate) fn menu_has(pointer: &smithay::input::pointer::PointerHandle<WorkspaceCore>) -> bool {
+    pointer
+        .with_grab(|_, g| g.is::<smithay::desktop::PopupPointerGrab<WorkspaceCore>>())
+        .unwrap_or(false)
+}
+
 impl WorkspaceCore {
     /// Note where the keyboard is as a menu takes it. A nested menu, or a menu that
     /// replaces a live one, keeps the place the first menu of the chain took it from:
@@ -133,10 +140,7 @@ impl WorkspaceCore {
         &self,
         pointer: &smithay::input::pointer::PointerHandle<WorkspaceCore>,
     ) -> bool {
-        let popup_pointer_grab = pointer
-            .with_grab(|_, g| g.is::<smithay::desktop::PopupPointerGrab<WorkspaceCore>>())
-            .unwrap_or(false);
-        if !popup_pointer_grab {
+        if !menu_has(pointer) {
             return false;
         }
         // The app closed its menu and the pointer has not moved since. What is left
