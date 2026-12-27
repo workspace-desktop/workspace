@@ -456,8 +456,6 @@ impl WorkspaceCore {
             return;
         };
         note.workspace = from;
-        // Its own workspace had a layout of its own. What it was there says nothing.
-        note.mark = None;
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).
@@ -656,31 +654,31 @@ impl WorkspaceCore {
         self.queue_redraw();
     }
 
-    /// The user gave these windows another layout, or let one float or not. What is noted about
-    /// one that is now a tile, or no tile any more, goes by how it looks now. The rest stays,
-    /// so a float still gets back the place it had.
+    /// The user gave these windows another layout, or let one float or not, while a change waits
+    /// for a yes. What is noted about one that is now a tile, or no tile any more, goes by how it
+    /// looks now. The rest stays, so a float still gets back the place it had.
     pub(crate) fn note_anew(&mut self, ids: &[WinId]) {
-        if self.away.is_empty() && self.unconfirmed.is_none() {
+        if self.unconfirmed.is_none() {
             return;
         }
-        let now = self.note_places().windows;
-        let mut books = vec![&mut self.away];
-        if let Some(before) = &mut self.unconfirmed {
-            books.extend([&mut before.places, &mut before.away]);
-        }
+        let mut now = self.note_places().windows;
+        let Some(before) = &mut self.unconfirmed else {
+            return;
+        };
         let looks = |a: &Away| {
             let tile = a.floats() == Some(false);
             (tile, a.fill, a.compositor_fullscreen, a.snap.is_some())
         };
-        for now in ids.iter().filter_map(|id| Some((id, now.get(id)?))) {
-            for note in books.iter_mut().filter_map(|book| book.get_mut(now.0)) {
-                if looks(note) != looks(now.1) {
-                    *note = Away {
-                        identity: std::mem::take(&mut note.identity),
-                        workspace: note.workspace,
-                        ..now.1.clone()
-                    };
-                }
+        for id in ids {
+            let (Some(note), Some(now)) = (before.places.get_mut(id), now.remove(id)) else {
+                continue;
+            };
+            if looks(note) != looks(&now) {
+                *note = Away {
+                    identity: std::mem::take(&mut note.identity),
+                    workspace: note.workspace,
+                    ..now
+                };
             }
         }
     }
