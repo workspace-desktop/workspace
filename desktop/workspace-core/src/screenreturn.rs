@@ -310,8 +310,11 @@ pub fn remember_away(
     };
     let screens = crate::udev::screens(space);
     let mut remember = |window: &Window, loc: Point<i32, Logical>, workspace: &Workspace| {
+        // A hidden workspace can still have the strip of a screen that is off.
+        let live = |name: &&str| space.outputs().any(|o| o.name() == *name);
         let strip = crate::layout::window_state(window)
-            .and_then(|s| crate::layout::strip_of(workspaces, s.id, loc));
+            .and_then(|s| crate::layout::strip_of(workspaces, s.id, loc))
+            .filter(live);
         let here = strip.map(|name| name == output.name()).unwrap_or_else(|| {
             crate::udev::goes_with(dead, crate::udev::box_at(held, window, loc), &screens)
         });

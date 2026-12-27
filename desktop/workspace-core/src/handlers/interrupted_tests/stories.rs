@@ -94,11 +94,14 @@ fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
         });
         all.collect::<Vec<_>>()
     });
-    if story.end == End::Revert {
+    let fills = matches!(story.does, Does::FillsItsRoom | Does::FillsItsScreen);
+    if story.end == End::Revert && !fills {
         return with == without;
     }
     // A monitor that goes or comes takes windows along. The order in which they reach a
-    // screen says which tile each one gets, and where Chill puts it.
+    // screen says which tile each one gets, and where Chill puts it. That is also so for the
+    // windows next to one that fills the screen: a layout forgets the order of windows that
+    // leave its screen for a moment while it does not place them.
     let tiles = |all: &[Seen]| {
         let tiles = all.iter().filter(|w| tile(w));
         let mut tiles: Vec<_> = tiles.map(|w| (w.at, w.asked, w.size)).collect();
@@ -499,12 +502,23 @@ impl Story {
         };
         let mut steps = vec![on(&self.confirmed, false)];
         steps.extend(self.trial.iter().map(|scales| on(scales, false)));
+        // A screen that was off before and comes on for the trial takes windows that waited for
+        // it. They do not always get their old tile back.
+        let off = |i: usize| self.confirmed[i].is_none();
+        if (0..3).any(|i| off(i) && self.trial.iter().any(|scales| scales[i].is_some())) {
+            return false;
+        }
         let tiles = matches!(self.mode, "mixed" | "tiled" | "smeary");
         // A maximised tile ends that when another tile comes to its screen.
         let company = steps
             .windows(2)
             .any(|two| (0..3).any(|i| two[0][i] && !two[1][i]));
         if tiles && self.does == Does::FillsItsRoom && company {
+            return false;
+        }
+        // A fullscreen window has a workspace of its own, so the others are hidden meanwhile.
+        // Hidden tiles that move to another screen and back can end in another tile or lane.
+        if self.does == Does::FillsItsScreen && (company || (0..3).any(off)) {
             return false;
         }
         steps.push(on(&self.confirmed, true));
