@@ -1307,6 +1307,12 @@ impl Layout for Smeary {
         self.lane_of(win).and(self.placed.get(&win).copied())
     }
 
+    fn shift_lanes(&mut self, by: Point<i32, Logical>) {
+        for at in self.placed.values_mut() {
+            *at += by;
+        }
+    }
+
     fn toggle_float(&mut self, space: &mut Space<Window>, area: LayoutArea, window: &Window) {
         let Some(id) = window_state(window).map(|s| s.id) else {
             return;

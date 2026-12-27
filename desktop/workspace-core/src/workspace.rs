@@ -1169,12 +1169,22 @@ impl WorkspaceCore {
     /// screens follow it again, as "Same as the main screen" says. A live home
     /// keeps the rule, and internal rebuilds (a window moved in) never clear it.
     pub fn set_workspace_layout_by_user(&mut self, idx: usize, kind: LayoutKind) {
+        let was = self.workspaces.get(idx).map(|ws| ws.kind);
         if let Some(ws) = self.workspaces.get_mut(idx) {
             if !ws.fullscreen_home {
                 ws.opened_as_home = false;
             }
         }
         self.set_workspace_layout(idx, kind);
+        if was.is_none_or(|was| was == kind) {
+            return;
+        }
+        let shown = (idx == self.active_workspace).then(|| self.space.elements());
+        let hidden = self.workspaces[idx].stashed.iter().map(|(w, _)| w);
+        let windows = shown.into_iter().flatten().chain(hidden);
+        let ids = windows.filter_map(|w| Some(layout::window_state(w)?.id));
+        let ids: Vec<_> = ids.collect();
+        self.note_anew(&ids);
     }
 
     /// Toggle the keyboard-focused window between tiled and floating (Mixed mode).
@@ -1216,6 +1226,11 @@ impl WorkspaceCore {
             self.hold_picture(&window);
         }
         self.arrange_all();
+        if let Some(state) = layout::window_state(&window) {
+            if floats_after != floats_before {
+                self.note_anew(&[state.id]);
+            }
+        }
         // Keep force_float consistent with this manual per-window choice: a window the
         // user just tiled is no longer force-floating (even if its app is pinned), so
         // the (frozen, now is_user_decided) flag matches reality.
@@ -1291,7 +1306,7 @@ impl WorkspaceCore {
                 layout::set_force_float(w, now_float);
             }
         }
-        let mut floated = Vec::new();
+        let (mut floated, mut toggled) = (Vec::new(), Vec::new());
         for w in &matching {
             layout::set_user_float(w, None);
             layout::set_force_float(w, now_float);
@@ -1309,6 +1324,7 @@ impl WorkspaceCore {
                 self.with_layout_on(&out, |layout, space, area| {
                     layout.toggle_float(space, area, w)
                 });
+                toggled.push(id);
                 if desired {
                     self.hold_picture(w);
                     floated.push(w.clone());
@@ -1316,6 +1332,7 @@ impl WorkspaceCore {
             }
         }
         self.arrange_all();
+        self.note_anew(&toggled);
         // Newly-floated windows (and the focused one) go on top so they aren't hidden
         // under older floats — arrange preserves existing float z-order otherwise.
         for w in &floated {
@@ -2978,6 +2995,7 @@ impl WorkspaceCore {
     pub(crate) fn leave_side_screen_homes(&mut self) {
         if self.fullscreen_origins.is_empty()
             || !crate::state::layout_config().workspaces_only_on_primary
+            || self.unconfirmed.is_some()
         {
             return;
         }

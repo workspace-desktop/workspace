@@ -43,6 +43,8 @@ mod group;
 mod keyboard;
 mod places;
 mod restore;
+mod screens;
+mod stories;
 mod strip;
 
 const LEFT: u32 = 0x110;
@@ -443,7 +445,7 @@ impl Desk {
         let state = self.state();
         let gone = state.space.output_geometry(&side).unwrap();
         let left = Rectangle::new((0, 0).into(), gone.size);
-        crate::udev::rehome_stranded(&mut state.space, gone, left);
+        crate::udev::rehome_stranded(&mut state.space, &state.reconcile_exempt, gone, left);
         state.space.unmap_output(&side);
         crate::udev::end_grabs_of_lost_screen(state);
         state.arrange_all();
@@ -454,32 +456,8 @@ impl Desk {
     /// What the hotplug code does with the windows of a screen that goes. `next`: the
     /// main screen in the arrangement the user saved for the monitors left.
     fn screen_goes(&mut self, name: &str, next: Option<&str>) -> Output {
-        let state = self.state();
-        let all = crate::udev::screens(&state.space);
-        let gone = state.space.outputs().find(|o| o.name() == name).cloned();
-        let gone = gone.unwrap();
-        let dead = state.space.output_geometry(&gone).unwrap();
-        state.displays.primary = next.map(str::to_string);
-        let dying = std::collections::HashSet::from([name.to_string()]);
-        let was_main = name == state.main_screen;
-        let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
-        let left = left.unwrap();
-        let (all_ws, open) = (&mut state.workspaces, state.active_workspace);
-        crate::layout::unscroll_from(all_ws, &mut state.space, open, name, dead);
-        crate::screenreturn::remember_away(
-            &mut state.away,
-            &state.reconcile_exempt,
-            &state.space,
-            &state.workspaces,
-            state.active_workspace,
-            &crate::screenreturn::output_identity(&gone, &state.displays),
-            dead,
-        );
-        crate::udev::rehome_stranded(&mut state.space, dead, left);
-        let held = &mut state.reconcile_exempt;
-        crate::udev::rehome_stashed(&mut state.workspaces, held, &all, dead, left);
-        state.space.unmap_output(&gone);
-        state.arrange_all();
+        let gone = unplug(self.state(), name, next);
+        self.state().arrange_all();
         self.pump();
         gone
     }
@@ -492,6 +470,34 @@ impl Desk {
         state.arrange_all();
         self.pump();
     }
+}
+
+fn unplug(state: &mut WorkspaceCore, name: &str, next: Option<&str>) -> Output {
+    let all = crate::udev::screens(&state.space);
+    let gone = state.space.outputs().find(|o| o.name() == name).cloned();
+    let gone = gone.unwrap();
+    let dead = state.space.output_geometry(&gone).unwrap();
+    state.displays.primary = next.map(str::to_string);
+    let dying = std::collections::HashSet::from([name.to_string()]);
+    let was_main = name == state.main_screen;
+    let left = crate::udev::rehome_target(&state.space, &state.displays, &dying, was_main);
+    let left = left.unwrap();
+    let (all_ws, open) = (&mut state.workspaces, state.active_workspace);
+    crate::layout::unscroll_from(all_ws, &mut state.space, open, name, dead);
+    crate::screenreturn::remember_away(
+        &mut state.away,
+        &state.reconcile_exempt,
+        &state.space,
+        &state.workspaces,
+        state.active_workspace,
+        &crate::screenreturn::output_identity(&gone, &state.displays),
+        &gone,
+    );
+    crate::udev::rehome_stranded(&mut state.space, &state.reconcile_exempt, dead, left);
+    let held = &mut state.reconcile_exempt;
+    crate::udev::rehome_stashed(&mut state.workspaces, held, &all, dead, left);
+    state.space.unmap_output(&gone);
+    gone
 }
 
 fn pump(
@@ -831,7 +837,6 @@ fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     let state = desk.state();
     state.space.map_element(w.clone(), (1500, 750), false);
     let side = state.space.outputs().find(|o| o.name() == "DP-2").unwrap();
-    let side = state.space.output_geometry(side).unwrap();
     let mut book = Default::default();
     let (held, space, all) = (&state.reconcile_exempt, &state.space, &state.workspaces);
     crate::screenreturn::remember_away(&mut book, held, space, all, 0, "side", side);
@@ -865,7 +870,8 @@ fn a_window_held_on_an_unplugged_screen_stays_in_reach() {
     desk.button(ButtonState::Released);
     let side = desk.data.state.space.output_geometry(&desk.side).unwrap();
     let left = Rectangle::new((0, 0).into(), side.size);
-    crate::udev::rehome_stranded(&mut desk.state().space, side, left);
+    let state = desk.state();
+    crate::udev::rehome_stranded(&mut state.space, &state.reconcile_exempt, side, left);
     desk.pump();
     desk.draw(slot);
     assert_eq!(desk.screen(&w).as_deref(), Some("DP-1"));
@@ -2276,16 +2282,16 @@ fn hidden_windows_of_a_screen_that_is_no_main_one_any_more_are_what_they_were() 
 
 /// Only the main screen has workspaces. A window of a hidden one leaves fullscreen in place, on
 /// the right of its screen, and its app has not drawn the old size yet. The user makes the
-/// other screen the main one, or fetches the window: it comes into view, in the layout of the
-/// screen it is on.
+/// other screen the main one, fetches the window, or minimises it and brings it back: it comes
+/// into view, in the layout of the screen it is on.
 #[test]
 fn a_hidden_window_joins_the_layout_of_its_own_screen() {
-    for fetched in [false, true] {
-        a_hidden_window_comes_into_view(fetched);
+    for way in ["the other screen is the main one", "fetched", "minimised"] {
+        a_hidden_window_comes_into_view(way);
     }
 }
 
-fn a_hidden_window_comes_into_view(fetched: bool) {
+fn a_hidden_window_comes_into_view(way: &str) {
     let config = serde_json::json!({
         "workspacesOnlyOnPrimary": true,
         "fullscreenToNewWorkspace": false,
@@ -2312,19 +2318,23 @@ fn a_hidden_window_comes_into_view(fetched: bool) {
 
         let id = window_state(&w).unwrap().id;
         let state = desk.state();
-        if fetched {
-            state.move_window_to_workspace(&w, 1);
-        } else {
-            state.displays.primary = Some("DP-2".into());
+        match way {
+            "fetched" => state.move_window_to_workspace(&w, 1),
+            "minimised" => {
+                state.set_window_state_by_id(id as u32, "minimized", true);
+                assert_eq!(state.minimized.len(), 1);
+                assert!(state.restore_window_by_id(id as u32));
+            }
+            _ => state.displays.primary = Some("DP-2".into()),
         }
         state.arrange_all();
-        assert!(desk.at(&w).is_some());
+        assert!(desk.at(&w).is_some(), "{way}");
         let state = desk.state();
         let layouts = &state.workspaces[state.active_workspace].layouts;
         let held = layouts.iter().filter(|(_, l)| l.tracks(id));
         let held: Vec<_> = held.map(|(on, l)| (on.as_str(), l.floats(id))).collect();
         // The window rules place a window that is fetched, so it is a tile there.
-        assert_eq!(held, [("DP-1", !fetched)]);
+        assert_eq!(held, [("DP-1", way != "fetched")], "{way}");
     });
 }
 

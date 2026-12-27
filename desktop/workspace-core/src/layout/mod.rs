@@ -653,6 +653,18 @@ where
     per_output
 }
 
+/// The screen whose strip has `win` in a lane at `at` ([`Layout::lane_place`]), on any
+/// workspace.
+pub(crate) fn strip_of(
+    workspaces: &[Workspace],
+    win: WinId,
+    at: Point<i32, Logical>,
+) -> Option<&str> {
+    let mut layouts = workspaces.iter().flat_map(|ws| &ws.layouts);
+    let (name, _) = layouts.find(|(_, layout)| layout.lane_place(win) == Some(at))?;
+    Some(name)
+}
+
 /// Put the windows in the lanes of the strips on `screen`, which is at `geo`, inside it, or
 /// only those that reach over `over`. For a strip or a screen that is about to go: after
 /// that, the place of a window says which screen it is on. `space` has the windows of the
@@ -911,6 +923,12 @@ pub trait Layout {
         Vec::new()
     }
 
+    /// The tile of `win`, an inactive tab's too, in a layout whose [`Self::arrange`]
+    /// maps a window only when its tile changed. The others report nothing.
+    fn tile_of(&self, _win: WinId) -> Option<Rectangle<i32, Logical>> {
+        None
+    }
+
     /// A press at `pos` landed on a tab: switch that stack's active window. Returns
     /// the now-active `WinId` (so the caller can re-arrange + focus it), or `None` if
     /// no tab was hit. Default: no tabs.
@@ -1059,6 +1077,10 @@ pub trait Layout {
     fn lane_place(&self, _win: WinId) -> Option<Point<i32, Logical>> {
         None
     }
+
+    /// The screen of a hidden workspace moved by `by`, and the windows in the lanes of
+    /// this layout's strip with it.
+    fn shift_lanes(&mut self, _by: Point<i32, Logical>) {}
 
     /// Whether `win` opened on this screen and waits for its first placement
     /// there, so its first sized commit must come here even when its centre lies
@@ -1921,6 +1943,7 @@ pub fn undecided_floats(parked: bool, window: Option<&Window>) -> bool {
 }
 
 /// Placement restored when the window leaves either fullscreen mode.
+#[derive(Clone, Debug)]
 pub(crate) struct PreFullscreen {
     pub rect: Rectangle<i32, Logical>,
     pub snap: Option<crate::snap::SnapRecord>,
@@ -1964,10 +1987,15 @@ pub(crate) fn set_prefullscreen_geometry(window: &Window, rect: Rectangle<i32, L
 /// Where `window` was before it went fullscreen, while it is. The note itself can be older:
 /// nobody takes it from a minimised window that leaves fullscreen.
 pub(crate) fn prefullscreen_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    prefullscreen(window).map(|p| p.rect)
+}
+
+/// Where a fullscreen window goes back to, and its edge snap there.
+pub(crate) fn prefullscreen(window: &Window) -> Option<PreFullscreen> {
     let toplevel = window.toplevel().filter(|_| is_fullscreen(window))?;
     with_states(toplevel.wl_surface(), |states| {
         let cell = states.data_map.get::<FullscreenCell>()?;
-        cell.borrow().as_ref().map(|p| p.rect)
+        cell.borrow().clone()
     })
 }
 
@@ -2190,6 +2218,14 @@ pub fn held_size(
 ) -> Option<Size<i32, Logical>> {
     let sized = held.get(&window_state(window)?.id)?.sized;
     asked_size(window).filter(|_| sized)
+}
+
+/// The size `window` is about to have. `held` as for [`held_size`].
+pub fn size_to_come(
+    held: &std::collections::HashMap<WinId, Held>,
+    window: &Window,
+) -> Size<i32, Logical> {
+    held_size(held, window).unwrap_or_else(|| planned_size(window))
 }
 
 /// Read the per-window [`WindowState`], if one has been minted for `window`.

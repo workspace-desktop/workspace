@@ -1139,7 +1139,7 @@ fn edge_margin() -> i32 {
 /// dock's band included ([`LayoutArea::clear`]), less the [`edge_margin`] all
 /// round. Every placement keeps windows inside it, the fallbacks included, so the
 /// pure functions below take it as the whole room they may use.
-fn room(area: LayoutArea) -> Rect {
+pub(crate) fn room(area: LayoutArea) -> Rect {
     inflate(area.clear, -edge_margin())
 }
 
@@ -1345,7 +1345,8 @@ fn as_it_was(id: WinId, then: &Group, now: &Group) -> bool {
 }
 
 /// The last picture that the app of a window drew while that filled the screen, or before it got
-/// a size with its place on a hidden workspace, until it draws another one.
+/// a size with its place on a hidden workspace or on a screen that changed, until it draws
+/// another one.
 #[derive(Default)]
 struct DrawnFilling(std::cell::RefCell<Option<Picture>>);
 
@@ -1369,9 +1370,7 @@ pub fn on_commit(window: &Window) {
     {
         note_picture(window);
     } else if !shows_old_picture(window) {
-        if let Some(drawn) = window.user_data().get::<DrawnFilling>() {
-            drawn.0.take();
-        }
+        forget_picture(window);
     }
 }
 
@@ -1385,6 +1384,13 @@ pub fn has_old_size(window: &Window) -> bool {
 pub fn note_picture(window: &Window) {
     let drawn = window.user_data().get_or_insert(DrawnFilling::default);
     *drawn.0.borrow_mut() = picture(window);
+}
+
+/// The size of the picture `window` has now counts again.
+pub fn forget_picture(window: &Window) {
+    if let Some(drawn) = window.user_data().get::<DrawnFilling>() {
+        drawn.0.take();
+    }
 }
 
 /// The size `window` has in the group. While its app still draws it filling the screen it is

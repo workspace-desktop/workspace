@@ -82,17 +82,21 @@ impl Strip {
         let beside = state.space.element_geometry(&self.beside).unwrap();
         for (x, y) in (0..13).flat_map(|x| (0..8).map(move |y| (x * 100 + 20, y * 100 + 20))) {
             let at = screen(other).loc + Point::from((x, y));
-            let found = state.window_under(at.to_f64()).map(|(w, _)| w);
-            let there = beside.contains(at).then_some(&self.beside);
-            assert_eq!(found, there, "{case} {at:?}: {places:?}");
+            if screen(other).contains(at) {
+                let found = state.window_under(at.to_f64()).map(|(w, _)| w);
+                let there = beside.contains(at).then_some(&self.beside);
+                assert_eq!(found, there, "{case} {at:?}: {places:?}");
+            }
             let at = screen(on).loc + Point::from((x, y));
-            let found = state.window_under(at.to_f64()).map(|(w, _)| w);
-            let there = |w: &&Window| state.space.element_geometry(w).unwrap().contains(at);
-            assert_eq!(
-                found,
-                self.lanes.iter().find(there),
-                "{case} {at:?}: {places:?}"
-            );
+            if screen(on).contains(at) {
+                let found = state.window_under(at.to_f64()).map(|(w, _)| w);
+                let there = |w: &&Window| state.space.element_geometry(w).unwrap().contains(at);
+                assert_eq!(
+                    found,
+                    self.lanes.iter().find(there),
+                    "{case} {at:?}: {places:?}"
+                );
+            }
         }
         for w in &self.lanes {
             assert!(state.shown_on(w, on) && !state.shown_on(w, other), "{case}");
@@ -110,7 +114,7 @@ impl Strip {
         ] {
             let bar = Rectangle::new(area.loc + Point::from(at), size.into());
             let hides = state.bar_overlaps_window(&other_output, area, bar);
-            assert!(!hides, "{case}: {places:?}");
+            assert!(!hides, "{case}: {places:?}, {beside:?} in {area:?}");
         }
         let bar = Rectangle::new(middle(beside), (4, 4).into());
         let hides = state.bar_overlaps_window(&other_output, area, bar);
@@ -594,6 +598,66 @@ fn a_strip_keeps_a_window_that_filled_the_screen_from_out_of_view() {
     play(true);
     let in_place = serde_json::json!({ "maximize": "inPlace" });
     crate::state::with_test_layout(in_place, || play(true));
+}
+
+/// Both screens get another scale or place, and maybe nobody says yes to that. A strip goes
+/// along with its screen, on a hidden workspace as it is, for its picture in the overview.
+#[test]
+fn a_strip_goes_along_with_its_screen() {
+    for (hidden, confirmed) in [(false, true), (false, false), (true, true), (true, false)] {
+        each(|mut strip, case| {
+            let case = format!("{case}, hidden {hidden}, confirmed {confirmed}");
+            strip.pan_over();
+            let side = strip.desk.side.clone();
+            let far = side.current_location();
+            let near = Point::<i32, Logical>::from((far.x / 2, far.y / 2));
+            if hidden {
+                strip.desk.state().activate_workspace(1);
+            }
+            // Where the hidden windows are on their screens.
+            let hidden_at = |strip: &Strip| {
+                let state = &strip.desk.data.state;
+                let corner = |name: &str| {
+                    let output = state.space.outputs().find(|o| o.name() == name).unwrap();
+                    state.space.output_geometry(output).unwrap().loc
+                };
+                let at = |(w, loc): &(Window, Point<i32, Logical>)| {
+                    let name = strip.screens[usize::from(*w == strip.beside)];
+                    assert_eq!(state.stash_screen(w, *loc), name, "{case}");
+                    *loc - corner(name)
+                };
+                let stashed = &state.workspaces[0].stashed;
+                stashed.iter().map(at).collect::<Vec<_>>()
+            };
+            let before = hidden_at(&strip);
+            assert_eq!(before.len(), if hidden { 5 } else { 0 }, "{case}");
+            strip.desk.state().note_before();
+            for (first, second, at) in [
+                (2.0, 1.0, (near.x, near.y)),
+                (1.0, 1.25, (far.x, far.y)),
+                (1.0, 1.25, (-far.x, -far.y)),
+            ] {
+                let screens = [("DP-1", first, (0, 0)), ("DP-2", second, at)];
+                strip.desk.change(&screens);
+                assert_eq!(hidden_at(&strip), before, "{case}");
+                if !hidden {
+                    strip.pan(0.0);
+                    strip.check(&format!("{case} {screens:?}"));
+                }
+            }
+            if !confirmed {
+                let old = [("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (far.x, far.y))];
+                strip.desk.change(&old);
+                strip.desk.state().undo_unconfirmed();
+                assert_eq!(hidden_at(&strip), before, "{case}");
+            }
+            strip.desk.state().activate_workspace(0);
+            // The apps hear only now how large the tiles are.
+            strip.desk.pump();
+            strip.pan(0.0);
+            strip.check(&case);
+        });
+    }
 }
 
 /// The user looks at another workspace and comes back.

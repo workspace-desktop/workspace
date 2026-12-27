@@ -614,6 +614,8 @@ fn to_screen(core: &mut WorkspaceCore, id: u32, target: Screen) -> Result<String
         core.unmaximize_request(top.clone());
     }
     core.snap_forget(&window);
+    // The user chose its screen, so it stays there.
+    core.forget_away(&window);
     let area = core.work_area_for(&name).rect;
     let size = layout::fit_within(window.geometry().size, area.size);
     let at = area.loc

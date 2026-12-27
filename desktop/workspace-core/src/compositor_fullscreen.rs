@@ -337,11 +337,14 @@ impl WorkspaceCore {
         // its maximise made keeps it.
         let maximize_owns = crate::layout::window_state(window)
             .is_some_and(|st| self.maximize_homes.contains(&st.id));
+        let leaves_home =
+            crate::workspace::unfullscreen_leaves_home(still_maximized, maximize_owns);
+        self.forget_fullscreen(window, still_maximized, leaves_home);
         let restore = prev.map(|crate::layout::PreFullscreen { rect, snap }| {
             (rect, (!still_maximized).then_some(snap).flatten())
         });
-        let returned = crate::workspace::unfullscreen_leaves_home(still_maximized, maximize_owns)
-            && self.return_from_fullscreen_workspace_with(window, restore.clone());
+        let returned =
+            leaves_home && self.return_from_fullscreen_workspace_with(window, restore.clone());
         if returned {
             // The bars come back now, not at the client's next commit (`crate::barhide`).
             crate::barhide::note_change(self);

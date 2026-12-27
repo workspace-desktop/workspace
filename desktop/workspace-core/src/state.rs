@@ -475,6 +475,12 @@ pub struct WorkspaceCore {
     /// Windows moved off a screen that went away, to put back when it returns
     /// (`crate::screenreturn`).
     pub away: std::collections::HashMap<crate::layout::WinId, crate::screenreturn::Away>,
+    /// The windows before an arrangement that still waits for the user's yes
+    /// (`DisplayState::pending_revert`).
+    pub unconfirmed: Option<crate::screenreturn::Before>,
+    /// The screens that are placed as copies of another one. `DisplayState::mirrors`
+    /// already has the next arrangement while this one still stands.
+    pub copies: std::collections::HashSet<String>,
     /// [`WorkspaceCore::layout_output_name`] at the last arrange. When that screen
     /// goes, the displays config already names the next one.
     pub main_screen: String,
@@ -1173,6 +1179,8 @@ impl WorkspaceCore {
             parked_origins: Vec::new(),
             maximize_homes: std::collections::HashSet::new(),
             away: std::collections::HashMap::new(),
+            unconfirmed: None,
+            copies: std::collections::HashSet::new(),
             main_screen: String::new(),
             side_kind: layout_config().new_workspaces,
             minimized: Vec::new(),
@@ -2675,22 +2683,27 @@ impl WorkspaceCore {
 
     /// The screen whose layout takes `window`. A large one can reach past the edge of a
     /// smaller screen with its middle. Then it is the one that has its top left corner, which
-    /// stays on a screen when a monitor goes (`udev::shifted_into`).
+    /// stays on a screen when a monitor goes (`udev::shifted_into`). One that fills its screen
+    /// always goes by that corner, as in `crate::screenfit`.
     pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
-        self.output_under_window(window).or_else(|| {
+        let by_middle = || self.output_under_window(window);
+        let by_corner = || {
             let corner = self.space.element_location(window)?.to_f64();
             let mirrors = &self.displays.mirrors;
             let mut screens = self.space.output_under(corner).map(|o| o.name());
             screens.find(|name| !mirrors.contains_key(name))
-        })
+        };
+        if crate::screenfit::fill_of(window).is_some() {
+            return by_corner().or_else(by_middle);
+        }
+        by_middle().or_else(by_corner)
     }
 
     /// The live screen whose strip has `window` in a lane at `loc`
-    /// ([`Layout::lane_place`]), on any workspace.
+    /// ([`crate::layout::strip_of`]).
     pub(crate) fn strip_screen(&self, window: &Window, loc: Point<i32, Logical>) -> Option<&str> {
         let id = crate::layout::window_state(window)?.id;
-        let mut layouts = self.workspaces.iter().flat_map(|ws| &ws.layouts);
-        let (name, _) = layouts.find(|(_, layout)| layout.lane_place(id) == Some(loc))?;
+        let name = crate::layout::strip_of(&self.workspaces, id, loc)?;
         let live = self.space.outputs().any(|o| o.name() == *name);
         (live && !self.displays.mirrors.contains_key(name)).then_some(name)
     }
@@ -3098,8 +3111,7 @@ impl WorkspaceCore {
 
     /// The size `window` is about to have.
     pub(crate) fn size_to_come(&self, window: &Window) -> Size<i32, Logical> {
-        crate::layout::held_size(&self.reconcile_exempt, window)
-            .unwrap_or_else(|| crate::layout::planned_size(window))
+        crate::layout::size_to_come(&self.reconcile_exempt, window)
     }
 
     /// The screen a STASHED window is on. A stash entry carries a global location and no
@@ -3108,8 +3120,14 @@ impl WorkspaceCore {
     /// `reconcile_exempt` was put there for a size it has not drawn yet, and goes by that.
     /// One that fills its screen goes by its corner, as in `crate::screenfit`.
     pub fn stash_screen(&self, window: &Window, loc: Point<i32, Logical>) -> String {
+        self.screen_at(window, loc)
+            .unwrap_or_else(|| self.layout_output_name())
+    }
+
+    /// [`Self::stash_screen`], or `None` if `window` is on no screen at `loc`.
+    pub(crate) fn screen_at(&self, window: &Window, loc: Point<i32, Logical>) -> Option<String> {
         if let Some(name) = self.strip_screen(window, loc) {
-            return name.to_string();
+            return Some(name.to_string());
         }
         let on = |at: Point<i32, Logical>| {
             let mut outputs = self.space.outputs();
@@ -3129,7 +3147,6 @@ impl WorkspaceCore {
             .then(|| on(loc))
             .flatten()
             .or_else(|| on(loc + Point::from((size.w / 2, size.h / 2))))
-            .unwrap_or_else(|| self.layout_output_name())
     }
 
     /// Who gets the keyboard for `window`: itself, or the one above it in `stack` that is
@@ -3331,7 +3348,9 @@ impl WorkspaceCore {
     /// gone and hidden"). Bring every such window back onto its screen, into the
     /// active layout there. Cheap when there is nothing to do; idempotent.
     fn reclaim_side_screen_stashes(&mut self) {
-        if !layout_config().workspaces_only_on_primary {
+        // Which screen is the main one can still change back. The workspace of a window
+        // that left it would be gone by then.
+        if !layout_config().workspaces_only_on_primary || self.unconfirmed.is_some() {
             return;
         }
         let active = self.active_workspace;

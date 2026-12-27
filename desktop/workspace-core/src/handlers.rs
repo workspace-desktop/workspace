@@ -1089,11 +1089,7 @@ impl XdgShellHandler for WorkspaceCore {
         surface.send_configure();
         if let Some(window) = window {
             crate::layout::set_premaximize_geometry(&window, None);
-            // Its monitor does not maximise it again when it comes back. What the monitor
-            // noted about a fullscreen or an ordinary window still holds.
-            if self.maximised_away(&window) {
-                self.forget_away(&window);
-            }
+            self.forget_maximise(&window);
             // No-op unless maximising actually moved it. A window still fullscreen
             // keeps the home, which from here on is fullscreen's.
             if let Some(st) = crate::layout::window_state(&window) {
@@ -1895,8 +1891,15 @@ impl WorkspaceCore {
         &self,
         output: &smithay::output::Output,
     ) -> Option<Rectangle<i32, Logical>> {
+        Self::work_area_in(&self.space, output)
+    }
+
+    fn work_area_in(
+        space: &Space<Window>,
+        output: &smithay::output::Output,
+    ) -> Option<Rectangle<i32, Logical>> {
         Some(output).and_then(|o| {
-            let geo = self.space.output_geometry(o)?;
+            let geo = space.output_geometry(o)?;
             let zone = layer_map_for_output(o).non_exclusive_zone();
             // A hostile layer client can declare an exclusive zone/margin of
             // billions, driving the non-exclusive zone to a huge NEGATIVE
@@ -1924,9 +1927,17 @@ impl WorkspaceCore {
         &self,
         output: &smithay::output::Output,
     ) -> Option<crate::layout::LayoutArea> {
+        Self::layout_area_in(&self.space, output)
+    }
+
+    /// [`Self::layout_area_of`] where the rest of the core is borrowed.
+    pub(crate) fn layout_area_in(
+        space: &Space<Window>,
+        output: &smithay::output::Output,
+    ) -> Option<crate::layout::LayoutArea> {
         use smithay::wayland::shell::wlr_layer::{Anchor, LayerSurfaceCachedState};
-        let work = self.work_area_of(output)?;
-        let geo = self.space.output_geometry(output)?;
+        let work = Self::work_area_in(space, output)?;
+        let geo = space.output_geometry(output)?;
         let bars: Vec<_> = {
             let map = layer_map_for_output(output);
             map.layers()
