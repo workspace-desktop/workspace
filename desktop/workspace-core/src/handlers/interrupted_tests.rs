@@ -57,6 +57,8 @@ struct App {
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
+    /// What the test answers itself. None: the app takes note of everything at once.
+    late: Option<Vec<u32>>,
     /// Where in its window the last menu was put.
     menu: Option<Rectangle<i32, Logical>>,
 }
@@ -87,7 +89,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
 
 impl Dispatch<XdgSurface, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         surface: &XdgSurface,
         event: xdg_surface::Event,
         _: &(),
@@ -95,7 +97,10 @@ impl Dispatch<XdgSurface, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            surface.ack_configure(serial);
+            match &mut app.late {
+                Some(late) => late.push(serial),
+                None => surface.ack_configure(serial),
+            }
         }
     }
 }

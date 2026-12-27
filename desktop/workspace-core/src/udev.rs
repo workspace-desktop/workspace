@@ -4461,6 +4461,7 @@ pub(crate) fn rehome_stashed(
                     if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
                         held.remove(&id);
                     }
+                    crate::layout::chill::forget_picture(window);
                 }
             }
         }

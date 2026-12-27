@@ -1588,25 +1588,134 @@ fn a_window_that_drew_out_of_sight_has_its_own_size_when_it_is_dropped() {
 }
 
 /// The app of a window on a hidden workspace draws a larger picture on its own. The middle of
-/// that is over the next screen. The window stays hidden all the same.
+/// that is over the next screen. The window stays hidden all the same, also when it was
+/// maximised long before.
 #[test]
 fn a_window_that_grows_out_of_sight_stays_there() {
-    let config = serde_json::json!({"workspacesOnlyOnPrimary": true});
-    for mode in ["floating", "chill", "mixed"] {
+    let config = serde_json::json!({"maximize": "inPlace", "workspacesOnlyOnPrimary": true});
+    let cases = ["floating", "chill", "mixed"].map(|m| [(m, false), (m, true)]);
+    for (mode, maximised) in cases.concat() {
         with_test_layout(config.clone(), || {
+            let case = format!("{mode}, maximised before: {maximised}");
             let mut desk = Desk::new(mode);
             let (slot, window) = floats(&mut desk, "DP-1");
+            if maximised {
+                fills(&mut desk, slot, &window, Maximised, true);
+                fills(&mut desk, slot, &window, Maximised, false);
+            }
             let state = desk.state();
             state.space.map_element(window.clone(), (950, 300), false);
             state.activate_workspace(1);
             desk.pump();
-            assert_eq!(desk.at(&window), None, "{mode}");
+            assert_eq!(desk.at(&window), None, "{case}");
             desk.draw_as(slot, (800, 200));
             settle(&mut desk);
-            assert_eq!(desk.at(&window), None, "{mode}");
+            assert_eq!(desk.at(&window), None, "{case}");
             desk.state().activate_workspace(0);
             settle(&mut desk);
-            assert!(desk.at(&window).is_some(), "{mode}");
+            assert!(desk.at(&window).is_some(), "{case}");
+        });
+    }
+}
+
+/// The app of a minimised window draws a larger picture, on its own or because it asked for
+/// fullscreen, which it can have left again by the time the user wants the window back. The
+/// middle of the large picture is over the next screen. The window comes back on its own one.
+#[test]
+fn a_window_that_grows_while_it_is_minimised_comes_back_on_its_screen() {
+    let modes = ["floating", "chill", "mixed"];
+    let what = ["grows", "fills", "filled"];
+    for (mode, what) in modes.iter().flat_map(|m| what.map(|w| (*m, w))) {
+        with_test_layout(
+            serde_json::json!({"fullscreenToNewWorkspace": false}),
+            || {
+                let case = format!("{mode}, {what}");
+                let mut desk = Desk::new(mode);
+                let (slot, window) = floats(&mut desk, "DP-1");
+                let id = crate::layout::window_state(&window).unwrap().id as u32;
+                let own = rect(&desk, &window).size;
+                let state = desk.state();
+                state.space.map_element(window.clone(), (950, 300), false);
+                assert!(state.minimize_window(&window), "{case}");
+                desk.pump();
+                if what == "grows" {
+                    desk.draw_as(slot, (800, 200));
+                } else {
+                    fills(&mut desk, slot, &window, Fullscreen, true);
+                }
+                if what == "filled" {
+                    desk.windows[slot].2.unset_fullscreen();
+                    desk.pump();
+                    desk.draw_as(slot, (own.w, own.h));
+                }
+                desk.pump();
+                assert_eq!(desk.at(&window), None, "{case}");
+                assert!(desk.state().restore_window_by_id(id), "{case}");
+                settle(&mut desk);
+                let now = rect(&desk, &window);
+                match what {
+                    "grows" => assert!(now.loc.x < 1280, "{case}: {now:?}"),
+                    "fills" => assert_eq!(now, screen(&desk, "DP-1"), "{case}"),
+                    _ => {
+                        assert_eq!(now.size, own, "{case}");
+                        assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// The window of a slow app is maximised on a hidden workspace and gets its old size back at
+/// once. The app then draws the large size first, whose middle is over the next screen, and its
+/// own size after that. `notes`: it takes note of the maximise before that has ended.
+#[test]
+fn a_hidden_window_stays_hidden_when_its_app_draws_a_maximise_that_is_over() {
+    let config = serde_json::json!({"workspacesOnlyOnPrimary": true});
+    let cases = ["floating", "chill", "mixed"].map(|m| [(m, false), (m, true)]);
+    for (mode, notes) in cases.concat() {
+        with_test_layout(config.clone(), || {
+            let case = format!("{mode}, takes note: {notes}");
+            let mut desk = Desk::new(mode);
+            let (slot, window) = floats(&mut desk, "DP-1");
+            let own = rect(&desk, &window).size;
+            let state = desk.state();
+            state.space.map_element(window.clone(), (950, 300), false);
+            state.activate_workspace(1);
+            desk.pump();
+            // The app gets both sizes, and answers the first one.
+            desk.app.late = Some(vec![]);
+            let (surface, xdg, top) = desk.windows[slot].clone();
+            top.set_maximized();
+            desk.pump();
+            let first = *desk.app.late.as_ref().unwrap().last().unwrap();
+            if notes {
+                xdg.ack_configure(first);
+                surface.commit();
+                desk.pump();
+            }
+            top.unset_maximized();
+            desk.pump();
+            let second = *desk.app.late.as_ref().unwrap().last().unwrap();
+            assert_ne!(first, second);
+            if !notes {
+                xdg.ack_configure(first);
+            }
+            desk.draw_as(slot, (1280, 800));
+            settle(&mut desk);
+            assert_eq!(desk.at(&window), None, "{case}, large");
+            xdg.ack_configure(second);
+            surface.commit();
+            settle(&mut desk);
+            assert_eq!(desk.at(&window), None, "{case}, takes note of its own size");
+            desk.draw_as(slot, (own.w, own.h));
+            settle(&mut desk);
+            assert_eq!(desk.at(&window), None, "{case}, its own size");
+            desk.app.late = None;
+            desk.state().activate_workspace(0);
+            settle(&mut desk);
+            assert_eq!(rect(&desk, &window).size, own, "{case}");
+            assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
         });
     }
 }

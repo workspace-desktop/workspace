@@ -1307,7 +1307,7 @@ fn is_dialog(window: &Window) -> bool {
 
 /// Whether `window` is fullscreen or maximised, now or in its pending state. Such
 /// a window fills its screen on purpose: Chill neither moves it nor avoids it.
-pub(crate) fn is_fullscreen_or_maximized(window: &Window) -> bool {
+fn is_fullscreen_or_maximized(window: &Window) -> bool {
     let drawn = |t: &ToplevelSurface| fills_screen(&t.current_state());
     is_to_fill_screen(window) || window.toplevel().is_some_and(drawn)
 }
@@ -1369,13 +1369,28 @@ pub fn on_commit(window: &Window) {
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
         note_picture(window);
+    } else if !shows_old_picture(window) {
+        forget_picture(window);
     }
+}
+
+/// Whether the size that `window` has for the compositor is that of such an old picture.
+pub fn has_old_size(window: &Window) -> bool {
+    let drawn = window.user_data().get::<DrawnFilling>();
+    drawn.is_some_and(|d| d.0.borrow().is_some())
 }
 
 /// `window` is about to have another size than the one in the picture it has now.
 pub fn note_picture(window: &Window) {
     let drawn = window.user_data().get_or_insert(DrawnFilling::default);
     *drawn.0.borrow_mut() = picture(window);
+}
+
+/// The size of the picture `window` has now counts again.
+pub fn forget_picture(window: &Window) {
+    if let Some(drawn) = window.user_data().get::<DrawnFilling>() {
+        drawn.0.take();
+    }
 }
 
 /// The size `window` has in the group. While its app still draws it filling the screen it is
