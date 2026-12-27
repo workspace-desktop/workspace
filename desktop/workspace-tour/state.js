@@ -65,6 +65,13 @@ export function noted(undo, keys, value) {
     return next;
 }
 
+/** Which earlier changes this lesson has taken over. Only a theme can also set an accent. */
+export function changedNotes(undo, key, before, after) {
+    const keys = [key];
+    if (key === 'theme' && before !== after && undo?.accent?.next === after) keys.push('accent');
+    return keys.filter(k => undo?.[k]?.left);
+}
+
 /** The notes without what a lesson that has `keys` changed, or null when none are left. */
 export function unnoted(undo, keys) {
     const left = Object.entries(undo ?? {}).filter(([k, v]) => v.left || !keys.includes(k));

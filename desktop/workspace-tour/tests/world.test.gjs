@@ -62,6 +62,16 @@ async function run() {
     try { await world.change('theme', meadow); } catch (e) { failed = true; }
     inTheWay.delete(null);
     check(failed && read(theme) === garden && shell() === '{"other":1,"accent":"#444444"}', 'without the theme there is no new accent');
+    // Older tours saved just the color and left the theme record in place.
+    const interrupted = JSON.stringify({ shell: { ...JSON.parse(blue), accent: '#55aa55' } });
+    write(config, interrupted);
+    check(await world.change('theme', meadow, { back: true }), 'put the original theme back first');
+    check(await world.change('accent', '#386bd4', { back: true }) && shell() === blue, 'a plain undo note restores the theme record');
+    check(await world.change('theme', garden) && accent() === '#222222', 'leaving Meadow restores the user color after recovery');
+    write(config, interrupted);
+    check(await world.change('accent', '#386bd4') && await world.change('theme', garden)
+        && shell() === '{"other":1,"accent":"#386bd4"}', 'picking the same blue by hand clears the stale record');
+    check(await world.change('accent', 42, { back: true }) === false && accent() === '#386bd4', 'ignore a damaged undo note');
     await world.change('accent', null);
 
     // "Show me" arranges the practice windows and nobody's own.

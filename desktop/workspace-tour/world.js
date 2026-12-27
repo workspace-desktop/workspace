@@ -36,10 +36,15 @@ export const accentNote = (shell) => (accentIsThemes(shell)
     ? JSON.stringify([shell.accent, shell[ACCENT_MARK].previous ?? null]) : shell?.accent ?? null);
 
 /** `shell` with the accent of such a note. */
-export function withAccent(shell, note) {
-    const { accent: _accent, [ACCENT_MARK]: _mark, ...rest } = shell ?? {};
+export function withAccent(shell, note, back = false) {
+    const { accent, [ACCENT_MARK]: mark, ...rest } = shell ?? {};
     if (note == null) return rest;
-    if (!note.startsWith('[')) return { ...rest, accent: note };
+    // Older tours replaced just the color. Undoing their temporary pick
+    // can restore the theme record they left behind.
+    if (typeof note !== 'string' || !note.startsWith('[')) {
+        if (back && mark?.value === note && accent !== note) return { ...shell, accent: note };
+        return { ...rest, accent: note };
+    }
     const [value, previous] = JSON.parse(note);
     return { ...rest, accent: value, [ACCENT_MARK]: { value, previous } };
 }
@@ -293,6 +298,7 @@ export class World {
 
     /** `back` puts a noted value back. A theme then leaves the accent alone, which has its own note. */
     async change(key, value, { back = false } = {}) {
+        if (key === 'accent' && value != null && typeof value !== 'string') return false;
         if (this.note?.(key, value) === false) return false;
         if (key === 'nightLight') return patchNightLight({ enabled: value });
         if (key === 'scheme') {
@@ -327,7 +333,7 @@ export class World {
             }
         }
         const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
-        return mutateConfig((cfg) => { cfg.shell = withAccent(cfg.shell, value); });
+        return mutateConfig((cfg) => { cfg.shell = withAccent(cfg.shell, value, back); });
     }
 
     /** True when the Core draws without a real graphics card and wants little motion. */

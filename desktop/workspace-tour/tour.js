@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { aimed, barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
+import { aimed, barItems, changedNotes, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -864,12 +864,11 @@ class Tour {
         const before = this.changing?.catch(() => null);
         const change = async () => {
             await before;
-            const accent = this.world.value('accent');
+            const accent = () => key === 'theme' ? this.world.value('accent') : null;
+            const oldAccent = accent();
             const done = await this.world.change(key, value);
             const { undo } = this.state;
-            // From here on it is this lesson's change, and no longer what an earlier one left.
-            // A theme can bring its accent.
-            const mine = [key, 'accent'].filter((k) => undo?.[k]?.left && (k === key || this.world.value('accent') !== accent));
+            const mine = changedNotes(undo, key, oldAccent, accent());
             if (done !== false && mine.length) {
                 for (const k of mine) delete undo[k].left;
                 this.save({ undo });
