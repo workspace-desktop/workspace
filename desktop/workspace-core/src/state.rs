@@ -2867,14 +2867,20 @@ impl WorkspaceCore {
                 // The move put its corner on the screen (`udev::shifted_into`).
                 let on = self.output_under_window(w).or_else(|| {
                     let corner = self.space.element_location(w)?.to_f64();
-                    let mut screens = self.space.output_under(corner);
-                    Some(screens.find(|o| self.layout_outputs().contains(o))?.name())
+                    let mirrors = &self.displays.mirrors;
+                    let mut screens = self.space.output_under(corner).map(|o| o.name());
+                    screens.find(|name| !mirrors.contains_key(name))
                 });
                 Some((w.clone(), on?))
             })
             .collect();
-        for (window, output) in orphans {
-            self.hand_window_to_output(&window, &output);
+        if !orphans.is_empty() {
+            // A layout puts a tile it gets on top, also of a window that fills the screen.
+            let stack: Vec<Window> = self.space.elements().cloned().collect();
+            for (window, output) in orphans {
+                self.hand_window_to_output(&window, &output);
+            }
+            crate::layout::restore_stacking(&mut self.space, &stack, |_| true);
         }
         // Prune the ACTIVE workspace only. An inactive workspace's windows are
         // stashed, not mapped, so they cannot be handed over here; its dead layout

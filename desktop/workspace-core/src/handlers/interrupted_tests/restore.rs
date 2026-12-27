@@ -1100,7 +1100,87 @@ fn large_tiles_find_their_place_on_a_much_smaller_screen() {
             let id = window_state(window).unwrap().id;
             let layout = desk.state().workspaces[0].layout("DP-2").unwrap();
             assert!(layout.tracks(id) && !layout.floats(id), "{mode}");
-            assert!(window.geometry().size.h <= 266, "{mode}");
+            let room = desk.state().space.output_geometry(&side).unwrap();
+            assert!(window.geometry().size.h <= room.size.h, "{mode}");
         }
     }
+}
+
+/// A monitor goes, and one of its two windows is fullscreen. That one is still in front of the
+/// other on the next screen, whether the middle of the windows lies on it or not.
+#[test]
+fn a_fullscreen_window_stays_in_front_when_its_monitor_goes() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false, "maximize": "inPlace"});
+    crate::state::with_test_layout(config, || {
+        for (mode, scale) in ["mixed", "tiled", "smeary", "chill", "floating"]
+            .into_iter()
+            .flat_map(|mode| [(mode, 1), (mode, 3)])
+        {
+            let mut desk = Desk::new(mode);
+            let side = desk.side.clone();
+            let scale_of = smithay::output::Scale::Integer(scale);
+            side.change_current_state(None, None, Some(scale_of), None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            let windows = [desk.open(), desk.open()];
+            for (slot, _) in &windows {
+                desk.draw(*slot);
+            }
+            desk.windows[windows[1].0].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(windows[1].0);
+            desk.screen_goes("DP-1", Some("DP-2"));
+            desk.state().arrange_all();
+            for _ in 0..2 {
+                let top = desk.state().space.elements().last().cloned();
+                assert_eq!(top.as_ref(), Some(&windows[1].1), "{mode}, scale {scale}");
+                desk.pump();
+                for (slot, _) in &windows {
+                    desk.draw(*slot);
+                }
+            }
+        }
+    });
+}
+
+/// A narrow monitor goes, and a maximised float on it fills the next screen, which is wider
+/// and not as high.
+#[test]
+fn a_maximised_float_fills_the_next_screen_when_its_monitor_goes() {
+    let config = serde_json::json!({"maximize": "inPlace"});
+    crate::state::with_test_layout(config, || {
+        for (mode, scale) in ["mixed", "smeary", "chill", "floating"]
+            .into_iter()
+            .flat_map(|mode| [(mode, 1.5), (mode, 3.0)])
+        {
+            let mut desk = Desk::new(mode);
+            let narrow = smithay::output::Mode {
+                size: (300, 800).into(),
+                refresh: 60_000,
+            };
+            let first = desk.state().space.outputs().next().unwrap().clone();
+            first.change_current_state(Some(narrow), None, None, None);
+            let side = desk.side.clone();
+            let scale_of = smithay::output::Scale::Fractional(scale);
+            side.change_current_state(None, None, Some(scale_of), None);
+            for screen in [&first, &side] {
+                smithay::desktop::layer_map_for_output(screen).arrange();
+            }
+            let (slot, window) = desk.open();
+            desk.draw(slot);
+            desk.focus(&window);
+            if !desk.state().window_floats(&window) {
+                desk.state().toggle_focused_window_float();
+            }
+            desk.windows[slot].2.set_maximized();
+            desk.pump();
+            desk.draw(slot);
+            desk.screen_goes("DP-1", Some("DP-2"));
+            desk.state().arrange_all();
+            desk.pump();
+            desk.draw(slot);
+            let room = desk.state().maximize_area_for("DP-2");
+            assert_eq!(desk.at(&window), Some(room.loc), "{mode}, scale {scale}");
+            assert_eq!(window.geometry().size, room.size, "{mode}, scale {scale}");
+        }
+    });
 }
