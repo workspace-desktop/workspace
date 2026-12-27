@@ -605,18 +605,32 @@ fn a_window_dragged_to_the_top_edge_comes_back_to_its_place() {
 /// was maximised, has no place for it, so nobody there moves when it closes.
 #[test]
 fn a_window_from_another_screen_leaves_no_place_behind() {
-    in_place(|screen| {
+    let play = |screen: (f64, f64), back: bool| {
         let mut group = Group::new(screen, &THREE[..2]);
         let other = if screen == MAIN { SIDE } else { MAIN };
         group.desk.point(other);
         group.opens(THREE[2]);
-        group.dragged_to_the_top(2, screen);
-        group.ends(2, Maximised);
-        assert_eq!(group.rect(2).unwrap().loc.x / 1280, other.0 as i32 / 1280);
+        // Something arranges while it is over this screen.
+        let window = group.windows[2].clone();
+        group.desk.drag(&window, (screen.0, 300.0));
+        group.settle();
+        group.desk.point((screen.0, 0.0));
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.desk.draw(2);
+        group.settle();
+        if back {
+            group.ends(2, Maximised);
+            assert_eq!(group.rect(2).unwrap().loc.x / 1280, other.0 as i32 / 1280);
+        }
         group.desk.draw_as(0, (400, 200));
         let before = group.rects();
         group.closes(2);
-        assert_eq!(group.rects()[..2], before[..2], "{screen:?}");
+        assert_eq!(group.rects()[..2], before[..2], "{screen:?}, back: {back}");
+    };
+    in_place(|screen| {
+        play(screen, true);
+        play(screen, false);
     });
 }
 
@@ -1127,6 +1141,51 @@ fn a_window_that_comes_back_does_not_cover_a_new_one() {
                 .find(|r| r.unwrap().overlaps(rect.unwrap()));
             assert_eq!(covered, None, "{screen:?}, {small:?}");
         }
+    });
+}
+
+/// The only other window of the group is dragged a little meanwhile.
+#[test]
+fn a_window_comes_back_on_its_side_of_one_that_was_moved() {
+    in_place(|screen| {
+        for i in 0..2 {
+            let mut group = Group::new(screen, &THREE[..2]);
+            group.fills(i, Fullscreen);
+            let other = group.windows[1 - i].clone();
+            let at = group.desk.at(&other).unwrap();
+            // The window in fullscreen is above it, so the app starts the drag.
+            group
+                .desk
+                .drag(&other, (f64::from(at.x + 60), f64::from(at.y + 60)));
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            group.settle();
+            group.ends(i, Fullscreen);
+            let (left, right) = (group.rect(0).unwrap(), group.rect(1).unwrap());
+            assert!(left.loc.x + left.size.w <= right.loc.x, "{screen:?}, {i}");
+        }
+    });
+}
+
+/// An app that has started in fullscreen draws only one size, there and afterwards. Its window
+/// is one of the group too, and leaves no gap.
+#[test]
+fn a_window_of_one_size_that_opened_in_fullscreen_is_in_the_group() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &THREE[..2]);
+        let (slot, window) = group.desk.create();
+        group.windows.push(window);
+        group.desk.windows[slot].2.set_fullscreen(None);
+        group.desk.pump();
+        group.desk.draw_as(slot, THREE[2]);
+        group.settle();
+        group.desk.windows[slot].2.unset_fullscreen();
+        group.desk.pump();
+        group.desk.draw_as(slot, THREE[2]);
+        group.settle();
+        assert_eq!(group.row(), [0, 1, 2], "{screen:?}");
+        group.closes(slot);
+        assert_eq!(group.row(), [0, 1], "{screen:?}");
     });
 }
 
