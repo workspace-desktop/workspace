@@ -62,7 +62,9 @@ works() {
 # The frames arrive as RGBA and every encoder wants YUV, so videoconvert comes
 # first. For VA-API it runs on the CPU too: vapostproc, which would convert on the
 # GPU, crashed on every buffer that came out of gdpdepay (GStreamer 1.26), even
-# with a videoconvert in front.
+# with a videoconvert in front. The queue lets it convert the next frame while
+# vah264enc takes this one. In turn, the two are too slow for 1440p at 60 frames a
+# second. x264enc has threads of its own.
 pick() {
     if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
         REASON="gst-launch-1.0 is not installed (GStreamer tools)"
@@ -78,7 +80,7 @@ pick() {
     fi
     local skip="${WORKSPACE_RECORDER_ENCODER:-}"
     local entries=(
-        "vah264enc|videoconvert n-threads=0 ! video/x-raw,format=NV12 ! vah264enc ! h264parse|mp4mux|mp4"
+        "vah264enc|videoconvert n-threads=0 ! video/x-raw,format=NV12 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! vah264enc ! h264parse|mp4mux|mp4"
         "x264enc|videoconvert n-threads=0 ! video/x-raw,format=I420 ! x264enc threads=0 speed-preset=superfast tune=zerolatency pass=qual quantizer=22 ! h264parse|mp4mux|mp4"
         "openh264enc|videoconvert ! video/x-raw,format=I420 ! openh264enc complexity=low bitrate=8000000 ! h264parse|mp4mux|mp4"
         "vp9enc|videoconvert ! video/x-raw,format=I420 ! vp9enc deadline=1 cpu-used=8 row-mt=true|webmmux|webm"

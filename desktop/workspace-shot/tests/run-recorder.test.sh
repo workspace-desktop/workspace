@@ -85,7 +85,7 @@ first="$(echo "$got" | head -1)"
 pipeline="$(echo "$got" | tail -1)"
 [ "$first" = "GLIBC_TUNABLES=$T" ] || fail "the threshold was not set: $first"
 case "$pipeline" in
-    *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert n-threads=0 ! video/x-raw,format=NV12 ! vah264enc"*) ;;
+    *"gdpdepay ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! videoconvert n-threads=0 ! video/x-raw,format=NV12 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! vah264enc"*) ;;
     *) fail "VA-API's pipeline is not as expected: $pipeline" ;;
 esac
 ls "$TMP/home/Videos/Screencasts/"*.mp4 >/dev/null 2>&1 || fail "no video was written"
