@@ -642,6 +642,32 @@ fn a_screen_that_is_back_after_the_countdown_has_its_windows_as_before() {
     }
 }
 
+/// The user maximises a window while the change waits for a yes. Then its monitor goes dark,
+/// and the countdown ends. The window waits for that monitor as the user left it.
+#[test]
+fn a_window_maximised_during_the_countdown_waits_for_its_monitor() {
+    let config = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("floating");
+        let it = desk.float((500, 400), (100, 90));
+        desk.state().note_before();
+        desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
+        desk.windows[it.0].2.set_maximized();
+        desk.pump();
+        desk.draw(it.0);
+        let first = desk.screen_goes("DP-1", Some("DP-2"));
+        desk.draw(it.0);
+        desk.apply(&first, None, (1.0, (1280, 0)));
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-2"));
+        desk.apply(&first, Some(1.0), (1.0, (1280, 0)));
+        desk.draw(it.0);
+        assert_eq!(desk.rect(&it), desk.state().maximize_area_for("DP-1"));
+        assert!(desk.state().away.is_empty());
+    });
+}
+
 /// An app that cannot get as narrow as its tile lies half on the next screen, and that
 /// one takes its window. Nobody says yes, so it comes back, also from a screen where
 /// every window floats. (A strip keeps such a window.)
