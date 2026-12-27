@@ -520,3 +520,67 @@ fn a_window_sent_to_a_workspace_gets_the_keyboard_there() {
         works_in(&mut desk, &tile, mode);
     }
 }
+
+/// The window that had the keyboard closes or is minimised while the launcher is open, on this
+/// workspace or on one that the user goes to meanwhile.
+#[test]
+fn another_window_gets_the_keyboard_when_the_one_behind_the_launcher_has_gone() {
+    for (mode, switch, close) in MODES
+        .map(|m| {
+            [
+                (m, false, true),
+                (m, false, false),
+                (m, true, true),
+                (m, true, false),
+            ]
+        })
+        .concat()
+    {
+        let case = format!("{mode}, another workspace: {switch}, closed: {close}");
+        let mut desk = Desk::new(mode);
+        desk.open();
+        opens(&mut desk, 1);
+        let (_, other) = desk.open();
+        let (slot, used) = desk.open();
+        work_in(&mut desk, &used);
+        if switch {
+            opens(&mut desk, 0);
+        }
+        let (surface, layer) = desk.launcher();
+        if switch {
+            opens(&mut desk, 1);
+        }
+        if close {
+            closes(&mut desk, slot);
+            desk.windows[slot].0.destroy();
+            desk.pump();
+        } else {
+            assert!(desk.state().minimize_window(&used), "{case}");
+            desk.pump();
+        }
+        let state = desk.state();
+        let holder = state.seat.get_keyboard().unwrap().current_focus();
+        assert!(holder.is_some() && holder == state.focused_layer, "{case}");
+        layer.destroy();
+        surface.destroy();
+        desk.pump();
+        works_in(&mut desk, &other, &case);
+    }
+}
+
+/// No window had the keyboard when the launcher opened.
+#[test]
+fn nobody_gets_the_keyboard_when_nobody_had_it_before_the_launcher() {
+    for mode in MODES {
+        let mut desk = Desk::new(mode);
+        desk.open();
+        let state = desk.state();
+        let keyboard = state.seat.get_keyboard().unwrap();
+        keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+        let (surface, layer) = desk.launcher();
+        layer.destroy();
+        surface.destroy();
+        desk.pump();
+        assert_eq!(desk.focused(), None, "{mode}");
+    }
+}
