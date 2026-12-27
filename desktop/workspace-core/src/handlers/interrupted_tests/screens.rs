@@ -668,6 +668,41 @@ fn a_window_maximised_during_the_countdown_waits_for_its_monitor() {
     });
 }
 
+/// A fullscreen window has a workspace to itself, with workspaces only on the main screen. The
+/// user tries another main screen and does not keep it. The window still goes back to its
+/// first workspace when it ends that.
+#[test]
+fn a_fullscreen_window_keeps_its_way_back_while_another_main_screen_is_tried() {
+    let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("floating");
+        desk.state().displays.primary = Some("DP-1".into());
+        let _other = desk.float((300, 200), (50, 50));
+        let it = desk.float((500, 400), (400, 300));
+        let before = desk.rect(&it);
+        desk.windows[it.0].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(it.0);
+        assert_eq!(desk.state().active_workspace, 1);
+        desk.state().note_before();
+        for main in ["DP-2", "DP-1"] {
+            crate::udev::with_windows(desk.state(), |state| {
+                state.displays.primary = Some(main.into());
+            });
+            desk.state().arrange_all();
+            desk.pump();
+            desk.draw(it.0);
+        }
+        desk.state().undo_unconfirmed();
+        desk.pump();
+        desk.windows[it.0].2.unset_fullscreen();
+        desk.pump();
+        desk.draw(it.0);
+        assert_eq!(desk.state().active_workspace, 0);
+        assert_eq!(desk.rect(&it), before);
+    });
+}
+
 /// An app that cannot get as narrow as its tile lies half on the next screen, and that
 /// one takes its window. Nobody says yes, so it comes back, also from a screen where
 /// every window floats. (A strip keeps such a window.)
