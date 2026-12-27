@@ -2713,23 +2713,18 @@ impl WorkspaceCore {
         }
     }
 
-    /// The toplevel surface of the topmost window on the active workspace, on the
-    /// pointer's screen when that has one, else anywhere.
+    /// The toplevel surface of the window the user would type in on the active workspace: the
+    /// topmost one with a picture on the pointer's screen, else anywhere.
     pub(crate) fn top_window_surface(&self) -> Option<WlSurface> {
-        let pointer_output = self
-            .seat
-            .get_pointer()
-            .map(|p| self.output_name_at(p.current_location()));
-        let on_pointer = self.space.elements().rev().find(|w| {
-            w.alive()
-                && pointer_output
-                    .as_ref()
-                    .is_some_and(|o| self.output_name_for_window(w) == *o)
-        });
-        on_pointer
-            .or_else(|| self.space.elements().rev().find(|w| w.alive()))
-            .and_then(|w| w.toplevel())
-            .map(|t| t.wl_surface().clone())
+        let pointer = self.seat.get_pointer();
+        let screen = pointer.map(|p| self.output_name_at(p.current_location()));
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        let drawn = |w: &&Window| w.alive() && crate::switcher::window_has_buffer(w);
+        let mut drawn = stack.iter().rev().filter(drawn);
+        let here = |w: &&Window| screen.as_ref() == Some(&self.shown_screen(w));
+        let top = drawn.clone().find(here).or_else(|| drawn.next())?;
+        let window = self.typed_in(&stack, top)?;
+        Some(window.toplevel()?.wl_surface().clone())
     }
 
     /// Re-derive keyboard focus from the layer stack whenever it changes (map, unmap,
@@ -2927,11 +2922,11 @@ impl WorkspaceCore {
                         // The saved window is not here any more: it has closed, is
                         // minimised, or is on another workspace (a switch from
                         // inside the app grid). The top window of the workspace
-                        // showing takes over, on the pointer's screen first. When
-                        // no window had the keyboard before, none gets it now.
+                        // showing takes over, on the pointer's screen first.
                         Some(s) if get_role(&s) == Some(XDG_TOPLEVEL_ROLE) => {
                             self.top_window_surface()
                         }
+                        // No window had the keyboard before.
                         _ => None,
                     };
                     self.set_window_activation(restore.as_ref());

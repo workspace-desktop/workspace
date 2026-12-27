@@ -540,6 +540,8 @@ fn another_window_gets_the_keyboard_when_the_one_behind_the_launcher_has_gone() 
         let mut desk = Desk::new(mode);
         desk.open();
         opens(&mut desk, 1);
+        let kind = LayoutKind::from_mode(mode).unwrap();
+        desk.state().set_workspace_layout(1, kind);
         let (_, other) = desk.open();
         let (slot, used) = desk.open();
         work_in(&mut desk, &used);
@@ -561,6 +563,8 @@ fn another_window_gets_the_keyboard_when_the_one_behind_the_launcher_has_gone() 
         let state = desk.state();
         let holder = state.seat.get_keyboard().unwrap().current_focus();
         assert!(holder.is_some() && holder == state.focused_layer, "{case}");
+        // An app that starts has not drawn anything yet.
+        desk.create();
         layer.destroy();
         surface.destroy();
         desk.pump();
@@ -581,6 +585,39 @@ fn nobody_gets_the_keyboard_when_nobody_had_it_before_the_launcher() {
         layer.destroy();
         surface.destroy();
         desk.pump();
-        assert_eq!(desk.focused(), None, "{mode}");
+        let keyboard = desk.state().seat.get_keyboard().unwrap();
+        assert!(keyboard.current_focus().is_none(), "{mode}");
     }
+}
+
+/// A window goes fullscreen on a small screen, and its app still draws it as wide as before, so
+/// its middle is on the next screen. The window behind it does not get the keyboard.
+#[test]
+fn the_fullscreen_window_gets_the_keyboard_when_the_one_behind_the_launcher_has_gone() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("floating");
+        desk.point((640.0, 400.0));
+        let (_, behind) = desk.open();
+        let (wide, front) = desk.open();
+        desk.draw_as(wide, (2700, 700));
+        desk.pump();
+        let (slot, used) = desk.open();
+        work_in(&mut desk, &used);
+        let (surface, layer) = desk.launcher();
+        // Its middle is still on the small screen.
+        let state = desk.state();
+        state.space.map_element(front.clone(), (-1000, 0), false);
+        desk.windows[wide].2.set_fullscreen(None);
+        desk.pump();
+        let at = desk.at(&front).unwrap();
+        assert_eq!((at.x, at.y), (0, 0));
+        assert_eq!(front.geometry().size.w, 2700, "it has not drawn since");
+        assert!(desk.at(&behind).is_some());
+        closes(&mut desk, slot);
+        layer.destroy();
+        surface.destroy();
+        desk.pump();
+        works_in(&mut desk, &front, "fullscreen");
+    });
 }
