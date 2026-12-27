@@ -1842,6 +1842,10 @@ impl WorkspaceCore {
                 pointer.unset_grab(self, serial, time);
             }
         }
+        // No button event has to follow: Escape can end a grab too.
+        if self.needs_pointer_refresh {
+            self.snap_refresh_pointer_soon();
+        }
     }
 
     /// Unwind the seat's popup grab, if one is installed.

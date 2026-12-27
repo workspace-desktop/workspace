@@ -1389,9 +1389,11 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
     with_test_layout(
         serde_json::json!({"fullscreenToNewWorkspace": false}),
         || {
-            for n in 0..8 {
-                let [ends_fullscreen, names, holds] = [n & 1, n & 2, n & 4].map(|bit| bit != 0);
-                let case = format!("fullscreen {ends_fullscreen}, names {names}, holds {holds}");
+            for n in 0..12 {
+                let [ends_fullscreen, names] = [n & 1, n & 2].map(|bit| bit != 0);
+                // The button is let go, or the user ends its grab with the keyboard.
+                let [holds, cancels] = [n >= 4, n >= 8];
+                let case = format!("case {n}, fullscreen {ends_fullscreen}, names {names}");
                 let mut desk = Desk::new("tiled");
                 let (first, left) = opens(&mut desk, "DP-1");
                 let (second, right) = opens(&mut desk, "DP-1");
@@ -1435,7 +1437,10 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
                     "{case}, before it has drawn"
                 );
                 draw(&mut desk);
-                if holds {
+                if cancels {
+                    desk.state().cancel_pointer_grab();
+                    desk.pump();
+                } else if holds {
                     mouse_button(desk.state(), false);
                     desk.pump();
                 }
@@ -1443,6 +1448,47 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() 
             }
         },
     );
+}
+
+/// The app of a tile draws a smaller size while the window is hidden. The user has it back and
+/// opens another tile beside it. When that closes, the first draws the size it had the last time
+/// it was to be seen.
+#[test]
+fn a_click_goes_to_a_tile_that_drew_another_size_out_of_sight() {
+    for minimises in [false, true] {
+        let mut desk = Desk::new("tiled");
+        let (first, tile) = opens(&mut desk, "DP-1");
+        let id = crate::layout::window_state(&tile).unwrap().id as u32;
+        if minimises {
+            assert!(desk.state().minimize_window(&tile));
+        } else {
+            desk.state().activate_workspace(1);
+        }
+        desk.pump();
+        desk.draw_as(first, (628, 784));
+        desk.pump();
+        if minimises {
+            assert!(desk.state().restore_window_by_id(id));
+        } else {
+            desk.state().activate_workspace(0);
+        }
+        desk.pump();
+        let (second, _) = opens(&mut desk, "DP-1");
+        desk.glide();
+        let on = |desk: &mut Desk| {
+            let focus = desk.state().seat.get_pointer().unwrap().current_focus();
+            focus == tile.toplevel().map(|t| t.wl_surface().clone())
+        };
+        desk.point((960.0, 400.0));
+        desk.state().refresh_pointer_focus();
+        desk.windows[second].2.destroy();
+        desk.windows[second].1.destroy();
+        desk.pump();
+        assert!(!on(&mut desk), "minimises {minimises}, before it has drawn");
+        desk.draw(first);
+        desk.pump();
+        assert!(on(&mut desk), "minimises {minimises}");
+    }
 }
 
 /// A small screen goes, and its tile gets half of the main one. The pointer rests on the part

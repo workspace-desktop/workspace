@@ -2190,6 +2190,7 @@ impl WorkspaceCore {
             {
                 data.state.needs_pointer_refresh = true;
             } else {
+                data.state.needs_pointer_refresh = false;
                 data.state.refresh_pointer_focus();
             }
         });

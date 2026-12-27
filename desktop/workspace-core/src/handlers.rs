@@ -269,6 +269,7 @@ impl CompositorHandler for WorkspaceCore {
                     .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
                     .cloned()
             }) {
+                forget_last_size(&stashed);
                 // A STASHED window can still commit (title changes while off-screen).
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
@@ -301,11 +302,12 @@ impl CompositorHandler for WorkspaceCore {
                         }
                     }
                 }
-            } else if self
+            } else if let Some(m) = self
                 .minimized
                 .iter()
-                .any(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .find(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
+                forget_last_size(&m.window);
                 // A minimised window is listed too, and can retitle itself while
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;
@@ -3089,6 +3091,13 @@ impl WorkspaceCore {
 /// place before the commit handler runs, so asking for the size there says nothing about before.
 #[derive(Default)]
 struct LastSize(std::cell::Cell<smithay::utils::Size<i32, Logical>>);
+
+/// `window` commits while it is hidden. The next picture that shows counts as another size.
+fn forget_last_size(window: &Window) {
+    if let Some(last) = window.user_data().get::<LastSize>() {
+        last.0.take();
+    }
+}
 
 /// What `maybe_autofloat` read on its last run for one toplevel, and whether a
 /// pointer grab made it skip the settle centre. Generic over the key so the
