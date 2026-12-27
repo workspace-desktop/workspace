@@ -1511,7 +1511,12 @@ impl Layout for Tiled {
         self.arrange(space, area);
     }
 
-    fn spot(&self, _space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+    fn spot(
+        &mut self,
+        _space: &Space<Window>,
+        win: WinId,
+        away: &[(WinId, &Spot)],
+    ) -> Option<Spot> {
         let mut tree = self.tree.clone();
         for (other, spot) in away {
             if let Spot::Tile(spot) = spot {

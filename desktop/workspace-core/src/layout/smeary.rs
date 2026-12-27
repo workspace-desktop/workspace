@@ -908,7 +908,12 @@ impl Layout for Smeary {
         }
     }
 
-    fn spot(&self, _space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+    fn spot(
+        &mut self,
+        _space: &Space<Window>,
+        win: WinId,
+        away: &[(WinId, &Spot)],
+    ) -> Option<Spot> {
         let (own, _) = self.lane_of(win)?;
         let mut lanes = self.lanes.clone();
         for (other, spot) in away {

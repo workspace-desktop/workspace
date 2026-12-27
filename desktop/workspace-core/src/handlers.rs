@@ -229,7 +229,7 @@ impl CompositorHandler for WorkspaceCore {
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 prev_bbox = window_space_bbox(&self.space, window);
-                window.on_commit();
+                crate::layout::chill::on_commit(window);
                 // The drop's reconcile exemption ends once the client has shed the
                 // pre-drop size: from here its centre is the truth again.
                 if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
@@ -281,14 +281,14 @@ impl CompositorHandler for WorkspaceCore {
                     {
                         f.0.set(false);
                         // It now has a size, which its layout needs to place it.
-                        stashed.on_commit();
+                        crate::layout::chill::on_commit(&stashed);
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                     }
                 }
                 // It was given a size with its place: its exemption ends as above.
                 if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
                     if let Some(held) = self.reconcile_exempt.get(&id).copied() {
-                        stashed.on_commit();
+                        crate::layout::chill::on_commit(&stashed);
                         if stashed.geometry().size != held.drawn {
                             self.reconcile_exempt.remove(&id);
                         }
