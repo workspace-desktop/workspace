@@ -2231,12 +2231,12 @@ fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
 #[test]
 fn a_lane_with_an_old_picture_floats_on_its_screen() {
     with_test_layout(serde_json::json!({}), || {
-        for the_app in [false, true] {
+        for (the_app, wide) in [(false, 1400), (true, 1400), (false, 1280), (true, 1280)] {
             let mut desk = Desk::new("floating");
             floats(&mut desk, "DP-1");
             let (slot, window) = floats(&mut desk, "DP-1");
             desk.windows[slot].2.set_app_id("app".into());
-            desk.draw_as(slot, (1400, 600));
+            desk.draw_as(slot, (wide, 600));
             let space = &mut desk.state().space;
             space.map_element(window.clone(), (-200, 100), false);
             settle(&mut desk);
@@ -2257,7 +2257,7 @@ fn a_lane_with_an_old_picture_floats_on_its_screen() {
             desk.pump();
             desk.state().arrange_all();
             let on = desk.state().layout_output_for_window(&window);
-            assert_eq!(on, "DP-1", "{the_app}");
+            assert_eq!(on, "DP-1", "{the_app}, {wide}");
         }
     });
 }
