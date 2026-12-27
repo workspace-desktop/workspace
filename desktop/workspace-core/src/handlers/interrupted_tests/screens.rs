@@ -672,29 +672,38 @@ fn a_window_maximised_during_the_countdown_waits_for_its_monitor() {
 /// the window again, and it is where it was before that.
 #[test]
 fn a_maximise_that_ended_during_the_countdown_stays_ended() {
-    let config = serde_json::json!({ "maximize": "inPlace" });
-    crate::state::with_test_layout(config, || {
-        for mode in ["floating", "chill", "mixed"] {
+    for (mode, how) in ["floating", "chill", "mixed"]
+        .map(|mode| [(mode, "inPlace"), (mode, "ownWorkspace")])
+        .concat()
+    {
+        crate::state::with_test_layout(serde_json::json!({ "maximize": how }), || {
+            let case = format!("{mode}, {how}");
             let mut desk = Desk::new(mode);
+            // One that is alone keeps its workspace.
+            let _other = desk.float((300, 200), (20, 20));
             let it = desk.float((500, 400), (390, 200));
             let before = desk.rect(&it);
             desk.windows[it.0].2.set_maximized();
             desk.pump();
             desk.draw(it.0);
+            let own = desk.state().active_workspace;
+            assert_eq!(own != 0, how == "ownWorkspace", "{case}");
             desk.state().note_before();
             desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
             desk.draw(it.0);
             desk.windows[it.0].2.unset_maximized();
             desk.pump();
             desk.draw(it.0);
+            assert_eq!(desk.state().active_workspace, 0, "{case}");
             desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
             desk.state().undo_unconfirmed();
             desk.pump();
             desk.draw(it.0);
-            assert!(crate::screenfit::fill_of(&it.1).is_none(), "{mode}");
-            assert_eq!(desk.rect(&it), before, "{mode}");
-        }
-    });
+            assert!(crate::screenfit::fill_of(&it.1).is_none(), "{case}");
+            assert_eq!(desk.state().workspace_of(&it.1), Some(0), "{case}");
+            assert_eq!(desk.rect(&it), before, "{case}");
+        });
+    }
 }
 
 /// The window was maximised on a monitor that has gone since. Going back to the arrangement
