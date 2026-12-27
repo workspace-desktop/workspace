@@ -114,7 +114,7 @@ impl Strip {
         ] {
             let bar = Rectangle::new(area.loc + Point::from(at), size.into());
             let hides = state.bar_overlaps_window(&other_output, area, bar);
-            assert!(!hides, "{case}: {places:?}");
+            assert!(!hides, "{case}: {places:?}, {beside:?} in {area:?}");
         }
         let bar = Rectangle::new(middle(beside), (4, 4).into());
         let hides = state.bar_overlaps_window(&other_output, area, bar);
@@ -652,6 +652,8 @@ fn a_strip_goes_along_with_its_screen() {
                 assert_eq!(hidden_at(&strip), before, "{case}");
             }
             strip.desk.state().activate_workspace(0);
+            // The apps hear only now how large the tiles are.
+            strip.desk.pump();
             strip.pan(0.0);
             strip.check(&case);
         });
