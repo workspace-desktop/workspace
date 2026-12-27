@@ -2154,16 +2154,12 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
 
 /// A very large window becomes a tile, and the user picks more layouts before its app has drawn
 /// the size of the tile. It stays on its screen, also when the picture reaches over the next
-/// one. `notes`: the app has taken note of the size. In a layout of floating windows its picture
-/// counts then.
+/// one. `notes`: the app has taken note of the size.
 #[test]
 fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
-    let cases = ["tiled", "smeary", "mixed", "chill", "floating"].map(|k| (k, false));
-    let cases = cases
-        .into_iter()
-        .chain(["tiled", "smeary", "mixed"].map(|k| (k, true)));
+    let kinds = ["tiled", "smeary", "mixed", "chill", "floating"];
     with_test_layout(serde_json::json!({}), || {
-        for (kind, notes) in cases {
+        for (kind, notes) in kinds.map(|k| [(k, false), (k, true)]).concat() {
             let case = format!("{kind}, {notes}");
             let mut desk = Desk::new("floating");
             let (slot, window) = floats(&mut desk, "DP-1");
