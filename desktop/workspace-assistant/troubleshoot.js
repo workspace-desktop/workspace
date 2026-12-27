@@ -23,5 +23,7 @@ export async function openDraft(shown, prompt, copy, cancel) {
     const agent = await helper();
     if (!agent || agent.id !== shown.id || agent.path !== shown.path)
         return { ok: false, error: 'Your assistant changed. Check your choice in AI assistants.' };
-    return handOff({ agent, prompt, copy, cancel });
+    // A prompt link puts the question in process arguments. Troubleshooting
+    // can include private paths or details the user added. Copy it instead.
+    return handOff({ agent: { ...agent, handOff: null }, prompt, copy, cancel });
 }

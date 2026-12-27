@@ -50,16 +50,21 @@ echo '[{"title":"Real","threadId":"id","link":"[Real](t3-thread://v2/env/id)"},{
     check(shown?.id === 't3-code', 'T3 Code can help');
     const hostile = 'a"\n\u202e\u{e0001}b';
     check(JSON.parse(quoted(hostile)) === hostile && !/[\p{C}\p{Zl}]/u.test(quoted(hostile)), 'one quoted field');
-    let copiedHelp = false;
-    const help = () => openDraft(shown, 'Check ' + quoted(hostile), () => { copiedHelp = true; });
+    let copiedHelp = '';
+    const help = () => openDraft(shown, 'Check ' + quoted(hostile), text => { copiedHelp = text; });
     choose('t3-code', true);
     check(!await helper() && !(await help()).ok && !copiedHelp && !read(calls), 'local only applies after the button appeared');
     choose('claude-code');
     check(!(await help()).ok && !copiedHelp && !read(calls), 'do not switch recipients');
     choose('t3-code');
-    check((await help()).ok && !copiedHelp, 'open a draft');
+    const stopped = new Gio.Cancellable();
+    stopped.cancel();
+    check(!(await openDraft(shown, 'Cancelled', () => { copiedHelp = 'cancelled'; }, stopped)).ok &&
+        !copiedHelp && !read(calls), 'a closed question stays private');
+    const helpResult = await help();
+    check(helpResult.ok && helpResult.text.includes('Paste') && copiedHelp === 'Check ' + quoted(hostile), 'copy a draft');
     for (let i = 0; i < 100 && !read(calls); i++) await sleep(10);
-    check(read(calls) === 't3code|t3code://new?prompt=' + encodeURIComponent('Check ' + quoted(hostile)), 'only a draft');
+    check(read(calls) === 't3code|', 'no question in the URL or process arguments');
     GLib.unlink(calls);
     config(false);
     const threads = await listThreads('/a project', new Gio.Cancellable());
