@@ -38,7 +38,7 @@ fn network(url: &str) -> bool {
     let host = at.rsplit_once('@').map_or(at, |(_, host)| host);
     let host = host.to_ascii_lowercase();
     let name = match host.strip_prefix('[') {
-        Some(ip) => ip.split(']').next(),
+        Some(ip) => ip.split([']', '%']).next(),
         None => host.split(':').next(),
     };
     let name = name.unwrap_or_default().trim_end_matches('.');
@@ -48,7 +48,16 @@ fn network(url: &str) -> bool {
     }
     // Programs also read 127.1 and 0x7f000001 as addresses.
     let last = name.rsplit('.').next().unwrap_or_default();
-    last.starts_with(|c: char| !c.is_ascii_digit()) && last != "localhost"
+    let uname = rustix::system::uname();
+    let own = uname.nodename().to_string_lossy().to_ascii_lowercase();
+    let name = name.strip_suffix(".localdomain").unwrap_or(name);
+    let name = name.strip_suffix(".local").unwrap_or(name);
+    // Some of them also decode %6c, and Git takes a port in the brackets.
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
+    name.chars().all(plain)
+        && last.starts_with(|c: char| !c.is_ascii_digit())
+        && !["localhost", "ip6-localhost", "ip6-loopback", &own].contains(&name)
+        && !name.ends_with(".localhost")
 }
 
 /// Each remote, and whether all its addresses are on the network.
@@ -68,7 +77,7 @@ fn remotes(dir: &Path, end: Instant) -> Result<Vec<(String, bool)>> {
         let name = key.strip_prefix("remote.");
         let url = name.and_then(|n| n.strip_suffix(".url").or(n.strip_suffix(".pushurl")));
         if let Some(name) = url {
-            found.push((format!("refs/remotes/{name}/"), network(value)));
+            found.push((name.to_owned(), network(value)));
         }
     }
     Ok(found)
@@ -126,64 +135,98 @@ fn fetched(dir: &Path) -> Result<Vec<String>> {
     Ok(lines.collect())
 }
 
-/// Is the missing checkout with this `.git` file still there under another name, or a
-/// folder that it is in? Marking renames it like that. `entry` is its registration. The
-/// item with the clone itself can have such a name too.
-fn renamed(gitfile: &Path, entry: &Path, clone: &Path) -> Result<bool> {
-    for old in gitfile.ancestors().skip(1) {
-        let (Some(parent), Some(name)) = (old.parent(), old.file_name()) else {
-            break;
+/// Is the missing checkout with this `.git` file still there under another name? Marking
+/// renames it like that, or a folder that it is in, or both. `entry` is its registration.
+fn renamed(gitfile: &Path, entry: &Path, end: Instant) -> Result<bool> {
+    let names: Vec<_> = gitfile.iter().skip(1).collect();
+    let [folders @ .., last] = &names[..] else {
+        return Err(Error::other(UNKNOWN));
+    };
+    let mut seen = 0;
+    let mut open = vec![(PathBuf::from("/"), 0)];
+    while let Some((path, depth)) = open.pop() {
+        let Some(name) = folders.get(depth) else {
+            if registered(&path.join(last), entry)? {
+                return Ok(true);
+            }
+            continue;
         };
-        let below = gitfile
-            .strip_prefix(old)
-            .map_err(|_| Error::other(UNKNOWN))?;
-        // The folder can be there again, without the checkout. So look further up too.
-        let others = match fs::read_dir(parent) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+        let others = match fs::read_dir(&path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+                ) =>
+            {
                 continue
             }
             others => others?,
         };
         for other in others {
-            let other = other?;
-            let file = other.file_name();
+            // Short names are in many others. The clone stays when this takes too long.
+            seen += 1;
+            check(seen < 200_000 && Instant::now() < end, UNKNOWN)?;
+            let file = other?.file_name();
             let mut parts = file.as_bytes().windows(name.len());
-            if !parts.any(|part| part == name.as_bytes()) || clone.starts_with(other.path()) {
-                continue;
-            }
-            let Ok(link) = line(&other.path().join(below)) else {
-                continue;
-            };
-            // Worktrees of other repositories can have the same names.
-            let admin = Path::new(link.strip_prefix("gitdir: ").unwrap_or(&link));
-            let ours = match directory(admin) {
-                Ok(dir) => file_id(&dir)? == file_id(&directory(entry)?)?,
-                Err(_) => admin.file_name() == entry.file_name(),
-            };
-            if ours {
-                return Ok(true);
+            if parts.any(|part| part == name.as_bytes()) {
+                open.push((path.join(file), depth + 1));
             }
         }
     }
     Ok(false)
 }
 
-/// Did the remote have what its ref `name` points to? Somebody can also set such a ref by
-/// hand, or fetch it from a folder. The last line of its history says so. Refs from
-/// `git clone` have no history.
-fn received(dir: &Path, name: &str) -> Result<bool> {
+/// Is this the `.git` file of the checkout with the registration `entry`? Worktrees of other
+/// repositories can have the same names.
+fn registered(gitfile: &Path, entry: &Path) -> Result<bool> {
+    let Ok(link) = fs::canonicalize(gitfile).and_then(|f| line(&f)) else {
+        return Ok(false);
+    };
+    let admin = Path::new(link.strip_prefix("gitdir: ").unwrap_or(&link));
+    match directory(admin) {
+        Ok(dir) => Ok(file_id(&dir)? == file_id(&directory(entry)?)?),
+        Err(_) => Ok(admin.file_name() == entry.file_name()),
+    }
+}
+
+/// Did a remote have the commit `id`, to which its ref `name` points? Somebody can also set
+/// such a ref by hand, or fetch it from a folder. The last line of its history says so. The
+/// refs from `git clone` have none, and are together in one file.
+fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Result<bool> {
     let bytes = match read_small(&dir.join("logs").join(name), 1 << 20) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(!dir.join(name).try_exists()?),
         bytes => bytes?,
     };
     let text = String::from_utf8_lossy(&bytes);
-    let last = text.lines().next_back().unwrap_or_default();
-    let what = last.split_once('\t').map_or("", |(_, what)| what);
+    let all = remotes.iter().all(|(_, network)| *network);
+    // A new name for the remote says nothing about the commit.
+    let mut lines = text.lines().rev();
+    let Some(last) = lines.find(|line| !line.contains("\tremote: renamed ")) else {
+        return Ok(all && !text.is_empty());
+    };
+    let (who, what) = last.split_once('\t').unwrap_or_default();
+    if who.split(' ').nth(1) != Some(id) {
+        return Ok(false);
+    }
     let action = what.split(": ").next().unwrap_or_default();
-    let mut words = action.split(' ');
-    let known = ["clone", "fetch", "pull", "remote", "update"];
-    let folder = |word: &str| word.starts_with(['/', '.', '~']) || word.starts_with("file:");
-    Ok(words.next().is_some_and(|word| known.contains(&word)) && !words.any(folder))
+    let words: Vec<_> = action.split(' ').collect();
+    Ok(match words[0] {
+        "fetch" | "pull" if !words.contains(&"--multiple") => {
+            // A number belongs to the option before it.
+            let option =
+                |word: &&&str| !word.starts_with('-') && !word.bytes().all(|c| c.is_ascii_digit());
+            words[1..].iter().find(option).map_or(all, |from| {
+                let mut named = remotes.iter().filter(|(name, _)| name == from).peekable();
+                match named.peek() {
+                    Some(_) => named.all(|(_, network)| *network),
+                    None => network(from),
+                }
+            })
+        }
+        // These do not say which remote it was.
+        "clone" | "fetch" | "pull" => all,
+        _ => action == "update by push" && all,
+    })
 }
 
 /// `dir` is the `.git` folder in `fd`.
@@ -213,7 +256,7 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
                 check(
                     checkout.is_absolute()
                         && !checkout.try_exists()?
-                        && !renamed(&checkout, &entry, dir)?,
+                        && !renamed(&checkout, &entry, end)?,
                     NEEDED,
                 )?;
                 unused(&entry)?;
@@ -246,12 +289,14 @@ pub fn inspect(fd: &File, dir: &Path, end: Instant) -> Result<()> {
         // The ref has only the newest stash.
         check(name != "refs/stash", "{} has a stash.")?;
         // One remote can have the name of another at the start of its own.
-        let mut from = remotes
-            .iter()
-            .filter(|(prefix, _)| name.starts_with(prefix));
+        let mut from = remotes.iter().filter(|(remote, _)| {
+            let rest = name.strip_prefix("refs/remotes/");
+            let rest = rest.and_then(|rest| rest.strip_prefix(remote.as_str()));
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        });
         let network = from.clone().next().is_some() && from.all(|(_, network)| *network);
         // One that only names another ref says nothing itself.
-        let list = if network && other.is_empty() && received(dir, name)? {
+        let list = if network && other.is_empty() && received(dir, name, id, &remotes)? {
             &mut saved
         } else if name.starts_with("refs/tags/") && !dir.join(name).try_exists()? {
             // `git clone` puts all tags in one file. One that has its own came later.
@@ -333,6 +378,8 @@ fn addresses() {
         "ext::sh -c x@y:z",
         "x::https://example.invalid/x",
         "https://LocalHost/x",
+        "http://localhost.localdomain/x",
+        "http://git.localhost.localdomain:80/x",
         "git@Localhost:x",
         "https://user@/x",
         "https://:80/x",
@@ -344,7 +391,15 @@ fn addresses() {
         "http://[::ffff:127.0.0.1]:80/x",
         "http://[0:0:0:0:0:0:0:1]/x",
         "http://[::]/x",
+        "http://[::1%lo]/x",
+        "http://[::1%25lo]/x",
+        "ssh://git@[localhost:22]/x",
+        "http://%6c%6f%63%61%6c%68%6f%73%74/x",
+        "http://ip6-localhost/x",
     ] {
         assert!(!network(url), "{url}");
     }
+    let uname = rustix::system::uname();
+    let own = uname.nodename().to_str().unwrap();
+    assert!(!network(&format!("https://{own}/x")) && !network(&format!("git@{own}.local:x")));
 }

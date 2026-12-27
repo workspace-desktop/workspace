@@ -19,6 +19,7 @@ pub struct Worktree {
     identity: String,
     old: PathBuf,
     state: State,
+    oid: String,
     end: Instant,
 }
 
@@ -432,38 +433,53 @@ impl Worktree {
                     .is_some_and(|s| s.starts_with('-')),
             UNKNOWN,
         )?;
+        // Its HEAD and its histories are in another format there.
+        check(!common.join("reftable").try_exists()?, UNKNOWN)?;
         unused(&admin)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
         let state = state(&admin)?;
-        let own = &state.0;
-        let branch = own.strip_prefix("ref: ").unwrap_or("");
         let oid = head(&admin, end)?;
-        let args = [
-            "--format=%(refname)",
-            "--contains",
-            &oid,
-            "refs/heads",
-            "refs/remotes",
-        ];
-        let refs = refs(&common, &args, end)?;
-        check(refs.lines().any(|r| r != branch), UNIQUE)?;
-
-        no_own_files(fd, &admin, &common, &oid, !marker.is_empty(), end)?;
-        Ok(Self {
+        let worktree = Self {
             common,
             admin,
             identity,
             old,
             state,
+            oid,
             end,
-        })
+        };
+        check(worktree.saved()?, UNIQUE)?;
+        let Self {
+            common, admin, oid, ..
+        } = &worktree;
+        no_own_files(fd, admin, common, oid, !marker.is_empty(), end)?;
+        Ok(worktree)
+    }
+
+    /// Does another branch or a remote have its commit?
+    fn saved(&self) -> Result<bool> {
+        let own = self.state.0.strip_prefix("ref: ").unwrap_or("");
+        let args = [
+            "--format=%(refname)",
+            "--contains",
+            &self.oid,
+            "refs/heads",
+            "refs/remotes",
+        ];
+        let refs = refs(&self.common, &args, self.end)?;
+        Ok(refs.lines().any(|name| name != own))
     }
 
     /// The registration is outside the item, so only this sees a change there.
     pub fn unchanged(&self) -> Result<()> {
-        let same = unused(&self.admin).is_ok() && self.state == state(&self.admin)?;
-        check(same, CHANGED)
+        // `git reset --soft` only moves the branch.
+        let same = unused(&self.admin).is_ok()
+            && no_submodules(&self.admin).is_ok()
+            && no_own_refs(&self.admin, self.end).is_ok()
+            && self.state == state(&self.admin)?
+            && self.oid == head(&self.admin, self.end)?;
+        check(same && self.saved()?, CHANGED)
     }
 
     pub fn prune(self) -> Result<()> {
@@ -475,8 +491,6 @@ impl Worktree {
             msg,
         )?;
         self.unchanged()?;
-        no_submodules(&self.admin)?;
-        no_own_refs(&self.admin, self.end)?;
         let name = self
             .admin
             .file_name()
@@ -504,7 +518,9 @@ impl Worktree {
                     &dest,
                     Path::new(name),
                     OFlags::PATH | OFlags::DIRECTORY,
-                )?)? == self.identity,
+                )?)? == self.identity
+                    // Git can have written there up to the rename.
+                    && self.state == state(&temp.path().join("worktrees").join(name))?,
                 msg,
             )?;
             check(

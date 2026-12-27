@@ -2,13 +2,14 @@
 // leaves at most one path to restore, even in a tree of millions of files.
 // Only the marked item itself waits for the disk. Inside it a power cut can
 // lose the old name of a file that was about to be deleted.
-use super::{child, display, Run, CHANGED};
+use super::{child, display, each, Run, CHANGED};
 use crate::{
     check, directory, file_id,
     settings::{self, Settings},
     Result,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -127,6 +128,29 @@ pub fn pending(cfg: &Settings) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Without its HEAD this `.git` folder is no repository any more, and neither are the
+/// registrations of its worktrees, so the rest needs no check. One step decides that. After an
+/// interruption the others follow it here too.
+pub fn no_repository(fd: &File) -> Result<()> {
+    let without = |dir: &File| match fs::unlinkat(dir, "HEAD", AtFlags::empty()) {
+        Err(Errno::NOENT) => Ok(()),
+        done => done.map_err(Error::from),
+    };
+    without(fd)?;
+    sync_dir(fd)?;
+    if settings::exists(fd, "worktrees")? {
+        let worktrees = child(fd, Path::new("worktrees"), OFlags::PATH | OFlags::DIRECTORY)?;
+        each(&worktrees, |name, _| {
+            let worktree = child(&worktrees, name, OFlags::PATH)?;
+            if worktree.metadata()?.is_dir() {
+                without(&worktree)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 impl Run<'_> {
@@ -332,7 +356,9 @@ impl Run<'_> {
                 fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
             // The checks of a clone have passed when its `.git` folder goes. They could not
             // pass again, so what is left of it does not get the name back.
-            if !(dir && name == ".git" && !settings::exists(&fd, "HEAD")?) {
+            if dir && name == ".git" && !settings::exists(&fd, "HEAD")? {
+                no_repository(&fd)?;
+            } else {
                 stack.push((parent, prefix.clone(), fd, hidden, name));
             }
             if !dir {

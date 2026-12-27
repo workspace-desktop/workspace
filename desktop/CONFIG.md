@@ -275,9 +275,12 @@ somebody's work.
 * In a clone every branch, tag, note and other ref has to lead to commits that
   came from a remote on the network. A remote in a folder on this computer does
   not count, and neither does a clone made from one. The history of a
-  remote-tracking ref has to say that a fetch or a push set it. A tag on no
-  branch is fine when `git clone` made it and its commits are older than the
-  clone. A clone with a stash stays.
+  remote-tracking ref has to say that a fetch from the network or a push set it.
+  A ref that `git clone` made has none. When a clone also has a remote in a
+  folder, the history has to name the other remote. A tag on no branch is fine
+  when `git clone` made it and its commits are older than the clone. A clone
+  with a stash stays, and so does an old one in which `git gc` has emptied such
+  a history.
 * A clone stays while one of its worktrees is at the place that Git has on
   record, or next to it with more in its name, as after marking it or a folder
   around it. It also stays while a missing worktree has staged changes. Cleanup
@@ -310,8 +313,9 @@ commits. It cannot see
 * an `insteadOf` in your own Git settings, which can send an address to a
   folder on this computer,
 * that the address of a remote was a folder on this computer before,
-* that a tag with old commits came from a folder on this computer, once
-  `git gc` has put it into one file with the tags of the clone.
+* that a tag on an old commit was made here or came from a folder on this
+  computer, or that a remote-tracking ref was made by hand without a history,
+  once `git gc` has put it into one file with the refs of the clone.
 
 An unmarked item in an `untouched` space stays when it has a clone, a worktree
 below the top, or a worktree with a missing or ignored file.

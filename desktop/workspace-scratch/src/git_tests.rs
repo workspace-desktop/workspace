@@ -124,6 +124,11 @@ impl Fixture {
 
     /// Clean up the marked item until one of these parts comes.
     fn stop_at(&self, marked: &Path, parts: &[&str]) {
+        self.stop(marked, parts, || ());
+    }
+
+    /// The same, and `then` runs before the next cleanup starts with what is left.
+    fn stop(&self, marked: &Path, parts: &[&str], then: impl Fn()) {
         let mut run = self.run();
         let parent = directory(&self.folder).unwrap();
         let item = Path::new(marked.file_name().unwrap());
@@ -134,6 +139,7 @@ impl Fixture {
             run.own.insert(part.st_ino);
         }
         assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
+        then();
         run.restore().map_err(Error::from).unwrap();
     }
 
@@ -241,6 +247,38 @@ fn unsaved_commits() {
         let hand = f.clone("hand", &[]);
         commit(&hand, "mine");
         git(&hand, &["update-ref", "refs/remotes/origin/mine", "HEAD"]);
+        // A new name for the remote adds a line to the history of its refs.
+        let renamed = f.clone("renamed", &[]);
+        commit(&renamed, "mine");
+        git(
+            &renamed,
+            &["update-ref", "refs/remotes/origin/mine", "HEAD"],
+        );
+        git(&renamed, &["remote", "rename", "origin", "upstream"]);
+        let log = renamed.join(".git/logs/refs/remotes/upstream/mine");
+        assert!(fs::read_to_string(log).unwrap().contains("remote: renamed"));
+        // Git can be told to write no history, for a new ref or for a change.
+        let quiet = f.clone("quiet", &[]);
+        let silent = f.clone("silent", &[]);
+        sent(&silent, "origin/main", PUSH);
+        for (path, name) in [(&quiet, "mine"), (&silent, "main")] {
+            commit(path, "mine");
+            let name = format!("refs/remotes/origin/{name}");
+            let log = path.join(".git/logs").join(&name);
+            let text = fs::read(&log).unwrap_or_default();
+            git(path, &["update-ref", &name, "HEAD"]);
+            fs::write(&log, text).unwrap();
+        }
+        fs::remove_file(quiet.join(".git/logs/refs/remotes/origin/mine")).unwrap();
+        // From another remote, which is a folder.
+        let backup = f.clone("backup", &[]);
+        git(
+            &backup,
+            &["remote", "add", "backup", origin.to_str().unwrap()],
+        );
+        git(&backup, &["tag", "-d", "loose", "signed"]);
+        let to = "loose:refs/remotes/origin/loose";
+        git(&backup, &["fetch", "-q", "--no-tags", "backup", to]);
         let symref = f.clone("symref", &[]);
         commit(&symref, "mine");
         let to = [
@@ -334,6 +372,10 @@ fn unsaved_commits() {
             ("stash", "This clone has a stash."),
             ("stashes", "This clone has a stash."),
             ("hand", COMMITS),
+            ("renamed", COMMITS),
+            ("quiet", COMMITS),
+            ("silent", COMMITS),
+            ("backup", COMMITS),
             ("folder", COMMITS),
             ("symref", COMMITS),
             ("cut", COMMITS),
@@ -512,12 +554,22 @@ fn nested_worktrees() {
         );
         assert_eq!(fs::read_dir(&admin).unwrap().count(), 10);
 
+        // A folder and a worktree in it, both marked, need the clone next to them.
+        let tree = f.folder.join("group/lib-m");
+        let needed = f.clone("needed", &[]);
+        let to = tree.to_str().unwrap();
+        git(&needed, &["worktree", "add", "-q", "--detach", to]);
+        put(&tree.join("tracked"), "mine");
+        fs::rename(&tree, f.folder.join("group/delete-me--lib-m")).unwrap();
+        fs::rename(f.folder.join("group"), f.folder.join("delete-me--group")).unwrap();
+
         let again = f.mark("again");
         put(&f.folder.join("again/lib-g/.git"), "gitdir: elsewhere");
         fs::rename(again, f.folder.join("again-1")).unwrap();
         f.expect(&[
             ("plain", ""),
             ("outer", ""),
+            ("needed", "Another checkout needs this clone."),
             (
                 "commit",
                 "lib-e has commits that no other branch or remote has.",
@@ -845,6 +897,62 @@ fn late_changes() {
         assert!(first.prune().is_err());
         assert!(f.home.join("repo/.git/worktrees/quick/index").exists());
 
+        // Nothing here can read the refs of this format.
+        let repo = f.home.join("repo");
+        f.worktree("table");
+        f.mark("table");
+        let table = repo.join(".git/reftable");
+        fs::create_dir(&table).unwrap();
+        let report = f.clean();
+        assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
+        assert_eq!(report.items[0].1, "Could not verify this worktree.");
+        fs::remove_dir(table).unwrap();
+        assert_eq!(f.clean().ready, 1);
+
+        // Only the branch moves here, and what was committed is staged again.
+        let soft = f.worktree("soft");
+        git(&soft, &["switch", "-qc", "soft"]);
+        put(&soft.join("tracked"), "mine");
+        git(&soft, &["commit", "-qam", "mine"]);
+        git(&repo, &["branch", "soft-too", "soft"]);
+        let marked = f.mark("soft");
+        LONG_CHECK.set(Some(Box::new(move || {
+            git(&marked, &["update-ref", "refs/heads/soft", "HEAD~1"])
+        })));
+        let report = f.clean();
+        assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
+        git(&repo, &["update-ref", "refs/heads/soft", "soft-too"]);
+        assert_eq!(f.clean().ready, 1);
+        git(&repo, &["branch", "-qD", "soft", "soft-too"]);
+
+        // The only branch with the commit of a worktree goes after the check.
+        let branch = f.worktree("last");
+        commit(&branch, "mine");
+        let id = read(&branch, &["rev-parse", "HEAD"]);
+        git(&repo, &["branch", "mine", &id]);
+        f.mark("last");
+        let meanwhile = repo.clone();
+        LONG_CHECK.set(Some(Box::new(move || {
+            git(&meanwhile, &["branch", "-qD", "mine"])
+        })));
+        let report = f.clean();
+        assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
+        git(&repo, &["branch", "mine", &id]);
+        let mut run = f.run();
+        let item = Path::new("delete-me--last");
+        let fd = child(&parent, item, OFlags::PATH).unwrap();
+        let git_data = run
+            .repositories(item, &fd, vec![PathBuf::new()], false)
+            .unwrap();
+        git(&repo, &["branch", "-qD", "mine"]);
+        let before = rustix::fs::fstat(&fd).unwrap();
+        assert_eq!(run.used(item, &[]), None);
+        let result = run.remove(&parent, item, &fd, &before, Some(git_data), None);
+        assert_eq!(result.unwrap_err().to_string(), CHANGED);
+        drop(run);
+        git(&repo, &["branch", "mine", &id]);
+        assert_eq!(f.clean().ready, 1);
+
         f.clone("clone/lib", &[]);
         let path = f.mark("clone").join("lib");
         let file = path.join("ignored/new");
@@ -920,14 +1028,33 @@ fn git_folder_goes_last() {
 fn git_folder_goes_in_parts() {
     in_home("sweep::tests::repos::git_folder_goes_in_parts", || {
         let f = Fixture::new();
-        for (name, part) in [("before", ".git/worktrees"), ("after", ".git/objects")] {
+        for (name, part) in [
+            ("before", ".git"),
+            ("after", ".git/worktrees"),
+            ("later", ".git/objects"),
+        ] {
             let clone = f.clone(name, &[]);
             let tree = f.home.join(format!("{name}-tree"));
             let at = tree.to_str().unwrap();
             git(&clone, &["worktree", "add", "-q", "--detach", at]);
             fs::remove_dir_all(tree).unwrap();
             let marked = f.mark(name);
-            f.stop_at(&marked, &[part]);
+            // The power can go right after the HEAD of the clone, so the one in its
+            // registration is still there.
+            f.stop(&marked, &[part], || {
+                let mut items = fs::read_dir(&f.folder).unwrap();
+                let item = items.next().unwrap().unwrap().path();
+                for git in fs::read_dir(item).unwrap() {
+                    let entry = git
+                        .unwrap()
+                        .path()
+                        .join("worktrees")
+                        .join(format!("{name}-tree"));
+                    if part != ".git" && entry.join("commondir").exists() {
+                        fs::write(entry.join("HEAD"), "0".repeat(40)).unwrap();
+                    }
+                }
+            });
             // What is left is a whole repository, or none.
             let whole = name == "before";
             assert_eq!(marked.join(".git/HEAD").exists(), whole);

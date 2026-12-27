@@ -1056,14 +1056,7 @@ impl Run<'_> {
                 self.claim(fd, &path.join(name), &sub, &before, depth + 1)
             };
             if settings::git_admin(fd)? {
-                // Without this file it is no repository any more, and what is left of it
-                // needs no check. The registrations of its worktrees are like that too.
-                for name in ["worktrees", "HEAD"] {
-                    if settings::exists(fd, name)? {
-                        delete(Path::new(name))?;
-                    }
-                }
-                recovery::sync_dir(fd)?;
+                recovery::no_repository(fd)?;
             }
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
