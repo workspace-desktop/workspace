@@ -11,9 +11,9 @@ export default async function (ctx) {
     const all = answer.json();
     const merged = all.filter((p) => new Date(p.closedAt) >= monday);
 
-    // widget.json asks for the 100 that changed last. When all of them changed this
+    // widget.json asks for the 500 that changed last. When all of them changed this
     // week, there may be more.
-    const more = all.length >= 100 && all.every((p) => new Date(p.updatedAt) >= monday);
+    const more = all.length >= 500 && all.every((p) => new Date(p.updatedAt) >= monday);
     const total = `${merged.length}${more ? '+' : ''}`;
 
     const items = days.map((d) => {
