@@ -1307,7 +1307,7 @@ fn is_dialog(window: &Window) -> bool {
 
 /// Whether `window` is fullscreen or maximised, now or in its pending state. Such
 /// a window fills its screen on purpose: Chill neither moves it nor avoids it.
-fn is_fullscreen_or_maximized(window: &Window) -> bool {
+pub(crate) fn is_fullscreen_or_maximized(window: &Window) -> bool {
     let drawn = |t: &ToplevelSurface| fills_screen(&t.current_state());
     is_to_fill_screen(window) || window.toplevel().is_some_and(drawn)
 }

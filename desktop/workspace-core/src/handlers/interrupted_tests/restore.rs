@@ -1587,6 +1587,30 @@ fn a_window_that_drew_out_of_sight_has_its_own_size_when_it_is_dropped() {
     }
 }
 
+/// The app of a window on a hidden workspace draws a larger picture on its own. The middle of
+/// that is over the next screen. The window stays hidden all the same.
+#[test]
+fn a_window_that_grows_out_of_sight_stays_there() {
+    let config = serde_json::json!({"workspacesOnlyOnPrimary": true});
+    for mode in ["floating", "chill", "mixed"] {
+        with_test_layout(config.clone(), || {
+            let mut desk = Desk::new(mode);
+            let (slot, window) = floats(&mut desk, "DP-1");
+            let state = desk.state();
+            state.space.map_element(window.clone(), (950, 300), false);
+            state.activate_workspace(1);
+            desk.pump();
+            assert_eq!(desk.at(&window), None, "{mode}");
+            desk.draw_as(slot, (800, 200));
+            settle(&mut desk);
+            assert_eq!(desk.at(&window), None, "{mode}");
+            desk.state().activate_workspace(0);
+            settle(&mut desk);
+            assert!(desk.at(&window).is_some(), "{mode}");
+        });
+    }
+}
+
 /// A window with a large old picture is at the end of its group, so the middle of the picture
 /// is over the next screen. It still goes along when the user opens another workspace.
 #[test]
