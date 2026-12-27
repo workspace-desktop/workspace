@@ -1538,6 +1538,55 @@ fn a_group_closes_the_gap_of_a_window_that_left_its_own_workspace() {
     }
 }
 
+/// An app draws its maximised window again while that is hidden, for example because it is not
+/// the active one any more. The size of that picture is an old one too once the maximise ends.
+#[test]
+fn a_window_that_drew_out_of_sight_has_its_own_size_when_it_is_dropped() {
+    for (mode, minimises) in ["chill", "mixed"].map(|m| [(m, false), (m, true)]).concat() {
+        with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+            let case = format!("{mode}, minimises: {minimises}");
+            let mut desk = two_sizes(mode);
+            let (slot, window) = floats(&mut desk, "DP-2");
+            let id = crate::layout::window_state(&window).unwrap().id as u32;
+            let own = rect(&desk, &window).size;
+            fills(&mut desk, slot, &window, Maximised, true);
+            let large = rect(&desk, &window).size;
+            if minimises {
+                assert!(desk.state().minimize_window(&window), "{case}");
+            } else {
+                desk.state().activate_workspace(1);
+            }
+            desk.pump();
+            assert_eq!(desk.at(&window), None, "{case}");
+            desk.draw_as(slot, (large.w, large.h));
+            desk.pump();
+            if minimises {
+                assert!(desk.state().restore_window_by_id(id), "{case}");
+            } else {
+                desk.state().activate_workspace(0);
+            }
+            settle(&mut desk);
+            assert_eq!(rect(&desk, &window).size, large, "{case}");
+            desk.drag(&window, (400.0, 300.0));
+            desk.pump();
+            desk.windows[slot].0.commit();
+            desk.pump();
+            desk.button(ButtonState::Released);
+            desk.pump();
+            settle(&mut desk);
+            desk.windows[slot].0.commit();
+            settle(&mut desk);
+            let state = desk.state();
+            let held = crate::layout::held_size(&state.reconcile_exempt, &window);
+            assert_eq!(held, Some(own), "{case}");
+            desk.draw(slot);
+            settle(&mut desk);
+            assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
+            assert_eq!(rect(&desk, &window).size, own, "{case}");
+        });
+    }
+}
+
 /// A window with a large old picture is at the end of its group, so the middle of the picture
 /// is over the next screen. It still goes along when the user opens another workspace.
 #[test]
@@ -1566,15 +1615,15 @@ fn a_dropped_window_is_hidden_with_its_group_before_its_app_draws() {
 }
 
 /// An app that was told a smaller size draws the old one again. That is its size from then on,
-/// also for a maximise after that. A tile stays where it was put, at whatever size.
+/// also when it is minimised by then. A tile stays where it was put, at whatever size.
 #[test]
 fn a_dropped_window_that_keeps_its_large_size_has_that_one() {
-    for (mode, notes) in ["chill", "mixed", "tiled"]
-        .map(|m| [(m, false), (m, true)])
+    for (mode, notes, hides) in ["chill", "mixed", "tiled"]
+        .map(|m| [(m, false, false), (m, true, false), (m, false, true)])
         .concat()
     {
         with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
-            let case = format!("{mode}, takes note: {notes}");
+            let case = format!("{mode}, takes note: {notes}, minimised: {hides}");
             let mut desk = two_sizes(mode);
             let (slot, window) = match mode {
                 "tiled" => opens(&mut desk, "DP-2"),
@@ -1591,6 +1640,9 @@ fn a_dropped_window_that_keeps_its_large_size_has_that_one() {
             desk.button(ButtonState::Released);
             desk.pump();
             settle(&mut desk);
+            if hides {
+                assert!(desk.state().minimize_window(&window), "{case}");
+            }
             desk.draw_as(slot, (large.w, large.h));
             settle(&mut desk);
             let state = desk.state();
