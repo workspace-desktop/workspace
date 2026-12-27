@@ -63,7 +63,7 @@ cosmic-text = "0.19"
 # Matrix type of smithay's GlesFrame::render_texture (the Alt+Tab cards);
 # already in the tree through smithay.
 cgmath = "0.18"
-resvg = "0.48.1"
+resvg = "0.51.0"
 png = "0.18"
 x11rb = { version = "0.13.2", features = ["render", "res"] }
 
