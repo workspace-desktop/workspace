@@ -265,22 +265,25 @@ fn the_user_can_choose_between_a_fullscreen_window_and_a_tab() {
 }
 
 /// Three tiles side by side, the dialog of a dialog among them. Both come in front of the
-/// window that goes fullscreen.
+/// window that goes fullscreen, whichever of them the user chose last.
 #[test]
 fn the_tile_of_a_dialogs_dialog_comes_in_front_too() {
     with_test_layout(in_place(), || {
-        let mut desk = Desk::new("tiled");
-        let opened = [0; 3].map(|_| desk.open());
-        for i in [1, 2] {
-            let parent = desk.windows[opened[i - 1].0].2.clone();
-            desk.windows[opened[i].0].2.set_parent(Some(&parent));
-            desk.windows[opened[i].0].0.commit();
+        for chosen in [2, 1] {
+            let mut desk = Desk::new("tiled");
+            let opened = [0; 3].map(|_| desk.open());
+            for i in [1, 2] {
+                let parent = desk.windows[opened[i - 1].0].2.clone();
+                desk.windows[opened[i].0].2.set_parent(Some(&parent));
+                desk.windows[opened[i].0].0.commit();
+            }
+            desk.pump();
+            let [window, dialog, last] = opened.map(|(_, w)| w);
+            click(&mut desk, [&window, &dialog, &last][chosen]);
+            desk.state().set_compositor_fullscreen(&window, true);
+            below(&mut desk, &window, &dialog, "the dialog");
+            below(&mut desk, &window, &last, "its dialog");
         }
-        desk.pump();
-        let [window, dialog, last] = opened.map(|(_, w)| w);
-        desk.state().set_compositor_fullscreen(&window, true);
-        below(&mut desk, &window, &dialog, "the dialog");
-        below(&mut desk, &window, &last, "its dialog");
     });
 }
 
