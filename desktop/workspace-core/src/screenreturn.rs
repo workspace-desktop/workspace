@@ -361,11 +361,15 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether `window` was maximised on the screen that is gone, and not fullscreen.
+    /// Whether `window` was maximised, and not fullscreen, on the screen that is gone or
+    /// before the change that waits for the user's yes.
     pub(crate) fn maximised_away(&self, window: &Window) -> bool {
-        crate::layout::window_state(window)
-            .and_then(|s| self.away.get(&s.id))
-            .is_some_and(|a| a.fill == Some(Fill::Maximized))
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        let before = self.unconfirmed.as_ref().and_then(|b| b.places.get(&id));
+        let mut noted = self.away.get(&id).into_iter().chain(before);
+        noted.any(|a| a.fill == Some(Fill::Maximized))
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).
@@ -581,12 +585,19 @@ impl WorkspaceCore {
         };
         let screens = self.live_screens(|o| self.monitor_of(o));
         let is_on = |a: &Away| screens.iter().any(|s| s.0 == a.identity);
+        let only_main = crate::state::layout_config().workspaces_only_on_primary;
+        let open = self.workspaces.get(self.active_workspace);
+        let open = open.map(|ws| ws.stable_id);
         let (mut places, mut back) = (HashMap::new(), Vec::new());
         for (id, mut was) in before.places {
             if !was.window.alive() || !before.moved.contains(&id) || !as_noted(&was) {
                 continue;
             }
             let name = was.identity;
+            if only_main && name != before.main {
+                // A screen without workspaces shows its windows on each of them.
+                was.workspace = open.unwrap_or(was.workspace);
+            }
             was.identity = before.monitors.get(&name).unwrap_or(&name).clone();
             let minimized = self.minimized.iter().any(|m| m.window == was.window);
             // The screen it waited for before comes first. It goes there if that is on.

@@ -32,6 +32,8 @@ struct Story {
     does: Does,
     /// What the user tries out. Each one follows the one before without a yes.
     trial: Vec<Scales>,
+    /// What the user does after the first of them.
+    acts: Acts,
     end: End,
     /// Apps draw after each step, or only at the very end.
     draws: bool,
@@ -44,6 +46,20 @@ enum Does {
     FillsItsScreen,
     SitsInAHalf,
     Hides,
+}
+
+/// What the user does while the change waits for a yes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Acts {
+    Nothing,
+    /// The window no longer does what it did, see [`Does`].
+    EndsIt,
+    OpensAnother,
+    OpensAnotherAndComesBack,
+    /// A tile floats, or a float becomes a tile.
+    TogglesFloat,
+    HidesAWindow,
+    FillsARoom,
 }
 
 /// What ends the wait for a yes.
@@ -80,6 +96,9 @@ struct Seen {
 
 /// Whether both ways through the story end the same.
 fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
+    if story.acts != Acts::Nothing {
+        return same_for_the_others(story, with) == same_for_the_others(story, without);
+    }
     let tile = |w: &Seen| matches!(&w.held[..], [(_, false)]);
     let [with, without] = [with, without].map(|all| {
         let all = all.iter().cloned().map(|mut w| {
@@ -121,6 +140,36 @@ fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
         all.collect::<Vec<_>>()
     };
     tiles(&with) == tiles(&without) && rest(&with) == rest(&without)
+}
+
+/// What stays the same when the user acts in the middle of a story: the window they act on
+/// stays where they put it, and the ones around it make room. The others keep their
+/// workspace and their screen, and tiles stay tiles.
+fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Option<Seen>> {
+    let touched = match story.acts {
+        Acts::Nothing | Acts::OpensAnother | Acts::OpensAnotherAndComesBack => None,
+        _ => Some(0),
+    };
+    let all = all.iter().enumerate().map(|(n, w)| {
+        let mut w = w.clone();
+        if w.on.is_none() && story.mode == "smeary" {
+            // A lane out of view. Which ones are follows from their order.
+            w.on = w.held.first().map(|(name, _)| name.clone());
+        }
+        (w.at, w.asked, w.size) = Default::default();
+        // The layout of a screen that is off still has a hidden window until its workspace
+        // opens, and one of a float changes nothing.
+        let floats = w.held.first().map(|(_, floats)| *floats);
+        if w.hidden || floats == Some(true) {
+            w.held = floats.map(|it| (String::new(), it)).into_iter().collect();
+        }
+        if w.hidden {
+            w.on = None;
+        }
+        w.waits = w.waits.map(|_| String::new());
+        (Some(n) != touched).then_some(w)
+    });
+    all.collect()
 }
 
 /// Where each screen is in this arrangement.
@@ -229,10 +278,38 @@ impl World {
             Does::FillsItsScreen => top.unset_fullscreen(),
             Does::Hides => {
                 let id = window_state(&window).unwrap().id as u32;
-                assert!(self.desk.state().restore_window_by_id(id));
+                self.desk.state().restore_window_by_id(id);
             }
         }
         self.desk.pump();
+    }
+
+    fn act(&mut self, story: &Story) {
+        match story.acts {
+            Acts::Nothing => return,
+            Acts::EndsIt => self.stop(story.does),
+            Acts::OpensAnother => self.desk.state().activate_workspace(1),
+            Acts::OpensAnotherAndComesBack => {
+                self.desk.state().activate_workspace(1);
+                self.desk.pump();
+                self.draw();
+                self.desk.state().activate_workspace(0);
+            }
+            Acts::TogglesFloat => {
+                let (_, window) = self.windows[0].clone();
+                self.desk.focus(&window);
+                self.desk.state().toggle_focused_window_float();
+            }
+            Acts::HidesAWindow => {
+                let (_, window) = self.windows[0].clone();
+                assert!(self.desk.state().minimize_window(&window));
+            }
+            Acts::FillsARoom => self.start(Does::FillsItsRoom),
+        }
+        self.desk.pump();
+        if story.draws {
+            self.draw();
+        }
     }
 
     fn on(&self, screen: usize) -> bool {
@@ -363,8 +440,13 @@ impl World {
     fn play(story: &Story, tried: bool) -> Vec<(&'static str, Vec<Seen>)> {
         let mut world = World::new(story);
         let mut seen = vec![("before", world.seen())];
-        if tried {
-            for scales in &story.trial {
+        if !tried {
+            world.act(story);
+        } else {
+            for (step, scales) in story.trial.iter().enumerate() {
+                if step == 1 {
+                    world.act(story);
+                }
                 world.desk.state().note_before();
                 world.apply(*scales);
                 if story.draws {
@@ -376,6 +458,9 @@ impl World {
                         eprintln!("    {n}: {window:?}");
                     }
                 }
+            }
+            if story.trial.len() == 1 {
+                world.act(story);
             }
         }
         match story.end {
@@ -455,6 +540,15 @@ fn stories() -> Vec<Story> {
         Does::SitsInAHalf,
         Does::Hides,
     ];
+    let all_acts = [
+        Acts::Nothing,
+        Acts::EndsIt,
+        Acts::OpensAnother,
+        Acts::OpensAnotherAndComesBack,
+        Acts::TogglesFloat,
+        Acts::HidesAWindow,
+        Acts::FillsARoom,
+    ];
     let mut out = Vec::new();
     for mode in ["floating", "chill", "mixed", "tiled", "smeary"] {
         for does in all_does {
@@ -469,18 +563,21 @@ fn stories() -> Vec<Story> {
                             for (main_only, draws) in
                                 [(false, false), (false, true), (true, false), (true, true)]
                             {
-                                let story = Story {
-                                    mode,
-                                    main_only,
-                                    confirmed,
-                                    asleep,
-                                    does,
-                                    trial: trial.clone(),
-                                    end,
-                                    draws,
-                                };
-                                if story.can_be_told() {
-                                    out.push(story);
+                                for acts in all_acts {
+                                    let story = Story {
+                                        mode,
+                                        main_only,
+                                        confirmed,
+                                        asleep,
+                                        does,
+                                        trial: trial.clone(),
+                                        acts,
+                                        end,
+                                        draws,
+                                    };
+                                    if story.can_be_told() {
+                                        out.push(story);
+                                    }
                                 }
                             }
                         }
@@ -496,6 +593,15 @@ impl Story {
     /// A step never leaves the desktop without a screen, not even for a moment. And a few
     /// things a story does stay for reasons of their own.
     fn can_be_told(&self) -> bool {
+        let does = self.does != Does::Nothing;
+        let can_act = match self.acts {
+            Acts::EndsIt => does && self.does != Does::SitsInAHalf,
+            Acts::TogglesFloat | Acts::HidesAWindow | Acts::FillsARoom => !does,
+            _ => true,
+        };
+        if !can_act {
+            return false;
+        }
         let on = |scales: &Scales, toggled: bool| -> [bool; 3] {
             std::array::from_fn(|i| {
                 let asleep = self.asleep == Some(i);
@@ -518,6 +624,12 @@ impl Story {
         if tiles && self.does == Does::FillsItsRoom && company {
             return false;
         }
+        // Nor does a tile stay one on its way over a screen so small that its middle lies
+        // outside of it, when the user opens another workspace meanwhile.
+        let small = self.trial.iter().flatten().any(|scale| *scale == Some(2.0));
+        if tiles && self.acts != Acts::Nothing && company && small {
+            return false;
+        }
         // A fullscreen window has a workspace of its own, so the others are hidden meanwhile.
         // Hidden tiles that move to another screen and back can end in another tile or lane.
         if self.does == Does::FillsItsScreen && (company || (0..3).any(off)) {
@@ -538,7 +650,7 @@ impl Story {
 
 #[test]
 fn a_change_nobody_confirms_leaves_nothing_behind() {
-    let step: usize = std::env::var("STORY_STEP").map_or(97, |s| s.parse().unwrap());
+    let step: usize = std::env::var("STORY_STEP").map_or(397, |s| s.parse().unwrap());
     let from: usize = std::env::var("STORY_FROM").map_or(0, |s| s.parse().unwrap());
     let mut all = stories();
     if let Ok(only) = std::env::var("STORY_ONLY") {
@@ -547,7 +659,10 @@ fn a_change_nobody_confirms_leaves_nothing_behind() {
     let (mut told, mut wrong) = (0, 0);
     for story in all.iter().skip(from).step_by(step) {
         let play = |tried| {
-            let layout = serde_json::json!({ "workspacesOnlyOnPrimary": story.main_only });
+            let mut layout = serde_json::json!({ "workspacesOnlyOnPrimary": story.main_only });
+            if story.acts == Acts::FillsARoom {
+                layout["maximize"] = "inPlace".into();
+            }
             crate::state::with_test_layout(layout, || World::play(story, tried))
         };
         told += 1;

@@ -668,6 +668,83 @@ fn a_window_maximised_during_the_countdown_waits_for_its_monitor() {
     });
 }
 
+/// The user ends a maximise while the change waits for a yes. Going back does not maximise
+/// the window again.
+#[test]
+fn a_maximise_that_ended_during_the_countdown_stays_ended() {
+    let config = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(config, || {
+        for mode in ["floating", "chill", "mixed"] {
+            let mut desk = Desk::new(mode);
+            let it = desk.float((500, 400), (390, 200));
+            let before = desk.rect(&it);
+            desk.windows[it.0].2.set_maximized();
+            desk.pump();
+            desk.draw(it.0);
+            desk.state().note_before();
+            desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
+            desk.draw(it.0);
+            desk.windows[it.0].2.unset_maximized();
+            desk.pump();
+            desk.draw(it.0);
+            desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+            desk.state().undo_unconfirmed();
+            desk.pump();
+            desk.draw(it.0);
+            assert!(crate::screenfit::fill_of(&it.1).is_none(), "{mode}");
+            assert_eq!(desk.rect(&it).size, before.size, "{mode}");
+        }
+    });
+}
+
+/// With workspaces only on the main screen, the other one shows the same windows on all of
+/// them. The user opens another workspace while the change waits for a yes.
+#[test]
+fn a_side_screen_is_left_alone_when_another_workspace_opens_during_the_countdown() {
+    let config = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+    crate::state::with_test_layout(config, || {
+        for mode in ["mixed", "tiled", "smeary", "chill", "floating"] {
+            let mut desk = Desk::new(mode);
+            desk.state().displays.primary = Some("DP-1".into());
+            let _main = desk.tile();
+            desk.point((1900.0, 400.0));
+            let side = [desk.tile(), desk.tile()];
+            for (slot, _) in &side {
+                desk.draw(*slot);
+            }
+            if matches!(mode, "mixed" | "tiled") {
+                desk.state().with_layout_on("DP-2", |layout, space, area| {
+                    let gap = layout.pointer_action(space, area, (1920.0, 400.0).into());
+                    let PointerAction::ResizeGutter { gutter } = gap else {
+                        panic!("{mode}: no gap there");
+                    };
+                    layout.resize_gutter(&gutter, 0.2);
+                });
+                desk.state().arrange_all();
+                desk.pump();
+            }
+            for (slot, _) in &side {
+                desk.draw(*slot);
+            }
+            let before = [0, 1].map(|i| desk.rect(&side[i]));
+            desk.state().note_before();
+            desk.change(&[("DP-1", 2.0, (0, 0)), ("DP-2", 1.0, (640, 0))]);
+            desk.state().activate_workspace(1);
+            desk.pump();
+            desk.focus(&side[1].1);
+            desk.change(&[("DP-1", 1.0, (0, 0)), ("DP-2", 1.0, (1280, 0))]);
+            desk.state().undo_unconfirmed();
+            desk.pump();
+            for (slot, _) in &side {
+                desk.draw(*slot);
+            }
+            assert_eq!([0, 1].map(|i| desk.rect(&side[i])), before, "{mode}");
+            assert_eq!(desk.focused(), Some(desk.id(&side[1])), "{mode}");
+            assert_eq!(desk.state().active_workspace, 1, "{mode}");
+        }
+    });
+}
+
 /// A fullscreen window has a workspace to itself, with workspaces only on the main screen. The
 /// user tries another main screen and does not keep it. The window still goes back to its
 /// first workspace when it ends that.
