@@ -47,7 +47,8 @@ five minutes. Choose 1, 2, 3, 5, 10 or 15 minutes.
 - Power sets `blankMinutes`. Set it to 0 to leave the screen on. Input wakes the
   displays.
 - Privacy & security sets `automaticLock` and `lockMinutes`. Without
-  `automaticLock` the session locks after inactivity, unless `blankMinutes` is 0.
+  `automaticLock` the session locks after inactivity, unless `blankMinutes` is 0
+  and `sleep` is off.
   Set it to true to lock a screen that stays on, or to false to disable the idle
   lock. Blanking and locking both count from the last input. Neither waits for
   the other.

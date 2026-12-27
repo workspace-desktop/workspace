@@ -44,23 +44,28 @@ const DIM: Duration = Duration::from_secs(10);
 
 fn policy(doc: Option<&serde_json::Value>) -> Policy {
     let get = |key: &str| doc?.get("idle")?.get(key);
-    let minutes = |key, allow_off| match get(key).and_then(|v| v.as_u64()) {
+    // Settings reads 5.0 as 5 too.
+    let whole = |v: &serde_json::Value| v.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0);
+    let minutes = |key, allow_off| match get(key).and_then(whole).map(|n| n as u64) {
         Some(0) if allow_off => None,
         Some(m @ (1 | 2 | 3 | 5 | 10 | 15)) => Some(Duration::from_secs(m * 60)),
         _ => Some(Duration::from_secs(300)),
     };
     let blank = minutes("blankMinutes", true);
-    // Someone who keeps the screen on wants to see it. The lock then waits for a clear yes.
-    let locks = get("automaticLock").and_then(|v| v.as_bool());
+    let sleep = get("sleep").and_then(|v| v.as_bool()) == Some(true);
+    // Someone who keeps the screen on wants to see it, so the lock then waits for a clear yes.
+    // Automatic sleep starts with the lock, so whoever wants that wants the lock too.
+    let locks = get("automaticLock").filter(|v| !v.is_null());
+    let locks = locks.map(|v| v.as_bool() != Some(false));
     Policy {
         blank,
         video: get("keepScreenOn").and_then(|v| v.as_bool()) != Some(false),
-        sleep: if get("sleep").and_then(|v| v.as_bool()) == Some(true) {
+        sleep: if sleep {
             minutes("sleepMinutes", false)
         } else {
             None
         },
-        lock: if locks.unwrap_or(blank.is_some()) {
+        lock: if locks.unwrap_or(blank.is_some() || sleep) {
             minutes("lockMinutes", false)
         } else {
             None
@@ -1187,6 +1192,28 @@ mod tests {
             (Light::Off, false, None)
         );
         assert_eq!(p.evaluate(D::ZERO, false, true).0, Light::On);
+    }
+
+    #[test]
+    fn a_screen_that_stays_on_locks_when_something_asks_for_that() {
+        let locks = |more: serde_json::Value| {
+            let mut idle = json!({ "blankMinutes": 0 });
+            for (key, value) in more.as_object().unwrap() {
+                idle[key] = value.clone();
+            }
+            policy(Some(&json!({ "idle": idle }))).lock.is_some()
+        };
+        assert!(!locks(json!({})));
+        assert!(!locks(json!({"automaticLock": null})));
+        assert!(!locks(json!({"sleep": false})));
+        assert!(locks(json!({"sleep": true})));
+        assert!(locks(json!({"automaticLock": true})));
+        let doc = serde_json::from_str(r#"{"idle":{"blankMinutes":0.0}}"#).unwrap();
+        assert_eq!(policy(Some(&doc)).lock, None);
+        assert_eq!(policy(Some(&doc)).blank, None);
+        // Not an answer anybody can read: rather lock.
+        assert!(locks(json!({"automaticLock": "no"})));
+        assert!(!locks(json!({"automaticLock": false, "sleep": true})));
     }
 
     #[test]

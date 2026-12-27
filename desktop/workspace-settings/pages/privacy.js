@@ -2,7 +2,7 @@
 // screenshots go (config.json `screenshots`, read by workspace-shot at each capture).
 
 import { AskDialog, confirmDialog } from '../lib/dialog.js';
-import { delayControl, locksItself, saveIdle } from '../lib/idle.js';
+import { delayControl, idleReadable, locksItself, saveIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -533,14 +533,18 @@ function build(ctx) {
     }, on);
     // Without an answer here, "Screen blank" on the Power page decides.
     on(widget, 'map', () => {
+        const readable = idleReadable();
+        automatic.set_sensitive(readable);
+        if (!readable) return;
+        const locks = locksItself();
         reverting = true;
-        automatic._switch.set_active(locksItself());
+        automatic._switch.set_active(locks);
         reverting = false;
-        lockDelay.set_sensitive(locksItself());
+        lockDelay.set_sensitive(locks);
     });
     box.append(group('Screen lock', [
         automatic,
-        row('Lock after', 'Time since the last input. The screen dims ten seconds before.', lockDelay),
+        row('Lock after', 'Time since the last input. The screen dims ten seconds before it locks.', lockDelay),
         buttonRow('Video and sleep', 'Choose when apps can keep the screen on and what happens after locking.',
             'Power…', () => ctx.openPage('power', 'screen-blank'), on),
     ], 'Press Super+L to lock now. The screen also locks before suspend.'));

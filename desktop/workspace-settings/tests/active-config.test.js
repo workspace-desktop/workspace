@@ -46,12 +46,14 @@ if (GLib.file_test('/etc/xdg/workspace/config.json', GLib.FileTest.EXISTS)) {
     const written = JSON.parse(new TextDecoder().decode(bytes));
     check('the seeded copy keeps the fallback keys', written.shell.transparency === 0.5 && written.x === 1);
 
-    const { idleOptions, locksItself, saveIdle } = await import('../lib/idle.js');
+    const { idleOptions, idleReadable, locksItself, saveIdle } = await import('../lib/idle.js');
     let errors = 0;
     const ctx = { oops() { errors++; } };
     check('the screen locks by itself at first', locksItself());
     check('blanking can be disabled', saveIdle(ctx, { blankMinutes: 0 }));
     check('a screen that stays on does not lock by itself', !locksItself());
+    check('it does before the computer goes to sleep', saveIdle(ctx, { sleep: true }) && locksItself()
+        && saveIdle(ctx, { sleep: false }) && !locksItself());
     check('it does when the user wants that', saveIdle(ctx, { automaticLock: true }) && locksItself());
     check('the lock delay is independent', saveIdle(ctx, { lockMinutes: 2 }));
     check('automatic lock can be disabled', saveIdle(ctx, { automaticLock: false }));
@@ -62,6 +64,9 @@ if (GLib.file_test('/etc/xdg/workspace/config.json', GLib.FileTest.EXISTS)) {
     GLib.file_set_contents(userPath, '{ "idle": [] }');
     check('a malformed idle setting survives a refused write',
         !saveIdle(ctx, { lockMinutes: 10 }) && errors === 1 && Array.isArray(activeConfig().idle));
+    check('the idle settings can be read', idleReadable());
+    GLib.file_set_contents(userPath, '{ "idle": {');
+    check('nobody knows whether the screen locks with a broken config', !idleReadable());
 
     // A user config whose root is not a plain object is corrupt for reads and
     // writes alike: a property set on an array root vanishes in JSON.stringify.

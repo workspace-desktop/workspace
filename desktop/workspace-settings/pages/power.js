@@ -1,7 +1,7 @@
 // Power reads the battery status from UPower and switches profiles through
 // power-profiles-daemon. The compositor reads the idle delay from config.json.
 
-import { delayControl, idleOptions, locksItself, saveIdle, watchIdle } from '../lib/idle.js';
+import { delayControl, idleOptions, idleReadable, locksItself, saveIdle, watchIdle } from '../lib/idle.js';
 import Gtk from 'gi://Gtk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -145,10 +145,14 @@ export function displayGroup(ctx) {
     setRowVisible(delay, false);
     let supported = false;
     let blocker = '';
-    function sync() {
+    function syncBlank() {
+        if (!idleReadable()) return;
         blank._subtitle.set_label(idleOptions().blankMinutes !== 0 ? blankHint
             : locksItself() ? 'The screen stays on. It still locks after inactivity, as set in Privacy & security.'
             : 'The screen stays on and does not lock by itself.');
+    }
+    function sync() {
+        syncBlank();
         const sleep = action._dropdown.get_selected() === 1;
         const showDelay = sleep && supported;
         if (showDelay && !delayMenu) {
@@ -162,7 +166,8 @@ export function displayGroup(ctx) {
             : !sleep ? 'Programs can keep working while you are away.'
             : blocker || 'Workspace locks the screen before sleep. Programs resume when you wake the computer.');
     }
-    blankMenu.connect('notify::selected', sync);
+    blankMenu.connect('notify::selected', syncBlank);
+    syncBlank();
     watchIdle(ctx, card, (app, canSleep, waiting) => {
         video._subtitle.set_label(app ? `${app} is keeping the screen on.` : hint);
         supported = !!canSleep;
