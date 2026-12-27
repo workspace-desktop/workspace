@@ -300,6 +300,7 @@ impl CompositorHandler for WorkspaceCore {
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 forget_last_size(minimized);
+                minimized.on_commit();
                 // A minimised window is listed too, and can retitle itself while
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;
@@ -309,7 +310,7 @@ impl CompositorHandler for WorkspaceCore {
         }
 
         if let Some(window) = out_of_sight {
-            self.committed_out_of_sight(&window);
+            self.committed_out_of_sight(&window, opened_hidden.is_some());
         }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
@@ -2957,15 +2958,19 @@ impl WorkspaceCore {
         }
     }
 
-    /// A stashed or minimised window has committed. Its layout needs its size to place it, and
-    /// its last picture may be the one that filled the screen. Its reconcile exemption ends as
-    /// that of a window in sight does.
-    fn committed_out_of_sight(&mut self, window: &Window) {
-        crate::layout::chill::on_commit(window);
+    /// A stashed or minimised window has committed, its `first` picture or another one. The
+    /// layout needs its size to place it after the first one, and the size of the last one
+    /// that filled the screen. Its reconcile exemption ends as that of a window in sight does.
+    /// In all other cases it keeps the size it was hidden with: one that grows could have its
+    /// middle on the next screen, and `reclaim_side_screen_stashes` would show it there.
+    fn committed_out_of_sight(&mut self, window: &Window, first: bool) {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
         let held = self.reconcile_exempt.get(&id);
+        if first || held.is_some() || crate::layout::chill::is_fullscreen_or_maximized(window) {
+            crate::layout::chill::on_commit(window);
+        }
         if held.is_some_and(|held| held.ends(window)) {
             self.reconcile_exempt.remove(&id);
         }
