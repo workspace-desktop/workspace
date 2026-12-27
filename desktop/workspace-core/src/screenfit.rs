@@ -20,6 +20,7 @@
 //! leaves it as it is.
 
 use smithay::desktop::Window;
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -207,7 +208,7 @@ impl WorkspaceCore {
         before: Rectangle<i32, Logical>,
         name: &str,
     ) -> Rectangle<i32, Logical> {
-        if self.output_name_at(rect_center(before).to_f64()) == name {
+        if self.screen_of(before).as_deref() == Some(name) {
             return before;
         }
         // The pointer is on this screen. Most of the window can still be on the other one.
@@ -249,10 +250,23 @@ impl WorkspaceCore {
         }
     }
 
+    /// The screen with the middle of `rect`, else the one with most of it.
+    fn screen_of(&self, rect: Rectangle<i32, Logical>) -> Option<String> {
+        let middle = rect_center(rect);
+        let live = |o: &&Output| !self.displays.mirrors.contains_key(&o.name());
+        let screens = self.space.outputs().filter(live).filter_map(|o| {
+            let screen = self.space.output_geometry(o)?;
+            let part = screen.intersection(rect)?.size;
+            Some((screen.contains(middle), part.w * part.h, o.name()))
+        });
+        screens.max().map(|(_, _, name)| name)
+    }
+
     /// The place `rect` of a window on the screen `name`: where it is on its own one, moved
     /// just far enough to lie inside.
     fn same_place_on(&self, rect: Rectangle<i32, Logical>, name: &str) -> Rectangle<i32, Logical> {
-        let was_on = self.output_name_at(rect_center(rect).to_f64());
+        let main = || self.layout_output_name();
+        let was_on = self.screen_of(rect).unwrap_or_else(main);
         let area = self.maximize_area_for(name);
         let size = fit_within(rect.size, area.size);
         let at = shifted_into(rect.loc, size, self.maximize_area_for(&was_on), area);

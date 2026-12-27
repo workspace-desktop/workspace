@@ -3615,6 +3615,36 @@ impl WorkspaceCore {
         self.overview_render_active() && self.overview.spread.needs_frame()
     }
 
+    /// The user drops `window` at `hit`, on the screen `screen`.
+    pub(crate) fn drop_in_overview(
+        &mut self,
+        drag: &OverviewDrag,
+        window: &Window,
+        hit: OverviewHit,
+        screen: &str,
+    ) {
+        if hit != OverviewHit::Ignore && self.move_window_to_screen(window, screen) {
+            // Its miniature glides in from the ghost.
+            self.note_overview_drop(drag, window);
+            // Settle geometry BEFORE any workspace move: the stash records the window's
+            // current location, so stashing first would preserve the OLD screen's
+            // coordinates and undo the handover on restore.
+            self.arrange_all();
+            self.queue_redraw();
+        }
+        if let OverviewHit::Thumb(i) = hit {
+            self.move_window_to_workspace(window, i);
+            // Moved to another workspace: it is not in this exposé, so no glide in from
+            // the ghost later.
+            if !self.space.elements().any(|w| w == window) {
+                self.overview.spread.forget_arrival(window);
+            }
+        }
+        // A workspace that the drop has emptied goes now, and not when the overview closes.
+        // That changes the numbers of the others, so `hit` has to be done with.
+        self.refresh_windows_snapshot();
+    }
+
     /// A window was dropped from the overview: remember where its ghost was, so
     /// its miniature glides into its new cell on the screen it landed on.
     pub fn note_overview_drop(&mut self, drag: &OverviewDrag, window: &Window) {
