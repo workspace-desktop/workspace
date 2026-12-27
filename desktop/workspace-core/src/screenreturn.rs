@@ -335,7 +335,8 @@ pub fn remember_away(
             .and_then(|s| crate::layout::strip_of(workspaces, s.id, loc))
             .filter(live);
         let here = strip.map(|name| name == output.name()).unwrap_or_else(|| {
-            crate::udev::goes_with(dead, crate::udev::box_at(held, window, loc), &screens)
+            let place = crate::udev::box_at(held, window, loc, &screens);
+            crate::udev::goes_with(dead, place, &screens)
         });
         if !here {
             return;

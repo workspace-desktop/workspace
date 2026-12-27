@@ -2683,14 +2683,20 @@ impl WorkspaceCore {
 
     /// The screen whose layout takes `window`. A large one can reach past the edge of a
     /// smaller screen with its middle. Then it is the one that has its top left corner, which
-    /// stays on a screen when a monitor goes (`udev::shifted_into`).
+    /// stays on a screen when a monitor goes (`udev::shifted_into`). One that fills its screen
+    /// always goes by that corner, as in `crate::screenfit`.
     pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
-        self.output_under_window(window).or_else(|| {
+        let by_middle = || self.output_under_window(window);
+        let by_corner = || {
             let corner = self.space.element_location(window)?.to_f64();
             let mirrors = &self.displays.mirrors;
             let mut screens = self.space.output_under(corner).map(|o| o.name());
             screens.find(|name| !mirrors.contains_key(name))
-        })
+        };
+        if crate::screenfit::fill_of(window).is_some() {
+            return by_corner().or_else(by_middle);
+        }
+        by_middle().or_else(by_corner)
     }
 
     /// The live screen whose strip has `window` in a lane at `loc`
@@ -2891,7 +2897,7 @@ impl WorkspaceCore {
             let stale = |have: &_| *have != self.kind_for_output(idx, ws.kind, on);
             !in_callback
                 && ws.kinds.get(on).is_some_and(stale)
-                && self.output_under_window(w).is_none()
+                && self.output_under_window(w).as_ref() != Some(on)
         });
         self.take_over(&orphans);
         // Prune the ACTIVE workspace only. An inactive workspace's windows are

@@ -719,3 +719,26 @@ fn a_change_nobody_confirms_leaves_nothing_behind() {
     }
     assert_eq!(wrong, 0, "of {told} stories, {} in all", all.len());
 }
+
+/// The main monitor goes to sleep during a trial that made the next one small. The middle of a
+/// fullscreen window is on the third one then, before its app has drawn the new size.
+#[test]
+fn a_fullscreen_window_floats_after_its_monitor_slept_next_to_a_small_one() {
+    let story = Story {
+        mode: "floating",
+        main_only: true,
+        confirmed: [Some(1.0); 3],
+        asleep: None,
+        does: Does::FillsItsScreen,
+        trial: vec![[Some(1.0), Some(2.0), Some(1.0)]],
+        acts: Acts::LaysOutAnew,
+        end: End::Toggles(0),
+        draws: true,
+    };
+    let layout = serde_json::json!({ "workspacesOnlyOnPrimary": true });
+    let [with, without] = [true, false]
+        .map(|tried| crate::state::with_test_layout(layout.clone(), || World::play(&story, tried)));
+    for ((when, with), (_, without)) in with.iter().zip(&without) {
+        assert!(same(&story, with, without), "{when}: {with:?} {without:?}");
+    }
+}

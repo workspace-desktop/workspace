@@ -4339,14 +4339,22 @@ pub(crate) fn goes_with(
     dead.contains(centre) || (dead.overlaps(window) && !screens.iter().any(|s| s.contains(centre)))
 }
 
-/// The box that says which screen `window` is on when it is at `loc`. `held` is
+/// The box that says which of `screens` `window` is on when it is at `loc`. One that fills its
+/// screen is on the one with its top left corner, as in [`crate::screenfit`]. `held` is
 /// [`WorkspaceCore::reconcile_exempt`].
 pub(crate) fn box_at(
     held: &HashMap<crate::layout::WinId, crate::layout::Held>,
     window: &smithay::desktop::Window,
     loc: smithay::utils::Point<i32, smithay::utils::Logical>,
+    screens: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
 ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
-    smithay::utils::Rectangle::new(loc, crate::layout::size_to_come(held, window))
+    let fills = crate::screenfit::fill_of(window).is_some();
+    let size = if fills && screens.iter().any(|s| s.contains(loc)) {
+        (1, 1).into()
+    } else {
+        crate::layout::size_to_come(held, window)
+    };
+    smithay::utils::Rectangle::new(loc, size)
 }
 
 /// Move every window that goes with `dead_geo` ([`goes_with`]) to the same relative
@@ -4364,7 +4372,7 @@ pub(crate) fn rehome_stranded(
         .filter(|w| {
             space
                 .element_location(w)
-                .is_some_and(|loc| goes_with(dead_geo, box_at(held, w, loc), &screens))
+                .is_some_and(|loc| goes_with(dead_geo, box_at(held, w, loc, &screens), &screens))
         })
         .cloned()
         .collect();
@@ -4452,7 +4460,7 @@ pub(crate) fn rehome_stashed(
     for ws in workspaces {
         for (window, loc) in &mut ws.stashed {
             // Same rule as the mapped windows.
-            if goes_with(dead_geo, box_at(held, window, *loc), screens) {
+            if goes_with(dead_geo, box_at(held, window, *loc, screens), screens) {
                 *loc = shifted_into(*loc, window.bbox().size, dead_geo, target_geo);
                 // The size it was given for the other screen can be too large for this one.
                 let given = crate::layout::held_size(held, window)
