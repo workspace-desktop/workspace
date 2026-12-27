@@ -80,10 +80,14 @@ struct Seen {
 
 /// Whether both ways through the story end the same.
 fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
+    let tile = |w: &Seen| matches!(&w.held[..], [(_, false)]);
     let [with, without] = [with, without].map(|all| {
         let all = all.iter().cloned().map(|mut w| {
             if w.hidden {
-                // The layout sizes it when the user opens its workspace.
+                // The layout sizes it when the user opens its workspace, and places a tile.
+                if tile(&w) {
+                    w.at = Default::default();
+                }
                 (w.asked, w.size, w.held) = Default::default();
             }
             w
@@ -95,7 +99,6 @@ fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
     }
     // A monitor that goes or comes takes windows along. The order in which they reach a
     // screen says which tile each one gets, and where Chill puts it.
-    let tile = |w: &Seen| matches!(&w.held[..], [(_, false)]);
     let tiles = |all: &[Seen]| {
         let tiles = all.iter().filter(|w| tile(w));
         let mut tiles: Vec<_> = tiles.map(|w| (w.at, w.asked, w.size)).collect();
@@ -312,17 +315,7 @@ impl World {
             let asked = asked.filter(|s| s.0 > 0 && s.1 > 0);
             self.desk.draw_as(slot, asked.unwrap_or(own));
         }
-        self.desk.state().arrange_all();
-        // The strip of Smeary glides.
-        let state = &self.desk.data.state;
-        while state
-            .workspaces
-            .iter()
-            .any(|w| w.layouts.values().any(|l| l.anim_active()))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        self.desk.state().arrange_all();
+        self.desk.glide();
         self.desk.pump();
     }
 
