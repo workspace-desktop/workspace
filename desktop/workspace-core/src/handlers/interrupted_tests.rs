@@ -266,6 +266,7 @@ impl Desk {
         let buffer = self.pool.create_buffer(0, w, h, 4 * w, format, &q, ());
         let surface = &self.windows[slot].0;
         surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w, h);
         surface.commit();
         self.pump();
     }

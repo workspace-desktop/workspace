@@ -544,6 +544,25 @@ fn a_new_window_does_not_lie_on_one_that_was_asked_to_shrink() {
     assert_eq!(group.row(), [0, 1]);
 }
 
+/// The same after the first one has drawn the same size as a fullscreen window and since then.
+#[test]
+fn a_window_that_kept_its_size_in_fullscreen_is_asked_to_shrink() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &[(600, 200)]);
+        let first = group.windows[0].clone();
+        group.desk.windows[0].2.set_fullscreen(None);
+        group.desk.pump();
+        group.desk.draw_as(0, (600, 200));
+        group.desk.windows[0].2.unset_fullscreen();
+        group.desk.pump();
+        group.desk.draw_as(0, (600, 200));
+        group.settle();
+        group.desk.ask(&first, (200, 200));
+        group.opens((300, 200));
+        assert_eq!(group.row(), [0, 1], "{screen:?}");
+    });
+}
+
 /// A dialog is not part of the group, also when it fills the screen.
 #[test]
 fn a_dialog_fills_the_screen_too() {
@@ -830,6 +849,135 @@ fn a_window_gets_its_place_after_a_drag() {
     });
 }
 
+/// Dropped lower, but with its middle still beside the other one. The two are of different
+/// heights, so by their edges they would be two rows.
+#[test]
+fn a_window_is_dropped_low_beside_another() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &[(300, 200), (200, 100), (250, 100)]);
+        group.fills(1, Fullscreen);
+        let window = group.windows[2].clone();
+        let top = group.rect(0).unwrap().loc.y;
+        group
+            .desk
+            .drag(&window, (screen.0 - 500.0, f64::from(top) + 170.0));
+        group.ends(1, Fullscreen);
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.settle();
+        assert_eq!(group.row(), [2, 0, 1], "{screen:?}");
+    });
+}
+
+/// The middle of the window that is dropped can be past the edge of the screen. Another one
+/// waits for its place, or it ends its fullscreen during the drag.
+#[test]
+fn a_window_is_dropped_past_an_edge_while_another_one_waits() {
+    in_place(|screen| {
+        // A drop past the edge of the second screen goes to the main one.
+        if screen == SIDE {
+            return;
+        }
+        let mut group = Group::new(screen, &THREE);
+        group.fills(0, Fullscreen);
+        group.closes(1);
+        let window = group.windows[2].clone();
+        group.desk.drag(&window, (screen.0 - 100.0, 420.0));
+        group.ends(0, Fullscreen);
+        // Not at the edge, where it would snap.
+        group.desk.point((screen.0 - 540.0, 420.0));
+        let state = group.desk.state();
+        let past = screen.0 as i32 - 860 - 125;
+        state.space.map_element(window, (past, 380), false);
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        crate::layout::chill::take_waiting_recentre();
+        group.settle();
+        assert_eq!(group.row(), [2, 0]);
+    });
+}
+
+/// The neighbour of a window with a workspace of its own goes to the other end of the row, or
+/// into a row of its own. That window comes back to the ones that did not move.
+#[test]
+fn the_neighbour_of_a_window_that_is_away_is_moved() {
+    on_its_own(|| {
+        for below in [false, true] {
+            let mut group = Group::new(MAIN, &[(200, 200); 3]);
+            group.fills(2, Fullscreen);
+            group.looks_at(0);
+            group.settle();
+            group.opens((200, 200));
+            let window = group.windows[1].clone();
+            let to = if below {
+                (640.0, 650.0)
+            } else {
+                (150.0, 400.0)
+            };
+            group.desk.drag(&window, to);
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            group.settle();
+            group.ends(2, Fullscreen);
+            if below {
+                let row = |i: usize| group.rect(i).unwrap();
+                let y = |i: usize| row(i).loc.y;
+                assert_eq!([y(2), y(3)], [y(0); 2], "{:?}", group.rects());
+                assert!(y(1) > y(0), "{:?}", group.rects());
+                assert!(row(0).loc.x < row(2).loc.x && row(2).loc.x < row(3).loc.x);
+            } else {
+                assert_eq!(group.row(), [1, 0, 2, 3]);
+            }
+        }
+    });
+}
+
+/// It moves a little in the row that it shares with one that fills the screen.
+#[test]
+fn a_window_moves_in_the_row_of_one_that_fills_the_screen() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &[(500, 200); 4]);
+        let rows = |group: &Group| -> Vec<Vec<usize>> {
+            let rects = group.rects().into_iter().map(Option::unwrap);
+            crate::layout::chill::rows_of(&rects.collect::<Vec<_>>())
+        };
+        let before = rows(&group);
+        assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+        let [i, mate] = before[0][..] else {
+            unreachable!()
+        };
+        group.fills(i, Maximised);
+        let window = group.windows[mate].clone();
+        let at = group.desk.at(&window).unwrap();
+        let to = (f64::from(at.x + 70), f64::from(at.y + 45));
+        group.desk.drag(&window, to);
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.settle();
+        group.ends(i, Maximised);
+        assert_eq!(rows(&group), before, "{screen:?}");
+    });
+}
+
+/// One fills the screen while its workspace is hidden, and another one closes there.
+#[test]
+fn a_window_fills_the_screen_of_a_hidden_workspace() {
+    in_place(|screen| {
+        if screen != MAIN {
+            return;
+        }
+        let mut group = Group::new(screen, &THREE);
+        group.looks_at(1);
+        group.fills(1, Maximised);
+        group.closes(2);
+        group.looks_at(0);
+        group.settle();
+        group.ends(1, Maximised);
+        group.windows.pop();
+        assert_eq!(group.row(), [0, 1]);
+    });
+}
+
 /// The drag is on the other screen, or it moves a dialog. That says nothing about the place.
 #[test]
 fn a_window_gets_its_old_place_after_another_drag() {
@@ -884,6 +1032,40 @@ fn a_window_is_dropped_into_the_group_meanwhile() {
         group.settle();
         group.ends(0, Fullscreen);
         assert_eq!(group.row(), [3, 0, 1, 2], "{screen:?}");
+    });
+}
+
+/// It arrives while another one fills the screen: back from being minimised, or dropped from the
+/// other screen above two rows. The group gives it a place of its own choice.
+#[test]
+fn a_window_arrives_in_the_group_meanwhile() {
+    in_place(|screen| {
+        let mut group = Group::new(screen, &[(300, 200); 3]);
+        group.fills(0, Maximised);
+        let window = group.windows[1].clone();
+        let id = u32::try_from(window_state(&window).unwrap().id).unwrap();
+        group.desk.state().minimize_window(&window);
+        group.settle();
+        assert!(group.desk.state().restore_window_by_id(id));
+        group.desk.pump();
+        group.settle();
+        group.ends(0, Maximised);
+        assert_eq!(group.row(), [0, 2, 1], "{screen:?}");
+
+        let other = if screen == MAIN { SIDE } else { MAIN };
+        let mut group = Group::new(screen, &[(900, 200), (500, 200)]);
+        let top = |group: &Group, i: usize| group.rect(i).unwrap().loc.y;
+        assert!(top(&group, 0) < top(&group, 1));
+        group.desk.point(other);
+        group.opens((100, 200));
+        group.fills(0, Maximised);
+        let window = group.windows[2].clone();
+        group.desk.drag(&window, (screen.0, 100.0));
+        group.desk.button(ButtonState::Released);
+        group.desk.pump();
+        group.settle();
+        group.ends(0, Maximised);
+        assert!(top(&group, 0) < top(&group, 1), "{:?}", group.rects());
     });
 }
 
@@ -991,6 +1173,10 @@ fn a_window_that_is_gone_leaves_no_gap() {
             group.desk.windows[1].0.destroy();
             group.desk.pump();
             group.desk.state().space.refresh();
+            group.desk.windows[1].2.destroy();
+            group.desk.windows[1].1.destroy();
+            group.desk.pump();
+            assert!(crate::layout::chill::take_waiting_recentre());
             group.settle();
             assert_eq!(group.row(), [0, 2], "{screen:?}, fills {fills}");
         }

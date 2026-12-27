@@ -1917,6 +1917,8 @@ impl WorkspaceCore {
             // click goes to the window that used to be there. This runs
             // from the client's destroy request, never inside a grab callback.
             self.refresh_pointer_focus();
+        } else {
+            crate::layout::chill::window_gone();
         }
         // A minimised window is in neither the Space nor a stash; every caller of
         // this reaper must drop its record too, or closes would grow the list
