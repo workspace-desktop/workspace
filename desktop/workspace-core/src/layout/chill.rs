@@ -567,7 +567,9 @@ impl Chill {
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
-            let size = w.geometry().size;
+            // Its app can still have to draw the size that it gets with this place, also when
+            // it has taken note of that.
+            let size = size_in_group(&w).unwrap_or_else(|| w.geometry().size);
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
@@ -794,7 +796,10 @@ impl Layout for Chill {
         if let (Some(id), Some(loc)) = (id, space.element_location(&window)) {
             let here = screen_of(space, area.rect)
                 .contains(centre(Rectangle::new(loc, window.geometry().size)));
-            if self.stays(id, here && !is_dialog(&window)) {
+            // One whose app has yet to draw its own size again joins then, see below.
+            let filled = is_fullscreen_or_maximized(&window) && !is_to_fill_screen(&window);
+            let joins = is_dialog(&window) || filled;
+            if self.stays(id, here && !joins) {
                 self.note_drop(space, area, &window);
                 return;
             }
@@ -912,8 +917,12 @@ impl Layout for Chill {
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting.remove(&id);
         self.deferred.remove(&id);
-        // The user gives it its place now.
-        self.places.remove(&id);
+        // The user gives it its place now. Until it is on another screen it has one in the
+        // group, which leaves a gap then.
+        let place = self.places.remove(&id);
+        if let Some(was) = place.and_then(|then| then.get(&id).copied()) {
+            self.members.insert(id, was);
+        }
         self.inner.cancel_recenter(id);
     }
 
@@ -1331,7 +1340,8 @@ fn as_it_was(id: WinId, then: &Group, now: &Group) -> bool {
     then.len() == now.len() && now.iter().all(stays)
 }
 
-/// The last picture that the app of a window drew while that filled the screen, until it draws
+/// The last picture that the app of a window drew while that filled the screen, or before it got
+/// a size with its place on a hidden workspace or on a screen that changed, until it draws
 /// another one.
 #[derive(Default)]
 struct DrawnFilling(std::cell::RefCell<Option<Picture>>);
@@ -1354,9 +1364,14 @@ pub fn on_commit(window: &Window) {
         .toplevel()
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
-        let drawn = window.user_data().get_or_insert(DrawnFilling::default);
-        *drawn.0.borrow_mut() = picture(window);
+        note_picture(window);
     }
+}
+
+/// `window` is about to have another size than the one in the picture it has now.
+pub fn note_picture(window: &Window) {
+    let drawn = window.user_data().get_or_insert(DrawnFilling::default);
+    *drawn.0.borrow_mut() = picture(window);
 }
 
 /// The size `window` has in the group. While its app still draws it filling the screen it is
@@ -1366,6 +1381,7 @@ fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
     if is_to_fill_screen(window) || !Mixed::has_size(window) {
         return None;
     }
+    let size = window.geometry().size;
     if fills_screen(&window.toplevel()?.current_state()) {
         return super::asked_size(window);
     }
@@ -1375,9 +1391,7 @@ fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
         let drawn = drawn.0.borrow();
         drawn.is_some() && *drawn == picture(window)
     });
-    let asked = super::asked_size(window).filter(|_| old);
-    // One whose screen got smaller has been asked to fit it and may not have answered yet.
-    asked.or_else(|| Some(super::planned_size(window)))
+    super::asked_size(window).filter(|_| old).or(Some(size))
 }
 
 /// The ids of the windows in `space` that `test` holds for.

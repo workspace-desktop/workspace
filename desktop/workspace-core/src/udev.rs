@@ -4381,7 +4381,7 @@ pub(crate) fn rehome_stranded(
     moved
 }
 
-fn rect_center(
+pub(crate) fn rect_center(
     r: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 ) -> smithay::utils::Point<i32, smithay::utils::Logical> {
     r.loc

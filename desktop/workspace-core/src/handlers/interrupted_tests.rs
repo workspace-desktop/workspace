@@ -42,6 +42,7 @@ mod dialogs;
 mod group;
 mod keyboard;
 mod places;
+mod restore;
 mod screens;
 mod stories;
 mod strip;

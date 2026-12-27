@@ -757,6 +757,10 @@ impl WorkspaceCore {
                     t.send_pending_configure();
                 }
             }
+            // The windows around it go by the new size at once.
+            if target.size != window.geometry().size {
+                crate::layout::chill::note_picture(window);
+            }
         }
         if let Some(rec) = &away.snap {
             let mut rec = snap_moved(rec, screen.loc);

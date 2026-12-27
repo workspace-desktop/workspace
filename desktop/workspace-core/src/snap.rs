@@ -1785,6 +1785,7 @@ impl WorkspaceCore {
         }
         let work = self.work_area_for(&target.output);
         if target.zone == SnapZone::Maximize {
+            let restore = self.place_after_drop(window, restore, &target.output);
             let max = self.maximize_area_for(&target.output);
             self.snap_maximize(window, max, restore);
             return true;
