@@ -13,7 +13,9 @@
 //!   ([`join_group`]). A window restored from minimise or moved in from another
 //!   workspace or screen joins the same way.
 //! - Closing or minimising a window closes the gap: the rest glide back to a centred
-//!   group ([`recentre`]).
+//!   group ([`arrange_rows`]).
+//! - A window that fills the screen keeps its place in the group ([`GroupSpot`]). When it
+//!   ends that it goes back between the same windows, even if others came or went.
 //! - A drag is free while it lasts. The drop picks the window's row and its place
 //!   in that row ([`drop_rows`]): the row whose band its centre lands in, or a new
 //!   row above, below or between the rows, and the place from its centre across
@@ -41,16 +43,21 @@
 //! over their parent, and maximise, fullscreen and the overview work unchanged. The
 //! scene's window glide animates every position change made here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use smithay::backend::renderer::utils::{with_renderer_surface_state, CommitCounter};
 use smithay::desktop::{Space, Window};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size};
+use smithay::wayland::shell::xdg::{ToplevelState, ToplevelSurface};
 
 use super::floating::Floating;
 use super::mixed::Mixed;
 use super::{
-    window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, PointerAction, Settled, WinId,
+    window_state, DropZone, Layout, LayoutArea, LayoutSnapshot, PointerAction, RowPlace, Settled,
+    Spot, WinId,
 };
 
 type Rect = Rectangle<i32, Logical>;
@@ -146,6 +153,12 @@ pub fn place_after_grab() {
     RECENTRE_WAITING.with(|w| w.set(true));
 }
 
+/// An app took the surface of a window away before the window itself, so nothing was left to
+/// take out of the group: arrange, which closes the gap.
+pub fn window_gone() {
+    RECENTRE_WAITING.with(|w| w.set(true));
+}
+
 /// A window's snap ended during a move grab (`snap_unsnap_for_drag`), or a
 /// resize of a snap ended (`snap_follow_resize`): arrange once no grab is held,
 /// so a Chill group beside it gets the space that is left, even if the window
@@ -202,14 +215,28 @@ impl Budget {
 /// The floating layout plus Chill's placement. `awaiting` holds new windows whose
 /// first sized commit has not arrived yet: their size is unknown until then.
 /// `members` is the group on this screen as last seen, so a window that leaves
-/// it (closed, minimised, moved away) can be told from one on another screen;
-/// `recentre` asks the next arrange to close the gap it left.
+/// it (closed, minimised, moved away) can be told from one on another screen.
+/// `recentre` asks the next arrange to centre the group.
 #[derive(Default)]
 pub struct Chill {
     inner: Floating,
     awaiting: HashSet<WinId>,
-    members: HashSet<WinId>,
+    members: BTreeMap<WinId, Rect>,
     recentre: bool,
+    /// Those that left a gap in the group, which the next arrange closes.
+    gaps: HashSet<WinId>,
+    /// The rows of the group. The windows that are not in it now and will be back, those in
+    /// `places` and `away`, have their places in them too.
+    rows: Vec<Vec<WinId>>,
+    /// The windows that fill the screen now, or are back and wait for their places, each with
+    /// the group as it was then. The first recentre that finds one as an ordinary window puts
+    /// it back.
+    places: BTreeMap<WinId, Group>,
+    /// The windows that have a workspace of their own now.
+    away: HashSet<WinId>,
+    /// The window the user has just put down. Until the group takes note of that, its row is
+    /// the one that [`drop_rows`] says.
+    dropped: Option<WinId>,
     /// Windows moved in while this workspace was hidden, placed on the first
     /// arrange that finds them mapped.
     joining: HashSet<WinId>,
@@ -228,6 +255,18 @@ pub struct Chill {
     /// The clear area the last arrange saw. When it changes (a new screen
     /// size, a bar or dock that came or went), the group re-centres.
     seen_clear: Option<Rect>,
+}
+
+/// The windows of a group and where they are.
+type Group = BTreeMap<WinId, Rect>;
+
+/// Where a window has its place in the group, for [`Layout::put_back`].
+#[derive(Clone, Debug)]
+pub struct GroupSpot {
+    /// The whole group as it was then, with this window.
+    group: Group,
+    /// Its rows, for a layout that has been built anew since.
+    rows: Vec<Vec<WinId>>,
 }
 
 /// A placement a grab put off: where the window stood and its planned size.
@@ -265,7 +304,249 @@ impl Chill {
     /// stays where it is: a member of the group, and (`here`) not a dialog and
     /// still with its centre on this screen.
     fn stays(&self, id: WinId, here: bool) -> bool {
-        here && self.members.contains(&id)
+        here && self.members.contains_key(&id)
+    }
+
+    /// `group`, and the windows that fill the screen where they were before.
+    fn whole(&self, group: &Group) -> Group {
+        let mut whole = group.clone();
+        for (id, then) in &self.places {
+            if let Some(rect) = then.get(id) {
+                whole.entry(*id).or_insert(*rect);
+            }
+        }
+        whole
+    }
+
+    /// The group with the sizes its windows have now: an app can have changed one since the
+    /// last arrange.
+    fn group_now(&self, space: &Space<Window>) -> Group {
+        let now = space.elements().filter_map(|w| {
+            let id = window_state(w)?.id;
+            let last = self.members.get(&id)?;
+            let rect = match size_in_group(w) {
+                Some(size) => Rectangle::new(last.loc, size),
+                None => place_before(w).unwrap_or(*last),
+            };
+            Some((id, rect))
+        });
+        now.collect()
+    }
+
+    /// The rows of `group` as it is now. The windows that are not in it, or wait for their
+    /// places, have those that they had.
+    fn rows_now<'a>(
+        &self,
+        group: impl IntoIterator<Item = (&'a WinId, &'a Rect)>,
+    ) -> Vec<Vec<WinId>> {
+        let stand = group
+            .into_iter()
+            .filter(|(id, _)| !self.places.contains_key(id));
+        let stand: Group = stand.map(|(id, rect)| (*id, *rect)).collect();
+        let mut rows = rows_with_drop(&stand, self.dropped);
+        let others = self.rows.iter().flatten().chain(self.places.keys());
+        // A waiting one is in the rows too, as a rule.
+        let mut seen = HashSet::new();
+        let others: Vec<WinId> = others
+            .filter(|id| !stand.contains_key(id) && seen.insert(**id))
+            .copied()
+            .collect();
+        // Each of them looks through every row.
+        let all = stand.len() + others.len();
+        burst_charge((others.len() as u64).saturating_mul(all as u64));
+        // From left to right, so each finds the one before it.
+        for win in others {
+            if !put_in(&mut rows, &self.rows, win) {
+                put_last(&mut rows, win);
+            }
+        }
+        rows
+    }
+
+    /// Takes over the rows of `group`, with the places of those that will be back.
+    fn note_rows(&mut self, mut rows: Vec<Vec<WinId>>, group: &Group) {
+        for row in &mut rows {
+            row.retain(|id| {
+                group.contains_key(id) || self.places.contains_key(id) || self.away.contains(id)
+            });
+        }
+        rows.retain(|row| !row.is_empty());
+        self.rows = rows;
+    }
+
+    /// `win` gets a workspace of its own and keeps its place in `group`. `away` are all that
+    /// have one. Returns None when it has no place.
+    fn leave_for_now(&mut self, win: WinId, group: Group, away: &[WinId]) -> Option<GroupSpot> {
+        group.get(&win)?;
+        self.away.retain(|id| away.contains(id));
+        if self.away.len() >= MAX_WINDOWS {
+            return None;
+        }
+        let rows = self.rows_now(&group);
+        self.away.insert(win);
+        self.note_rows(rows, &group);
+        let group = self.places.get(&win).cloned().unwrap_or(group);
+        let rows = self.rows.clone();
+        Some(GroupSpot { group, rows })
+    }
+
+    /// The rows of the group `rects`, whose windows are `wins`.
+    fn rows(&self, wins: &[Window], rects: &[Rect]) -> Vec<Vec<usize>> {
+        let ids = wins.iter().map(|w| window_state(w).map(|s| s.id));
+        let all = ids.zip(rects).enumerate();
+        let all = all.filter_map(|(i, (id, rect))| Some((id?, (i, *rect))));
+        let all: BTreeMap<WinId, (usize, Rect)> = all.collect();
+        let rows = self.rows_now(all.iter().map(|(id, (_, rect))| (id, rect)));
+        let rows = rows.iter().map(|row| {
+            let there = row.iter().filter_map(|id| all.get(id));
+            there.map(|(i, _)| *i).collect()
+        });
+        rows.filter(|row: &Vec<usize>| !row.is_empty()).collect()
+    }
+
+    /// `window` filled the screen and is back in a group without room for it. It stays where it
+    /// was before, but not together with a window that has come there meanwhile: then it is
+    /// placed like a new one.
+    fn keep_in_view(
+        &mut self,
+        space: &mut Space<Window>,
+        area: LayoutArea,
+        window: &Window,
+        then: &Group,
+    ) {
+        let (Some(loc), Some(size)) = (space.element_location(window), size_in_group(window))
+        else {
+            return;
+        };
+        let was_there = |other: &Window, rect: &Rect| {
+            let was = window_state(other).and_then(|s| then.get(&s.id));
+            was.is_some_and(|was| was.loc == rect.loc)
+        };
+        let (others, rects) = neighbours(space, area, Some(window));
+        let mut others = others.iter().zip(&rects);
+        let rect = Rectangle::new(loc, size);
+        if others.any(|(other, r)| hides(rect, *r) && !was_there(other, r)) {
+            self.place(space, area, window, size, None);
+        }
+    }
+
+    /// Whether a window that filled the screen is an ordinary one again, and the group is not
+    /// as it was then. If it is, nobody has to move.
+    fn some_are_back(&mut self, space: &Space<Window>, area: LayoutArea) -> bool {
+        if self.places.is_empty() || crowded(space) {
+            return false;
+        }
+        let Some(group) = group_on(space, area) else {
+            return false;
+        };
+        let whole = self.whole(&group);
+        let mut places = self.places.iter();
+        let changed =
+            places.any(|(id, then)| group.contains_key(id) && !as_it_was(*id, then, &whole));
+        if !changed && !self.waits() {
+            self.places.retain(|id, _| !group.contains_key(id));
+        }
+        changed
+    }
+
+    /// Whether the next arrange has to centre the group.
+    fn waits(&self) -> bool {
+        self.recentre || !self.gaps.is_empty()
+    }
+
+    /// The user puts `window` down here. Where it is now counts, also beside one that waits for
+    /// its place. The others that have no place on the screen now keep theirs beside the ones
+    /// that did not move.
+    fn note_drop(&mut self, space: &Space<Window>, area: LayoutArea, window: &Window) {
+        let id = window_state(window).map(|s| s.id);
+        let nobody = self.places.is_empty() && self.away.is_empty();
+        let (Some(id), false) = (id, nobody || crowded(space)) else {
+            return;
+        };
+        let Some(mut group) = group_on(space, area) else {
+            return;
+        };
+        let (Some(loc), Some(size)) = (space.element_location(window), size_in_group(window))
+        else {
+            return;
+        };
+        // Past an edge of the screen it goes to the nearest place inside, as in `settle`.
+        let rect = Rectangle::new(loc, size);
+        let outputs = space.outputs().filter_map(|o| space.output_geometry(o));
+        let on_a_screen = outputs.into_iter().any(|g| g.contains(centre(rect)));
+        if snapped_at(window, loc) || (on_a_screen && !group.contains_key(&id)) {
+            return;
+        }
+        group.insert(id, clamp_into(room(area), rect));
+        self.places.remove(&id);
+        self.dropped = Some(id);
+        let now = rows_with_drop(&group, self.dropped);
+        let before = self.rows.clone();
+        // Those that stand here are in the same order as before.
+        let mut stood = before.clone();
+        for row in &mut stood {
+            row.retain(|other| group.contains_key(other));
+        }
+        stood.retain(|row| !row.is_empty());
+        if stood == now {
+            return;
+        }
+        // Moved within a row that it has for itself now: those that will be back to that row
+        // still belong to it.
+        let own_row = |rows: &[Vec<WinId>]| {
+            let stands = |row: &Vec<WinId>| row.iter().any(|w| *w != id && group.contains_key(w));
+            let at = rows.iter().position(|row| row.contains(&id))?;
+            (!stands(&rows[at])).then(|| rows[..at].iter().filter(|row| stands(row)).count())
+        };
+        if own_row(&now).is_some_and(|at| own_row(&before) == Some(at)) {
+            return;
+        }
+        for row in &mut self.rows {
+            row.retain(|other| *other != id);
+        }
+        let mut rows = self.rows_now(group.iter().filter(|(other, _)| **other != id));
+        for row in &mut rows {
+            row.retain(|other| group.contains_key(other));
+        }
+        rows.retain(|row| !row.is_empty());
+        if !put_in(&mut rows, &now, id) {
+            put_last(&mut rows, id);
+        }
+        for win in self.rows.iter().flatten() {
+            if !put_in(&mut rows, &self.rows, *win) && !put_in(&mut rows, &before, *win) {
+                put_last(&mut rows, *win);
+            }
+        }
+        self.note_rows(rows, &group);
+    }
+
+    /// `id` leaves the group for good, or for now ([`Self::leave_for_now`]). A window that
+    /// fills the screen has its place in the group too. Returns whether that leaves a gap.
+    fn leave(&mut self, id: WinId) -> bool {
+        self.dropped.take_if(|dropped| *dropped == id);
+        if !self.away.contains(&id) {
+            for row in &mut self.rows {
+                row.retain(|other| *other != id);
+            }
+        }
+        let kept = self.places.remove(&id).is_some();
+        let left = self.members.remove(&id).is_some() || kept;
+        if left {
+            self.gaps.insert(id);
+        }
+        left
+    }
+
+    /// The windows whose apps have taken the surfaces away leave the group too: they are out
+    /// of `space` before anything says so.
+    fn note_gone(&mut self, space: &Space<Window>) -> bool {
+        let there = ids_of(space, |_| true);
+        let ours = self.members.keys().chain(self.places.keys());
+        let gone: Vec<WinId> = ours.filter(|id| !there.contains(id)).copied().collect();
+        for id in &gone {
+            self.leave(*id);
+        }
+        !gone.is_empty()
     }
 
     /// Place the windows moved in while this workspace was hidden, now that it is
@@ -403,30 +684,62 @@ impl Chill {
         }
     }
 
+    /// A member that fills the screen now has its place kept until it ends that. After a drag to
+    /// the top edge it is the one from before the drag, which can be on another screen. Runs
+    /// before the group moves, so the others are where they were then.
+    fn note_filling(&mut self, space: &Space<Window>, area: LayoutArea) {
+        let screen = screen_of(space, area.rect);
+        let filling = space.elements().filter(|w| is_to_fill_screen(w));
+        let filling = filling.filter_map(|w| {
+            let (id, before) = (window_state(w)?.id, place_before(w)?);
+            let ours = self.members.contains_key(&id) && !self.places.contains_key(&id);
+            (ours && screen.contains(centre(before))).then_some(id)
+        });
+        let filling: Vec<WinId> = filling.collect();
+        if filling.is_empty() {
+            return;
+        }
+        let whole = self.whole(&self.group_now(space));
+        let rows = self.rows_now(&whole);
+        for id in filling {
+            self.places.insert(id, whole.clone());
+        }
+        self.note_rows(rows, &whole);
+    }
+
     /// Remember which windows form the group on this screen now. A
     /// [`crowded`] workspace has no group: the list is emptied, so nothing
     /// recorded there acts on a close once the count is back under the cap.
     fn note_members(&mut self, space: &Space<Window>, area: LayoutArea) {
+        // The window that the user has in hand is part of the group they took it from, at its old
+        // place, until they drop it.
+        if crate::grabs::interactive_grab_held() {
+            return;
+        }
         if crowded(space) {
             self.members.clear();
+            self.places.clear();
+            self.away.clear();
+            self.rows.clear();
+            self.dropped = None;
             return;
         }
-        // The scan looks up every window's location, which Smithay finds by a
-        // linear search, so it costs n² and counts against the burst like the
-        // placements do. A client asking for one arrange after another would
-        // otherwise rescan for every request. Once the burst is spent the list
-        // waits for the arrange the event loop runs after the dispatch.
-        if burst_spent() >= BURST_BUDGET {
+        let Some(group) = group_on(space, area) else {
+            return;
+        };
+        if self.note_gone(space) {
             RECENTRE_WAITING.with(|w| w.set(true));
-            return;
         }
-        let n = space.elements().len() as u64;
-        burst_charge(n.saturating_mul(n));
-        let (wins, _) = neighbours(space, area, None);
-        self.members = wins
-            .iter()
-            .filter_map(|w| window_state(w).map(|s| s.id))
-            .collect();
+        self.note_filling(space, area);
+        let rows = self.rows_now(&self.whole(&group));
+        self.dropped = None;
+        // One that ended it elsewhere or became a dialog has no place here.
+        let fill = ids_of(space, |w| is_fullscreen_or_maximized(w) && !is_dialog(w));
+        self.places
+            .retain(|id, _| group.contains_key(id) || fill.contains(id));
+        self.away.retain(|id| !group.contains_key(id));
+        self.note_rows(rows, &group);
+        self.members = group;
     }
 }
 
@@ -482,6 +795,7 @@ impl Layout for Chill {
             let here = screen_of(space, area.rect)
                 .contains(centre(Rectangle::new(loc, window.geometry().size)));
             if self.stays(id, here && !is_dialog(&window)) {
+                self.note_drop(space, area, &window);
                 return;
             }
         }
@@ -539,11 +853,32 @@ impl Layout for Chill {
             // A member left (closed, minimised, moved away): the arrange that
             // follows closes the gap. Every screen's layout hears every forget,
             // so only the screen whose group held the window acts on it.
-            if self.members.remove(&id) {
-                self.recentre = true;
-            }
+            self.leave(id);
         }
         self.inner.forget(window);
+    }
+
+    fn spot(&mut self, space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        let group = self.whole(&self.group_now(space));
+        let away: Vec<WinId> = away.iter().map(|(id, _)| *id).collect();
+        self.leave_for_now(win, group, &away).map(Spot::Group)
+    }
+
+    fn put_back(&mut self, win: WinId, spot: &Spot, _view: bool) -> bool {
+        let Spot::Group(spot) = spot else {
+            return false;
+        };
+        // Its own gap needs no closing.
+        self.gaps.remove(&win);
+        self.away.remove(&win);
+        if self.rows.is_empty() {
+            self.rows = spot.rows.clone();
+        }
+        if !put_in(&mut self.rows, &spot.rows, win) {
+            put_last(&mut self.rows, win);
+        }
+        self.places.insert(win, spot.group.clone());
+        true
     }
 
     fn note_incoming(&mut self, id: WinId) {
@@ -554,8 +889,7 @@ impl Layout for Chill {
         // Dragged onto another screen: no longer in this group. The rest close
         // the gap it left on the arrange the event loop runs after this
         // dispatch, as after a close.
-        if self.members.remove(&id) {
-            self.recentre = true;
+        if self.leave(id) {
             RECENTRE_WAITING.with(|w| w.set(true));
         }
     }
@@ -578,6 +912,8 @@ impl Layout for Chill {
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting.remove(&id);
         self.deferred.remove(&id);
+        // The user gives it its place now.
+        self.places.remove(&id);
         self.inner.cancel_recenter(id);
     }
 
@@ -645,6 +981,10 @@ impl Layout for Chill {
         if snapped_at(window, loc) {
             return false;
         }
+        // Its centre can be on no screen, so nothing has handed it over.
+        if why == Settled::Dropped {
+            self.note_drop(space, area, window);
+        }
         let now = Rectangle::new(loc, window.geometry().size);
         // The drop or resize arranges the whole group in the space the snaps
         // leave free now, so the arrange after it has nothing left to re-centre.
@@ -654,12 +994,24 @@ impl Layout for Chill {
             settle_rects(r, gap(), &rects, clamp_into(r, now), why).is_some()
         });
         let moved = settle(space, group, window, now, why);
+        if moved {
+            // Everybody is in the row they belong to now, with the dropped window too.
+            self.dropped = None;
+        }
         self.snapped = snapped;
         self.note_members(space, area);
         moved
     }
 
     fn arrange(&mut self, space: &mut Space<Window>, area: LayoutArea) {
+        // First of all: each window that joins the group makes it note where everybody is.
+        if !crowded(space) {
+            self.note_filling(space, area);
+        }
+        self.note_gone(space);
+        if self.some_are_back(space, area) {
+            self.recentre = true;
+        }
         // Not the arrange of the floating layout: it would centre the windows
         // that wait here for their place in the group.
         if !self.joining.is_empty() {
@@ -687,7 +1039,7 @@ impl Layout for Chill {
             }
             self.seen_clear = Some(area.clear);
         }
-        if self.recentre {
+        if self.waits() {
             // Not during a move or resize, which would undo it, and not once the
             // burst has spent its budget: closing thousands of windows in one
             // dispatch would sort the rest once per close. The event loop runs
@@ -695,14 +1047,30 @@ impl Layout for Chill {
             // review). A crowded workspace has no group to centre.
             if crowded(space) {
                 self.recentre = false;
+                self.gaps.clear();
             } else if crate::grabs::interactive_grab_held() || burst_spent() >= BURST_BUDGET {
                 RECENTRE_WAITING.with(|w| w.set(true));
             } else {
                 self.recentre = false;
+                self.gaps.clear();
                 let (wins, rects) = neighbours(space, area, None);
                 burst_charge(group_work(rects.len()));
-                if let Some((into, centred)) = recentre_beside(area, &self.snapped, &rects) {
-                    apply_moves(space, into, &wins, &rects, &centred);
+                let rows = self.rows(&wins, &rects);
+                let centred = recentre_beside(area, &self.snapped, &rects, &rows);
+                let done = centred.is_some_and(|(into, centred)| {
+                    centred == rects || apply_moves(space, into, &wins, &rects, &centred)
+                });
+                if done {
+                    self.dropped = None;
+                }
+                for window in &wins {
+                    let id = window_state(window).map(|s| s.id);
+                    let then = id.and_then(|id| self.places.remove(&id));
+                    // The group does not fit with the windows that are back in it, or that
+                    // would move too many.
+                    if let (Some(then), false) = (then, done) {
+                        self.keep_in_view(space, area, window, &then);
+                    }
                 }
             }
         }
@@ -855,21 +1223,19 @@ fn beside(area: LayoutArea, snapped: &[Rect]) -> LayoutArea {
     }
 }
 
-/// [`recentre`] in the room the windows snapped at `snapped` leave free. A group
-/// that cannot fit there, even overlapping, takes the whole room behind them.
-/// Gives the room it used and where the windows go. Pure.
+/// The group `rects`, laid out as `rows`, in the room the windows snapped at `snapped` leave
+/// free ([`arrange_rows`]). A group that cannot fit there, even overlapping, takes the whole
+/// room behind them. Gives the room it used and where the windows go. Pure.
 pub fn recentre_beside(
     area: LayoutArea,
     snapped: &[Rect],
     rects: &[Rect],
+    rows: &[Vec<usize>],
 ) -> Option<(Rect, Vec<Rect>)> {
     let free = room(beside(area, snapped));
     let whole = room(area);
-    recentre(free, gap(), rects).map(|c| (free, c)).or_else(|| {
-        (free != whole)
-            .then(|| recentre(whole, gap(), rects).map(|c| (whole, c)))
-            .flatten()
-    })
+    let fit = |room| Some((room, arrange_rows(room, gap(), rects, rows.to_vec())?));
+    fit(free).or_else(|| (free != whole).then(|| fit(whole)).flatten())
 }
 
 /// Whether the clear area `now` differs from the one an earlier arrange saw.
@@ -929,14 +1295,95 @@ fn is_dialog(window: &Window) -> bool {
 /// Whether `window` is fullscreen or maximised, now or in its pending state. Such
 /// a window fills its screen on purpose: Chill neither moves it nor avoids it.
 fn is_fullscreen_or_maximized(window: &Window) -> bool {
-    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
-    let Some(t) = window.toplevel() else {
-        return false;
+    let drawn = |t: &ToplevelSurface| fills_screen(&t.current_state());
+    is_to_fill_screen(window) || window.toplevel().is_some_and(drawn)
+}
+
+/// Whether `window` is to be fullscreen or maximised, whatever its app still draws.
+fn is_to_fill_screen(window: &Window) -> bool {
+    let asked = |t: &ToplevelSurface| t.with_pending_state(|state| fills_screen(state));
+    window.toplevel().is_some_and(asked)
+}
+
+fn fills_screen(state: &ToplevelState) -> bool {
+    let has = |fills| state.states.contains(fills);
+    has(XdgState::Fullscreen) || has(XdgState::Maximized)
+}
+
+/// Where `window` was before it filled the screen, and where it goes back to.
+fn place_before(window: &Window) -> Option<Rect> {
+    let maximised = super::premaximize_geometry(window);
+    maximised.or_else(|| super::prefullscreen_geometry(window))
+}
+
+/// Whether the group has not changed while the window `id` filled the screen: everybody is
+/// where they were, and nobody covers it `now` who did not `then`. An app can have changed the
+/// size of its own window.
+fn as_it_was(id: WinId, then: &Group, now: &Group) -> bool {
+    let covers = |group: &Group, other: &WinId| {
+        let both = group.get(other).zip(group.get(&id));
+        *other != id && both.is_some_and(|(a, b)| overlaps(*a, *b))
     };
-    let has = |s: &smithay::wayland::shell::xdg::ToplevelState| {
-        s.states.contains(XdgState::Fullscreen) || s.states.contains(XdgState::Maximized)
+    let stays = |(other, is): (&WinId, &Rect)| {
+        let there = then.get(other).is_some_and(|was| was.loc == is.loc);
+        there && (covers(then, other) || !covers(now, other))
     };
-    t.with_pending_state(|s| has(s)) || has(&t.current_state())
+    then.len() == now.len() && now.iter().all(stays)
+}
+
+/// The last picture that the app of a window drew while that filled the screen, until it draws
+/// another one.
+#[derive(Default)]
+struct DrawnFilling(std::cell::RefCell<Option<Picture>>);
+
+/// Which buffer, how often the app has drawn into one, and the size.
+type Picture = (Option<ObjectId>, CommitCounter, Size<i32, Logical>);
+
+fn picture(window: &Window) -> Option<Picture> {
+    // An app can show another buffer without saying that something in it is new.
+    let (buffer, commit) = with_renderer_surface_state(window.toplevel()?.wl_surface(), |s| {
+        (s.buffer().map(|b| b.id()), s.current_commit())
+    })?;
+    Some((buffer, commit, window.geometry().size))
+}
+
+/// `window` takes over what its app has committed.
+pub fn on_commit(window: &Window) {
+    window.on_commit();
+    if window
+        .toplevel()
+        .is_some_and(|top| fills_screen(&top.current_state()))
+    {
+        let drawn = window.user_data().get_or_insert(DrawnFilling::default);
+        *drawn.0.borrow_mut() = picture(window);
+    }
+}
+
+/// The size `window` has in the group. While its app still draws it filling the screen it is
+/// the one it is about to have. An app can take note of that long before it draws it. None
+/// while the window is to fill the screen or has no size yet.
+fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
+    if is_to_fill_screen(window) || !Mixed::has_size(window) {
+        return None;
+    }
+    if fills_screen(&window.toplevel()?.current_state()) {
+        return super::asked_size(window);
+    }
+    // An app that was not told a size can keep the one it has.
+    let filling = window.user_data().get::<DrawnFilling>();
+    let old = filling.is_some_and(|drawn| {
+        let drawn = drawn.0.borrow();
+        drawn.is_some() && *drawn == picture(window)
+    });
+    let asked = super::asked_size(window).filter(|_| old);
+    // One whose screen got smaller has been asked to fit it and may not have answered yet.
+    asked.or_else(|| Some(super::planned_size(window)))
+}
+
+/// The ids of the windows in `space` that `test` holds for.
+fn ids_of(space: &Space<Window>, test: impl Fn(&Window) -> bool) -> HashSet<WinId> {
+    let wins = space.elements().filter(|w| w.alive() && test(w));
+    wins.filter_map(|w| Some(window_state(w)?.id)).collect()
 }
 
 /// The whole screen whose work area is `area`: a window belongs to the screen its
@@ -963,21 +1410,19 @@ fn neighbours(
     let mut wins = Vec::new();
     let mut rects = Vec::new();
     for w in space.elements() {
-        if Some(w) == window || !w.alive() || !Mixed::has_size(w) || is_fullscreen_or_maximized(w) {
+        if Some(w) == window || !w.alive() || is_dialog(w) {
             continue;
         }
-        if is_dialog(w) {
+        let Some(size) = size_in_group(w) else {
             continue;
-        }
+        };
         let Some(loc) = space.element_location(w) else {
             continue;
         };
         if snapped_at(w, loc) {
             continue;
         }
-        // One whose screen got smaller has been asked to fit it and may not have
-        // answered yet.
-        let r = Rectangle::new(loc, super::planned_size(w));
+        let r = Rectangle::new(loc, size);
         if !screen.contains(centre(r)) {
             continue;
         }
@@ -985,6 +1430,26 @@ fn neighbours(
         rects.push(r);
     }
     (wins, rects)
+}
+
+/// The group on `area`'s screen by the ids of its windows, or `None` once the burst has spent
+/// its budget.
+fn group_on(space: &Space<Window>, area: LayoutArea) -> Option<Group> {
+    // The scan looks up every window's location, which Smithay finds by a
+    // linear search, so it costs n² and counts against the burst like the
+    // placements do. A client asking for one arrange after another would
+    // otherwise rescan for every request. Once the burst is spent the group
+    // waits for the arrange the event loop runs after the dispatch.
+    if burst_spent() >= BURST_BUDGET {
+        RECENTRE_WAITING.with(|w| w.set(true));
+        return None;
+    }
+    let n = space.elements().len() as u64;
+    burst_charge(n.saturating_mul(n));
+    let (wins, rects) = neighbours(space, area, None);
+    let ids = wins.iter().map(|w| window_state(w).map(|s| s.id));
+    let group = ids.zip(rects).filter_map(|(id, rect)| Some((id?, rect)));
+    Some(group.collect())
 }
 
 /// Put `window` (at `size`) back at `was`, kept inside the work area, moving
@@ -1323,9 +1788,10 @@ fn apply_moves(
     // up. Other screens' windows keep their order among themselves; this screen's
     // end up above them in the shared stack, which no screen shows.
     let on_screen = |w: &Window| {
+        let size = size_in_group(w).unwrap_or_else(|| w.geometry().size);
         space
             .element_location(w)
-            .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, w.geometry().size))))
+            .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, size))))
     };
     let restack: Vec<Window> = order[lowest..]
         .iter()
@@ -1371,6 +1837,54 @@ pub fn rows_of(rects: &[Rect]) -> Vec<Vec<usize>> {
             row
         })
         .collect()
+}
+
+/// Where `win` is in `rows`: its row, and its number in that.
+fn seat(rows: &[Vec<WinId>], win: WinId) -> Option<(usize, usize)> {
+    let mut rows = rows.iter().enumerate();
+    rows.find_map(|(row, wins)| Some((row, wins.iter().position(|w| *w == win)?)))
+}
+
+/// Puts `win` into `rows` at the place it has in `from`, found by the windows around it there.
+/// Returns false when none of them is in `rows`.
+fn put_in(rows: &mut Vec<Vec<WinId>>, from: &[Vec<WinId>], win: WinId) -> bool {
+    if seat(rows, win).is_some() {
+        return true;
+    }
+    let place = seat(from, win).map(|(row, at)| RowPlace::of(from.to_vec(), row, at));
+    match place.and_then(|place| place.now(|other| seat(rows, *other))) {
+        Some((row, Some(at))) => rows[row].insert(at, win),
+        Some((row, None)) => rows.insert(row, vec![win]),
+        None => return false,
+    }
+    true
+}
+
+/// The rows of `group` as it stands. The window `dropped` is in the one that it was put down in.
+fn rows_with_drop(group: &Group, dropped: Option<WinId>) -> Vec<Vec<WinId>> {
+    let drop = dropped.and_then(|id| Some((id, *group.get(&id)?)));
+    let others = group
+        .iter()
+        .filter(|(id, _)| drop.is_none_or(|d| d.0 != **id));
+    let (mut ids, rects): (Vec<WinId>, Vec<Rect>) = others.map(|(id, r)| (*id, *r)).unzip();
+    let rows = match drop {
+        Some((id, rect)) => {
+            ids.push(id);
+            drop_rows(&rects, rect)
+        }
+        None => rows_of(&rects),
+    };
+    let rows = rows.into_iter();
+    rows.map(|row| row.into_iter().map(|i| ids[i]).collect())
+        .collect()
+}
+
+/// Puts `win` at the end of `rows`.
+fn put_last(rows: &mut Vec<Vec<WinId>>, win: WinId) {
+    match rows.last_mut() {
+        Some(row) => row.push(win),
+        None => rows.push(vec![win]),
+    }
 }
 
 /// The width a row takes with its windows `gap` apart. In i64: a client can make
@@ -2856,7 +3370,7 @@ mod tests {
         // screen. It must not join the group again as a new window, which
         // shrank it to fit and moved every window.
         let mut chill = Chill::default();
-        chill.members.insert(7);
+        chill.members.insert(7, rect(0, 0, 300, 200));
         assert!(chill.stays(7, true));
         assert!(!chill.stays(7, false), "on another screen now: it arrives");
         assert!(!chill.stays(8, true), "not in the group: it arrives");
@@ -3443,6 +3957,21 @@ mod tests {
         assert!(!take_waiting_recentre(), "and only once");
     }
 
+    /// As many windows as a group can have wait for their places, and as many again are away.
+    /// Every screen can look at that a few times within one burst.
+    #[test]
+    fn the_rows_of_a_full_group_fit_into_a_burst() {
+        let (_later, _reset) = burst_on();
+        let mut chill = Chill::default();
+        let id = |i: usize| i as WinId;
+        chill.places = (0..MAX_WINDOWS).map(|i| (id(i), Group::new())).collect();
+        chill.away = (MAX_WINDOWS..2 * MAX_WINDOWS).map(id).collect();
+        chill.rows = vec![(0..2 * MAX_WINDOWS).map(id).collect()];
+        assert_eq!(chill.rows_now(&Group::new()), chill.rows);
+        let spent = BURST.with(|b| b.get().1);
+        assert!(spent > 0 && spent * 8 < BURST_BUDGET, "{spent}");
+    }
+
     #[test]
     fn new_windows_in_one_burst_share_one_search_budget() {
         let (later, _reset) = burst_on();
@@ -3778,8 +4307,8 @@ mod tests {
         assert_eq!(free, snap(SnapZone::Right, area), "the other half");
         let group = dp3_group(area);
         assert!(centred_in(room(area), &group));
-        let (into, moved) =
-            recentre_beside(area, &[left], &group).expect("three windows fit in a half");
+        let (into, moved) = recentre_beside(area, &[left], &group, &rows_of(&group))
+            .expect("three windows fit in a half");
         assert_eq!(
             into,
             room(beside(area, &[left])),
@@ -3857,7 +4386,7 @@ mod tests {
             recentre(room(beside(area, &[left])), gap(), &big).is_none(),
             "does not fit in a half"
         );
-        let (into, moved) = recentre_beside(area, &[left], &big).unwrap();
+        let (into, moved) = recentre_beside(area, &[left], &big, &rows_of(&big)).unwrap();
         assert_eq!(into, room(area));
         assert!(centred_in(room(area), &moved));
     }
@@ -3884,7 +4413,9 @@ mod tests {
         use crate::snap::SnapZone;
         let area = dp3();
         let half = snap(SnapZone::Left, area);
-        let group = recentre_beside(area, &[half], &dp3_group(area)).unwrap().1;
+        let group = dp3_group(area);
+        let rows = rows_of(&group);
+        let group = recentre_beside(area, &[half], &group, &rows).unwrap().1;
         // The right edge dragged 300 px out: the snap keeps its left, top and
         // bottom edges, and the free space is what is right of it.
         let wider = rect(half.loc.x, half.loc.y, half.size.w + 300, half.size.h);
@@ -3898,15 +4429,97 @@ mod tests {
                 half.size.h
             )
         );
-        let (into, moved) = recentre_beside(area, &[wider], &group).unwrap();
+        let (into, moved) = recentre_beside(area, &[wider], &group, &rows).unwrap();
         assert_eq!(into, room(beside(area, &[wider])));
         assert!(centred_in(into, &moved), "{moved:?}");
         assert!(moved.iter().all(|r| !overlaps(*r, wider)), "{moved:?}");
         // Narrowed instead, the group spreads into the wider space.
         let narrower = rect(half.loc.x, half.loc.y, half.size.w - 300, half.size.h);
-        let (into, moved) = recentre_beside(area, &[narrower], &group).unwrap();
+        let (into, moved) = recentre_beside(area, &[narrower], &group, &rows).unwrap();
         assert_eq!(into.loc.x, right(narrower) + gap());
         assert!(centred_in(into, &moved));
+    }
+
+    /// Whether it is in the group or fills the screen: a window that closes leaves one gap.
+    #[test]
+    fn a_window_leaves_the_group_once() {
+        let mut chill = Chill::default();
+        chill.members.insert(7, rect(0, 0, 300, 200));
+        chill.places.insert(8, Group::new());
+        for id in [7, 8] {
+            assert!(chill.leave(id));
+            assert!(!chill.leave(id), "nothing of window {id} is left");
+        }
+    }
+
+    /// Up to three of five windows leave the group one after the other and come back in any
+    /// order. The others close the gaps meanwhile. Then everybody is where they were.
+    #[test]
+    fn windows_that_come_back_have_their_old_places() {
+        let area = rect(0, 0, 1600, 1000);
+        let sizes = [(300, 200), (200, 300), (250, 100), (280, 240), (150, 150)];
+        let rects = sizes.map(|(w, h)| rect(0, 0, w, h));
+        let groups: [&[&[usize]]; 3] = [
+            &[&[0, 1, 2, 3, 4]],
+            &[&[0], &[1, 2, 3], &[4]],
+            &[&[0, 1], &[2], &[3, 4]],
+        ];
+        let settle = |chill: &mut Chill| {
+            let rows = chill.rows_now(&chill.members);
+            let ids: Vec<WinId> = chill.members.keys().copied().collect();
+            let at = |id: &WinId| ids.iter().position(|other| other == id);
+            let there = rows.iter().map(|row| row.iter().filter_map(at).collect());
+            let there = there.filter(|row: &Vec<usize>| !row.is_empty()).collect();
+            let rects: Vec<Rect> = chill.members.values().copied().collect();
+            let rects = arrange_rows(area, 8, &rects, there).unwrap();
+            chill.members = ids.into_iter().zip(rects).collect();
+            chill.places.clear();
+            chill.note_rows(rows, &chill.members.clone());
+        };
+        for rows in groups {
+            let rows: Vec<Vec<usize>> = rows.iter().map(|row| row.to_vec()).collect();
+            let before = arrange_rows(area, 8, &rects, rows.clone()).unwrap();
+            let before: BTreeMap<WinId, Rect> = (1..).zip(before).collect();
+            for (leave, back) in crate::layout::ways_to_leave() {
+                let mut chill = Chill {
+                    members: before.clone(),
+                    ..Chill::default()
+                };
+                let mut away: Vec<(WinId, Spot)> = Vec::new();
+                for win in &leave {
+                    let others: Vec<WinId> = away.iter().map(|(win, _)| *win).collect();
+                    let group = chill.members.clone();
+                    let spot = chill.leave_for_now(*win, group, &others).unwrap();
+                    assert!(chill.leave(*win));
+                    settle(&mut chill);
+                    away.push((*win, Spot::Group(spot)));
+                }
+                for win in &back {
+                    let (_, spot) = away.iter().find(|(w, _)| w == win).unwrap();
+                    assert!(chill.put_back(*win, spot, false));
+                    chill.members.insert(*win, before[win]);
+                    settle(&mut chill);
+                }
+                let case = format!("{rows:?}, leave {leave:?}, back {back:?}");
+                assert_eq!(chill.members, before, "{case}");
+                // A layout that is built anew meanwhile finds the place in the spot.
+                let mut fresh = Chill {
+                    members: before.clone(),
+                    ..Chill::default()
+                };
+                let (win, spot) = away.last().unwrap();
+                fresh.members.retain(|id, _| !leave.contains(id));
+                assert!(fresh.put_back(*win, spot, false));
+                fresh.members.insert(*win, before[win]);
+                let mut there = rows.iter().map(|row| row.iter().map(|i| *i as WinId + 1));
+                let there = there
+                    .by_ref()
+                    .map(|row| row.filter(|id| !leave.contains(id) || id == win).collect());
+                let there: Vec<Vec<WinId>> = there.filter(|row: &Vec<_>| !row.is_empty()).collect();
+                fresh.note_rows(fresh.rows_now(&fresh.members), &fresh.members.clone());
+                assert_eq!(fresh.rows, there, "{case}");
+            }
+        }
     }
 
     #[test]

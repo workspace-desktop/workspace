@@ -270,16 +270,17 @@ pub struct WindowState {
     pub home_placement: Option<(Placement, bool)>,
 }
 
-/// Where a window has its tile, told by the windows around it: the ids of the nodes and the
+/// Where a window has its place, told by the windows around it: the ids of the nodes and the
 /// numbers of the lanes change while it is away ([`Layout::spot`], [`Layout::put_back`]).
 #[derive(Debug)]
 pub enum Spot {
     Tile(tiled::TileSpot),
     Lane(smeary::LaneSpot),
+    Group(chill::GroupSpot),
 }
 
 /// What lies before and after something in a row, the nearest first.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Beside<T> {
     before: Vec<T>,
     after: Vec<T>,
@@ -304,6 +305,39 @@ impl<T> Beside<T> {
             let look = |row: &[T], after| Some((find(row.get(i)?, after)?, after));
             look(&self.before, false).or_else(|| look(&self.after, true))
         })
+    }
+}
+
+/// The place of a window among rows of windows. The lanes of a strip are such rows too.
+#[derive(Clone, Debug)]
+struct RowPlace {
+    /// The others in its row.
+    mates: Beside<WinId>,
+    /// The other rows.
+    rows: Beside<Vec<WinId>>,
+}
+
+impl RowPlace {
+    /// The place of window number `at` in row number `row`.
+    fn of(rows: Vec<Vec<WinId>>, row: usize, at: usize) -> Self {
+        Self {
+            mates: Beside::of(rows[row].clone(), at),
+            rows: Beside::of(rows, row),
+        }
+    }
+
+    /// Where that is now, by `find`, which gives the row of a window and its number in that:
+    /// the row and the number in it, or no number for a new row there. None when none of the
+    /// windows that were around it is left.
+    fn now(
+        &self,
+        find: impl Fn(&WinId) -> Option<(usize, usize)>,
+    ) -> Option<(usize, Option<usize>)> {
+        if let Some(((row, at), after)) = self.mates.nearest(|w, _| find(w)) {
+            return Some((row, Some(if after { at } else { at + 1 })));
+        }
+        let ((row, _), after) = self.rows.nearest(|wins, _| wins.iter().find_map(&find))?;
+        Some((if after { row } else { row + 1 }, None))
     }
 }
 
@@ -765,17 +799,23 @@ pub trait Layout {
         self.allows_floating()
     }
 
-    /// Where `win` has its tile, for [`Self::put_back`]. None for a window that floats. `away`
-    /// are the others that have left this workspace and will be back, with their spots.
-    fn spot(&self, _win: WinId, _away: &[(WinId, &Spot)]) -> Option<Spot> {
+    /// Where `win` has its tile or its place in the group, for [`Self::put_back`]. None for
+    /// any other window. It is still in `space` and leaves the workspace next. `away` are the
+    /// others that have a workspace of their own, with their spots.
+    fn spot(
+        &mut self,
+        _space: &Space<Window>,
+        _win: WinId,
+        _away: &[(WinId, &Spot)],
+    ) -> Option<Spot> {
         None
     }
 
-    /// `win` had its tile at `spot`, left the workspace for one of its own and is back: gives
-    /// it that place and size among the windows around it again. What the user looks at stays
-    /// in view, a tab in front of it too. With `view` a strip scrolls to where it was then.
-    /// Returns false when none of those windows is left, or the layout is another one by now.
-    /// The next arrange places the window.
+    /// `win` had its place at `spot`, left the workspace for one of its own and is back: gives
+    /// it that place among the windows around it again, a tile its size too. What the user
+    /// looks at stays in view, a tab in front of it too. With `view` a strip scrolls to where
+    /// it was then. Returns false when the layout has no such place any more, or is another
+    /// one by now. The next arrange places the window.
     fn put_back(&mut self, _win: WinId, _spot: &Spot, _view: bool) -> bool {
         false
     }

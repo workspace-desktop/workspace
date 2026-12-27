@@ -548,7 +548,8 @@ impl WorkspaceCore {
 
     /// `window` is back where it was on the open workspace, and no layout has it: give
     /// it to the one of its screen. `floats` says what it was, if that is known, and `spot`
-    /// where it had its tile. A float keeps its place and size. The next arrange sets the mark.
+    /// where it had its place. A float keeps its place and size. The next arrange sets the
+    /// mark.
     fn hand_back(&mut self, window: &Window, floats: Option<bool>, spot: Option<&layout::Spot>) {
         let Some(st) = layout::window_state(window) else {
             return;
@@ -640,7 +641,7 @@ impl WorkspaceCore {
     }
 
     /// `window` is back in the stash of the hidden workspace `idx`, at `loc`. Its layout
-    /// takes it in where it had its tile (`spot`), or as the float it was, and leaves the
+    /// takes it in where it had its place (`spot`), or as the float it was, and leaves the
     /// other windows as they are. Returns false when that layout cannot.
     fn put_back_hidden(
         &mut self,
@@ -656,9 +657,9 @@ impl WorkspaceCore {
         let Some(layout) = self.workspaces[idx].layouts.get_mut(&on) else {
             return false;
         };
-        match (st.placement, spot) {
-            (layout::Placement::Floating, _) => layout.keep_float(st.id),
-            (_, Some(spot)) => layout.put_back(st.id, spot, true),
+        match (spot, st.placement) {
+            (Some(spot), _) => layout.put_back(st.id, spot, true),
+            (None, layout::Placement::Floating) => layout.keep_float(st.id),
             _ => false,
         }
     }
@@ -1325,18 +1326,21 @@ impl WorkspaceCore {
     /// screen's layout, does not hang over onto a neighbouring screen. Past a free
     /// edge it may, with part of it left to grab. Moved from another screen it is
     /// also shrunk to fit, the rule a hand-over follows.
-    pub fn end_floating_move(&mut self, window: &Window, from: Option<&str>) {
+    ///
+    /// `to_snap` says that a snap follows right away. In its own Chill group the window then
+    /// keeps the place from before the move.
+    pub fn end_floating_move(&mut self, window: &Window, from: Option<&str>, to_snap: bool) {
         // A switch or close may have come first: only a live window still in the
         // active workspace's Space is handed over.
         if !window.alive() || !self.space.elements().any(|w| w == window) {
             return;
         }
-        self.hand_over_float(window, from);
+        self.hand_over_float(window, from, to_snap);
         // The bar, the dock and Voice read where windows are from this list.
         self.refresh_windows_snapshot();
     }
 
-    fn hand_over_float(&mut self, window: &Window, from: Option<&str>) {
+    fn hand_over_float(&mut self, window: &Window, from: Option<&str>, to_snap: bool) {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
@@ -1368,6 +1372,9 @@ impl WorkspaceCore {
             .get(&out)
             .copied()
             .unwrap_or_else(|| self.kind_for_output(idx, ws.kind, &out));
+        if to_snap && target_kind == layout::LayoutKind::Chill && from == Some(&out) {
+            return;
+        }
         if let Some(floats) = ws
             .layout(&out)
             .filter(|l| l.tracks(id))
@@ -1945,6 +1952,7 @@ impl WorkspaceCore {
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned();
+        let was_mapped = window.is_some();
         if let Some(window) = window {
             // Let the active layout forget it, then unmap from the
             // authoritative Space, then re-arrange so the survivors fill the freed
@@ -1993,6 +2001,9 @@ impl WorkspaceCore {
                     ws.stashed.push((w, loc));
                 }
             }
+        }
+        if !was_mapped && removed_ids.is_empty() {
+            crate::layout::chill::window_gone();
         }
         for id in removed_ids {
             self.note_window_removed(id);
@@ -2614,8 +2625,8 @@ impl WorkspaceCore {
         let away = self.home_spots.iter();
         let mut away: Vec<_> = away.map(|(id, spot)| (*id, spot)).collect();
         away.sort_by_key(|(id, _)| *id);
-        let mut layouts = self.workspaces[self.active_workspace].layouts.values();
-        if let Some(spot) = layouts.find_map(|l| l.spot(st.id, &away)) {
+        let mut layouts = self.workspaces[self.active_workspace].layouts.values_mut();
+        if let Some(spot) = layouts.find_map(|l| l.spot(&self.space, st.id, &away)) {
             self.home_spots.insert(st.id, spot);
         }
         // The placement it leaves with, and whether that was a decision here,
@@ -2855,7 +2866,8 @@ impl WorkspaceCore {
         // Put `window` in `target`'s stash at its restored location without
         // sending a transient deactivated configure before activating `target`.
         self.workspaces[target].stashed.push((window.clone(), loc));
-        if !decided || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
+        let known = decided || spot.is_some();
+        if !known || !self.put_back_hidden(target, window, loc, spot.as_ref()) {
             let kind = self.workspaces[target].kind;
             let imported = layout::window_state(window)
                 .map(|s| s.id)

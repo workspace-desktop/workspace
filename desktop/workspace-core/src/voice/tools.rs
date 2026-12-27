@@ -621,7 +621,7 @@ fn to_screen(core: &mut WorkspaceCore, id: u32, target: Screen) -> Result<String
     let at = area.loc
         + smithay::utils::Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2));
     core.space.map_element(window.clone(), at, true);
-    core.end_floating_move(&window, Some(&from));
+    core.end_floating_move(&window, Some(&from), false);
     if maximized {
         core.maximize_request(top);
     }
