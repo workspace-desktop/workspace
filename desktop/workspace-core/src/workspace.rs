@@ -889,12 +889,19 @@ impl WorkspaceCore {
                         .map(|g| (n.clone(), g))
                 })
                 .collect();
-            self.unscroll(idx, |_, _| true);
             let by_id = self.mapped_windows_by_id();
+            let in_strip = |w: &Window| {
+                let loc = self.space.element_location(w);
+                loc.is_some_and(|loc| self.strip_screen(w, loc).is_some())
+            };
+            let lanes = by_id.iter().filter(|(_, w)| in_strip(w));
+            let lanes: std::collections::HashSet<_> = lanes.map(|(id, _)| *id).collect();
+            self.unscroll(idx, |_, _| true);
             let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
                 let window = by_id.get(&id);
-                // Its app may not have drawn the size it was given with its place.
-                let held = window.and_then(|w| {
+                // Its app may not have drawn the size it was given with its place. A strip
+                // goes by that size already, and has put the window inside its screen.
+                let held = window.filter(|_| !lanes.contains(&id)).and_then(|w| {
                     let size = layout::held_size(&self.reconcile_exempt, w)?;
                     let place = Rectangle::new(self.space.element_location(w)?, size);
                     Some(crate::udev::rect_center(place).to_f64())
