@@ -1620,18 +1620,27 @@ fn a_window_that_grows_out_of_sight_stays_there() {
 
 /// The app of a minimised window draws a larger picture, on its own or because it asked for
 /// fullscreen, which it can have left again by the time the user wants the window back. The
-/// middle of the large picture is over the next screen. The window comes back on its own one.
+/// middle of the large picture is over the next screen. The window comes back on its own one,
+/// also when it was `moved` there from the next screen before.
 #[test]
 fn a_window_that_grows_while_it_is_minimised_comes_back_on_its_screen() {
     let modes = ["floating", "chill", "mixed"];
     let what = ["grows", "fills", "filled"];
-    for (mode, what) in modes.iter().flat_map(|m| what.map(|w| (*m, w))) {
+    let cases = modes.iter().flat_map(|m| what.map(|w| (*m, w)));
+    for ((mode, what), moved) in cases.flat_map(|c| [(c, false), (c, true)]) {
         with_test_layout(
             serde_json::json!({"fullscreenToNewWorkspace": false}),
             || {
-                let case = format!("{mode}, {what}");
+                let case = format!("{mode}, {what}, moved {moved}");
                 let mut desk = Desk::new(mode);
-                let (slot, window) = floats(&mut desk, "DP-1");
+                let (slot, window) = floats(&mut desk, if moved { "DP-2" } else { "DP-1" });
+                if moved {
+                    assert!(
+                        desk.state().move_window_to_screen(&window, "DP-1"),
+                        "{case}"
+                    );
+                    settle(&mut desk);
+                }
                 let id = crate::layout::window_state(&window).unwrap().id as u32;
                 let own = rect(&desk, &window).size;
                 let state = desk.state();

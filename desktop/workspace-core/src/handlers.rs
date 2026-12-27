@@ -2948,15 +2948,18 @@ impl WorkspaceCore {
 
     /// A stashed or minimised window has committed, its `first` picture or another one. The
     /// layout needs its size to place it after the first one, and in place of a size that is an
-    /// old one. Its reconcile exemption ends as that of a window in sight does. In all other
-    /// cases it keeps the size it was hidden with: one that grows could have its middle on the
-    /// next screen, and would come up there.
+    /// old one. Its reconcile exemption ends as that of a window in sight does. That of a
+    /// minimised one can be left from an earlier move, and counts only for an old picture. In all
+    /// other cases the window keeps the size it was hidden with: one that grows could have its
+    /// middle on the next screen, and would come up there.
     fn committed_out_of_sight(&mut self, window: &Window, first: bool) {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
             return;
         };
         let held = self.reconcile_exempt.get(&id);
-        if first || held.is_some() || crate::layout::chill::has_old_size(window) {
+        let minimized = self.minimized.iter().any(|m| m.window == *window);
+        let waits = held.is_some_and(|held| held.old_picture || !minimized);
+        if first || waits || crate::layout::chill::has_old_size(window) {
             crate::layout::chill::on_commit(window);
         }
         if held.is_some_and(|held| held.ends(window)) {
