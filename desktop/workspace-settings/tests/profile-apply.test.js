@@ -163,6 +163,7 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
     // workspace.json is "Workspace Classic" now, and workspace-2.json is the
     // default "Workspace" with the Workspace theme.
     expected.name = 'Workspace';
+    expected.recommended = true;
     expected.description = ws2.description;
     expected.theme_css = ws2.theme_css;
     const dock = expected.config.bars.find(b => b.edge === 'left');
@@ -173,7 +174,7 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         exclusive: 'respect', reveal: 'dodge' });
     const sorted = v => Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object'
         ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sorted(v[k])])) : v;
-    check('Workspace only changes the name, the description, the theme and the dock of Workspace Classic',
+    check('Workspace only changes the name, the description, the mark, the theme and the dock of Workspace Classic',
         JSON.stringify(sorted(expected)) === JSON.stringify(sorted(ws2)) && ws.description !== ws2.description
         && ws.name === 'Workspace Classic' && ws2.theme_css.startsWith('/* Workspace.'));
     // A new user starts with the Workspace preset: config.default.json carries its

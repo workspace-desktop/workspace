@@ -52,7 +52,9 @@ function listPresets() {
     } finally {
         try { en?.close(null); } catch (e) { /* already closed */ }
     }
-    out.sort((a, b) => a.name.localeCompare(b.name));
+    // The recommended one first, the rest by name.
+    const first = (p) => p.data.recommended === true;
+    out.sort((a, b) => first(b) - first(a) || a.name.localeCompare(b.name));
     return out;
 }
 
@@ -246,6 +248,14 @@ function build(ctx) {
             const r = row(p.name, p.description, apply);
             // The name is what the user compares by; the description supports it.
             r._title.add_css_class('settings-row-strong');
+            if (p.data.recommended === true) {
+                const line = new Gtk.Box({ spacing: 8 });
+                const column = r._title.get_parent();
+                column.remove(r._title);
+                line.append(r._title);
+                line.append(new Gtk.Label({ label: 'Recommended', valign: Gtk.Align.CENTER, css_classes: ['settings-tag'] }));
+                column.prepend(line);
+            }
             addRow(pg._card, r);
         }
         box.append(pg);

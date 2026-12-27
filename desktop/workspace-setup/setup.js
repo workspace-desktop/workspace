@@ -678,6 +678,10 @@ function markDone() {
 const CSS = `
 .workspace-setup .setup-title { font-size: 1.7em; font-weight: 700; }
 .workspace-setup .setup-label { font-weight: 600; }
+.workspace-setup .setup-tag {
+    background: alpha(@workspace_accent, 0.18); color: @workspace_accent;
+    border-radius: 99px; padding: 1px 8px; font-size: 0.72em; font-weight: 700;
+}
 .workspace-setup .setup-card { background: alpha(currentColor, 0.06); border-radius: 12px; }
 .workspace-setup .setup-card > box { padding: 11px 16px; border-top: 1px solid alpha(currentColor, 0.1); }
 .workspace-setup .setup-card > box:first-child { border-top: none; }
@@ -826,17 +830,22 @@ function pageLayout(presets) {
     const fresh = isDefaultConfig();
     const normal = presets.find((p) => p.id === DEFAULT_PRESET);
     const keep = fresh
-        ? { id: null, name: 'Workspace', description: normal?.description ?? '', cfg: baseline ?? normal?.data.config }
+        ? { id: null, name: 'Workspace', description: normal?.description ?? '', recommended: true, cfg: baseline ?? normal?.data.config }
         : { id: null, name: 'What you have now', description: 'Keeps your bars and docks as they are.', cfg: baseline };
     const offers = [keep, ...presets.filter((p) => !fresh || p !== normal)
         .sort((a, c) => (c === normal) - (a === normal))
-        .map((p) => ({ ...p, cfg: p.data.config }))];
+        .map((p) => ({ ...p, recommended: p === normal, cfg: p.data.config }))];
     for (const offer of offers) {
         const tile = new Gtk.Box({ orientation: VERTICAL, spacing: 5 });
         tile.append(layoutTile(offer.cfg));
-        tile.append(new Gtk.Label({ label: offer.name, xalign: 0, margin_start: 2 }));
+        const name = new Gtk.Box({ spacing: 8, margin_start: 2 });
+        name.append(new Gtk.Label({ label: offer.name, xalign: 0 }));
+        if (offer.recommended) {
+            name.append(new Gtk.Label({ label: 'Recommended', valign: Gtk.Align.CENTER, css_classes: ['setup-tag'] }));
+        }
+        tile.append(name);
         const child = new Gtk.FlowBoxChild({ child: tile });
-        child.update_property([Gtk.AccessibleProperty.LABEL], [offer.name]);
+        child.update_property([Gtk.AccessibleProperty.LABEL], [offer.recommended ? `${offer.name}, recommended` : offer.name]);
         child._offer = offer;
         flow.append(child);
     }
