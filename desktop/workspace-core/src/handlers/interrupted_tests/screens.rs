@@ -688,6 +688,10 @@ fn a_maximise_that_ended_during_the_countdown_stays_ended() {
             desk.draw(it.0);
             let own = desk.state().active_workspace;
             assert_eq!(own != 0, how == "ownWorkspace", "{case}");
+            if own != 0 {
+                // That workspace is still there when the window has left it.
+                desk.float((300, 200), (20, 20));
+            }
             desk.state().note_before();
             desk.change(&[("DP-1", 1.25, (0, 0)), ("DP-2", 1.0, (1024, 0))]);
             desk.draw(it.0);
