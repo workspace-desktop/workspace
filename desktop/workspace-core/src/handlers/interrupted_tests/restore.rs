@@ -635,6 +635,9 @@ fn a_window_of_a_hidden_workspace_lives_where_it_is_dropped() {
                 );
                 settle(&mut desk);
                 desk.draw(slot);
+                if mode == "mixed" && !only_main {
+                    assert_eq!(desk.state().window_floats(&window), float, "{case}");
+                }
                 settle(&mut desk);
                 desk.glide();
                 let now = rect(&desk, &window);
