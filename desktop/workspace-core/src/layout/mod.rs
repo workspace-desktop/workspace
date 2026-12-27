@@ -435,8 +435,11 @@ pub struct Gutter {
     /// The parent `Split` node this gutter belongs to.
     pub node: NodeId,
     /// Index of the gap within the split: the boundary between `children[boundary]`
-    /// and `children[boundary + 1]`. Identifies which split ratio a drag adjusts.
+    /// and `children[boundary + 1]` when the drag started.
     pub boundary: usize,
+    /// The two children on its sides, in a strip a window of each. A drag goes by these: others
+    /// can come or go meanwhile, which moves the numbers.
+    pub between: [NodeId; 2],
     /// Length (px) of the parent split along [`Self::axis`], so a pointer pixel
     /// delta can be converted to a fraction of the split when resizing.
     pub span: i32,

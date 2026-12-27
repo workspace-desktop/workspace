@@ -1040,6 +1040,56 @@ fn a_new_screen_mode_waits_for_the_end_of_a_callback() {
     assert_eq!(kind(&mut desk), LayoutKind::Tiled);
 }
 
+/// The user drags the border between two tiles to the right, which makes the left one wider. In
+/// the mixed layout there is a floating window too, which stays in front where it is.
+#[test]
+fn the_border_between_two_tiles_can_be_dragged() {
+    for mode in ["tiled", "mixed", "smeary"] {
+        let mut desk = Desk::new(mode);
+        let windows = [desk.open(), desk.open()];
+        let float = (mode == "mixed").then(|| {
+            let (slot, window) = desk.open();
+            desk.focus(&window);
+            desk.state().toggle_focused_window_float();
+            desk.ask(&window, (200, 100));
+            desk.draw(slot);
+            desk.glide();
+            (desk.at(&window), window)
+        });
+        let edge = windows.iter().map(|(_, w)| desk.at(w).unwrap().x).max();
+        let (left, _) = windows
+            .iter()
+            .find(|(_, w)| desk.at(w).unwrap().x < edge.unwrap())
+            .unwrap();
+        let before = desk.app.sizes[left].0;
+        let at = (f64::from(edge.unwrap()) - 4.0, 400.0);
+        let action = desk.state().with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, at.into())
+        });
+        let PointerAction::ResizeGutter { gutter } = action else {
+            panic!("{mode}: no border at {at:?}");
+        };
+        let start = desk.press(at);
+        let grab = crate::grabs::GutterResizeGrab::new(start, gutter, "DP-1".into(), at.into());
+        let pointer = desk.state().seat.get_pointer().unwrap();
+        let serial = SERIAL_COUNTER.next_serial();
+        let focus = smithay::input::pointer::Focus::Clear;
+        pointer.set_grab(desk.state(), grab, serial, focus);
+        desk.point((at.0 + 100.0, at.1));
+        desk.button(ButtonState::Released);
+        assert!(!desk.state().seat.get_pointer().unwrap().is_grabbed());
+        assert!(desk.state().gutter_pending.is_none(), "{mode}");
+        desk.glide();
+        desk.pump();
+        if let Some((place, window)) = float {
+            assert_eq!(desk.at(&window), place);
+            assert_eq!(desk.state().space.elements().last(), Some(&window));
+        }
+        let now = desk.app.sizes[left].0;
+        assert!((now - before - 100).abs() < 4, "{mode}: {before} {now}");
+    }
+}
+
 #[test]
 fn a_window_maximised_as_a_float_becomes_a_tile_afterwards() {
     let mut desk = Desk::new("tiled");
