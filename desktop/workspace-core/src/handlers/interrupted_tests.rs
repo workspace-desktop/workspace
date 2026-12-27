@@ -11,6 +11,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
 };
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
 use smithay::reexports::wayland_server::{Display, Resource};
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
@@ -34,6 +38,7 @@ use crate::state::{ClientState, WorkspaceCore};
 use crate::workspace::WorkspacePolicy;
 
 mod active;
+mod keyboard;
 mod places;
 mod strip;
 
@@ -43,6 +48,7 @@ const LEFT: u32 = 0x110;
 struct App {
     compositor: Option<WlCompositor>,
     shell: Option<XdgWmBase>,
+    layers: Option<ZwlrLayerShellV1>,
     shm: Option<wl_shm::WlShm>,
     /// The last size each window was asked for.
     sizes: std::collections::HashMap<usize, (i32, i32)>,
@@ -66,6 +72,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             match interface.as_str() {
                 "wl_compositor" => app.compositor = Some(reg.bind(name, 4, q, ())),
                 "xdg_wm_base" => app.shell = Some(reg.bind(name, 2, q, ())),
+                "zwlr_layer_shell_v1" => app.layers = Some(reg.bind(name, 4, q, ())),
                 "wl_shm" => app.shm = Some(reg.bind(name, 1, q, ())),
                 _ => {}
             }
@@ -124,6 +131,22 @@ impl Dispatch<XdgPopup, ()> for App {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer.ack_configure(serial);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(App: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(App: ignore XdgPositioner);
 wayland_client::delegate_noop!(App: ignore WlCompositor);
 wayland_client::delegate_noop!(App: ignore WlSurface);
@@ -168,8 +191,13 @@ impl Desk {
         state.displays.primary = Some("DP-1".into());
         state.set_workspace_layout(0, LayoutKind::from_mode(mode).unwrap());
         let (server, client) = UnixStream::pair().unwrap();
+        // It plays the launcher too.
+        let client_state = ClientState {
+            layer_shell_allowed: true,
+            ..Default::default()
+        };
         display_handle
-            .insert_client(server, Arc::new(ClientState::default()))
+            .insert_client(server, Arc::new(client_state))
             .unwrap();
         let mut data = crate::CalloopData {
             state,
@@ -267,6 +295,26 @@ impl Desk {
         surface.attach(Some(&buffer), 0, 0);
         surface.commit();
         self.pump();
+    }
+
+    /// Opens the launcher, which has the keyboard as long as it is there.
+    fn launcher(&mut self) -> (WlSurface, ZwlrLayerSurfaceV1) {
+        let q = self.queue.handle();
+        let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
+        let shell = self.app.layers.as_ref().unwrap();
+        let name = "workspace-launcher".into();
+        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, name, &q, ());
+        layer.set_size(400, 300);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        surface.commit();
+        self.pump();
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = self.pool.create_buffer(0, 400, 300, 1600, format, &q, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.pump();
+        assert!(self.data.state.focused_layer.is_some());
+        (surface, layer)
     }
 
     /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.

@@ -1019,6 +1019,10 @@ impl WorkspaceCore {
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
             let focus = window.toplevel().map(|t| t.wl_surface().clone());
+            if self.focused_layer.is_some() {
+                // The launcher takes the keyboard back. This window gets it after that.
+                self.focus_before_layer = focus.clone();
+            }
             keyboard.set_focus(self, focus, serial);
         }
         self.queue_redraw();

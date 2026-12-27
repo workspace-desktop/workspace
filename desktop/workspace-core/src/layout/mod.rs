@@ -1043,8 +1043,8 @@ pub struct Workspace {
     /// A screen's layout was made anew while the workspace was hidden
     /// (`WorkspaceCore::file_hidden`), and has not placed its windows yet.
     pub renewed: bool,
-    /// The window that gets the keyboard when the workspace opens the next time. Without
-    /// one it is the topmost.
+    /// The window that gets the keyboard when the workspace opens the next time, or a fullscreen
+    /// one in front of it. Without one it is the topmost.
     pub front: Option<WinId>,
     /// The CURRENT layout mode — kept in lockstep with `layout` so the bus can
     /// report per-workspace modes (`Workspaces1.Layouts`) without asking the
