@@ -1860,3 +1860,69 @@ fn a_click_goes_to_a_tile_that_grew_after_its_small_screen_went() {
     desk.pump();
     assert_eq!(pointer.current_focus(), surface(&came));
 }
+
+/// The user picks another layout. A window whose middle is past the edge of its screen gets a
+/// place in it too.
+#[test]
+fn another_layout_takes_the_windows_that_reach_past_the_screen() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Is {
+        /// It is very large, and its corner is past the edge of the only screen as well.
+        AllOver,
+        /// It is very large and on the second screen.
+        OnTheSide,
+        /// It came from a larger screen, and its app has not drawn its new size yet.
+        Moved,
+    }
+    use Is::*;
+    let config = serde_json::json!({"maximize": "inPlace"});
+    with_test_layout(config, || {
+        for ((from, to), is) in ["floating", "chill", "mixed"]
+            .into_iter()
+            .flat_map(|from| [(from, "tiled"), (from, "smeary")])
+            .flat_map(|kinds| [AllOver, OnTheSide, Moved].map(|is| (kinds, is)))
+        {
+            let case = format!("{from} to {to}, {is:?}");
+            let mut desk = Desk::new(from);
+            if is == Moved {
+                let wide = smithay::output::Mode {
+                    size: (2600, 1100).into(),
+                    refresh: 60_000,
+                };
+                let side = desk.side.clone();
+                side.change_current_state(Some(wide), None, None, None);
+                smithay::desktop::layer_map_for_output(&side).arrange();
+                settle(&mut desk);
+            }
+            let first = if is == AllOver { "DP-1" } else { "DP-2" };
+            let name = if is == OnTheSide { "DP-2" } else { "DP-1" };
+            let (slot, window) = floats(&mut desk, first);
+            if is == Moved {
+                fills(&mut desk, slot, &window, Maximised, true);
+                assert!(desk.state().move_window_to_screen(&window, "DP-1"));
+            } else {
+                desk.draw_as(slot, (3000, 200));
+            }
+            settle(&mut desk);
+            if is == AllOver {
+                desk.screen_goes("DP-2", Some("DP-1"));
+                let space = &mut desk.state().space;
+                space.map_element(window.clone(), (-100, 300), false);
+            }
+            let now = rect(&desk, &window);
+            let on = screen(&desk, name);
+            assert!(!on.contains(rect_center(now)), "{case}: {now:?}");
+            let kind = LayoutKind::from_mode(to).unwrap();
+            desk.state().set_workspace_layout_by_user(0, kind);
+            desk.pump();
+            let id = window_state(&window).unwrap().id;
+            let layout = desk.state().workspaces[0].layout(name).unwrap();
+            assert!(layout.tracks(id), "{case}");
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.glide();
+            assert_eq!(desk.screen(&window).as_deref(), Some(name), "{case}");
+            assert!(rect(&desk, &window).size.w <= 1280, "{case}");
+        }
+    });
+}

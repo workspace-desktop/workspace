@@ -620,16 +620,15 @@ pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
 /// to the one its middle is on, and it must land in exactly ONE bucket, or the same
 /// window ends up tracked by two layouts and gets mapped twice per arrange.
 ///
-/// `owner` resolves a point to an output name. Items whose centre resolves to a name not
-/// in `outputs` are dropped, which is what should happen to a window on a monitor that
-/// has just been unplugged.
+/// `owner` resolves a window and its centre to an output name. Items it gives a name not in
+/// `outputs` are dropped.
 pub fn partition_by_output<F>(
     items: Vec<SnapshotItem>,
     outputs: &[String],
     owner: F,
 ) -> std::collections::BTreeMap<String, Vec<SnapshotItem>>
 where
-    F: Fn(Point<f64, Logical>) -> String,
+    F: Fn(WinId, Point<f64, Logical>) -> String,
 {
     let mut per_output: std::collections::BTreeMap<String, Vec<_>> =
         std::collections::BTreeMap::new();
@@ -642,7 +641,7 @@ where
             (geo.loc.x + geo.size.w / 2) as f64,
             (geo.loc.y + geo.size.h / 2) as f64,
         ));
-        let name = owner(centre);
+        let name = owner(id, centre);
         if !outputs.contains(&name) {
             continue;
         }
@@ -2286,7 +2285,7 @@ mod partition_tests {
             item(2, 1500, 100, 600, 400),  // DP-2
             item(3, 1200, 1200, 800, 600), // DP-3
         ];
-        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        let per = partition_by_output(items, &outputs(), |_, c| owner_of(c.x, c.y));
         assert_eq!(per.get("DP-1").map(Vec::len), Some(1));
         assert_eq!(per.get("DP-2").map(Vec::len), Some(1));
         assert_eq!(per.get("DP-3").map(Vec::len), Some(1));
@@ -2303,7 +2302,7 @@ mod partition_tests {
             item(7, 1200, 1200, 800, 600),
             item(7, 1200, 1200, 800, 600),
         ];
-        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        let per = partition_by_output(items, &outputs(), |_, c| owner_of(c.x, c.y));
         assert_eq!(per.values().map(Vec::len).sum::<usize>(), 1);
     }
 
@@ -2312,7 +2311,7 @@ mod partition_tests {
     #[test]
     fn a_straddling_window_follows_its_centre() {
         let items = vec![item(4, 900, 1500, 800, 400)];
-        let per = partition_by_output(items, &outputs(), |c| owner_of(c.x, c.y));
+        let per = partition_by_output(items, &outputs(), |_, c| owner_of(c.x, c.y));
         assert!(!per.contains_key("DP-1"));
         assert_eq!(per.get("DP-3").map(Vec::len), Some(1));
     }
@@ -2322,7 +2321,7 @@ mod partition_tests {
     #[test]
     fn a_window_on_an_unplugged_output_is_dropped() {
         let items = vec![item(5, 100, 900, 400, 300)];
-        let per = partition_by_output(items, &["DP-3".to_string()], |c| owner_of(c.x, c.y));
+        let per = partition_by_output(items, &["DP-3".to_string()], |_, c| owner_of(c.x, c.y));
         assert!(per.is_empty());
     }
 }

@@ -890,12 +890,23 @@ impl WorkspaceCore {
                 })
                 .collect();
             self.unscroll(idx, |_, _| true);
-            let mut per_output = layout::partition_by_output(all, &outputs, |centre| {
+            let by_id = self.mapped_windows_by_id();
+            let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
+                let window = by_id.get(&id);
+                // Its app may not have drawn the size it was given with its place.
+                let held = window.and_then(|w| {
+                    let size = layout::held_size(&self.reconcile_exempt, w)?;
+                    let place = Rectangle::new(self.space.element_location(w)?, size);
+                    Some(crate::udev::rect_center(place).to_f64())
+                });
+                let centre = held.unwrap_or(centre).to_i32_floor();
+                // A window that no layout has would not follow its screen any more.
                 owners
                     .iter()
-                    .find(|(_, g)| g.contains((centre.x as i32, centre.y as i32)))
+                    .find(|(_, g)| g.contains(centre))
                     .map(|(n, _)| n.clone())
-                    .unwrap_or_default()
+                    .or_else(|| self.screen_to_join(window?))
+                    .unwrap_or_else(|| self.layout_output_name())
             });
             // Cleared before inserting, as the inactive branch below already does. An
             // output that has gone since the last rebuild is not in `outputs`, so its
@@ -909,7 +920,6 @@ impl WorkspaceCore {
                 .iter()
                 .map(|n| (n.clone(), self.kind_for_output(idx, kind, n)))
                 .collect();
-            let by_id = self.mapped_windows_by_id();
             // Windows parked in their fullscreen or maximise home: they float there.
             let parked = &self.fullscreen_origins;
             self.workspaces[idx].clear_layouts();
