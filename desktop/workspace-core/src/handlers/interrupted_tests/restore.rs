@@ -2128,3 +2128,30 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
         }
     });
 }
+
+/// Super+Shift+F twice, with a window whose middle is past the edge of its screen: only the
+/// layout of that screen has it, before and after.
+#[test]
+fn an_app_floats_on_the_screen_that_has_its_window() {
+    with_test_layout(serde_json::json!({}), || {
+        let mut desk = Desk::new("chill");
+        let (slot, window) = opens(&mut desk, "DP-2");
+        desk.windows[slot].2.set_app_id("app".into());
+        desk.draw_as(slot, (3000, 200));
+        settle(&mut desk);
+        assert_eq!(desk.screen(&window), None);
+        let mixed = LayoutKind::from_mode("mixed").unwrap();
+        desk.state().set_workspace_layout_by_user(0, mixed);
+        desk.focus(&window);
+        let id = window_state(&window).unwrap().id;
+        for pressed in 0..3 {
+            if pressed > 0 {
+                desk.state().toggle_focused_app_always_float();
+            }
+            let layouts = &desk.data.state.workspaces[0].layouts;
+            let has = layouts.iter().filter(|(_, l)| l.tracks(id));
+            let has: Vec<_> = has.map(|(name, _)| name.as_str()).collect();
+            assert_eq!(has, ["DP-2"], "pressed {pressed} times");
+        }
+    });
+}

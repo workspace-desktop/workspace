@@ -1255,7 +1255,7 @@ impl WorkspaceCore {
             // Target = what the layout WANTS now that force_float changed. On unpin this
             // is should_float, so a dialog / fixed-size window stays floating instead of
             // being wrongly tiled; on pin it's true.
-            let out = self.output_name_for_window(w);
+            let out = self.layout_output_for_window(w);
             let ws = &self.workspaces[self.active_workspace];
             let desired = ws.layout(&out).is_some_and(|l| l.wants_float(w));
             let floats = ws.layout(&out).is_some_and(|l| l.floats(id));
