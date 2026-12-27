@@ -2675,7 +2675,7 @@ impl WorkspaceCore {
 
     /// The screen whose layout takes `window`. A large one can reach past the edge of a
     /// smaller screen with its middle. Then it is the one that has its top left corner, which
-    /// every move keeps on a screen (`udev::shifted_into`).
+    /// stays on a screen when a monitor goes (`udev::shifted_into`).
     pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
         self.output_under_window(window).or_else(|| {
             let corner = self.space.element_location(window)?.to_f64();
@@ -3102,6 +3102,16 @@ impl WorkspaceCore {
             .unwrap_or_else(|| crate::layout::planned_size(window))
     }
 
+    /// The size that says which screen `window` is on: that of its tile, or the one it is about
+    /// to have. An app can take note of the size of its tile long before it draws it. The place
+    /// may be for the size it has drawn, so the smaller one counts.
+    pub(crate) fn size_in_place(&self, window: &Window) -> Size<i32, Logical> {
+        let tile = crate::layout::asked_size(window).filter(|_| self.is_tile(window));
+        let size = tile.unwrap_or_else(|| self.size_to_come(window));
+        let drawn = window.geometry().size;
+        Size::from((size.w.min(drawn.w), size.h.min(drawn.h)))
+    }
+
     /// The screen a STASHED window is on. A stash entry carries a global location and no
     /// output of its own, so ownership is decided the same way as for live windows: the
     /// screen whose strip it is in, or the one its centre lands on. One in
@@ -3471,7 +3481,7 @@ impl WorkspaceCore {
                 // tiles that was maximised before reaches over the edge until then. One that a
                 // returned monitor put back starts on that monitor, not on the one that holds it.
                 let at = self.space.element_location(w)?;
-                let size = crate::layout::planned_size(w);
+                let size = self.size_in_place(w);
                 let middle = at + Point::from((size.w / 2, size.h / 2));
                 let stays = self.layout_outputs().iter().any(|o| {
                     let geo = self.space.output_geometry(o);

@@ -593,7 +593,7 @@ impl WorkspaceCore {
     }
 
     /// Whether `window` is a tile of a layout on the open workspace.
-    fn is_tile(&self, window: &Window) -> bool {
+    pub(crate) fn is_tile(&self, window: &Window) -> bool {
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
         layout::window_state(window)
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
@@ -851,9 +851,8 @@ impl WorkspaceCore {
             // own snapshots, so this only bit a workspace that was Floating at the time,
             // which is the default mode and what Super+T switches away from.
             //
-            // Partition by window centre, the same ownership rule used by
-            // `output_name_for_window` and by the inactive branch below, and de-duplicate
-            // so one window lands in exactly one tree.
+            // Partition by window centre, as the inactive branch below does, and
+            // de-duplicate so one window lands in exactly one tree.
             let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
             let old_kind = self.workspaces[idx].kind;
             let mut snaps: Vec<(bool, Vec<layout::SnapshotItem>)> = Vec::new();
@@ -893,13 +892,13 @@ impl WorkspaceCore {
             let by_id = self.mapped_windows_by_id();
             let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
                 let window = by_id.get(&id);
-                // Its app may not have drawn the size it was given with its place.
-                let held = window.and_then(|w| {
-                    let size = layout::held_size(&self.reconcile_exempt, w)?;
-                    let place = Rectangle::new(self.space.element_location(w)?, size);
+                // Its app may not have drawn the size it was given with its place, or as a tile.
+                let given = window.and_then(|w| {
+                    let place = self.space.element_location(w)?;
+                    let place = Rectangle::new(place, self.size_in_place(w));
                     Some(crate::udev::rect_center(place).to_f64())
                 });
-                let centre = held.unwrap_or(centre).to_i32_floor();
+                let centre = given.unwrap_or(centre).to_i32_floor();
                 // A window that no layout has would not follow its screen any more.
                 owners
                     .iter()

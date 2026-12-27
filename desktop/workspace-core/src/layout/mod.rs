@@ -615,10 +615,10 @@ pub type SnapshotItem = (WinId, Rectangle<i32, Logical>, Placement);
 
 /// Bucket snapshot items by the output each one belongs to, keyed by window CENTRE.
 ///
-/// Pulled out of `set_workspace_layout` so it can be tested without a compositor. The
-/// rule has to match `output_name_for_window`: a window straddling two screens belongs
-/// to the one its middle is on, and it must land in exactly ONE bucket, or the same
-/// window ends up tracked by two layouts and gets mapped twice per arrange.
+/// Pulled out of `set_workspace_layout` so it can be tested without a compositor. A window
+/// straddling two screens belongs to the one its middle is on, and it must land in exactly
+/// ONE bucket, or the same window ends up tracked by two layouts and gets mapped twice per
+/// arrange.
 ///
 /// `owner` resolves a window and its centre to an output name. Items it gives a name not in
 /// `outputs` are dropped.
@@ -675,18 +675,18 @@ pub(crate) fn unscroll(
                 && over.is_none_or(|over| over.overlaps(rect));
             lane.then(|| crate::screenfit::moved_inside(rect, geo).loc)
         };
-        for (window, loc) in &mut ws.stashed {
-            *loc = inside(window, *loc, planned_size(window)).unwrap_or(*loc);
-        }
-        if open != Some(i) {
-            continue;
-        }
         // The size it was asked for can say which screen it is on, as well as the drawn one.
         let size = |w: &Window| {
             let drawn = w.geometry().size;
             let asked = asked_size(w).unwrap_or(drawn);
             Size::from((drawn.w.max(asked.w), drawn.h.max(asked.h)))
         };
+        for (window, loc) in &mut ws.stashed {
+            *loc = inside(window, *loc, size(window)).unwrap_or(*loc);
+        }
+        if open != Some(i) {
+            continue;
+        }
         let place = |w: &Window| inside(w, space.element_location(w)?, size(w));
         let windows: Vec<_> = space.elements().map(|w| (w.clone(), place(w))).collect();
         if windows.iter().all(|(_, place)| place.is_none()) {
