@@ -1271,24 +1271,38 @@ fn a_float_that_just_ended_its_maximise_fits_the_next_screen() {
     }
 }
 
-/// The next screen gets another layout when it becomes the main one, and the pointer rests over
-/// a window there. The one that comes lies over it only until it has its own tile.
+/// The next screen gets another layout when it becomes the main one, while the pointer rests
+/// there. The window that comes covers all of it at first, and has its own tile in the end.
 #[test]
 fn a_click_goes_to_the_window_under_the_pointer_when_a_monitor_goes() {
-    with_test_layout(serde_json::json!({"outputs": {"DP-2": "tiled"}}), || {
-        let mut desk = Desk::new("mixed");
-        opens(&mut desk, "DP-1");
-        let (_, there) = opens(&mut desk, "DP-2");
-        desk.point((1400.0, 400.0));
-        desk.state().refresh_pointer_focus();
-        let pointer = desk.state().seat.get_pointer().unwrap();
-        let surface = Some(there.toplevel().unwrap().wl_surface().clone());
-        assert_eq!(pointer.current_focus(), surface);
-        desk.screen_goes("DP-1", Some("DP-2"));
-        settle(&mut desk);
-        let at = pointer.current_location();
-        let under = desk.state().pointer_surface_under(at).map(|(s, _)| s);
-        assert_eq!(under, surface);
-        assert_eq!(pointer.current_focus(), surface);
-    });
+    for (kind, scale) in [("tiled", 1), ("floating", 3)] {
+        with_test_layout(serde_json::json!({"outputs": {"DP-2": kind}}), || {
+            let mut seen = [false; 2];
+            for x in [0.1, 0.3, 0.7, 0.9] {
+                let mut desk = Desk::new("mixed");
+                let side = desk.side.clone();
+                let scale_of = smithay::output::Scale::Integer(scale);
+                side.change_current_state(None, None, Some(scale_of), None);
+                smithay::desktop::layer_map_for_output(&side).arrange();
+                let (_, moved) = opens(&mut desk, "DP-1");
+                let (_, there) = opens(&mut desk, "DP-2");
+                let screen = desk.state().space.output_geometry(&side).unwrap().to_f64();
+                let at = (screen.loc.x + screen.size.w * x, screen.size.h / 2.0);
+                desk.point(at);
+                desk.state().refresh_pointer_focus();
+                desk.screen_goes("DP-1", Some("DP-2"));
+                settle(&mut desk);
+                let pointer = desk.state().seat.get_pointer().unwrap();
+                let at = pointer.current_location();
+                let under = desk.state().pointer_surface_under(at).map(|(s, _)| s);
+                assert!(under.is_some(), "{kind}, at {x}");
+                assert_eq!(pointer.current_focus(), under, "{kind}, at {x}");
+                for (seen, window) in seen.iter_mut().zip([&moved, &there]) {
+                    let surface = window.toplevel().unwrap().wl_surface().clone();
+                    *seen |= under == Some(surface);
+                }
+            }
+            assert_eq!(seen, [true; 2], "{kind}");
+        });
+    }
 }

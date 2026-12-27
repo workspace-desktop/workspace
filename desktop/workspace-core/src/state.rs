@@ -2851,18 +2851,15 @@ impl WorkspaceCore {
         // floating: pruning first would leave it tracked by nothing, and a window no
         // layout owns is exactly what ends up the wrong size in the wrong corner.
         let idx = self.active_workspace;
-        let orphans: Vec<(Window, String)> = self
+        let orphans: Vec<(Window, String, bool)> = self
             .space
             .elements()
             .filter_map(|w| {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
-                let tracked_by_dead = self.workspaces[idx]
+                let (_, dead) = self.workspaces[idx]
                     .layouts
                     .iter()
-                    .any(|(name, l)| !live.contains(name) && l.tracks(id));
-                if !tracked_by_dead {
-                    return None;
-                }
+                    .find(|(name, l)| !live.contains(*name) && l.tracks(id))?;
                 // A large window can reach past the edge of a smaller screen with its middle.
                 // The move put its corner on the screen (`udev::shifted_into`).
                 let on = self.output_under_window(w).or_else(|| {
@@ -2871,21 +2868,10 @@ impl WorkspaceCore {
                     let mut screens = self.space.output_under(corner).map(|o| o.name());
                     screens.find(|name| !mirrors.contains_key(name))
                 });
-                Some((w.clone(), on?))
+                Some((w.clone(), on?, dead.floats(id)))
             })
             .collect();
-        let mut rebuilt = false;
-        if !orphans.is_empty() {
-            // The next main screen can still have the layout it had beside the old one. It gets
-            // its own first. A dead layout still holds these windows, so they stay out of that.
-            rebuilt = self.refresh_screen_kinds(in_callback);
-            // A layout puts a tile it gets on top, also of a window that fills the screen.
-            let stack: Vec<Window> = self.space.elements().cloned().collect();
-            for (window, output) in orphans {
-                self.hand_window_to_output(&window, &output);
-            }
-            crate::layout::restore_stacking(&mut self.space, &stack, |_| true);
-        }
+        self.take_over(&orphans);
         // Prune the ACTIVE workspace only. An inactive workspace's windows are
         // stashed, not mapped, so they cannot be handed over here; its dead layout
         // stays until that workspace is activated, when the step above finds the
@@ -2908,7 +2894,22 @@ impl WorkspaceCore {
         self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
-        rebuilt |= self.refresh_screen_kinds(in_callback);
+        let rebuilt = self.refresh_screen_kinds(in_callback);
+        if rebuilt {
+            // The next main screen can have had a layout that tracks nothing until now. The
+            // new one does not find a window whose middle is still outside of the screen.
+            let missed: Vec<_> = orphans
+                .into_iter()
+                .filter(|(w, on, _)| {
+                    let ws = &self.workspaces[idx];
+                    let id = crate::layout::window_state(w).map(|s| s.id);
+                    let held = id.is_some_and(|id| ws.layouts.values().any(|l| l.tracks(id)));
+                    let tracks = ws.kinds.get(on).is_some_and(|k| !k.floats_everything());
+                    !held && tracks && self.space.element_location(w).is_some()
+                })
+                .collect();
+            self.take_over(&missed);
+        }
         // Which windows carry a floating mark before the layouts run: a tiled arrange
         // that takes one into its tree re-marks it, and Windows1 has to hear of that
         // too (see `marks_changed` below).
@@ -3659,6 +3660,20 @@ impl WorkspaceCore {
         let space = &mut self.space;
         let layout = self.workspaces[idx].layout_mut_with(output_name, want);
         f(layout.as_mut(), space, area)
+    }
+
+    /// Hand each window to the layout of its new screen, with whether it floated before. A
+    /// layout puts a tile it gets on top, also of a window that fills the screen, so the
+    /// stacking order is put back.
+    fn take_over(&mut self, windows: &[(Window, String, bool)]) {
+        if windows.is_empty() {
+            return;
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        for (window, output, floats) in windows {
+            self.hand_window_to_output_as(window, output, Some(*floats));
+        }
+        crate::layout::restore_stacking(&mut self.space, &stack, |_| true);
     }
 
     /// Rebuild every screen layout of the active workspace whose kind no longer
