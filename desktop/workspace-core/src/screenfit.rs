@@ -25,8 +25,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::Sta
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::layout::{
-    clamp_into, fit_within, prefullscreen_geometry, premaximize_geometry,
-    set_prefullscreen_geometry, set_premaximize_geometry,
+    clamp_into, fit_within, prefullscreen_geometry, premaximize_geometry, remember_prefullscreen,
+    set_premaximize_geometry, take_prefullscreen,
 };
 use crate::state::WorkspaceCore;
 use crate::udev::{rect_center, shifted_into};
@@ -237,7 +237,9 @@ impl WorkspaceCore {
                 Some(_) => self.maximize_area_for(name),
                 None => self.same_place_on(rect, name),
             };
-            set_prefullscreen_geometry(window, rect);
+            // Noted afresh, so without the snap it had on the old screen.
+            take_prefullscreen(window);
+            remember_prefullscreen(window, rect);
         }
         let output = self.space.outputs().find(|o| o.name() == name);
         let screen = output.and_then(|o| self.space.output_geometry(o));

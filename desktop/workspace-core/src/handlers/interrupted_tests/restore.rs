@@ -338,7 +338,7 @@ fn a_window_that_was_half_below_its_screen_stays_on_the_other_one() {
     let mut desk = two_sizes("floating");
     let (slot, window) = opens(&mut desk, "DP-2");
     let state = desk.state();
-    state.space.map_element(window.clone(), (1800, 950), false);
+    state.space.map_element(window.clone(), (1800, 905), false);
     desk.drag(&window, (700.0, 300.0));
     desk.pump();
     desk.point((700.0, 0.0));
@@ -421,6 +421,10 @@ fn a_window_leaves_the_workspace_it_has_to_itself_for_another_screen() {
                 );
                 settle(&mut desk);
                 desk.state().ensure_workspace_invariant();
+                if !open {
+                    // Nothing takes it back to where it was before.
+                    assert!(desk.state().fullscreen_origins.is_empty(), "{case}");
+                }
                 desk.draw(slot);
                 settle(&mut desk);
                 let target = match how {
@@ -437,6 +441,10 @@ fn a_window_leaves_the_workspace_it_has_to_itself_for_another_screen() {
                 let now = rect(&desk, &window);
                 assert!(screen(&desk, "DP-2").contains_rect(now), "{case}: {now:?}");
                 assert!(now.size.w < target.size.w, "{case}: {now:?}");
+                if mode == "chill" {
+                    let on = rect_center(screen(&desk, "DP-2"));
+                    assert_eq!(middle(&desk, &[&window]), on, "{case}");
+                }
                 let homes = desk
                     .state()
                     .workspaces
@@ -497,6 +505,84 @@ fn a_window_that_leaves_its_workspace_does_not_take_that_of_another_one() {
             assert!(desk.at(&other).is_some(), "{case}");
             assert!(desk.at(&stays).is_some(), "{case}");
             assert_eq!(desk.screen(&goes).as_deref(), Some("DP-2"), "{case}");
+        });
+    }
+}
+
+/// It closes or is minimised while the user drags its picture in the overview.
+#[test]
+fn a_window_that_has_gone_does_not_come_back_on_another_screen() {
+    for mode in ["chill", "floating", "mixed", "tiled", "smeary"] {
+        for minimised in [true, false] {
+            let mut desk = two_sizes(mode);
+            let (slot, window) = opens(&mut desk, "DP-1");
+            if minimised {
+                assert!(desk.state().minimize_window(&window), "{mode}");
+            } else {
+                desk.windows[slot].2.destroy();
+                desk.windows[slot].1.destroy();
+            }
+            desk.pump();
+            assert!(
+                !desk.state().move_window_to_screen(&window, "DP-2"),
+                "{mode}"
+            );
+            settle(&mut desk);
+            assert_eq!(desk.at(&window), None, "{mode}, minimised: {minimised}");
+        }
+    }
+}
+
+/// It is taken out of its maximise and dropped on the same screen before its app has drawn the
+/// small size.
+#[test]
+fn a_window_dragged_out_of_its_maximise_joins_the_group_when_it_has_its_size() {
+    with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+        let mut desk = two_sizes("chill");
+        let windows = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+        settle(&mut desk);
+        let (slot, window) = &windows[1];
+        fills(&mut desk, *slot, window, Maximised, true);
+        desk.drag(window, (600.0, 400.0));
+        desk.button(ButtonState::Released);
+        desk.pump();
+        desk.draw(*slot);
+        settle(&mut desk);
+        desk.glide();
+        let on = rect_center(screen(&desk, "DP-1"));
+        let group = windows.each_ref().map(|(_, w)| w);
+        assert_eq!(middle(&desk, &group), on);
+    });
+}
+
+/// It has a snap on its old screen, and may be fullscreen when the user moves it.
+#[test]
+fn a_snapped_window_joins_the_group_on_another_screen() {
+    use crate::snap::SnapZone;
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    for how in [None, Some(Fullscreen), Some(Compositor)] {
+        with_test_layout(config.clone(), || {
+            let mut desk = two_sizes("chill");
+            let (_, there) = opens(&mut desk, "DP-2");
+            let (slot, window) = opens(&mut desk, "DP-1");
+            assert!(desk.state().snap_to_zone(&window, SnapZone::Left));
+            desk.pump();
+            desk.draw(slot);
+            settle(&mut desk);
+            assert!(rect(&desk, &window).size.h > 700, "snapped");
+            if let Some(how) = how {
+                fills(&mut desk, slot, &window, how, true);
+            }
+            assert!(desk.state().move_window_to_screen(&window, "DP-2"));
+            settle(&mut desk);
+            desk.draw(slot);
+            if let Some(how) = how {
+                fills(&mut desk, slot, &window, how, false);
+            }
+            settle(&mut desk);
+            desk.glide();
+            let on = rect_center(screen(&desk, "DP-2"));
+            assert_eq!(middle(&desk, &[&there, &window]), on, "{how:?}");
         });
     }
 }

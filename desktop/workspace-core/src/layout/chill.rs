@@ -794,7 +794,9 @@ impl Layout for Chill {
         if let (Some(id), Some(loc)) = (id, space.element_location(&window)) {
             let here = screen_of(space, area.rect)
                 .contains(centre(Rectangle::new(loc, window.geometry().size)));
-            if self.stays(id, here && !is_dialog(&window)) {
+            // One that still fills the screen joins when it has its own size, see below.
+            let joins = is_dialog(&window) || is_fullscreen_or_maximized(&window);
+            if self.stays(id, here && !joins) {
                 self.note_drop(space, area, &window);
                 return;
             }

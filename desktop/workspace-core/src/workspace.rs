@@ -1503,13 +1503,22 @@ impl WorkspaceCore {
         });
         let on = match hidden {
             Some((i, j)) => self.stash_screen(window, self.workspaces[i].stashed[j].1),
-            None => self.output_name_for_window(window),
+            None if self.space.elements().any(|w| w == window) => self.shown_screen(window),
+            // It has closed or is minimised since the drag began.
+            None => return false,
+        };
+        let Some(id) = layout::window_state(window).map(|s| s.id) else {
+            return false;
         };
         if on == name {
             return false;
         }
-        // The user chose its screen: it stays there when its old one returns.
+        // The user chose its screen: it stays there when its old one returns. A snap and a
+        // place in a layout are for the old one.
         self.forget_away(window);
+        self.snap_forget(window);
+        self.home_spots.remove(&id);
+        let mut floats = None;
         if let Some((i, j)) = hidden {
             // It does not go back to the workspace it had to itself. That one is found by the
             // window on it, so this comes before the window is on the open workspace, which can
@@ -1517,12 +1526,13 @@ impl WorkspaceCore {
             self.leave_home(window);
             let ws = &mut self.workspaces[i];
             let (_, loc) = ws.stashed.remove(j);
+            floats = layout::tracked_floats(ws.layouts.values().map(|l| &**l), id);
             for layout in ws.layouts.values_mut() {
                 layout.forget(window);
             }
             self.space.map_element(window.clone(), loc, false);
         }
-        let moved = self.hand_window_to_output(window, name);
+        let moved = self.hand_window_to_output_as(window, name, floats);
         if moved {
             self.fill_new_screen(window, name);
         }
@@ -2909,7 +2919,8 @@ impl WorkspaceCore {
                 .filter(|_| !decided);
             self.set_workspace_layout_importing(target, kind, imported);
         }
-        if !has_restore {
+        // One that has changed its screen has no place in the group there, so it joins it.
+        if !has_restore || (spot.is_none() && !restore_snap) {
             self.note_incoming(target, window);
         }
         // Let stack and scrolling layouts select the returning window before
