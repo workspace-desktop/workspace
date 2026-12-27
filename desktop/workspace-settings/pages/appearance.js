@@ -1164,7 +1164,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         const pageCss = new Gtk.CssProvider();
         const swatchCss = (name, hex) =>
             `.accent-sw-${name} { background: ${hex}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; border: 2px solid transparent; }\n`
-            + `.accent-sw-${name}.selected { border-color: #ffffff; }`;
+            + `.accent-sw-${name}.selected { border-color: #ffffff; box-shadow: 0 0 0 2px ${hex}; }`;
         const swatchCssBase = ACCENTS.map(([hex], i) => swatchCss(i, hex)).join('\n');
         // The accent-filled controls (segmented, wallpaper tiles, check badge)
         // read @workspace_accent from style.css, which workspace-theme keeps current.
@@ -1201,8 +1201,8 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             else themeBtn.remove_css_class('selected');
             let note = '';
             if (brings && accentIsThemes(cfg)) {
-                note = `The ${brings.name} theme set this color. Pick another one to use it instead.`;
-                if (cfg[ACCENT_MARK].previous) note += ' Without a pick, your earlier color comes back with the next theme.';
+                note = `The ${brings.name} theme set this color. Pick another one to replace it.`;
+                if (cfg[ACCENT_MARK].previous) note += ' If you don\'t, your earlier color comes back with the next theme.';
             } else if (shownTheme === 'custom' && setsAccent(readFile(THEME_TARGET))) {
                 note = 'Your theme.css has its own accent color for Workspace. The one you pick here still goes '
                     + 'to the overview, the lock screen and other apps.';
@@ -1213,7 +1213,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         syncAccent = (cfg = shellConfig()) => {
             syncTheme(cfg);
             const cur = cfg.accent || '#3584e4';
-            const accent = /^#[0-9a-f]{6}$/i.test(cur) ? cur : '#3584e4';
+            // The other themes come with the user's own accent.
+            const own = shellForTheme(cfg, null).accent;
+            const accent = /^#[0-9a-f]{6}$/i.test(own) ? own : '#3584e4';
             if (themePreview.accent !== accent) {
                 themePreview.accent = accent;
                 for (const area of themePreview.adaptive) area.queue_draw();
