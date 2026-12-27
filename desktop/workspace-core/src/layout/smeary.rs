@@ -1251,11 +1251,20 @@ impl Layout for Smeary {
 
     fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
         let win = gutter.between[0];
-        let Some((i, _)) = lane_of(&self.lanes, win).filter(|_| gutter.span > 0) else {
+        let Some((i, j)) = lane_of(&self.lanes, win).filter(|_| gutter.span > 0) else {
             return;
         };
+        let between_lanes = gutter.axis == self.axis.main_orientation();
+        let (at, all) = if between_lanes {
+            (i, self.lanes.len())
+        } else {
+            (j, self.lanes[i].wins.len())
+        };
+        if at + 1 >= all {
+            return; // The ones after it have closed, and the border with them.
+        }
         let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
-        if gutter.axis == self.axis.main_orientation() {
+        if between_lanes {
             // A view can be shorter than the shortest lane.
             let view_len = self.view_len.max(gutter.span);
             let cur = Self::lane_len(self.lanes[i].size, view_len);
@@ -1722,6 +1731,23 @@ mod tests {
         s.lanes.remove(0);
         s.resize_gutter(&gutter, 0.1);
         assert_eq!(len(&s), before[1..]);
+    }
+
+    /// The border between the last two tiles of a lane is dragged while the last one closes.
+    #[test]
+    fn a_drag_ends_when_the_tile_below_closes() {
+        let a = area(1000, 600);
+        let mut s = strip(Axis::Horizontal, &[&[1, 2, 3, 4]]);
+        s.view_len = 1000 - 2 * edge();
+        let geo = s.geometry(a);
+        s.recompute_gutters(a, &geo);
+        let gutter = s.gutters[2];
+        assert_eq!(gutter.between, [3, 4]);
+        s.lanes[0].wins = vec![1, 3];
+        s.tiles = s.geometry(a).tiles;
+        let before = s.tiles.clone();
+        s.resize_gutter(&gutter, 0.1);
+        assert_eq!(s.geometry(a).tiles, before);
     }
 
     #[test]

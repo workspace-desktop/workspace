@@ -1030,6 +1030,7 @@ fn the_border_between_two_tiles_can_be_dragged() {
         desk.point((at.0 + 100.0, at.1));
         desk.button(ButtonState::Released);
         assert!(!desk.state().seat.get_pointer().unwrap().is_grabbed());
+        assert!(desk.state().gutter_pending.is_none(), "{mode}");
         desk.glide();
         desk.pump();
         if let Some((place, window)) = float {
