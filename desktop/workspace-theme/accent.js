@@ -15,6 +15,29 @@ export function accentForeground(hex, minimum = 3) {
     return 1.05 / (l + 0.05) >= minimum ? '#ffffff' : '#000000';
 }
 
+/**
+ * `shell.accentFromTheme`: `{ value, previous }` while `shell.accent` is `value`, the
+ * color a theme brought. `previous` is the user's own accent, null for none. With any
+ * other accent in place the user has picked one since, and the record means nothing.
+ */
+export const ACCENT_MARK = 'accentFromTheme';
+
+/** Whether the accent in `shell` is the one a theme brought. */
+export const accentIsThemes = (shell) => Boolean(shell?.accent) && shell[ACCENT_MARK]?.value === shell.accent;
+
+/**
+ * `shell` with the accent of the theme that is being chosen: `own` (#rrggbb), or null
+ * for a theme without one, which gives back the user's.
+ */
+export function shellForTheme(shell, own) {
+    const { [ACCENT_MARK]: mark, ...next } = shell && typeof shell === 'object' && !Array.isArray(shell) ? shell : {};
+    const previous = (accentIsThemes(shell) ? mark.previous : next.accent) ?? null;
+    if (own) return { ...next, accent: own, [ACCENT_MARK]: { value: own, previous } };
+    if (previous === null) delete next.accent;
+    else next.accent = previous;
+    return next;
+}
+
 /** Define the accent, its foreground colors and text selection below the user theme. */
 export function accentDefinitionsCss(hex) {
     const safe = typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : '#3584e4';

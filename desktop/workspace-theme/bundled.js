@@ -40,12 +40,15 @@ export const BUNDLED = {
     ],
     'themes/meadow.css': [
         '7519e76d144e2b0c5c762df4ce003899c4dd1be206cd393eb993f0bc763b0270',
+        '9a09db4d250ec94b17398b2c325fb6ec71b8786f3b7bf327331d6697f48794f3',
     ],
     'themes/olive.css': [
         '8c4c552c71207373b78cb1864a98734cec194c376e6445ca4cc1ed31e6fcd90d',
+        'bfa41768d753092df1ffabd8c84da3d0a41bb7985d220b0039e937698cea8136',
     ],
     'themes/silver.css': [
         '66bc4e9ea234c405ce17f0d5ccf896985089fc252b2de35af8c7048b3dfa4ba6',
+        'f371f707bf2eb06530fb522b65f6ecb65869254cd544f19deade76ca4f9e36c1',
     ],
 };
 

@@ -1796,7 +1796,10 @@ shell process watches `config.json`, so a change applies when the file is
 saved. When a profile or the River look sets `transparency` (River sets 0),
 Settings records the value it replaced in `shell.transparencyFromProfile`, and
 the next profile without a transparency of its own puts that value back. A
-transparency set on the Appearance page clears the record. THEMING.md explains how a theme picks the tint behind the transparency.
+transparency set on the Appearance page clears the record. A theme that brings an
+accent (Meadow, Olive and Silver) sets `accent` the same way and keeps the record
+in `shell.accentFromTheme`: `value` is the color it set, and `previous` the one you
+had. THEMING.md explains how a theme picks the tint behind the transparency.
 
 ### Styles for other apps
 

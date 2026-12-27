@@ -4,8 +4,8 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
-import { THEMES, applyTheme, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
-import { shellConfig } from '../lib/widgets.js';
+import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
+import { patchShell, shellConfig } from '../lib/widgets.js';
 import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
@@ -45,6 +45,26 @@ for (const t of THEMES) {
     const both = new TextDecoder().decode(bytes).includes('light-dark(');
     if (both !== Boolean(t.dark) || both === ['light', 'dark'].includes(t.always))
         throw new Error(`${t.id} is described wrong`);
+}
+
+// A theme with a color of its own puts it in the config. Going back and the next theme return the user's.
+{
+    const same = (want, what) => {
+        if ((shellConfig().accent ?? null) !== want) throw new Error(`${what}: ${JSON.stringify(shellConfig())}`);
+    };
+    patchShell({ accent: '#e62d42' });
+    const undo = applyThemeAccent(theme('meadow'));
+    same('#386bd4', 'Meadow sets its accent');
+    undo();
+    same('#e62d42', 'going back');
+    applyThemeAccent(theme('meadow'));
+    applyThemeAccent(theme('silver'));
+    const back = applyThemeAccent(theme('garden'));
+    same('#e62d42', 'the next theme');
+    patchShell({ accent: '#3a944a' });
+    back();
+    same('#3a944a', 'going back keeps an accent picked since');
+    patchShell({ accent: '#e62d42' });
 }
 
 apply('garden');

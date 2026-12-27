@@ -11,7 +11,7 @@ import { confirmDialog } from '../lib/dialog.js';
 import { page, group, buttonRow, comboRow, row, dim, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig, addRow, clearCard, saveGuard, answerOnce } from '../lib/widgets.js';
 import { labOn } from '../lib/labs.js';
 import { trialApply } from '../lib/trial.js';
-import { THEMES, applyTheme, currentThemeId } from './appearance.js';
+import { THEMES, applyTheme, applyThemeAccent, currentThemeId } from './appearance.js';
 import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../workspace-theme/translucency.js';
 
 // The Core's default for `layout.gap` (and so for `layout.edgeMargin`), in px.
@@ -132,6 +132,7 @@ function offerRiverLook(ctx) {
             transparency: before.transparency ?? null,
             [TRANSPARENCY_MARK]: before[TRANSPARENCY_MARK] ?? null,
         };
+        let undoAccent = null;
         const err = trialApply(ctx, {
             reason: 'pre-river',
             what: 'the River look',
@@ -141,18 +142,23 @@ function offerRiverLook(ctx) {
                     [TRANSPARENCY_MARK]: { name: 'River look', previous: userTransparency(before) },
                 });
                 if (!set) return 'Could not write config.json. Check permissions and disk space.';
-                if (applyTheme(river)) return null;
+                undoAccent = applyThemeAccent(river);
+                if (undoAccent && applyTheme(river)) return null;
+                undoAccent?.();
                 patchShell(undo); // nothing half-applied
-                return 'Could not write theme.css. Check permissions and disk space.';
+                return 'Could not write config.json or theme.css. Check permissions and disk space.';
             },
             // Only while the look's value is still in place: a transparency
             // changed elsewhere during the countdown stays. Checked and
             // written inside the race guard.
-            onRevert: () => mutateConfig((cfg) => {
-                if (!riverLookInPlace(cfg.shell, before)) return false;
-                cfg.shell = mergeShell(cfg.shell, undo);
-                return true;
-            }),
+            onRevert: () => {
+                undoAccent();
+                mutateConfig((cfg) => {
+                    if (!riverLookInPlace(cfg.shell, before)) return false;
+                    cfg.shell = mergeShell(cfg.shell, undo);
+                    return true;
+                });
+            },
             files: ['theme.css'],
         });
         if (err) ctx.oops(err);

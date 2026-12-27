@@ -12,6 +12,8 @@
 // never drops below UNBLURRED_MIN_ALPHA, so text over a busy window stays
 // readable.
 
+import { ACCENT_MARK, accentIsThemes, shellForTheme } from './accent.js';
+
 export const DEFAULTS = Object.freeze({ blur: true, blurStrength: 5, transparency: 0.25 });
 export const MAX_TRANSPARENCY = 0.8;
 export const MIN_STRENGTH = 1;
@@ -180,6 +182,7 @@ export function mergeShell(current, patch) {
     // A transparency set without a marker is the user's own choice: the value
     // a profile put there (and the one it replaced) no longer matters.
     if ('transparency' in p && !(TRANSPARENCY_MARK in p)) delete next[TRANSPARENCY_MARK];
+    if ('accent' in p && !(ACCENT_MARK in p)) delete next[ACCENT_MARK]; // the same
     return next;
 }
 
@@ -203,11 +206,15 @@ export function userTransparency(shell) {
  * The `shell` a profile apply writes. Keys merge (the user's accent stays);
  * a profile that carries `transparency` sets it and remembers the user's own
  * value; a profile without one gives back the value a previous profile
- * replaced. A transparency the user set themselves is left alone.
+ * replaced. A transparency the user set themselves is left alone. The accent of
+ * the profile's theme goes in and out the same way (accent.js).
  */
 export function shellForProfile(current, incoming, profileName) {
-    const cur = isObject(current) ? current : {};
+    const cur = shellForTheme(current, null);
     const inc = isObject(incoming) ? { ...incoming } : {};
+    const themes = accentIsThemes(inc) ? inc.accent : null;
+    if (themes) delete inc.accent;
+    delete inc[ACCENT_MARK];
     delete inc[TRANSPARENCY_MARK]; // a saved profile's marker describes another machine's past
     const mark = isObject(cur[TRANSPARENCY_MARK]) ? cur[TRANSPARENCY_MARK] : null;
     const next = { ...cur, ...inc };
@@ -219,7 +226,7 @@ export function shellForProfile(current, incoming, profileName) {
         if (prev === null) delete next.transparency;
         else next.transparency = prev;
     }
-    return next;
+    return themes ? shellForTheme(next, themes) : next;
 }
 
 /**
@@ -240,3 +247,4 @@ export function mergeBarTranslucency(bar, patch) {
     }
     return next;
 }
+
