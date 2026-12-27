@@ -60,7 +60,7 @@ fn the_window_used_last_gets_the_keyboard_back() {
 }
 
 /// An app has not drawn its new window yet when the user leaves, or it has opened behind the
-/// app grid. That can be open until the end.
+/// app grid.
 #[test]
 fn a_new_window_gets_the_keyboard_when_the_user_comes_back() {
     for (mode, grid) in MODES.map(|m| [(m, false), (m, true)]).concat() {
@@ -107,18 +107,56 @@ fn a_new_window_gets_the_keyboard_when_the_launcher_closes() {
             desk.draw(slot);
             assert!(desk.state().pending_map_focus.is_some(), "{case}");
         }
+        let holds = |desk: &mut Desk| {
+            let state = desk.state();
+            let holder = state.seat.get_keyboard().unwrap().current_focus();
+            assert!(holder.is_some() && holder == state.focused_layer, "{case}");
+        };
         opens(&mut desk, 1);
+        holds(&mut desk);
         if !drawn {
             desk.draw(slot);
         }
         if back {
             opens(&mut desk, 0);
+            holds(&mut desk);
         }
         layer.destroy();
         surface.destroy();
         desk.pump();
         assert!(desk.state().focused_layer.is_none(), "{case}");
         works_in(&mut desk, if back { &new } else { &there }, &case);
+    }
+}
+
+/// The user picks a window in the taskbar while the launcher is open, on this workspace or on
+/// another one. It is not the one they used last there.
+#[test]
+fn a_window_that_was_picked_behind_the_launcher_gets_the_keyboard() {
+    for (mode, here) in MODES.map(|m| [(m, true), (m, false)]).concat() {
+        let case = format!("{mode}, on this workspace: {here}");
+        let mut desk = Desk::new(mode);
+        desk.open();
+        opens(&mut desk, 1);
+        let (_, picked) = desk.open();
+        let (_, used) = desk.open();
+        work_in(&mut desk, &used);
+        if !here {
+            opens(&mut desk, 0);
+        }
+        let (surface, layer) = desk.launcher();
+        let id = crate::layout::window_state(&picked).unwrap().id;
+        desk.state().focus_window_by_id(id as u32);
+        // The launcher draws itself again, and has the keyboard back with that.
+        surface.commit();
+        desk.pump();
+        let state = desk.state();
+        let holder = state.seat.get_keyboard().unwrap().current_focus();
+        assert_eq!(holder, state.focused_layer, "{case}");
+        layer.destroy();
+        surface.destroy();
+        desk.pump();
+        works_in(&mut desk, &picked, &case);
     }
 }
 
@@ -145,6 +183,72 @@ fn the_last_window_that_was_moved_gets_the_keyboard() {
         desk.pump();
         works_in(&mut desk, &second, mode);
     }
+}
+
+/// The app of the window used last takes its picture away while the workspace is hidden.
+#[test]
+fn a_window_without_a_picture_does_not_get_the_keyboard() {
+    for mode in MODES {
+        let mut desk = Desk::new(mode);
+        let (_, other) = desk.open();
+        let (slot, used) = desk.open();
+        work_in(&mut desk, &used);
+        opens(&mut desk, 1);
+        desk.windows[slot].0.attach(None, 0, 0);
+        desk.windows[slot].0.commit();
+        desk.pump();
+        opens(&mut desk, 0);
+        works_in(&mut desk, &other, mode);
+    }
+}
+
+/// The user goes to a workspace while the launcher is open, and another window there goes
+/// fullscreen before it closes.
+#[test]
+fn a_window_that_went_fullscreen_behind_the_launcher_gets_the_keyboard() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    crate::state::with_test_layout(config, || {
+        for mode in MODES {
+            let mut desk = Desk::new(mode);
+            let (slot, video) = desk.open();
+            let (_, used) = desk.open();
+            work_in(&mut desk, &used);
+            opens(&mut desk, 1);
+            desk.open();
+            let (surface, layer) = desk.launcher();
+            opens(&mut desk, 0);
+            desk.windows[slot].2.set_fullscreen(None);
+            desk.pump();
+            desk.draw(slot);
+            layer.destroy();
+            surface.destroy();
+            desk.pump();
+            works_in(&mut desk, &video, mode);
+        }
+    });
+}
+
+/// A float that a layout still has on its old screen goes by the place where it is.
+#[test]
+fn a_float_belongs_to_the_screen_it_is_on() {
+    let mut desk = Desk::new("mixed");
+    let (_, window) = desk.open();
+    work_in(&mut desk, &window);
+    desk.state().toggle_focused_window_float();
+    assert!(desk.state().window_floats(&window));
+    assert_eq!(desk.state().shown_screen(&window), "DP-1");
+    let place = (1700, 200);
+    desk.state().space.map_element(window.clone(), place, false);
+    assert_eq!(desk.state().shown_screen(&window), "DP-2");
+    // As a tile it is on the screen of its layout again, unless that shows a copy of the other.
+    desk.state().toggle_focused_window_float();
+    assert!(!desk.state().window_floats(&window));
+    desk.state().space.map_element(window.clone(), place, false);
+    let tiled = desk.state().shown_screen(&window);
+    let other = if tiled == "DP-1" { "DP-2" } else { "DP-1" };
+    let mirrors = &mut desk.state().displays.mirrors;
+    mirrors.insert(tiled.clone(), other.into());
+    assert_eq!(desk.state().shown_screen(&window), other);
 }
 
 /// The tile that the user types in is narrow, and its app still draws it as wide as before,

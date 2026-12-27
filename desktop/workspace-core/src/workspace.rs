@@ -443,15 +443,8 @@ impl WorkspaceCore {
         // keyboard.set_focus does not conflict with borrowing self.space.
         let first = front.and_then(|id| {
             let is = |w: &Window| layout::window_state(w).is_some_and(|s| s.id == id);
-            let at = came.iter().position(is)?;
-            let screen = self.shown_screen(&came[at]);
-            // One in front of it that is fullscreen on its screen hides it and stays there.
             // Only now: a screen can have moved, and its windows with it.
-            let hides = |other: &&Window| {
-                layout::is_fullscreen(other) && self.shown_screen(other) == screen
-            };
-            let hiding = came[at..].iter().rev().find(hides);
-            Some(hiding.unwrap_or(&came[at]).clone())
+            self.typed_in(&came, came.iter().find(|w| is(w))?)
         });
         if let Some(first) = &first {
             self.raise_in_layout(first);
@@ -460,7 +453,8 @@ impl WorkspaceCore {
         let top = first
             .or_else(|| {
                 let mut stack = self.space.elements().rev();
-                stack.find(|w| came.contains(w)).cloned()
+                let drawn = crate::switcher::window_has_buffer;
+                stack.find(|w| came.contains(w) && drawn(w)).cloned()
             })
             .or_else(|| self.space.elements().last().cloned());
         let serial = SERIAL_COUNTER.next_serial();

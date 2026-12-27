@@ -711,7 +711,7 @@ fn build_bordered_panel_rgba(
 /// toplevels waiting for their first commit must not count as switchable
 /// candidates or block cross-workspace fallback, while covered stack tabs keep
 /// their committed buffer and stay eligible.
-fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
+pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
     let Some(toplevel) = window.toplevel() else {
         return false;
     };

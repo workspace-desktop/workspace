@@ -2923,15 +2923,17 @@ impl WorkspaceCore {
                         return;
                     }
                     let saved = self.focus_before_layer.take();
-                    let showing = |s: &WlSurface| {
-                        s.alive()
-                            && self
-                                .space
-                                .elements()
-                                .any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == s))
-                    };
+                    let stack: Vec<Window> = self.space.elements().cloned().collect();
+                    let surface = |w: &Window| w.toplevel().map(|t| t.wl_surface().clone());
+                    let saved_window = saved.as_ref().filter(|s| s.alive()).and_then(|s| {
+                        let window = stack.iter().find(|w| surface(w).as_ref() == Some(s))?;
+                        // Another one can be fullscreen in front of it by now.
+                        Some(self.typed_in(&stack, window).unwrap_or(window.clone()))
+                    });
                     let restore = match saved {
-                        Some(s) if showing(&s) => Some(s),
+                        Some(_) if saved_window.is_some() => {
+                            saved_window.as_ref().and_then(surface)
+                        }
                         // The saved window is now on another workspace (a switch
                         // from inside the app grid): the top window of the
                         // workspace showing, on the pointer's screen first, as a

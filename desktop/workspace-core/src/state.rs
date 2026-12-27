@@ -3093,13 +3093,36 @@ impl WorkspaceCore {
             .unwrap_or_else(|| self.layout_output_name())
     }
 
+    /// Who gets the keyboard for `window`: itself, or the one above it in `stack` that is
+    /// fullscreen on its screen and hides it. Nobody while its app shows no picture.
+    pub(crate) fn typed_in(&self, stack: &[Window], window: &Window) -> Option<Window> {
+        let drawn = crate::switcher::window_has_buffer;
+        let at = stack.iter().position(|w| w == window && drawn(w))?;
+        let screen = self.shown_screen(window);
+        let hides = |other: &&Window| {
+            let full = crate::layout::is_fullscreen(other) && drawn(other);
+            full && self.shown_screen(other) == screen
+        };
+        stack[at..]
+            .iter()
+            .rev()
+            .find(hides)
+            .or(Some(window))
+            .cloned()
+    }
+
     /// The screen that the MAPPED `window` belongs to: a tile to the one whose layout has it,
     /// also while its app still draws it wider than that.
     pub(crate) fn shown_screen(&self, window: &Window) -> String {
         let id = crate::layout::window_state(window).map(|s| s.id);
         let id = id.filter(|_| crate::screenfit::fill_of(window).is_none());
         let mut layouts = self.workspaces[self.active_workspace].layouts.iter();
-        let tile = id.and_then(|id| layouts.find(|(_, layout)| layout.tracks(id)));
+        // A screen that has just become a copy of another one can still have its layout.
+        let own = |name: &String| !self.displays.mirrors.contains_key(name);
+        let tile = |id| {
+            layouts.find(|(name, layout)| own(name) && layout.tracks(id) && !layout.floats(id))
+        };
+        let tile = id.and_then(tile);
         tile.map(|(name, _)| name.to_string()).unwrap_or_else(|| {
             let loc = self.space.element_location(window).unwrap_or_default();
             self.stash_screen(window, loc)
