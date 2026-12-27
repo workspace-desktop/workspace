@@ -1588,25 +1588,32 @@ fn a_window_that_drew_out_of_sight_has_its_own_size_when_it_is_dropped() {
 }
 
 /// The app of a window on a hidden workspace draws a larger picture on its own. The middle of
-/// that is over the next screen. The window stays hidden all the same.
+/// that is over the next screen. The window stays hidden all the same, also when it was
+/// maximised long before.
 #[test]
 fn a_window_that_grows_out_of_sight_stays_there() {
-    let config = serde_json::json!({"workspacesOnlyOnPrimary": true});
-    for mode in ["floating", "chill", "mixed"] {
+    let config = serde_json::json!({"maximize": "inPlace", "workspacesOnlyOnPrimary": true});
+    let cases = ["floating", "chill", "mixed"].map(|m| [(m, false), (m, true)]);
+    for (mode, maximised) in cases.concat() {
         with_test_layout(config.clone(), || {
+            let case = format!("{mode}, maximised before: {maximised}");
             let mut desk = Desk::new(mode);
             let (slot, window) = floats(&mut desk, "DP-1");
+            if maximised {
+                fills(&mut desk, slot, &window, Maximised, true);
+                fills(&mut desk, slot, &window, Maximised, false);
+            }
             let state = desk.state();
             state.space.map_element(window.clone(), (950, 300), false);
             state.activate_workspace(1);
             desk.pump();
-            assert_eq!(desk.at(&window), None, "{mode}");
+            assert_eq!(desk.at(&window), None, "{case}");
             desk.draw_as(slot, (800, 200));
             settle(&mut desk);
-            assert_eq!(desk.at(&window), None, "{mode}");
+            assert_eq!(desk.at(&window), None, "{case}");
             desk.state().activate_workspace(0);
             settle(&mut desk);
-            assert!(desk.at(&window).is_some(), "{mode}");
+            assert!(desk.at(&window).is_some(), "{case}");
         });
     }
 }
