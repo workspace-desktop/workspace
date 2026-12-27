@@ -15,6 +15,7 @@ import { inEditMode, endEditMode, onEditMode } from './edit-flag.js';
 import { extHide, insertAt, upsertExt } from './items.js';
 import { SPACER, firstSettings, partList, partPicture } from './parts.js';
 import { Gap, Motion, Room, Stage } from './stage.js';
+import { grownFrom } from './surface.js';
 import { Tray } from './tray.js';
 
 const SLOTS = ['start', 'center', 'end'];
@@ -22,10 +23,10 @@ const SPACING = 8; // of a slot outside edit mode
 const IDLE = 20;
 const ACTIVE = 34;
 const AIR = 10; // around a plus sign, along the bar
-const ROOM_WAIT = 0.04;
+const ROOM_WAIT = 0.02;
 
 export const INSERT_CSS =
-    '.bar-surface button.bar-insert-point { padding: 0; margin: 0; min-width: 0; min-height: 0; border-radius: 99px; color: @workspace_accent; background: alpha(@workspace_accent, 0.17); transition: background-color 160ms, color 160ms; }'
+    '.bar-surface button.bar-insert-point { padding: 0; margin: 0; min-width: 0; min-height: 0; border-radius: 99px; color: @workspace_accent; background: alpha(@workspace_accent, 0.17); transition: background-color 100ms, color 100ms; }'
     + '.bar-surface button.bar-insert-point:hover { color: @workspace_accent; background: alpha(@workspace_accent, 0.34); }'
     + '.bar-surface button.bar-insert-point.active { color: @workspace_accent_fg; background: @workspace_accent; }'
     + '.bar-ring { border: 2px solid @workspace_accent; border-radius: 99px; }'
@@ -60,6 +61,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     let limit = 0; // ends leave() on a bar that is not drawn
     let gaps = []; // in the order of the bar
     let active = null; // the gap in use
+    let clicks = 0; // on plus signs: the answer to an old one opens nothing
     let tray = null;
     let place = null; // where the bar was on its screen when the tray opened
     const rooms = new Map(); // uuid -> { room, slot, landed, shown }
@@ -224,7 +226,10 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         }
         for (const gap of old.values()) dropGap(gap);
         gaps = next;
-        if (active && !gaps.includes(active)) active = null;
+        if (active && !gaps.includes(active)) {
+            active = null;
+            if (!tray && openTray === closeTray) openTray = null;
+        }
         measure(first || back ? 0 : ROOM_WAIT);
         tray?.refresh(parts());
     }
@@ -244,6 +249,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const alone = gaps.length === 1;
         // Also while a part still loads: then sync() cannot take the gaps away yet.
         const hide = leaving || !showing();
+        const covered = !!(active || tray); // the tray would lie over the tooltips
+        for (const ghost of ghosts.values()) ghost.set_has_tooltip(!covered);
         for (const gap of gaps) {
             if (carry.holds(gap)) {
                 gap.size = gap.disc.jump(0).value;
@@ -255,7 +262,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             const length = hide ? gap._rest : size + (gap._rest ? AIR : AIR / 2);
             if (on) gap.button.add_css_class('active');
             else gap.button.remove_css_class('active');
-            gap.button.set_tooltip_text(hide ? null : 'Add a part here');
+            gap.button.set_tooltip_text(hide || covered ? null : 'Add a part here');
             if (gap.disc.to !== size) motion.spring(gap.disc.go(size, wait), (v) => { gap.size = v; });
             if (gap.spring.to !== length) motion.spring(gap.spring.go(length, wait), (v) => { gap.length = v; });
         }
@@ -356,6 +363,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         const cfg = getBarCfg();
         const [w, h] = [window.get_width(), window.get_height()];
         const m = cfg.margin ?? {};
+        if (cfg.mode === 'free') return { x: cfg.x || 0, y: cfg.y || 0 };
         return {
             top: { x: (on.width - w) / 2, y: m.top || 0 },
             bottom: { x: (on.width - w) / 2, y: on.height - h - (m.bottom || 0) },
@@ -369,25 +377,22 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         Gio.DBus.session.call('org.workspacedesktop.Core', '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1',
             'BarPlaces', new GLib.Variant('(s)', [getBarCfg().id]), new GLib.VariantType('(a(siiii))'),
             Gio.DBusCallFlags.NO_AUTO_START, 400, null, (bus, result) => {
+                let mine = null;
                 try {
                     const all = bus.call_finish(result).deepUnpack()[0];
-                    const [, x, y, width, height] = all.find((p) => p[0] === on.name) ?? all[0];
-                    answer({ x, y, width, height });
-                } catch (e) {
-                    answer(guess(on));
-                }
+                    // A screen without a name can only be told apart when it is the only one.
+                    mine = all.find((p) => p[0] === on.name) ?? (!on.name && all.length === 1 ? all[0] : null);
+                } catch (e) { /* the guess below */ }
+                if (!mine) return answer({ ...guess(on), guessed: true });
+                const [, x, y, width, height] = mine;
+                answer({ x, y, width, height });
             });
     }
 
-    // The bar's top left now. A bar as long as its parts grows from the side it
-    // is aligned to while the tray is open.
+    // The bar's top left now. While the tray is open, a bar as long as its parts
+    // grows from the side it is aligned to, and a thicker one grows from its edge.
     function origin() {
-        const cfg = getBarCfg();
-        const [side, length] = horizontal() ? ['x', 'width'] : ['y', 'height'];
-        const now = horizontal() ? window.get_width() : window.get_height();
-        const spare = place[length] - now;
-        const share = !packed || cfg.mode === 'free' || cfg.align === 'start' ? 0 : cfg.align === 'end' ? 1 : 0.5;
-        return { ...place, [side]: place[side] + spare * share };
+        return { ...place, ...grownFrom(place, [window.get_width(), window.get_height()], getBarCfg(), packed) };
     }
 
     // A side bar gets wider when a part does not fit into it.
@@ -420,15 +425,18 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function use(gap) {
         if (!showing()) return;
         if (tray && gap === active) return closeTray();
+        const on = screen();
+        if (!on) return;
         active = gap;
         measure();
         const along = (p) => (horizontal() ? p.x : p.y);
         if (tray) return tray.aim(along(onScreen(gap)));
-        const on = screen();
-        if (!on) return;
+        const click = ++clicks;
+        // From here on, so that a menu which opens before the answer can still stop it.
+        if (openTray !== closeTray) openTray?.();
+        openTray = closeTray;
         findPlace(on, (found) => {
-            if (tray || active !== gap || !gap.get_parent()) return;
-            openTray?.();
+            if (click !== clicks || tray || active !== gap || !gap.get_parent()) return;
             place = found;
             tray = new Tray({
                 app, LayerShell, still, screen: on, bar: () => ({ ...origin(), ...depth() }), at: along(onScreen(gap)),
@@ -441,23 +449,22 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                     endEditMode();
                 },
             });
-            openTray = closeTray;
         });
     }
 
     function closeTray() {
         if (openTray === closeTray) openTray = null;
+        if (!tray && !active) return;
         tray?.close();
         tray = null;
-        if (active) {
-            active = null;
-            measure();
-        }
+        active = null;
+        measure();
     }
 
     function pick(id) {
         const gap = active ?? gaps[gaps.length - 1];
         if (!gap || !tray) return;
+        const from = tray; // a change of the bar's place, read along with the new part, closes it
         const slot = gap._slot;
         const spacer = id === SPACER;
         const across = horizontal();
@@ -497,28 +504,24 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             if (r && r.shown) return onScreen(host.extensionWidget(id) ?? r.room);
             return onScreen(r ? r.room : follow);
         };
-        const from = tray;
-        tray.fly(id, {
-            target: goal,
-            size: thickness(),
-            landed: () => {
-                if (r) {
-                    r.landed = true;
-                    show(id, r);
-                    // An extension that does not load gives its room back.
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
-                        if (rooms.get(id) === r && !r.shown) giveUp(id, r);
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-                if (tray === from) {
-                    if (active === gap && gaps.includes(follow)) active = follow;
-                    measure();
-                    tray.keepAway();
-                }
-            },
-            ready: () => !r || r.shown,
-        });
+        const landed = () => {
+            if (r) {
+                r.landed = true;
+                show(id, r);
+                // An extension that does not load gives its room back.
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+                    if (rooms.get(id) === r && !r.shown) giveUp(id, r);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            if (tray === from) {
+                if (active === gap && gaps.includes(follow)) active = follow;
+                measure();
+                tray.keepAway();
+            }
+        };
+        if (tray !== from) return landed();
+        tray.fly(id, { target: goal, size: thickness(), landed, ready: () => !r || r.shown });
     }
 
     // --- a part arrives -------------------------------------------------------
@@ -553,7 +556,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             r.base = widget.measure(horizontal() ? Gtk.Orientation.HORIZONTAL : Gtk.Orientation.VERTICAL, -1)[1];
             motion.spring(r.room.spring.go(r.base), (v) => grow(r, v));
             widget.set_opacity(0);
-            motion.timed(0.12, (t) => widget.set_opacity(t / 0.12), () => widget.set_opacity(1));
+            motion.timed(0.08, (t) => widget.set_opacity(t / 0.08), () => widget.set_opacity(1));
             ring(widget);
         }
         motion.run(() => {
@@ -589,8 +592,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function ring(widget) {
         const box = new Gtk.Box();
         box.add_css_class('bar-ring');
-        motion.timed(0.5, (t) => {
-            const v = t / 0.5;
+        motion.timed(0.3, (t) => {
+            const v = t / 0.3;
             const out = 10 * (1 - (1 - v) ** 3);
             const p = middleOf(widget);
             if (!p || widget.get_width() < 2) return; // not laid out yet
@@ -615,8 +618,8 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         if (!across) beam.add_css_class('vertical');
         const wide = 160;
         clip.put(beam, { x: -wide, y: h / 2, width: across ? wide : w, height: across ? h : wide });
-        motion.timed(0.75, (t) => {
-            const v = 1 - (1 - t / 0.75) ** 2;
+        motion.timed(0.45, (t) => {
+            const v = 1 - (1 - t / 0.45) ** 2;
             const [ww, hh] = [overlay.get_width(), overlay.get_height()];
             fx.put(clip, { x: ww / 2, y: hh / 2, width: ww, height: hh });
             const at = -wide / 2 + ((across ? ww : hh) + wide) * v;
@@ -710,6 +713,20 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         openAt,
         closeTray,
         partAt,
+        /**
+         * Opens a menu for the point (x, y) of the bar in front of the tray. False when this bar
+         * has no tray, or only a guess where on the screen it is. A tray that could lie over the
+         * menu closes then, also one of another bar.
+         */
+        openMenu(pop, x, y) {
+            if (!tray || place.guessed) {
+                openTray?.();
+                return false;
+            }
+            const o = origin();
+            tray.openMenu(pop, { x: o.x + x, y: o.y + y });
+            return true;
+        },
         destroy() {
             gone = true;
             stopWatching();

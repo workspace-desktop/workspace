@@ -122,6 +122,10 @@ export const Stage = GObject.registerClass({ GTypeName: 'WorkspaceBarStage' }, c
             const at = new Graphene.Point({ x: p.x - w * s / 2, y: p.y - h * s / 2 });
             child.allocate(w, h, -1, new Gsk.Transform().translate(at).scale(s, s));
         }
+        // A menu on it follows its content, which GTK leaves to the parent.
+        for (let c = this.get_first_child(); c; c = c.get_next_sibling()) {
+            if (c instanceof Gtk.Popover && c.get_visible()) c.present();
+        }
     }
 });
 
@@ -229,7 +233,7 @@ const Length = GObject.registerClass({ GTypeName: 'WorkspaceBarLength' }, class 
 export const Room = GObject.registerClass({ GTypeName: 'WorkspaceBarRoom' }, class extends Length {
     _init(horizontal, child = null) {
         super._init(horizontal, child);
-        this.spring = new Spring(0, { hz: 2.2, damping: 0.68 });
+        this.spring = new Spring(0);
     }
 });
 
@@ -254,8 +258,8 @@ export const Gap = GObject.registerClass({ GTypeName: 'WorkspaceBarGap' }, class
         this.button = button;
         this.image = image;
         this._isInsertPoint = true; // the bar's right-click router looks for this
-        this.spring = new Spring(0, { hz: 2.2, damping: 0.68 }); // the length
-        this.disc = new Spring(0, { hz: 2.2, damping: 0.68 }); // the plus sign's size
+        this.spring = new Spring(0); // the length
+        this.disc = new Spring(0); // the plus sign's size
         button.connect('clicked', () => onClick(this));
         this.size = 0;
     }

@@ -55,6 +55,16 @@ export function barPopover(Gtk, { gap = () => MENU_GAP, ...options } = {}) {
     return pop;
 }
 
+/**
+ * What a menu for the point `at` of the bar points at when it belongs to another
+ * window: the whole bar at that point and the gap on both sides of it.
+ */
+export function acrossBar(bar, at, horizontal) {
+    const [x, y, width, height] = [horizontal ? at.x : bar.x - MENU_GAP, horizontal ? bar.y - MENU_GAP : at.y,
+        horizontal ? 1 : bar.width + 2 * MENU_GAP, horizontal ? bar.height + 2 * MENU_GAP : 1].map(Math.round);
+    return { x, y, width, height };
+}
+
 /** Popover side facing away from `edge` (top -> bottom, left -> right, ...). */
 export function positionAway(Gtk, edge) {
     return ({

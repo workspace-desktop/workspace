@@ -24,9 +24,9 @@ const STAY = 6; // px another place has to be nearer than the open room
 export const CARRY_CSS =
     '.bar-parts:drop(active) { box-shadow: none; }'
     + '.bar-carry { border-radius: 22px; background: @workspace_panel_tint; box-shadow: 0 3px 10px rgba(0,0,0,0.18); }'
-    + '.bar-carry-part { transition: opacity 140ms; }'
+    + '.bar-carry-part { transition: opacity 90ms; }'
     + '.bar-carry-part.off { opacity: 0.6; }'
-    + '.bar-carry-hint { border-radius: 99px; padding: 3px 11px; font-size: 12px; font-weight: 700; color: @workspace_panel_fg; background: @workspace_panel_tint; opacity: 0; transition: opacity 140ms; }'
+    + '.bar-carry-hint { border-radius: 99px; padding: 3px 11px; font-size: 12px; font-weight: 700; color: @workspace_panel_fg; background: @workspace_panel_tint; opacity: 0; transition: opacity 90ms; }'
     + '.bar-carry-hint.off { opacity: 1; }';
 
 let held = null; // the part at the pointer, for all bars of this process
@@ -68,7 +68,7 @@ export function attachCarry(bar) {
         let room = spaces.get(gap);
         if (!room) {
             room = new Room(bar.horizontal());
-            room.spring = new Spring(0, { hz: 2.6, damping: 0.92 });
+            room.spring = new Spring(0, { hz: 4.5, damping: 0.92 });
             room._carry = true;
             gap.get_parent().insert_child_after(room, gap);
             spaces.set(gap, room);
@@ -367,7 +367,7 @@ export function attachCarry(bar) {
         const under = chip();
         const [w, h] = chipSize(part);
         const bare = pictureOf(part.picture);
-        const way = new Spring(0, { hz: 3, damping: 0.95 }).go(1, HOLD);
+        const way = new Spring(0, { hz: 5, damping: 0.95 }).go(1, HOLD);
         const show = (v) => {
             const to = goal() ?? from;
             const place = { x: from.x + (to.x - from.x) * v, y: from.y + (to.y - from.y) * v };

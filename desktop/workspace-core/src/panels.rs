@@ -19,6 +19,12 @@ fn panel_name(namespace: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether the popups of a layer surface are menus of a bar. While edit mode's
+/// tray of parts is open, its window carries them (workspace-bar/tray.js).
+fn has_bar_menus(namespace: &str) -> bool {
+    namespace.starts_with("workspace-bar:") || namespace == "workspace-bar-tray"
+}
+
 impl WorkspaceCore {
     /// Publish the open panels if they changed. Runs after a dispatch that
     /// mapped or removed a layer surface or a popup, never per frame.
@@ -27,7 +33,7 @@ impl WorkspaceCore {
         for output in self.space.outputs() {
             let layers: Vec<_> = layer_map_for_output(output).layers().cloned().collect();
             for layer in layers {
-                let name = if layer.namespace().starts_with("workspace-bar:") {
+                let name = if has_bar_menus(layer.namespace()) {
                     // Quick settings and every other menu of a bar.
                     PopupManager::popups_for_surface(layer.wl_surface())
                         .next()
@@ -72,7 +78,7 @@ impl WorkspaceCore {
 
 #[cfg(test)]
 mod tests {
-    use super::panel_name;
+    use super::{has_bar_menus, panel_name};
 
     #[test]
     fn names_only_the_panels_that_open_and_close() {
@@ -82,5 +88,13 @@ mod tests {
         assert_eq!(panel_name("workspace-prompt-abc"), None);
         assert_eq!(panel_name("workspace-wallpaper:DP-1"), None);
         assert_eq!(panel_name("some-app"), None);
+    }
+
+    #[test]
+    fn a_menu_over_the_tray_is_still_a_menu_of_the_bar() {
+        assert!(has_bar_menus("workspace-bar:workspace-top"));
+        assert!(has_bar_menus("workspace-bar-tray"));
+        assert!(!has_bar_menus("workspace-bar-other"));
+        assert!(!has_bar_menus("workspace-launcher"));
     }
 }

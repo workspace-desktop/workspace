@@ -18,6 +18,7 @@ import Graphene from 'gi://Graphene';
 
 import { FLY, FLY_APART, Spring, easeOut, flight } from './motion.js';
 import { SPACER, partPicture } from './parts.js';
+import { acrossBar, positionAway } from './popover.js';
 import { Motion, ScrollFade, Stage, TrayCard, TrayStage } from './stage.js';
 
 const COLUMNS = 4;
@@ -76,12 +77,13 @@ export class Tray {
     #high; // the sheet's height at that size
     #sheet; // [width, height] on the screen
     #from; // the window's top left on the screen
-    #x = new Spring(0, { hz: 1.9, damping: 0.8 });
-    #far = new Spring(0, { hz: 2.2, damping: 0.8 }); // from the screen's edge over the bar
-    #pop = new Spring(0, { hz: 1.9, damping: 0.72 });
+    #x = new Spring(0, { hz: 3.6, damping: 0.85 });
+    #far = new Spring(0, { hz: 4, damping: 0.85 }); // from the screen's edge over the bar
+    #pop = new Spring(0, { hz: 3.8, damping: 0.8 });
     #shown = 0;
     #closing = false;
     #gone = false;
+    #menu = null; // of the bar, open in front of the sheet
 
     /**
      * `edge`: of the screen, behind the bar; `screen`: { width, height, monitor }; `bar()`: { x, y,
@@ -134,12 +136,12 @@ export class Tray {
 
         this.#build();
         this.#x.jump(this.#along(at));
-        this.#pop.jump(0).go(1, 0.01);
+        this.#pop.jump(0).go(1);
         this.#place();
         win.present();
         this.motion.spring(this.#pop, () => this.#place());
-        this.motion.timed(0.13, (t) => {
-            this.#shown = t / 0.13;
+        this.motion.timed(0.07, (t) => {
+            this.#shown = t / 0.07;
             this.#place();
         });
         this.#rise();
@@ -217,22 +219,25 @@ export class Tray {
         this.#grid.put(button, { x, y });
         this.#grid.put(check, { x: x + TILE[0] / 2 - 15, y: y - TILE[1] / 2 + 15, scale: 0 });
         const tile = { ...part, picture, images, button, check, name, x, y, column, line, away: false,
-            tick: new Spring(part.used ? 1 : 0, { hz: 2.3, damping: 0.6 }) };
+            tick: new Spring(part.used ? 1 : 0, { hz: 4, damping: 0.65 }) };
         this.#tiles.set(part.id, tile);
         this.#look(tile);
         this.#grid.put(check, { scale: part.used ? 1 : 0 });
         check.set_visible(part.used);
         button.set_opacity(0);
+        check.set_opacity(0);
     }
 
     // The tiles come up from the middle outwards.
     #rise() {
         for (const t of this.#tiles.values()) {
-            const wait = 0.05 + 0.04 * (Math.abs(t.column - 1.5) + Math.min(3, t.line));
-            const pop = new Spring(0, { hz: 2.2, damping: 0.68 }).go(1, wait);
+            const wait = 0.012 * (Math.abs(t.column - 1.5) + Math.min(3, t.line));
+            const pop = new Spring(0, { hz: 4, damping: 0.75 }).go(1, wait);
             this.motion.spring(pop, (v) => {
                 this.#grid.put(t.button, { scale: 0.7 + 0.3 * v });
-                t.button.set_opacity(Math.min(1, v * 1.6));
+                const seen = Math.min(1, v * 1.6);
+                t.button.set_opacity(seen);
+                t.check.set_opacity(seen);
             });
         }
     }
@@ -336,6 +341,26 @@ export class Tray {
         this.#win.get_surface()?.set_input_region(region);
     }
 
+    // --- the bar's menus ------------------------------------------------------
+
+    /**
+     * Opens `pop` for the point `at` of the bar, which is on the screen. This
+     * window lies over the bar, so a menu that belonged to the bar would open
+     * behind the sheet.
+     */
+    openMenu(pop, at) {
+        const bar = this.#o.bar();
+        const rect = acrossBar({ ...bar, ...this.#here(bar) }, this.#here(at), this.horizontal);
+        this.#menu?.popdown();
+        this.#menu = pop;
+        pop.set_parent(this.#stage);
+        pop.set_position(positionAway(Gtk, this.#o.edge));
+        pop.set_pointing_to(new Gdk.Rectangle(rect));
+        pop.connect('closed', () => {
+            if (this.#menu === pop) this.#menu = null;
+        });
+    }
+
     // --- flying ---------------------------------------------------------------
 
     /**
@@ -421,7 +446,7 @@ export class Tray {
             if (time < length) return true;
             arrive();
             if (!ready() && time < length + LOAD_LIMIT) return true;
-            fade += dt / 0.12;
+            fade += dt / 0.08;
             for (const p of pieces) p.picture.set_opacity(Math.max(0, 1 - easeOut(fade)));
             if (fade < 1) return true;
             end();
@@ -435,9 +460,10 @@ export class Tray {
     close() {
         if (this.#closing) return;
         this.#closing = true;
+        this.#menu?.popdown();
         this.#clicks();
-        this.motion.timed(0.2, (t) => {
-            const v = t / 0.2;
+        this.motion.timed(0.12, (t) => {
+            const v = t / 0.12;
             this.#shown = 1 - v;
             this.#pop.jump(1 - 0.16 * v);
             this.#place();
@@ -450,6 +476,7 @@ export class Tray {
     destroy() {
         if (this.#gone) return;
         this.#gone = this.#closing = true;
+        this.#menu?.popdown();
         for (const end of [...this.#flights]) end();
         this.motion.stop();
         this.#grid.clear();
