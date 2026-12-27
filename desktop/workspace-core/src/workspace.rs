@@ -611,19 +611,32 @@ impl WorkspaceCore {
             return;
         }
         let stack: Vec<Window> = self.space.elements().cloned().collect();
-        let mut parent_of = layout::parents(&stack);
-        for (i, window) in stack.iter().enumerate() {
-            if parent_of[i].is_none_or(|p| p < i) {
-                continue; // in front of its window already
-            }
-            let tile_comes = || {
-                let up = std::iter::successors(parent_of[i], |p| parent_of[*p]);
+        let parents = layout::parents(&stack);
+        let fills = |i: usize| crate::screenfit::fill_of(&stack[i]).is_some();
+        let tile = |i: usize| self.is_tile(&stack[i]);
+        let covered = |i: usize| tile(i) && layout::is_covered(&stack[i]);
+        // Whether the tile comes in front with `filled`. Not over a dialog that stays.
+        let comes = |i: usize| {
+            filled.is_some_and(|f| {
+                let up = std::iter::successors(parents[i], |p| parents[*p]);
                 let mut up = up.take(stack.len());
-                filled.is_some_and(|f| up.any(|p| stack[p] == *f)) && !layout::is_covered(window)
-            };
-            let fills = crate::screenfit::fill_of(window).is_some();
-            if fills || (self.is_tile(window) && !tile_comes()) {
-                parent_of[i] = None;
+                let end = up.find(|p| stack[*p] == *f || fills(*p) || covered(*p));
+                end.is_some_and(|p| stack[p] == *f)
+            }) && !covered(i)
+        };
+        let stays = |i: usize| fills(i) || (tile(i) && !comes(i));
+        // First those behind their windows. When one of them comes in front, the others count
+        // too: a tile does not go along with its own window.
+        let mut parent_of = parents.clone();
+        for behind in [true, false] {
+            for (i, parent) in parent_of.iter_mut().enumerate() {
+                if parent.is_some_and(|p| (p > i) == behind) && stays(i) {
+                    *parent = None;
+                }
+            }
+            let moves = |(i, parent): (usize, &Option<usize>)| parent.is_some_and(|p| p > i);
+            if !parent_of.iter().enumerate().any(moves) {
+                return;
             }
         }
         let raise = layout::to_raise(&parent_of, layout::RESTACK_CAP);

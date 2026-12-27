@@ -287,6 +287,78 @@ fn the_tile_of_a_dialogs_dialog_comes_in_front_too() {
     });
 }
 
+/// A floating window, its floating dialog, and the only tile, a dialog of that one.
+fn over_a_dialog(desk: &mut Desk) -> [Opened; 3] {
+    let opened = [0; 3].map(|_| desk.open());
+    for i in [1, 2] {
+        let parent = desk.windows[opened[i - 1].0].2.clone();
+        desk.windows[opened[i].0].2.set_parent(Some(&parent));
+        desk.windows[opened[i].0].0.commit();
+    }
+    desk.pump();
+    for (i, (_, w)) in opened.iter().enumerate() {
+        desk.focus(w);
+        if desk.state().window_floats(w) != (i < 2) {
+            desk.state().toggle_focused_window_float();
+        }
+        assert_eq!(desk.state().window_floats(w), i < 2);
+    }
+    opened
+}
+
+type Opened = (usize, Window);
+
+/// The user chooses the fullscreen window: its dialog comes in front, but not a dialog of that
+/// one that hides the window, a tile or one that fills the screen.
+#[test]
+fn what_hides_the_window_does_not_go_along_with_a_dialog() {
+    with_test_layout(in_place(), || {
+        for tile in [true, false] {
+            let case = format!("tile {tile}");
+            let mut desk = Desk::new("mixed");
+            let [(_, window), (_, dialog), (slot, last)] = over_a_dialog(&mut desk);
+            if !tile {
+                desk.focus(&last);
+                desk.state().toggle_focused_window_float();
+                desk.windows[slot].2.set_maximized();
+                desk.pump();
+                desk.draw(slot);
+            }
+            desk.state().set_compositor_fullscreen(&window, true);
+            for _ in 0..2 {
+                click(&mut desk, &dialog);
+                click(&mut desk, &last);
+                click(&mut desk, &window);
+                below(&mut desk, &window, &dialog, &case);
+                below(&mut desk, &last, &window, &case);
+            }
+        }
+    });
+}
+
+/// The dialog of the window that goes fullscreen is maximised, so it stays behind. Its own
+/// dialog, a tile, stays there too, whichever of them the user chose last.
+#[test]
+fn a_tile_stays_with_a_dialog_that_stays() {
+    with_test_layout(in_place(), || {
+        for chosen in [1, 2] {
+            let mut desk = Desk::new("mixed");
+            let opened = over_a_dialog(&mut desk);
+            let (slot, dialog) = &opened[1];
+            desk.windows[*slot].2.set_maximized();
+            desk.pump();
+            desk.draw(*slot);
+            click(&mut desk, &opened[chosen].1);
+            let [(_, window), _, (_, tile)] = &opened;
+            let (back, front) = [(tile, dialog), (dialog, tile)][chosen - 1];
+            below(&mut desk, back, front, "before");
+            desk.state().set_compositor_fullscreen(window, true);
+            below(&mut desk, back, front, "fullscreen");
+            below(&mut desk, front, window, "fullscreen");
+        }
+    });
+}
+
 /// Two tiles that lie side by side: the dialog comes in front of its window when that goes
 /// fullscreen, and the user can choose the window.
 #[test]
