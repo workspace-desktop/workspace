@@ -5,6 +5,8 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../workspace-theme/accent.js';
+import { bundledThemeFile, THEME_ACCENTS } from '../workspace-theme/bundled.js';
 import { resolveConfigPath, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
 import { patchNightLight } from '../workspace-theme/night-light-io.js';
 import { parseState as parseNightLight } from '../workspace-theme/night-light.js';
@@ -25,6 +27,22 @@ const readText = (p) => {
         return null;
     }
 };
+
+/**
+ * The accent in `shell` as the tour notes it, null for none. A color that a theme brought
+ * is a list with the user's own color as the second part (see accent.js).
+ */
+export const accentNote = (shell) => (accentIsThemes(shell)
+    ? JSON.stringify([shell.accent, shell[ACCENT_MARK].previous ?? null]) : shell?.accent ?? null);
+
+/** `shell` with the accent of such a note. */
+export function withAccent(shell, note) {
+    const { accent: _accent, [ACCENT_MARK]: _mark, ...rest } = shell ?? {};
+    if (note == null) return rest;
+    if (!note.startsWith('[')) return { ...rest, accent: note };
+    const [value, previous] = JSON.parse(note);
+    return { ...rest, accent: value, [ACCENT_MARK]: { value, previous } };
+}
 
 export function readConfig() {
     const p = resolveConfigPath();
@@ -266,14 +284,15 @@ export class World {
     value(key) {
         const c = readConfig();
         return {
-            accent: () => c.shell?.accent ?? null,
+            accent: () => accentNote(c.shell),
             nightLight: () => c.nightLight?.enabled === true,
             theme: () => readText(THEME) ?? '',
             scheme: () => this.iface?.get_string('color-scheme') ?? 'default',
         }[key]();
     }
 
-    async change(key, value) {
+    /** `back` puts a noted value back. A theme then leaves the accent alone, which has its own note. */
+    async change(key, value, { back = false } = {}) {
         if (this.note?.(key, value) === false) return false;
         if (key === 'nightLight') return patchNightLight({ enabled: value });
         if (key === 'scheme') {
@@ -283,17 +302,21 @@ export class World {
             return ok;
         }
         if (key === 'theme') {
+            // The accent comes with the theme, as in Settings > Appearance.
+            const { shell } = readConfig();
+            const before = accentNote(shell);
+            const file = bundledThemeFile(value, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
+            const after = back ? before : accentNote(shellForTheme(shell, THEME_ACCENTS[file] ?? null));
+            if (after !== before && await this.change('accent', after) === false) return false;
             const { resolveLink } = await import('../workspace-settings/lib/snapshots.js');
             const dest = resolveLink(THEME);
             GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-            return writeText(dest, value);
+            const done = writeText(dest, value);
+            if (done === false && after !== before) await this.change('accent', before);
+            return done;
         }
         const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
-        return mutateConfig((cfg) => {
-            cfg.shell = { ...(cfg.shell ?? {}) };
-            if (value === null) delete cfg.shell.accent;
-            else cfg.shell.accent = value;
-        });
+        return mutateConfig((cfg) => { cfg.shell = withAccent(cfg.shell, value); });
     }
 
     /** True when the Core draws without a real graphics card and wants little motion. */

@@ -117,7 +117,7 @@ class Tour {
         const room = Math.min(2.6, Math.max(0.84, Math.min(ui.width / 1500, ui.height / 860)));
         ui.u = 16 * text * room;
         // Every picture holds on to this one object.
-        Object.assign(ui.pal, palette(this.world.value('accent') ?? '#3584e4', this.world.value('scheme') === 'prefer-dark'));
+        Object.assign(ui.pal, palette(readConfig().shell?.accent ?? '#3584e4', this.world.value('scheme') === 'prefer-dark'));
         stat(`unit ${ui.u.toFixed(2)} px for ${ui.width} by ${ui.height}, ${settings.gtk_font_name} times ${larger}`);
         setSans(f.get_family());
         this.provider.load_from_string(css(ui.pal, ui.u, f.get_family(), 16 * room));
@@ -922,7 +922,7 @@ class Tour {
         // A change that is still on its way would win from the old value.
         await this.changing?.catch(() => null);
         const left = {};
-        const back = (k, was) => this.world.change(k, was).catch((e) => { logError(e, `tour: putting ${k} back`); return false; });
+        const back = (k, was) => this.world.change(k, was, { back: true }).catch((e) => { logError(e, `tour: putting ${k} back`); return false; });
         this.undoing = true;
         for (const [k, v] of Object.entries(this.state.undo ?? {})) {
             if (!['accent', 'scheme', 'theme', 'nightLight'].includes(k)) continue;

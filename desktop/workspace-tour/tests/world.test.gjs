@@ -26,6 +26,31 @@ async function run() {
         ['theme', '/* after */', '#222222', '/* before */']]), 'the note comes before the change');
     check(JSON.parse(read(config)).shell.other === 1, 'other keys stay');
 
+    // A theme with an accent of its own sets it, and the person's color comes back.
+    const themeFile = (name) => read(GLib.build_filenamev([GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]), '..', '..', 'config', 'themes', `${name}.css`]));
+    const shell = () => JSON.stringify(JSON.parse(read(config)).shell);
+    const [meadow, garden] = [themeFile('meadow'), themeFile('garden')];
+    const blue = '{"other":1,"accent":"#386bd4","accentFromTheme":{"value":"#386bd4","previous":"#222222"}}';
+    heard.length = 0;
+    check(await world.change('theme', meadow) && shell() === blue, `Meadow brings its accent, ${shell()}`);
+    check(JSON.stringify(heard.map(([key, value]) => [key, value])) === JSON.stringify([['theme', meadow], ['accent', '["#386bd4","#222222"]']])
+        && heard[1][2] === '#222222' && heard[1][3] === '/* after */', 'both are noted before anything changes');
+    const noted1 = [world.value('accent'), world.value('theme')];
+    check(await world.change('theme', garden) && shell() === '{"other":1,"accent":"#222222"}', 'the next theme gives the color back');
+    // Undoing the lesson: each note on its own, in either order.
+    check(await world.change('accent', noted1[0], { back: true }) !== false && await world.change('theme', noted1[1], { back: true })
+        && shell() === blue && read(theme) === meadow, 'the accent of the theme comes back as such');
+    check(await world.change('accent', '#333333') !== false && shell() === '{"other":1,"accent":"#333333"}', 'a pick replaces it');
+    await world.change('theme', garden);
+    check(await world.change('theme', meadow, { back: true }) && shell() === '{"other":1,"accent":"#333333"}', 'putting the theme back leaves a picked accent');
+    answer = 'accent';
+    world.note = (key) => key !== answer;
+    await world.change('theme', garden, { back: true });
+    check(await world.change('theme', meadow) === false && read(theme) === garden && shell() === '{"other":1,"accent":"#333333"}', 'no note of the accent, no theme');
+    world.note = () => true;
+    await world.change('accent', null);
+    check(await world.change('theme', meadow) && await world.change('theme', garden) && shell() === '{"other":1}', 'no accent of one\'s own comes back as none');
+
     // "Show me" arranges the practice windows and nobody's own.
     let calls = [];
     world.activate = async (ws) => { calls.push(['activate', ws]); };
