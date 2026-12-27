@@ -2851,24 +2851,38 @@ impl WorkspaceCore {
         // floating: pruning first would leave it tracked by nothing, and a window no
         // layout owns is exactly what ends up the wrong size in the wrong corner.
         let idx = self.active_workspace;
-        let orphans: Vec<(Window, String)> = self
+        let orphans: Vec<(Window, String, bool)> = self
             .space
             .elements()
             .filter_map(|w| {
                 let id = crate::layout::window_state(w).map(|s| s.id)?;
-                let tracked_by_dead = self.workspaces[idx]
+                let (_, dead) = self.workspaces[idx]
                     .layouts
                     .iter()
-                    .any(|(name, l)| !live.contains(name) && l.tracks(id));
-                if !tracked_by_dead {
-                    return None;
-                }
-                Some((w.clone(), self.output_under_window(w)?))
+                    .find(|(name, l)| !live.contains(*name) && l.tracks(id))?;
+                // A large window can reach past the edge of a smaller screen with its middle.
+                // The move put its corner on the screen (`udev::shifted_into`).
+                let on = self.output_under_window(w).or_else(|| {
+                    let corner = self.space.element_location(w)?.to_f64();
+                    let mirrors = &self.displays.mirrors;
+                    let mut screens = self.space.output_under(corner).map(|o| o.name());
+                    screens.find(|name| !mirrors.contains_key(name))
+                });
+                Some((w.clone(), on?, dead.floats(id)))
             })
             .collect();
-        for (window, output) in orphans {
-            self.hand_window_to_output(&window, &output);
-        }
+        let moved_in = !orphans.is_empty();
+        // A layout that is about to be replaced does not get a window that the new one would
+        // not find, because its middle is still outside of the screen. It waits for that
+        // one.
+        let (waiting, orphans): (Vec<_>, Vec<_>) = orphans.into_iter().partition(|(w, on, _)| {
+            let ws = &self.workspaces[idx];
+            let stale = |have: &_| *have != self.kind_for_output(idx, ws.kind, on);
+            !in_callback
+                && ws.kinds.get(on).is_some_and(stale)
+                && self.output_under_window(w).is_none()
+        });
+        self.take_over(&orphans);
         // Prune the ACTIVE workspace only. An inactive workspace's windows are
         // stashed, not mapped, so they cannot be handed over here; its dead layout
         // stays until that workspace is activated, when the step above finds the
@@ -2891,7 +2905,21 @@ impl WorkspaceCore {
         self.main_screen = self.layout_output_name();
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
-        self.refresh_screen_kinds(in_callback);
+        let rebuilt = self.refresh_screen_kinds(in_callback);
+        if !waiting.is_empty() {
+            let waiting: Vec<_> = waiting
+                .into_iter()
+                .filter(|(w, _, _)| {
+                    let id = crate::layout::window_state(w).map(|s| s.id);
+                    let mut layouts = self.workspaces[idx].layouts.values();
+                    let held = id.is_some_and(|id| layouts.any(|l| l.tracks(id)));
+                    !held && self.space.element_location(w).is_some()
+                })
+                .collect();
+            self.take_over(&waiting);
+            // Its new layout puts a maximised one at the edge of the working area.
+            self.refit_screen_filling();
+        }
         // Which windows carry a floating mark before the layouts run: a tiled arrange
         // that takes one into its tree re-marks it, and Windows1 has to hear of that
         // too (see `marks_changed` below).
@@ -2983,6 +3011,13 @@ impl WorkspaceCore {
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
         self.note_windows_placed();
+        // Windows moved under a pointer that did not: the next click must go to what is
+        // under it now, as after a layout swap.
+        if rebuilt {
+            self.refresh_pointer_focus();
+        } else if moved_in {
+            self.snap_refresh_pointer_soon();
+        }
     }
 
     /// Where the layouts have every window now: a window whose rectangle moved
@@ -3639,15 +3674,30 @@ impl WorkspaceCore {
         f(layout.as_mut(), space, area)
     }
 
+    /// Hand each window to the layout of its new screen, with whether it floated before. A
+    /// layout puts a tile it gets on top, also of a window that fills the screen, so the
+    /// stacking order is put back.
+    fn take_over(&mut self, windows: &[(Window, String, bool)]) {
+        if windows.is_empty() {
+            return;
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        for (window, output, floats) in windows {
+            self.hand_window_to_output_as(window, output, Some(*floats));
+        }
+        crate::layout::restore_stacking(&mut self.space, &stack, |_| true);
+    }
+
     /// Rebuild every screen layout of the active workspace whose kind no longer
     /// matches `layout.outputs`, around that screen's own windows. Runs at the
     /// start of [`Self::arrange_all`], never from a render pass. A grab in flight is
     /// cancelled first, since its gutter would point into the tree being replaced.
     /// Inside a callback of Smithay that cannot be done, so it happens right after.
-    fn refresh_screen_kinds(&mut self, in_callback: bool) {
+    /// Returns whether a layout was rebuilt: the pointer can be over another window then.
+    fn refresh_screen_kinds(&mut self, in_callback: bool) -> bool {
         let idx = self.active_workspace;
         let Some(ws) = self.workspaces.get(idx) else {
-            return;
+            return false;
         };
         let ws_kind = ws.kind;
         if !ws.opened_as_home {
@@ -3666,13 +3716,13 @@ impl WorkspaceCore {
             })
             .collect();
         if stale.is_empty() {
-            return;
+            return false;
         }
         if in_callback {
             let _ = self
                 .loop_handle
                 .insert_idle(|data| data.state.arrange_all());
-            return;
+            return false;
         }
         self.cancel_pointer_grab();
         self.unscroll(idx, |_, name| stale.iter().any(|(n, _)| n == name));
@@ -3792,9 +3842,7 @@ impl WorkspaceCore {
                 crate::layout::build(want, snap, area),
             );
         }
-        // Windows moved under a pointer that did not: the next click must go to
-        // what is under it now, as after a layout swap.
-        self.refresh_pointer_focus();
+        true
     }
 
     /// The layout kind screen `output` uses on workspace `idx`, whose own kind is (or
