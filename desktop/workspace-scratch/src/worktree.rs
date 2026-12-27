@@ -74,11 +74,14 @@ pub fn inspect(
     result.map_err(|e: Error| {
         let name = if top { what.into() } else { display(rest) };
         let text = e.to_string();
-        Error::other(match text.strip_prefix("{}") {
-            Some(tail) if top => format!("T{}{tail}", &name[1..]),
-            _ if text.contains("{}") => text.replacen("{}", &name, 1),
-            _ => format!("Could not verify {name}. {text}"),
-        })
+        Error::new(
+            e.kind(),
+            match text.strip_prefix("{}") {
+                Some(tail) if top => format!("T{}{tail}", &name[1..]),
+                _ if text.contains("{}") => text.replacen("{}", &name, 1),
+                _ => format!("Could not verify {name}. {text}"),
+            },
+        )
     })
 }
 
@@ -197,6 +200,11 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
 
 /// Fails while Git is in the middle of something.
 pub fn unused(admin: &Path) -> Result<()> {
+    let fd = directory(admin)?;
+    unused_dir(&fd, "Git is using {}.")
+}
+
+fn unused_dir(admin: &File, reason: &str) -> Result<()> {
     for flag in [
         "locked",
         "rebase-apply",
@@ -208,9 +216,48 @@ pub fn unused(admin: &Path) -> Result<()> {
         "BISECT_LOG",
         "index.lock",
     ] {
-        check(!admin.join(flag).try_exists()?, "Git is using {}.")?;
+        if settings::exists(admin, flag)? {
+            return Err(Error::new(ErrorKind::ResourceBusy, reason.to_owned()));
+        }
     }
     Ok(())
+}
+
+fn registration(gitfile: File) -> Result<PathBuf> {
+    check(gitfile.metadata()?.is_file(), UNKNOWN)?;
+    let mut text = String::new();
+    gitfile.take(4097).read_to_string(&mut text)?;
+    check(text.len() < 4097, UNKNOWN)?;
+    Ok(PathBuf::from(
+        text.trim_end_matches('\n')
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| Error::other(UNKNOWN))?,
+    ))
+}
+
+/// Check a clone or worktree even when the user accepted the loss of its commits.
+/// The worktree registration lives outside the item. Never change it here.
+pub fn check_idle(git: &File) -> Result<()> {
+    let busy = "Git is using this repository.";
+    let info = git.metadata()?;
+    if info.is_dir() {
+        return unused_dir(git, busy);
+    }
+    let unknown = "Could not check the Git registration.";
+    check(info.is_file(), unknown)?;
+    let link = format!("/proc/self/fd/{}", git.as_raw_fd());
+    let file = File::open(&link)?;
+    let admin = registration(file).map_err(|_| Error::other(unknown))?;
+    // Both worktrees and submodules can record a relative Git directory.
+    // A missing or unreadable registration cannot tell us whether Git is busy.
+    let checkout = fs::read_link(link)?;
+    let path = checkout
+        .parent()
+        .ok_or_else(|| Error::other(unknown))?
+        .join(admin);
+    let dir = directory(&path).map_err(|_| Error::other(unknown))?;
+    check(settings::git_admin(&dir)?, unknown)?;
+    unused_dir(&dir, busy)
 }
 
 pub fn is_commit_id(text: &str) -> bool {
@@ -368,15 +415,7 @@ impl Worktree {
         end: Instant,
     ) -> Result<Self> {
         let gitfile = child(fd, Path::new(".git"), OFlags::RDONLY | OFlags::NONBLOCK)?;
-        check(gitfile.metadata()?.is_file(), UNKNOWN)?;
-        let mut text = String::new();
-        gitfile.take(4097).read_to_string(&mut text)?;
-        check(text.len() < 4097, UNKNOWN)?;
-        let admin = PathBuf::from(
-            text.trim_end_matches('\n')
-                .strip_prefix("gitdir: ")
-                .ok_or_else(|| Error::other(UNKNOWN))?,
-        );
+        let admin = registration(gitfile)?;
         let entries = admin.parent().ok_or_else(|| Error::other(UNKNOWN))?;
         let common = entries
             .parent()

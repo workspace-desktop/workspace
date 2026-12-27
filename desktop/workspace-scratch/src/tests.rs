@@ -273,10 +273,8 @@ fn cases() {
     fs::create_dir_all(&readonly).unwrap();
     fs::write(readonly.join("module"), "keep").unwrap();
     fs::set_permissions(&readonly, Permissions::from_mode(0o555)).unwrap();
-    assert_eq!(scan_at(&cfg, false, future()).unwrap().kept, 1);
-    assert_eq!(clean().kept, 1);
-    assert!(readonly.join("module").exists());
-    fs::set_permissions(&readonly, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(scan_at(&cfg, false, future()).unwrap().ready, 1);
+    assert_eq!(rustix::fs::stat(&readonly).unwrap().st_mode & 0o777, 0o555);
     assert_eq!(clean().ready, 1);
     let large = folder.join("delete-me--build");
     fs::create_dir(&large).unwrap();
@@ -485,6 +483,8 @@ fn cases() {
         root: fd.try_clone().unwrap(),
         drive: None,
         shared: false,
+        loose: false,
+        forced: false,
         own: HashSet::new(),
         original: Cell::new(rustix::fs::stat(settings::config()).unwrap()),
         start: Instant::now(),
@@ -613,7 +613,7 @@ fn cases() {
     save();
 
     run.start -= std::time::Duration::from_secs(111);
-    run.record(Path::new("earlier"), String::new());
+    run.record(Path::new("earlier"), String::new(), None);
     let partial = run.finish(&fd).unwrap();
     assert!(partial.incomplete && partial.ready == 1);
     assert!(partial.summary().contains("ran out of time"));
@@ -931,6 +931,8 @@ fn drive_cases() {
         original: Cell::new(rustix::fs::stat(settings::config()).unwrap()),
         drive: Some(inventory(&cfg)),
         shared: true,
+        loose: false,
+        forced: false,
         start: Instant::now(),
         cursor: Default::default(),
         visited: Cell::new(0),
@@ -1034,3 +1036,6 @@ mod used;
 
 #[path = "git_tests.rs"]
 mod repos;
+
+#[path = "stuck_tests.rs"]
+mod stuck;

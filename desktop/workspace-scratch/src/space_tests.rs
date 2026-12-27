@@ -630,6 +630,8 @@ fn unmarked_cases() {
         original: stat,
         drive: None,
         shared: false,
+        loose: true,
+        forced: false,
         start: Instant::now(),
         cursor: Default::default(),
         visited: Cell::new(0),

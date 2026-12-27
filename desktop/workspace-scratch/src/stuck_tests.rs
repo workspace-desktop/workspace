@@ -1,0 +1,766 @@
+//! Marked items that stayed because of permissions or special files, and deleting an
+//! item although the cleanup keeps it.
+use super::repos::{commit, put, Fixture};
+use super::used::{self, finish, ready, sandbox};
+use super::*;
+use std::os::unix::net::UnixListener;
+use std::process::{Child, Stdio};
+
+fn mode(path: &Path) -> u32 {
+    rustix::fs::lstat(path).unwrap().st_mode & 0o7777
+}
+
+fn set(path: &Path, mode: u32) {
+    fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+fn pipe(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = Command::new("/usr/bin/mkfifo").arg(path).status();
+    assert!(status.unwrap().success());
+}
+
+/// A process with this file open. The shell opens a pipe for both directions.
+fn holding(path: &Path) -> Child {
+    let mut command = Command::new("/usr/bin/bash");
+    command.args(["-c", "exec 7<>\"$1\"; echo ready; read x", "x"]);
+    command.arg(path);
+    ready(command)
+}
+
+impl Fixture {
+    fn preview(&self) -> Report {
+        scan_at(&self.cfg, false, now() + 7200).unwrap()
+    }
+
+    /// Why the item stays, and what the button for it would send.
+    fn kept(&self, name: &str) -> (String, Option<Offer>) {
+        found(&self.preview(), name)
+    }
+
+    fn target(&self, path: &str) -> Force {
+        let st = rustix::fs::lstat(self.folder.join(path)).unwrap();
+        self.wish(path, &state_of(&st))
+    }
+
+    fn wish(&self, path: &str, seen: &str) -> Force {
+        Force {
+            space: self.cfg.clone(),
+            path: path.into(),
+            seen: seen.into(),
+        }
+    }
+
+    /// Press the button that the preview offers.
+    fn press(&self, name: &str) -> Report {
+        let offer = self.kept(name).1.expect(name);
+        assert_eq!(offer.path, name);
+        force(&self.wish(&offer.path, &offer.seen)).unwrap()
+    }
+}
+
+fn found(report: &Report, name: &str) -> (String, Option<Offer>) {
+    assert_eq!(report.items.len(), report.force.len());
+    let at = report.items.iter().position(|(item, _)| item == name);
+    let at = at.unwrap_or_else(|| panic!("{name}: {:?}", report.items));
+    (report.items[at].1.clone(), report.force[at].clone())
+}
+
+fn refused(report: &Report, part: &str) {
+    assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
+    let (_, reason) = &report.items[0];
+    assert!(reason.contains(part), "{part}: {reason}");
+}
+
+/// A tree with read-only folders, the top one too.
+fn read_only_tree(top: &Path) {
+    for file in ["a/b/file", "a/file", "a/empty/x", "file"] {
+        put(&top.join(file), "data");
+    }
+    fs::remove_file(top.join("a/empty/x")).unwrap();
+    for dir in ["a/b", "a/empty", "a", ""] {
+        set(&top.join(dir), 0o555);
+    }
+}
+
+#[test]
+fn read_only_folders() {
+    in_home("sweep::tests::stuck::read_only_folders", || {
+        let f = Fixture::new();
+        let tree = f.folder.join("delete-me--tree");
+        read_only_tree(&tree);
+        let before = rustix::fs::stat(tree.join("a/b")).unwrap();
+        let report = f.preview();
+        assert_eq!(report.ready, 1, "{:?}", report.items);
+        assert_eq!(report.force, [None]);
+        let after = rustix::fs::stat(tree.join("a/b")).unwrap();
+        assert_eq!(state_of(&before), state_of(&after));
+        assert_eq!((mode(&tree), mode(&tree.join("a/b"))), (0o555, 0o555));
+        // What still changes stays, and its folders keep their mode.
+        assert_eq!(scan(&f.cfg, true).unwrap().kept, 1);
+        assert_eq!((mode(&tree), mode(&tree.join("a/b"))), (0o555, 0o555));
+        assert_eq!(f.clean().ready, 1);
+        assert!(!tree.exists());
+
+        // The folder around the item is not marked.
+        let outer = f.folder.join("project");
+        put(&outer.join("delete-me--x/file"), "data");
+        set(&outer, 0o555);
+        let (reason, offer) = f.kept("project/delete-me--x");
+        assert!(reason.contains("Cannot write to this folder."), "{reason}");
+        assert_eq!(offer, None);
+        assert_eq!(f.clean().ready, 0);
+        assert!(outer.join("delete-me--x/file").exists() && mode(&outer) == 0o555);
+        set(&outer, 0o755);
+        assert_eq!(f.clean().ready, 1);
+
+        // Nobody can check a folder without rights.
+        let closed = f.folder.join("delete-me--closed");
+        put(&closed.join("in/file"), "data");
+        for rights in [0o000, 0o600, 0o300] {
+            set(&closed.join("in"), rights);
+            let report = f.clean();
+            assert_eq!((report.kept, report.skipped), (1, 1));
+            let (reason, offer) = f.kept("delete-me--closed");
+            assert_eq!(reason, UNREADABLE);
+            assert!(offer.is_some_and(|o| o.partial && !o.git));
+            assert_eq!(mode(&closed.join("in")), rights);
+        }
+    });
+}
+
+#[test]
+fn unmarked_items_keep_their_rules() {
+    const NAME: &str = "sweep::tests::stuck::unmarked_items_keep_their_rules";
+    in_home(NAME, || {
+        let mut f = Fixture::new();
+        f.cfg.level = Level::Untouched;
+        store(&[&f.cfg]);
+        put(&f.folder.join("plain/file"), "data");
+        put(&f.folder.join("fixed/in/file"), "data");
+        set(&f.folder.join("fixed/in"), 0o555);
+        pipe(&f.folder.join("pipe/one"));
+        let sweep = |days: u64| {
+            run_in(
+                &f.cfg,
+                true,
+                &moment(now() + days * 86400),
+                rustix::fs::stat(settings::config()).unwrap(),
+                directory(&f.folder).unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(sweep(0).ready, 0);
+        let report = sweep(3);
+        assert_eq!((report.ready, report.kept), (1, 2), "{:?}", report.items);
+        for (name, wanted) in [("fixed", "Cannot write to this folder."), ("pipe", PIPE)] {
+            let (reason, offer) = found(&report, name);
+            assert!(reason.contains(wanted), "{name}: {reason}");
+            assert_eq!(offer, None);
+        }
+    });
+}
+
+/// The power can go after each step of a read-only tree.
+#[test]
+fn interrupted_read_only_tree() {
+    const NAME: &str = "sweep::tests::stuck::interrupted_read_only_tree";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let marked = f.folder.join("delete-me--tree");
+        for forced in [false, true] {
+            let mut cuts = 0;
+            loop {
+                read_only_tree(&marked);
+                if forced {
+                    set(&marked.join("a/empty"), 0o000);
+                }
+                if forced {
+                    // Simulate the access that the check granted just before the claim.
+                    set(&marked.join("a/empty"), 0o700);
+                    set(&marked, 0o700);
+                }
+                if f.cut(&marked, cuts, forced) {
+                    break;
+                }
+                assert!(marked.exists(), "{cuts}");
+                let report = match f.kept("delete-me--tree").1 {
+                    Some(_) => f.press("delete-me--tree"),
+                    None => f.clean(),
+                };
+                assert_eq!(report.ready, 1, "{cuts}: {:?}", report.items);
+                assert!(!marked.exists(), "{cuts}");
+                cuts += 1;
+            }
+            assert!(cuts > 6, "{cuts}");
+        }
+    });
+}
+
+#[test]
+fn pipes_and_sockets() {
+    in_home("sweep::tests::stuck::pipes_and_sockets", || {
+        let f = Fixture::new();
+        let folder = |name: &str| f.folder.join(format!("delete-me--{name}"));
+        pipe(&folder("top"));
+        pipe(&folder("tree").join("deep/one"));
+        let open = folder("open").join("one");
+        pipe(&open);
+        // A cache tag that waits for a reader. Looking at it must not wake the writer.
+        let tag = folder("tag").join("CACHEDIR.TAG");
+        pipe(&tag);
+        let mut writer = Command::new("/usr/bin/bash")
+            .args(["-c", "echo x > \"$1\"", "x"])
+            .arg(&tag)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Git would wait for this one.
+        let repo = f.clone("repo", &[]);
+        fs::remove_file(repo.join(".gitignore")).unwrap();
+        pipe(&repo.join(".gitignore"));
+        f.mark("repo");
+        let live = folder("live").join("socket");
+        fs::create_dir(folder("live")).unwrap();
+        let listener = UnixListener::bind(&live).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        fs::create_dir(folder("dead")).unwrap();
+        drop(UnixListener::bind(folder("dead").join("socket")).unwrap());
+
+        let child = holding(&open);
+        let preview = f.preview();
+        std::thread::sleep(Duration::from_millis(100));
+        let report = f.clean();
+        assert!(writer.try_wait().unwrap().is_none());
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        finish(child);
+        assert_eq!(report.items, preview.items);
+        assert_eq!((report.ready, report.kept), (0, 7), "{:?}", report.items);
+        for (name, wanted, offered) in [
+            ("top", PIPE, false),
+            ("tree", PIPE, false),
+            ("tag", PIPE, false),
+            ("open", USED, false),
+            ("live", SPECIAL, false),
+            ("dead", SPECIAL, false),
+            ("repo", PIPE, false),
+        ] {
+            let (reason, offer) = found(&report, &format!("delete-me--{name}"));
+            assert_eq!((&*reason, offer.is_some()), (wanted, offered), "{name}");
+            assert!(folder(name).exists());
+        }
+        // The program with the socket saw no connection.
+        let error = listener.accept().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        drop(listener);
+        for (name, reason) in [
+            ("live", SPECIAL),
+            ("dead", SPECIAL),
+            ("repo", PIPE),
+            ("tree", PIPE),
+        ] {
+            refused(
+                &force(&f.target(&format!("delete-me--{name}"))).unwrap(),
+                reason,
+            );
+            assert!(folder(name).exists());
+        }
+        assert_eq!(f.clean().ready, 0);
+    });
+}
+
+/// Every reason that the user can overrule.
+#[test]
+fn forced_items_go() {
+    in_home("sweep::tests::stuck::forced_items_go", || {
+        let f = Fixture::new();
+        commit(&f.clone("commits", &[]), "mine");
+        put(&f.clone("changed", &[]).join("tracked"), "unsaved");
+        put(&f.clone("untracked", &[]).join("other"), "unsaved");
+        put(&f.clone("below/deep", &[]).join(".env"), "KEY=1");
+        fs::create_dir_all(f.folder.join("broken/.git")).unwrap();
+        put(&f.folder.join("broken/file"), "payload");
+        let tree = f.worktree("tree");
+        put(&tree.join("tracked"), "unsaved");
+        put(&f.folder.join("closed/in/deep/file"), "data");
+        put(&f.folder.join("top/file"), "data");
+        let names = [
+            ("commits", true),
+            ("changed", true),
+            ("untracked", true),
+            ("below", true),
+            ("broken", true),
+            ("tree", true),
+            ("closed", false),
+            ("top", false),
+        ];
+        // An empty directory can take no blocks on some filesystems.
+        for (name, _) in names {
+            put(&f.folder.join(name).join("size.log"), &"x".repeat(8192));
+        }
+        let marked: Vec<_> = names.iter().map(|(name, _)| f.mark(name)).collect();
+        set(&marked[6].join("in/deep"), 0o000);
+        set(&marked[6].join("in"), 0o000);
+        set(&marked[7], 0o000);
+        let preview = f.preview();
+        assert_eq!(preview.kept as usize, names.len(), "{:?}", preview.items);
+        for ((name, git), path) in names.iter().zip(&marked) {
+            let name = format!("delete-me--{name}");
+            let (reason, offer) = found(&preview, &name);
+            let offer = offer.unwrap_or_else(|| panic!("{name}: {reason}"));
+            assert_eq!(offer.git, *git, "{name}: {reason}");
+            assert_eq!(offer.partial, reason == UNREADABLE, "{name}");
+            assert!(offer.bytes > 0 || offer.partial, "{name}");
+            let report = force(&f.wish(&offer.path, &offer.seen)).unwrap();
+            assert_eq!(report.ready, 1, "{:?}", report.items);
+            assert_eq!(report.skipped, 0);
+            assert_eq!(report.items.len(), 1);
+            assert!(!path.exists() && report.freed > 0, "{name}");
+        }
+        // Git still knows the worktree, so its commits stay until somebody prunes it.
+        assert!(f.home.join("repo/.git/worktrees/tree").exists());
+        assert_eq!(f.preview().ready + f.preview().kept, 0);
+
+        // An item that only waits has no button or override.
+        put(&f.folder.join("delete-me--new/file"), "data");
+        let recent = scan(&f.cfg, false).unwrap();
+        let (reason, offer) = found(&recent, "delete-me--new");
+        assert_eq!((&*reason, offer), (RECENT, None));
+        put(&f.folder.join("delete-me--other"), "data");
+        let report = force(&f.target("delete-me--new")).unwrap();
+        refused(&report, AGAIN);
+        assert!(f.folder.join("delete-me--new/file").exists());
+        // Nothing else goes.
+        assert!(f.folder.join("delete-me--other").exists());
+    });
+}
+
+/// Reasons that protect others and the system.
+#[test]
+fn forced_items_stay() {
+    in_home("sweep::tests::stuck::forced_items_stay", || {
+        let mut f = Fixture::new();
+        let top = f.folder.join("delete-me--x");
+        let file = top.join("in/file");
+        put(&file, "data");
+        set(&top.join("in"), 0o700);
+        set(&top, 0o755);
+        let name = "delete-me--x";
+        let try_it = |part: &str| {
+            let (reason, offer) = f.kept(name);
+            assert_eq!(offer, None, "{reason}");
+            refused(&force(&f.target(name)).unwrap(), part);
+            assert!(file.exists());
+            assert_eq!((mode(&top), mode(&top.join("in"))), (0o755, 0o700));
+        };
+
+        let child = holding(&file);
+        try_it(USED);
+        finish(child);
+
+        let bin = f.home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(&file, bin.join("tool")).unwrap();
+        try_it("An installed command or service refers to it.");
+        fs::remove_file(bin.join("tool")).unwrap();
+
+        if let Some(child) = sandbox(&[(&top.join("in"), "/run/in")], &[]) {
+            try_it("A sandbox or container has this folder mounted.");
+            finish(child);
+        }
+
+        // A permission warning never lets us remove a folder others can write to.
+        set(&top.join("in"), 0o777);
+        assert_eq!(f.kept(name), (OPEN.into(), None));
+        refused(&force(&f.target(name)).unwrap(), OPEN);
+        // Something that nobody may read hides the file in use from the preview.
+        set(&top.join("in"), 0o700);
+        let child = holding(&file);
+        set(&top.join("in"), 0o000);
+        assert_eq!(f.kept(name).0, UNREADABLE);
+        refused(&f.press(name), USED);
+        finish(child);
+        // The folder that only the check had to open stays open.
+        assert_eq!((mode(&top), mode(&top.join("in"))), (0o755, 0o700));
+
+        // A change between the check and the deletion.
+        let late = file.clone();
+        set(&top.join("in"), 0o000);
+        LONG_CHECK.set(Some(Box::new(move || fs::write(late, "new").unwrap())));
+        refused(&f.press(name), CHANGED);
+        assert!(file.exists() && mode(&top) == 0o755);
+        set(&top.join("in"), 0o000);
+        assert_eq!(f.press(name).ready, 1);
+
+        // Git may have a checkout outside this folder, or an operation in progress.
+        let clone = f.clone("linked", &[]);
+        let other = f.home.join("worktree");
+        git(
+            &clone,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+        );
+        f.mark("linked");
+        let locked = f.clone("locked", &[]);
+        put(&locked.join(".git/index.lock"), "");
+        f.mark("locked");
+        git(&f.folder, &["init", "-q", "--bare", "delete-me--bare"]);
+        for name in ["delete-me--linked", "delete-me--locked", "delete-me--bare"] {
+            let (reason, offer) = f.kept(name);
+            assert!(offer.is_none(), "{name}: {reason}");
+            assert_eq!(force(&f.target(name)).unwrap().ready, 0);
+            assert!(f.folder.join(name).exists());
+        }
+        let hidden = f.clone("hidden", &[]);
+        put(&hidden.join(".git/index.lock"), "");
+        set(&hidden.join(".git"), 0o000);
+        let hidden = f.mark("hidden");
+        refused(&f.press("delete-me--hidden"), "Git is using");
+        assert!(hidden.join(".git/index.lock").exists());
+        let checkout = f.worktree("checkout");
+        put(
+            &f.home.join("repo/.git/worktrees/checkout/locked"),
+            "in use",
+        );
+        set(&checkout, 0o000);
+        let checkout = f.mark("checkout");
+        refused(&f.press("delete-me--checkout"), "Git is using");
+        assert!(checkout.exists());
+        set(&checkout, 0o700);
+        put(
+            &checkout.join(".git"),
+            "gitdir: ../../repo/.git/worktrees/checkout\n",
+        );
+        assert!(f.kept("delete-me--checkout").1.is_none());
+        refused(&force(&f.target("delete-me--checkout")).unwrap(), AGAIN);
+        assert!(checkout.exists());
+        let cache = f.folder.join("cache");
+        put(
+            &cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        let cached = f.clone("cache/git/checkouts/project", &[]);
+        git(
+            &cached,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                f.home.join("outside").to_str().unwrap(),
+            ],
+        );
+        put(&cache.join("closed/file"), "data");
+        set(&cache.join("closed"), 0o000);
+        let marked = f.mark("cache");
+        assert!(f.kept("delete-me--cache").1.is_none());
+        assert_eq!(force(&f.target("delete-me--cache")).unwrap().ready, 0);
+        assert!(marked.join("git/checkouts/project/.git/worktrees").exists());
+        set(&marked.join("closed"), 0o700);
+        // A whole project.
+        let projects = f.home.join("Projects");
+        fs::create_dir(&projects).unwrap();
+        f.cfg = blank(&projects);
+        f.cfg.identity = file_id(&directory(&projects).unwrap()).unwrap();
+        f.folder = projects;
+        store(&[&f.cfg]);
+        put(&f.folder.join("delete-me--p/.git/x"), "data");
+        let (reason, offer) = f.kept("delete-me--p");
+        assert_eq!(offer, None, "{reason}");
+        let report = force(&f.target("delete-me--p")).unwrap();
+        refused(&report, "Only you can remove a whole project.");
+        assert!(f.folder.join("delete-me--p/.git/x").exists());
+    });
+}
+
+#[test]
+fn private_group_permissions() {
+    in_home("sweep::tests::stuck::private_group_permissions", || {
+        let f = Fixture::new();
+        let name = "delete-me--closed";
+        let top = f.folder.join(name);
+        put(&top.join("file"), "data");
+        set(&top, 0o775);
+        let fd = directory(&top).unwrap();
+        // A shared primary group must stay protected even without an ACL.
+        let private = settings::private_dir(&fd, &rustix::fs::fstat(&fd).unwrap());
+        for mode_bits in [0o375, 0o675, 0o275, 0o075] {
+            set(&top, mode_bits);
+            let (reason, offer) = f.kept(name);
+            assert_eq!(
+                reason,
+                if private { UNREADABLE } else { OPEN },
+                "{mode_bits:o}"
+            );
+            assert_eq!(offer.is_some_and(|o| o.partial), private);
+            assert_eq!(mode(&top), mode_bits);
+        }
+        set(&top, 0o775);
+        // A private test namespace maps only our own ID. Even a redundant
+        // named entry must prevent us from assuming there is no access ACL.
+        let entry = format!("u:{}:rwx", rustix::process::getuid().as_raw());
+        if Command::new("/usr/bin/setfacl")
+            .args(["-m", &entry])
+            .arg(&top)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            set(&top, 0o375);
+            assert_eq!(f.kept(name), (OPEN.into(), None));
+            set(&top, 0o700);
+        }
+    });
+}
+
+#[test]
+fn git_override_checks() {
+    in_home("sweep::tests::stuck::git_override_checks", || {
+        let f = Fixture::new();
+        let repo = f.clone("project", &[]);
+        git(&repo, &["init", "-q", "--bare", ".git/modules/sub"]);
+        put(&repo.join("sub/.git"), "gitdir: ../.git/modules/sub\n");
+        let marked = f.mark("project");
+        let name = "delete-me--project";
+        let admin = marked.join(".git/modules/sub");
+        let offer = f.kept(name).1.unwrap();
+        assert!(offer.git);
+        put(&admin.join("index.lock"), "");
+        assert!(f.kept(name).1.is_none());
+        assert_eq!(force(&f.wish(name, &offer.seen)).unwrap().ready, 0);
+        fs::remove_file(admin.join("index.lock")).unwrap();
+        assert_eq!(f.press(name).ready, 1);
+        assert!(!marked.exists());
+
+        // A deinitialized submodule has no checkout to point to its locks or worktrees.
+        let other = f.clone("other", &[]);
+        git(&other, &["init", "-q", "--bare", ".git/modules/other"]);
+        let folder = f.mark("other").join(".git/modules/other");
+        put(&folder.join("MERGE_HEAD"), "");
+        assert!(f.kept("delete-me--other").1.is_none());
+        fs::remove_file(folder.join("MERGE_HEAD")).unwrap();
+        fs::create_dir(folder.join("worktrees")).unwrap();
+        assert!(f.kept("delete-me--other").1.is_none());
+
+        for (dir, pointer) in [("bad", "damaged"), ("missing", "gitdir: ../gone")] {
+            let name = format!("delete-me--{dir}");
+            put(&f.folder.join(&name).join(".git"), pointer);
+            assert!(f.kept(&name).1.is_none());
+            assert_eq!(force(&f.target(&name)).unwrap().ready, 0);
+        }
+        let cache = f.folder.join("delete-me--uv");
+        put(
+            &cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        put(&cache.join("git-v0/checkouts/pkg/.git"), "");
+        put(&cache.join("closed/file"), "payload");
+        set(&cache.join("closed"), 0o000);
+        assert_eq!(f.press("delete-me--uv").ready, 1);
+        assert!(!cache.exists());
+    });
+}
+
+/// Only the item that the user saw, and only where a cleanup would look.
+#[test]
+fn forced_paths() {
+    in_home("sweep::tests::stuck::forced_paths", || {
+        let mut f = Fixture::new();
+        let elsewhere = f.home.join("elsewhere/delete-me--x");
+        put(&elsewhere.join("file"), "data");
+        put(&f.folder.join("a/delete-me--x/delete-me--in/file"), "data");
+        put(&f.folder.join("a/plain/file"), "data");
+        put(&f.folder.join("a/other"), "data");
+        symlink(f.home.join("elsewhere"), f.folder.join("link")).unwrap();
+        symlink(f.folder.join("a"), f.folder.join("same")).unwrap();
+        git(&f.folder, &["init", "-q", "--bare", "bare"]);
+        put(&f.folder.join("bare/refs/heads/delete-me--idea"), "data");
+        let absolute = elsewhere.to_str().unwrap();
+        for path in [
+            "",
+            ".",
+            "..",
+            "a",
+            "a/plain",
+            "a/other",
+            "../elsewhere/delete-me--x",
+            "a/../a/delete-me--x",
+            "a/./delete-me--x",
+            "a//delete-me--x",
+            "a/delete-me--x/",
+            "link/delete-me--x",
+            "same/delete-me--x",
+            "a/delete-me--x/delete-me--in",
+            "bare/refs/heads/delete-me--idea",
+            absolute,
+        ] {
+            refused(&force(&f.target(path)).unwrap(), AGAIN);
+        }
+        refused(
+            &force(&f.wish("a/delete-me--gone", "1:2:3:4")).unwrap(),
+            AGAIN,
+        );
+        // A link alone never gets a button.
+        symlink(&elsewhere, f.folder.join("delete-me--link")).unwrap();
+        refused(&force(&f.target("delete-me--link")).unwrap(), AGAIN);
+        assert!(f.folder.join("delete-me--link").is_symlink());
+        assert!(elsewhere.join("file").exists());
+
+        // Another item took the name, or somebody marked this one again.
+        let x = f.folder.join("a/delete-me--x");
+        fs::create_dir(x.join("closed")).unwrap();
+        set(&x.join("closed"), 0o000);
+        let offer = f.kept("a/delete-me--x").1.unwrap();
+        let old = f.wish(&offer.path, &offer.seen);
+        for path in ["a//delete-me--x", "a/./delete-me--x", "a/delete-me--x/"] {
+            refused(&force(&f.wish(path, &old.seen)).unwrap(), AGAIN);
+        }
+        let nested = x.join("delete-me--in/file");
+        fs::write(&nested, "edited after preview").unwrap();
+        refused(&force(&old).unwrap(), AGAIN);
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "edited after preview");
+        let offer = f.kept("a/delete-me--x").1.unwrap();
+        let old = f.wish(&offer.path, &offer.seen);
+        fs::rename(&x, f.folder.join("a/back")).unwrap();
+        put(&x.join("file"), "new");
+        refused(&force(&old).unwrap(), AGAIN);
+        fs::remove_dir_all(&x).unwrap();
+        fs::rename(f.folder.join("a/back"), &x).unwrap();
+        set(&x, 0o755);
+        refused(&force(&old).unwrap(), AGAIN);
+        // Nobody touches the mode of an item that is not the one.
+        assert_eq!(mode(&x), 0o755);
+
+        // The settings changed, or the space deletes nothing.
+        let mut target = f.target("a/delete-me--x");
+        target.space.interval = 30;
+        assert!(force(&target).is_err());
+        f.cfg.level = Level::Never;
+        store(&[&f.cfg]);
+        assert!(f.preview().force.iter().all(Option::is_none));
+        let error = force(&f.target("a/delete-me--x")).err().unwrap();
+        assert!(error.to_string().contains("never deletes"));
+        assert!(x.join("delete-me--in/file").exists());
+    });
+}
+
+#[test]
+fn forced_on_a_drive() {
+    in_home("sweep::tests::stuck::forced_on_a_drive", || {
+        let mut f = used::Fixture::new();
+        let on = |f: &used::Fixture, path: &str| {
+            store(&[&f.cfg]);
+            let preview = run_in(
+                &f.cfg,
+                false,
+                &moment(now() + 7200),
+                rustix::fs::stat(settings::config()).unwrap(),
+                directory(&f.folder).unwrap(),
+                Some(f.drive()),
+            )
+            .unwrap();
+            let seen = preview
+                .force
+                .into_iter()
+                .flatten()
+                .find(|o| o.path == path)
+                .map(|o| o.seen)
+                .unwrap_or_default();
+            let target = Force {
+                space: f.cfg.clone(),
+                path: path.into(),
+                seen,
+            };
+            let config = rustix::fs::stat(settings::config()).unwrap();
+            let root = directory(&f.folder).unwrap();
+            force_in(&target, config, root, Some(f.drive())).unwrap()
+        };
+        // Shared folders keep what other programs may look for by its name.
+        f.put("tmp/delete-me--a/file");
+        pipe(&f.folder.join("tmp/delete-me--a/pipe"));
+        f.put("tmp/delete-me--b/x.lock");
+        f.put("tmp/delete-me--c/in/file");
+        for (item, part) in [("a", LINKS), ("b", "This folder contains session files.")] {
+            let path = format!("tmp/delete-me--{item}");
+            let (reason, offer) = found(&f.sweep().unwrap(), &path);
+            assert!(reason.contains(part) && offer.is_none(), "{reason}");
+            refused(&on(&f, &path), part);
+        }
+        assert!(!f.folder.join("tmp/delete-me--c").exists());
+        f.put("tmp/delete-me--c/in/file");
+        set(&f.folder.join("tmp/delete-me--c/in"), 0o000);
+        assert_eq!(on(&f, "tmp/delete-me--c").ready, 1);
+
+        // Another scratch space is inside.
+        let inner = f.put("work/delete-me--d/space/file");
+        let inner = inner.parent().unwrap();
+        let id = file_id(&directory(inner).unwrap()).unwrap();
+        f.cfg.skip.insert("work/delete-me--d/space".into(), id);
+        refused(&on(&f, "work/delete-me--d"), OWN);
+        assert!(inner.join("file").exists());
+        // The user switched the folder off.
+        f.put("other/delete-me--e/file");
+        f.prefer("other", "");
+        refused(&on(&f, "other/delete-me--e"), AGAIN);
+        assert!(f.folder.join("other/delete-me--e/file").exists());
+        f.put("delete-me--f");
+        refused(&on(&f, "delete-me--f"), AGAIN);
+    });
+}
+
+#[test]
+fn changes_while_opening() {
+    in_home("sweep::tests::stuck::changes_while_opening", || {
+        let f = Fixture::new();
+        let name = Path::new("delete-me--tree");
+        let top = f.folder.join(name);
+        put(&top.join("closed/file"), "hidden");
+        let visible = top.join("visible");
+        put(&visible, "original");
+        set(&top.join("closed"), 0o000);
+        let mut run = f.run();
+        let parent = directory(&f.folder).unwrap();
+        let fd = child(&parent, name, OFlags::PATH).unwrap();
+        let before = rustix::fs::fstat(&fd).unwrap();
+        let mut item = Item::default();
+        assert!(run.used(name, &[]).is_none());
+        run.inspect(&fd, &mut item, 0, Git::Find).unwrap();
+        assert!(item.partial);
+        put(&visible, "new work");
+        let error = run
+            .remove_confirmed(&parent, name, &fd, &before, &item)
+            .unwrap_err();
+        assert_eq!(error.to_string(), CHANGED);
+        assert_eq!(fs::read_to_string(visible).unwrap(), "new work");
+        assert!(top.join("closed/file").exists());
+    });
+}
+
+/// Files of a container belong to another user number.
+#[test]
+fn forced_with_other_owner() {
+    // A sandbox has no other user numbers to give out.
+    const NAME: &str = "sweep::tests::stuck::forced_with_other_owner";
+    in_home_with(NAME, false, || {
+        let f = Fixture::new();
+        let file = f.folder.join("delete-me--x/in/file");
+        put(&file, "data");
+        let owner = |id: &str| {
+            Command::new("/usr/bin/unshare")
+                .args(["-U", "--map-auto", "--map-root-user", "chown", id])
+                .arg(&file)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !owner("5") {
+            eprintln!("skipped: no container users on this machine");
+            return;
+        }
+        let (reason, offer) = f.kept("delete-me--x");
+        assert!(reason.contains("Another user owns this item."), "{reason}");
+        assert_eq!(offer, None);
+        let report = force(&f.target("delete-me--x")).unwrap();
+        refused(&report, "Another user owns this item.");
+        assert!(file.exists() && owner("0"));
+    });
+}

@@ -103,14 +103,15 @@ fn execute() -> Result<serde_json::Value> {
         Some("save") => return Ok(json!(spaces::save(input()?)?)),
         Some("remove") => return Ok(json!(spaces::remove(input()?)?)),
         Some("status") => return spaces::status(),
-        Some("preview" | "run" | "clean") => (),
+        Some("preview" | "run" | "clean" | "force") => (),
         _ => {
             return Err(Error::other(
-                "Expected status, places, add, save, remove, preview, clean or run.",
+                "Expected status, places, add, save, remove, preview, clean, force or run.",
             ))
         }
     }
     let store = Store::load()?;
+    let mut target = None;
     let space = if op == "run" {
         // The timer of the first space names no ID.
         let id = std::env::args_os().nth(2);
@@ -120,7 +121,12 @@ fn execute() -> Result<serde_json::Value> {
             _ => return Ok(json!(null)),
         }
     } else {
-        let space = input::<Settings>()?;
+        let space = if op == "force" {
+            let force = target.insert(input::<sweep::Force>()?);
+            force.space.clone()
+        } else {
+            input::<Settings>()?
+        };
         store.current(&space)?;
         space
     };
@@ -131,7 +137,10 @@ fn execute() -> Result<serde_json::Value> {
         None
     };
     idle()?;
-    let result = sweep::scan(&space, delete);
+    let result = match &target {
+        Some(target) => sweep::force(target),
+        None => sweep::scan(&space, delete),
+    };
     if delete {
         let summary = match &result {
             Ok(report) => report.summary(),

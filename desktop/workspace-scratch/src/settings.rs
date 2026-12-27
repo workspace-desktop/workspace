@@ -127,10 +127,8 @@ fn private_members(uid: u32, gid: u32, users: &str, group: &str) -> bool {
 }
 
 pub fn private_dir(dir: &File, st: &rustix::fs::Stat) -> bool {
-    use rustix::{
-        fs::{fgetxattr_query, OFlags},
-        io::Errno,
-    };
+    use rustix::{fs::getxattr_query, io::Errno};
+    use std::os::fd::AsRawFd;
     static PRIVATE: OnceLock<Option<u32>> = OnceLock::new();
     if st.st_uid != rustix::process::getuid().as_raw() || st.st_mode & 0o002 != 0 {
         return false;
@@ -142,13 +140,11 @@ pub fn private_dir(dir: &File, st: &rustix::fs::Stat) -> bool {
         return false;
     }
     // With an access ACL, the group write bit is a mask that may grant
-    // write access to named users. O_PATH alone cannot read attributes.
-    let Ok(readable) = crate::sweep::child(dir, Path::new("."), OFlags::RDONLY | OFlags::DIRECTORY)
-    else {
-        return false;
-    };
+    // write access to named users. Check the pinned folder even when
+    // the owner cannot open it for reading.
+    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
     matches!(
-        fgetxattr_query(readable, "system.posix_acl_access"),
+        getxattr_query(path, "system.posix_acl_access"),
         Err(Errno::NODATA | Errno::OPNOTSUPP)
     )
 }
