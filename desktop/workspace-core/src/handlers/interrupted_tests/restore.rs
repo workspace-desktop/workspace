@@ -857,27 +857,35 @@ fn a_window_does_not_pass_through_the_open_workspace() {
     });
 }
 
-/// The app maximises its window while the user drags it. When that ends the window goes back to
-/// its place in the group.
+/// The app maximises its window while the user drags it, and draws that before or after the
+/// drop. When that ends the window goes back to its place in the group.
 #[test]
 fn a_window_maximised_during_a_drag_keeps_its_place_in_the_group() {
     with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
-        let mut desk = Desk::new("chill");
-        let all = [0; 3].map(|_| opens(&mut desk, "DP-1"));
-        desk.glide();
-        let places = |desk: &Desk| all.each_ref().map(|(_, w)| rect(desk, w));
-        let before = places(&desk);
-        let (slot, first) = &all[0];
-        let at = before[0].loc + Point::from((40, 40));
-        desk.drag(first, (at.x.into(), at.y.into()));
-        desk.windows[*slot].2.set_maximized();
-        desk.pump();
-        desk.button(ButtonState::Released);
-        desk.pump();
-        desk.draw(*slot);
-        settle(&mut desk);
-        fills(&mut desk, *slot, first, Maximised, false);
-        desk.glide();
-        assert_eq!(places(&desk), before);
+        for (i, early) in [0, 1, 2].map(|i| [(i, true), (i, false)]).concat() {
+            let case = format!("window {i}, draws early {early}");
+            let mut desk = Desk::new("chill");
+            let all = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+            desk.glide();
+            let places = |desk: &Desk| all.each_ref().map(|(_, w)| rect(desk, w));
+            let before = places(&desk);
+            let (slot, window) = &all[i];
+            let at = before[i].loc + Point::from((40, 40));
+            desk.drag(window, (at.x.into(), at.y.into()));
+            desk.windows[*slot].2.set_maximized();
+            desk.pump();
+            if early {
+                desk.draw(*slot);
+            }
+            desk.button(ButtonState::Released);
+            desk.pump();
+            desk.draw(*slot);
+            settle(&mut desk);
+            let full = desk.state().maximize_area_for("DP-1");
+            assert_eq!(rect(&desk, window), full, "{case}");
+            fills(&mut desk, *slot, window, Maximised, false);
+            desk.glide();
+            assert_eq!(places(&desk), before, "{case}");
+        }
     });
 }

@@ -1486,12 +1486,9 @@ impl WorkspaceCore {
     /// [`Self::move_window_to_workspace`], a hidden one, on the screen `name`.
     pub(crate) fn move_window_to(&mut self, window: &Window, target: usize, name: Option<&str>) {
         // The user chose its workspace: it stays there when its old screen returns, and when
-        // it had one to itself so far. There it is the tile or the float that it was before.
+        // it had one to itself so far.
         self.forget_away(window);
         if self.workspace_of(window) != Some(target) {
-            if let Some((placement, _)) = layout::take_home_placement(window) {
-                layout::set_placement(window, placement);
-            }
             self.forget_home(window);
         }
         let on = self.screen_of_window(window);
