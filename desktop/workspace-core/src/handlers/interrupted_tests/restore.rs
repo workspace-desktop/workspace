@@ -2159,8 +2159,12 @@ fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
 fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
     let kinds = ["tiled", "smeary", "mixed", "chill", "floating"];
     with_test_layout(serde_json::json!({}), || {
-        for (kind, notes) in kinds.map(|k| [(k, false), (k, true)]).concat() {
-            let case = format!("{kind}, {notes}");
+        for ((first, kind), notes) in ["tiled", "smeary", "mixed"]
+            .into_iter()
+            .flat_map(|first| kinds.map(|kind| (first, kind)))
+            .flat_map(|it| [(it, false), (it, true)])
+        {
+            let case = format!("{first}, {kind}, {notes}");
             let mut desk = Desk::new("floating");
             let (slot, window) = floats(&mut desk, "DP-1");
             desk.draw_as(slot, (2800, 1100));
@@ -2169,7 +2173,7 @@ fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
             settle(&mut desk);
             assert_eq!(desk.screen(&window), None, "{case}");
             let id = window_state(&window).unwrap().id;
-            for kind in ["tiled", kind, "tiled"] {
+            for kind in [first, kind, "tiled"] {
                 let kind = LayoutKind::from_mode(kind).unwrap();
                 desk.state().set_workspace_layout_by_user(0, kind);
                 desk.pump();

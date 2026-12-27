@@ -600,15 +600,26 @@ impl WorkspaceCore {
     }
 
     /// A tile whose app has not drawn its size yet can reach over the next screen with its
-    /// picture. It stays on its own screen until the app draws, as after a move to it.
+    /// picture. It stays on its own screen until the app draws, as after a move to it. A lane
+    /// can be out of view: what counts is where [`layout::unscroll`] would put it.
     fn hold_tiles(&mut self) {
         let mut tiles = Vec::new();
         for window in self.space.elements().filter(|w| self.is_tile(w)) {
             let drawn = window.geometry().size;
-            let other = self
-                .output_under_window(window)
-                .is_some_and(|on| on != self.layout_output_for_window(window));
-            if other && layout::asked_size(window).is_some_and(|asked| asked != drawn) {
+            if layout::asked_size(window).is_none_or(|asked| asked == drawn) {
+                continue;
+            }
+            let name = self.layout_output_for_window(window);
+            let screen = self.space.outputs().find(|o| o.name() == name);
+            let screen = screen.and_then(|o| self.space.output_geometry(o));
+            let (Some(screen), Some(loc)) = (screen, self.space.element_location(window)) else {
+                continue;
+            };
+            let mut picture = Rectangle::new(loc, drawn);
+            if self.strip_screen(window, loc).is_some() {
+                picture = crate::screenfit::moved_inside(picture, screen);
+            }
+            if !screen.contains(crate::udev::rect_center(picture)) {
                 let held = layout::Held {
                     drawn,
                     sized: true,
