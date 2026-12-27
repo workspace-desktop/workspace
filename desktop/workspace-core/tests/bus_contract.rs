@@ -15,15 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_lite::StreamExt;
 use smithay::reexports::calloop::{
     channel::{channel, Event},
     EventLoop,
 };
 use workspace_core::bus::{self, DbusCmd, SharedState, CORE_PATH, WORKSPACES_PATH};
-use zbus::blocking::proxy::Builder as ProxyBuilder;
-use zbus::blocking::{Connection, Proxy};
-use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedValue;
+use zbus::block_on;
+use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
+use zbus::{Connection, OwnedVariant, Proxy};
 
 /// Stand-in for the compositor: single source of truth for the active workspace.
 struct Driver {
@@ -54,7 +54,7 @@ fn shell_bus_contract_roundtrip() {
 
     // Skip only when there is genuinely no session bus; any other startup failure
     // is a real regression and must fail the test (not silently "skip").
-    if zbus::blocking::Connection::session().is_err() {
+    if block_on(Connection::session()).is_err() {
         eprintln!("no session bus available; skipping bus contract test");
         return;
     }
@@ -128,20 +128,20 @@ fn shell_bus_contract_roundtrip() {
     });
 
     // ---- Client side ----
-    let client = Connection::session().expect("client session bus");
-    let ws = Proxy::new(
+    let client = block_on(Connection::session()).expect("client session bus");
+    let ws = block_on(Proxy::new(
         &client,
         test_name.as_str(),
         WORKSPACES_PATH,
         "org.workspacedesktop.Workspaces1",
-    )
+    ))
     .unwrap();
-    let core = Proxy::new(
+    let core = block_on(Proxy::new(
         &client,
         test_name.as_str(),
         CORE_PATH,
         "org.workspacedesktop.Core1",
-    )
+    ))
     .unwrap();
 
     // The voice process gets only its socket pair. The Core bus says whether a
@@ -155,14 +155,14 @@ fn shell_bus_contract_roundtrip() {
         bus::WINDOWS_PATH,
         "/org/workspacedesktop",
     ] {
-        let proxy = Proxy::new(
+        let proxy = block_on(Proxy::new(
             &client,
             test_name.as_str(),
             path,
             "org.freedesktop.DBus.Introspectable",
-        )
+        ))
         .unwrap();
-        let mut xml: String = proxy.call("Introspect", &()).unwrap();
+        let mut xml: String = block_on(proxy.call("Introspect", &())).unwrap();
         // The doc comments are in there too. Only the interface counts.
         while let Some(start) = xml.find("<!--") {
             let end = xml[start..].find("-->").unwrap();
@@ -211,17 +211,17 @@ fn shell_bus_contract_roundtrip() {
     }
 
     // Initial property value.
-    let active0: u32 = ws.get_property("ActiveWorkspace").unwrap();
+    let active0: u32 = block_on(ws.get_property("ActiveWorkspace")).unwrap();
     assert_eq!(active0, 0, "initial ActiveWorkspace");
 
     // Subscribe to ActiveChanged before triggering it.
-    let mut signals = ws.receive_signal("ActiveChanged").unwrap();
+    let mut signals = block_on(ws.receive_signal("ActiveChanged")).unwrap();
 
     // Write path: Activate(2).
-    ws.call::<_, _, ()>("Activate", &2u32).unwrap();
+    block_on(ws.call::<_, _, ()>("Activate", &2u32)).unwrap();
 
     // Signal arrives carrying the new id.
-    let msg = signals.next().expect("ActiveChanged signal");
+    let msg = block_on(signals.next()).expect("ActiveChanged signal");
     let sig_id: u32 = msg.body().deserialize().unwrap();
     assert_eq!(sig_id, 2, "ActiveChanged payload");
 
@@ -230,7 +230,7 @@ fn shell_bus_contract_roundtrip() {
     // absorb the bus -> calloop -> emit hop.
     let deadline = Instant::now() + Duration::from_secs(2);
     let snap = loop {
-        let snap: HashMap<String, OwnedValue> = core.call("GetSnapshot", &()).unwrap();
+        let snap: HashMap<String, OwnedVariant> = block_on(core.call("GetSnapshot", &())).unwrap();
         let a = u32::try_from(snap["active_workspace"].try_clone().unwrap()).unwrap();
         if a == 2 {
             break snap;
@@ -249,20 +249,17 @@ fn shell_bus_contract_roundtrip() {
     // live consumers like bar.js use ActiveChanged, not the property.
     let ws_live = ProxyBuilder::<Proxy>::new(&client)
         .destination(test_name.as_str())
-        .unwrap()
         .path(WORKSPACES_PATH)
-        .unwrap()
         .interface("org.workspacedesktop.Workspaces1")
-        .unwrap()
         .cache_properties(CacheProperties::No)
-        .build()
-        .unwrap();
-    let active_live: u32 = ws_live.get_property("ActiveWorkspace").unwrap();
+        .build();
+    let ws_live = block_on(ws_live).unwrap();
+    let active_live: u32 = block_on(ws_live.get_property("ActiveWorkspace")).unwrap();
     assert_eq!(active_live, 2, "live (uncached) ActiveWorkspace");
 
     // Wrap-around: Activate(count) -> 0.
-    ws.call::<_, _, ()>("Activate", &count).unwrap();
-    let msg = signals.next().expect("ActiveChanged signal (wrap)");
+    block_on(ws.call::<_, _, ()>("Activate", &count)).unwrap();
+    let msg = block_on(signals.next()).expect("ActiveChanged signal (wrap)");
     let sig_id: u32 = msg.body().deserialize().unwrap();
     assert_eq!(sig_id, 0, "wrap-around to 0");
 
@@ -273,35 +270,28 @@ fn shell_bus_contract_roundtrip() {
     // The name check comes first — an unknown state is InvalidArgs before any
     // privilege check — and a known one is carried to the compositor as
     // DbusCmd::SetWindowState. (What the compositor then does needs a window.)
-    let windows = Proxy::new(
+    let windows = block_on(Proxy::new(
         &client,
         test_name.as_str(),
         workspace_core::bus::WINDOWS_PATH,
         "org.workspacedesktop.Windows1",
-    )
+    ))
     .unwrap();
-    let unknown = windows.call::<_, _, ()>("SetState", &(1u32, "sideways", true));
+    let unknown = block_on(windows.call::<_, _, ()>("SetState", &(1u32, "sideways", true)));
     match unknown {
-        Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.InvalidArgs",
-            "unknown state name"
-        ),
+        Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::InvalidArgs(_)) => {}
         other => panic!("SetState(sideways) should be InvalidArgs, got {other:?}"),
     }
     // This test binary lives next to the compositor's own build output, which the
     // authorisation rule treats as a shell component — so a known state goes
     // through, and must arrive on the compositor side as SetWindowState.
-    windows
-        .call::<_, _, ()>("SetState", &(1u32, "minimized", true))
+    block_on(windows.call::<_, _, ()>("SetState", &(1u32, "minimized", true)))
         .expect("SetState(minimized) from a component");
-    windows
-        .call::<_, _, ()>("SetState", &(1u32, "compositor-fullscreen", true))
+    block_on(windows.call::<_, _, ()>("SetState", &(1u32, "compositor-fullscreen", true)))
         .expect("SetState(compositor-fullscreen) from a component");
-    windows
-        .call::<_, _, ()>("SetState", &(1u32, "snapped-left", true))
+    block_on(windows.call::<_, _, ()>("SetState", &(1u32, "snapped-left", true)))
         .expect("SetState(snapped-left) from a component");
-    let panels: Vec<String> = core.get_property("Panels").unwrap();
+    let panels: Vec<String> = block_on(core.get_property("Panels")).unwrap();
     assert!(panels.is_empty(), "no panel is open without a compositor");
     let deadline = Instant::now() + Duration::from_secs(2);
     while !set_state_seen.load(Ordering::SeqCst) {
@@ -311,7 +301,7 @@ fn shell_bus_contract_roundtrip() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    core.call::<_, _, ()>("ReloadInput", &()).unwrap();
+    block_on(core.call::<_, _, ()>("ReloadInput", &())).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !reload_seen.load(Ordering::SeqCst) {
         assert!(
@@ -323,25 +313,27 @@ fn shell_bus_contract_roundtrip() {
 
     // Core1.BlurActive: false until the compositor says otherwise, and a flip
     // reaches clients as PropertiesChanged.
-    let blur0: bool = core.get_property("BlurActive").unwrap();
+    let blur0: bool = block_on(core.get_property("BlurActive")).unwrap();
     assert!(!blur0, "BlurActive starts false");
-    let watcher = Proxy::new(
+    let watcher = block_on(Proxy::new(
         &client,
         test_name.clone(),
         CORE_PATH,
         "org.workspacedesktop.Core1",
-    )
+    ))
     .unwrap();
-    let changes = watcher.receive_property_changed::<bool>("BlurActive");
+    let mut changes = block_on(watcher.receive_property_changed::<bool>("BlurActive"));
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // The stream may start with the value the proxy already had.
-        for c in changes {
-            if c.get().unwrap_or(false) {
-                let _ = seen_tx.send(());
-                return;
+        block_on(async {
+            // The stream may start with the value the proxy already had.
+            while let Some(c) = changes.next().await {
+                if c.get().await.unwrap_or(false) {
+                    let _ = seen_tx.send(());
+                    return;
+                }
             }
-        }
+        })
     });
     shared.set_blur_active(true);
     bus::emit_blur_active_changed(&conn).expect("emit BlurActive change");
@@ -351,17 +343,19 @@ fn shell_bus_contract_roundtrip() {
 
     // Core1.ScreencastActive: false at start, and a flip reaches clients as
     // PropertiesChanged.
-    let cast0: bool = core.get_property("ScreencastActive").unwrap();
+    let cast0: bool = block_on(core.get_property("ScreencastActive")).unwrap();
     assert!(!cast0, "ScreencastActive starts false");
-    let changes = watcher.receive_property_changed::<bool>("ScreencastActive");
+    let mut changes = block_on(watcher.receive_property_changed::<bool>("ScreencastActive"));
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for c in changes {
-            if c.get().unwrap_or(false) {
-                let _ = seen_tx.send(());
-                return;
+        block_on(async {
+            while let Some(c) = changes.next().await {
+                if c.get().await.unwrap_or(false) {
+                    let _ = seen_tx.send(());
+                    return;
+                }
             }
-        }
+        })
     });
     shared.set_screencast_active(true);
     bus::emit_screencast_active_changed(&conn).expect("emit ScreencastActive change");
@@ -379,7 +373,7 @@ fn shell_bus_contract_roundtrip() {
 /// compositor or test on the same bus took the live session's name.
 #[test]
 fn shell_bus_name_cannot_be_replaced() {
-    if zbus::blocking::Connection::session().is_err() {
+    if block_on(Connection::session()).is_err() {
         eprintln!("no session bus available; skipping");
         return;
     }
@@ -395,10 +389,10 @@ fn shell_bus_name_cannot_be_replaced() {
         Err(_) => panic!("shell bus thread died before publishing a connection"),
     };
 
-    let other = Connection::session().expect("second session bus connection");
+    let other = block_on(Connection::session()).expect("second session bus connection");
     let flags =
-        zbus::fdo::RequestNameFlags::ReplaceExisting | zbus::fdo::RequestNameFlags::DoNotQueue;
-    let reply = other.request_name_with_flags(test_name.as_str(), flags);
+        zbus::fdo::RequestNameFlags::REPLACE_EXISTING | zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
+    let reply = block_on(other.request_name_with_flags(test_name.as_str(), flags));
     assert!(
         !matches!(
             reply,
@@ -408,10 +402,9 @@ fn shell_bus_name_cannot_be_replaced() {
         "another connection took the shell bus name: {reply:?}"
     );
 
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&other).expect("bus proxy");
-    let owner = dbus
-        .get_name_owner(test_name.as_str().try_into().expect("valid bus name"))
-        .expect("the name still has an owner");
+    let dbus = block_on(zbus::fdo::DBusProxy::new(&other)).expect("bus proxy");
+    let owner = dbus.get_name_owner(test_name.as_str().try_into().expect("valid bus name"));
+    let owner = block_on(owner).expect("the name still has an owner");
     assert_eq!(
         owner.as_str(),
         conn.unique_name().expect("unique name").as_str()

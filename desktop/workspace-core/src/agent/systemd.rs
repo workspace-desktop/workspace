@@ -1,7 +1,7 @@
 use super::DEADLINE;
 use futures_lite::{future, StreamExt};
 use std::future::Future;
-use zbus::{zvariant::OwnedObjectPath, Message, Proxy};
+use zbus::{fdo, Message, OwnedObjectPath, Proxy};
 
 async fn manager() -> zbus::Result<Proxy<'static>> {
     Proxy::new(
@@ -43,14 +43,14 @@ pub(super) fn freeze(slice: &str) -> zbus::Result<()> {
 }
 
 pub(super) fn thaw(slice: &str) -> zbus::Result<()> {
-    const GONE: [&str; 3] = [
+    const GONE: [&str; 2] = [
         "org.freedesktop.systemd1.NoSuchUnit",
         "org.freedesktop.systemd1.UnitInactive",
-        "org.freedesktop.DBus.Error.NotSupported",
     ];
     match bounded(async { manager().await?.call("ThawUnit", &(slice,)).await }) {
         // All apps have ended, or this system cannot freeze them.
         Err(zbus::Error::MethodError(name, _, _)) if GONE.contains(&name.as_str()) => Ok(()),
+        Err(zbus::Error::FDO(e)) if matches!(*e, fdo::Error::NotSupported(_)) => Ok(()),
         result => result,
     }
 }

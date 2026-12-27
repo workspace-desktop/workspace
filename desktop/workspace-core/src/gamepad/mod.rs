@@ -1109,7 +1109,7 @@ impl WorkspaceCore {
                     if locked.load(std::sync::atomic::Ordering::Acquire) {
                         continue;
                     }
-                    match async_io::block_on(offer(&marker)) {
+                    match zbus::block_on(offer(&marker)) {
                         Ok(true) => {
                             let _ = tx.send(Msg::OpenSettings);
                             return;
@@ -1134,14 +1134,14 @@ fn offer_marker() -> Option<PathBuf> {
 /// Show the offer. `true` when the user wants to set it up.
 async fn offer(marker: &Path) -> zbus::Result<bool> {
     use futures_lite::StreamExt;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
     const NAME: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
     let conn = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new(&conn, NAME, PATH, NAME).await?;
     let mut actions = proxy.receive_signal("ActionInvoked").await?;
     let mut closed = proxy.receive_signal("NotificationClosed").await?;
-    let hints = std::collections::HashMap::from([("urgency", Value::from(1u8))]);
+    let hints = std::collections::HashMap::from([("urgency", Variant::from(1u8))]);
     let id: u32 = proxy
         .call(
             "Notify",

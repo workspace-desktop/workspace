@@ -1368,7 +1368,17 @@ pub fn on_commit(window: &Window) {
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
         note_picture(window);
+    } else if !shows_old_picture(window) {
+        if let Some(drawn) = window.user_data().get::<DrawnFilling>() {
+            drawn.0.take();
+        }
     }
+}
+
+/// Whether the size that `window` has for the compositor is that of such an old picture.
+pub fn has_old_size(window: &Window) -> bool {
+    let drawn = window.user_data().get::<DrawnFilling>();
+    drawn.is_some_and(|d| d.0.borrow().is_some())
 }
 
 /// `window` is about to have another size than the one in the picture it has now.

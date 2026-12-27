@@ -137,7 +137,7 @@ pub(crate) struct Lock {
     surfaces: Vec<(Output, LockSurface, (u32, u32))>,
     pub(crate) restore: Option<WlSurface>,
     pub(crate) sleeping: bool,
-    pub(crate) inhibitor: Option<zbus::zvariant::OwnedFd>,
+    pub(crate) inhibitor: Option<zbus::OwnedFd>,
     pub(crate) held_buttons: std::collections::HashSet<(String, u32)>,
     pub(crate) released_buttons: std::collections::HashSet<(String, u32)>,
     drained: Vec<u32>,
@@ -212,7 +212,7 @@ impl WorkspaceCore {
         self.start_locker();
     }
 
-    pub(crate) fn prepare_for_sleep(&mut self, fd: Option<zbus::zvariant::OwnedFd>) {
+    pub(crate) fn prepare_for_sleep(&mut self, fd: Option<zbus::OwnedFd>) {
         self.lock.sleeping = true;
         self.lock.inhibitor = fd;
         // A password check started before suspend may complete after resume.

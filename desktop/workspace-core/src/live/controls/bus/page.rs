@@ -515,7 +515,7 @@ async fn listen(
         let mut count = 0;
         let mut over = inbox.len() > BACKLOG || since.elapsed() > LATE;
         over |= !replies.is_empty() && begun.elapsed() > START;
-        while let Some(m) = inbox.next(&ears.socket).await? {
+        while let Some(m) = inbox.next()? {
             let h = m.header();
             if h.message_type() != Type::Signal {
                 let waits = replies.len();
@@ -551,8 +551,8 @@ async fn listen(
                 String,
                 i32,
                 i32,
-                zbus::zvariant::OwnedValue,
-                HashMap<String, zbus::zvariant::OwnedValue>,
+                zbus::OwnedVariant,
+                HashMap<String, zbus::OwnedVariant>,
             );
             let Ok((kind, _, _, child, _)) = m.body().deserialize::<Event>() else {
                 continue;
@@ -706,7 +706,7 @@ impl Inbox {
     }
 
     /// The next whole message, if one is there.
-    async fn next(&mut self, s: &Socket) -> Result<Option<Message>> {
+    fn next(&mut self) -> Result<Option<Message>> {
         let Some(head) = self.0.get(..16).and_then(|h| <&[u8; 16]>::try_from(h).ok()) else {
             return Ok(None);
         };
@@ -714,11 +714,7 @@ impl Inbox {
         if self.0.len() < n {
             return Ok(None);
         }
-        // zbus takes this one message from the buffer and reads nothing.
-        let m = s
-            .clone()
-            .receive_message(0, &mut self.0, &mut vec![])
-            .await?;
+        let m = Message::from_parts(self.0.drain(..n).collect(), &mut vec![])?;
         if m.header().unix_fds().unwrap_or(0) != 0 {
             return Err("fd".into());
         }
@@ -790,7 +786,7 @@ impl Bus {
 
 impl Bus {
     async fn name(&self, peer: &str, path: &str) -> Result<String> {
-        let name: zbus::zvariant::OwnedValue = self
+        let name: zbus::OwnedVariant = self
             .call(peer, path, PROPS, "Get", &(ACCESS, "Name"))
             .await?;
         Ok(String::try_from(name)?)
@@ -1168,7 +1164,7 @@ impl Bus {
     }
 
     async fn parent(&self, peer: &str, path: &str) -> Result<String> {
-        let parent: zbus::zvariant::OwnedValue = self
+        let parent: zbus::OwnedVariant = self
             .call(peer, path, PROPS, "Get", &(ACCESS, "Parent"))
             .await?;
         Ok(<(String, OwnedObjectPath)>::try_from(parent)?.1.to_string())

@@ -103,7 +103,7 @@ impl Seen {
             }
             "GetExtents" => told.area = body.deserialize().ok(),
             "Get" => {
-                let name = body.deserialize::<zbus::zvariant::OwnedValue>().ok();
+                let name = body.deserialize::<zbus::OwnedVariant>().ok();
                 let name = name.and_then(|v| String::try_from(v).ok());
                 // The main thread reads it, so it may not be long.
                 told.name = name.map(|n| page::cut(n, page::LABEL).0);
@@ -221,7 +221,7 @@ impl Question {
                 return Ok(false);
             }
             if let Some(name) = &old.name {
-                let now: zbus::zvariant::OwnedValue = bus
+                let now: zbus::OwnedVariant = bus
                     .call(&peer, path, PROPS, "Get", &(ACCESS, "Name"))
                     .await?;
                 if page::cut(String::try_from(now)?, page::LABEL).0 != *name {
@@ -275,7 +275,7 @@ impl Question {
                 break;
             };
             pressable |= active(role);
-            let parent: Result<zbus::zvariant::OwnedValue> = bus
+            let parent: Result<zbus::OwnedVariant> = bus
                 .call(peer, &path, PROPS, "Get", &(ACCESS, "Parent"))
                 .await;
             let Some((_, next)) = parent
@@ -628,7 +628,7 @@ pub(in crate::live) mod fake {
         daemon: Child,
         pub socket: PathBuf,
         address: Address,
-        _app: Option<zbus::blocking::Connection>,
+        _app: Option<zbus::Connection>,
         listeners: Listeners,
         pub peer: String,
         page: Page,
@@ -660,7 +660,7 @@ pub(in crate::live) mod fake {
             let address = lines.next().unwrap().unwrap();
             let page = Page::default();
             let url = Address::default();
-            let mut app = zbus::blocking::connection::Builder::address(address.as_str()).unwrap();
+            let mut app = zbus::connection::Builder::address(address.as_str());
             let paths = [
                 "/window",
                 "/button",
@@ -683,31 +683,24 @@ pub(in crate::live) mod fake {
             for path in paths.iter().chain(places()).copied() {
                 app = app
                     .serve_at(path, Access(page.clone(), path))
-                    .unwrap()
                     .serve_at(path, Component(Access(page.clone(), path)))
-                    .unwrap()
-                    .serve_at(path, Collection(Access(page.clone(), path)))
-                    .unwrap();
+                    .serve_at(path, Collection(Access(page.clone(), path)));
             }
             for path in ["/page", "/doc", "/doc2", "/bubbledoc"] {
-                app = app.serve_at(path, Document(url.clone(), path)).unwrap();
+                app = app.serve_at(path, Document(url.clone(), path));
             }
             let texts = ["/field", "/entry", "/button", "/text", "/text2"];
             for path in texts.iter().chain(places()).copied() {
-                app = app
-                    .serve_at(path, Text(Access(page.clone(), path)))
-                    .unwrap();
+                app = app.serve_at(path, Text(Access(page.clone(), path)));
             }
             let link = Hyperlink(Access(page.clone(), "/button"));
-            let app = app.serve_at("/button", link).unwrap();
+            let app = app.serve_at("/button", link);
             let listeners = Listeners::default();
             let registry = Registry(listeners.clone());
             let app = app
                 .serve_at("/org/a11y/atspi/registry", registry)
-                .unwrap()
-                .name("org.a11y.atspi.Registry")
-                .unwrap();
-            let app = app.build().unwrap();
+                .name("org.a11y.atspi.Registry");
+            let app = zbus::block_on(app.build()).unwrap();
             Self {
                 socket: dir.join("bus"),
                 address: url,
@@ -725,7 +718,8 @@ pub(in crate::live) mod fake {
         /// Nobody takes the wish for events.
         pub fn drop_registry(&self) {
             let app = self._app.as_ref().unwrap();
-            assert!(app.release_name("org.a11y.atspi.Registry").unwrap());
+            let released = app.release_name("org.a11y.atspi.Registry");
+            assert!(zbus::block_on(released).unwrap());
         }
 
         /// A browser with a page at this address, and controls on the page.
@@ -849,13 +843,13 @@ pub(in crate::live) mod fake {
             if !self.listened() {
                 return false;
             }
-            let child = zbus::zvariant::ObjectPath::try_from(child).unwrap();
-            let child = zbus::zvariant::Value::from((String::new(), child));
-            let none: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+            let child = zbus::ObjectPath::try_from(child).unwrap();
+            let child = zbus::Variant::from((String::new(), child));
+            let none: HashMap<&str, zbus::Variant> = HashMap::new();
             let event = ("add:system", 0i32, 0i32, child, none);
             let signal = "org.a11y.atspi.Event.Object";
-            app.emit_signal(None::<&str>, parent, signal, "ChildrenChanged", &event)
-                .is_ok()
+            let sent = app.emit_signal(None::<&str>, parent, signal, "ChildrenChanged", &event);
+            zbus::block_on(sent).is_ok()
         }
 
         /// The app adds `n` children at once, as a busy page makes Firefox
@@ -864,15 +858,19 @@ pub(in crate::live) mod fake {
             let Some(app) = self._app.as_ref().filter(|_| self.listened()) else {
                 return false;
             };
-            let child = zbus::zvariant::ObjectPath::try_from("/button").unwrap();
-            let child = zbus::zvariant::Value::from((String::new(), child));
-            let none: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+            let child = zbus::ObjectPath::try_from("/button").unwrap();
+            let child = zbus::Variant::from((String::new(), child));
+            let none: HashMap<&str, zbus::Variant> = HashMap::new();
             let event = ("add:system", 0i32, 0i32, child, none);
             let signal = "org.a11y.atspi.Event.Object";
-            (0..n).all(|_| {
-                app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event)
-                    .is_ok()
+            zbus::block_on(async {
+                for _ in 0..n {
+                    app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event)
+                        .await?;
+                }
+                zbus::Result::Ok(())
             })
+            .is_ok()
         }
 
         /// One event that is longer than Core reads.
@@ -880,14 +878,14 @@ pub(in crate::live) mod fake {
             let Some(app) = self._app.as_ref().filter(|_| self.listened()) else {
                 return false;
             };
-            let child = zbus::zvariant::ObjectPath::try_from("/button").unwrap();
-            let child = zbus::zvariant::Value::from((String::new(), child));
+            let child = zbus::ObjectPath::try_from("/button").unwrap();
+            let child = zbus::Variant::from((String::new(), child));
             let long = "x".repeat(40_000);
-            let more = HashMap::from([("long", zbus::zvariant::Value::from(long))]);
+            let more = HashMap::from([("long", zbus::Variant::from(long))]);
             let event = ("add:system", 0i32, 0i32, child, more);
             let signal = "org.a11y.atspi.Event.Object";
-            app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event)
-                .is_ok()
+            let sent = app.emit_signal(None::<&str>, "/page", signal, "ChildrenChanged", &event);
+            zbus::block_on(sent).is_ok()
         }
 
         /// Wait until somebody listens. A busy computer takes a while.
@@ -914,14 +912,14 @@ pub(in crate::live) mod fake {
             let Some(app) = &self._app else {
                 return false;
             };
-            let Ok(daemon) = zbus::blocking::fdo::DBusProxy::new(app) else {
+            let Ok(daemon) = zbus::block_on(zbus::fdo::DBusProxy::new(app)) else {
                 return false;
             };
             let listeners = self.listeners.lock().unwrap().clone();
             listeners.into_iter().any(|(l, wants)| {
                 (wants || !only_wanting)
                     && zbus::names::BusName::try_from(l)
-                        .is_ok_and(|n| daemon.name_has_owner(n).unwrap_or(false))
+                        .is_ok_and(|n| zbus::block_on(daemon.name_has_owner(n)).unwrap_or(false))
             })
         }
 
@@ -943,7 +941,7 @@ pub(in crate::live) mod fake {
         pub fn leave(&mut self) {
             // Dropped only, it could stay on the bus for a moment.
             if let Some(app) = self._app.take() {
-                let _ = app.close();
+                let _ = zbus::block_on(app.close());
             }
         }
 
@@ -963,9 +961,8 @@ pub(in crate::live) mod fake {
                 .collect();
         }
 
-        /// Read the page as the helper does, through the relay.
-        pub fn read(&self) -> Seen {
-            let seen = Seen::default();
+        /// The helper's end of a new relay to this app.
+        pub fn relay(&self, seen: &Seen) -> (UnixStream, std::thread::JoinHandle<()>) {
             let grant = ControlGrant {
                 pid: std::process::id(),
                 socket: PathBuf::new(),
@@ -979,8 +976,7 @@ pub(in crate::live) mod fake {
                 },
             };
             let (helper, end) = UnixStream::pair().unwrap();
-            let (notes, peer) = (seen.clone(), self.peer.clone());
-            let socket = self.socket.clone();
+            let (notes, socket) = (seen.clone(), self.socket.clone());
             let relay = std::thread::spawn(move || {
                 async_io::block_on(async {
                     let bus = Bus::connect(&socket).await.unwrap();
@@ -995,6 +991,14 @@ pub(in crate::live) mod fake {
                     let _ = relay(end, bus, &grant, "/window".into(), node, &notes).await;
                 });
             });
+            (helper, relay)
+        }
+
+        /// Read the page as the helper does, through the relay.
+        pub fn read(&self) -> Seen {
+            let seen = Seen::default();
+            let (helper, relay) = self.relay(&seen);
+            let peer = self.peer.clone();
             let paths: Vec<_> = self.page.lock().unwrap().iter().map(|c| c.path).collect();
             async_io::block_on(async {
                 let s: Socket = Arc::new(Async::new(helper).unwrap());
@@ -1014,15 +1018,12 @@ pub(in crate::live) mod fake {
                             member: &'static str,
                             me: String| {
                     let m = Message::method_call(path, member)
-                        .unwrap()
                         .destination(dest)
-                        .unwrap()
-                        .interface(interface)
-                        .unwrap();
+                        .interface(interface);
                     if me.is_empty() {
                         m
                     } else {
-                        m.sender(me).unwrap()
+                        m.sender(me)
                     }
                 };
                 let at_bus =
@@ -1087,6 +1088,44 @@ mod tests {
         };
         assert!(told((5, 5, i32::MAX, i32::MAX)).contains((9, 9)));
         assert!(!told((i32::MIN, 5, i32::MIN, 9)).contains((9, 9)));
+    }
+
+    // live-tree connects with zbus, which sends its whole handshake at once.
+    #[test]
+    fn a_zbus_client_can_use_the_relay() {
+        let app = App::start((500, 400));
+        app.show(&[button("Send", (200, 180, 100, 40))]);
+        let (helper, relay) = app.relay(&Seen::default());
+        zbus::block_on(async {
+            let helper = zbus::connection::Builder::unix_stream(helper);
+            let helper = helper.build().await.unwrap();
+            let call = helper.call_method(
+                Some(DBUS),
+                PATH,
+                Some(DBUS),
+                "GetConnectionUnixProcessID",
+                &app.peer,
+            );
+            let pid: u32 = call.await.unwrap().body().deserialize().unwrap();
+            assert_eq!(pid, std::process::id());
+            let peer = Some(app.peer.as_str());
+            for (path, child) in [(ROOT, "/window"), ("/window", "/button")] {
+                for member in ["GetRole", "GetState"] {
+                    if path != ROOT {
+                        let answer = helper.call_method(peer, path, Some(ACCESS), member, &());
+                        answer.await.unwrap();
+                    }
+                }
+                let answer = helper.call_method(peer, path, Some(ACCESS), "GetChildren", &());
+                let children: Vec<(String, OwnedObjectPath)> =
+                    answer.await.unwrap().body().deserialize().unwrap();
+                assert_eq!(children[0].1.as_str(), child);
+            }
+            // The relay ends at a question about anything else on the bus.
+            let other = helper.call_method(Some(DBUS), PATH, Some(DBUS), "ListNames", &());
+            assert!(other.await.is_err());
+        });
+        relay.join().unwrap();
     }
 
     fn window() -> WindowInfo {

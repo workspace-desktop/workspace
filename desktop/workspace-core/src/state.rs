@@ -3123,7 +3123,7 @@ impl WorkspaceCore {
             output.map(|o| o.name())
         };
         let held = crate::layout::held_size(&self.reconcile_exempt, window);
-        let size = held.unwrap_or_else(|| window.geometry().size);
+        let size = held.unwrap_or_else(|| crate::layout::chill::size_ahead(window));
         let fills = crate::screenfit::fill_of(window).is_some();
         fills
             .then(|| on(loc))
