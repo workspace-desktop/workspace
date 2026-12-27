@@ -477,6 +477,9 @@ impl World {
             End::Toggles(monitor) => world.toggle(monitor),
         }
         world.draw();
+        // An empty workspace too many goes with the next change of the windows, or when Core
+        // next tells the bar about them, which depends on the time.
+        world.desk.state().ensure_workspace_invariant();
         seen.push(("at the end", world.seen()));
         for monitor in 0..3 {
             if !world.awake[monitor] {
@@ -484,9 +487,8 @@ impl World {
                 world.draw();
             }
         }
-        seen.push(("with every monitor", world.seen()));
-        // An empty workspace too many goes with the next change of the windows.
         world.desk.state().ensure_workspace_invariant();
+        seen.push(("with every monitor", world.seen()));
         let home = world.desk.state().active_workspace;
         let all = 0..world.desk.state().workspaces.len();
         for workspace in all.filter(|i| *i != home).chain([home]) {
