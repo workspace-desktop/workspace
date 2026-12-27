@@ -17,7 +17,7 @@ const SIDE: (f64, f64) = (1920.0, 400.0);
 const THREE: [(i32, i32); 3] = [(300, 200), (200, 300), (250, 100)];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum How {
+pub(super) enum How {
     Fullscreen,
     Maximised,
     /// Fullscreen, but the app does not know.
@@ -159,8 +159,16 @@ impl Group {
 
     /// The windows from left to right: one row in the middle of the screen, without gaps.
     fn row(&self) -> Vec<usize> {
+        self.row_on(None)
+    }
+
+    /// [`Self::row`] of the windows on the screen with the middle `screen`.
+    fn row_on(&self, screen: Option<(f64, f64)>) -> Vec<usize> {
+        let on = |rect: &Rect| screen.is_none_or(|s| s.0 as i32 / 1280 == rect.loc.x / 1280);
         let rects = self.rects().into_iter().enumerate();
-        let mut row: Vec<_> = rects.filter_map(|(i, rect)| Some((i, rect?))).collect();
+        let mut row: Vec<_> = rects
+            .filter_map(|(i, rect)| Some((i, rect.filter(on)?)))
+            .collect();
         row.sort_by_key(|(_, rect)| rect.loc.x);
         for pair in row.windows(2) {
             let gap = pair[1].1.loc.x - pair[0].1.loc.x - pair[0].1.size.w;
@@ -666,36 +674,21 @@ fn a_window_is_dragged_to_the_top_edge_while_another_one_is_missing() {
     });
 }
 
-/// It goes back to the screen that the drag came from. The group on the other one, where it
-/// was maximised, has no place for it, so nobody there moves when it closes.
+/// It is dropped at the top edge there. It joins the group on that screen when it ends the
+/// maximise, and the others close the gap when it closes.
 #[test]
-fn a_window_from_another_screen_leaves_no_place_behind() {
-    let play = |screen: (f64, f64), back: bool| {
+fn a_window_from_another_screen_joins_the_group() {
+    in_place(|screen| {
         let mut group = Group::new(screen, &THREE[..2]);
         let other = if screen == MAIN { SIDE } else { MAIN };
         group.desk.point(other);
         group.opens(THREE[2]);
-        // Something arranges while it is over this screen.
-        let window = group.windows[2].clone();
-        group.desk.drag(&window, (screen.0, 300.0));
-        group.settle();
-        group.desk.point((screen.0, 0.0));
-        group.desk.button(ButtonState::Released);
-        group.desk.pump();
-        group.desk.draw(2);
-        group.settle();
-        if back {
-            group.ends(2, Maximised);
-            assert_eq!(group.rect(2).unwrap().loc.x / 1280, other.0 as i32 / 1280);
-        }
-        group.desk.draw_as(0, (400, 200));
-        let before = group.rects();
+        group.dragged_to_the_top(2, screen);
+        group.ends(2, Maximised);
+        assert_eq!(group.rect(2).unwrap().loc.x / 1280, screen.0 as i32 / 1280);
+        assert_eq!(group.row().len(), 3, "{screen:?}");
         group.closes(2);
-        assert_eq!(group.rects()[..2], before[..2], "{screen:?}, back: {back}");
-    };
-    in_place(|screen| {
-        play(screen, true);
-        play(screen, false);
+        assert_eq!(group.row(), [0, 1], "{screen:?}");
     });
 }
 
@@ -718,6 +711,27 @@ fn the_group_closes_the_gap_of_a_window_that_filled_the_screen() {
     };
     on_its_own(|| play(MAIN));
     in_place(play);
+}
+
+/// So they do when the user drags it out of its maximise to the other screen.
+#[test]
+fn the_group_closes_the_gap_of_a_maximised_window_that_is_dragged_away() {
+    in_place(|screen| {
+        let other = if screen == MAIN { SIDE } else { MAIN };
+        for i in 0..3 {
+            let mut group = Group::new(screen, &THREE);
+            group.fills(i, Maximised);
+            let window = group.windows[i].clone();
+            group.desk.drag(&window, (other.0, 500.0));
+            group.desk.pump();
+            group.desk.draw(i);
+            group.desk.button(ButtonState::Released);
+            group.desk.pump();
+            group.settle();
+            let left: Vec<_> = (0..3).filter(|k| *k != i).collect();
+            assert_eq!(group.row_on(Some(screen)), left, "{screen:?}, window {i}");
+        }
+    });
 }
 
 /// It is maximised in place first, and then fullscreen on a workspace of its own.

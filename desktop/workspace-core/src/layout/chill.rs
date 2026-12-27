@@ -567,7 +567,11 @@ impl Chill {
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
-            let size = w.geometry().size;
+            // Its app can still have to draw the size that it gets with this place, also when
+            // it has taken note of that. One that is to fill the screen has no size in the group.
+            let size = size_in_group(&w)
+                .or_else(|| super::asked_size(&w))
+                .unwrap_or_else(|| w.geometry().size);
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
@@ -794,7 +798,10 @@ impl Layout for Chill {
         if let (Some(id), Some(loc)) = (id, space.element_location(&window)) {
             let here = screen_of(space, area.rect)
                 .contains(centre(Rectangle::new(loc, window.geometry().size)));
-            if self.stays(id, here && !is_dialog(&window)) {
+            // One whose app has yet to draw its own size again joins then, see below.
+            let filled = is_fullscreen_or_maximized(&window) && !is_to_fill_screen(&window);
+            let joins = is_dialog(&window) || filled;
+            if self.stays(id, here && !joins) {
                 self.note_drop(space, area, &window);
                 return;
             }
@@ -912,8 +919,12 @@ impl Layout for Chill {
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting.remove(&id);
         self.deferred.remove(&id);
-        // The user gives it its place now.
-        self.places.remove(&id);
+        // The user gives it its place now. Until it is on another screen it has one in the
+        // group, which leaves a gap then.
+        let place = self.places.remove(&id);
+        if let Some(was) = place.and_then(|then| then.get(&id).copied()) {
+            self.members.insert(id, was);
+        }
         self.inner.cancel_recenter(id);
     }
 
@@ -951,7 +962,9 @@ impl Layout for Chill {
         // a different window. Report a placement, and the caller hit-tests the
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
-        self.place(space, area, window, window.geometry().size, was)
+        // Its app can have taken note of the end of a maximise long before it draws that.
+        let size = size_in_group(window).unwrap_or_else(|| window.geometry().size);
+        self.place(space, area, window, size, was)
     }
 
     fn make_room(
@@ -1331,8 +1344,8 @@ fn as_it_was(id: WinId, then: &Group, now: &Group) -> bool {
     then.len() == now.len() && now.iter().all(stays)
 }
 
-/// The last picture that the app of a window drew while that filled the screen, until it draws
-/// another one.
+/// The last picture that the app of a window drew while that filled the screen, or before it got
+/// a size with its place on a hidden workspace, until it draws another one.
 #[derive(Default)]
 struct DrawnFilling(std::cell::RefCell<Option<Picture>>);
 
@@ -1354,9 +1367,14 @@ pub fn on_commit(window: &Window) {
         .toplevel()
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
-        let drawn = window.user_data().get_or_insert(DrawnFilling::default);
-        *drawn.0.borrow_mut() = picture(window);
+        note_picture(window);
     }
+}
+
+/// `window` is about to have another size than the one in the picture it has now.
+pub fn note_picture(window: &Window) {
+    let drawn = window.user_data().get_or_insert(DrawnFilling::default);
+    *drawn.0.borrow_mut() = picture(window);
 }
 
 /// The size `window` has in the group. While its app still draws it filling the screen it is

@@ -42,6 +42,7 @@ mod dialogs;
 mod group;
 mod keyboard;
 mod places;
+mod restore;
 mod strip;
 
 const LEFT: u32 = 0x110;

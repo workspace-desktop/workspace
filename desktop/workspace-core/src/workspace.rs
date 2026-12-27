@@ -1554,9 +1554,44 @@ impl WorkspaceCore {
     /// active/stashed source and target; a same-workspace drop is a no-op. The window
     /// keeps its current location. The overview stays as-is (the caller decides).
     pub fn move_window_to_workspace(&mut self, window: &Window, target: usize) {
-        // The user chose its workspace: it stays there when its old screen returns.
+        self.move_window_to(window, target, None);
+    }
+
+    /// [`Self::move_window_to_workspace`], a hidden one, on the screen `name`.
+    pub(crate) fn move_window_to(&mut self, window: &Window, target: usize, name: Option<&str>) {
+        let minimised = self.minimized.iter().find(|m| m.window == *window);
+        let on = match minimised {
+            Some(m) => Some(m.workspace_id),
+            None => self
+                .workspace_of(window)
+                .map(|i| self.workspaces[i].stable_id),
+        };
+        let Some(chosen) = self.workspaces.get(target).map(|ws| ws.stable_id) else {
+            tracing::warn!(target, "move_window_to: workspace out of range");
+            return;
+        };
+        // The user chose its workspace: it stays there when its old screen returns, and when it
+        // had one to itself so far.
         self.forget_away(window);
-        self.put_on_workspace(window, target, true);
+        if on != Some(chosen) {
+            self.forget_home(window);
+        }
+        let on = self.screen_of_window(window);
+        let name = name.filter(|name| on.as_ref().is_some_and(|on| on != name));
+        if name.is_some() {
+            self.forget_home_spot(window);
+        }
+        self.put_on_workspace(window, target, name, true);
+    }
+
+    /// The screen of a window that is open or on a hidden workspace.
+    fn screen_of_window(&self, window: &Window) -> Option<String> {
+        if self.space.elements().any(|w| w == window) {
+            return Some(self.shown_screen(window));
+        }
+        let mut hidden = self.workspaces.iter().flat_map(|ws| &ws.stashed);
+        let (_, loc) = hidden.find(|(w, _)| w == window)?;
+        Some(self.stash_screen(window, *loc))
     }
 
     /// `window` gets the keyboard when the hidden workspace that it is on opens.
@@ -1567,13 +1602,62 @@ impl WorkspaceCore {
         }
     }
 
-    /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
-    pub(crate) fn send_to_workspace(&mut self, window: &Window, target: usize) {
-        self.put_on_workspace(window, target, false);
+    /// Move ONE window to the screen `name` (the overview drag's drop action). One from a
+    /// hidden workspace leaves that and comes to the open one, unless it is on that screen
+    /// already. Returns whether it moved. The caller arranges.
+    pub(crate) fn move_window_to_screen(&mut self, window: &Window, name: &str) -> bool {
+        let hidden = self.workspaces.iter().enumerate().find_map(|(i, ws)| {
+            let stash = &ws.stashed;
+            Some((i, stash.iter().position(|(w, _)| w == window)?))
+        });
+        // Without one it has closed or is minimised since the drag began.
+        let Some(on) = self.screen_of_window(window) else {
+            return false;
+        };
+        let Some(id) = layout::window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        if on == name {
+            return false;
+        }
+        // The user chose its screen: it stays there when its old one returns. A snap and a
+        // place in a layout are for the old one.
+        self.forget_away(window);
+        self.snap_forget(window);
+        self.forget_home_spot(window);
+        let mut floats = None;
+        if let Some((i, j)) = hidden {
+            // It stays on the open workspace, also when the hidden one was its own.
+            self.forget_home(window);
+            let ws = &mut self.workspaces[i];
+            let (_, loc) = ws.stashed.remove(j);
+            floats = layout::tracked_floats(ws.layouts.values().map(|l| &**l), id);
+            for layout in ws.layouts.values_mut() {
+                layout.forget(window);
+            }
+            self.space.map_element(window.clone(), loc, false);
+        }
+        let moved = self.hand_window_to_output_as(window, name, floats);
+        if moved {
+            self.fill_new_screen(window, name);
+        }
+        moved
     }
 
-    /// `first`: it gets the keyboard when `target` opens.
-    fn put_on_workspace(&mut self, window: &Window, target: usize, first: bool) {
+    /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
+    pub(crate) fn send_to_workspace(&mut self, window: &Window, target: usize) {
+        self.put_on_workspace(window, target, None, false);
+    }
+
+    /// `name`: the screen it goes to, if that is another one. `target` is hidden then. `first`:
+    /// it gets the keyboard when `target` opens.
+    fn put_on_workspace(
+        &mut self,
+        window: &Window,
+        target: usize,
+        name: Option<&str>,
+        first: bool,
+    ) {
         if target >= self.workspaces.len() {
             // Both callers pre-validate (drag via hit(), the bus via workspaces.len());
             // a silent wrap would land the window somewhere unexpected if that ever
@@ -1612,7 +1696,7 @@ impl WorkspaceCore {
                 None => return, // unknown window (died mid-drag)
             }
         };
-        if from == target {
+        if from == target && name.is_none() {
             return;
         }
 
@@ -1659,6 +1743,11 @@ impl WorkspaceCore {
                 layout.forget(&w);
             }
             loc
+        };
+
+        let loc = match name {
+            Some(name) => self.place_on_screen(window, loc, name),
+            None => loc,
         };
 
         // …attach to the target.
@@ -2706,7 +2795,8 @@ impl WorkspaceCore {
         self.fullscreen_origins.insert(st.id, origin_id);
         // The others that are away can be back before it is. The neighbours of those from
         // another workspace are not here.
-        let away = self.home_spots.iter();
+        let stays = |(_, spot): &(_, &layout::Spot)| !matches!(spot, layout::Spot::Moved);
+        let away = self.home_spots.iter().filter(stays);
         let mut away: Vec<_> = away.map(|(id, spot)| (*id, spot)).collect();
         away.sort_by_key(|(id, _)| *id);
         let mut layouts = self.workspaces[self.active_workspace].layouts.values_mut();
@@ -2769,17 +2859,35 @@ impl WorkspaceCore {
         let Some(id) = layout::window_state(window).map(|s| s.id) else {
             return;
         };
-        self.home_spots.remove(&id);
-        if self.fullscreen_origins.remove(&id).is_none() {
-            return;
-        }
-        self.maximize_homes.remove(&id);
-        layout::take_home_placement(window);
-        if self.workspace_policy == WorkspacePolicy::Dynamic {
+        if self.forget_home(window) && self.workspace_policy == WorkspacePolicy::Dynamic {
             if let Some(home) = self.home_index(id) {
                 self.workspaces[home].fullscreen_home = false;
             }
         }
+    }
+
+    /// The user moved `window` to another screen. If it has a workspace to itself, it still goes
+    /// back to the one before, but not to its place in the layout there.
+    fn forget_home_spot(&mut self, window: &Window) {
+        let id = layout::window_state(window).map(|s| s.id);
+        if let Some(id) = id.filter(|id| self.fullscreen_origins.contains_key(id)) {
+            self.home_spots.insert(id, layout::Spot::Moved);
+        }
+    }
+
+    /// `window` does not go back to where it was before it had a workspace to itself. Returns
+    /// whether it had one.
+    fn forget_home(&mut self, window: &Window) -> bool {
+        let Some(id) = layout::window_state(window).map(|s| s.id) else {
+            return false;
+        };
+        self.home_spots.remove(&id);
+        if self.fullscreen_origins.remove(&id).is_none() {
+            return false;
+        }
+        self.maximize_homes.remove(&id);
+        layout::take_home_placement(window);
+        true
     }
 
     /// [`Self::leave_home`] for every window that reached a screen without
@@ -2824,6 +2932,8 @@ impl WorkspaceCore {
         self.maximize_homes.remove(&st.id);
         self.unpark_origin(st.id);
         let spot = self.home_spots.remove(&st.id);
+        let joins = matches!(spot, Some(layout::Spot::Moved));
+        let spot = spot.filter(|_| !joins);
         let Some(origin_id) = self.fullscreen_origins.remove(&st.id) else {
             return false;
         };
@@ -2957,7 +3067,7 @@ impl WorkspaceCore {
                 .filter(|_| !decided);
             self.set_workspace_layout_importing(target, kind, imported);
         }
-        if !has_restore {
+        if !has_restore || joins {
             self.note_incoming(target, window);
         }
         // Let stack and scrolling layouts select the returning window before

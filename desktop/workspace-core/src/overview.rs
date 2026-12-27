@@ -3615,6 +3615,43 @@ impl WorkspaceCore {
         self.overview_render_active() && self.overview.spread.needs_frame()
     }
 
+    /// The user drops `window` at `hit`, on the screen `screen`.
+    pub(crate) fn drop_in_overview(
+        &mut self,
+        drag: &OverviewDrag,
+        window: &Window,
+        hit: OverviewHit,
+        screen: &str,
+    ) {
+        let thumb = match hit {
+            OverviewHit::Thumb(i) => Some(i),
+            _ => None,
+        };
+        let hidden = |i: &usize| *i != self.active_workspace;
+        if let Some(i) = thumb.filter(hidden) {
+            // The layouts of the open workspace have nothing to do with it.
+            self.move_window_to(window, i, Some(screen));
+        } else {
+            if hit != OverviewHit::Ignore && self.move_window_to_screen(window, screen) {
+                // Its miniature glides in from the ghost.
+                self.note_overview_drop(drag, window);
+                self.arrange_all();
+                self.queue_redraw();
+            }
+            if let Some(i) = thumb {
+                self.move_window_to_workspace(window, i);
+            }
+        }
+        // Moved to another workspace: it is not in this exposé, so no glide in from
+        // the ghost later.
+        if thumb.is_some() && !self.space.elements().any(|w| w == window) {
+            self.overview.spread.forget_arrival(window);
+        }
+        // A workspace that the drop has emptied goes now, and not when the overview closes.
+        // That changes the numbers of the others, so `hit` has to be done with.
+        self.refresh_windows_snapshot();
+    }
+
     /// A window was dropped from the overview: remember where its ghost was, so
     /// its miniature glides into its new cell on the screen it landed on.
     pub fn note_overview_drop(&mut self, drag: &OverviewDrag, window: &Window) {
