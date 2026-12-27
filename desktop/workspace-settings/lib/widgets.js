@@ -685,9 +685,10 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
             return false;
         }
         const doc = replaceWith ? replaceWith() : existing;
-        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
         // Written through a symlinked dotfile, as theme.css is, not over the link.
-        GLib.file_set_contents(resolveLink(CONFIG_TARGET), `${JSON.stringify(doc, null, 2)}\n`);
+        const dest = resolveLink(CONFIG_TARGET);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+        GLib.file_set_contents(dest, `${JSON.stringify(doc, null, 2)}\n`);
         return true;
     } catch (e) {
         logError(e, 'workspace-settings: could not write config.json');

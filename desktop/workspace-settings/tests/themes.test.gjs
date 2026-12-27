@@ -81,9 +81,14 @@ for (const t of THEMES) {
     // A linked config.json stays a link.
     const real = `${root}/linked-config.json`;
     GLib.rename(file.get_path(), real);
-    file.make_symbolic_link(real, null);
+    // Two links in a row, the second one relative.
+    const between = `${root}/between.json`;
+    Gio.File.new_for_path(between).make_symbolic_link('linked-config.json', null);
+    file.make_symbolic_link(between, null);
     applyThemeAccent(theme('meadow'))();
-    if (!GLib.file_test(file.get_path(), GLib.FileTest.IS_SYMLINK)) throw new Error('config.json is no link any more');
+    for (const link of [file.get_path(), between]) {
+        if (!GLib.file_test(link, GLib.FileTest.IS_SYMLINK)) throw new Error(`${link} is no link any more`);
+    }
     same('#3a944a', 'going back through a link');
     const pickedSame = applyThemeAccent(theme('meadow'));
     patchShell({ accent: '#386bd4' });
