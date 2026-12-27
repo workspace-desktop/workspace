@@ -1674,6 +1674,9 @@ impl WorkspaceCore {
                 if closed_menu {
                     self.end_popup_grab_for_press(&pointer, serial, event.time_msec());
                 }
+                if button_state == ButtonState::Pressed {
+                    self.refresh_pointer_before_press();
+                }
 
                 // While a keyboard-interactive layer (the launcher) is up it is modal:
                 // a click must NOT focus/raise a window behind it (that would steal

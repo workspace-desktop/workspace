@@ -1846,6 +1846,10 @@ impl WorkspaceCore {
                 pointer.unset_grab(self, serial, time);
             }
         }
+        // No button event has to follow: Escape can end a grab too.
+        if self.needs_pointer_refresh {
+            self.snap_refresh_pointer_soon();
+        }
     }
 
     /// Unwind the seat's popup grab, if one is installed.
@@ -1864,6 +1868,19 @@ impl WorkspaceCore {
         // sends popup_done and moves keyboard focus), and the field must already be
         // empty if that re-entry reaches this function again.
         let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+    }
+
+    /// Before a press goes out: the refresh that still waits for its idle. The event loop can
+    /// hand over a key that ends a grab, or a new picture, and this press in one turn. An open
+    /// menu goes by it too: smithay asks whose window the press is for.
+    pub(crate) fn refresh_pointer_before_press(&mut self) {
+        let waits = self.needs_pointer_refresh || self.snap.refresh_pointer;
+        let pointer = self.seat.get_pointer();
+        let held = pointer.is_some_and(|p| p.is_grabbed() && !crate::popupfocus::menu_has(&p));
+        self.needs_pointer_refresh = waits && held;
+        if waits && !held {
+            self.refresh_pointer_focus();
+        }
     }
 
     /// After a button event: the refresh that could not be done while a grab had the
