@@ -1372,10 +1372,11 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_monitor_goes() {
 /// goes to another workspace before the app draws, and comes back.
 #[test]
 fn a_window_dropped_before_its_app_draws_has_its_own_size() {
-    let kinds = ["chill", "floating", "mixed"].map(|mode| [(mode, mode), (mode, "mixed")]);
+    let kinds = ["chill", "floating"].map(|mode| [(mode, mode), (mode, "mixed")]);
     for (((mode, side), notes), leaves) in kinds
         .concat()
         .into_iter()
+        .chain([("mixed", "mixed")])
         .flat_map(|kinds| [(kinds, false), (kinds, true)])
         .flat_map(|(kinds, notes)| [((kinds, notes), false), ((kinds, notes), true)])
     {
@@ -1534,5 +1535,67 @@ fn a_group_closes_the_gap_of_a_window_that_left_its_own_workspace() {
                 assert_eq!(gap, 8, "{case}");
             });
         }
+    }
+}
+
+/// A window with a large old picture is at the end of its group, so the middle of the picture
+/// is over the next screen. It still goes along when the user opens another workspace.
+#[test]
+fn a_dropped_window_is_hidden_with_its_group_before_its_app_draws() {
+    let config = serde_json::json!({"maximize": "inPlace", "workspacesOnlyOnPrimary": true});
+    with_test_layout(config, || {
+        let mut desk = two_sizes("chill");
+        let mut row = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+        row.sort_by_key(|(_, w)| rect(&desk, w).loc.x);
+        let (slot, window) = &row[2];
+        fills(&mut desk, *slot, window, Maximised, true);
+        desk.drag(window, (600.0, 400.0));
+        desk.pump();
+        desk.windows[*slot].0.commit();
+        desk.pump();
+        desk.button(ButtonState::Released);
+        desk.pump();
+        settle(&mut desk);
+        assert_eq!(desk.screen(window).as_deref(), Some("DP-2"));
+        desk.state().activate_workspace(1);
+        desk.pump();
+        for (_, window) in &row {
+            assert_eq!(desk.at(window), None);
+        }
+    });
+}
+
+/// An app that was told a smaller size draws the old one again. That is its size from then on,
+/// also for a maximise after that. A tile stays where it was put, at whatever size.
+#[test]
+fn a_dropped_window_that_keeps_its_large_size_has_that_one() {
+    for (mode, notes) in ["chill", "mixed", "tiled"]
+        .map(|m| [(m, false), (m, true)])
+        .concat()
+    {
+        with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+            let case = format!("{mode}, takes note: {notes}");
+            let mut desk = two_sizes(mode);
+            let (slot, window) = match mode {
+                "tiled" => opens(&mut desk, "DP-2"),
+                _ => floats(&mut desk, "DP-2"),
+            };
+            fills(&mut desk, slot, &window, Maximised, true);
+            let large = rect(&desk, &window).size;
+            desk.drag(&window, (400.0, 300.0));
+            desk.pump();
+            if notes {
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
+            desk.button(ButtonState::Released);
+            desk.pump();
+            settle(&mut desk);
+            desk.draw_as(slot, (large.w, large.h));
+            settle(&mut desk);
+            let state = desk.state();
+            let held = crate::layout::held_size(&state.reconcile_exempt, &window);
+            assert_eq!(held.is_some(), mode == "tiled", "{case}");
+        });
     }
 }

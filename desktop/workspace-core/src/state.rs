@@ -3304,11 +3304,17 @@ impl WorkspaceCore {
         // A tile gets its size from the layout, some only at the next arrange. A float can
         // keep its own, and the one it was asked for last can be an old one.
         let layout = self.workspaces[idx].layout(output_name);
-        let sized = layout.is_some_and(|l| l.tracks(id) && !l.floats(id))
+        let tile = layout.is_some_and(|l| l.tracks(id) && !l.floats(id));
+        let ahead = crate::layout::chill::size_ahead(window) != drawn;
+        let sized = tile
+            || ahead
             || crate::layout::planned_size(window) != drawn
-            || crate::layout::chill::size_ahead(window) != drawn
             || self.reconcile_exempt.get(&id).is_some_and(|h| h.sized);
-        let held = crate::layout::Held { drawn, sized };
+        let held = crate::layout::Held {
+            drawn,
+            sized,
+            old_picture: ahead && !tile,
+        };
         self.reconcile_exempt.insert(id, held);
         true
     }

@@ -1389,12 +1389,19 @@ fn size_in_group(window: &Window) -> Option<Size<i32, Logical>> {
         return super::asked_size(window);
     }
     // An app that was not told a size can keep the one it has.
-    let filling = window.user_data().get::<DrawnFilling>();
-    let old = filling.is_some_and(|drawn| {
-        let drawn = drawn.0.borrow();
-        drawn.is_some() && *drawn == picture(window)
-    });
+    let old = shows_old_picture(window);
     super::asked_size(window).filter(|_| old).or(Some(size))
+}
+
+/// Whether the app of `window` still draws it filling the screen, or has not drawn since.
+pub fn shows_old_picture(window: &Window) -> bool {
+    let top = window.toplevel();
+    let filling = window.user_data().get::<DrawnFilling>();
+    top.is_some_and(|top| fills_screen(&top.current_state()))
+        || filling.is_some_and(|drawn| {
+            let drawn = drawn.0.borrow();
+            drawn.is_some() && *drawn == picture(window)
+        })
 }
 
 /// [`size_in_group`], or the size `window` was drawn with when it has none there.

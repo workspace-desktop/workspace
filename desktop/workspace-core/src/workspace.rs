@@ -1491,13 +1491,16 @@ impl WorkspaceCore {
         // yet and on a narrow screen the old width can put its centre back on the
         // screen it came from. So does a float whose centre is not on its new
         // screen yet: one too big for that screen was clamped into it and still has
-        // its old size. Any other float already sits where reconcile would
-        // file it, so its entry goes (other windows keep theirs).
+        // its old size, and one whose app has not drawn its new size: Chill can still move
+        // it in its group, and with that the centre of the old picture. Any other float
+        // already sits where reconcile would file it, so its entry goes (other windows keep
+        // theirs).
         let now_tile = self.workspaces[idx]
             .layout(&out)
             .is_some_and(|l| l.tracks(id) && !l.floats(id));
         let settled = self.output_under_window(window).as_deref() == Some(out.as_str());
-        if !now_tile && settled {
+        let drawn = layout::chill::size_ahead(window) == window.geometry().size;
+        if !now_tile && settled && drawn {
             self.reconcile_exempt.remove(&id);
         }
         self.arrange_all();
@@ -2826,7 +2829,11 @@ impl WorkspaceCore {
         let source = self.home_source(window, st.id, &home_output.name());
         let drawn = window.geometry().size;
         if drawn != destination.size {
-            let held = layout::Held { drawn, sized: true };
+            let held = layout::Held {
+                drawn,
+                sized: true,
+                old_picture: false,
+            };
             self.reconcile_exempt.insert(st.id, held);
         }
         self.forget_window_everywhere(window);

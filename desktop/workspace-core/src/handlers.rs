@@ -238,7 +238,7 @@ impl CompositorHandler for WorkspaceCore {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|held| window.geometry().size != held.drawn)
+                        .is_some_and(|held| held.ends(window))
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -292,7 +292,7 @@ impl CompositorHandler for WorkspaceCore {
                 if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
                     if let Some(held) = self.reconcile_exempt.get(&id).copied() {
                         crate::layout::chill::on_commit(&stashed);
-                        if stashed.geometry().size != held.drawn {
+                        if held.ends(&stashed) {
                             self.reconcile_exempt.remove(&id);
                         }
                     }

@@ -1753,6 +1753,7 @@ impl WorkspaceCore {
             let held = crate::layout::Held {
                 drawn: window.geometry().size,
                 sized: false,
+                old_picture: false,
             };
             if matches!(kind, LayoutKind::Floating | LayoutKind::Chill) {
                 let held_elsewhere = self.workspaces[idx].layouts.values().any(|l| l.tracks(id));
@@ -1841,7 +1842,11 @@ impl WorkspaceCore {
         let drawn = window.geometry().size;
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             if drawn != size {
-                let held = crate::layout::Held { drawn, sized: true };
+                let held = crate::layout::Held {
+                    drawn,
+                    sized: true,
+                    old_picture: false,
+                };
                 self.reconcile_exempt.insert(id, held);
             } else {
                 // No commit will change the size, so an older entry would never end.
