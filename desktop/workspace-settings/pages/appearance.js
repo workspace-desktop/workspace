@@ -553,27 +553,42 @@ export function currentThemeId(cur = readFile(THEME_TARGET)) {
 
 /**
  * Set the accent that theme `t` brings, or give back the user's own for a theme without one.
- * Returns a function that undoes it, or null when config.json could not be written.
+ * Returns a function that undoes it, or null when config.json could not be written. The undo
+ * returns false when it could not write. An accent picked since stays.
  */
 export function applyThemeAccent(t) {
     let before = {};
     let after = {};
+    let same = false;
     const ok = mutateConfig((cfg) => {
         before = obj(cfg.shell);
         after = shellForTheme(before, t.accent ?? null);
-        if (Object.keys(after).length || cfg.shell !== undefined) cfg.shell = after;
+        same = JSON.stringify([before.accent, before[ACCENT_MARK]]) === JSON.stringify([after.accent, after[ACCENT_MARK]]);
+        if (same) return false;
+        cfg.shell = after;
+        return true;
     });
+    if (same) return () => true;
     if (!ok) return null;
-    return () => mutateConfig((cfg) => {
-        const shell = obj(cfg.shell);
-        if (shell.accent !== after.accent) return false; // picked since
-        for (const key of ['accent', ACCENT_MARK]) {
-            if (before[key] === undefined) delete shell[key];
-            else shell[key] = before[key];
-        }
-        return undefined;
-    });
+    return () => {
+        let picked = false;
+        const undone = mutateConfig((cfg) => {
+            const shell = { ...obj(cfg.shell) };
+            picked = shell.accent !== after.accent;
+            if (picked) return false;
+            for (const key of ['accent', ACCENT_MARK]) {
+                if (before[key] === undefined) delete shell[key];
+                else shell[key] = before[key];
+            }
+            cfg.shell = shell;
+            return true;
+        });
+        return picked || undone;
+    };
 }
+
+/** Said when the undo of applyThemeAccent failed. */
+export const ACCENT_STAYS = 'Your earlier accent color could not be put back in config.json. Pick it again on the Appearance page.';
 
 /** Whether this theme file gives the accent color a value of its own. */
 export const setsAccent = (css) => /--workspace-accent\s*:/.test(css ?? '');
@@ -1077,11 +1092,10 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
                         undoAccent = applyThemeAccent(picked);
                         if (!undoAccent) return 'Could not save config.json. Check permissions and disk space.';
                         if (applyTheme(picked)) return null;
-                        undoAccent();
-                        return `Could not write ${THEME_TARGET}. Check permissions and disk space.`;
+                        return `Could not write ${THEME_TARGET}. Check permissions and disk space.${undoAccent() ? '' : ` ${ACCENT_STAYS}`}`;
                     },
                     onRevert: () => {
-                        undoAccent();
+                        if (!undoAccent()) ctx.oops(ACCENT_STAYS);
                         rebuildCards();
                         syncAccent();
                     },

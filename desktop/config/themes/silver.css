@@ -39,6 +39,7 @@
   --warm: light-dark(#fde9bd, #5e4e35);
   --warm-line: light-dark(#cf8d1f, #d39a3c);
   --desk: light-dark(#a9adc2, #383b4a);
+  --workspace-accent-fg: var(--workspace-accent-text);
 }
 
 /* The bar: a light top edge, a soft shine under it, and a lighter end for the tray.

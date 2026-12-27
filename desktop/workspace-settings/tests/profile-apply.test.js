@@ -256,6 +256,12 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         && experience.shell.accentFromTheme.previous === own.shell.accent);
     check('the next profile gives the accent back',
         text(apply(experience, 'garden').shell) === text(apply(own, 'garden').shell));
+    const themeless = (config, shell) => arrangementToApply(config, { bars: [], ...(shell ? { shell } : {}) }, 'Bars', { keepsTheme: true }).shell;
+    check('a profile without a theme keeps the accent of the one in place',
+        text([themeless(experience).accent, themeless(experience).accentFromTheme])
+        === text([experience.shell.accent, experience.shell.accentFromTheme]));
+    check('unless it has an accent', themeless(experience, { accent: '#3a944a' }).accent === '#3a944a'
+        && !('accentFromTheme' in themeless(experience, { accent: '#3a944a' })));
     const pickedSince = { ...clone(experience), shell: { ...experience.shell, accent: '#3a944a' } };
     check('an accent picked since stays', apply(pickedSince, 'garden').shell.accent === '#3a944a');
     const after = apply(experience, 'garden');

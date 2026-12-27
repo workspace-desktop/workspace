@@ -53,6 +53,11 @@ for (const t of THEMES) {
         if ((shellConfig().accent ?? null) !== want) throw new Error(`${what}: ${JSON.stringify(shellConfig())}`);
     };
     patchShell({ accent: '#e62d42' });
+    // Between two themes without one there is nothing to write.
+    const file = Gio.File.new_for_path(`${root}/xdg_config_home/workspace/config.json`);
+    const stamp = () => file.query_info('etag::value', Gio.FileQueryInfoFlags.NONE, null).get_etag();
+    const written = stamp();
+    if (!applyThemeAccent(theme('garden'))() || stamp() !== written) throw new Error('A theme without an accent wrote config.json');
     const undo = applyThemeAccent(theme('meadow'));
     same('#386bd4', 'Meadow sets its accent');
     undo();
@@ -62,7 +67,7 @@ for (const t of THEMES) {
     const back = applyThemeAccent(theme('garden'));
     same('#e62d42', 'the next theme');
     patchShell({ accent: '#3a944a' });
-    back();
+    if (!back()) throw new Error('An accent picked since is no failure');
     same('#3a944a', 'going back keeps an accent picked since');
     patchShell({ accent: '#e62d42' });
 }

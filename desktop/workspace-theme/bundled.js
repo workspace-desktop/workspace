@@ -40,15 +40,15 @@ export const BUNDLED = {
     ],
     'themes/meadow.css': [
         '7519e76d144e2b0c5c762df4ce003899c4dd1be206cd393eb993f0bc763b0270',
-        '9a09db4d250ec94b17398b2c325fb6ec71b8786f3b7bf327331d6697f48794f3',
+        '86330210ea35da26b07e7aad14c3b4604a0534248dcc09e12a13eba52f080368',
     ],
     'themes/olive.css': [
         '8c4c552c71207373b78cb1864a98734cec194c376e6445ca4cc1ed31e6fcd90d',
-        'bfa41768d753092df1ffabd8c84da3d0a41bb7985d220b0039e937698cea8136',
+        'f85e946fe7f82858e54772c83024e8324176ce5fb7cacf2a712d1f0644043eb8',
     ],
     'themes/silver.css': [
         '66bc4e9ea234c405ce17f0d5ccf896985089fc252b2de35af8c7048b3dfa4ba6',
-        'f371f707bf2eb06530fb522b65f6ecb65869254cd544f19deade76ca4f9e36c1',
+        '3db2019c737cce63eb4ed360e51b3188bbda042b240dcac0013bda1dbb7477b5',
     ],
 };
 
@@ -60,4 +60,17 @@ export function bundledThemeFile(text, sha256) {
     if (!text) return null;
     const sum = sha256(text);
     return Object.keys(BUNDLED).find((file) => BUNDLED[file].includes(sum)) ?? null;
+}
+
+/** The theme to load for a theme.css: an unedited copy of a bundled theme follows the bundled file. */
+export function currentTheme(GLib, text) {
+    const file = bundledThemeFile(text, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
+    if (!file) return text;
+    try {
+        const here = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
+        const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([here, '..', 'config', file]));
+        return ok ? new TextDecoder().decode(bytes) : text;
+    } catch (e) {
+        return text;
+    }
 }

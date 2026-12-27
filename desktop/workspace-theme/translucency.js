@@ -207,17 +207,20 @@ export function userTransparency(shell) {
  * a profile that carries `transparency` sets it and remembers the user's own
  * value; a profile without one gives back the value a previous profile
  * replaced. A transparency the user set themselves is left alone. The accent of
- * the profile's theme goes in and out the same way (accent.js).
+ * the profile's theme goes in and out the same way (accent.js). `keepsTheme` is a
+ * profile without a theme file: the theme in place stays, and its accent with it.
  */
-export function shellForProfile(current, incoming, profileName) {
-    const cur = shellForTheme(current, null);
+export function shellForProfile(current, incoming, profileName, { keepsTheme = false } = {}) {
+    const cur = keepsTheme && isObject(current) ? current : shellForTheme(current, null);
     const inc = isObject(incoming) ? { ...incoming } : {};
     const themes = accentIsThemes(inc) ? inc.accent : null;
     if (themes) delete inc.accent;
+    const own = 'accent' in inc;
     delete inc[ACCENT_MARK];
     delete inc[TRANSPARENCY_MARK]; // a saved profile's marker describes another machine's past
     const mark = isObject(cur[TRANSPARENCY_MARK]) ? cur[TRANSPARENCY_MARK] : null;
     const next = { ...cur, ...inc };
+    if (own) delete next[ACCENT_MARK];
     delete next[TRANSPARENCY_MARK];
     if ('transparency' in inc) {
         next[TRANSPARENCY_MARK] = { name: profileName ?? null, previous: userTransparency(cur) };

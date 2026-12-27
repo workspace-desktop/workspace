@@ -11,7 +11,7 @@ import { confirmDialog } from '../lib/dialog.js';
 import { page, group, buttonRow, comboRow, row, dim, spinRow, switchRow, activeConfig, mutateConfig, patchShell, shellConfig, addRow, clearCard, saveGuard, answerOnce } from '../lib/widgets.js';
 import { labOn } from '../lib/labs.js';
 import { trialApply } from '../lib/trial.js';
-import { THEMES, applyTheme, applyThemeAccent, currentThemeId } from './appearance.js';
+import { ACCENT_STAYS, THEMES, applyTheme, applyThemeAccent, currentThemeId } from './appearance.js';
 import { TRANSPARENCY_MARK, mergeShell, userTransparency } from '../../workspace-theme/translucency.js';
 
 // The Core's default for `layout.gap` (and so for `layout.edgeMargin`), in px.
@@ -144,15 +144,15 @@ function offerRiverLook(ctx) {
                 if (!set) return 'Could not write config.json. Check permissions and disk space.';
                 undoAccent = applyThemeAccent(river);
                 if (undoAccent && applyTheme(river)) return null;
-                undoAccent?.();
+                const stays = undoAccent?.() === false ? ` ${ACCENT_STAYS}` : '';
                 patchShell(undo); // nothing half-applied
-                return 'Could not write config.json or theme.css. Check permissions and disk space.';
+                return `Could not write config.json or theme.css. Check permissions and disk space.${stays}`;
             },
             // Only while the look's value is still in place: a transparency
             // changed elsewhere during the countdown stays. Checked and
             // written inside the race guard.
             onRevert: () => {
-                undoAccent();
+                if (!undoAccent()) ctx.oops(ACCENT_STAYS);
                 mutateConfig((cfg) => {
                     if (!riverLookInPlace(cfg.shell, before)) return false;
                     cfg.shell = mergeShell(cfg.shell, undo);

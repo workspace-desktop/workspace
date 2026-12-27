@@ -197,7 +197,7 @@ function applyProfile(profile) {
     // Compute the merged document inside replaceConfig's race guard so a
     // concurrent edit (such as setInputOption) cannot be dropped.
     const { name, shipped } = profile;
-    if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped }))) {
+    if (!replaceConfig((current) => arrangementToApply(current, cfg, name, { shipped, keepsTheme: !hasTheme }))) {
         if (changeTheme) {
             try {
                 if (previousTheme !== null) GLib.file_set_contents(THEME_TARGET, previousTheme);

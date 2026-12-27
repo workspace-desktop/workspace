@@ -280,7 +280,8 @@ async function syncStyles() {
     }
     let themeCss = '';
     try {
-        themeCss = utf8Decoder.decode(GLib.file_get_contents(THEME_CSS)[1]);
+        const { currentTheme } = await import('../workspace-theme/bundled.js');
+        themeCss = currentTheme(GLib, utf8Decoder.decode(GLib.file_get_contents(THEME_CSS)[1]));
     } catch (e) { /* no theme file: the stock look */ }
     const iface = loadGnomeSchemas().get(IFACE_SCHEMA);
     const want = {
