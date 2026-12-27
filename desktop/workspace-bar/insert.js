@@ -61,6 +61,7 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     let limit = 0; // ends leave() on a bar that is not drawn
     let gaps = []; // in the order of the bar
     let active = null; // the gap in use
+    let clicks = 0; // on plus signs: the answer to an old one opens nothing
     let tray = null;
     let place = null; // where the bar was on its screen when the tray opened
     const rooms = new Map(); // uuid -> { room, slot, landed, shown }
@@ -225,7 +226,10 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         }
         for (const gap of old.values()) dropGap(gap);
         gaps = next;
-        if (active && !gaps.includes(active)) active = null;
+        if (active && !gaps.includes(active)) {
+            active = null;
+            if (!tray && openTray === closeTray) openTray = null;
+        }
         measure(first || back ? 0 : ROOM_WAIT);
         tray?.refresh(parts());
     }
@@ -372,13 +376,15 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
         Gio.DBus.session.call('org.workspacedesktop.Core', '/org/workspacedesktop/Outputs', 'org.workspacedesktop.Outputs1',
             'BarPlaces', new GLib.Variant('(s)', [getBarCfg().id]), new GLib.VariantType('(a(siiii))'),
             Gio.DBusCallFlags.NO_AUTO_START, 400, null, (bus, result) => {
+                let mine = null;
                 try {
                     const all = bus.call_finish(result).deepUnpack()[0];
-                    const [, x, y, width, height] = all.find((p) => p[0] === on.name) ?? all[0];
-                    answer({ x, y, width, height });
-                } catch (e) {
-                    answer({ ...guess(on), guessed: true });
-                }
+                    // A screen without a name can only be told apart when it is the only one.
+                    mine = all.find((p) => p[0] === on.name) ?? (!on.name && all.length === 1 ? all[0] : null);
+                } catch (e) { /* the guess below */ }
+                if (!mine) return answer({ ...guess(on), guessed: true });
+                const [, x, y, width, height] = mine;
+                answer({ x, y, width, height });
             });
     }
 
@@ -418,17 +424,18 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
     function use(gap) {
         if (!showing()) return;
         if (tray && gap === active) return closeTray();
+        const on = screen();
+        if (!on) return;
         active = gap;
         measure();
         const along = (p) => (horizontal() ? p.x : p.y);
         if (tray) return tray.aim(along(onScreen(gap)));
-        const on = screen();
-        if (!on) return;
+        const click = ++clicks;
         // From here on, so that a menu which opens before the answer can still stop it.
         if (openTray !== closeTray) openTray?.();
         openTray = closeTray;
         findPlace(on, (found) => {
-            if (tray || active !== gap || !gap.get_parent()) return;
+            if (click !== clicks || tray || active !== gap || !gap.get_parent()) return;
             place = found;
             tray = new Tray({
                 app, LayerShell, still, screen: on, bar: () => ({ ...origin(), ...depth() }), at: along(onScreen(gap)),
