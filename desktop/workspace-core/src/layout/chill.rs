@@ -683,7 +683,7 @@ impl Chill {
             let (was, size) = self
                 .deferred
                 .remove(&id)
-                .unwrap_or((None, w.geometry().size));
+                .unwrap_or_else(|| (None, size_ahead(&w)));
             self.place(space, area, &w, size, was);
         }
     }
@@ -809,7 +809,7 @@ impl Layout for Chill {
         // Back from being minimised, or handed over from another screen: it joins
         // the group like a new window, at the size Floating::adopt capped it to
         // (its configure asks the client for that size).
-        let size = super::fit_within(window.geometry().size, area.rect.size);
+        let size = super::fit_within(size_ahead(&window), area.rect.size);
         let was = space.element_location(&window);
         self.inner.adopt(space, area, window.clone(), floating);
         let sized = size.w > 0 && size.h > 0;
@@ -963,7 +963,7 @@ impl Layout for Chill {
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
         // Its app can have taken note of the end of a maximise long before it draws that.
-        let size = size_in_group(window).unwrap_or_else(|| window.geometry().size);
+        let size = size_ahead(window);
         self.place(space, area, window, size, was)
     }
 
@@ -998,7 +998,7 @@ impl Layout for Chill {
         if why == Settled::Dropped {
             self.note_drop(space, area, window);
         }
-        let now = Rectangle::new(loc, window.geometry().size);
+        let now = Rectangle::new(loc, size_ahead(window));
         // The drop or resize arranges the whole group in the space the snaps
         // leave free now, so the arrange after it has nothing left to re-centre.
         let snapped = snapped_on(space, area);
@@ -1797,7 +1797,7 @@ fn apply_moves(
     // up. Other screens' windows keep their order among themselves; this screen's
     // end up above them in the shared stack, which no screen shows.
     let on_screen = |w: &Window| {
-        let size = size_in_group(w).unwrap_or_else(|| w.geometry().size);
+        let size = size_ahead(w);
         space
             .element_location(w)
             .is_some_and(|loc| screen.contains(centre(Rectangle::new(loc, size))))

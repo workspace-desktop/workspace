@@ -3306,6 +3306,7 @@ impl WorkspaceCore {
         let layout = self.workspaces[idx].layout(output_name);
         let sized = layout.is_some_and(|l| l.tracks(id) && !l.floats(id))
             || crate::layout::planned_size(window) != drawn
+            || crate::layout::chill::size_ahead(window) != drawn
             || self.reconcile_exempt.get(&id).is_some_and(|h| h.sized);
         let held = crate::layout::Held { drawn, sized };
         self.reconcile_exempt.insert(id, held);

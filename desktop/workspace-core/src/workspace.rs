@@ -1480,7 +1480,7 @@ impl WorkspaceCore {
         if target_kind.floats_everything() {
             if let Some(loc) = dropped_at {
                 let area = self.work_area_for(&out).rect;
-                let size = layout::fit_within(window.geometry().size, area.size);
+                let size = layout::fit_within(layout::chill::size_ahead(window), area.size);
                 let at = layout::clamp_into(loc, size, area);
                 self.space.map_element(window.clone(), at, false);
             }
@@ -1513,7 +1513,8 @@ impl WorkspaceCore {
         let Some(loc) = self.space.element_location(window) else {
             return;
         };
-        let size = window.geometry().size;
+        // Its app can still have to draw the size from before it filled its screen.
+        let size = layout::chill::size_ahead(window);
         if size.w <= 0 || size.h <= 0 {
             return;
         }

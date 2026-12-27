@@ -1365,3 +1365,174 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_monitor_goes() {
         });
     }
 }
+
+/// The user drags a window out of its maximise to a smaller screen, and drops it there before
+/// its app has drawn the small size. It has that size on the new screen, and is where the user
+/// let go of it. `notes`: the app takes note of the size before the drop. `leaves`: the user
+/// goes to another workspace before the app draws, and comes back.
+#[test]
+fn a_window_dropped_before_its_app_draws_has_its_own_size() {
+    let kinds = ["chill", "floating", "mixed"].map(|mode| [(mode, mode), (mode, "mixed")]);
+    for (((mode, side), notes), leaves) in kinds
+        .concat()
+        .into_iter()
+        .flat_map(|kinds| [(kinds, false), (kinds, true)])
+        .flat_map(|(kinds, notes)| [((kinds, notes), false), ((kinds, notes), true)])
+    {
+        let config = serde_json::json!({
+            "maximize": "inPlace",
+            "outputs": {"DP-2": side},
+            "workspacesOnlyOnPrimary": leaves,
+        });
+        with_test_layout(config, || {
+            let case = format!("{side} to {mode}, takes note: {notes}, leaves: {leaves}");
+            let mut desk = two_sizes(mode);
+            let (slot, window) = floats(&mut desk, "DP-2");
+            let own = rect(&desk, &window).size;
+            fills(&mut desk, slot, &window, Maximised, true);
+            desk.drag(&window, (400.0, 300.0));
+            desk.pump();
+            if notes {
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
+            desk.button(ButtonState::Released);
+            desk.pump();
+            settle(&mut desk);
+            if leaves {
+                desk.state().activate_workspace(1);
+                desk.pump();
+                assert_eq!(desk.at(&window), None, "{case}");
+                desk.state().activate_workspace(0);
+                desk.pump();
+                settle(&mut desk);
+            }
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.glide();
+            assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
+            assert_eq!(rect(&desk, &window).size, own, "{case}");
+            let now = rect(&desk, &window);
+            if mode == "chill" {
+                let on = rect_center(screen(&desk, "DP-1"));
+                assert_eq!(rect_center(now), on, "{case}");
+            } else {
+                let at = desk.state().seat.get_pointer().unwrap().current_location();
+                assert!(now.to_f64().contains(at), "{case}: {now:?}, pointer {at:?}");
+            }
+        });
+    }
+}
+
+/// A maximised window goes to another screen, and its maximise ends while its workspace is
+/// hidden. When the user comes back it joins the group there, at the same place when its app
+/// has only taken note of its size by then.
+#[test]
+fn a_window_whose_maximise_ended_out_of_sight_joins_by_the_size_it_is_about_to_have() {
+    let [drawn, noted] = [true, false].map(|drawn| {
+        with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+            let mut desk = two_sizes("chill");
+            let (_, other) = opens(&mut desk, "DP-1");
+            let (slot, window) = floats(&mut desk, "DP-2");
+            fills(&mut desk, slot, &window, Maximised, true);
+            assert!(desk.state().move_window_to_screen(&window, "DP-1"));
+            desk.pump();
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.state().activate_workspace(1);
+            desk.pump();
+            desk.windows[slot].2.unset_maximized();
+            desk.pump();
+            if drawn {
+                desk.draw(slot);
+            } else {
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
+            desk.state().activate_workspace(0);
+            desk.pump();
+            settle(&mut desk);
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.glide();
+            [&window, &other].map(|w| rect(&desk, w))
+        })
+    });
+    assert_eq!(noted, drawn);
+    assert!(!noted[0].overlaps(noted[1]), "{noted:?}");
+}
+
+/// An app takes note of the end of a maximise during a drag, and draws the small size long after
+/// the drop. The group is right by then, also when the user was on another workspace meanwhile.
+#[test]
+fn a_group_goes_by_the_size_a_dropped_window_is_about_to_have() {
+    for away in [false, true] {
+        with_test_layout(serde_json::json!({"maximize": "inPlace"}), || {
+            let mut desk = two_sizes("chill");
+            let windows = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+            let (slot, window) = &windows[1];
+            fills(&mut desk, *slot, window, Maximised, true);
+            desk.drag(window, (600.0, 400.0));
+            desk.pump();
+            desk.windows[*slot].0.commit();
+            desk.pump();
+            desk.button(ButtonState::Released);
+            desk.pump();
+            settle(&mut desk);
+            if away {
+                desk.state().activate_workspace(1);
+                desk.pump();
+                desk.state().activate_workspace(0);
+                desk.pump();
+                settle(&mut desk);
+            }
+            desk.draw(*slot);
+            settle(&mut desk);
+            desk.glide();
+            let on = rect_center(screen(&desk, "DP-1"));
+            let group = windows.each_ref().map(|(_, w)| w);
+            assert_eq!(middle(&desk, &group), on, "away: {away}");
+        });
+    }
+}
+
+/// A window goes from its own workspace to another screen. The group it came from closes the gap.
+#[test]
+fn a_group_closes_the_gap_of_a_window_that_left_its_own_workspace() {
+    for only_main in [true, false] {
+        let config = serde_json::json!({
+            "maximize": "ownWorkspace",
+            "workspacesOnlyOnPrimary": only_main,
+        });
+        for (how, open) in [Maximised, Fullscreen, Compositor]
+            .map(|h| [(h, true), (h, false)])
+            .concat()
+        {
+            with_test_layout(config.clone(), || {
+                let case = format!("{how:?}, open {open}, only main {only_main}");
+                let mut desk = two_sizes("chill");
+                let mut row = [0; 3].map(|_| opens(&mut desk, "DP-1"));
+                row.sort_by_key(|(_, w)| rect(&desk, w).loc.x);
+                let [(_, left), (slot, window), (_, right)] = row;
+                fills(&mut desk, slot, &window, how, true);
+                if !open {
+                    desk.state().activate_workspace(0);
+                    desk.pump();
+                }
+                assert!(desk.state().move_window_to_screen(&window, "DP-2"));
+                desk.pump();
+                desk.draw(slot);
+                settle(&mut desk);
+                desk.state().activate_workspace(0);
+                desk.pump();
+                settle(&mut desk);
+                desk.glide();
+                let on = rect_center(screen(&desk, "DP-1"));
+                assert_eq!(middle(&desk, &[&left, &right]), on, "{case}");
+                let (left, right) = (rect(&desk, &left), rect(&desk, &right));
+                let gap = right.loc.x - left.loc.x - left.size.w;
+                assert_eq!(gap, 8, "{case}");
+            });
+        }
+    }
+}
