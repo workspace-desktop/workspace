@@ -697,6 +697,40 @@ fn a_maximise_that_ended_during_the_countdown_stays_ended() {
     });
 }
 
+/// The window was maximised on a monitor that has gone since. Going back to the arrangement
+/// before puts it on the screen it is on.
+#[test]
+fn a_window_from_a_monitor_that_is_gone_ends_its_maximise_during_the_countdown() {
+    let config = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(config, || {
+        for mode in ["floating", "chill", "mixed"] {
+            let mut desk = Desk::new(mode);
+            let it = desk.float((500, 400), (1900, 200));
+            desk.windows[it.0].2.set_maximized();
+            desk.pump();
+            desk.draw(it.0);
+            desk.screen_goes("DP-2", Some("DP-1"));
+            desk.state().arrange_all();
+            desk.pump();
+            desk.draw(it.0);
+            desk.state().note_before();
+            desk.change(&[("DP-1", 1.25, (0, 0))]);
+            desk.draw(it.0);
+            desk.windows[it.0].2.unset_maximized();
+            desk.pump();
+            desk.draw(it.0);
+            desk.change(&[("DP-1", 1.0, (0, 0))]);
+            desk.state().undo_unconfirmed();
+            desk.pump();
+            desk.draw(it.0);
+            assert!(crate::screenfit::fill_of(&it.1).is_none(), "{mode}");
+            let (now, screen) = (desk.rect(&it), Rectangle::from_size((1280, 800).into()));
+            assert!(screen.contains_rect(now), "{mode}: {now:?}");
+            assert_eq!(now.size, (500, 400).into(), "{mode}");
+        }
+    });
+}
+
 /// With workspaces only on the main screen, the other one shows the same windows on all of
 /// them. The user opens another workspace while the change waits for a yes.
 #[test]
