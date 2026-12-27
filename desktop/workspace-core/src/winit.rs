@@ -292,7 +292,7 @@ pub fn init_winit(
                             let protected = state.locked() || state.idle.blanked();
                             if !protected {
                                 state.ws_slide_tick();
-                                state.keep_dialogs_in_front();
+                                state.keep_dialogs_in_front(None);
                                 crate::barhide::track_pointer(state);
                                 state.slide_bars(&output);
                                 crate::backdrop::snapshot_tick(state, renderer, &output);

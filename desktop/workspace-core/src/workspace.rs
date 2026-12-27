@@ -599,34 +599,57 @@ impl WorkspaceCore {
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
     }
 
+    /// Whether the layout on the screen of `window` shows only its front tile.
+    fn is_stacked(&self, window: &Window) -> bool {
+        use layout::tiled::TilingStrategy::Monocle;
+        let kind = self.screen_kind(&self.output_name_for_window(window));
+        matches!(kind, LayoutKind::Monocle | LayoutKind::Mixed(Monocle))
+    }
+
     /// Brings each dialog that is behind its window to right in front of it. A click, a drag or
     /// a layout raises only the window itself. Runs before each frame. A dialog that fills the
     /// screen stays where it is, and so does one that is a tile, unless its window is fullscreen.
-    /// It also stays when more than [`layout::RESTACK_CAP`] windows would have to move.
-    pub(crate) fn keep_dialogs_in_front(&mut self) {
+    /// In "stack", where only the front tile can be seen, such a tile comes in front only for
+    /// `filled`, a window that has just gone fullscreen. Later the user can choose the window.
+    /// [`layout::to_raise`] limits how many windows move.
+    pub(crate) fn keep_dialogs_in_front(&mut self, filled: Option<&Window>) {
         let has_parent = |w: &Window| w.toplevel().is_some_and(|t| t.parent().is_some());
         if !self.space.elements().any(has_parent) {
             return;
         }
         let stack: Vec<Window> = self.space.elements().cloned().collect();
         let mut parent_of = layout::parents(&stack);
+        let behind = |(i, parent): (usize, &Option<usize>)| parent.is_some_and(|p| p > i);
+        if !parent_of.iter().enumerate().any(behind) {
+            return;
+        }
         for (window, parent) in stack.iter().zip(&mut parent_of) {
-            let over_tile = |p: usize| self.is_tile(window) && !layout::is_fullscreen(&stack[p]);
-            if parent.is_some_and(|p| crate::screenfit::fill_of(window).is_some() || over_tile(p)) {
+            let Some(over) = parent.map(|p| &stack[p]) else {
+                continue;
+            };
+            let tile_comes = || {
+                layout::is_fullscreen(over)
+                    && !layout::is_covered(window)
+                    && (filled == Some(over) || !self.is_stacked(window))
+            };
+            let fills = crate::screenfit::fill_of(window).is_some();
+            if fills || (self.is_tile(window) && !tile_comes()) {
                 *parent = None;
             }
         }
-        let order = layout::above_parents(&parent_of);
-        let right = order.iter().enumerate().take_while(|(i, o)| i == *o);
-        let moves = stack.len() - right.count();
-        if order.len() < stack.len() || !(1..=layout::RESTACK_CAP).contains(&moves) {
+        let raise = layout::to_raise(&parent_of, layout::RESTACK_CAP);
+        if raise.is_empty() {
             return;
         }
-        let want: Vec<Window> = order.iter().map(|i| stack[*i].clone()).collect();
-        layout::restore_stacking(&mut self.space, &want, |_| false);
+        for i in raise {
+            self.space.raise_element(&stack[i], false);
+        }
         self.queue_redraw();
-        // The next click goes to the dialog. A grab has the pointer until it ends.
-        if self.seat.get_pointer().is_some_and(|p| !p.is_grabbed()) {
+        // The next click goes to the dialog. A grab has the pointer until it ends, for example
+        // while the button that chose the window is held.
+        if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
+            self.needs_pointer_refresh = true;
+        } else {
             self.refresh_pointer_focus();
         }
     }
@@ -642,14 +665,15 @@ impl WorkspaceCore {
         let belongs = |stack: &[Window], child: &Window, to: &Window| {
             let parent_of = layout::parents(stack);
             let up = stack.iter().position(|w| w == child);
-            let mut up = std::iter::successors(up, |i| parent_of[*i]).skip(1);
+            let up = std::iter::successors(up, |i| parent_of[*i]);
+            let mut up = up.take(stack.len()).skip(1);
             up.any(|i| stack[i] == *to)
         };
         // The user works in a dialog of the window: the others keep their places.
         let elements: Vec<Window> = self.space.elements().cloned().collect();
         let alone = belongs(&elements, &focused, window);
         if !alone {
-            self.keep_dialogs_in_front();
+            self.keep_dialogs_in_front(None);
         }
         let on_a_tile = self.is_tile(&focused) && !layout::is_fullscreen(&focused);
         let stays = |w: &Window| layout::is_fullscreen(w) || (on_a_tile && !self.is_tile(w));
@@ -1746,6 +1770,16 @@ impl WorkspaceCore {
         // sends popup_done and moves keyboard focus), and the field must already be
         // empty if that re-entry reaches this function again.
         let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+    }
+
+    /// After a button event: the refresh that could not be done while a grab had the
+    /// pointer, unless one still has it.
+    pub(crate) fn refresh_pointer_after_button(&mut self) {
+        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if self.needs_pointer_refresh && !grabbed {
+            self.needs_pointer_refresh = false;
+            self.refresh_pointer_focus();
+        }
     }
 
     /// Re-evaluate what surface the pointer is over at its current location and

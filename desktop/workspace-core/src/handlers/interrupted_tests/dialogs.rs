@@ -13,7 +13,7 @@ fn in_place() -> serde_json::Value {
 
 /// The windows from the lowest to the one in front, as the next frame draws them.
 fn stack(desk: &mut Desk) -> Vec<Window> {
-    desk.state().keep_dialogs_in_front();
+    desk.state().keep_dialogs_in_front(None);
     desk.state().space.elements().cloned().collect()
 }
 
@@ -125,6 +125,8 @@ fn a_window_comes_in_front_of_a_dialog_that_hides_it() {
             if mode == "stack" {
                 desk.state().set_compositor_fullscreen(&window, true);
                 below(&mut desk, &window, &dialog, "fullscreen");
+                click(&mut desk, &window);
+                below(&mut desk, &dialog, &window, "chosen while fullscreen");
             }
         }
     });
@@ -163,26 +165,145 @@ fn the_dialogs_of_dialogs_go_behind_the_window_in_use() {
     });
 }
 
-/// Too many windows would have to move. The dialog stays where it is, and the frames do not ask
-/// for one more each time.
+/// Too many windows are in front of a window whose dialog is behind it. The dialog stays there,
+/// and the frames do not ask for one more each time. Other dialogs come in front as always.
 #[test]
-fn a_dialog_under_too_many_windows_does_not_keep_the_screen_busy() {
+fn a_window_under_too_many_others_does_not_hold_up_the_rest() {
     let mut desk = Desk::new("floating");
     let (slot, window) = desk.open();
     let (over, dialog) = desk.create_over(Some(slot));
     desk.draw(over);
-    // The window and its dialog have to move as well.
-    for _ in 1..crate::layout::RESTACK_CAP {
+    desk.state().space.raise_element(&window, false);
+    for _ in 2..crate::layout::RESTACK_CAP {
         desk.open();
     }
-    click(&mut desk, &window);
+    let (slot, other) = desk.open();
+    let (over, its) = desk.create_over(Some(slot));
+    desk.draw(over);
     let before: Vec<Window> = desk.state().space.elements().cloned().collect();
+    assert_eq!(before[..2], [dialog.clone(), window.clone()]);
     desk.state().dirty_all = false;
     assert_eq!(stack(&mut desk), before);
     assert!(!desk.state().dirty_all);
+    desk.state().space.raise_element(&other, false);
+    below(&mut desk, &other, &its, "another window");
+    below(&mut desk, &dialog, &window, "too many");
     // One less, and it can.
-    let other = before.iter().find(|w| **w != window && **w != dialog);
-    desk.state().minimize_window(other.unwrap());
+    desk.state().minimize_window(&before[2]);
     desk.pump();
     below(&mut desk, &window, &dialog, "enough room");
+    // A click on it brings it over all the others, so it can as well.
+    for _ in 0..2 {
+        desk.open();
+    }
+    click(&mut desk, &window);
+    below(&mut desk, &window, &dialog, "clicked");
+}
+
+/// The window floats and its dialog is a tile, so the window lies over the tile.
+#[test]
+fn a_tile_stays_behind_its_floating_window() {
+    let mut desk = Desk::new("mixed");
+    let (slot, window) = desk.open();
+    let (_, dialog) = desk.open();
+    let parent = desk.windows[slot].2.clone();
+    desk.windows[1].2.set_parent(Some(&parent));
+    desk.windows[1].0.commit();
+    desk.pump();
+    for (w, float) in [(&window, true), (&dialog, false)] {
+        desk.focus(w);
+        if desk.state().window_floats(w) != float {
+            desk.state().toggle_focused_window_float();
+        }
+        assert_eq!(desk.state().window_floats(w), float);
+    }
+    click(&mut desk, &window);
+    below(&mut desk, &dialog, &window, "clicked");
+}
+
+/// Two tiles that lie side by side: the dialog of a fullscreen window stays in front of it.
+#[test]
+fn a_tile_stays_in_front_of_its_fullscreen_window() {
+    with_test_layout(in_place(), || {
+        let mut desk = Desk::new("tiled");
+        let (slot, window) = desk.open();
+        let (_, dialog) = desk.create_over(Some(slot));
+        desk.pump();
+        if desk.state().window_floats(&dialog) {
+            desk.focus(&dialog);
+            desk.state().toggle_focused_window_float();
+        }
+        assert!(!desk.state().window_floats(&dialog));
+        desk.state().set_compositor_fullscreen(&window, true);
+        below(&mut desk, &window, &dialog, "fullscreen");
+        click(&mut desk, &window);
+        below(&mut desk, &window, &dialog, "chosen while fullscreen");
+        // A tab behind the window gets no frames, so it is not shown either.
+        click(&mut desk, &window);
+        crate::layout::set_covered(&dialog, true);
+        below(&mut desk, &dialog, &window, "a covered tab");
+    });
+}
+
+/// The user chooses the window with a button that is still held when the dialog comes back. The
+/// click after that goes to the dialog, also when the pointer has not moved.
+#[test]
+fn a_click_goes_to_the_dialog_once_the_button_is_released() {
+    let mut desk = Desk::new("floating");
+    let (slot, window) = desk.open();
+    let (over, dialog) = desk.create_over(Some(slot));
+    desk.draw(over);
+    let at = desk.state().space.element_geometry(&dialog).unwrap();
+    let middle = (at.loc + at.size.downscale(2).to_point()).to_f64();
+    desk.state().space.raise_element(&window, false);
+    desk.point((middle.x, middle.y));
+    desk.state().refresh_pointer_focus();
+    desk.button(ButtonState::Pressed);
+    let pointer = desk.state().seat.get_pointer().unwrap();
+    let surface = |w: &Window| Some(w.toplevel().unwrap().wl_surface().clone());
+    assert_eq!(pointer.current_focus(), surface(&window));
+    below(&mut desk, &window, &dialog, "the button is held");
+    desk.state().refresh_pointer_after_button();
+    assert_eq!(pointer.current_focus(), surface(&window));
+    desk.button(ButtonState::Released);
+    desk.state().refresh_pointer_after_button();
+    assert_eq!(pointer.current_focus(), surface(&dialog));
+}
+
+/// A window with more dialogs than may move in one frame goes fullscreen. That many of them
+/// come in front of it.
+#[test]
+fn a_fullscreen_window_with_many_dialogs_does_not_hide_them_all() {
+    with_test_layout(in_place(), || {
+        let mut desk = Desk::new("floating");
+        let (slot, window) = desk.open();
+        for _ in 0..crate::layout::RESTACK_CAP + 3 {
+            let (over, _) = desk.create_over(Some(slot));
+            desk.draw(over);
+        }
+        desk.state().set_compositor_fullscreen(&window, true);
+        let stack = stack(&mut desk);
+        let at = stack.iter().position(|w| *w == window).unwrap();
+        assert_eq!(stack.len() - at - 1, crate::layout::RESTACK_CAP);
+    });
+}
+
+/// The app changes its window, which covers nothing of the one in use, but its dialog does.
+/// Both go behind.
+#[test]
+fn a_window_goes_behind_with_a_dialog_that_was_there_already() {
+    let mut desk = Desk::new("floating");
+    let (slot, window) = desk.open();
+    let (over, dialog) = desk.create_over(Some(slot));
+    desk.draw(over);
+    let (_, used) = desk.open();
+    let state = desk.state();
+    for (w, x) in [(&window, 0), (&dialog, 250), (&used, 500)] {
+        state.space.map_element(w.clone(), (x, 100), false);
+    }
+    click(&mut desk, &used);
+    desk.state().space.raise_element(&window, false);
+    desk.state().keep_behind_focused(&window);
+    let all = [&window, &dialog, &used].map(|w| w.clone());
+    assert_eq!(stack(&mut desk), all);
 }

@@ -312,7 +312,7 @@ impl WorkspaceCore {
         // window, so they neither draw on it nor take its clicks.
         self.arrange_all();
         // The re-map raised it over them.
-        self.keep_dialogs_in_front();
+        self.keep_dialogs_in_front(Some(window));
     }
 
     /// The return leg of a window leaving fullscreen, real or this mode, once its
