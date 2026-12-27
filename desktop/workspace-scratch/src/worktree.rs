@@ -1,6 +1,6 @@
 use crate::{
     check, clone, directory, file_id, read_small, settings,
-    sweep::{child, display, each, CHANGED},
+    sweep::{child, display, each, recovery::rest_of_git, CHANGED},
     Result,
 };
 use rustix::fs::{fstat, renameat_with, OFlags, RenameFlags};
@@ -332,7 +332,7 @@ pub fn no_own_files(
             return false;
         };
         let own = match child(fd, path, OFlags::PATH | OFlags::DIRECTORY) {
-            Ok(dir) => !matches!(settings::exists(&dir, ".git"), Ok(true)) && !empty(&dir),
+            Ok(dir) => !matches!(settings::exists(&dir, ".git"), Ok(true)) && !nothing_in(&dir),
             Err(e) => e.kind() != ErrorKind::NotFound,
         };
         if own {
@@ -349,8 +349,13 @@ pub fn no_own_files(
     Ok(())
 }
 
-fn empty(dir: &File) -> bool {
-    each(dir, |_, _| Err(Error::other(UNKNOWN))).is_ok()
+/// A cleanup that somebody stopped can leave a part of a `.git` folder.
+fn nothing_in(dir: &File) -> bool {
+    each(dir, |name, _| {
+        let rest = child(dir, name, OFlags::PATH | OFlags::DIRECTORY)?;
+        check(rest_of_git(&rest, Some(name.as_os_str()))?, UNKNOWN)
+    })
+    .is_ok()
 }
 
 impl Worktree {

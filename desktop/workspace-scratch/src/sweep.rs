@@ -1,5 +1,5 @@
 #[path = "recovery.rs"]
-mod recovery;
+pub mod recovery;
 pub use recovery::pending;
 
 use crate::{
@@ -263,6 +263,33 @@ struct Run<'a> {
     restoring: Cell<bool>,
     /// Folders with a name that could not be put back yet.
     stuck: HashSet<PathBuf>,
+    #[cfg(test)]
+    cut: PowerCut,
+}
+
+/// Stops a cleanup after so many steps. The recovery file then has only what was on the disk.
+#[cfg(test)]
+#[derive(Default)]
+struct PowerCut {
+    after: Cell<Option<usize>>,
+    on_disk: std::cell::RefCell<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl PowerCut {
+    fn step(&self) -> Result<()> {
+        let left = self.after.get();
+        self.after.set(left.map(|n| n.saturating_sub(1)));
+        check(left != Some(0), "The power went.")
+    }
+
+    fn on_disk(&self, journal: &File) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; journal.metadata()?.len() as usize];
+        journal.read_exact_at(&mut bytes, 0)?;
+        self.on_disk.replace(bytes);
+        Ok(())
+    }
 }
 
 /// Fails when any process has this file open. Some processes of the user hide
@@ -573,13 +600,17 @@ impl Run<'_> {
             } else if git == Git::Find && !item.loose && cache(fd) {
                 git = Git::Tagged;
             }
-            if git != Git::Admin && recovery::rest_of_git(fd, item.at.file_name())? {
+            if !item.loose
+                && !matches!(git, Git::Admin | Git::Cache)
+                && recovery::rest_of_git(fd, item.at.file_name())?
+                && settings::exists(fd, "worktrees")?
+            {
                 git = Git::Rest;
             }
             // The check of the clone covers these folders. Any other could be a
             // repository that somebody put there.
             let known = git == Git::Cache
-                || git == Git::Rest && item.at.parent().is_some_and(|p| p.ends_with("worktrees"))
+                || git == Git::Rest && recovery::rest_of_registration(fd, &item.at)?
                 || git == Git::Admin
                     && item
                         .repos
@@ -1038,6 +1069,10 @@ impl Run<'_> {
             CHANGED,
         )?;
         fs::renameat_with(parent, name, parent, &slot, RenameFlags::NOREPLACE)?;
+        #[cfg(test)]
+        if kind(before) == FileType::Directory {
+            self.cut.step()?;
+        }
         if depth == 0 && kind(before) == FileType::Directory {
             // Recovery needs this name on disk before anything inside can go.
             recovery::sync_dir(parent)?;
@@ -1052,15 +1087,11 @@ impl Run<'_> {
         let flags = if kind(&st) == FileType::Directory {
             check(settings::private_dir(fd, &st), CHANGED)?;
             if settings::git_admin(fd)? {
-                // Recovery needs its old name as long as it is a repository, and the new names
-                // on the way to it.
-                self.journal()?.sync_data()?;
-                for folder in path.ancestors().skip(1) {
-                    if folder != Path::new("") {
-                        recovery::sync_dir(&self.parent_at(folder)?)?;
-                    }
-                }
+                // Recovery needs to find it as long as it is a repository.
+                recovery::sync_dir(parent)?;
                 recovery::no_repository(fd)?;
+                #[cfg(test)]
+                self.cut.step()?;
             }
             let mut delete = |name: &Path| {
                 check(
@@ -1105,6 +1136,10 @@ impl Run<'_> {
             path.file_name().ok_or_else(|| Error::other(CHANGED))?,
             flags,
         )?;
+        #[cfg(test)]
+        if kind(&st) == FileType::Directory {
+            self.cut.step()?;
+        }
         // A file with another name elsewhere keeps its space.
         if kind(&st) == FileType::Directory || st.st_nlink <= 1 {
             self.report.freed += u64::try_from(st.st_blocks).unwrap_or(0) * 512;
@@ -1208,6 +1243,8 @@ fn start<'a>(
         links: HashMap::new(),
         journal: None,
         restoring: Cell::new(false),
+        #[cfg(test)]
+        cut: PowerCut::default(),
         stuck: HashSet::new(),
         report: Report {
             free: vfs.f_bavail.saturating_mul(vfs.f_frsize),

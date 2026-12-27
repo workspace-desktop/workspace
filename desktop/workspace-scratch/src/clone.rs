@@ -221,22 +221,29 @@ fn registered(gitfile: &Path, entry: &Path) -> Result<bool> {
 /// The word after `git fetch` or `git pull` that says from where, as the history of a ref
 /// has it. None when there is none, and an error when an option is not known here: the word
 /// after that can belong to it.
-fn source<'a>(words: &[&'a str]) -> Result<Option<&'a str>> {
+fn source<'a>(command: &str, words: &[&'a str]) -> Result<Option<&'a str>> {
     const ALONE: &str = "-4 -6 -P -a -f -k -n -p -q -r -t -u -v --all --append --atomic \
-        --autostash --ff --ff-only --force --keep --no-ff --no-rebase --no-recurse-submodules \
-        --no-tags --progress --prune --prune-tags --quiet --rebase --recurse-submodules \
-        --refetch --set-upstream --tags --unshallow --update-head-ok --update-shallow --verbose";
-    const NUMBER: [&str; 4] = ["--deepen", "--depth", "--jobs", "-j"];
+        --autostash --ff --ff-only --force --ipv4 --ipv6 --keep --no-auto-gc \
+        --no-auto-maintenance --no-edit --no-ff --no-progress --no-rebase \
+        --no-recurse-submodules --no-stat --no-tags --no-write-commit-graph \
+        --no-write-fetch-head --progress --prune --prune-tags --quiet --rebase \
+        --recurse-submodules --refetch --set-upstream --tags --unshallow --update-head-ok \
+        --update-shallow --verbose";
     let mut words = words.iter();
     while let Some(word) = words.next() {
+        let jobs = ["--jobs", "-j"].contains(word);
         if *word == "--" {
             return Ok(words.next().copied());
-        } else if NUMBER.contains(word) {
+        } else if jobs && command == "pull" {
+            // The number is only in the same word there.
+        } else if jobs || ["--deepen", "--depth"].contains(word) {
             words.next();
         } else if !word.starts_with('-') {
             return Ok(Some(word));
         } else {
-            let known = ALONE.split_whitespace().any(|option| option == *word);
+            let number = word.strip_prefix("-j").unwrap_or_default();
+            let known = ALONE.split_whitespace().any(|option| option == *word)
+                || number.parse::<u32>().is_ok();
             check(
                 known || word.starts_with("--") && word.contains('='),
                 UNKNOWN,
@@ -264,7 +271,7 @@ fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Res
     let action = what.split(": ").next().unwrap_or_default();
     let words: Vec<_> = action.split(' ').collect();
     Ok(match words[0] {
-        "fetch" | "pull" if !words.contains(&"--multiple") => match source(&words[1..]) {
+        "fetch" | "pull" if !words.contains(&"--multiple") => match source(words[0], &words[1..]) {
             Ok(Some(from)) => {
                 let mut named = remotes.iter().filter(|(name, _)| name == from).peekable();
                 match named.peek() {
@@ -455,7 +462,8 @@ fn addresses() {
     }
     let uname = rustix::system::uname();
     let own = uname.nodename().to_str().unwrap();
-    assert!(!network(&format!("https://{own}/x")) && !network(&format!("git@{own}.local:x")));
+    let near = format!("git@{}.local:x", in_this_house(own));
+    assert!(!network(&format!("https://{own}/x")) && !network(&near));
     for (name, short) in [
         ("box.local", "box"),
         ("a.b.localdomain", "a.b"),
@@ -475,9 +483,18 @@ fn sources() {
         ("--depth=5 --filter=blob:none -j 8 origin", Some("origin")),
         ("-q 123 topic:refs/remotes/origin/topic", Some("123")),
         ("-- backup x:y", Some("backup")),
+        ("--no-write-fetch-head -j4 origin", Some("origin")),
     ] {
         let words: Vec<_> = words.split_whitespace().collect();
-        assert_eq!(source(&words).unwrap(), from, "{words:?}");
+        assert_eq!(source("fetch", &words).unwrap(), from, "{words:?}");
+    }
+    // The number after `-j` is optional there, so it is in the same word.
+    for (words, from) in [
+        (["-j", "origin"], "origin"),
+        (["--jobs", "8"], "8"),
+        (["-j8", "origin"], "origin"),
+    ] {
+        assert_eq!(source("pull", &words).unwrap(), Some(from), "{words:?}");
     }
     for option in [
         "--filter",
@@ -488,7 +505,7 @@ fn sources() {
         "-qo",
     ] {
         assert!(
-            source(&[option, "blob:none", "backup"]).is_err(),
+            source("fetch", &[option, "blob:none", "backup"]).is_err(),
             "{option}"
         );
     }

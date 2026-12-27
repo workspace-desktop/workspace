@@ -313,6 +313,7 @@ commits. It cannot see
 * an `insteadOf` in your own Git settings, which can send an address to a
   folder on this computer,
 * that the address of a remote was a folder on this computer before,
+* that a name that only your router knows is this computer,
 * that a tag on an old commit was made here or came from a folder on this
   computer, or that a remote-tracking ref was made by hand without a history,
   once `git gc` has put it into one file with the refs of the clone.

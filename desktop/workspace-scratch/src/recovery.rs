@@ -46,6 +46,12 @@ fn slot(nonce: u64) -> String {
     format!(".workspace-scratch-{nonce:016x}")
 }
 
+fn is_slot(name: &OsStr) -> bool {
+    let nonce = name.to_str();
+    let nonce = nonce.and_then(|name| name.strip_prefix(".workspace-scratch-"));
+    nonce.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn random() -> Result<u64> {
     getrandom::u64().map_err(|_| Error::other("No random name available."))
 }
@@ -140,10 +146,16 @@ pub fn no_repository(fd: &File) -> Result<()> {
 /// Is this what an interruption left of a `.git` folder? It did not get its name back. The
 /// registrations of its worktrees can still look like repositories.
 pub fn rest_of_git(fd: &File, name: Option<&OsStr>) -> Result<bool> {
-    let nonce = name.and_then(OsStr::to_str);
-    let nonce = nonce.and_then(|name| name.strip_prefix(".workspace-scratch-"));
-    let ours = nonce.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
-    Ok(ours && !settings::exists(fd, "HEAD")? && settings::exists(fd, "worktrees")?)
+    Ok(name.is_some_and(is_slot) && !settings::exists(fd, "HEAD")?)
+}
+
+/// Is this the registration of a worktree in there? It has no files of its own.
+pub fn rest_of_registration(fd: &File, path: &Path) -> Result<bool> {
+    let list = path.parent().filter(|list| list.ends_with("worktrees"));
+    let main = list.and_then(Path::parent).and_then(Path::file_name);
+    Ok(main.is_some_and(is_slot)
+        && settings::exists(fd, "commondir")?
+        && !settings::exists(fd, "objects")?)
 }
 
 impl Run<'_> {
@@ -225,7 +237,7 @@ impl Run<'_> {
 
     pub(super) fn clear_journal(&self) -> Result<()> {
         self.journal()?.set_len(0)?;
-        self.journal()?.sync_data()
+        self.sync_journal()
     }
 
     fn area_key(&self, path: &Path, depth: u8) -> Result<Option<String>> {
@@ -263,10 +275,29 @@ impl Run<'_> {
             "The name is too long to recover.",
         )?;
         self.journal()?.write_all_at(&bytes, offset(depth))?;
-        if depth == 0 {
-            self.journal()?.sync_data()?;
+        // The next check could not say what these are without their names. The registrations
+        // in a `.git` folder can look like repositories.
+        let dir = fs::FileType::from_raw_mode(fs::fstat(fd)?.st_mode) == fs::FileType::Directory;
+        let whole = dir && (entry.name == b"worktrees" || settings::git_admin(fd)?);
+        if depth == 0 || whole || dir && settings::exists(fd, ".git")? {
+            self.sync_journal()?;
+        }
+        if depth > 0 && whole {
+            // A power cut must not take the way to this folder and leave its new name. The
+            // outer names come first, so what is missing is always further in.
+            let folders: Vec<_> = path.ancestors().skip(1).collect();
+            for folder in folders.into_iter().rev().filter(|f| *f != Path::new("")) {
+                sync_dir(&self.parent_at(folder)?)?;
+            }
         }
         Ok(slot(entry.nonce))
+    }
+
+    fn sync_journal(&self) -> Result<()> {
+        self.journal()?.sync_data()?;
+        #[cfg(test)]
+        self.cut.on_disk(self.journal()?)?;
+        Ok(())
     }
 
     /// Restore from the inside out. A missing slot means the process stopped

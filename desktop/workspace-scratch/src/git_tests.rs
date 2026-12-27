@@ -143,6 +143,25 @@ impl Fixture {
         run.restore().map_err(Error::from).unwrap();
     }
 
+    /// The power goes after so many steps. True when the item had gone before that.
+    fn cut(&self, marked: &Path, after: usize) -> bool {
+        let mut run = self.run();
+        let parent = directory(&self.folder).unwrap();
+        let item = Path::new(marked.file_name().unwrap());
+        let fd = child(&parent, item, OFlags::PATH).unwrap();
+        let before = rustix::fs::fstat(&fd).unwrap();
+        run.cut.after.set(Some(after));
+        let gone = run.claim(&parent, item, &fd, &before, 0).is_ok();
+        let journal = run.journal().unwrap();
+        journal.set_len(0).unwrap();
+        if !gone {
+            let on_disk = run.cut.on_disk.borrow();
+            std::os::unix::fs::FileExt::write_all_at(journal, &on_disk, 0).unwrap();
+        }
+        run.restore().map_err(Error::from).unwrap();
+        gone || !marked.exists()
+    }
+
     /// Delete the marked item right after `then` has run, which is after the check.
     fn late(&self, name: &str, then: impl Fn()) -> Result<()> {
         let mut run = self.run();
@@ -1100,6 +1119,57 @@ fn git_folder_goes_in_parts() {
             let report = f.clean();
             assert_eq!(report.ready, 1, "{:?}", report.items);
             assert!(!marked.exists());
+        }
+    });
+}
+
+/// The power can go after each step, and a name that was not on the disk yet is lost.
+#[test]
+fn power_cuts() {
+    in_home("sweep::tests::repos::power_cuts", || {
+        let f = Fixture::new();
+        let outer = f.clone("outer", &[]);
+        let inner = f.clone("outer/inner", &[]);
+        git(&outer, &["add", "inner"]);
+        git(&outer, &["commit", "-qm", "inner"]);
+        sent(&outer, "origin/inner", PUSH);
+        let tree = f.home.join("tree");
+        let at = tree.to_str().unwrap();
+        git(&inner, &["worktree", "add", "-q", "--detach", at]);
+        fs::remove_dir_all(tree).unwrap();
+        for clone in [&outer, &inner] {
+            fs::remove_dir_all(clone.join("deep")).unwrap();
+            fs::remove_dir_all(clone.join(".git/hooks")).unwrap();
+        }
+        // The same clone as a project in a folder.
+        let group = f.folder.join("group");
+        fs::create_dir(&group).unwrap();
+        for (name, from, to) in [
+            ("outer", &outer, f.home.join("outer")),
+            ("group", &inner, group.join("project")),
+        ] {
+            let copy = |from: &Path, to: &Path| {
+                let mut cp = Command::new("cp");
+                assert!(cp.arg("-a").args([from, to]).status().unwrap().success());
+            };
+            copy(from, &to);
+            let first = if name == "outer" { &to } else { &group };
+            let saved = f.home.join("saved");
+            fs::rename(first, &saved).unwrap();
+            let marked = f.folder.join(format!("delete-me--{name}"));
+            let mut cuts = 0;
+            loop {
+                copy(&saved, &marked);
+                if f.cut(&marked, cuts) {
+                    break;
+                }
+                let report = f.clean();
+                assert_eq!(report.ready, 1, "{name}, {cuts}: {:?}", report.items);
+                assert!(!marked.exists(), "{name}, {cuts}");
+                cuts += 1;
+            }
+            assert!(cuts > 20, "{name}: {cuts}");
+            fs::remove_dir_all(saved).unwrap();
         }
     });
 }
