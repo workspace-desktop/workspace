@@ -2071,47 +2071,60 @@ fn another_layout_takes_the_windows_that_reach_past_the_screen() {
 
 /// A narrow tile goes to the strip of a wider screen, which is scrolled so far that the tile
 /// reaches past the edge. Its app has not drawn its new size yet when the user picks another
-/// layout: the tile stays on that screen.
+/// layout, and a second one after that: the tile stays on that screen. `notes`: the app has
+/// taken note of the size.
 #[test]
 fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
     let kinds = ["tiled", "mixed", "chill", "floating"].map(|k| LayoutKind::from_mode(k).unwrap());
-    for kind in kinds {
-        let mut desk = Desk::new("smeary");
-        let narrow = smithay::output::Mode {
-            size: (600, 800).into(),
-            refresh: 60_000,
-        };
-        let side = desk.side.clone();
-        side.change_current_state(Some(narrow), None, None, None);
-        smithay::desktop::layer_map_for_output(&side).arrange();
-        settle(&mut desk);
-        for _ in 0..3 {
-            opens(&mut desk, "DP-1");
+    with_test_layout(serde_json::json!({}), || {
+        for (kind, notes) in kinds.map(|k| [(k, false), (k, true)]).concat() {
+            let mut desk = Desk::new("smeary");
+            let narrow = smithay::output::Mode {
+                size: (600, 800).into(),
+                refresh: 60_000,
+            };
+            let side = desk.side.clone();
+            side.change_current_state(Some(narrow), None, None, None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            settle(&mut desk);
+            for _ in 0..3 {
+                opens(&mut desk, "DP-1");
+            }
+            let (slot, tile) = opens(&mut desk, "DP-2");
+            assert!(desk.state().move_window_to_screen(&tile, "DP-1"));
+            settle(&mut desk);
+            desk.glide();
+            let drawn = tile.geometry().size.w;
+            let asked = crate::layout::planned_size(&tile).w;
+            assert!(asked > drawn + 200, "{asked} {drawn}");
+            // Inside the screen at the size it has drawn, its middle is past the edge at the other.
+            let reaches_past = |desk: &Desk| {
+                let at = desk.at(&tile).unwrap().x;
+                at < 1280 && at.min(1280 - drawn) + asked / 2 > 1280
+            };
+            desk.state().layout_scroll_at((640.0, 400.0).into(), 5000.0);
+            let mut steps = 0;
+            while !reaches_past(&desk) {
+                steps += 1;
+                assert!(steps < 200, "{:?}", desk.at(&tile));
+                desk.state().layout_scroll_at((640.0, 400.0).into(), -20.0);
+            }
+            if notes {
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
+            let id = window_state(&tile).unwrap().id;
+            for kind in [kind, LayoutKind::Tiled] {
+                desk.state().set_workspace_layout_by_user(0, kind);
+                desk.pump();
+                assert_eq!(
+                    desk.screen(&tile).as_deref(),
+                    Some("DP-1"),
+                    "{kind:?}, {notes}"
+                );
+                let other = desk.state().workspaces[0].layout("DP-2");
+                assert!(other.is_none_or(|l| !l.tracks(id)), "{kind:?}, {notes}");
+            }
         }
-        let (_, tile) = opens(&mut desk, "DP-2");
-        assert!(desk.state().move_window_to_screen(&tile, "DP-1"));
-        settle(&mut desk);
-        desk.glide();
-        let drawn = tile.geometry().size.w;
-        let asked = crate::layout::planned_size(&tile).w;
-        assert!(asked > drawn + 200, "{asked} {drawn}");
-        // Inside the screen at the size it has drawn, its middle is past the edge at the other.
-        let reaches_past = |desk: &Desk| {
-            let at = desk.at(&tile).unwrap().x;
-            at < 1280 && at.min(1280 - drawn) + asked / 2 > 1280
-        };
-        desk.state().layout_scroll_at((640.0, 400.0).into(), 5000.0);
-        let mut steps = 0;
-        while !reaches_past(&desk) {
-            steps += 1;
-            assert!(steps < 200, "{:?}", desk.at(&tile));
-            desk.state().layout_scroll_at((640.0, 400.0).into(), -20.0);
-        }
-        desk.state().set_workspace_layout_by_user(0, kind);
-        desk.pump();
-        assert_eq!(desk.screen(&tile).as_deref(), Some("DP-1"), "{kind:?}");
-        let id = window_state(&tile).unwrap().id;
-        let other = desk.state().workspaces[0].layout("DP-2");
-        assert!(other.is_none_or(|l| !l.tracks(id)), "{kind:?}");
-    }
+    });
 }

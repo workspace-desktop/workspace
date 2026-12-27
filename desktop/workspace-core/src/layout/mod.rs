@@ -681,7 +681,13 @@ pub(crate) fn unscroll(
         if open != Some(i) {
             continue;
         }
-        let place = |w: &Window| inside(w, space.element_location(w)?, w.geometry().size);
+        // The size it was asked for can say which screen it is on, as well as the drawn one.
+        let size = |w: &Window| {
+            let drawn = w.geometry().size;
+            let asked = asked_size(w).unwrap_or(drawn);
+            Size::from((drawn.w.max(asked.w), drawn.h.max(asked.h)))
+        };
+        let place = |w: &Window| inside(w, space.element_location(w)?, size(w));
         let windows: Vec<_> = space.elements().map(|w| (w.clone(), place(w))).collect();
         if windows.iter().all(|(_, place)| place.is_none()) {
             continue;
