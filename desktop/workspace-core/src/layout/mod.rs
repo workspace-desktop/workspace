@@ -144,6 +144,42 @@ pub fn plan_restack<T: PartialEq>(now: &[T], want: &[T], cap: usize) -> Restack 
     }
 }
 
+/// The number of each window's parent in the stack `order`, if that is in it too.
+pub fn parents(order: &[Window]) -> Vec<Option<usize>> {
+    use smithay::reexports::wayland_server::Resource;
+    // Each surface is indexed once, so finding a parent is a lookup.
+    let index: std::collections::HashMap<_, usize> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((w.toplevel()?.wl_surface().id(), i)))
+        .collect();
+    let parent = |w: &Window| w.toplevel()?.parent();
+    let number = |w: &Window| index.get(&parent(w)?.id()).copied();
+    order.iter().map(number).collect()
+}
+
+/// The order of a stack in which each window that is below its parent comes right above it,
+/// and the others stay as they are. A window in a circle of parents, which Smithay refuses, is
+/// left out.
+pub fn above_parents(parent_of: &[Option<usize>]) -> Vec<usize> {
+    let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); parent_of.len()];
+    let mut done = vec![false; parent_of.len()];
+    let mut order = Vec::with_capacity(parent_of.len());
+    for (i, parent) in parent_of.iter().enumerate() {
+        if let Some(parent) = parent.filter(|p| !done[*p]) {
+            waiting[parent].push(i);
+            continue;
+        }
+        let mut next = vec![i];
+        while let Some(at) = next.pop() {
+            done[at] = true;
+            order.push(at);
+            next.extend(waiting[at].drain(..).rev());
+        }
+    }
+    order
+}
+
 /// Put the stacking order `want` (bottom to top, taken before an arrange's re-maps)
 /// back. `ours` names the windows of the layout that arranged, for the bounded rule
 /// over [`RESTACK_CAP`]: raise only its fullscreen windows (a few), then their own
@@ -1242,7 +1278,41 @@ fn ways_to_leave() -> impl Iterator<Item = (Vec<WinId>, Vec<WinId>)> {
 
 #[cfg(test)]
 mod restack_tests {
-    use super::{plan_restack, Restack, RESTACK_CAP};
+    use super::{above_parents, plan_restack, Restack, RESTACK_CAP};
+
+    /// Every stack of five windows and every tree of parents among them.
+    #[test]
+    fn a_window_comes_right_above_its_parent() {
+        assert_eq!(above_parents(&[Some(2), Some(2), None, None]), [2, 0, 1, 3]);
+        assert_eq!(above_parents(&[None, Some(0), None]), [0, 1, 2]);
+        assert_eq!(above_parents(&[None, None, Some(0)]), [0, 1, 2]);
+        assert_eq!(above_parents(&[Some(1), Some(2), None]), [2, 1, 0]);
+        assert_eq!(above_parents(&[Some(1), Some(0), None]), [2], "a circle");
+        for code in 0..6usize.pow(5) {
+            let parent_of: Vec<Option<usize>> = (0..5)
+                .map(|i| Some(code / 6usize.pow(i) % 6).filter(|p| *p < 5))
+                .collect();
+            let order = above_parents(&parent_of);
+            let at = |i: usize| order.iter().position(|o| *o == i);
+            let circle = |i: usize| {
+                let up = std::iter::successors(Some(i), |i| parent_of[*i]);
+                up.take(7).count() == 7
+            };
+            for (i, parent) in parent_of.iter().enumerate() {
+                assert_eq!(at(i).is_none(), circle(i), "{parent_of:?}");
+                if let Some(parent) = parent.filter(|_| !circle(i)) {
+                    assert!(at(parent) < at(i), "{parent_of:?}");
+                }
+            }
+            if parent_of
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.is_none_or(|p| p < i))
+            {
+                assert!(order.is_sorted(), "nobody moves: {parent_of:?}");
+            }
+        }
+    }
 
     /// What `Space::raise_element` and `map_element` do to the stack: move the
     /// window to the top.
