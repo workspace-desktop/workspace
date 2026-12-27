@@ -912,8 +912,12 @@ impl Layout for Chill {
     fn cancel_recenter(&mut self, id: WinId) {
         self.awaiting.remove(&id);
         self.deferred.remove(&id);
-        // The user gives it its place now.
-        self.places.remove(&id);
+        // The user gives it its place now. Until it is on another screen it has one in the
+        // group, which leaves a gap then.
+        let place = self.places.remove(&id);
+        if let Some(was) = place.and_then(|then| then.get(&id).copied()) {
+            self.members.insert(id, was);
+        }
         self.inner.cancel_recenter(id);
     }
 

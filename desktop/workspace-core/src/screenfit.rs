@@ -23,7 +23,12 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use crate::layout::{
+    clamp_into, fit_within, prefullscreen_geometry, premaximize_geometry,
+    set_prefullscreen_geometry, set_premaximize_geometry,
+};
 use crate::state::WorkspaceCore;
+use crate::udev::{rect_center, shifted_into};
 
 /// How a window fills its screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +199,98 @@ impl WorkspaceCore {
         )
     }
 
+    /// Where `window`, dropped at the top edge of the screen `name`, goes back to: its place
+    /// `before` the drag, or the one it has here if that was on another screen.
+    pub(crate) fn place_after_drop(
+        &mut self,
+        window: &Window,
+        before: Rectangle<i32, Logical>,
+        name: &str,
+    ) -> Rectangle<i32, Logical> {
+        if self.output_name_at(rect_center(before).to_f64()) == name {
+            return before;
+        }
+        // The pointer is on this screen. Most of the window can still be on the other one.
+        if self.output_under_window(window).as_deref() != Some(name) {
+            self.hand_window_to_output(window, name);
+        }
+        let area = self.work_area_for(name).rect;
+        let size = fit_within(before.size, area.size);
+        let at = self.space.element_location(window).unwrap_or(area.loc);
+        Rectangle::new(clamp_into(at, size, area), size)
+    }
+
+    /// The user has moved `window` to the screen `name`. If it fills its screen, it fills that
+    /// one from now on, and goes back to the same place there.
+    pub(crate) fn fill_new_screen(&mut self, window: &Window, name: &str) {
+        let Some((fill, _)) = fill_of(window) else {
+            return;
+        };
+        let maximised = premaximize_geometry(window);
+        if let Some(rect) = maximised {
+            set_premaximize_geometry(window, Some(self.same_place_on(rect, name)));
+        }
+        if let Some(rect) = prefullscreen_geometry(window) {
+            // One that was maximised before is so again.
+            let rect = match maximised {
+                Some(_) => self.maximize_area_for(name),
+                None => self.same_place_on(rect, name),
+            };
+            set_prefullscreen_geometry(window, rect);
+        }
+        let output = self.space.outputs().find(|o| o.name() == name);
+        let screen = output.and_then(|o| self.space.output_geometry(o));
+        let target = match fill {
+            Fill::Fullscreen => screen,
+            Fill::Maximized => Some(self.maximize_area_for(name)),
+        };
+        if let Some(target) = target {
+            self.fill_screen(window, fill, name, target);
+        }
+    }
+
+    /// The place `rect` of a window on the screen `name`: where it is on its own one, moved
+    /// just far enough to lie inside.
+    fn same_place_on(&self, rect: Rectangle<i32, Logical>, name: &str) -> Rectangle<i32, Logical> {
+        let was_on = self.output_name_at(rect_center(rect).to_f64());
+        let area = self.maximize_area_for(name);
+        let size = fit_within(rect.size, area.size);
+        let at = shifted_into(rect.loc, size, self.maximize_area_for(&was_on), area);
+        Rectangle::new(at, size)
+    }
+
+    /// Make `window`, which fills its screen as `fill` says, cover `target` on the screen
+    /// `name`. Returns whether it does.
+    fn fill_screen(
+        &mut self,
+        window: &Window,
+        fill: Fill,
+        name: &str,
+        target: Rectangle<i32, Logical>,
+    ) -> bool {
+        match fill {
+            // Sends the screen's size and maps the window at its origin.
+            Fill::Fullscreen => {
+                if !self.refit_fullscreen(window, name) {
+                    return false;
+                }
+            }
+            Fill::Maximized => {
+                let Some(toplevel) = window.toplevel() else {
+                    return false;
+                };
+                toplevel.with_pending_state(|st| st.size = Some(target.size));
+                toplevel.send_pending_configure();
+                self.space.map_element(window.clone(), target.loc, false);
+            }
+        }
+        // Until the client commits the new size, its old buffer sits at the new
+        // corner, and its centre can be on the neighbour. Reconcile waits for
+        // that commit (as `pin_fullscreen_in_place` does).
+        self.hold_on_screen(window, target.size);
+        true
+    }
+
     /// Fit every fullscreen and maximised window of the active workspace to the
     /// screen it sits on (see the module notes). Waits while a move or resize grab
     /// is alive: the grab owns its window until the drop, and the arrange after the
@@ -243,27 +340,7 @@ impl WorkspaceCore {
                 to = ?target,
                 "window refit to its screen"
             );
-            match fill {
-                // Sends the screen's size and maps the window at its origin.
-                Fill::Fullscreen => {
-                    if !self.refit_fullscreen(window, &home) {
-                        continue;
-                    }
-                }
-                Fill::Maximized => {
-                    let Some(toplevel) = window.toplevel() else {
-                        continue;
-                    };
-                    toplevel.with_pending_state(|st| st.size = Some(target.size));
-                    toplevel.send_pending_configure();
-                    self.space.map_element(window.clone(), target.loc, false);
-                }
-            }
-            // Until the client commits the new size, its old buffer sits at the new
-            // corner, and its centre can be on the neighbour. Reconcile waits for
-            // that commit (as `pin_fullscreen_in_place` does).
-            self.hold_on_screen(window, target.size);
-            moved = true;
+            moved |= self.fill_screen(window, fill, &home, target);
         }
         if moved {
             // `map_element` raised each window it mapped: put the stack back.

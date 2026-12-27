@@ -1493,6 +1493,38 @@ impl WorkspaceCore {
         }
     }
 
+    /// Move ONE window to the screen `name` (the overview drag's drop action). One from a
+    /// hidden workspace leaves that and comes to the open one. Returns whether it moved. The
+    /// caller arranges.
+    pub(crate) fn move_window_to_screen(&mut self, window: &Window, name: &str) -> bool {
+        let hidden = self.workspaces.iter().enumerate().find_map(|(i, ws)| {
+            let stash = &ws.stashed;
+            Some((i, stash.iter().position(|(w, _)| w == window)?))
+        });
+        let on = match hidden {
+            Some((i, j)) => self.stash_screen(window, self.workspaces[i].stashed[j].1),
+            None => self.output_name_for_window(window),
+        };
+        if on == name {
+            return false;
+        }
+        // The user chose its screen: it stays there when its old one returns.
+        self.forget_away(window);
+        if let Some((i, j)) = hidden {
+            let ws = &mut self.workspaces[i];
+            let (_, loc) = ws.stashed.remove(j);
+            for layout in ws.layouts.values_mut() {
+                layout.forget(window);
+            }
+            self.space.map_element(window.clone(), loc, false);
+        }
+        let moved = self.hand_window_to_output(window, name);
+        if moved {
+            self.fill_new_screen(window, name);
+        }
+        moved
+    }
+
     /// [`Self::move_window_to_workspace`], when it was not the user who chose the workspace.
     pub(crate) fn send_to_workspace(&mut self, window: &Window, target: usize) {
         self.put_on_workspace(window, target, false);

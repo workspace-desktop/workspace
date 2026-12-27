@@ -1422,8 +1422,7 @@ impl WorkspaceCore {
                                         }
                                     }
                                     if hit != crate::overview::OverviewHit::Ignore
-                                        && target_out != self.output_name_for_window(&window)
-                                        && self.hand_window_to_output(&window, &target_out)
+                                        && self.move_window_to_screen(&window, &target_out)
                                     {
                                         // Its miniature glides in from the ghost.
                                         self.note_overview_drop(&drag, &window);
@@ -1433,6 +1432,7 @@ impl WorkspaceCore {
                                         // coordinates and undo the handover on restore.
                                         self.arrange_all();
                                         self.queue_redraw();
+                                        self.refresh_windows_snapshot();
                                     }
                                     if let crate::overview::OverviewHit::Thumb(i) = hit {
                                         self.move_window_to_workspace(&window, i);
@@ -1441,14 +1441,14 @@ impl WorkspaceCore {
                                         if !self.space.elements().any(|w| *w == window) {
                                             self.overview.spread.forget_arrival(&window);
                                         }
-                                        // The dynamic invariant — an emptied workspace
-                                        // collapses, exactly one trailing empty stays —
-                                        // ran on workspace switches and on leaving the
-                                        // overview, not here: a workspace emptied by
-                                        // this very drop lingered in the strip until
-                                        // the overview was closed (report).
-                                        self.ensure_workspace_invariant();
                                     }
+                                    // The dynamic invariant — an emptied workspace
+                                    // collapses, exactly one trailing empty stays —
+                                    // ran on workspace switches and on leaving the
+                                    // overview, not here: a workspace emptied by
+                                    // this very drop lingered in the strip until
+                                    // the overview was closed (report).
+                                    self.ensure_workspace_invariant();
                                 } else if let Dragged::Agent(pick) = &drag.what {
                                     // A closer look at what an agent does. Watch
                                     // closes the overview itself.
