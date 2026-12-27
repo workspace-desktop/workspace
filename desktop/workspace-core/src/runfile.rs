@@ -325,11 +325,8 @@ pub fn launch_file(
     launched: Option<crate::launchscreen::LaunchedProcess>,
 ) {
     let socket = socket.to_os_string();
-    // The summary is plain text (the Desktop Notifications spec reads markup
-    // only in the body): no escaping, only no control characters.
-    let name: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
-    let summary = format!("Could not start {name}");
-    let summary_for_error = summary.clone();
+    let notice_name = label.clone();
+    let notice_socket = socket.clone();
     let spawned = std::thread::Builder::new()
         .name("app-launch".into())
         .spawn(move || {
@@ -345,9 +342,7 @@ pub fn launch_file(
             // Called after answer(): a slow notification service must not hold
             // up the RunFile reply.
             let tell = |why: &str| {
-                if let Err(e) = crate::gpureset::notify(&summary, why) {
-                    tracing::debug!(error = %e, "no notification for a refused launch");
-                }
+                refused(&label, why, &socket);
             };
             if let Err(why) = runnable_elf(&path) {
                 tracing::warn!(app = %label, why, "not starting the file");
@@ -384,13 +379,28 @@ pub fn launch_file(
         let notice = std::thread::Builder::new()
             .name("app-launch-notice".into())
             .spawn(move || {
-                let _ =
-                    crate::gpureset::notify(&summary_for_error, "The shell could not start it.");
+                refused(
+                    &notice_name,
+                    "The shell could not start it.",
+                    &notice_socket,
+                );
             });
         if notice.is_err() {
             tracing::debug!("no notification for a launch that never started");
         }
     }
+}
+
+/// A refused file has no retry command. A new launch has to check the file again.
+fn refused(name: &str, why: &str, socket: &OsStr) {
+    crate::launchfail::report(
+        crate::launchfail::Failure {
+            name: name.into(),
+            message: why.into(),
+            ..Default::default()
+        },
+        socket,
+    );
 }
 
 #[cfg(test)]

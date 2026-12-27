@@ -34,7 +34,7 @@ import { readThumbnail } from '../../thumbs.js';
 import { attachMagnify, dockIconSize, installMagnifyCss, magnifyFit, setMagnifyEdge } from '../../magnify.js';
 import {
     MAX_DROP, addPins, fileAction, isElf, isPinned, needsHead, pinForPath, pinIdentity, readHead, removePin,
-    runFileOnCore,
+    refuseLaunch, runFileOnCore,
     readPins as readPinsFile, writePins as writePinsFile,
 } from '../../pins.js';
 
@@ -287,12 +287,12 @@ export function enable(ctx) {
                             ctx.spawnDetached([p.path], nameOf(p));
                             markLaunching(p);
                         } else if (action === 'not-executable') {
-                            notify(`Could not start ${nameOf(p)}`,
+                            refuseLaunch(nameOf(p),
                                 'The AppImage is not marked as executable. In Files, open its Properties and allow it to run as a program.');
                         } else if (action === 'not-a-program') {
-                            notify(`Could not start ${nameOf(p)}`, 'The file is not an AppImage program.');
+                            refuseLaunch(nameOf(p), 'The file is not an AppImage program.');
                         } else if (action === 'other-machine') {
-                            notify(`Could not start ${nameOf(p)}`, 'It is built for another kind of computer.');
+                            refuseLaunch(nameOf(p), 'It is built for another kind of computer.');
                         } else if (action === 'unsupported') {
                             notify(`Could not open ${nameOf(p)}`, 'It is not a file or folder that can be opened.');
                         } else {
@@ -320,7 +320,7 @@ export function enable(ctx) {
                 try { info = f.query_info_finish(res); } catch (e) { /* gone */ }
                 const refuse = () => {
                     ctx.log(`pinned-dock: not starting '${p.app}': its recorded program is not an executable ELF file`);
-                    notify(`Could not start ${p.app}`,
+                    refuseLaunch(p.app,
                         'The program this pin starts is missing or is not a program. Re-pin it while the app is running.');
                 };
                 if (!info || !needsHead({
@@ -369,10 +369,7 @@ export function enable(ctx) {
                     return;
                 }
                 ctx.log(`pinned-dock: no .desktop and no exec recorded for '${p.app}'`);
-                notify(
-                    `Could not start ${p.app}`,
-                    'This pin has no launch command. Re-pin it while the app is running.'
-                );
+                refuseLaunch(p.app, 'This pin has no launch command. Re-pin it while the app is running.');
                 return;
             }
             launchFile(p);

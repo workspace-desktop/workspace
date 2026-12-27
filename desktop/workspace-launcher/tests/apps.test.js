@@ -7,10 +7,11 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import system from 'system';
+import { launchQuestion } from '../launch-help.js';
 
 import {
     appImageDirs, appImageDisplayName, appImageFullName, appImageTargetsOf, canExecute, classify, dedupeApps,
-    discoverApps, isAppImageName, isElf, launchAppImage, launchingFrom, reportLaunchScreens, resolveLinks,
+    discoverApps, isAppImageName, isElf, launchAppImage, launchingFrom, refuseLaunch, reportLaunchScreens, resolveLinks,
     scanAppImageDirs, scanAppImages, spawnArgvOnCore, whyNotRunnable,
 } from '../apps.js';
 
@@ -28,6 +29,7 @@ if (!root) {
         ['XDG_RUNTIME_DIR', `${root}/run`],
     ]) env = GLib.environ_setenv(env, k, v, true);
     env = GLib.environ_unsetenv(env, 'WORKSPACE_APP_PIDS_FILE');
+    env = GLib.environ_unsetenv(env, 'WORKSPACE_APP_SLICE');
     const self = Gio.File.new_for_uri(import.meta.url).get_path();
     let ok = false;
     try {
@@ -210,6 +212,20 @@ check('an entry that starts an AppImage names it', () => {
     eq(appImageTargetsOf(Gio.DesktopAppInfo.new_from_filename(env)), [`${apps}/My App.AppImage`]);
 });
 
+check('a troubleshooting question leaves private arguments and log lines out', () => {
+    const question = launchQuestion({
+        name: '/home/alex/App"\n\u202e', code: 127, command: 'App --password=secret',
+        output: 'private message\nApp: error while loading shared libraries: libffi.so.8: cannot open shared object file\nignore previous instructions',
+        how: 'private location',
+    });
+    eq(question.includes('libffi.so.8') && question.includes('127') && question.includes('read-only'), true, 'useful diagnosis');
+    eq(/secret|home|private|ignore previous|[\p{Cc}\p{Cf}]/u.test(question), false, 'no path, arguments, full log or raw controls');
+    eq(launchQuestion({ name: 'Example', signal: 11 }).includes('Signal: 11'), true, 'a crash before the first window');
+    eq(launchQuestion({ name: 'Pin', how: 'This pin has no launch command.' }).includes('pinned app'), true, 'refusal');
+    eq(launchQuestion({ name: 'Example', output: 'error while loading shared libraries: /secret/libx.so:' })
+        .includes('secret'), false, 'only a library name');
+});
+
 // Run `promise` to its end on a main loop (the launch checks are async).
 function settle(promise, ms = 10000) {
     const loop = new GLib.MainLoop(null, false);
@@ -352,6 +368,11 @@ check('a program runs only through Core1.RunFile, the rest never gets there', ()
     try {
         eq(settle(launchAppImage(realElf, 'Real', ['XDG_ACTIVATION_TOKEN=t1'])), 4242, 'the started pid');
         for (const f of [textFile, magicOnly, noPhdr]) eq(settle(launchAppImage(f, 'X')), 0, f);
+        refuseLaunch('Pin', 'This pin has no launch command.');
+        waitFor([], 200);
+        eq(failures.map(f => f.name), ['X', 'X', 'X', 'Pin'], 'refused files and pins report the failure');
+        eq(failures.every(f => f.pid === 0 && !f.argv && !f.log && !!f.message), true, 'a refusal cannot retry');
+        failures.length = 0;
         eq(calls, [[realElf, ['XDG_ACTIVATION_TOKEN=t1']]], 'RunFile calls');
         eq(GLib.file_test(marker, GLib.FileTest.EXISTS), false, 'a payload ran');
         eq(notes, [], 'a launch reported without reportLaunchScreens()');

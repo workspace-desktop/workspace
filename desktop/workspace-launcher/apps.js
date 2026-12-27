@@ -168,6 +168,12 @@ export function spawnOnCore(info, paths = [], uris = [], extraEnv = [], launchCt
 // shown a window, so from here just an app that ended in its first `seconds` counts.
 const RIGHT_AWAY_S = 5;
 const ASKED_TO_END = [1, 2, 9, 15]; // SIGHUP, SIGINT, SIGKILL, SIGTERM
+
+// A refused launch has no command to retry. Keep the same checks on the next click.
+export function refuseLaunch(name, message) {
+    tellFailure({ name, pid: 0, message });
+}
+
 function tellFailure(failure, seconds = 0) {
     reportFailure(failure, () => {
         if (seconds > RIGHT_AWAY_S || ASKED_TO_END.includes(failure.signal)) return;
@@ -682,13 +688,13 @@ export function runFileOnCore(path, name = GLib.path_get_basename(path), extraEn
                         resolve(Number.isInteger(pid) && pid > 0 ? pid : 0);
                     } catch (e) {
                         log(`runFileOnCore: the Core did not take ${name}: ${e.message}`);
-                        notifyUser(`Could not start ${name}`,
+                        refuseLaunch(name,
                             'The shell could not start it. Programs and AppImages start through the compositor, which did not answer.');
                         resolve(0);
                     }
                 });
         } catch (e) {
-            notifyUser(`Could not start ${name}`, 'The shell could not start it.');
+            refuseLaunch(name, 'The shell could not start it.');
             resolve(0);
         }
     });
@@ -843,12 +849,12 @@ export async function launchAppImage(path, name = GLib.path_get_basename(path), 
     const origin = launchOrigin;
     const why = await whyNotRunnable(path);
     if (why === 'not-executable') {
-        notifyUser(`Could not start ${name}`,
+        refuseLaunch(name,
             'The AppImage is not marked as executable. In Files, open its Properties and allow it to run as a program.');
         return 0;
     }
     if (why) {
-        notifyUser(`Could not start ${name}`, {
+        refuseLaunch(name, {
             'missing': 'The file was moved or deleted.',
             'other-machine': 'It is built for another kind of computer.',
         }[why] || 'The file is not an AppImage program.');

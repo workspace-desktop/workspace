@@ -233,6 +233,17 @@ fn telling_line(output: &str) -> Option<String> {
 }
 
 impl Failure {
+    /// The file helper checks the file again before exec. A refusal at
+    /// that point has the same result as one at the first check.
+    fn retryable(&self) -> bool {
+        !self.argv.is_empty()
+            && !(self.code == 126
+                && self
+                    .argv
+                    .get(1)
+                    .is_some_and(|arg| arg == crate::runfile::RUN_FILE_ARG))
+    }
+
     /// How it ended, in one sentence.
     fn how(&self) -> String {
         let program = self.argv.first().map_or("", String::as_str);
@@ -305,14 +316,67 @@ pub fn report(f: Failure, socket: &std::ffi::OsStr) {
     ));
     BUTTONS.fetch_sub(1, Ordering::Relaxed);
     match pressed {
-        Ok(true) => details(f, &name, &how, &output, socket),
-        Ok(false) => {}
+        Ok(Some(action)) => details(f, &name, &how, &output, socket, action),
+        Ok(None) => {}
         Err(e) => tracing::warn!(error = %e, "could not tell about the failed launch"),
     }
 }
 
-/// Show the notification. `true` when the user asks for the details.
-async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<bool> {
+#[derive(Debug, PartialEq)]
+enum Action {
+    Details,
+    Ask,
+}
+
+/// Only coding assistants can check the installation. The details window
+/// checks the current choice and the installed program before opening a draft.
+fn can_ask(agent: &serde_json::Value) -> bool {
+    agent["localOnly"] != true
+        && matches!(
+            agent["default"].as_str(),
+            Some(
+                "t3-code"
+                    | "claude-code"
+                    | "codex"
+                    | "antigravity"
+                    | "opencode"
+                    | "grok"
+                    | "copilot"
+                    | "pi"
+                    | "kimi"
+                    | "qwen-code"
+                    | "amp"
+                    | "goose"
+                    | "gemini-cli"
+                    | "kiro"
+                    | "muse"
+                    | "droid"
+                    | "cursor-agent"
+            )
+        )
+}
+
+fn action(key: &str, ask: bool) -> Option<Action> {
+    match key {
+        "default" | "details" => Some(Action::Details),
+        "ask" if ask => Some(Action::Ask),
+        _ => None,
+    }
+}
+
+fn buttons(button: bool, ask: bool) -> Vec<&'static str> {
+    if !button {
+        return vec![];
+    }
+    let mut keys = vec!["default", "Show details", "details", "Show details"];
+    if ask {
+        keys.extend(["ask", "Ask my assistant…"]);
+    }
+    keys
+}
+
+/// Both actions open a local window. Neither starts the assistant.
+async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<Option<Action>> {
     use futures_lite::StreamExt;
     use zbus::Variant;
     const NAME: &str = "org.freedesktop.Notifications";
@@ -322,11 +386,10 @@ async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<bool> {
     let mut actions = proxy.receive_signal("ActionInvoked").await?;
     let mut closed = proxy.receive_signal("NotificationClosed").await?;
     let hints = std::collections::HashMap::from([("urgency", Variant::from(1u8))]);
-    let keys = if button {
-        vec!["default", "Show details", "details", "Show details"]
-    } else {
-        vec![]
-    };
+    let ask = button
+        && crate::cfgwatch::with_document(
+            |doc| matches!(doc, crate::shellcfg::ConfigDoc::Parsed(doc) if can_ask(&doc["agent"])),
+        );
     let id: u32 = proxy
         .call(
             "Notify",
@@ -336,51 +399,61 @@ async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<bool> {
                 "dialog-warning",
                 summary,
                 body,
-                keys,
+                buttons(button, ask),
                 hints,
                 -1i32,
             ),
         )
         .await?;
     if !button {
-        return Ok(false);
+        return Ok(None);
     }
     let pressed = async {
         while let Some(message) = actions.next().await {
-            let (target, _key): (u32, String) = message.body().deserialize()?;
+            let (target, key): (u32, String) = message.body().deserialize()?;
             if target == id {
-                return Ok(true);
+                if let Some(selected) = action(&key, ask) {
+                    return Ok(Some(selected));
+                }
             }
         }
-        Ok(false)
+        Ok(None)
     };
     let dismissed = async {
         while let Some(message) = closed.next().await {
             let (target, reason): (u32, u32) = message.body().deserialize()?;
             // 1: it timed out. It is still in the notification list, with its button.
             if target == id && reason != 1 {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(false)
+        Ok(None)
     };
     let late = async {
         async_io::Timer::after(BUTTON).await;
-        Ok(false)
+        Ok(None)
     };
     futures_lite::future::or(pressed, futures_lite::future::or(dismissed, late)).await
 }
 
 /// The window with everything the app printed. It reads its text from stdin, so
 /// nothing of it ends up in a file or in the process list.
-fn details(f: Failure, name: &str, how: &str, output: &str, socket: &std::ffi::OsStr) {
+fn details(
+    f: Failure,
+    name: &str,
+    how: &str,
+    output: &str,
+    socket: &std::ffi::OsStr,
+    action: Action,
+) {
     let script = crate::state::component_script(
         "WORKSPACE_LAUNCH_ERROR",
         "workspace-launcher/run-launch-error.sh",
     );
     let text = serde_json::json!({
         "name": name, "how": how, "output": output,
-        "command": f.argv.join(" "), "again": !f.argv.is_empty(),
+        "command": f.argv.join(" "), "again": f.retryable(),
+        "ask": action == Action::Ask, "code": f.code, "signal": f.signal,
     })
     .to_string();
     let child = std::process::Command::new(script)
@@ -398,7 +471,7 @@ fn details(f: Failure, name: &str, how: &str, output: &str, socket: &std::ffi::O
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    if child.wait().ok().and_then(|s| s.code()) == Some(AGAIN) {
+    if child.wait().ok().and_then(|s| s.code()) == Some(AGAIN) && f.retryable() {
         let dir = (!f.dir.is_empty()).then_some(f.dir.as_str());
         crate::appsearch::spawn_app(name, &f.argv, dir, socket, &[], &mut |_| {});
     }
@@ -514,6 +587,48 @@ fn tidy(dir: &Path, keep: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_files_have_no_retry_command() {
+        let mut f = Failure::default();
+        assert!(!f.retryable());
+        f.argv = crate::runfile::run_file_argv(Path::new("/test"), false).unwrap();
+        f.code = 126;
+        assert!(!f.retryable());
+        f.argv = vec!["app".into()];
+        assert!(f.retryable());
+        f.argv = crate::runfile::run_file_argv(Path::new("/test"), true).unwrap();
+        f.code = 127;
+        assert!(f.retryable());
+    }
+
+    #[test]
+    fn assistance_requires_a_coding_assistant_and_an_explicit_action() {
+        use serde_json::json;
+        for id in ["codex", "claude-code", "t3-code", "opencode"] {
+            assert!(can_ask(&json!({"default":id})));
+            assert!(!can_ask(&json!({"default":id,"localOnly":true})));
+        }
+        for id in ["", "local", "web-1", "chatgpt", "unknown"] {
+            assert!(!can_ask(&json!({"default":id})));
+        }
+        assert!(!can_ask(&json!(null)));
+        assert_eq!(action("ask", false), None);
+        assert_eq!(action("unknown", true), None);
+        assert_eq!(action("ask", true), Some(Action::Ask));
+        assert_eq!(action("default", true), Some(Action::Details));
+        assert_eq!(action("details", false), Some(Action::Details));
+        assert!(buttons(false, false).is_empty());
+        assert!(buttons(false, true).is_empty());
+        for ask in [true, false] {
+            let keys = buttons(true, ask);
+            assert_eq!(keys.len(), if ask { 6 } else { 4 });
+            assert_eq!(keys.contains(&"ask"), ask);
+            assert!(keys
+                .chunks_exact(2)
+                .all(|pair| action(pair[0], ask).is_some()));
+        }
+    }
 
     #[test]
     fn the_line_about_the_error_is_shown() {

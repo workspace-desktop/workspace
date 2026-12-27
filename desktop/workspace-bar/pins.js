@@ -16,6 +16,7 @@ import Gio from 'gi://Gio';
 import { ELF_READ_BYTES, elfHeader, hostElfHeader, isAppImageName, isElf, readStartAsync, runFileOnCore } from '../workspace-launcher/apps.js';
 
 export { isElf, runFileOnCore };
+export { refuseLaunch } from '../workspace-launcher/apps.js';
 import { resolveConfigPath } from '../workspace-theme/config-path.js';
 
 const DOCK_UUID = 'pinned-dock@workspace';
