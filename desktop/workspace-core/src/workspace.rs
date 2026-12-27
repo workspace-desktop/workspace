@@ -593,10 +593,31 @@ impl WorkspaceCore {
     }
 
     /// Whether `window` is a tile of a layout on the open workspace.
-    pub(crate) fn is_tile(&self, window: &Window) -> bool {
+    fn is_tile(&self, window: &Window) -> bool {
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
         layout::window_state(window)
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
+    }
+
+    /// A tile whose app has not drawn its size yet can reach over the next screen with its
+    /// picture. It stays on its own screen until the app draws, as after a move to it.
+    fn hold_tiles(&mut self) {
+        let mut tiles = Vec::new();
+        for window in self.space.elements().filter(|w| self.is_tile(w)) {
+            let drawn = window.geometry().size;
+            let other = self
+                .output_under_window(window)
+                .is_some_and(|on| on != self.layout_output_for_window(window));
+            if other && layout::asked_size(window).is_some_and(|asked| asked != drawn) {
+                let held = layout::Held {
+                    drawn,
+                    sized: true,
+                    old_picture: false,
+                };
+                tiles.extend(layout::window_state(window).map(|s| (s.id, held)));
+            }
+        }
+        self.reconcile_exempt.extend(tiles);
     }
 
     /// Brings each dialog that is behind its window to right in front of it. A click, a drag or
@@ -892,10 +913,12 @@ impl WorkspaceCore {
             let by_id = self.mapped_windows_by_id();
             let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
                 let window = by_id.get(&id);
-                // Its app may not have drawn the size it was given with its place, or as a tile.
+                // Its app may not have drawn the size it was given with its place. The place can
+                // also be for the size it has drawn, so the smaller one counts.
                 let given = window.and_then(|w| {
-                    let place = self.space.element_location(w)?;
-                    let place = Rectangle::new(place, self.size_in_place(w));
+                    let (size, drawn) = (self.size_to_come(w), w.geometry().size);
+                    let size = (size.w.min(drawn.w), size.h.min(drawn.h));
+                    let place = Rectangle::new(self.space.element_location(w)?, size.into());
                     Some(crate::udev::rect_center(place).to_f64())
                 });
                 let centre = given.unwrap_or(centre).to_i32_floor();
@@ -948,6 +971,7 @@ impl WorkspaceCore {
             // later from a snapshot in which every window floated.
             self.workspaces[idx].kind = kind;
             self.arrange_all();
+            self.hold_tiles();
             self.queue_redraw();
             // Tiles moved under a possibly-stationary cursor — refresh focus.
             self.refresh_pointer_focus();
