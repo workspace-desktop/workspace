@@ -1955,10 +1955,7 @@ impl WorkspaceCore {
                 // re-entering the PointerHandle. The dispatch has now returned, so it's
                 // safe to refresh — otherwise a click/scroll right after a drop, with
                 // no motion, would target the pre-drop (empty) focus.
-                if self.needs_pointer_refresh {
-                    self.needs_pointer_refresh = false;
-                    self.refresh_pointer_focus();
-                }
+                self.refresh_pointer_after_button();
             }
             InputEvent::GestureSwipeBegin { event, .. } => self.on_swipe_begin::<I>(event),
             InputEvent::GestureSwipeUpdate { event, .. } => self.on_swipe_update::<I>(event),

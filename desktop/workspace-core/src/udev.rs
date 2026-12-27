@@ -2164,6 +2164,7 @@ fn paint_surface(
         let cursor_count = elements.len();
         pointer = cursor_count;
         state.ws_slide_tick();
+        state.keep_dialogs_in_front(None);
         crate::barhide::track_pointer(state);
         state.slide_bars(view_output);
         crate::backdrop::snapshot_tick(state, renderer, view_output);

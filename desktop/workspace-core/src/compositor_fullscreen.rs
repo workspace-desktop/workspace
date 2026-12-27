@@ -311,28 +311,8 @@ impl WorkspaceCore {
         // The layouts drop the gutters and tab strips of a screen with a fullscreen
         // window, so they neither draw on it nor take its clicks.
         self.arrange_all();
-        // The re-map raised it: its own dialogs go back in front of it. At most the
-        // top RESTACK_CAP of them, in their order: each raise scans the whole stack,
-        // and a client can map any number of child toplevels.
-        let Some(parent) = window.toplevel().map(|t| t.wl_surface().clone()) else {
-            return;
-        };
-        let mut dialogs: Vec<Window> = self
-            .space
-            .elements()
-            .rev()
-            .filter(|w| {
-                w.toplevel()
-                    .and_then(|t| t.parent())
-                    .is_some_and(|p| p == parent)
-            })
-            .take(crate::layout::RESTACK_CAP)
-            .cloned()
-            .collect();
-        dialogs.reverse();
-        for dialog in &dialogs {
-            self.space.raise_element(dialog, false);
-        }
+        // The re-map raised it over them.
+        self.keep_dialogs_in_front(Some(window));
     }
 
     /// The return leg of a window leaving fullscreen, real or this mode, once its

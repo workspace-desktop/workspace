@@ -1689,20 +1689,7 @@ fn dialog_moves(
     area: Rect,
     roots: &[(usize, Point<i32, Logical>)],
 ) -> Vec<(Window, Point<i32, Logical>)> {
-    // Index each toplevel's surface once, so finding a parent is a lookup.
-    let index: std::collections::HashMap<_, usize> = order
-        .iter()
-        .enumerate()
-        .filter_map(|(i, w)| Some((w.toplevel()?.wl_surface().id(), i)))
-        .collect();
-    let parent_of: Vec<Option<usize>> = order
-        .iter()
-        .map(|w| {
-            w.toplevel()
-                .and_then(|t| t.parent())
-                .and_then(|p| index.get(&p.id()).copied())
-        })
-        .collect();
+    let parent_of = super::parents(order);
     // Most moved windows have no dialog: then skip the location lookup below
     // for every dialog in the stack, each a walk of the stack.
     if !parent_of

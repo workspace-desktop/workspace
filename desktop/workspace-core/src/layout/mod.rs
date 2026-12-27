@@ -144,6 +144,82 @@ pub fn plan_restack<T: PartialEq>(now: &[T], want: &[T], cap: usize) -> Restack 
     }
 }
 
+/// The number of each window's parent in the stack `order`, if that is in it too.
+pub fn parents(order: &[Window]) -> Vec<Option<usize>> {
+    use smithay::reexports::wayland_server::Resource;
+    // Each surface is indexed once, so finding a parent is a lookup.
+    let index: std::collections::HashMap<_, usize> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((w.toplevel()?.wl_surface().id(), i)))
+        .collect();
+    let parent = |w: &Window| w.toplevel()?.parent();
+    let number = |w: &Window| index.get(&parent(w)?.id()).copied();
+    order.iter().map(number).collect()
+}
+
+/// The order of a stack in which each window that is below its parent comes right above it,
+/// and the others stay as they are. A window in a circle of parents, which Smithay refuses, is
+/// left out.
+pub fn above_parents(parent_of: &[Option<usize>]) -> Vec<usize> {
+    let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); parent_of.len()];
+    let mut done = vec![false; parent_of.len()];
+    let mut order = Vec::with_capacity(parent_of.len());
+    let mut next = Vec::new();
+    for (i, parent) in parent_of.iter().enumerate() {
+        if let Some(parent) = parent.filter(|p| !done[*p]) {
+            waiting[parent].push(i);
+            continue;
+        }
+        next.push(i);
+        while let Some(at) = next.pop() {
+            done[at] = true;
+            order.push(at);
+            next.extend(waiting[at].drain(..).rev());
+        }
+    }
+    order
+}
+
+/// The windows to raise, in this order, for the stack of [`above_parents`]. Each raise looks
+/// through the whole stack, so a window with `cap` others in front of it is left as it is, and
+/// at most `cap` windows with their own dialogs come above their parents, those in front first.
+/// The others stay behind until their parent is raised again. That makes less than twice `cap`
+/// raises, and one such window does not hold up the others.
+pub fn to_raise(parent_of: &[Option<usize>], cap: usize) -> Vec<usize> {
+    let behind = |(i, parent): (usize, &Option<usize>)| parent.is_some_and(|p| p > i);
+    if !parent_of.iter().enumerate().any(behind) {
+        return Vec::new();
+    }
+    let order = above_parents(parent_of);
+    if order.len() < parent_of.len() {
+        return Vec::new(); // a circle
+    }
+    let mut parent_of = parent_of.to_vec();
+    // How many windows move with each one. A parent comes before its dialogs in the order.
+    let mut group = vec![1; parent_of.len()];
+    for i in order.into_iter().rev() {
+        if let Some(parent) = parent_of[i] {
+            group[parent] += group[i];
+        }
+    }
+    let mut left = cap;
+    for (i, parent) in parent_of.iter_mut().enumerate().rev() {
+        let Some(p) = parent.filter(|p| *p > i) else {
+            continue;
+        };
+        if group.len() - 1 - p < cap && group[i] <= left {
+            left -= group[i];
+        } else {
+            *parent = None;
+        }
+    }
+    let mut order = above_parents(&parent_of);
+    // The first ones are in their order already.
+    let right = order.windows(2).take_while(|w| w[0] < w[1]).count() + 1;
+    order.split_off(right.min(order.len()))
+}
+
 /// Put the stacking order `want` (bottom to top, taken before an arrange's re-maps)
 /// back. `ours` names the windows of the layout that arranged, for the bounded rule
 /// over [`RESTACK_CAP`]: raise only its fullscreen windows (a few), then their own
@@ -1264,7 +1340,83 @@ fn ways_to_leave() -> impl Iterator<Item = (Vec<WinId>, Vec<WinId>)> {
 
 #[cfg(test)]
 mod restack_tests {
-    use super::{plan_restack, Restack, RESTACK_CAP};
+    use super::{above_parents, plan_restack, to_raise, Restack, RESTACK_CAP};
+
+    /// Every stack of five windows and every tree of parents among them.
+    #[test]
+    fn a_window_comes_right_above_its_parent() {
+        assert_eq!(above_parents(&[Some(2), Some(2), None, None]), [2, 0, 1, 3]);
+        assert_eq!(above_parents(&[None, Some(0), None]), [0, 1, 2]);
+        assert_eq!(above_parents(&[None, None, Some(0)]), [0, 1, 2]);
+        assert_eq!(above_parents(&[Some(1), Some(2), None]), [2, 1, 0]);
+        assert_eq!(above_parents(&[Some(1), Some(0), None]), [2], "a circle");
+        for code in 0..6usize.pow(5) {
+            let parent_of: Vec<Option<usize>> = (0..5)
+                .map(|i| Some(code / 6usize.pow(i) % 6).filter(|p| *p < 5))
+                .collect();
+            let order = above_parents(&parent_of);
+            let at = |i: usize| order.iter().position(|o| *o == i);
+            let circle = |i: usize| {
+                let up = std::iter::successors(Some(i), |i| parent_of[*i]);
+                up.take(7).count() == 7
+            };
+            for (i, parent) in parent_of.iter().enumerate() {
+                assert_eq!(at(i).is_none(), circle(i), "{parent_of:?}");
+                if let Some(parent) = parent.filter(|_| !circle(i)) {
+                    assert!(at(parent) < at(i), "{parent_of:?}");
+                }
+            }
+            if parent_of
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.is_none_or(|p| p < i))
+            {
+                assert!(order.is_sorted(), "nobody moves: {parent_of:?}");
+            }
+        }
+    }
+
+    /// The order after the raises is that of `above_parents`, and only what has to move does.
+    #[test]
+    fn few_windows_are_raised() {
+        let mut many = vec![None; 300];
+        many[0] = Some(299);
+        assert_eq!(to_raise(&many, 64), [0], "one dialog under all the others");
+        assert!(to_raise(&[None, Some(0), None], 64).is_empty());
+        assert!(to_raise(&[], 64).is_empty());
+        assert!(
+            to_raise(&[Some(1), Some(0), Some(3), None], 64).is_empty(),
+            "a circle"
+        );
+        // One window is too far below, another one is not.
+        many[0] = Some(1);
+        assert!(to_raise(&many, 64).is_empty());
+        many[250] = Some(298);
+        assert_eq!(to_raise(&many, 64), [250, 299]);
+        // More dialogs than may move, and one with too many of its own.
+        let mut dialogs = vec![Some(100); 100];
+        dialogs.push(None);
+        let raised: Vec<usize> = (36..100).collect();
+        assert_eq!(to_raise(&dialogs, 64), raised);
+        let mut own = vec![Some(101), None];
+        own.extend(vec![Some(0); 98]);
+        own.extend([Some(101), None]);
+        assert_eq!(to_raise(&own, 64), [100]);
+
+        for code in 0..6usize.pow(5) {
+            let parent_of: Vec<Option<usize>> = (0..5)
+                .map(|i| Some(code / 6usize.pow(i) % 6).filter(|p| *p < 5))
+                .collect();
+            let order = above_parents(&parent_of);
+            if order.len() < 5 {
+                continue; // a circle
+            }
+            let raised = to_raise(&parent_of, 64);
+            let mut stack: Vec<usize> = (0..5).filter(|i| !raised.contains(i)).collect();
+            stack.extend(raised);
+            assert_eq!(stack, order, "{parent_of:?}");
+        }
+    }
 
     /// What `Space::raise_element` and `map_element` do to the stack: move the
     /// window to the top.
