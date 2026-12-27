@@ -2117,8 +2117,8 @@ fn a_listener_waits_for_an_app_that_joins_late() {
     let _stop = controls::bus::page::watch(socket, std::process::id(), found).unwrap();
     let early = heard.recv_timeout(Duration::from_millis(300));
     assert!(early.is_err(), "it gave up: {early:?}");
-    let builder = zbus::blocking::connection::Builder::address(address.as_str());
-    let _late = builder.unwrap().build().unwrap();
+    let builder = zbus::connection::Builder::address(address.as_str());
+    let _late = zbus::block_on(builder.build()).unwrap();
     // It found the app: only then it asks the registry, which is gone.
     let next = || heard.recv_timeout(Duration::from_millis(1500));
     assert_eq!(next(), Ok(Heard::Unsure));

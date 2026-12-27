@@ -14,10 +14,7 @@ use workspace_core::{
     },
     bus::BUS_NAME,
 };
-use zbus::{
-    blocking::{Connection, Proxy},
-    zvariant,
-};
+use zbus::{Connection, Proxy};
 
 const USAGE: &str = "usage: workspace-agent start [--gpu] | list | stop ID | watch ID | windows ID | screenshot ID [--window HANDLE] | launch ID -- PROGRAM [ARGS...] | move ID HANDLE REV X Y | click ID HANDLE REV X Y [left|right|middle|double] | drag ID HANDLE REV X Y TO_X TO_Y | scroll ID HANDLE REV X Y STEPS | type ID HANDLE REV | key ID HANDLE REV KEY";
 
@@ -107,12 +104,12 @@ fn send_input(id: &str, input: Input) -> Result<(), Box<dyn std::error::Error>> 
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&input)?);
     let (mut client, socket) = std::os::unix::net::UnixStream::pair()?;
     client.write_all(&bytes)?;
-    let conn = Connection::session()?;
-    let proxy = Proxy::new(&conn, BUS_NAME, PATH, INTERFACE)?;
-    let fd: zvariant::OwnedFd = proxy.call(
-        "Input",
-        &(id, bytes.len() as u32, zvariant::Fd::from(&socket)),
-    )?;
+    let fd: zbus::OwnedFd = zbus::block_on(async {
+        let conn = Connection::session().await?;
+        let proxy = Proxy::new(&conn, BUS_NAME, PATH, INTERFACE).await?;
+        let body = (id, bytes.len() as u32, zbus::Fd::from(&socket));
+        proxy.call("Input", &body).await
+    })?;
     io::copy(&mut File::from(OwnedFd::from(fd)), &mut io::stdout().lock())?;
     Ok(())
 }
@@ -234,6 +231,36 @@ fn compositor_service(cgroup: &str) -> bool {
         .any(|line| line.ends_with("/workspace-compositor.service"))
 }
 
+/// Core's answer to a request, and whether the login service runs this Core.
+/// Only a launch needs to know that.
+async fn ask(
+    request: &str,
+    id: &str,
+    window: &str,
+) -> Result<(bool, zbus::OwnedFd), Box<dyn std::error::Error>> {
+    let conn = Connection::session().await?;
+    let managed = if request == "launch" {
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+        if !dbus
+            .name_has_owner("org.freedesktop.systemd1".try_into()?)
+            .await?
+        {
+            return Err("Agent launches require a running systemd user manager".into());
+        }
+        // A nested Core can inherit WORKSPACE_APP_SLICE from the login session.
+        // Check the bus owner's unit before adding a dependency on the service.
+        let pid = dbus
+            .get_connection_unix_process_id(BUS_NAME.try_into()?)
+            .await?;
+        compositor_service(&std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?)
+    } else {
+        false
+    };
+    let proxy = Proxy::new(&conn, BUS_NAME, PATH, INTERFACE).await?;
+    let fd = proxy.call("Request", &(request, id, window)).await?;
+    Ok((managed, fd))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     // systemd-run has entered the scope by now. A launch that raced stop
@@ -298,25 +325,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ("start", 2..) if args[1..].iter().all(|a| a == "--gpu" || a == "--x11") => ("", ""),
         _ => return Err(USAGE.into()),
     };
-    let conn = Connection::session()?;
-    let managed = if action == "launch" {
-        let dbus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
-        if !dbus.name_has_owner("org.freedesktop.systemd1".try_into()?)? {
-            return Err("Agent launches require a running systemd user manager".into());
-        }
-        // A nested Core can inherit WORKSPACE_APP_SLICE from the login session.
-        // Check the bus owner's unit before adding a dependency on the service.
-        let pid = dbus.get_connection_unix_process_id(BUS_NAME.try_into()?)?;
-        compositor_service(&std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?)
-    } else {
-        false
-    };
-    let proxy = Proxy::new(&conn, BUS_NAME, PATH, INTERFACE)?;
     let request = match action {
         "start" if args.iter().any(|a| a == "--gpu") => "start-gpu",
         other => other,
     };
-    let fd: zvariant::OwnedFd = proxy.call("Request", &(request, id, window))?;
+    let (managed, fd) = zbus::block_on(ask(request, id, window))?;
     let mut reply = File::from(OwnedFd::from(fd));
     if action == "launch" {
         let mut text = String::new();

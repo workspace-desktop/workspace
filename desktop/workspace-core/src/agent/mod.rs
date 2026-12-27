@@ -39,7 +39,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use zbus::{fdo, zvariant};
+use zbus::fdo;
 
 pub use worker::worker_main;
 
@@ -141,18 +141,13 @@ pub(crate) fn cleanup_leftovers(manager: &Manager) {
 /// True when the bus says no systemd user manager runs. A transport error
 /// proves nothing, so it keeps admission closed like a timeout.
 fn manager_absent(error: &zbus::Error) -> bool {
-    const ABSENT: [&str; 2] = [
-        "org.freedesktop.DBus.Error.ServiceUnknown",
-        "org.freedesktop.DBus.Error.NameHasNoOwner",
-    ];
-    match error {
-        zbus::Error::MethodError(name, ..) => ABSENT.contains(&name.as_str()),
-        zbus::Error::FDO(error) => matches!(
+    matches!(
+        error,
+        zbus::Error::FDO(error) if matches!(
             **error,
-            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
-        ),
-        _ => false,
-    }
+            fdo::Error::ServiceUnknown(_) | fdo::Error::NameHasNoOwner(_)
+        )
+    )
 }
 
 async fn verify_user(
@@ -199,10 +194,10 @@ impl Service {
         &self,
         id: &str,
         len: u32,
-        socket: zvariant::OwnedFd,
+        socket: zbus::OwnedFd,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> fdo::Result<zvariant::OwnedFd> {
+    ) -> fdo::Result<zbus::OwnedFd> {
         self.verify(id, &header, conn).await?;
         let error = |e: &str| fdo::Error::Failed(e.into());
         let request = input::Request::receive(&self.0, id, socket.into(), len).map_err(error)?;
@@ -224,7 +219,7 @@ impl Service {
         window: &str,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> fdo::Result<zvariant::OwnedFd> {
+    ) -> fdo::Result<zbus::OwnedFd> {
         self.verify(id, &header, conn).await?;
         let error = |e: &str| fdo::Error::Failed(e.into());
         let local = match action {
@@ -275,7 +270,7 @@ impl Service {
                 .map(Into::into)
                 .map_err(|_| error("Unavailable"));
         }
-        // The bus thread closes the channel after it checks for old runs.
+        // The sweep thread closes the channel after it checks for old runs.
         if matches!(action, "start" | "start-gpu") {
             if !self.0.slot.lock().unwrap().config.enabled {
                 return Err(fdo::Error::Failed("Disabled".into()));
@@ -670,8 +665,8 @@ impl Manager {
         nodes.into_iter().next()
     }
 
-    // The existing shell bus thread would otherwise park. Delay its one startup
-    // sweep until admission opens, so disabled sessions never contact systemd.
+    // Delay the one startup sweep until admission opens, so disabled sessions
+    // never contact systemd. It blocks, so never call it on the shell bus thread.
     pub(crate) fn wait_for_enable(&self) -> bool {
         let slot = self
             .enabled

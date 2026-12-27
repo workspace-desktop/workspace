@@ -498,25 +498,29 @@ fn escape(s: &str, most: usize) -> String {
 /// A desktop notification from the Core. Blocking: call it off the compositor
 /// thread.
 pub(crate) fn notify(summary: &str, body: &str) -> zbus::Result<()> {
-    let conn = zbus::blocking::Connection::session()?;
-    let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "Workspace",
-            0u32,
-            "dialog-warning",
-            summary,
-            body,
-            Vec::<&str>::new(),
-            hints,
-            -1i32,
-        ),
-    )?;
-    Ok(())
+    let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+    zbus::block_on(async {
+        zbus::Connection::session()
+            .await?
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Workspace",
+                    0u32,
+                    "dialog-warning",
+                    summary,
+                    body,
+                    Vec::<&str>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await?;
+        Ok(())
+    })
 }
 
 /// Smallest VRAM use worth naming. Below this the program is unlikely to be the

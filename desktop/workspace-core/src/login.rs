@@ -10,10 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use zbus::{
-    zvariant::{OwnedFd, OwnedObjectPath},
-    Connection, Proxy,
-};
+use zbus::{Connection, OwnedFd, OwnedObjectPath, Proxy};
 
 /// A reconnecting app can activate the Wayland socket before the wrapper
 /// observes a crash. Only the first compositor at login may start unlocked.
@@ -113,7 +110,8 @@ pub(crate) fn start(handle: &LoopHandle<'static, CalloopData>) {
     if let Err(e) = std::thread::Builder::new()
         .name("login-events".into())
         .spawn(move || loop {
-            match async_io::block_on(listen(&tx)) {
+            // This thread also runs the connection to logind.
+            match zbus::block_on(listen(&tx)) {
                 Ok(()) => break,
                 Err(e) => {
                     tracing::warn!(error=%e, "logind listener disconnected, retrying");
@@ -297,9 +295,9 @@ async fn power_events(
     retry: [std::time::Duration; 3],
 ) -> zbus::Result<()> {
     let props: Proxy<'_> = zbus::proxy::Builder::new(manager.connection())
-        .destination(NAME)?
-        .path("/org/freedesktop/login1")?
-        .interface("org.freedesktop.DBus.Properties")?
+        .destination(NAME)
+        .path("/org/freedesktop/login1")
+        .interface("org.freedesktop.DBus.Properties")
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
@@ -346,7 +344,7 @@ async fn power_events(
                     let body = signal.body();
                     let (_, values, invalid): (
                         &str,
-                        std::collections::HashMap<&str, zbus::zvariant::Value<'_>>,
+                        std::collections::HashMap<&str, zbus::Variant<'_>>,
                         Vec<&str>,
                     ) = body.deserialize()?;
                     if ["NCurrentInhibitors", "BlockInhibited", "BlockWeakInhibited"]
@@ -481,10 +479,8 @@ mod tests {
         let supported = Arc::new(AtomicBool::new(true));
         let refuse = Arc::new(AtomicBool::new(true));
         let (calls, results) = std::sync::mpsc::channel();
-        let server = zbus::blocking::connection::Builder::address(addr.as_str())
-            .unwrap()
+        let server = zbus::connection::Builder::address(addr.as_str())
             .name(NAME)
-            .unwrap()
             .serve_at(
                 path,
                 Fake {
@@ -495,14 +491,12 @@ mod tests {
                     refuse: refuse.clone(),
                 },
             )
-            .unwrap()
-            .build()
-            .unwrap();
+            .build();
+        let server = zbus::block_on(server).unwrap();
         let (tx, rx) = channel();
         let listener = std::thread::spawn(move || {
-            async_io::block_on(async {
+            zbus::block_on(async {
                 let conn = zbus::connection::Builder::address(addr.as_str())
-                    .unwrap()
                     .build()
                     .await
                     .unwrap();
@@ -537,19 +531,18 @@ mod tests {
         assert!(results.try_recv().is_err());
 
         blocked.store(false, Ordering::Release);
-        server
-            .emit_signal(
-                None::<&str>,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                &(
-                    "org.freedesktop.login1.Manager",
-                    std::collections::HashMap::<&str, zbus::zvariant::Value>::new(),
-                    vec!["BlockInhibited"],
-                ),
-            )
-            .unwrap();
+        zbus::block_on(server.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &(
+                "org.freedesktop.login1.Manager",
+                std::collections::HashMap::<&str, zbus::Variant>::new(),
+                vec!["BlockInhibited"],
+            ),
+        ))
+        .unwrap();
         assert!(receive().blocker.is_empty());
         request
             .send_blocking(PowerRequest::Suspend(Arc::new(AtomicBool::new(false))))
