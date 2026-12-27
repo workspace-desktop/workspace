@@ -2262,6 +2262,50 @@ fn a_lane_with_an_old_picture_floats_on_its_screen() {
     });
 }
 
+/// A narrow and very tall window becomes a lane at the edge of the screen, and floats before
+/// its app has drawn the size of the lane. Then its workspace is hidden and gets another
+/// layout: the window is still on its screen.
+#[test]
+fn a_lane_that_is_about_to_grow_floats_inside_its_screen() {
+    with_test_layout(serde_json::json!({}), || {
+        for the_app in [false, true] {
+            let mut desk = Desk::new("floating");
+            for _ in 0..3 {
+                floats(&mut desk, "DP-1");
+            }
+            let (slot, window) = floats(&mut desk, "DP-1");
+            desk.windows[slot].2.set_app_id("app".into());
+            desk.draw_as(slot, (280, 1590));
+            settle(&mut desk);
+            let kind = LayoutKind::from_mode("smeary").unwrap();
+            desk.state().set_workspace_layout_by_user(0, kind);
+            desk.pump();
+            desk.focus(&window);
+            desk.glide();
+            desk.state().layout_scroll_at((640.0, 400.0).into(), 5000.0);
+            let mut steps = 0;
+            while !(990..1280).contains(&desk.at(&window).unwrap().x) {
+                steps += 1;
+                assert!(steps < 200, "{:?}", desk.at(&window));
+                desk.state().layout_scroll_at((640.0, 400.0).into(), -20.0);
+            }
+            desk.windows[slot].0.commit();
+            desk.pump();
+            if the_app {
+                desk.state().toggle_focused_app_always_float();
+            } else {
+                desk.state().toggle_focused_window_float();
+            }
+            desk.state().activate_workspace(1);
+            let kind = LayoutKind::from_mode("tiled").unwrap();
+            desk.state().set_workspace_layout_by_user(0, kind);
+            let id = window_state(&window).unwrap().id;
+            let here = desk.state().workspaces[0].layout("DP-1");
+            assert!(here.is_some_and(|l| l.tracks(id)), "{the_app}");
+        }
+    });
+}
+
 /// Super+Shift+F twice, with a window whose middle is past the edge of its screen: only the
 /// layout of that screen has it, before and after.
 #[test]
