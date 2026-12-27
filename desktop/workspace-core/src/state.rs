@@ -2871,6 +2871,17 @@ impl WorkspaceCore {
                 Some((w.clone(), on?, dead.floats(id)))
             })
             .collect();
+        let moved_in = !orphans.is_empty();
+        // A layout that is about to be replaced does not get a window that the new one would
+        // not find, because its middle is still outside of the screen. It waits for that
+        // one.
+        let (waiting, orphans): (Vec<_>, Vec<_>) = orphans.into_iter().partition(|(w, on, _)| {
+            let ws = &self.workspaces[idx];
+            let stale = |have: &_| *have != self.kind_for_output(idx, ws.kind, on);
+            !in_callback
+                && ws.kinds.get(on).is_some_and(stale)
+                && self.output_under_window(w).is_none()
+        });
         self.take_over(&orphans);
         // Prune the ACTIVE workspace only. An inactive workspace's windows are
         // stashed, not mapped, so they cannot be handed over here; its dead layout
@@ -2895,20 +2906,19 @@ impl WorkspaceCore {
         self.reclaim_side_screen_stashes();
         self.leave_side_screen_homes();
         let rebuilt = self.refresh_screen_kinds(in_callback);
-        if rebuilt {
-            // The next main screen can have had a layout that tracks nothing until now. The
-            // new one does not find a window whose middle is still outside of the screen.
-            let missed: Vec<_> = orphans
+        if !waiting.is_empty() {
+            let waiting: Vec<_> = waiting
                 .into_iter()
-                .filter(|(w, on, _)| {
-                    let ws = &self.workspaces[idx];
+                .filter(|(w, _, _)| {
                     let id = crate::layout::window_state(w).map(|s| s.id);
-                    let held = id.is_some_and(|id| ws.layouts.values().any(|l| l.tracks(id)));
-                    let tracks = ws.kinds.get(on).is_some_and(|k| !k.floats_everything());
-                    !held && tracks && self.space.element_location(w).is_some()
+                    let mut layouts = self.workspaces[idx].layouts.values();
+                    let held = id.is_some_and(|id| layouts.any(|l| l.tracks(id)));
+                    !held && self.space.element_location(w).is_some()
                 })
                 .collect();
-            self.take_over(&missed);
+            self.take_over(&waiting);
+            // Its new layout puts a maximised one at the edge of the working area.
+            self.refit_screen_filling();
         }
         // Which windows carry a floating mark before the layouts run: a tiled arrange
         // that takes one into its tree re-marks it, and Windows1 has to hear of that
@@ -3001,10 +3011,12 @@ impl WorkspaceCore {
         // per-commit snapshot refresh no longer walks every surface each frame.
         self.update_preferred_scales();
         self.note_windows_placed();
+        // Windows moved under a pointer that did not: the next click must go to what is
+        // under it now, as after a layout swap.
         if rebuilt {
-            // Windows moved under a pointer that did not: the next click must go to
-            // what is under it now, as after a layout swap.
             self.refresh_pointer_focus();
+        } else if moved_in {
+            self.snap_refresh_pointer_soon();
         }
     }
 
