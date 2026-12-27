@@ -744,6 +744,35 @@ fn a_window_from_a_monitor_that_is_gone_ends_its_maximise_during_the_countdown()
     });
 }
 
+/// The window ends its maximise, and its app has not drawn that when the next screen goes:
+/// its old picture reaches over there. That screen does not take it when the app draws.
+#[test]
+fn a_maximise_that_ended_during_the_countdown_does_not_end_on_the_next_screen() {
+    let config = serde_json::json!({ "maximize": "inPlace" });
+    crate::state::with_test_layout(config, || {
+        for mode in ["floating", "chill", "mixed"] {
+            let mut desk = Desk::new(mode);
+            let first = desk.state().space.outputs().next().unwrap().clone();
+            let it = desk.float((500, 400), (1300, 20));
+            let before = desk.rect(&it);
+            desk.windows[it.0].2.set_maximized();
+            desk.pump();
+            desk.draw(it.0);
+            desk.state().note_before();
+            desk.change(&[("DP-2", 2.0, (1280, 0)), ("DP-1", 1.0, (1920, 0))]);
+            desk.windows[it.0].2.unset_maximized();
+            desk.pump();
+            assert_eq!(desk.screen(&it.1).as_deref(), Some("DP-1"), "{mode}");
+            desk.apply(&first, None, (2.0, (1280, 0)));
+            desk.apply(&first, Some(1.0), (1.0, (1280, 0)));
+            desk.state().undo_unconfirmed();
+            desk.pump();
+            desk.draw(it.0);
+            assert_eq!(desk.rect(&it), before, "{mode}");
+        }
+    });
+}
+
 /// With workspaces only on the main screen, the other one shows the same windows on all of
 /// them. The user opens another workspace while the change waits for a yes.
 #[test]

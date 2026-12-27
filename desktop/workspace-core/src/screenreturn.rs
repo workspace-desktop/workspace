@@ -822,6 +822,14 @@ impl WorkspaceCore {
             // Placed, not glided: a screen that flaps would otherwise send every
             // window on a trip across the desk and back.
             self.polish.forget(id);
+            // Chill places a window at its first picture without a maximise. On the screen it
+            // was on in between, that would take it back there.
+            let ws = &mut self.workspaces[self.active_workspace];
+            for (on, layout) in &mut ws.layouts {
+                if on != name && layout.awaits_placement(id) {
+                    layout.forget(window);
+                }
+            }
             // The layout of the screen it was on can still hold it. That one places all of
             // its windows again when another arrives there, and would take this one back.
             let held = mapped && self.held_elsewhere(window, name);
