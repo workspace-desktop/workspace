@@ -2173,8 +2173,8 @@ impl WorkspaceCore {
         }
     }
 
-    /// The assist opened or closed under a pointer that may not move: refresh
-    /// pointer focus from an idle, outside any input dispatch or grab callback
+    /// The assist opened or closed, or a window drew another size, under a pointer that
+    /// may not move: refresh pointer focus from an idle, outside any input dispatch or grab callback
     /// (this runs from both). A grab still in flight refreshes when it ends.
     pub(crate) fn snap_refresh_pointer_soon(&mut self) {
         if std::mem::replace(&mut self.snap.refresh_pointer, true) {
@@ -2182,12 +2182,14 @@ impl WorkspaceCore {
         }
         self.loop_handle.insert_idle(|data| {
             data.state.snap.refresh_pointer = false;
-            if !data
+            if data
                 .state
                 .seat
                 .get_pointer()
                 .is_some_and(|p| p.is_grabbed())
             {
+                data.state.needs_pointer_refresh = true;
+            } else {
                 data.state.refresh_pointer_focus();
             }
         });

@@ -1365,3 +1365,105 @@ fn a_click_goes_to_the_window_under_the_pointer_when_a_monitor_goes() {
         });
     }
 }
+
+/// The left mouse button, as the input devices send it.
+fn mouse_button(state: &mut WorkspaceCore, pressed: bool) {
+    use crate::gamepad::backend::{Button, PadBackend, PadDevice, PadEvent};
+    let event = PadEvent {
+        device: PadDevice("mouse".into()),
+        usec: 0,
+        what: Button {
+            code: LEFT,
+            pressed,
+        },
+    };
+    let event = smithay::backend::input::InputEvent::PointerButton { event };
+    state.process_input_event::<PadBackend>(event);
+}
+
+/// The window under a resting pointer closes, or fills the screen no longer. The app of the tile
+/// that gets the place, or gives it back, draws its new size a moment later. `names`: it says
+/// what part of its picture the window is. `holds`: a mouse button is down meanwhile.
+#[test]
+fn a_click_goes_to_the_window_under_the_pointer_when_a_tile_gets_another_size() {
+    with_test_layout(
+        serde_json::json!({"fullscreenToNewWorkspace": false}),
+        || {
+            for n in 0..8 {
+                let [ends_fullscreen, names, holds] = [n & 1, n & 2, n & 4].map(|bit| bit != 0);
+                let case = format!("fullscreen {ends_fullscreen}, names {names}, holds {holds}");
+                let mut desk = Desk::new("tiled");
+                let (first, left) = opens(&mut desk, "DP-1");
+                let (second, right) = opens(&mut desk, "DP-1");
+                let draw = |desk: &mut Desk| {
+                    desk.pump();
+                    if names {
+                        let (w, h) = desk.app.sizes[&first];
+                        desk.windows[first].1.set_window_geometry(0, 0, w, h);
+                    }
+                    desk.draw(first);
+                    desk.pump();
+                };
+                draw(&mut desk);
+                if ends_fullscreen {
+                    desk.windows[first].2.set_fullscreen(None);
+                    draw(&mut desk);
+                }
+                desk.point((960.0, 400.0));
+                desk.state().refresh_pointer_focus();
+                let surface = |w: &Window| w.toplevel().map(|t| t.wl_surface().clone());
+                let [left, right] = [surface(&left), surface(&right)];
+                let (before, after) = match ends_fullscreen {
+                    true => (left.clone(), right),
+                    false => (right, left.clone()),
+                };
+                let pointer = desk.state().seat.get_pointer().unwrap();
+                assert_eq!(pointer.current_focus(), before, "{case}");
+                if holds {
+                    mouse_button(desk.state(), true);
+                }
+                if ends_fullscreen {
+                    desk.windows[first].2.unset_fullscreen();
+                } else {
+                    desk.windows[second].2.destroy();
+                    desk.windows[second].1.destroy();
+                }
+                desk.pump();
+                assert_ne!(
+                    pointer.current_focus(),
+                    after,
+                    "{case}, before it has drawn"
+                );
+                draw(&mut desk);
+                if holds {
+                    mouse_button(desk.state(), false);
+                    desk.pump();
+                }
+                assert_eq!(pointer.current_focus(), after, "{case}");
+            }
+        },
+    );
+}
+
+/// A small screen goes, and its tile gets half of the main one. The pointer rests on the part
+/// that the tile covers only once its app has drawn that size.
+#[test]
+fn a_click_goes_to_a_tile_that_grew_after_its_small_screen_went() {
+    let mut desk = Desk::new("mixed");
+    let side = desk.side.clone();
+    let scale = smithay::output::Scale::Integer(3);
+    side.change_current_state(None, None, Some(scale), None);
+    smithay::desktop::layer_map_for_output(&side).arrange();
+    settle(&mut desk);
+    let (_, stays) = opens(&mut desk, "DP-1");
+    let (slot, came) = opens(&mut desk, "DP-2");
+    desk.point((1200.0, 700.0));
+    desk.state().refresh_pointer_focus();
+    desk.screen_goes("DP-2", Some("DP-1"));
+    let pointer = desk.state().seat.get_pointer().unwrap();
+    let surface = |w: &Window| w.toplevel().map(|t| t.wl_surface().clone());
+    assert_eq!(pointer.current_focus(), surface(&stays));
+    desk.draw(slot);
+    desk.pump();
+    assert_eq!(pointer.current_focus(), surface(&came));
+}

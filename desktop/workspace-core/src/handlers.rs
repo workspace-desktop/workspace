@@ -218,6 +218,7 @@ impl CompositorHandler for WorkspaceCore {
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
         let mut opened_hidden = None;
+        let mut new_size = false;
 
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
@@ -232,6 +233,9 @@ impl CompositorHandler for WorkspaceCore {
             {
                 prev_bbox = window_space_bbox(&self.space, window);
                 crate::layout::chill::on_commit(window);
+                let last = window.user_data().get_or_insert(LastSize::default);
+                let size = window.geometry().size;
+                new_size = last.0.replace(size) != size;
                 // The drop's reconcile exemption ends once the client has shed the
                 // pre-drop size: from here its centre is the truth again.
                 if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
@@ -311,6 +315,10 @@ impl CompositorHandler for WorkspaceCore {
 
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
+        }
+        // Another window can be under a pointer that does not move now.
+        if new_size {
+            self.snap_refresh_pointer_soon();
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
@@ -3076,6 +3084,11 @@ impl WorkspaceCore {
         }
     }
 }
+
+/// The size a window had after its last commit. smithay has an app's new window geometry in
+/// place before the commit handler runs, so asking for the size there says nothing about before.
+#[derive(Default)]
+struct LastSize(std::cell::Cell<smithay::utils::Size<i32, Logical>>);
 
 /// What `maybe_autofloat` read on its last run for one toplevel, and whether a
 /// pointer grab made it skip the settle centre. Generic over the key so the
