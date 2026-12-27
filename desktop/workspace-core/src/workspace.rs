@@ -1566,14 +1566,15 @@ impl WorkspaceCore {
                 .workspace_of(window)
                 .map(|i| self.workspaces[i].stable_id),
         };
-        let chosen = self.workspaces.get(target).map(|ws| ws.stable_id);
-        if chosen.is_some() {
-            // The user chose its workspace: it stays there when its old screen returns, and
-            // when it had one to itself so far.
-            self.forget_away(window);
-            if on != chosen {
-                self.forget_home(window);
-            }
+        let Some(chosen) = self.workspaces.get(target).map(|ws| ws.stable_id) else {
+            tracing::warn!(target, "move_window_to: workspace out of range");
+            return;
+        };
+        // The user chose its workspace: it stays there when its old screen returns, and when it
+        // had one to itself so far.
+        self.forget_away(window);
+        if on != Some(chosen) {
+            self.forget_home(window);
         }
         let on = self.screen_of_window(window);
         let name = name.filter(|name| on.as_ref().is_some_and(|on| on != name));

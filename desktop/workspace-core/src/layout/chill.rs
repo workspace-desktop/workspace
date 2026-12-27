@@ -568,8 +568,10 @@ impl Chill {
                 continue;
             };
             // Its app can still have to draw the size that it gets with this place, also when
-            // it has taken note of that.
-            let size = size_in_group(&w).unwrap_or_else(|| w.geometry().size);
+            // it has taken note of that. One that is to fill the screen has no size in the group.
+            let size = size_in_group(&w)
+                .or_else(|| super::asked_size(&w))
+                .unwrap_or_else(|| w.geometry().size);
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
@@ -960,7 +962,9 @@ impl Layout for Chill {
         // a different window. Report a placement, and the caller hit-tests the
         // pointer again. A placement the spent burst skipped reports
         // none, so a burst of first commits does not hit-test once each.
-        self.place(space, area, window, window.geometry().size, was)
+        // Its app can have taken note of the end of a maximise long before it draws that.
+        let size = size_in_group(window).unwrap_or_else(|| window.geometry().size);
+        self.place(space, area, window, size, was)
     }
 
     fn make_room(
