@@ -252,6 +252,21 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         === text({ ...own.layout, ...shipped.experience.config.layout }) && text(experience.hotCorner) === '{"action":"off"}');
     check('Experience shows the files on the desktop and keeps the stacks',
         text(experience.wallpaper.desktop) === '{"icons":true,"stacks":true}');
+    check('Experience brings the accent of its theme', experience.shell.accent === '#386bd4'
+        && experience.shell.accentFromTheme.previous === own.shell.accent);
+    check('the next profile gives the accent back',
+        text(apply(experience, 'garden').shell) === text(apply(own, 'garden').shell));
+    const themeless = (config, shell) => arrangementToApply(config, { bars: [], ...(shell ? { shell } : {}) }, 'Bars', { keepsTheme: true }).shell;
+    check('a profile without a theme keeps the accent of the one in place',
+        text([themeless(experience).accent, themeless(experience).accentFromTheme])
+        === text([experience.shell.accent, experience.shell.accentFromTheme]));
+    check('unless it has an accent', themeless(experience, { accent: '#3a944a' }).accent === '#3a944a'
+        && !('accentFromTheme' in themeless(experience, { accent: '#3a944a' })));
+    check('and does not bring the accent of a theme it does not have',
+        text(themeless(own, experience.shell).accent) === text(own.shell.accent)
+        && !('accentFromTheme' in themeless(own, experience.shell)));
+    const pickedSince = { ...clone(experience), shell: { ...experience.shell, accent: '#3a944a' } };
+    check('an accent picked since stays', apply(pickedSince, 'garden').shell.accent === '#3a944a');
     const after = apply(experience, 'garden');
     check('the next profile gives the layout, the hot corners and the desktop icons back',
         text(after.layout) === text(own.layout) && text(after.hotCorner) === text(own.hotCorner)

@@ -84,7 +84,8 @@ export const PERSONAL_KEYS = ['input', 'inputDevices', 'screenshots', 'notificat
 // The document applyProfile writes: the profile's arrangement over the current
 // config, with personal settings carried over. `shipped` says that the profile comes with
 // the desktop: the user's own keys stay beside the ones it sets, see withoutProfile.
-export function arrangementToApply(config, cfg, profileName, { shipped = false } = {}) {
+// `keepsTheme` says that it has no theme file, see shellForProfile.
+export function arrangementToApply(config, cfg, profileName, { shipped = false, keepsTheme = false } = {}) {
     const current = withoutProfile(config);
     const applied = { ...cfg };
     delete applied.fromProfile; // a saved profile's record describes another machine's past
@@ -150,7 +151,7 @@ export function arrangementToApply(config, cfg, profileName, { shipped = false }
     // transparency a profile set is marked with the user's own value, which
     // the next profile without one gives back (translucency.js).
     if (isObj(cfg.shell) || isObj(current.shell)) {
-        const shell = shellForProfile(current.shell, cfg.shell, profileName);
+        const shell = shellForProfile(current.shell, cfg.shell, profileName, { keepsTheme });
         if (Object.keys(shell).length) applied.shell = shell;
         else delete applied.shell;
     }

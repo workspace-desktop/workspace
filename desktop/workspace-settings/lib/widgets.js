@@ -12,6 +12,7 @@ import Gsk from 'gi://Gsk?version=4.0';
 import Gio from 'gi://Gio';
 
 import { iconFileUsable } from './icon-file.js';
+import { resolveLink } from './snapshots.js';
 import { mergeShell } from '../../workspace-theme/translucency.js';
 import { configCandidates, userConfigPath } from '../../workspace-theme/config-path.js';
 export { watchBlurActive } from '../../workspace-theme/theme.js';
@@ -684,8 +685,10 @@ export function mutateConfig(mutate, { replaceWith = null } = {}) {
             return false;
         }
         const doc = replaceWith ? replaceWith() : existing;
-        GLib.mkdir_with_parents(GLib.path_get_dirname(CONFIG_TARGET), 0o755);
-        GLib.file_set_contents(CONFIG_TARGET, `${JSON.stringify(doc, null, 2)}\n`);
+        // Written through a symlinked dotfile, as theme.css is, not over the link.
+        const dest = resolveLink(CONFIG_TARGET);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+        GLib.file_set_contents(dest, `${JSON.stringify(doc, null, 2)}\n`);
         return true;
     } catch (e) {
         logError(e, 'workspace-settings: could not write config.json');

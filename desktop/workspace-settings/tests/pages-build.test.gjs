@@ -116,24 +116,50 @@ for (const [name, text] of Object.entries(CONFIGS)) {
     if (dd.get_selected() !== 0 || asked !== 1) failures.push(`a choice that could not be saved asked ${asked} times and is ${dd.get_selected()}`);
 }
 
-// Appearance says when the theme has an accent color of its own.
+// Appearance says when the accent comes from the theme, also when the theme changed on another page.
 {
-    GLib.file_set_contents(config, CONFIGS.good);
     const { default: page } = await PAGES.find((p) => p.id === 'appearance').load();
+    const { shellForTheme } = await import('../../workspace-theme/accent.js');
     const shows = (w, text) => w.get_visible() && (w instanceof Gtk.Label && w.label.includes(text) || children(w).some((c) => shows(c, text)));
-    for (const [file, own] of [['workspace', false], ['meadow', true]]) {
+    const themeButton = (w) => (w.has_css_class('accent-sw-theme') ? w : children(w).map(themeButton).find(Boolean));
+    const choose = (file, own) => {
         const [, css] = GLib.file_get_contents(GLib.build_filenamev([DESKTOP, 'config', 'themes', `${file}.css`]));
         GLib.file_set_contents(`${root}/xdg_config_home/workspace/theme.css`, css);
-        const teardowns = [];
-        const win = new Gtk.Window();
-        const widget = page.build({ getWindow: () => win, oops: () => {}, onTeardown: (fn) => teardowns.push(fn), hasPage: () => true, hasRow: () => false, openPage: () => {}, labsChanged: () => {} });
-        win.set_child(widget);
-        win.present();
-        await until(() => hasLabel(widget, LAST.appearance), 10000);
-        if (shows(widget, 'has its own accent color') !== own) failures.push(`appearance: ${own ? 'no' : 'a'} note about the accent color of ${file}`);
-        teardowns.forEach((fn) => fn());
-        win.destroy();
-    }
+        const cfg = JSON.parse(CONFIGS.good);
+        cfg.shell = shellForTheme({ accent: '#e62d42' }, own);
+        GLib.file_set_contents(config, JSON.stringify(cfg));
+    };
+    const accent = () => JSON.parse(new TextDecoder().decode(GLib.file_get_contents(config)[1])).shell.accent;
+    choose('workspace', null);
+    const teardowns = [];
+    const stack = new Gtk.Stack();
+    const win = new Gtk.Window({ child: stack });
+    const widget = page.build({ getWindow: () => win, oops: () => {}, onTeardown: (fn) => teardowns.push(fn), hasPage: () => true, hasRow: () => false, openPage: () => {}, labsChanged: () => {} });
+    stack.add_named(widget, 'appearance');
+    stack.add_named(new Gtk.Label({ label: 'other' }), 'other');
+    win.present();
+    await until(() => hasLabel(widget, LAST.appearance), 10000);
+    const note = 'theme set this color';
+    if (shows(widget, note) || themeButton(widget).visible) failures.push('appearance: Workspace brings no accent');
+    stack.set_visible_child_name('other');
+    choose('meadow', '#386bd4');
+    stack.set_visible_child_name('appearance');
+    await until(() => shows(widget, note), 3000);
+    if (!shows(widget, note) || !themeButton(widget).visible || !themeButton(widget).has_css_class('selected'))
+        failures.push('appearance: no note about the accent of Meadow after a change on another page');
+    // One of the user's own takes its place, and the theme's can be picked again.
+    const cfg = JSON.parse(CONFIGS.good);
+    cfg.shell = { accent: '#3a944a' };
+    GLib.file_set_contents(config, JSON.stringify(cfg));
+    stack.set_visible_child_name('other');
+    stack.set_visible_child_name('appearance');
+    await until(() => !shows(widget, note), 3000);
+    if (shows(widget, note) || themeButton(widget).has_css_class('selected')) failures.push('appearance: a picked accent is shown as the one of the theme');
+    themeButton(widget).emit('clicked');
+    await until(() => accent() === '#386bd4', 5000);
+    if (accent() !== '#386bd4') failures.push('appearance: the accent of the theme cannot be picked again');
+    teardowns.forEach((fn) => fn());
+    win.destroy();
 }
 
 // Another page comes up while the shortcut page waits for a key. Coming back shows its buttons.

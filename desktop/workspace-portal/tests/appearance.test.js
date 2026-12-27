@@ -10,6 +10,7 @@ import {
     DEFAULT_ACCENT, GNOME_ACCENTS, appStyleSwitches, appearanceNamespace, cursorSettings, gnomeWrites, namespaceWanted,
     nearestGnomeAccent, parseHex, portalColorScheme, portalRgb, shellAppearance, syncNeeded, unsetValue,
 } from '../appearance.js';
+import { shellForTheme } from '../../workspace-theme/accent.js';
 
 const tree = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -127,6 +128,14 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42, '#3584e4;
     assert.equal(syncNeeded(look('#ed5b00', false), look('#ed5b00')), true); // switched back on
     assert.equal(syncNeeded(look('#ed5b00'), look('#ed5b00', false)), true); // off: gnomeWrites then writes nothing
     assert.equal(syncNeeded(look('#ed5b00'), null), false);
+    // A theme's accent goes to apps. Without a picked one, trying it leaves GNOME's key alone.
+    const olive = (accent) => shellAppearance({ shell: shellForTheme(accent ? { accent } : {}, '#68783a') });
+    assert.equal(olive().accent, '#68783a');
+    assert.equal(syncNeeded(null, olive()), false);
+    assert.equal(syncNeeded(look(undefined), olive()), false);
+    assert.equal(syncNeeded(olive(), look(undefined)), false);
+    assert.equal(syncNeeded(look('#ed5b00'), olive('#ed5b00')), true);
+    assert.equal(syncNeeded(olive('#ed5b00'), look('#ed5b00')), true);
 }
 
 // The color scheme as the portal's number.

@@ -14,7 +14,7 @@
 // apps.js), NOT a separate process.
 
 import './temp-dir.js';
-import { bundledThemeFile } from './bundled.js';
+import { currentTheme } from './bundled.js';
 import { translateTheme } from './contract.js';
 import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, accentDefinitionsCss } from './accent.js';
 import { glassAlpha, sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
@@ -213,19 +213,6 @@ function useBuiltinWidgets(Gtk) {
     if (/-dark$/i.test(name) && !('gtk_interface_color_scheme' in settings))
         settings.gtk_application_prefer_dark_theme = true;
     settings.gtk_theme_name = 'Default';
-}
-
-// An unedited copy of a bundled theme follows the bundled file (bundled.js).
-function currentTheme(GLib, text) {
-    const file = bundledThemeFile(text, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
-    if (!file) return text;
-    try {
-        const here = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
-        const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([here, '..', 'config', file]));
-        return ok ? new TextDecoder().decode(bytes) : text;
-    } catch (e) {
-        return text;
-    }
 }
 
 export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false, unblurred = false, asBlurred = false, minAlpha = 0, onTranslucency = null, onShell = null, onConfig = null } = {}) {

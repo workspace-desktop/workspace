@@ -354,16 +354,19 @@ export function takeSnapshot(reason, { protect = null, allowEmpty = false, prune
     }
 }
 
-/** Follow a symlink at `path` (one level, relative links resolved) so a restore
- * writes through it; a plain file or a missing one is returned as is. */
+/** Follow the symlinks at `path` (relative ones resolved) so a write goes
+ * through them; a plain file or a missing one is returned as is, and so is a
+ * path whose links never end (the kernel gives up after 40, too). */
 export function resolveLink(path) {
     try {
-        if (!GLib.file_test(path, GLib.FileTest.IS_SYMLINK)) return path;
-        const target = GLib.file_read_link(path);
-        return GLib.path_is_absolute(target) ? target : GLib.build_filenamev([GLib.path_get_dirname(path), target]);
-    } catch (e) {
-        return path;
-    }
+        let end = path;
+        for (let i = 0; i < 40; i++) {
+            if (!GLib.file_test(end, GLib.FileTest.IS_SYMLINK)) return end;
+            const target = GLib.file_read_link(end);
+            end = GLib.path_is_absolute(target) ? target : GLib.build_filenamev([GLib.path_get_dirname(end), target]);
+        }
+    } catch (e) { /* a link that cannot be read */ }
+    return path;
 }
 
 /** Remove a restore point directory and its files. Only a real directory right

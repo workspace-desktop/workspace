@@ -4,8 +4,8 @@ import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { privateBuses } from './private-buses.js';
-import { THEMES, applyTheme, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
-import { shellConfig } from '../lib/widgets.js';
+import { THEMES, applyTheme, applyThemeAccent, currentThemeId, otherAppsGroup } from '../pages/appearance.js';
+import { patchShell, shellConfig } from '../lib/widgets.js';
 import { appPalette, libadwaitaCss } from '../../workspace-theme/app-styles.js';
 import { stylePaths } from '../../workspace-theme/app-styles-io.js';
 import { installUserTheme } from '../../workspace-theme/theme.js';
@@ -45,6 +45,59 @@ for (const t of THEMES) {
     const both = new TextDecoder().decode(bytes).includes('light-dark(');
     if (both !== Boolean(t.dark) || both === ['light', 'dark'].includes(t.always))
         throw new Error(`${t.id} is described wrong`);
+}
+
+// A theme with a color of its own puts it in the config. Going back and the next theme return the user's.
+{
+    const same = (want, what) => {
+        if ((shellConfig().accent ?? null) !== want) throw new Error(`${what}: ${JSON.stringify(shellConfig())}`);
+    };
+    patchShell({ accent: '#e62d42' });
+    // Between two themes without one there is nothing to write.
+    const file = Gio.File.new_for_path(`${root}/xdg_config_home/workspace/config.json`);
+    const stamp = () => file.query_info('etag::value', Gio.FileQueryInfoFlags.NONE, null).get_etag();
+    const written = stamp();
+    if (!applyThemeAccent(theme('garden'))() || stamp() !== written) throw new Error('A theme without an accent wrote config.json');
+    const undo = applyThemeAccent(theme('meadow'));
+    same('#386bd4', 'Meadow sets its accent');
+    undo();
+    same('#e62d42', 'going back');
+    applyThemeAccent(theme('meadow'));
+    applyThemeAccent(theme('silver'));
+    const back = applyThemeAccent(theme('garden'));
+    same('#e62d42', 'the next theme');
+    patchShell({ accent: '#3a944a' });
+    // Another program may sort the keys. That is no pick, and its own change stays.
+    const sorted = (v) => (v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+    const rewritten = applyThemeAccent(theme('olive'));
+    const [, now] = GLib.file_get_contents(file.get_path());
+    const doc = JSON.parse(new TextDecoder().decode(now));
+    doc.shell.accentFromTheme = { previous: doc.shell.accentFromTheme.previous, value: doc.shell.accentFromTheme.value };
+    GLib.file_set_contents(file.get_path(), JSON.stringify(sorted({ ...doc, shell: { ...doc.shell, blur: false } })));
+    rewritten();
+    same('#3a944a', 'going back after the keys were sorted');
+    if (shellConfig().blur !== false || 'accentFromTheme' in shellConfig()) throw new Error('going back undid too much or too little');
+    // A linked config.json stays a link.
+    const real = `${root}/linked-config.json`;
+    GLib.rename(file.get_path(), real);
+    // Two links in a row, the second one relative.
+    const between = `${root}/between.json`;
+    Gio.File.new_for_path(between).make_symbolic_link('linked-config.json', null);
+    file.make_symbolic_link(between, null);
+    applyThemeAccent(theme('meadow'))();
+    for (const link of [file.get_path(), between]) {
+        if (!GLib.file_test(link, GLib.FileTest.IS_SYMLINK)) throw new Error(`${link} is no link any more`);
+    }
+    same('#3a944a', 'going back through a link');
+    const pickedSame = applyThemeAccent(theme('meadow'));
+    patchShell({ accent: '#386bd4' });
+    pickedSame();
+    same('#386bd4', 'going back keeps the same color when it was picked');
+    patchShell({ accent: '#3a944a' });
+    if (!back()) throw new Error('An accent picked since is no failure');
+    same('#3a944a', 'going back keeps an accent picked since');
+    patchShell({ accent: '#e62d42' });
 }
 
 apply('garden');

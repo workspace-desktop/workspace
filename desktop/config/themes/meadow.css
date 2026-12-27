@@ -7,7 +7,6 @@
   --workspace-panel-tint: light-dark(#ffffff, #1a2336);
   --workspace-panel-fg: light-dark(#14213d, #e8eefb);
   --workspace-backdrop-tint: light-dark(#e9f0fc, #141c2d);
-  --workspace-accent: light-dark(#2b61cd, #386bd4);
   --bar-fg: #ffffff;
   --bar-edge: light-dark(#8db4f7, #5a82cf);
   --bar-shine: light-dark(#ffffff2e, #ffffff1f);
@@ -41,8 +40,7 @@
   --warm: light-dark(#fde9bd, #5a4a30);
   --warm-line: light-dark(#cf8d1f, #d39a3c);
   --desk: light-dark(#5e93dc, #22406f);
-  --workspace-accent-fg: #ffffff;
-  --workspace-accent-text: #ffffff;
+  --workspace-accent-fg: var(--workspace-accent-text);
 }
 
 /* The bar: a light top edge, a soft shine under it, and a lighter end for the tray.

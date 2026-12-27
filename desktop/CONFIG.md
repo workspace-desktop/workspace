@@ -1796,7 +1796,10 @@ shell process watches `config.json`, so a change applies when the file is
 saved. When a profile or the River look sets `transparency` (River sets 0),
 Settings records the value it replaced in `shell.transparencyFromProfile`, and
 the next profile without a transparency of its own puts that value back. A
-transparency set on the Appearance page clears the record. THEMING.md explains how a theme picks the tint behind the transparency.
+transparency set on the Appearance page clears the record. A theme that brings an
+accent (Meadow, Olive and Silver) sets `accent` the same way and keeps the record
+in `shell.accentFromTheme`: `value` is the color it set, and `previous` the one you
+had. THEMING.md explains how a theme picks the tint behind the transparency.
 
 ### Styles for other apps
 
@@ -1842,8 +1845,9 @@ Settings shows the key as "Apply appearance to apps" on the Appearance page.
   name with the nearest hue (greys go to slate).
 
 The key is written at login and when the accent or the switch changes, and only
-when its stored value differs. Login writes nothing while `shell.accent` is not
-set or not a color, so GNOME keeps its accent until you pick one here. The key is never read back
+when its stored value differs. Nothing is written until you pick an accent
+yourself: not while `shell.accent` is missing or no color, and not for the color of
+a theme. Until then GNOME keeps its accent. The key is never read back
 into `config.json`, and a `config.json` save that leaves the accent alone does not
 rewrite it, so a GNOME accent set by hand stays until the shell's accent changes.
 With the switch off, workspace-portal writes nothing and serves GNOME's own accent.

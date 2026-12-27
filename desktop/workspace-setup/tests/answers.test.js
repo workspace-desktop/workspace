@@ -39,6 +39,9 @@ test('answers go on top of the layout', () => {
     assert.equal(out.wallpaper.theme, 'auto');
     assert.deepEqual(out.wallpaper.default, { light: '/w.jpg', dark: '/w.jpg' });
     assert.equal(out.shell.accent, '#9141ac');
+    // The very color a theme brought, but picked: it is the person's own.
+    const own = compose({ shell: { accent: '#386bd4', accentFromTheme: { value: '#386bd4', previous: '#ed5b00' } } }, null, { accent: '#386bd4' });
+    assert.deepEqual(own.shell, { accent: '#386bd4' });
     assert.equal(out.layout.workspacesOnlyOnPrimary, true);
     assert.equal(out.agent.magicCursor.enabled, true);
     assert.equal(out.agentWorkspaces.enabled, true);

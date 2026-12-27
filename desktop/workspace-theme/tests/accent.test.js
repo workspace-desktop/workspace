@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { ACCENT_WIDGET_CSS, accentDefinitionsCss, accentForeground } from '../accent.js';
+import { ACCENT_WIDGET_CSS, accentDefinitionsCss, accentForeground, accentIsThemes, shellForTheme } from '../accent.js';
 
 // The Settings swatches that are dark enough for white text.
 for (const hex of ['#3584e4', '#2190a4', '#e62d42', '#9141ac', '#3a944a', '#6f8396']) {
@@ -27,6 +27,29 @@ for (const bad of [undefined, null, '', '#fff', 'blue', '#12345g', 42]) {
     assert.match(accentDefinitionsCss('#f6d32d'), /@define-color workspace_accent_fg #000000;/);
     for (const bad of ['red; } * { color: red', '#fff', null]) {
         assert.match(accentDefinitionsCss(bad), /@define-color workspace_accent #3584e4;/, String(bad));
+    }
+}
+
+// The accent a theme brings goes into the config, and the user's comes back after it.
+{
+    const user = { accent: '#e62d42', blur: true };
+    const meadow = shellForTheme(user, '#386bd4');
+    assert.deepEqual(meadow, { accent: '#386bd4', blur: true, accentFromTheme: { value: '#386bd4', previous: '#e62d42' } });
+    assert.equal(accentIsThemes(meadow), true);
+    const olive = shellForTheme(meadow, '#68783a');
+    assert.equal(olive.accentFromTheme.previous, '#e62d42', 'a second theme keeps the user\'s');
+    assert.deepEqual(shellForTheme(olive, null), user);
+    assert.deepEqual(user, { accent: '#e62d42', blur: true }, 'input not mutated');
+    // Picked after the theme: it stays, whatever is recorded.
+    const picked = { ...meadow, accent: '#3a944a' };
+    assert.equal(accentIsThemes(picked), false);
+    assert.deepEqual(shellForTheme(picked, null), { accent: '#3a944a', blur: true });
+    assert.equal(shellForTheme(picked, '#68783a').accentFromTheme.previous, '#3a944a');
+    // Nobody picked one: the default comes back.
+    assert.deepEqual(shellForTheme(shellForTheme({}, '#386bd4'), null), {});
+    for (const bad of [undefined, null, 3, [], { accentFromTheme: 'x' }]) {
+        assert.deepEqual(shellForTheme(bad, null), {}, String(bad));
+        assert.equal(accentIsThemes(bad), false);
     }
 }
 

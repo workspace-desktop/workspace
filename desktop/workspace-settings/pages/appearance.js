@@ -17,6 +17,7 @@ import {
     page, group, row, comboRow, switchRow, spinRow, sliderRow, dim, readFile, writeConfigPatch, mutateConfig, ROOT,
     debounce, shellConfig, patchShell, watchBlurActive, activeConfig, segmentedControl, addRow, clearCard, isPlainObject, saveGuard,
 } from '../lib/widgets.js';
+import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../../workspace-theme/accent.js';
 import { bundledThemeFile } from '../../workspace-theme/bundled.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, mergeShell, shellTranslucency } from '../../workspace-theme/translucency.js';
 import { curveFromConfig } from '../../workspace-theme/easing.js';
@@ -500,11 +501,14 @@ export const THEMES = [
     { id: 'example', name: 'Starter', desc: 'Starter CSS', always: 'dark', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
     { id: 'river', name: 'River', desc: 'Yellow and teal', always: 'light', file: 'config/themes/river.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
     { id: 'meadow', name: 'Meadow', desc: 'Glossy blue', file: 'config/themes/meadow.css',
-        sw: ['#ffffff', '#2b61cd', '#14213d', '#2b61cd', '#ffffff'], dark: ['#1a2336', '#386bd4', '#e8eefb', '#1c3f86', '#ffffff'] },
+        accent: '#386bd4',
+        sw: ['#ffffff', '#386bd4', '#14213d', '#2b61cd', '#ffffff'], dark: ['#1a2336', '#386bd4', '#e8eefb', '#1c3f86', '#ffffff'] },
     { id: 'olive', name: 'Olive', desc: 'Glossy olive green', file: 'config/themes/olive.css',
-        sw: ['#fffffb', '#65743a', '#262b14', '#5c6a34', '#ffffff'], dark: ['#21251a', '#68783a', '#f0f2e4', '#434e27', '#ffffff'] },
+        accent: '#68783a',
+        sw: ['#fffffb', '#68783a', '#262b14', '#5c6a34', '#ffffff'], dark: ['#21251a', '#68783a', '#f0f2e4', '#434e27', '#ffffff'] },
     { id: 'silver', name: 'Silver', desc: 'Glossy silver grey', file: 'config/themes/silver.css',
-        sw: ['#ffffff', '#5a6188', '#1f2230', '#c9ccda', '#1f2230'], dark: ['#22242d', '#6a719c', '#eeeff6', '#3b3e4d', '#ffffff'] },
+        accent: '#6a719c',
+        sw: ['#ffffff', '#6a719c', '#1f2230', '#c9ccda', '#1f2230'], dark: ['#22242d', '#6a719c', '#eeeff6', '#3b3e4d', '#ffffff'] },
 ];
 const _themeSourceCache = new Map();
 const themeSource = (t) => {
@@ -546,6 +550,46 @@ export function currentThemeId(cur = readFile(THEME_TARGET)) {
     const file = bundledThemeFile(cur, (text) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1));
     return THEMES.find((t) => file && t.file === `config/${file}`)?.id ?? 'custom';
 }
+
+/**
+ * Set the accent that theme `t` brings, or give back the user's own for a theme without one.
+ * Returns a function that undoes it, or null when config.json could not be written. The undo
+ * returns false when it could not write. An accent picked since stays.
+ */
+export function applyThemeAccent(t) {
+    let before = {};
+    let after = {};
+    let same = false;
+    const key = ({ accent, [ACCENT_MARK]: mark }) => JSON.stringify([accent, Boolean(mark), mark?.value, mark?.previous]);
+    const ok = mutateConfig((cfg) => {
+        before = obj(cfg.shell);
+        after = shellForTheme(before, t.accent ?? null);
+        same = key(before) === key(after);
+        if (same) return false;
+        cfg.shell = after;
+        return true;
+    });
+    if (same) return () => true;
+    if (!ok) return null;
+    return () => {
+        let picked = false;
+        const undone = mutateConfig((cfg) => {
+            const shell = { ...obj(cfg.shell) };
+            picked = key(shell) !== key(after); // the record goes with a pick of the very same color
+            if (picked) return false;
+            for (const k of ['accent', ACCENT_MARK]) {
+                if (before[k] === undefined) delete shell[k];
+                else shell[k] = before[k];
+            }
+            cfg.shell = shell;
+            return true;
+        });
+        return picked || undone;
+    };
+}
+
+/** Said when the undo of applyThemeAccent failed. */
+export const ACCENT_STAYS = 'Your earlier accent color could not be put back in config.json. Pick it again on the Appearance page.';
 
 /** Whether this theme file gives the accent color a value of its own. */
 export const setsAccent = (css) => /--workspace-accent\s*:/.test(css ?? '');
@@ -1023,8 +1067,12 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     });
     const customNote = dim('A custom theme.css is active. Picking a theme above replaces it.');
     const oneLookNote = dim('');
-    const ownAccentNote = dim('');
+    const accentNote = new Gtk.Label({ xalign: 0, wrap: true, visible: false });
+    let syncAccent = () => {};
+    let shownTheme = null;
+    let themesTried = 0;
     const rebuildCards = (cur = currentThemeId()) => {
+        shownTheme = cur;
         themePreview.adaptive.length = 0;
         clearCard(cards);
         customNote.set_visible(cur === 'custom');
@@ -1034,24 +1082,33 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             oneLookNote.set_label(`The ${oneLook.name} theme is always ${oneLook.always}. `
                 + 'The color scheme still changes your apps and the wallpaper.');
         }
-        const theme = THEMES.find((t) => t.id === cur);
-        ownAccentNote.set_visible(setsAccent(theme ? themeSource(theme) : readFile(THEME_TARGET)));
-        ownAccentNote.set_label(`${theme ? `The ${theme.name} theme` : 'Your theme.css'} has its own accent color for `
-            + 'Workspace. The one you pick here still goes to the lock screen and to apps that follow the system setting.');
         for (const t of THEMES) {
             if (t.file && themeSource(t) === null) continue; // not shipped here
             cards.append(themeCard(t, t.id === cur, themePreview, (picked) => {
                 if (picked.id === currentThemeId()) return; // already on it: nothing to try
+                let undoAccent = null;
                 const err = trialApply(ctx, {
                     reason: 'pre-theme',
                     what: `the ${picked.name} theme`,
-                    apply: () => (applyTheme(picked) ? null
-                        : `Could not write ${THEME_TARGET}. Check permissions and disk space.`),
-                    onRevert: () => rebuildCards(),
+                    apply: () => {
+                        undoAccent = applyThemeAccent(picked);
+                        if (!undoAccent) return 'Could not save config.json. Check permissions and disk space.';
+                        if (applyTheme(picked)) {
+                            themesTried++;
+                            return null;
+                        }
+                        return `Could not write ${THEME_TARGET}. Check permissions and disk space.${undoAccent() ? '' : ` ${ACCENT_STAYS}`}`;
+                    },
+                    onRevert: () => {
+                        if (!undoAccent()) ctx.oops(ACCENT_STAYS);
+                        rebuildCards();
+                        syncAccent();
+                    },
                     files: ['theme.css'],
                 });
                 if (err) ctx.oops(err);
                 else rebuildCards();
+                syncAccent();
             }));
         }
     };
@@ -1122,21 +1179,66 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     const ACCENTS = loadAccents(styles.palette);
     const accentRow = new Gtk.Box({ spacing: 10, margin_top: 8 });
     accentRow.append(new Gtk.Label({ label: 'Accent color', xalign: 0, hexpand: true }));
-    let syncAccent = () => {};
     {
         const pageCss = new Gtk.CssProvider();
-        const swatchCssBase = ACCENTS.map(([hex], i) =>
-            `.accent-sw-${i} { background: ${hex}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; border: 2px solid transparent; }\n`
-            + `.accent-sw-${i}.selected { border-color: #ffffff; }`).join('\n');
+        const swatchCss = (name, hex) =>
+            `.accent-sw-${name} { background: ${hex}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; border: 2px solid transparent; }\n`
+            + `.accent-sw-${name}.selected { border-color: #ffffff; box-shadow: 0 0 0 2px ${hex}; }`;
+        const swatchCssBase = ACCENTS.map(([hex], i) => swatchCss(i, hex)).join('\n');
         // The accent-filled controls (segmented, wallpaper tiles, check badge)
         // read @workspace_accent from style.css, which workspace-theme keeps current.
         // This page adds only the swatches.
         pageCss.load_from_string(swatchCssBase);
 
         const swBtns = [];
+        const save = (write) => {
+            // The write waits for the fade. A theme chosen in the meantime wins.
+            const tried = themesTried;
+            changeLook({ Gio, GLib }, () => tried !== themesTried || write()).then((ok) => {
+                if (tornDown) return;
+                if (!ok) ctx.oops('Could not save config.json. Check permissions and disk space.');
+                syncAccent();
+            }).catch(logError);
+        };
+        // The color of a theme that brings one is not among the others.
+        const themeCss = new Gtk.CssProvider();
+        const themeBtn = new Gtk.Button({ valign: Gtk.Align.CENTER, visible: false, css_classes: ['accent-sw-theme', 'flat'] });
+        themeBtn.get_style_context().add_provider(themeCss, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        let brings = null;
+        themeBtn.connect('clicked', () => {
+            const theme = brings;
+            if (theme && shellConfig().accent !== theme.accent) save(() => applyThemeAccent(theme) !== null);
+        });
+        accentRow.append(themeBtn);
+        const syncTheme = (cfg) => {
+            const theme = THEMES.find((t) => t.id === shownTheme);
+            if (brings !== (theme?.accent ? theme : null)) {
+                brings = theme?.accent ? theme : null;
+                themeBtn.set_visible(brings !== null);
+                if (brings) {
+                    themeCss.load_from_string(swatchCss('theme', brings.accent));
+                    themeBtn.set_tooltip_text(`${brings.name} theme`);
+                }
+            }
+            if (cfg.accent === brings?.accent) themeBtn.add_css_class('selected');
+            else themeBtn.remove_css_class('selected');
+            let note = '';
+            if (brings && cfg.accent === brings.accent && accentIsThemes(cfg)) {
+                note = `The ${brings.name} theme set this color. Pick another one to replace it.`;
+                if (cfg[ACCENT_MARK].previous) note += ' If you don\'t, your earlier color comes back with the next theme.';
+            } else if (shownTheme === 'custom' && setsAccent(readFile(THEME_TARGET))) {
+                note = 'Your theme.css has its own accent color for Workspace. The one you pick here still goes '
+                    + 'to the overview, the lock screen and other apps.';
+            }
+            accentNote.set_label(note);
+            accentNote.set_visible(note !== '');
+        };
         syncAccent = (cfg = shellConfig()) => {
+            syncTheme(cfg);
             const cur = cfg.accent || '#3584e4';
-            const accent = /^#[0-9a-f]{6}$/i.test(cur) ? cur : '#3584e4';
+            // The other themes come with the user's own accent.
+            const own = shellForTheme(cfg, null).accent;
+            const accent = /^#[0-9a-f]{6}$/i.test(own) ? own : '#3584e4';
             if (themePreview.accent !== accent) {
                 themePreview.accent = accent;
                 for (const area of themePreview.adaptive) area.queue_draw();
@@ -1153,11 +1255,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             b.add_css_class('flat');
             b.connect('clicked', () => {
                 if (shellConfig().accent === hex) return;
-                changeLook({ Gio, GLib }, () => patchShell({ accent: hex })).then((ok) => {
-                    if (tornDown) return;
-                    if (!ok) ctx.oops('Could not save config.json. Check permissions and disk space.');
-                    syncAccent();
-                }).catch(logError);
+                save(() => patchShell({ accent: hex }));
             });
             swBtns.push([b, hex]);
             accentRow.append(b);
@@ -1165,7 +1263,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         syncAccent(shellConfig());
     }
     styleGroup.append(accentRow);
-    styleGroup.append(ownAccentNote);
+    styleGroup.append(accentNote);
 
     // --- Apply appearance to apps ---
     // `shell.applyAppearanceToApps`, on unless it is false. While on, workspace-portal
@@ -2150,6 +2248,9 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         pageActive = true;
         watchSurface();
         refreshGeometryAndScale();
+        // A profile, or an edit of theme.css, may have changed the theme since.
+        const theme = currentThemeId();
+        if (theme !== shownTheme) rebuildCards(theme);
         syncAccent();
         syncPreview();
         syncWallSelection();

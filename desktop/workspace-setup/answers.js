@@ -2,6 +2,7 @@
 // layout. Pure, no gi imports, so the tests read it without a window.
 
 import { arrangementToApply } from '../workspace-theme/profile-layout.js';
+import { mergeShell } from '../workspace-theme/translucency.js';
 import { setLab } from '../workspace-settings/lib/labs.js';
 import { withAgent } from '../workspace-assistant/config.js';
 
@@ -60,7 +61,7 @@ export function composeAnswers(baseline, preset, choice, touched) {
         // The user picked this image here, so a later profile must not replace it.
         delete wp.from_profile;
     }
-    if (touched.accent && choice.accent) sub('shell').accent = choice.accent;
+    if (touched.accent && choice.accent) cfg.shell = mergeShell(cfg.shell, { accent: choice.accent });
     if (touched.onlyPrimary) sub('layout').workspacesOnlyOnPrimary = choice.onlyPrimary;
     if (touched.magicCursor) cfg.agent = withAgent(cfg.agent, { magicCursor: { enabled: choice.magicCursor } });
     if (touched.agentWorkspaces) setLab(cfg, 'agentWorkspaces', choice.agentWorkspaces);
