@@ -560,7 +560,7 @@ export function applyThemeAccent(t) {
     let before = {};
     let after = {};
     let same = false;
-    const key = (shell) => JSON.stringify([shell.accent, shell[ACCENT_MARK]]);
+    const key = ({ accent, [ACCENT_MARK]: mark }) => JSON.stringify([accent, Boolean(mark), mark?.value, mark?.previous]);
     const ok = mutateConfig((cfg) => {
         before = obj(cfg.shell);
         after = shellForTheme(before, t.accent ?? null);
@@ -1091,10 +1091,12 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
                     reason: 'pre-theme',
                     what: `the ${picked.name} theme`,
                     apply: () => {
-                        themesTried++;
                         undoAccent = applyThemeAccent(picked);
                         if (!undoAccent) return 'Could not save config.json. Check permissions and disk space.';
-                        if (applyTheme(picked)) return null;
+                        if (applyTheme(picked)) {
+                            themesTried++;
+                            return null;
+                        }
                         return `Could not write ${THEME_TARGET}. Check permissions and disk space.${undoAccent() ? '' : ` ${ACCENT_STAYS}`}`;
                     },
                     onRevert: () => {

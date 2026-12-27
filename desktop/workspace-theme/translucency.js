@@ -203,7 +203,7 @@ export function userTransparency(shell) {
 }
 
 /**
- * The `shell` a profile apply writes. Keys merge (the user's accent stays);
+ * The `shell` a profile apply writes. Keys merge;
  * a profile that carries `transparency` sets it and remembers the user's own
  * value; a profile without one gives back the value a previous profile
  * replaced. A transparency the user set themselves is left alone. The accent of

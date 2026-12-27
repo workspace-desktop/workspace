@@ -67,6 +67,24 @@ for (const t of THEMES) {
     const back = applyThemeAccent(theme('garden'));
     same('#e62d42', 'the next theme');
     patchShell({ accent: '#3a944a' });
+    // Another program may sort the keys. That is no pick, and its own change stays.
+    const sorted = (v) => (v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+    const rewritten = applyThemeAccent(theme('olive'));
+    const [, now] = GLib.file_get_contents(file.get_path());
+    const doc = JSON.parse(new TextDecoder().decode(now));
+    doc.shell.accentFromTheme = { previous: doc.shell.accentFromTheme.previous, value: doc.shell.accentFromTheme.value };
+    GLib.file_set_contents(file.get_path(), JSON.stringify(sorted({ ...doc, shell: { ...doc.shell, blur: false } })));
+    rewritten();
+    same('#3a944a', 'going back after the keys were sorted');
+    if (shellConfig().blur !== false || 'accentFromTheme' in shellConfig()) throw new Error('going back undid too much or too little');
+    // A linked config.json stays a link.
+    const real = `${root}/linked-config.json`;
+    GLib.rename(file.get_path(), real);
+    file.make_symbolic_link(real, null);
+    applyThemeAccent(theme('meadow'))();
+    if (!GLib.file_test(file.get_path(), GLib.FileTest.IS_SYMLINK)) throw new Error('config.json is no link any more');
+    same('#3a944a', 'going back through a link');
     const pickedSame = applyThemeAccent(theme('meadow'));
     patchShell({ accent: '#386bd4' });
     pickedSame();
