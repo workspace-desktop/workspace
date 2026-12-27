@@ -2681,6 +2681,18 @@ impl WorkspaceCore {
             .map(|o| o.name())
     }
 
+    /// The screen whose layout takes `window`. A large one can reach past the edge of a
+    /// smaller screen with its middle. Then it is the one that has its top left corner, which
+    /// stays on a screen when a monitor goes (`udev::shifted_into`).
+    pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
+        self.output_under_window(window).or_else(|| {
+            let corner = self.space.element_location(window)?.to_f64();
+            let mirrors = &self.displays.mirrors;
+            let mut screens = self.space.output_under(corner).map(|o| o.name());
+            screens.find(|name| !mirrors.contains_key(name))
+        })
+    }
+
     /// The live screen whose strip has `window` in a lane at `loc`
     /// ([`crate::layout::strip_of`]).
     pub(crate) fn strip_screen(&self, window: &Window, loc: Point<i32, Logical>) -> Option<&str> {
@@ -2867,15 +2879,7 @@ impl WorkspaceCore {
                     .layouts
                     .iter()
                     .find(|(name, l)| !live.contains(*name) && l.tracks(id))?;
-                // A large window can reach past the edge of a smaller screen with its middle.
-                // The move put its corner on the screen (`udev::shifted_into`).
-                let on = self.output_under_window(w).or_else(|| {
-                    let corner = self.space.element_location(w)?.to_f64();
-                    let mirrors = &self.displays.mirrors;
-                    let mut screens = self.space.output_under(corner).map(|o| o.name());
-                    screens.find(|name| !mirrors.contains_key(name))
-                });
-                Some((w.clone(), on?, dead.floats(id)))
+                Some((w.clone(), self.screen_to_join(w)?, dead.floats(id)))
             })
             .collect();
         let moved_in = !orphans.is_empty();
@@ -3102,6 +3106,16 @@ impl WorkspaceCore {
     /// The size `window` is about to have.
     pub(crate) fn size_to_come(&self, window: &Window) -> Size<i32, Logical> {
         crate::layout::size_to_come(&self.reconcile_exempt, window)
+    }
+
+    /// The size that says which screen `window` is on: that of its tile, or the one it is about
+    /// to have. An app can take note of the size of its tile long before it draws it. The place
+    /// may be for the size it has drawn, so the smaller one counts.
+    pub(crate) fn size_in_place(&self, window: &Window) -> Size<i32, Logical> {
+        let tile = crate::layout::asked_size(window).filter(|_| self.is_tile(window));
+        let size = tile.unwrap_or_else(|| self.size_to_come(window));
+        let drawn = window.geometry().size;
+        Size::from((size.w.min(drawn.w), size.h.min(drawn.h)))
     }
 
     /// The screen a STASHED window is on. A stash entry carries a global location and no
@@ -3480,7 +3494,7 @@ impl WorkspaceCore {
                 // tiles that was maximised before reaches over the edge until then. One that a
                 // returned monitor put back starts on that monitor, not on the one that holds it.
                 let at = self.space.element_location(w)?;
-                let size = crate::layout::planned_size(w);
+                let size = self.size_in_place(w);
                 let middle = at + Point::from((size.w / 2, size.h / 2));
                 let stays = self.layout_outputs().iter().any(|o| {
                     let geo = self.space.output_geometry(o);

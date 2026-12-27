@@ -593,7 +593,7 @@ impl WorkspaceCore {
     }
 
     /// Whether `window` is a tile of a layout on the open workspace.
-    fn is_tile(&self, window: &Window) -> bool {
+    pub(crate) fn is_tile(&self, window: &Window) -> bool {
         let mut layouts = self.workspaces[self.active_workspace].layouts.values();
         layout::window_state(window)
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
@@ -851,9 +851,8 @@ impl WorkspaceCore {
             // own snapshots, so this only bit a workspace that was Floating at the time,
             // which is the default mode and what Super+T switches away from.
             //
-            // Partition by window centre, the same ownership rule used by
-            // `output_name_for_window` and by the inactive branch below, and de-duplicate
-            // so one window lands in exactly one tree.
+            // Partition by window centre, as the inactive branch below does, and
+            // de-duplicate so one window lands in exactly one tree.
             let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
             let old_kind = self.workspaces[idx].kind;
             let mut snaps: Vec<(bool, Vec<layout::SnapshotItem>)> = Vec::new();
@@ -890,12 +889,23 @@ impl WorkspaceCore {
                 })
                 .collect();
             self.unscroll(idx, |_, _| true);
-            let mut per_output = layout::partition_by_output(all, &outputs, |centre| {
+            let by_id = self.mapped_windows_by_id();
+            let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
+                let window = by_id.get(&id);
+                // Its app may not have drawn the size it was given with its place, or as a tile.
+                let given = window.and_then(|w| {
+                    let place = self.space.element_location(w)?;
+                    let place = Rectangle::new(place, self.size_in_place(w));
+                    Some(crate::udev::rect_center(place).to_f64())
+                });
+                let centre = given.unwrap_or(centre).to_i32_floor();
+                // A window that no layout has would not follow its screen any more.
                 owners
                     .iter()
-                    .find(|(_, g)| g.contains((centre.x as i32, centre.y as i32)))
+                    .find(|(_, g)| g.contains(centre))
                     .map(|(n, _)| n.clone())
-                    .unwrap_or_default()
+                    .or_else(|| self.screen_to_join(window?))
+                    .unwrap_or_else(|| self.layout_output_name())
             });
             // Cleared before inserting, as the inactive branch below already does. An
             // output that has gone since the last rebuild is not in `outputs`, so its
@@ -909,7 +919,6 @@ impl WorkspaceCore {
                 .iter()
                 .map(|n| (n.clone(), self.kind_for_output(idx, kind, n)))
                 .collect();
-            let by_id = self.mapped_windows_by_id();
             // Windows parked in their fullscreen or maximise home: they float there.
             let parked = &self.fullscreen_origins;
             self.workspaces[idx].clear_layouts();
@@ -1260,7 +1269,7 @@ impl WorkspaceCore {
             // Target = what the layout WANTS now that force_float changed. On unpin this
             // is should_float, so a dialog / fixed-size window stays floating instead of
             // being wrongly tiled; on pin it's true.
-            let out = self.output_name_for_window(w);
+            let out = self.layout_output_for_window(w);
             let ws = &self.workspaces[self.active_workspace];
             let desired = ws.layout(&out).is_some_and(|l| l.wants_float(w));
             let floats = ws.layout(&out).is_some_and(|l| l.floats(id));

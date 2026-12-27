@@ -2056,3 +2056,220 @@ fn a_click_goes_to_a_tile_that_grew_after_its_small_screen_went() {
     desk.pump();
     assert_eq!(pointer.current_focus(), surface(&came));
 }
+
+/// The user picks another layout. A window whose middle is past the edge of its screen gets a
+/// place in it too.
+#[test]
+fn another_layout_takes_the_windows_that_reach_past_the_screen() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Is {
+        /// It is very large, and its corner is past the edge of the only screen as well.
+        AllOver,
+        /// It is very large and on the second screen.
+        OnTheSide,
+        /// It came from a larger screen, and its app has not drawn its new size yet.
+        Moved,
+    }
+    use Is::*;
+    let config = serde_json::json!({"maximize": "inPlace"});
+    with_test_layout(config, || {
+        for ((from, to), is) in ["floating", "chill", "mixed"]
+            .into_iter()
+            .flat_map(|from| [(from, "tiled"), (from, "smeary")])
+            .flat_map(|kinds| [AllOver, OnTheSide, Moved].map(|is| (kinds, is)))
+        {
+            let case = format!("{from} to {to}, {is:?}");
+            let mut desk = Desk::new(from);
+            if is == Moved {
+                let wide = smithay::output::Mode {
+                    size: (2600, 1100).into(),
+                    refresh: 60_000,
+                };
+                let side = desk.side.clone();
+                side.change_current_state(Some(wide), None, None, None);
+                smithay::desktop::layer_map_for_output(&side).arrange();
+                settle(&mut desk);
+            }
+            let first = if is == AllOver { "DP-1" } else { "DP-2" };
+            let name = if is == OnTheSide { "DP-2" } else { "DP-1" };
+            let (slot, window) = floats(&mut desk, first);
+            if is == Moved {
+                fills(&mut desk, slot, &window, Maximised, true);
+                assert!(desk.state().move_window_to_screen(&window, "DP-1"));
+            } else {
+                desk.draw_as(slot, (3000, 200));
+            }
+            settle(&mut desk);
+            if is == AllOver {
+                desk.screen_goes("DP-2", Some("DP-1"));
+                let space = &mut desk.state().space;
+                space.map_element(window.clone(), (-100, 300), false);
+            }
+            let now = rect(&desk, &window);
+            let on = screen(&desk, name);
+            assert!(!on.contains(rect_center(now)), "{case}: {now:?}");
+            let kind = LayoutKind::from_mode(to).unwrap();
+            desk.state().set_workspace_layout_by_user(0, kind);
+            desk.pump();
+            let id = window_state(&window).unwrap().id;
+            let layout = desk.state().workspaces[0].layout(name).unwrap();
+            assert!(layout.tracks(id), "{case}");
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.glide();
+            assert_eq!(desk.screen(&window).as_deref(), Some(name), "{case}");
+            assert!(rect(&desk, &window).size.w <= 1280, "{case}");
+        }
+    });
+}
+
+/// A narrow tile goes to the strip of a wider screen, which is scrolled so far that the tile
+/// reaches past the edge. Its app has not drawn its new size yet when the user picks another
+/// layout, and a second one after that: the tile stays on that screen. `notes`: the app has
+/// taken note of the size.
+#[test]
+fn another_layout_leaves_a_tile_on_the_screen_of_its_strip() {
+    /// What the user does before that.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum User {
+        Stays,
+        /// The tile floats from then on.
+        FloatsIt,
+        /// They go to another workspace, and this one is hidden.
+        Leaves,
+    }
+    use User::*;
+    let kinds = ["tiled", "mixed", "chill", "floating"].map(|k| LayoutKind::from_mode(k).unwrap());
+    with_test_layout(serde_json::json!({}), || {
+        for ((kind, notes), user) in kinds
+            .into_iter()
+            .flat_map(|k| [(k, false), (k, true)])
+            .flat_map(|it| [Stays, FloatsIt, Leaves].map(|user| (it, user)))
+        {
+            let case = format!("{kind:?}, {notes}, {user:?}");
+            let mut desk = Desk::new("smeary");
+            let narrow = smithay::output::Mode {
+                size: (600, 800).into(),
+                refresh: 60_000,
+            };
+            let side = desk.side.clone();
+            side.change_current_state(Some(narrow), None, None, None);
+            smithay::desktop::layer_map_for_output(&side).arrange();
+            settle(&mut desk);
+            for _ in 0..3 {
+                opens(&mut desk, "DP-1");
+            }
+            let (slot, tile) = opens(&mut desk, "DP-2");
+            assert!(desk.state().move_window_to_screen(&tile, "DP-1"));
+            settle(&mut desk);
+            desk.glide();
+            let drawn = tile.geometry().size.w;
+            let asked = crate::layout::planned_size(&tile).w;
+            assert!(asked > drawn + 200, "{asked} {drawn}");
+            // Inside the screen at the size it has drawn, its middle is past the edge at the other.
+            let reaches_past = |desk: &Desk| {
+                let at = desk.at(&tile).unwrap().x;
+                at < 1280 && at.min(1280 - drawn) + asked / 2 > 1280
+            };
+            desk.focus(&tile);
+            desk.state().layout_scroll_at((640.0, 400.0).into(), 5000.0);
+            let mut steps = 0;
+            while !reaches_past(&desk) {
+                steps += 1;
+                assert!(steps < 200, "{:?}", desk.at(&tile));
+                desk.state().layout_scroll_at((640.0, 400.0).into(), -20.0);
+            }
+            if notes {
+                desk.windows[slot].0.commit();
+                desk.pump();
+            }
+            match user {
+                Stays => {}
+                FloatsIt => desk.state().toggle_focused_window_float(),
+                Leaves => desk.state().activate_workspace(1),
+            }
+            let id = window_state(&tile).unwrap().id;
+            for kind in [kind, LayoutKind::Tiled] {
+                desk.state().set_workspace_layout_by_user(0, kind);
+                desk.pump();
+                let other = desk.state().workspaces[0].layout("DP-2");
+                assert!(other.is_none_or(|l| !l.tracks(id)), "{case}: {kind:?}");
+                if user != Leaves {
+                    assert_eq!(desk.screen(&tile).as_deref(), Some("DP-1"), "{case}");
+                }
+            }
+            desk.state().activate_workspace(0);
+            desk.draw(slot);
+            settle(&mut desk);
+            assert_eq!(desk.screen(&tile).as_deref(), Some("DP-1"), "{case}");
+        }
+    });
+}
+
+/// A very large window becomes a tile, and the user picks more layouts before its app has drawn
+/// the size of the tile. It stays on its screen, also when the picture reaches over the next
+/// one. `notes`: the app has taken note of the size. In a layout of floating windows its picture
+/// counts then.
+#[test]
+fn a_tile_with_an_old_picture_stays_when_the_layout_changes_again() {
+    let cases = ["tiled", "smeary", "mixed", "chill", "floating"].map(|k| (k, false));
+    let cases = cases
+        .into_iter()
+        .chain(["tiled", "smeary", "mixed"].map(|k| (k, true)));
+    with_test_layout(serde_json::json!({}), || {
+        for (kind, notes) in cases {
+            let case = format!("{kind}, {notes}");
+            let mut desk = Desk::new("floating");
+            let (slot, window) = floats(&mut desk, "DP-1");
+            desk.draw_as(slot, (2800, 1100));
+            let space = &mut desk.state().space;
+            space.map_element(window.clone(), (490, 300), false);
+            settle(&mut desk);
+            assert_eq!(desk.screen(&window), None, "{case}");
+            let id = window_state(&window).unwrap().id;
+            for kind in ["tiled", kind, "tiled"] {
+                let kind = LayoutKind::from_mode(kind).unwrap();
+                desk.state().set_workspace_layout_by_user(0, kind);
+                desk.pump();
+                let other = desk.state().workspaces[0].layout("DP-2");
+                assert!(other.is_none_or(|l| !l.tracks(id)), "{case}: {kind:?}");
+                if notes {
+                    desk.windows[slot].0.commit();
+                    desk.pump();
+                }
+            }
+            desk.draw(slot);
+            settle(&mut desk);
+            desk.glide();
+            assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
+            assert!(rect(&desk, &window).size.w <= 1280, "{case}");
+        }
+    });
+}
+
+/// Super+Shift+F twice, with a window whose middle is past the edge of its screen: only the
+/// layout of that screen has it, before and after.
+#[test]
+fn an_app_floats_on_the_screen_that_has_its_window() {
+    with_test_layout(serde_json::json!({}), || {
+        let mut desk = Desk::new("chill");
+        let (slot, window) = opens(&mut desk, "DP-2");
+        desk.windows[slot].2.set_app_id("app".into());
+        desk.draw_as(slot, (3000, 200));
+        settle(&mut desk);
+        assert_eq!(desk.screen(&window), None);
+        let mixed = LayoutKind::from_mode("mixed").unwrap();
+        desk.state().set_workspace_layout_by_user(0, mixed);
+        desk.focus(&window);
+        let id = window_state(&window).unwrap().id;
+        for pressed in 0..3 {
+            if pressed > 0 {
+                desk.state().toggle_focused_app_always_float();
+            }
+            let layouts = &desk.data.state.workspaces[0].layouts;
+            let has = layouts.iter().filter(|(_, l)| l.tracks(id));
+            let has: Vec<_> = has.map(|(name, _)| name.as_str()).collect();
+            assert_eq!(has, ["DP-2"], "pressed {pressed} times");
+        }
+    });
+}
