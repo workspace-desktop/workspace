@@ -83,6 +83,143 @@ fn a_new_window_gets_the_keyboard_when_the_user_comes_back() {
     }
 }
 
+/// The launcher is open all the time, and closes on the workspace with the new window, or on
+/// another one.
+#[test]
+fn a_new_window_gets_the_keyboard_when_the_launcher_closes() {
+    for (mode, drawn, back) in MODES
+        .map(|m| [(m, true, true), (m, false, true), (m, true, false)])
+        .concat()
+    {
+        let case = format!("{mode}, drawn before: {drawn}, back: {back}");
+        let mut desk = Desk::new(mode);
+        let (_, used) = desk.open();
+        opens(&mut desk, 1);
+        let (_, there) = desk.open();
+        work_in(&mut desk, &there);
+        desk.open();
+        work_in(&mut desk, &there);
+        opens(&mut desk, 0);
+        work_in(&mut desk, &used);
+        let (surface, layer) = desk.launcher();
+        let (slot, new) = desk.create();
+        if drawn {
+            desk.draw(slot);
+            assert!(desk.state().pending_map_focus.is_some(), "{case}");
+        }
+        opens(&mut desk, 1);
+        if !drawn {
+            desk.draw(slot);
+        }
+        if back {
+            opens(&mut desk, 0);
+        }
+        layer.destroy();
+        surface.destroy();
+        desk.pump();
+        assert!(desk.state().focused_layer.is_none(), "{case}");
+        works_in(&mut desk, if back { &new } else { &there }, &case);
+    }
+}
+
+/// In the overview the user moves the window that has just opened to another workspace, then a
+/// second one, and goes there.
+#[test]
+fn the_last_window_that_was_moved_gets_the_keyboard() {
+    for mode in MODES {
+        let mut desk = Desk::new(mode);
+        desk.open();
+        opens(&mut desk, 1);
+        desk.open();
+        opens(&mut desk, 0);
+        let (_, second) = desk.open();
+        desk.state().set_overview(true, true);
+        let (_, new) = desk.open();
+        assert_eq!(desk.state().pending_map_focus, Some(new.clone()), "{mode}");
+        for window in [&new, &second] {
+            desk.state().move_window_to_workspace(window, 1);
+            desk.pump();
+        }
+        opens(&mut desk, 1);
+        desk.state().set_overview(false, true);
+        desk.pump();
+        works_in(&mut desk, &second, mode);
+    }
+}
+
+/// The tile that the user types in is narrow, and its app still draws it as wide as before,
+/// so most of it would be on the next screen. Another one is fullscreen in front of it.
+#[test]
+fn a_tile_that_is_drawn_too_wide_is_on_its_own_screen() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("tiled");
+        let [_, _, used] = [0; 3].map(|_| desk.open());
+        for slot in 0..3 {
+            desk.draw(slot);
+        }
+        work_in(&mut desk, &used.1);
+        let at = |desk: &Desk| desk.data.state.space.element_geometry(&used.1).unwrap();
+        let before = at(&desk);
+        let edge = (f64::from(before.loc.x) - 4.0, 300.0);
+        let state = desk.state();
+        let action = state.with_layout_on("DP-1", |layout, space, area| {
+            layout.pointer_action(space, area, edge.into())
+        });
+        let PointerAction::ResizeGutter { gutter } = action else {
+            panic!("no border at {edge:?}, {before:?}");
+        };
+        state.resize_active_gutter(&gutter, "DP-1", 0.38);
+        state.flush_gutter_resize();
+        let now = at(&desk);
+        assert!(now.loc.x + now.size.w / 2 > 1280, "{now:?}");
+        desk.windows[0].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(0);
+        let video = desk.data.state.space.elements().last().cloned().unwrap();
+        assert!(crate::layout::is_fullscreen(&video));
+        work_in(&mut desk, &used.1);
+        desk.state().space.raise_element(&video, false);
+        opens(&mut desk, 1);
+        opens(&mut desk, 0);
+        works_in(&mut desk, &video, "tiled");
+    });
+}
+
+/// The screens change places while the workspace is hidden. The snapped window goes along with
+/// its screen, and there is a fullscreen window there now.
+#[test]
+fn a_snapped_window_goes_along_with_its_screen() {
+    let config = serde_json::json!({"fullscreenToNewWorkspace": false});
+    crate::state::with_test_layout(config, || {
+        let mut desk = Desk::new("floating");
+        let (slot, used) = desk.open();
+        desk.focus(&used);
+        assert!(desk.state().snap_to_zone(&used, SnapZone::Left));
+        desk.pump();
+        desk.draw(slot);
+        desk.point((1920.0, 400.0));
+        let (slot, video) = desk.open();
+        desk.windows[slot].2.set_fullscreen(None);
+        desk.pump();
+        desk.draw(slot);
+        work_in(&mut desk, &used);
+        desk.state().space.raise_element(&video, false);
+        opens(&mut desk, 1);
+        let state = desk.state();
+        let screens: Vec<_> = state.space.outputs().cloned().collect();
+        for screen in screens {
+            let x = if screen.name() == "DP-1" { 1280 } else { 0 };
+            state.space.map_output(&screen, (x, 0));
+        }
+        // The fullscreen one has not been told, and lies where the first screen is now.
+        opens(&mut desk, 0);
+        assert!(desk.at(&used).unwrap().x >= 1280);
+        assert!(desk.at(&video).unwrap().x >= 1280);
+        works_in(&mut desk, &video, "after the screens changed places");
+    });
+}
+
 /// Another window has gone fullscreen in front of the one that the user types in, or on the
 /// other screen.
 #[test]

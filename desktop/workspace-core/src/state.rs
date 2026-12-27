@@ -3093,6 +3093,19 @@ impl WorkspaceCore {
             .unwrap_or_else(|| self.layout_output_name())
     }
 
+    /// The screen that the MAPPED `window` belongs to: a tile to the one whose layout has it,
+    /// also while its app still draws it wider than that.
+    pub(crate) fn shown_screen(&self, window: &Window) -> String {
+        let id = crate::layout::window_state(window).map(|s| s.id);
+        let id = id.filter(|_| crate::screenfit::fill_of(window).is_none());
+        let mut layouts = self.workspaces[self.active_workspace].layouts.iter();
+        let tile = id.and_then(|id| layouts.find(|(_, layout)| layout.tracks(id)));
+        tile.map(|(name, _)| name.to_string()).unwrap_or_else(|| {
+            let loc = self.space.element_location(window).unwrap_or_default();
+            self.stash_screen(window, loc)
+        })
+    }
+
     /// Whether a STASHED window belongs to `output_name`.
     pub fn stash_belongs_to(
         &self,

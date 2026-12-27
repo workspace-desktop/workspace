@@ -412,17 +412,6 @@ impl WorkspaceCore {
         let mut restore = std::mem::take(&mut self.workspaces[target].stashed);
         restore.retain(|(w, _)| w.alive());
         let front = self.workspaces[target].front.take();
-        let first = front.and_then(|id| {
-            let is = |(w, _): &(Window, _)| layout::window_state(w).is_some_and(|s| s.id == id);
-            let at = restore.iter().position(is)?;
-            let screen = |(w, loc): &(Window, Point<i32, Logical>)| self.stash_screen(w, *loc);
-            // One in front of it that is fullscreen on its screen hides it and stays there.
-            let hides = |other: &&(Window, Point<i32, Logical>)| {
-                layout::is_fullscreen(&other.0) && screen(other) == screen(&restore[at])
-            };
-            let hiding = restore[at..].iter().rev().find(hides);
-            Some(hiding.unwrap_or(&restore[at]).0.clone())
-        });
         let came: Vec<Window> = restore.iter().map(|(w, _)| w.clone()).collect();
         for (w, loc) in restore {
             self.space.map_element(w, loc, false);
@@ -452,6 +441,18 @@ impl WorkspaceCore {
         // focus is set to None — preserving the old clear-on-empty behaviour.
         // Clone `top` + the focus surface up front so the &mut self in
         // keyboard.set_focus does not conflict with borrowing self.space.
+        let first = front.and_then(|id| {
+            let is = |w: &Window| layout::window_state(w).is_some_and(|s| s.id == id);
+            let at = came.iter().position(is)?;
+            let screen = self.shown_screen(&came[at]);
+            // One in front of it that is fullscreen on its screen hides it and stays there.
+            // Only now: a screen can have moved, and its windows with it.
+            let hides = |other: &&Window| {
+                layout::is_fullscreen(other) && self.shown_screen(other) == screen
+            };
+            let hiding = came[at..].iter().rev().find(hides);
+            Some(hiding.unwrap_or(&came[at]).clone())
+        });
         if let Some(first) = &first {
             self.raise_in_layout(first);
         }
@@ -478,14 +479,11 @@ impl WorkspaceCore {
         }
         // A keyboard-interactive layer (the app grid switching from its row, the
         // launcher) keeps the keyboard through the switch: typing must not land in
-        // the window that just came up behind it. The window takes over when the
-        // layer goes (refresh_layer_keyboard_focus). A switch from inside the
-        // overview makes that window the one to restore, also when the workspace
-        // the grid opened on had none.
+        // the window that just came up behind it. That window takes over when the
+        // layer goes (refresh_layer_keyboard_focus), also when the workspace
+        // the layer opened on had none.
         if self.focused_layer.is_some() {
-            if self.overview.showing {
-                self.focus_before_layer = focus;
-            }
+            self.focus_before_layer = focus;
             self.refresh_layer_keyboard_focus();
         }
 
@@ -1604,6 +1602,8 @@ impl WorkspaceCore {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
         } else {
             self.workspaces[target].stashed.push((window.clone(), loc));
+            // It is no longer the one that gets the keyboard when the overview closes.
+            self.pending_map_focus.take_if(|new| new == window);
             if first {
                 // Before the end of this, which can open `target`.
                 self.comes_first(window);
