@@ -9,11 +9,11 @@ use crate::{
     },
     Result,
 };
-use rustix::fs::OFlags;
+use rustix::fs::{access, Access, OFlags};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read};
 use std::net::IpAddr;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -50,14 +50,22 @@ fn network(url: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or_default();
     let uname = rustix::system::uname();
     let own = uname.nodename().to_string_lossy().to_ascii_lowercase();
-    let name = name.strip_suffix(".localdomain").unwrap_or(name);
-    let name = name.strip_suffix(".local").unwrap_or(name);
+    let own = in_this_house(own.trim_end_matches('.'));
+    let short = own.split('.').next().unwrap_or(own);
+    let name = in_this_house(name);
     // Some of them also decode %6c, and Git takes a port in the brackets.
     let plain = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
-    name.chars().all(plain)
+    !name.is_empty()
+        && name.chars().all(plain)
         && last.starts_with(|c: char| !c.is_ascii_digit())
-        && !["localhost", "ip6-localhost", "ip6-loopback", &own].contains(&name)
+        && !["localhost", "ip6-localhost", "ip6-loopback", own, short].contains(&name)
         && !name.ends_with(".localhost")
+}
+
+/// The name of a computer without the endings that say that it is near.
+fn in_this_house(name: &str) -> &str {
+    let name = name.strip_suffix(".localdomain").unwrap_or(name);
+    name.strip_suffix(".local").unwrap_or(name)
 }
 
 /// Each remote, and whether all its addresses are on the network.
@@ -152,13 +160,12 @@ fn renamed(gitfile: &Path, entry: &Path, end: Instant) -> Result<bool> {
             continue;
         };
         let others = match fs::read_dir(&path) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
-                ) =>
-            {
-                continue
+            Err(e) if absent(&e) => continue,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                // Only the exact name can be there, unless the user can change this folder.
+                not_ours(&path)?;
+                open.push((path.join(name), depth + 1));
+                continue;
             }
             others => others?,
         };
@@ -176,17 +183,67 @@ fn renamed(gitfile: &Path, entry: &Path, end: Instant) -> Result<bool> {
     Ok(false)
 }
 
+fn absent(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Nobody can look into this folder. If it is one of the user, a checkout can be in there.
+fn not_ours(folder: &Path) -> Result<()> {
+    let user = rustix::process::getuid().as_raw();
+    let owned = fs::metadata(folder).is_ok_and(|m| m.uid() == user);
+    let open = access(folder, Access::WRITE_OK).is_ok();
+    check(!owned && !open, UNKNOWN)
+}
+
 /// Is this the `.git` file of the checkout with the registration `entry`? Worktrees of other
 /// repositories can have the same names.
 fn registered(gitfile: &Path, entry: &Path) -> Result<bool> {
-    let Ok(link) = fs::canonicalize(gitfile).and_then(|f| line(&f)) else {
-        return Ok(false);
+    let file = match fs::canonicalize(gitfile) {
+        Err(e) if absent(&e) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            not_ours(gitfile.parent().unwrap_or(gitfile))?;
+            return Ok(false);
+        }
+        file => file?,
     };
+    // A clone has a folder there.
+    if file.is_dir() {
+        return Ok(false);
+    }
+    let link = line(&file)?;
     let admin = Path::new(link.strip_prefix("gitdir: ").unwrap_or(&link));
     match directory(admin) {
         Ok(dir) => Ok(file_id(&dir)? == file_id(&directory(entry)?)?),
         Err(_) => Ok(admin.file_name() == entry.file_name()),
     }
+}
+
+/// The word after `git fetch` or `git pull` that says from where, as the history of a ref
+/// has it. None when there is none, and an error when an option is not known here: the word
+/// after that can belong to it.
+fn source<'a>(words: &[&'a str]) -> Result<Option<&'a str>> {
+    const ALONE: &str = "-4 -6 -P -a -f -k -n -p -q -r -t -u -v --all --append --atomic \
+        --autostash --ff --ff-only --force --keep --no-ff --no-rebase --no-recurse-submodules \
+        --no-tags --progress --prune --prune-tags --quiet --rebase --recurse-submodules \
+        --refetch --set-upstream --tags --unshallow --update-head-ok --update-shallow --verbose";
+    const NUMBER: [&str; 4] = ["--deepen", "--depth", "--jobs", "-j"];
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if *word == "--" {
+            return Ok(words.next().copied());
+        } else if NUMBER.contains(word) {
+            words.next();
+        } else if !word.starts_with('-') {
+            return Ok(Some(word));
+        } else {
+            let known = ALONE.split_whitespace().any(|option| option == *word);
+            check(
+                known || word.starts_with("--") && word.contains('='),
+                UNKNOWN,
+            )?;
+        }
+    }
+    Ok(None)
 }
 
 /// Did a remote have the commit `id`, to which its ref `name` points? Somebody can also set
@@ -198,31 +255,26 @@ fn received(dir: &Path, name: &str, id: &str, remotes: &[(String, bool)]) -> Res
         bytes => bytes?,
     };
     let text = String::from_utf8_lossy(&bytes);
-    let all = remotes.iter().all(|(_, network)| *network);
-    // A new name for the remote says nothing about the commit.
-    let mut lines = text.lines().rev();
-    let Some(last) = lines.find(|line| !line.contains("\tremote: renamed ")) else {
-        return Ok(all && !text.is_empty());
-    };
+    let last = text.lines().next_back().unwrap_or_default();
     let (who, what) = last.split_once('\t').unwrap_or_default();
     if who.split(' ').nth(1) != Some(id) {
         return Ok(false);
     }
+    let all = remotes.iter().all(|(_, network)| *network);
     let action = what.split(": ").next().unwrap_or_default();
     let words: Vec<_> = action.split(' ').collect();
     Ok(match words[0] {
-        "fetch" | "pull" if !words.contains(&"--multiple") => {
-            // A number belongs to the option before it.
-            let option =
-                |word: &&&str| !word.starts_with('-') && !word.bytes().all(|c| c.is_ascii_digit());
-            words[1..].iter().find(option).map_or(all, |from| {
+        "fetch" | "pull" if !words.contains(&"--multiple") => match source(&words[1..]) {
+            Ok(Some(from)) => {
                 let mut named = remotes.iter().filter(|(name, _)| name == from).peekable();
                 match named.peek() {
                     Some(_) => named.all(|(_, network)| *network),
                     None => network(from),
                 }
-            })
-        }
+            }
+            Ok(None) => all,
+            Err(_) => false,
+        },
         // These do not say which remote it was.
         "clone" | "fetch" | "pull" => all,
         _ => action == "update by push" && all,
@@ -396,10 +448,48 @@ fn addresses() {
         "ssh://git@[localhost:22]/x",
         "http://%6c%6f%63%61%6c%68%6f%73%74/x",
         "http://ip6-localhost/x",
+        "https://.local/x",
+        "https://.localdomain:80/x",
     ] {
         assert!(!network(url), "{url}");
     }
     let uname = rustix::system::uname();
     let own = uname.nodename().to_str().unwrap();
     assert!(!network(&format!("https://{own}/x")) && !network(&format!("git@{own}.local:x")));
+    for (name, short) in [
+        ("box.local", "box"),
+        ("a.b.localdomain", "a.b"),
+        ("box", "box"),
+    ] {
+        assert_eq!(in_this_house(name), short);
+    }
+}
+
+#[test]
+fn sources() {
+    for (words, from) in [
+        ("", None),
+        ("-q --prune", None),
+        ("origin main", Some("origin")),
+        ("--depth 5 origin", Some("origin")),
+        ("--depth=5 --filter=blob:none -j 8 origin", Some("origin")),
+        ("-q 123 topic:refs/remotes/origin/topic", Some("123")),
+        ("-- backup x:y", Some("backup")),
+    ] {
+        let words: Vec<_> = words.split_whitespace().collect();
+        assert_eq!(source(&words).unwrap(), from, "{words:?}");
+    }
+    for option in [
+        "--filter",
+        "-m",
+        "-o",
+        "--upload-pack",
+        "--shallow-since",
+        "-qo",
+    ] {
+        assert!(
+            source(&[option, "blob:none", "backup"]).is_err(),
+            "{option}"
+        );
+    }
 }

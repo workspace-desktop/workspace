@@ -1,15 +1,15 @@
 // One record per active rename. Each level reuses its slot, so a crash
 // leaves at most one path to restore, even in a tree of millions of files.
-// Only the marked item itself waits for the disk. Inside it a power cut can
-// lose the old name of a file that was about to be deleted.
-use super::{child, display, each, Run, CHANGED};
+// Only the marked item itself and the `.git` folders in it wait for the disk.
+// Otherwise a power cut can lose the old name of a file that was about to be
+// deleted.
+use super::{child, display, Run, CHANGED};
 use crate::{
     check, directory, file_id,
     settings::{self, Settings},
     Result,
 };
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -130,27 +130,20 @@ pub fn pending(cfg: &Settings) -> Result<bool> {
     Ok(false)
 }
 
-/// Without its HEAD this `.git` folder is no repository any more, and neither are the
-/// registrations of its worktrees, so the rest needs no check. One step decides that. After an
-/// interruption the others follow it here too.
+/// Without its HEAD this `.git` folder is no repository any more, so the rest of it needs no
+/// check. One step decides that.
 pub fn no_repository(fd: &File) -> Result<()> {
-    let without = |dir: &File| match fs::unlinkat(dir, "HEAD", AtFlags::empty()) {
-        Err(Errno::NOENT) => Ok(()),
-        done => done.map_err(Error::from),
-    };
-    without(fd)?;
-    sync_dir(fd)?;
-    if settings::exists(fd, "worktrees")? {
-        let worktrees = child(fd, Path::new("worktrees"), OFlags::PATH | OFlags::DIRECTORY)?;
-        each(&worktrees, |name, _| {
-            let worktree = child(&worktrees, name, OFlags::PATH)?;
-            if worktree.metadata()?.is_dir() {
-                without(&worktree)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+    fs::unlinkat(fd, "HEAD", AtFlags::empty())?;
+    sync_dir(fd)
+}
+
+/// Is this what an interruption left of a `.git` folder? It did not get its name back. The
+/// registrations of its worktrees can still look like repositories.
+pub fn rest_of_git(fd: &File, name: Option<&OsStr>) -> Result<bool> {
+    let nonce = name.and_then(OsStr::to_str);
+    let nonce = nonce.and_then(|name| name.strip_prefix(".workspace-scratch-"));
+    let ours = nonce.is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(ours && !settings::exists(fd, "HEAD")? && settings::exists(fd, "worktrees")?)
 }
 
 impl Run<'_> {
@@ -356,9 +349,7 @@ impl Run<'_> {
                 fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
             // The checks of a clone have passed when its `.git` folder goes. They could not
             // pass again, so what is left of it does not get the name back.
-            if dir && name == ".git" && !settings::exists(&fd, "HEAD")? {
-                no_repository(&fd)?;
-            } else {
+            if !dir || name != ".git" || settings::exists(&fd, "HEAD")? {
                 stack.push((parent, prefix.clone(), fd, hidden, name));
             }
             if !dir {

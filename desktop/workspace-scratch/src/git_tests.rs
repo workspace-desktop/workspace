@@ -143,6 +143,19 @@ impl Fixture {
         run.restore().map_err(Error::from).unwrap();
     }
 
+    /// Delete the marked item right after `then` has run, which is after the check.
+    fn late(&self, name: &str, then: impl Fn()) -> Result<()> {
+        let mut run = self.run();
+        let parent = directory(&self.folder).unwrap();
+        let item = PathBuf::from(format!("delete-me--{name}"));
+        let fd = child(&parent, &item, OFlags::PATH).unwrap();
+        let before = rustix::fs::fstat(&fd).unwrap();
+        let repos = run.repositories(&item, &fd, vec![PathBuf::new()], false);
+        then();
+        assert_eq!(run.used(&item, &[]), None);
+        run.remove(&parent, &item, &fd, &before, Some(repos.unwrap()), None)
+    }
+
     /// Mark these items and clean up. An item with an empty reason has to go.
     fn expect(&self, cases: &[(&str, &str)]) {
         let marked: Vec<_> = cases.iter().map(|(name, _)| self.mark(name)).collect();
@@ -279,6 +292,10 @@ fn unsaved_commits() {
         git(&backup, &["tag", "-d", "loose", "signed"]);
         let to = "loose:refs/remotes/origin/loose";
         git(&backup, &["fetch", "-q", "--no-tags", "backup", to]);
+        let number = f.clone("number", &[]);
+        git(&number, &["remote", "add", "123", origin.to_str().unwrap()]);
+        git(&number, &["tag", "-d", "loose", "signed"]);
+        git(&number, &["fetch", "-q", "--no-tags", "123", to]);
         let symref = f.clone("symref", &[]);
         commit(&symref, "mine");
         let to = [
@@ -376,6 +393,7 @@ fn unsaved_commits() {
             ("quiet", COMMITS),
             ("silent", COMMITS),
             ("backup", COMMITS),
+            ("number", COMMITS),
             ("folder", COMMITS),
             ("symref", COMMITS),
             ("cut", COMMITS),
@@ -629,6 +647,12 @@ fn clones_in_use() {
         // Another scratch space can have another mark.
         let other = add(&f.clone("other", &[]), "other-tree");
         fs::rename(other, f.home.join("trash.other-tree")).unwrap();
+        // Nobody can look for this one.
+        let closed = f.home.join("closed");
+        fs::create_dir(&closed).unwrap();
+        let tree = add(&f.clone("closed-main", &[]), "closed/tree");
+        fs::rename(tree, closed.join("delete-me--tree")).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
         // The worktrees with these names belong to other repositories.
         gone("similar", &|_, _| ());
         add(&f.folder.join("linked"), "delete-me--similar-tree");
@@ -681,6 +705,7 @@ fn clones_in_use() {
             ("staged", needed),
             ("waits", needed),
             ("other", needed),
+            ("closed-main", "Could not verify this clone."),
             ("similar", ""),
             ("inside", needed),
             ("annex", "This clone has files of git-annex."),
@@ -701,6 +726,7 @@ fn clones_in_use() {
             ("link", "Could not verify this worktree."),
             ("many", "more than 256 Git repositories"),
         ]);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
     });
 }
 
@@ -916,11 +942,10 @@ fn late_changes() {
         git(&soft, &["commit", "-qam", "mine"]);
         git(&repo, &["branch", "soft-too", "soft"]);
         let marked = f.mark("soft");
-        LONG_CHECK.set(Some(Box::new(move || {
-            git(&marked, &["update-ref", "refs/heads/soft", "HEAD~1"])
-        })));
-        let report = f.clean();
-        assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
+        let back = || git(&marked, &["update-ref", "refs/heads/soft", "HEAD~1"]);
+        let result = f.late("soft", back);
+        assert_eq!(result.unwrap_err().to_string(), CHANGED);
+        assert!(marked.join("tracked").exists());
         git(&repo, &["update-ref", "refs/heads/soft", "soft-too"]);
         assert_eq!(f.clean().ready, 1);
         git(&repo, &["branch", "-qD", "soft", "soft-too"]);
@@ -938,18 +963,8 @@ fn late_changes() {
         let report = f.clean();
         assert_eq!((report.ready, report.kept), (0, 1), "{:?}", report.items);
         git(&repo, &["branch", "mine", &id]);
-        let mut run = f.run();
-        let item = Path::new("delete-me--last");
-        let fd = child(&parent, item, OFlags::PATH).unwrap();
-        let git_data = run
-            .repositories(item, &fd, vec![PathBuf::new()], false)
-            .unwrap();
-        git(&repo, &["branch", "-qD", "mine"]);
-        let before = rustix::fs::fstat(&fd).unwrap();
-        assert_eq!(run.used(item, &[]), None);
-        let result = run.remove(&parent, item, &fd, &before, Some(git_data), None);
+        let result = f.late("last", || git(&repo, &["branch", "-qD", "mine"]));
         assert_eq!(result.unwrap_err().to_string(), CHANGED);
-        drop(run);
         git(&repo, &["branch", "mine", &id]);
         assert_eq!(f.clean().ready, 1);
 
@@ -1020,6 +1035,27 @@ fn git_folder_goes_last() {
             assert!(!marked.exists());
         }
         assert!(!f.home.join("repo/.git/worktrees/tree").exists());
+    });
+}
+
+/// Cleanup changes the times of folders itself. That does not make them too recent.
+#[test]
+fn registrations_go_at_once() {
+    in_home("sweep::tests::repos::registrations_go_at_once", || {
+        let f = Fixture::new();
+        let clone = f.clone("clone", &[]);
+        for name in ["one", "two"] {
+            let tree = f.home.join(name);
+            let at = tree.to_str().unwrap();
+            git(&clone, &["worktree", "add", "-q", "--detach", at]);
+            fs::remove_dir_all(tree).unwrap();
+        }
+        let marked = f.mark("clone");
+        std::thread::sleep(Duration::from_millis(1100));
+        // Everything that changes from now on is too recent.
+        let report = scan_at(&f.cfg, true, now() + 3600).unwrap();
+        assert_eq!(report.ready, 1, "{:?}", report.items);
+        assert!(!marked.exists());
     });
 }
 

@@ -512,6 +512,7 @@ impl Worktree {
         private_registration(&registration, 0)?;
         check(file_id(&registration)? == self.identity, msg)?;
         renameat_with(&source, name, &dest, name, RenameFlags::NOREPLACE)?;
+        let moved = temp.path().join("worktrees").join(name);
         let result = (|| {
             check(
                 file_id(&child(
@@ -519,8 +520,12 @@ impl Worktree {
                     Path::new(name),
                     OFlags::PATH | OFlags::DIRECTORY,
                 )?)? == self.identity
-                    // Git can have written there up to the rename.
-                    && self.state == state(&temp.path().join("worktrees").join(name))?,
+                    // Git can have written there up to the rename, and to the other branches.
+                    && unused(&moved).is_ok()
+                    && no_submodules(&moved).is_ok()
+                    && no_own_refs(&moved, self.end).is_ok()
+                    && self.state == state(&moved)?
+                    && self.saved()?,
                 msg,
             )?;
             check(
@@ -528,7 +533,7 @@ impl Worktree {
                     .args(["worktree", "prune", "--expire=now"])
                     .status()?
                     .success()
-                    && !temp.path().join("worktrees").join(name).try_exists()?,
+                    && !moved.try_exists()?,
                 msg,
             )
         })();

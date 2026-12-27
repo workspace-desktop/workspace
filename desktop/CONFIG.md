@@ -280,7 +280,7 @@ somebody's work.
   folder, the history has to name the other remote. A tag on no branch is fine
   when `git clone` made it and its commits are older than the clone. A clone
   with a stash stays, and so does an old one in which `git gc` has emptied such
-  a history.
+  a history, or one whose remote has a new name since the last fetch.
 * A clone stays while one of its worktrees is at the place that Git has on
   record, or next to it with more in its name, as after marking it or a folder
   around it. It also stays while a missing worktree has staged changes. Cleanup

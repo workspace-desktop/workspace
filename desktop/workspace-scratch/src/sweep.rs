@@ -334,6 +334,8 @@ enum Git {
     Admin,
     /// This is what Cargo or uv fetched, so nothing is the only copy.
     Cache,
+    /// This is in the rest of a `.git` folder after an interruption.
+    Rest,
 }
 
 /// The repositories of an item, after a check that nothing in them would be lost.
@@ -571,9 +573,13 @@ impl Run<'_> {
             } else if git == Git::Find && !item.loose && cache(fd) {
                 git = Git::Tagged;
             }
+            if git != Git::Admin && recovery::rest_of_git(fd, item.at.file_name())? {
+                git = Git::Rest;
+            }
             // The check of the clone covers these folders. Any other could be a
             // repository that somebody put there.
             let known = git == Git::Cache
+                || git == Git::Rest && item.at.parent().is_some_and(|p| p.ends_with("worktrees"))
                 || git == Git::Admin
                     && item
                         .repos
@@ -1045,6 +1051,17 @@ impl Run<'_> {
         let st = fs::fstat(fd)?;
         let flags = if kind(&st) == FileType::Directory {
             check(settings::private_dir(fd, &st), CHANGED)?;
+            if settings::git_admin(fd)? {
+                // Recovery needs its old name as long as it is a repository, and the new names
+                // on the way to it.
+                self.journal()?.sync_data()?;
+                for folder in path.ancestors().skip(1) {
+                    if folder != Path::new("") {
+                        recovery::sync_dir(&self.parent_at(folder)?)?;
+                    }
+                }
+                recovery::no_repository(fd)?;
+            }
             let mut delete = |name: &Path| {
                 check(
                     !self.shared || !session_name(name, &self.cfg.marker),
@@ -1055,9 +1072,6 @@ impl Run<'_> {
                 self.safe(&before)?;
                 self.claim(fd, &path.join(name), &sub, &before, depth + 1)
             };
-            if settings::git_admin(fd)? {
-                recovery::no_repository(fd)?;
-            }
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
             let last = ["CACHEDIR.TAG", ".gitignore", ".git"];
