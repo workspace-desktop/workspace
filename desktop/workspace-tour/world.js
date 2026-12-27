@@ -10,7 +10,7 @@ import { bundledThemeFile, THEME_ACCENTS } from '../workspace-theme/bundled.js';
 import { resolveConfigPath, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
 import { patchNightLight } from '../workspace-theme/night-light-io.js';
 import { parseState as parseNightLight } from '../workspace-theme/night-light.js';
-import { owed } from './state.js';
+import { noted, owed } from './state.js';
 
 const CORE = 'org.workspacedesktop.Core';
 const PROPS = 'org.freedesktop.DBus.Properties';
@@ -34,7 +34,7 @@ const readText = (p) => {
  * is a list with the user's own color as the second part (see accent.js).
  */
 export const accentNote = (shell) => (accentIsThemes(shell)
-    ? JSON.stringify([shell.accent, shell[ACCENT_MARK].previous ?? null]) : shell?.accent ?? null);
+    ? JSON.stringify([shell.accent, shell[ACCENT_MARK].previous || null]) : shell?.accent ?? null);
 
 /** `shell` with the accent of such a note, or null for a damaged note. */
 export function withAccent(shell, note, back = false) {
@@ -51,7 +51,7 @@ export function withAccent(shell, note, back = false) {
     try { pair = JSON.parse(note); } catch { return null; }
     if (!Array.isArray(pair) || pair.length !== 2) return null;
     const [value, previous] = pair;
-    if (typeof value !== 'string' || !value || (previous !== null && typeof previous !== 'string')) return null;
+    if (typeof value !== 'string' || !value || (previous !== null && (typeof previous !== 'string' || !previous))) return null;
     return { ...rest, accent: value, [ACCENT_MARK]: { value, previous } };
 }
 
@@ -302,9 +302,21 @@ export class World {
         }[key]();
     }
 
+    /** Save both colors before another preview can replace an older tour's theme record. */
+    notes(undo, keys) {
+        const shell = keys.includes('accent') ? readConfig().shell : null;
+        const next = noted(undo, keys, k => k === 'accent' ? accentNote(shell) : this.value(k));
+        if (shell && next.accent?.left) {
+            const original = withAccent(shell, next.accent.was, true);
+            if (original) next.accent.was = accentNote(original);
+        }
+        return next;
+    }
+
     /** `back` puts a noted value back. A theme then leaves the accent alone, which has its own note. */
     async change(key, value, { back = false, accentUndo = null } = {}) {
         if (key === 'theme' && typeof value !== 'string') return false;
+        if (key === 'accent' && !withAccent(null, value)) return false;
         if (this.note?.(key, value) === false) return false;
         if (key === 'nightLight') return patchNightLight({ enabled: value });
         if (key === 'scheme') {

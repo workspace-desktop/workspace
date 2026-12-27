@@ -4,7 +4,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { read, runIsolated, write } from '../../workspace-settings/tests/ai-fixture.js';
-import { changedNotes, noted as noteSettings, unnoted } from '../state.js';
+import { changedNotes, unnoted } from '../state.js';
 
 function check(value, why) { if (!value) throw Error(why); }
 async function run() {
@@ -74,18 +74,42 @@ async function run() {
     check(await world.change('theme', meadow, { back: true }), 'put the original theme back first');
     check(await world.change('accent', '#386bd4', { back: true }) && shell() === blue, 'a plain undo note restores the theme record');
     check(await world.change('theme', garden) && accent() === '#222222', 'leaving Meadow restores the user color after recovery');
+    // Both recovery attempts failed. A discarded preview must still restore
+    // the saved theme record, even if the tour quits during the preview.
+    const legacy = { accent: { was: '#386bd4', now: '#55aa55' } };
+    for (const change of [['theme', garden], ['theme', meadow], ['accent', '#333333']]) {
+        write(config, interrupted);
+        await world.change('theme', meadow, { back: true });
+        const retry = world.notes(legacy, ['accent', 'theme']);
+        check(retry.accent.was === '["#386bd4","#222222"]' && legacy.accent.was === '#386bd4',
+            'upgrade the pending note before the next change');
+        let saved;
+        world.note = (key, value) => {
+            retry[key].next = value;
+            saved = JSON.stringify(retry);
+            return true;
+        };
+        check(await world.change(...change, { accentUndo: retry.accent }), 'try a new look after failed recovery');
+        world.note = () => true;
+        const restored = JSON.parse(saved);
+        check(await world.change('accent', restored.accent.was, { back: true }) && shell() === blue,
+            'discarding the preview restores the complete original theme record');
+        check(await world.change('theme', garden) && accent() === '#222222', 'leave the restored theme with the original user color');
+    }
     write(config, interrupted);
     check(await world.change('accent', '#386bd4') && await world.change('theme', garden)
         && shell() === '{"other":1,"accent":"#386bd4"}', 'picking the same blue by hand clears the stale record');
-    for (const bad of [42, '[', '[]', '[false,null]', '["#112233",{}]'])
+    world.note = () => { throw Error('a damaged note must not be recorded'); };
+    for (const bad of [42, '[', '[]', '[false,null]', '["#112233",{}]', '["#112233",""]'])
         check(await world.change('accent', bad, { back: true }) === false && accent() === '#386bd4', 'ignore a damaged undo note');
+    world.note = () => true;
     // The last lesson could not restore red after trying green. Keep Meadow in the next one.
     const red = '#dd0000';
     const green = '#008800';
     const keys = ['accent', 'theme'];
     const left = { accent: { was: red, now: green } };
     await world.change('accent', green);
-    const undo = noteSettings(left, keys, k => world.value(k));
+    const undo = world.notes(left, keys);
     world.note = (key, value) => { undo[key].next = value; return true; };
     check(await world.change('theme', meadow, { accentUndo: undo.accent }), 'try Meadow after a failed undo');
     for (const k of changedNotes(undo, 'theme', green, world.value('accent'))) delete undo[k].left;
@@ -94,14 +118,14 @@ async function run() {
     check(await world.change('theme', garden) && accent() === red, 'leaving the kept theme restores red, not the earlier preview');
     await world.change('theme', meadow);
     const preview = world.value('accent');
-    const previous = noteSettings({ accent: { was: red, now: preview } }, keys, k => world.value(k));
+    const previous = world.notes({ accent: { was: red, now: preview } }, keys);
     world.note = (key, value) => { previous[key].next = value; return true; };
     check(await world.change('theme', meadow, { accentUndo: previous.accent })
         && changedNotes(previous, 'theme', preview, world.value('accent')).includes('accent'), 'keep the same theme after failed undo');
     world.note = () => true;
     check(await world.change('theme', 42, { back: true }) === false && read(theme) === meadow, 'ignore a damaged theme note');
     await world.change('accent', green);
-    const pending = noteSettings(left, keys, k => world.value(k)).accent;
+    const pending = world.notes(left, keys).accent;
     await world.change('accent', '#abcdef');
     check(await world.change('theme', meadow, { accentUndo: pending }) && await world.change('theme', garden)
         && accent() === '#abcdef', 'a new choice supersedes the earlier undo');

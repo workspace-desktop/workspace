@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { aimed, barItems, changedNotes, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
+import { aimed, barItems, changedNotes, keyLabel, layoutOwed, markViewed, nextRoom, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -880,7 +880,7 @@ class Tour {
     }
 
     remember(keys) {
-        this.save({ undo: noted(this.state.undo, keys, (k) => this.world.value(k)) });
+        this.save({ undo: this.world.notes(this.state.undo, keys) });
     }
 
     /**
