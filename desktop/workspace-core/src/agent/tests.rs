@@ -171,7 +171,7 @@ struct MockManager {
 }
 
 async fn job_removed(bus: &zbus::Connection, unit: &str, number: u32, result: &str) {
-    let path = zvariant::OwnedObjectPath::try_from(format!("/job/{number}")).unwrap();
+    let path = zbus::OwnedObjectPath::try_from(format!("/job/{number}")).unwrap();
     bus.emit_signal(
         None::<&str>,
         "/org/freedesktop/systemd1",
@@ -193,7 +193,7 @@ impl MockManager {
         assert!(states.is_empty());
         assert_eq!(patterns, ["workspaceagent*.slice"]);
         let valid = app_slice("0123456789abcdef0123456789abcdef");
-        let path = zvariant::OwnedObjectPath::try_from("/").unwrap();
+        let path = zbus::OwnedObjectPath::try_from("/").unwrap();
         [
             format!("other{valid}"),
             format!("{valid}.slice"),
@@ -257,7 +257,7 @@ impl MockManager {
         unit: &str,
         mode: &str,
         #[zbus(connection)] bus: &zbus::Connection,
-    ) -> fdo::Result<zvariant::OwnedObjectPath> {
+    ) -> fdo::Result<zbus::OwnedObjectPath> {
         assert_eq!(mode, "replace");
         if self
             .fail_once
@@ -273,22 +273,17 @@ impl MockManager {
         if !self.manual {
             job_removed(bus, unit, 1, "done").await;
         }
-        Ok(zvariant::OwnedObjectPath::try_from("/job/1").unwrap())
+        Ok(zbus::OwnedObjectPath::try_from("/job/1").unwrap())
     }
 }
 
 fn mock_manager(
     manual: bool,
     fail_once: bool,
-) -> (
-    zbus::blocking::Connection,
-    std::sync::mpsc::Receiver<String>,
-) {
+) -> (zbus::Connection, std::sync::mpsc::Receiver<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    let bus = zbus::blocking::connection::Builder::session()
-        .unwrap()
+    let bus = zbus::connection::Builder::session()
         .name("org.freedesktop.systemd1")
-        .unwrap()
         .serve_at(
             "/org/freedesktop/systemd1",
             MockManager {
@@ -298,10 +293,19 @@ fn mock_manager(
                 frozen: Mutex::default(),
             },
         )
-        .unwrap()
-        .build()
-        .unwrap();
-    (bus, rx)
+        .build();
+    (zbus::block_on(bus).unwrap(), rx)
+}
+
+/// What the service said in an error of the kind `Failed`.
+fn failed(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::FDO(error) => match &**error {
+            fdo::Error::Failed(message) => Some(message.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 struct HungPortal(std::sync::mpsc::Sender<()>);
@@ -320,14 +324,11 @@ fn hung_portal() {
         return;
     }
     let (tx, read) = std::sync::mpsc::channel();
-    let _portal = zbus::blocking::connection::Builder::session()
-        .unwrap()
+    let portal = zbus::connection::Builder::session()
         .name("org.freedesktop.portal.Desktop")
-        .unwrap()
         .serve_at("/org/freedesktop/portal/desktop", HungPortal(tx))
-        .unwrap()
-        .build()
-        .unwrap();
+        .build();
+    let _portal = zbus::block_on(portal).unwrap();
     let (systemd, stopped) = mock_manager(true, false);
     let shared = crate::bus::SharedState::new(0, 1);
     let (commands, _rx) = calloop::channel::channel();
@@ -336,16 +337,16 @@ fn hung_portal() {
         .unwrap()
         .unwrap();
     read.recv_timeout(DEADLINE).unwrap();
-    let client = zbus::blocking::connection::Builder::session()
-        .unwrap()
+    let client = zbus::connection::Builder::session()
         .method_timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let proxy = zbus::blocking::Proxy::new(&client, crate::bus::BUS_NAME, PATH, INTERFACE).unwrap();
-    let request = || proxy.call::<_, _, zvariant::OwnedFd>("Request", &("start", "", ""));
-    let failure = |error| match error {
-        zbus::Error::MethodError(_, Some(message), _) => message,
-        other => panic!("unexpected error: {other:?}"),
+        .build();
+    let client = zbus::block_on(client).unwrap();
+    let proxy = zbus::Proxy::new(&client, crate::bus::BUS_NAME, PATH, INTERFACE);
+    let proxy = zbus::block_on(proxy).unwrap();
+    let request =
+        || zbus::block_on(proxy.call::<_, _, zbus::OwnedFd>("Request", &("start", "", "")));
+    let failure = |error: zbus::Error| {
+        failed(&error).unwrap_or_else(|| panic!("unexpected error: {error:?}"))
     };
     assert_eq!(failure(request().unwrap_err()), "Disabled");
     shared.agents.configure(AgentWorkspacesCfg {
@@ -354,7 +355,7 @@ fn hung_portal() {
     });
     let old = stopped.recv_timeout(DEADLINE).unwrap();
     assert_eq!(failure(request().unwrap_err()), "CleanupPending");
-    zbus::block_on(job_removed(systemd.inner(), &old, 1, "done"));
+    zbus::block_on(job_removed(&systemd, &old, 1, "done"));
     let until = Instant::now() + DEADLINE;
     while let Err(error) = request() {
         assert_eq!(failure(error), "CleanupPending");
@@ -408,12 +409,12 @@ fn retry_stop() {
             let stop = scope.spawn(|| call(&manager, "stop", &id, ""));
             let slice = stopped.recv_timeout(DEADLINE).unwrap();
             assert_eq!(slice, app_slice(&id));
-            zbus::block_on(job_removed(bus.inner(), &slice, 2, "done"));
-            zbus::block_on(job_removed(bus.inner(), "other.slice", 1, "done"));
+            zbus::block_on(job_removed(&bus, &slice, 2, "done"));
+            zbus::block_on(job_removed(&bus, "other.slice", 1, "done"));
             manager.suspend(Suspension::VT, true);
             manager.suspend(Suspension::VT, false);
             assert_eq!(call(&manager, "start", "", ""), Err("NoCapacity"));
-            zbus::block_on(job_removed(bus.inner(), &slice, 1, result));
+            zbus::block_on(job_removed(&bus, &slice, 1, result));
             assert_eq!(
                 stop.join().unwrap(),
                 if result == "done" {
@@ -702,7 +703,7 @@ fn leftover_sweep() {
     // The retry the refused start kicked off stops the slice.
     assert_eq!(stopped.recv_timeout(DEADLINE).unwrap(), old);
     assert_eq!(call(&manager, "start", "", ""), Err("CleanupPending"));
-    zbus::block_on(job_removed(bus.inner(), &old, 1, "done"));
+    zbus::block_on(job_removed(&bus, &old, 1, "done"));
     let until = Instant::now() + DEADLINE;
     loop {
         match call(&manager, "start", "", "") {
@@ -736,7 +737,6 @@ fn sweep_no_manager() {
 
 #[test]
 fn manager_errors() {
-    use zbus::fdo;
     let fdo = |e| zbus::Error::FDO(Box::new(e));
     assert!(manager_absent(&fdo(fdo::Error::ServiceUnknown("x".into()))));
     assert!(manager_absent(&fdo(fdo::Error::NameHasNoOwner("x".into()))));
@@ -1185,10 +1185,12 @@ fn isolated_pixels() {
 }
 
 fn check_agent_pixels() {
-    let bus = zbus::blocking::Connection::session().unwrap();
-    let proxy = zbus::blocking::Proxy::new(&bus, crate::bus::BUS_NAME, PATH, INTERFACE).unwrap();
+    let bus = zbus::block_on(zbus::Connection::session()).unwrap();
+    let proxy = zbus::Proxy::new(&bus, crate::bus::BUS_NAME, PATH, INTERFACE);
+    let proxy = zbus::block_on(proxy).unwrap();
     let request = |action: &str, id: &str, window: &str| {
-        let reply: zbus::Result<zvariant::OwnedFd> = proxy.call("Request", &(action, id, window));
+        let reply: zbus::Result<zbus::OwnedFd> =
+            zbus::block_on(proxy.call("Request", &(action, id, window)));
         match reply {
             Ok(fd) => {
                 let mut bytes = vec![];
@@ -1197,8 +1199,9 @@ fn check_agent_pixels() {
                     .unwrap();
                 Ok(bytes)
             }
-            Err(zbus::Error::MethodError(_, Some(message), _)) => Err(message),
-            Err(error) => panic!("Agent bus request failed: {error}"),
+            Err(error) => {
+                Err(failed(&error).unwrap_or_else(|| panic!("Agent bus request failed: {error}")))
+            }
         }
     };
     let reply = String::from_utf8(request("start", "", "").unwrap()).unwrap();
@@ -1282,14 +1285,11 @@ fn check_agent_pixels() {
         let (mut client, socket) = UnixStream::pair().unwrap();
         let data = serde_json::to_vec(&input).unwrap();
         client.write_all(&data).unwrap();
-        let reply: zbus::Result<zvariant::OwnedFd> = proxy.call(
-            "Input",
-            &(id, data.len() as u32, zvariant::Fd::from(&socket)),
-        );
+        let reply: zbus::Result<zbus::OwnedFd> =
+            zbus::block_on(proxy.call("Input", &(id, data.len() as u32, zbus::Fd::from(&socket))));
         match reply {
             Ok(_) => Ok(()),
-            Err(zbus::Error::MethodError(_, Some(reason), _)) => Err(reason),
-            _ => panic!("Missing input response"),
+            Err(error) => Err(failed(&error).expect("Missing input response")),
         }
     };
     use input::{Button, Gesture::*};
@@ -1941,15 +1941,18 @@ impl Marker {
 fn bus_id(path: &str) -> String {
     let bus = Path::new(path).with_file_name("bus");
     let address = format!("unix:path={}", bus.display());
-    let conn = zbus::blocking::connection::Builder::address(address.as_str())
-        .unwrap()
-        .build()
-        .unwrap();
-    let proxy = zbus::blocking::fdo::DBusProxy::new(&conn).unwrap();
-    assert!(!proxy
-        .name_has_owner("org.freedesktop.systemd1".try_into().unwrap())
-        .unwrap());
-    proxy.get_id().unwrap().to_string()
+    zbus::block_on(async {
+        let conn = zbus::connection::Builder::address(address.as_str())
+            .build()
+            .await
+            .unwrap();
+        let proxy = fdo::DBusProxy::new(&conn).await.unwrap();
+        assert!(!proxy
+            .name_has_owner("org.freedesktop.systemd1".try_into().unwrap())
+            .await
+            .unwrap());
+        proxy.get_id().await.unwrap().to_string()
+    })
 }
 
 #[test]

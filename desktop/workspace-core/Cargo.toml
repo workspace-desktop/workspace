@@ -39,13 +39,13 @@ smithay = { version = "0.7.0", default-features = false, features = [
 # Event loop (Smithay re-exports calloop, but we use channels/executor directly).
 calloop = { version = "0.14.4", features = ["executor", "futures-io", "signals"] }
 
-# D-Bus service for the Shell Bus. zbus runs its own executor on a background
-# thread; marshal calls back to the compositor thread via calloop::channel.
+# D-Bus service for the Shell Bus (`zbus` below). A thread of the Core runs it;
+# marshal calls back to the compositor thread via calloop::channel.
 libc = "0.2"
 # The DRM property-blob ioctl for night light's GAMMA_LUT (src/gamma.rs). Already
 # in the tree through smithay; the same version as its lock.
 drm-ffi = "0.9.1"
-zbus = "5.16"
+zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy", "service", "tracing"] }
 async-io = "2"
 async-channel = "2"
 base64 = "0.23"

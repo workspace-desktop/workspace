@@ -5,8 +5,9 @@
 //! ## Threading model (the niri pattern)
 //! - The compositor runs single-threaded on `calloop`; its `LoopHandle` is **not
 //!   `Send`**, so no compositor state crosses threads.
-//! - `zbus` runs its own executor on a **background thread** (it builds a
-//!   [`zbus::blocking::Connection`] there).
+//! - A **background thread** builds the [`zbus::Connection`] inside
+//!   [`zbus::block_on`] and stays in there. That thread runs the connection: it
+//!   reads the socket and answers the method calls.
 //! - **Bus -> compositor** (method calls like `Activate`): the D-Bus method
 //!   handler only sends a [`DbusCmd`] down a [`calloop::channel`]; the compositor
 //!   applies it on its own thread.
@@ -18,9 +19,9 @@
 //!   up to date. The compositor stays the single source of truth.
 //!
 //! All zbus specifics (the `#[zbus::interface]` macro, `a{sv}` =
-//! `HashMap<String, OwnedValue>`, `SignalEmitter`, the
-//! `object_server().interface::<_, I>(path)?` emit path) were verified against
-//! zbus 5.16.0.
+//! `HashMap<String, OwnedVariant>`, `SignalEmitter`, the
+//! `object_server().interface::<_, I>(path)` emit path) were verified against
+//! zbus 6.9.0.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -29,9 +30,8 @@ use std::sync::Arc;
 
 use futures_lite::StreamExt;
 use smithay::reexports::calloop::channel::Sender;
-use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{Connection, OwnedVariant, Variant};
 
 /// The well-known bus name the Core owns.
 pub const BUS_NAME: &str = "org.workspacedesktop.Core";
@@ -1170,15 +1170,15 @@ impl Core1 {
         Ok(())
     }
 
-    async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
-        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+    async fn get_snapshot(&self) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
+        let mut map: HashMap<String, OwnedVariant> = HashMap::new();
         map.insert(
             "active_workspace".to_string(),
-            OwnedValue::try_from(Value::from(self.shared.active())).map_err(to_fdo)?,
+            OwnedVariant::try_from(Variant::from(self.shared.active())).map_err(to_fdo)?,
         );
         map.insert(
             "workspaces".to_string(),
-            OwnedValue::try_from(Value::from(
+            OwnedVariant::try_from(Variant::from(
                 (0..self.shared.workspace_count()).collect::<Vec<u32>>(),
             ))
             .map_err(to_fdo)?,
@@ -1910,44 +1910,50 @@ impl Windows1 {
     /// (thumbnails are a Wayland-plane concern, per the spec).
     /// Derived state: `EmitsChangedSignal=false`, live updates via `Changed`.
     #[zbus(property(emits_changed_signal = "false"))]
-    fn windows(&self) -> Vec<HashMap<String, OwnedValue>> {
+    fn windows(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.shared
             .windows_snapshot()
             .into_iter()
             .filter_map(|w| {
-                let mut m: HashMap<String, OwnedValue> = HashMap::new();
-                m.insert("id".into(), OwnedValue::try_from(Value::from(w.id)).ok()?);
+                let mut m: HashMap<String, OwnedVariant> = HashMap::new();
+                m.insert(
+                    "id".into(),
+                    OwnedVariant::try_from(Variant::from(w.id)).ok()?,
+                );
                 m.insert(
                     "title".into(),
-                    OwnedValue::try_from(Value::from(w.title)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.title)).ok()?,
                 );
                 m.insert(
                     "app_id".into(),
-                    OwnedValue::try_from(Value::from(w.app_id)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.app_id)).ok()?,
                 );
                 m.insert(
                     "workspace".into(),
-                    OwnedValue::try_from(Value::from(w.workspace)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.workspace)).ok()?,
                 );
                 m.insert(
                     "output".into(),
-                    OwnedValue::try_from(Value::from(w.output)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.output)).ok()?,
                 );
                 m.insert(
                     "focused".into(),
-                    OwnedValue::try_from(Value::from(w.focused)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.focused)).ok()?,
                 );
                 m.insert(
                     "states".into(),
-                    OwnedValue::try_from(Value::from(w.states)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.states)).ok()?,
                 );
                 m.insert(
                     "geometry".into(),
-                    OwnedValue::try_from(Value::from(w.geometry)).ok()?,
+                    OwnedVariant::try_from(Variant::from(w.geometry)).ok()?,
                 );
                 // The client's pid (0 = unknown): the dock resolves a relaunch
                 // command from it for apps with no .desktop entry.
-                m.insert("pid".into(), OwnedValue::try_from(Value::from(w.pid)).ok()?);
+                m.insert(
+                    "pid".into(),
+                    OwnedVariant::try_from(Variant::from(w.pid)).ok()?,
+                );
                 Some(m)
             })
             .collect()
@@ -2243,8 +2249,8 @@ pub fn spawn(
 /// once the bus is up (so the compositor can emit signals), or `Err` carrying the
 /// actual zbus error (no session bus, name already owned, export failure, ...) —
 /// so callers report the real reason instead of guessing "no session bus". On
-/// success the thread parks to keep the connection — and thus the service —
-/// alive; dropping the connection tears the service down.
+/// success the thread runs the connection, and thus the service, for the life of
+/// the process.
 ///
 /// `name` is parameterised (and owned) so integration tests can use a private,
 /// per-run well-known name and not collide with a real Core on the session bus.
@@ -2261,72 +2267,72 @@ pub fn spawn_named(
 
     std::thread::Builder::new()
         .name("workspace-core-shellbus".into())
-        .spawn(
-            move || match build(name.clone(), shared, cmd_tx.clone(), agent_ready) {
-                Ok(conn) => {
-                    // Hand a clone to the compositor for signal emission, then keep
-                    // the original alive forever.
-                    if conn_tx.send(Ok(conn.clone())).is_err() {
-                        tracing::warn!("shell bus: nobody is listening for the connection");
+        .spawn(move || {
+            // Everything zbus does for a connection runs on the thread that is inside
+            // this call. So it must never block, and it must never end.
+            zbus::block_on(async move {
+                let conn = match build(name.clone(), shared, cmd_tx.clone(), agent_ready).await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        tracing::error!(%name, error = %e, "shell bus: failed to start");
+                        let _ = conn_tx.send(Err(e));
+                        return;
                     }
-                    if let Err(e) = emit_ready(&conn) {
-                        tracing::warn!(error = %e, "shell bus: failed to emit Ready");
-                    }
-                    // A portal that never replies must not delay the first agent sweep.
-                    let portal = conn.inner().clone();
-                    conn.inner()
-                        .executor()
-                        .spawn(
-                            async move {
-                                // Listen first, so that no change falls between.
-                                let changes = style_changes(&portal).await.ok();
-                                follow_style(
-                                    changes,
-                                    || detect_dark_theme(&portal),
-                                    |dark| cmd_tx.send(DbusCmd::ThemeDetected(dark)).is_ok(),
-                                )
-                                .await
-                            },
-                            "follow the dark style",
-                        )
-                        .detach();
-                    tracing::info!(%name, "shell bus: serving");
-                    if let Some(manager) = agents {
-                        if manager.wait_for_enable() {
-                            crate::agent::cleanup_leftovers(&manager);
-                        }
-                        ready.close();
-                    }
-                    // Park in a loop: thread::park() may wake spuriously, and we must
-                    // keep `conn` alive for the life of the process (dropping it tears
-                    // the service down).
-                    loop {
-                        std::thread::park();
+                };
+                // Hand a clone to the compositor for signal emission, then keep
+                // the original alive forever.
+                if conn_tx.send(Ok(conn.clone())).is_err() {
+                    tracing::warn!("shell bus: nobody is listening for the connection");
+                }
+                if let Err(e) = emit_ready(&conn).await {
+                    tracing::warn!(error = %e, "shell bus: failed to emit Ready");
+                }
+                if let Some(manager) = agents {
+                    // Waits until the user turns agents on, so it needs its own thread.
+                    let done = ready.clone();
+                    let sweep = std::thread::Builder::new()
+                        .name("agent-sweep".into())
+                        .spawn(move || {
+                            if manager.wait_for_enable() {
+                                crate::agent::cleanup_leftovers(&manager);
+                            }
+                            done.close();
+                        });
+                    // `ready` stays open then, and no agent run starts.
+                    if let Err(e) = sweep {
+                        tracing::error!(error = %e, "shell bus: cannot look for old agent runs");
                     }
                 }
-                Err(e) => {
-                    tracing::error!(%name, error = %e, "shell bus: failed to start");
-                    let _ = conn_tx.send(Err(e));
-                }
-            },
-        )
+                tracing::info!(%name, "shell bus: serving");
+                // Listen first, so that no change falls between.
+                let changes = style_changes(&conn).await.ok();
+                follow_style(
+                    changes,
+                    || detect_dark_theme(&conn),
+                    |dark| cmd_tx.send(DbusCmd::ThemeDetected(dark)).is_ok(),
+                )
+                .await;
+                // `conn` and `ready` live until the process ends.
+                std::future::pending::<()>().await
+            })
+        })
         .expect("failed to spawn the shell-bus thread");
 
     conn_rx
 }
 
-fn build(
+async fn build(
     name: String,
     shared: Arc<SharedState>,
     cmd_tx: Sender<DbusCmd>,
     agent_ready: async_channel::Receiver<()>,
 ) -> zbus::Result<Connection> {
-    let mut builder = zbus::blocking::connection::Builder::session()?;
+    let mut builder = zbus::connection::Builder::session();
     if name == BUS_NAME {
         builder = builder.serve_at(
             crate::agent::PATH,
             crate::agent::Service(shared.agents.clone(), agent_ready),
-        )?;
+        );
     }
     builder
         // zbus asks for names with AllowReplacement and ReplaceExisting unless told
@@ -2336,44 +2342,45 @@ fn build(
         // compositor on the same bus now fails to start its bus instead.
         .allow_name_replacements(false)
         .replace_existing_names(false)
-        .name(name)?
+        .name(name)
         .serve_at(
             CORE_PATH,
             Core1 {
                 shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
-        )?
+        )
         .serve_at(
             WORKSPACES_PATH,
             Workspaces1 {
                 shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
-        )?
+        )
         .serve_at(
             OVERVIEW_PATH,
             Overview1 {
                 shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
-        )?
+        )
         .serve_at(
             WINDOWS_PATH,
             Windows1 {
                 shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
-        )?
+        )
         .serve_at(
             OUTPUTS_PATH,
             Outputs1 {
                 shared: shared.clone(),
                 cmd_tx: cmd_tx.clone(),
             },
-        )?
-        .serve_at(DIAGNOSTICS_PATH, Diagnostics1 { cmd_tx, shared })?
+        )
+        .serve_at(DIAGNOSTICS_PATH, Diagnostics1 { cmd_tx, shared })
         .build()
+        .await
 }
 
 /// `org.workspacedesktop.Diagnostics1` — frame-timing diagnostics. Read-only stats are
@@ -2415,7 +2422,7 @@ impl Diagnostics1 {
 /// Read the desktop color-scheme via the settings portal (works on the session bus the
 /// Core already holds; the read is one round-trip). `Some(true)` = prefer-dark,
 /// `Some(false)` = light or no preference, which the rest of the shell shows as
-/// light too, `None` = no portal. Runs on the zbus executor.
+/// light too, `None` = no portal. Runs on the bus thread.
 pub async fn detect_dark_theme(conn: &zbus::Connection) -> Option<bool> {
     let reply = conn
         .call_method(
@@ -2429,15 +2436,15 @@ pub async fn detect_dark_theme(conn: &zbus::Connection) -> Option<bool> {
         .ok()?;
     // `Read` returns `v`; the appearance value nests as variant(variant(u32)).
     let body = reply.body();
-    let value: zbus::zvariant::Value = body.deserialize().ok()?;
+    let value: Variant = body.deserialize().ok()?;
     style_number(&value)
 }
 
 /// The portal's number: 0 no preference, 1 dark, 2 light.
-fn style_number(v: &zbus::zvariant::Value) -> Option<bool> {
+fn style_number(v: &Variant) -> Option<bool> {
     match v {
-        zbus::zvariant::Value::U32(n) => Some(*n == 1),
-        zbus::zvariant::Value::Value(inner) => style_number(inner),
+        Variant::U32(n) => Some(*n == 1),
+        Variant::Variant(inner) => style_number(inner),
         _ => None,
     }
 }
@@ -2446,14 +2453,14 @@ fn style_number(v: &zbus::zvariant::Value) -> Option<bool> {
 async fn style_changes(conn: &zbus::Connection) -> zbus::Result<zbus::MessageStream> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.portal.Desktop")?
-        .path("/org/freedesktop/portal/desktop")?
-        .interface("org.freedesktop.portal.Settings")?
-        .member("SettingChanged")?
-        .arg(0, "org.freedesktop.appearance")?
-        .arg(1, "color-scheme")?
-        .build();
-    zbus::MessageStream::for_match_rule(rule, conn, Some(8)).await
+        .sender("org.freedesktop.portal.Desktop")
+        .path("/org/freedesktop/portal/desktop")
+        .interface("org.freedesktop.portal.Settings")
+        .member("SettingChanged")
+        .arg(0, "org.freedesktop.appearance")
+        .arg(1, "color-scheme")
+        .build()?;
+    zbus::MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(8)).await
 }
 
 /// Whether the Core was started with the development switch `name` set to 1.
@@ -2510,75 +2517,76 @@ async fn follow_style<S, F>(
 }
 
 /// Emit `org.workspacedesktop.Core1.Ready` from outside a handler.
-fn emit_ready(conn: &Connection) -> zbus::Result<()> {
-    let iface = conn.object_server().interface::<_, Core1>(CORE_PATH)?;
-    zbus::block_on(Core1::ready(iface.signal_emitter()))
+async fn emit_ready(conn: &Connection) -> zbus::Result<()> {
+    let iface = conn
+        .object_server()
+        .interface::<_, Core1>(CORE_PATH)
+        .await?;
+    Core1::ready(iface.signal_emitter()).await
 }
 
 /// Emit `sig` on `conn`.
 ///
 /// `zbus::block_on` blocks the calling thread until the send completes, so this is
-/// driven from the dedicated `workspace-core-bus-emit` thread (see
+/// called from the dedicated `workspace-core-bus-emit` thread (see
 /// [`WorkspaceCore::init_shell_bus`](crate::state)), NEVER the compositor thread — a wedged
 /// bus must not stall the calloop loop.
 pub(crate) fn emit_signal(conn: &Connection, sig: &BusSignal) -> zbus::Result<()> {
+    zbus::block_on(send_signal(conn, sig))
+}
+
+async fn send_signal(conn: &Connection, sig: &BusSignal) -> zbus::Result<()> {
     let server = conn.object_server();
     macro_rules! core_prop {
         ($method:ident) => {{
-            let iface = server.interface::<_, Core1>(CORE_PATH)?;
-            zbus::block_on(async { iface.get().$method(iface.signal_emitter()).await })
+            let iface = server.interface::<_, Core1>(CORE_PATH).await?;
+            let core = iface.get().await;
+            core.$method(iface.signal_emitter()).await
         }};
     }
     match sig {
         BusSignal::ActiveChanged(id) => {
-            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-            zbus::block_on(Workspaces1::active_changed(iface.signal_emitter(), *id))
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH).await?;
+            Workspaces1::active_changed(iface.signal_emitter(), *id).await
         }
         BusSignal::WorkspacesChanged(count) => {
-            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-            zbus::block_on(Workspaces1::workspaces_changed(
-                iface.signal_emitter(),
-                *count,
-            ))
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH).await?;
+            Workspaces1::workspaces_changed(iface.signal_emitter(), *count).await
         }
         BusSignal::LayoutsChanged(layouts) => {
-            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH)?;
-            zbus::block_on(Workspaces1::layouts_changed(
-                iface.signal_emitter(),
-                layouts,
-            ))
+            let iface = server.interface::<_, Workspaces1>(WORKSPACES_PATH).await?;
+            Workspaces1::layouts_changed(iface.signal_emitter(), layouts).await
         }
         BusSignal::OverviewChanged { state, progress } => {
-            let iface = server.interface::<_, Overview1>(OVERVIEW_PATH)?;
-            zbus::block_on(Overview1::state_changed(
-                iface.signal_emitter(),
-                *state,
-                *progress,
-            ))
+            let iface = server.interface::<_, Overview1>(OVERVIEW_PATH).await?;
+            Overview1::state_changed(iface.signal_emitter(), *state, *progress).await
         }
         BusSignal::WindowsChanged => {
-            let iface = server.interface::<_, Windows1>(WINDOWS_PATH)?;
-            zbus::block_on(Windows1::changed(iface.signal_emitter()))
+            let iface = server.interface::<_, Windows1>(WINDOWS_PATH).await?;
+            Windows1::changed(iface.signal_emitter()).await
         }
         BusSignal::FocusChanged(id) => {
-            let iface = server.interface::<_, Windows1>(WINDOWS_PATH)?;
-            zbus::block_on(Windows1::focus_changed(iface.signal_emitter(), *id))
+            let iface = server.interface::<_, Windows1>(WINDOWS_PATH).await?;
+            Windows1::focus_changed(iface.signal_emitter(), *id).await
         }
         BusSignal::AgentsChanged => {
-            let iface = server.interface::<_, crate::agent::Service>(crate::agent::PATH)?;
-            zbus::block_on(crate::agent::Service::changed(iface.signal_emitter()))
+            let iface = server
+                .interface::<_, crate::agent::Service>(crate::agent::PATH)
+                .await?;
+            crate::agent::Service::changed(iface.signal_emitter()).await
         }
         BusSignal::InputDevicesChanged => {
-            let iface = server.interface::<_, Core1>(CORE_PATH)?;
-            zbus::block_on(Core1::input_devices_changed(iface.signal_emitter()))
+            let iface = server.interface::<_, Core1>(CORE_PATH).await?;
+            Core1::input_devices_changed(iface.signal_emitter()).await
         }
         BusSignal::OutputsChanged => {
-            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
-            zbus::block_on(Outputs1::changed(iface.signal_emitter()))
+            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH).await?;
+            Outputs1::changed(iface.signal_emitter()).await
         }
         BusSignal::FreeAreasChanged => {
-            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH)?;
-            zbus::block_on(async { iface.get().free_areas_changed(iface.signal_emitter()).await })
+            let iface = server.interface::<_, Outputs1>(OUTPUTS_PATH).await?;
+            let outputs = iface.get().await;
+            outputs.free_areas_changed(iface.signal_emitter()).await
         }
         BusSignal::BlurActiveChanged => core_prop!(blur_active_changed),
         BusSignal::IntroActiveChanged => core_prop!(intro_active_changed),

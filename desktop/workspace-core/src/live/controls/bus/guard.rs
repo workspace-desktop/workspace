@@ -154,24 +154,20 @@ fn user_choice(m: &Message, id: &str, own: &str) -> bool {
                 .is_some_and(|p| p.as_str() == id || p.as_str() == LAUNCHER) =>
         {
             m.body()
-                .deserialize::<(&str, &str, zbus::zvariant::Value)>()
+                .deserialize::<(&str, &str, zbus::Variant)>()
                 .is_ok_and(|(key, name, value)| {
                     key == STATUS && name == "IsEnabled" && bool::try_from(value).is_ok()
                 })
         }
         (Type::Signal, Some("PropertiesChanged")) if sender == Some(id) => {
-            type Changed<'a> = (
-                &'a str,
-                HashMap<&'a str, zbus::zvariant::Value<'a>>,
-                Vec<&'a str>,
-            );
+            type Changed<'a> = (&'a str, HashMap<&'a str, zbus::Variant<'a>>, Vec<&'a str>);
             m.body()
                 .deserialize::<Changed>()
                 .is_ok_and(|(key, props, _)| {
                     key == STATUS
                         && props
                             .get("IsEnabled")
-                            .is_some_and(|v| matches!(v, zbus::zvariant::Value::Bool(false)))
+                            .is_some_and(|v| matches!(v, zbus::Variant::Bool(false)))
                 })
         }
         _ => false,
@@ -226,7 +222,7 @@ pub fn desktop() -> io::Result<()> {
         restore(&file, &bus, &id)?
     }
     let enabled = timed(400, async {
-        let value: zbus::zvariant::OwnedValue = bus
+        let value: zbus::OwnedVariant = bus
             .call(&id, BUS_PATH, PROPS, "Get", &(STATUS, "IsEnabled"))
             .await?;
         Ok(bool::try_from(value)?)
@@ -265,14 +261,10 @@ mod tests {
     fn only_a_different_writer_can_claim_the_setting() {
         let set = |sender: &'static str, property: &str| {
             Message::method_call(BUS_PATH, "Set")
-                .unwrap()
                 .destination(LAUNCHER)
-                .unwrap()
                 .sender(sender)
-                .unwrap()
                 .interface(PROPS)
-                .unwrap()
-                .build(&(STATUS, property, zbus::zvariant::Value::from(true)))
+                .build(&(STATUS, property, zbus::Variant::from(true)))
                 .unwrap()
         };
         assert!(!user_choice(&set(":1.2", "IsEnabled"), ":1.1", ":1.2"));
@@ -280,12 +272,10 @@ mod tests {
         assert!(user_choice(&set(":1.3", "IsEnabled"), ":1.1", ":1.2"));
         for value in [true, false] {
             let change = Message::signal(BUS_PATH, PROPS, "PropertiesChanged")
-                .unwrap()
                 .sender(":1.1")
-                .unwrap()
                 .build(&(
                     STATUS,
-                    HashMap::from([("IsEnabled", zbus::zvariant::Value::from(value))]),
+                    HashMap::from([("IsEnabled", zbus::Variant::from(value))]),
                     Vec::<String>::new(),
                 ))
                 .unwrap();

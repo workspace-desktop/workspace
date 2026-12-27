@@ -2,7 +2,7 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use zbus::zvariant::ObjectPath;
+use zbus::ObjectPath;
 
 const TASK: TaskId = TaskId(3);
 const PLACE: Place = Place::Window { window: 7 };
@@ -195,7 +195,7 @@ async fn private_bus_partial_timeout_redaction_and_revocation() {
         .split(',')
         .next()
         .unwrap();
-    let mut builder = zbus::connection::Builder::address(address.as_str()).unwrap();
+    let mut builder = zbus::connection::Builder::address(address.as_str());
     for (path, role) in [
         ("/org/a11y/atspi/accessible/root", 75),
         ("/window", 69),
@@ -206,9 +206,7 @@ async fn private_bus_partial_timeout_redaction_and_revocation() {
     ] {
         builder = builder
             .serve_at(path, Accessible(role))
-            .unwrap()
-            .serve_at(path, Component(role))
-            .unwrap();
+            .serve_at(path, Component(role));
     }
     let peer = builder.build().await.unwrap();
     let mut g = Grant {

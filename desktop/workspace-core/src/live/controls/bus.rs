@@ -9,12 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use zbus::{
-    connection::socket::ReadHalf,
-    message::Type,
-    zvariant::{OwnedObjectPath, Type as Signature},
-    Message,
-};
+use zbus::{message::Type, Message, OwnedObjectPath, Type as Signature};
 const DBUS: &str = "org.freedesktop.DBus";
 const PATH: &str = "/org/freedesktop/DBus";
 const ACCESS: &str = "org.a11y.atspi.Accessible";
@@ -90,10 +85,7 @@ async fn reply(s: &Socket) -> Result<Option<Message>> {
     (&**s).read_exact(&mut bytes[16..]).await?;
     // Give zbus a complete, size-checked frame. Plain read discards
     // ancillary data, and the handshake never negotiates FD passing.
-    let m = s
-        .clone()
-        .receive_message(0, &mut bytes, &mut vec![])
-        .await?;
+    let m = Message::from_parts(bytes, &mut vec![])?;
     if m.header().unix_fds().unwrap_or(0) != 0 {
         return Err("fd".into());
     }
@@ -239,9 +231,9 @@ impl Bus {
         method: &str,
         body: &(impl serde::Serialize + Signature),
     ) -> Result<std::num::NonZeroU32> {
-        let req = Message::method_call(path, method)?
-            .destination(dest)?
-            .interface(interface)?
+        let req = Message::method_call(path, method)
+            .destination(dest)
+            .interface(interface)
             .build(body)?;
         (&*self.socket).write_all(req.data()).await?;
         Ok(req.primary_header().serial_num())
@@ -329,7 +321,7 @@ impl Bus {
         if !node.visible() || !node.public() {
             return Err("hidden".into());
         }
-        let name: zbus::zvariant::OwnedValue = self
+        let name: zbus::OwnedVariant = self
             .call(peer, &selected.0, PROPS, "Get", &(ACCESS, "Name"))
             .await?;
         if eyes::title_of(&String::try_from(name)?) != title {
@@ -370,11 +362,7 @@ async fn enable(bus: &Bus, owner: &str, on: bool) -> Result<()> {
         BUS_PATH,
         PROPS,
         "Set",
-        &(
-            "org.a11y.Status",
-            "IsEnabled",
-            zbus::zvariant::Value::from(on),
-        ),
+        &("org.a11y.Status", "IsEnabled", zbus::Variant::from(on)),
     )
     .await
 }
@@ -450,7 +438,33 @@ impl Node {
     }
 }
 
+/// The header holds only flags and fields that zbus knows. zbus passes over any
+/// other, and the relay sends on the bytes as they came.
+fn known(data: &[u8]) -> Option<()> {
+    let number = |at: usize| {
+        let bytes = data.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes) as usize)
+    };
+    let end = 16 + number(12)?;
+    let mut at: usize = 16;
+    while at < end {
+        at = at.next_multiple_of(8);
+        let &[code, 1, kind, 0] = data.get(at..at + 4)? else {
+            return None;
+        };
+        at += 4;
+        at += match (code, kind) {
+            (1, b'o') | (2..=4 | 6 | 7, b's') => 4 + number(at)? + 1,
+            (5 | 9, b'u') => 4,
+            (8, b'g') => usize::from(*data.get(at)?) + 2,
+            _ => return None,
+        };
+    }
+    (at == end && *data.get(2)? <= 7).then_some(())
+}
+
 fn allowed(m: &Message, peer: &str, sender: &str, paths: &HashMap<String, Node>) -> Option<()> {
+    known(m.data())?;
     let h = m.header();
     let path = h.path()?.as_str();
     if h.message_type() != Type::MethodCall
@@ -522,8 +536,7 @@ async fn relay(
         {
             return Err("request".into());
         }
-        let reply =
-            Message::method_return(&h)?.sender(if initial { DBUS } else { peer.as_str() })?;
+        let reply = Message::method_return(&h).sender(if initial { DBUS } else { peer.as_str() });
         let ans = match kind {
             "Hello" => reply.build(&bus.name)?,
             "GetConnectionUnixProcessID" if req.body().deserialize::<&str>()? == peer => {
@@ -531,7 +544,7 @@ async fn relay(
             }
             "GetChildren" => reply.build(&vec![(
                 peer.as_str(),
-                zbus::zvariant::ObjectPath::try_from(root.as_str())?,
+                zbus::ObjectPath::try_from(root.as_str())?,
             )])?,
             _ => return Err("peer".into()),
         };
@@ -749,13 +762,9 @@ mod tests {
         let call =
             |p: &'static str, peer: &'static str, iface: &'static str, name: &'static str| {
                 Message::method_call(p, name)
-                    .unwrap()
                     .interface(iface)
-                    .unwrap()
                     .destination(peer)
-                    .unwrap()
                     .sender(":1.8")
-                    .unwrap()
             };
         assert_eq!(
             check(
@@ -799,6 +808,40 @@ mod tests {
                 (coord == 1).then_some(())
             );
         }
+    }
+
+    // zbus reads such a message and shows nothing of the extra part.
+    #[test]
+    fn nothing_that_zbus_passes_over_reaches_the_app() {
+        let nodes = HashMap::from([("/window".to_owned(), Node::default())]);
+        let call = Message::method_call("/window", "GetRole")
+            .interface(ACCESS)
+            .destination(":1.7")
+            .sender(":1.8")
+            .build(&())
+            .unwrap();
+        let plain = call.data().to_vec();
+        let check = |bytes: Vec<u8>| {
+            let m = Message::from_parts(bytes, &mut vec![]).unwrap();
+            allowed(&m, ":1.7", ":1.8", &nodes)
+        };
+        assert_eq!(check(plain.clone()), Some(()));
+        let mut flag = plain.clone();
+        flag[2] |= 8;
+        assert_eq!(check(flag), None);
+        let mut field = plain;
+        field.extend([10, 1, b'u', 0, 1, 2, 3, 4]);
+        let fields = field.len() as u32 - 16;
+        field[12..16].copy_from_slice(&fields.to_le_bytes());
+        assert_eq!(check(field), None);
+        // A field that zbus knows, and a signature.
+        let body = Message::method_call("/window", "GetExtents")
+            .interface(COMPONENT)
+            .destination(":1.7")
+            .sender(":1.8")
+            .build(&1u32)
+            .unwrap();
+        assert_eq!(check(body.data().to_vec()), Some(()));
     }
 
     #[test]

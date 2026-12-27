@@ -26,7 +26,7 @@ use smithay::reexports::calloop::{
     EventLoop,
 };
 use workspace_core::bus::{self, DbusCmd, SharedState};
-use zbus::blocking::Connection;
+use zbus::Connection;
 
 /// The probe's "compositor": the single source of truth for the active workspace.
 struct ProbeState {
