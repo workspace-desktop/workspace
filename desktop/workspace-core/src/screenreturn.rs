@@ -361,15 +361,41 @@ impl WorkspaceCore {
         }
     }
 
-    /// Whether `window` was maximised, and not fullscreen, on the screen that is gone or
-    /// before the change that waits for the user's yes.
-    pub(crate) fn maximised_away(&self, window: &Window) -> bool {
+    /// `window` is no longer maximised. The monitor it waits for does not maximise it again
+    /// when it comes back, and going back to the arrangement before does not either: that
+    /// puts it where it was before the maximise. What was noted about a fullscreen or an
+    /// ordinary window still holds.
+    pub(crate) fn forget_maximise(&mut self, window: &Window) {
         let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
-            return false;
+            return;
         };
-        let before = self.unconfirmed.as_ref().and_then(|b| b.places.get(&id));
-        let mut noted = self.away.get(&id).into_iter().chain(before);
-        noted.any(|a| a.fill == Some(Fill::Maximized))
+        let maximised = |a: &Away| a.fill == Some(Fill::Maximized);
+        if self.away.get(&id).is_some_and(maximised) {
+            self.away.remove(&id);
+        }
+        let Some(before) = &mut self.unconfirmed else {
+            return;
+        };
+        if before.away.get(&id).is_some_and(maximised) {
+            before.away.remove(&id);
+        }
+        let Some(note) = before.places.get_mut(&id).filter(|a| maximised(a)) else {
+            return;
+        };
+        let Some(mut there) = note.before_maximise.take() else {
+            before.places.remove(&id);
+            return;
+        };
+        if !Rectangle::from_size(note.screen.size).contains(centre(there)) {
+            // That was on another screen.
+            there.size = crate::layout::fit_within(there.size, note.room.size);
+            there.loc = crate::layout::clamp_into(there.loc, there.size, note.room);
+        }
+        (note.fill, note.rect) = (None, there);
+        // It leaves the workspace it had to itself.
+        if let Some(from) = self.fullscreen_origins.get(&id) {
+            note.workspace = *from;
+        }
     }
 
     /// A window closed: drop its entry (and any other whose window is gone).

@@ -669,7 +669,7 @@ fn a_window_maximised_during_the_countdown_waits_for_its_monitor() {
 }
 
 /// The user ends a maximise while the change waits for a yes. Going back does not maximise
-/// the window again.
+/// the window again, and it is where it was before that.
 #[test]
 fn a_maximise_that_ended_during_the_countdown_stays_ended() {
     let config = serde_json::json!({ "maximize": "inPlace" });
@@ -692,7 +692,7 @@ fn a_maximise_that_ended_during_the_countdown_stays_ended() {
             desk.pump();
             desk.draw(it.0);
             assert!(crate::screenfit::fill_of(&it.1).is_none(), "{mode}");
-            assert_eq!(desk.rect(&it).size, before.size, "{mode}");
+            assert_eq!(desk.rect(&it), before, "{mode}");
         }
     });
 }

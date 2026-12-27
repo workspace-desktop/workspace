@@ -81,7 +81,7 @@ struct World {
 type Opened = (usize, Window);
 
 /// A window, and the screen it waits for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Seen {
     workspace: Option<usize>,
     hidden: bool,
@@ -145,9 +145,10 @@ fn same(story: &Story, with: &[Seen], without: &[Seen]) -> bool {
 /// What stays the same when the user acts in the middle of a story: the window they act on
 /// stays where they put it, and the ones around it make room. The others keep their
 /// workspace and their screen, and tiles stay tiles.
-fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Option<Seen>> {
+fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Seen> {
     let touched = match story.acts {
         Acts::Nothing | Acts::OpensAnother | Acts::OpensAnotherAndComesBack => None,
+        Acts::EndsIt if story.does == Does::FillsItsRoom => None,
         _ => Some(0),
     };
     let all = all.iter().enumerate().map(|(n, w)| {
@@ -167,7 +168,10 @@ fn same_for_the_others(story: &Story, all: &[Seen]) -> Vec<Option<Seen>> {
             w.on = None;
         }
         w.waits = w.waits.map(|_| String::new());
-        (Some(n) != touched).then_some(w)
+        if Some(n) == touched {
+            return Seen::default();
+        }
+        w
     });
     all.collect()
 }
