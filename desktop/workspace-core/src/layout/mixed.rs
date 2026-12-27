@@ -354,8 +354,8 @@ impl Layout for Mixed {
         }
     }
 
-    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
-        self.tiled.spot(win, away)
+    fn spot(&mut self, space: &Space<Window>, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+        self.tiled.spot(space, win, away)
     }
 
     fn put_back(&mut self, win: WinId, spot: &Spot, view: bool) -> bool {

@@ -1511,7 +1511,12 @@ impl Layout for Tiled {
         self.arrange(space, area);
     }
 
-    fn spot(&self, win: WinId, away: &[(WinId, &Spot)]) -> Option<Spot> {
+    fn spot(
+        &mut self,
+        _space: &Space<Window>,
+        win: WinId,
+        away: &[(WinId, &Spot)],
+    ) -> Option<Spot> {
         let mut tree = self.tree.clone();
         for (other, spot) in away {
             if let Spot::Tile(spot) = spot {
@@ -3298,7 +3303,7 @@ mod tests {
                 for win in &leave {
                     let mut others: Vec<_> = away.iter().map(|(w, spot)| (*w, spot)).collect();
                     others.sort_by_key(|(win, _)| *win);
-                    let spot = t.spot(*win, &others).unwrap();
+                    let spot = t.spot(&Space::default(), *win, &others).unwrap();
                     t.tree.remove(*win);
                     away.push((*win, spot));
                 }
@@ -3329,7 +3334,7 @@ mod tests {
     #[test]
     fn a_window_is_put_back_among_the_ones_that_are_there() {
         let away = |t: &mut Tiled, win: WinId| {
-            let spot = t.spot(win, &[]).unwrap();
+            let spot = t.spot(&Space::default(), win, &[]).unwrap();
             t.tree.remove(win);
             spot
         };

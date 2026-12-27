@@ -1836,7 +1836,7 @@ impl WorkspaceCore {
     /// another screen; the snap decided where it lives.
     pub(crate) fn hold_on_screen(&mut self, window: &Window, size: Size<i32, Logical>) {
         // A hidden one can have drawn without its box being updated.
-        window.on_commit();
+        crate::layout::chill::on_commit(window);
         let drawn = window.geometry().size;
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             if drawn != size {
