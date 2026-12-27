@@ -218,6 +218,8 @@ impl CompositorHandler for WorkspaceCore {
         let mut prev_bbox: Option<Rectangle<i32, Logical>> = None;
 
         let mut opened_hidden = None;
+        let mut out_of_sight = None;
+        let mut new_size = false;
 
         if !is_sync_subsurface(surface) {
             // Walk up to the root surface and let its window update its state.
@@ -232,13 +234,16 @@ impl CompositorHandler for WorkspaceCore {
             {
                 prev_bbox = window_space_bbox(&self.space, window);
                 crate::layout::chill::on_commit(window);
+                let last = window.user_data().get_or_insert(LastSize::default);
+                let size = window.geometry().size;
+                new_size = last.0.replace(size) != size;
                 // The drop's reconcile exemption ends once the client has shed the
                 // pre-drop size: from here its centre is the truth again.
                 if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
                     if self
                         .reconcile_exempt
                         .get(&id)
-                        .is_some_and(|held| window.geometry().size != held.drawn)
+                        .is_some_and(|held| held.ends(window))
                     {
                         self.reconcile_exempt.remove(&id);
                     }
@@ -265,6 +270,7 @@ impl CompositorHandler for WorkspaceCore {
                     .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
                     .cloned()
             }) {
+                forget_last_size(&stashed);
                 // A STASHED window can still commit (title changes while off-screen).
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
@@ -282,36 +288,35 @@ impl CompositorHandler for WorkspaceCore {
                         .unwrap_or(false)
                     {
                         f.0.set(false);
-                        // It now has a size, which its layout needs to place it.
-                        crate::layout::chill::on_commit(&stashed);
                         crate::launchfail::window_opened(self.client_pid_of(&stashed));
                         opened_hidden = Some(stashed.clone());
                     }
                 }
-                // It was given a size with its place: its exemption ends as above.
-                if let Some(id) = crate::layout::window_state(&stashed).map(|s| s.id) {
-                    if let Some(held) = self.reconcile_exempt.get(&id).copied() {
-                        crate::layout::chill::on_commit(&stashed);
-                        if stashed.geometry().size != held.drawn {
-                            self.reconcile_exempt.remove(&id);
-                        }
-                    }
-                }
-            } else if let Some(m) = self
+                out_of_sight = Some(stashed);
+            } else if let Some(minimized) = self
                 .minimized
                 .iter()
-                .find(|m| m.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .map(|m| &m.window)
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
-                m.window.on_commit();
+                forget_last_size(minimized);
                 // A minimised window is listed too, and can retitle itself while
                 // hidden (a music player showing the next track).
                 toplevel_committed = true;
                 toplevel_root = Some(root.clone());
+                out_of_sight = Some(minimized.clone());
             }
         }
 
+        if let Some(window) = out_of_sight {
+            self.committed_out_of_sight(&window);
+        }
         if let Some(window) = opened_hidden {
             self.comes_first(&window);
+        }
+        // Another window can be under a pointer that does not move now.
+        if new_size {
+            self.snap_refresh_pointer_soon();
         }
 
         handle_commit(&mut self.popups, &self.space, surface);
@@ -2952,6 +2957,20 @@ impl WorkspaceCore {
         }
     }
 
+    /// A stashed or minimised window has committed. Its layout needs its size to place it, and
+    /// its last picture may be the one that filled the screen. Its reconcile exemption ends as
+    /// that of a window in sight does.
+    fn committed_out_of_sight(&mut self, window: &Window) {
+        crate::layout::chill::on_commit(window);
+        let Some(id) = crate::layout::window_state(window).map(|s| s.id) else {
+            return;
+        };
+        let held = self.reconcile_exempt.get(&id);
+        if held.is_some_and(|held| held.ends(window)) {
+            self.reconcile_exempt.remove(&id);
+        }
+    }
+
     /// The mapped window in `space` whose toplevel owns `surface`, if any.
     pub(crate) fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         self.space
@@ -3086,6 +3105,18 @@ impl WorkspaceCore {
                 toplevel.send_pending_configure();
             }
         }
+    }
+}
+
+/// The size a window had after its last commit. smithay has an app's new window geometry in
+/// place before the commit handler runs, so asking for the size there says nothing about before.
+#[derive(Default)]
+struct LastSize(std::cell::Cell<smithay::utils::Size<i32, Logical>>);
+
+/// `window` commits while it is hidden. The next picture that shows counts as another size.
+fn forget_last_size(window: &Window) {
+    if let Some(last) = window.user_data().get::<LastSize>() {
+        last.0.take();
     }
 }
 

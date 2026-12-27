@@ -333,6 +333,14 @@ impl Desk {
 
     /// Opens a menu of 200 by 100 at `at` in the window of `slot`. Returns where it was put.
     fn menu(&mut self, slot: usize, at: Point<i32, Logical>) -> Rectangle<i32, Logical> {
+        self.new_menu(slot, at).commit();
+        self.pump();
+        self.app.menu.take().unwrap()
+    }
+
+    /// The surface of a menu, before its first commit. An app can only grab the pointer for it
+    /// until then.
+    fn new_menu(&mut self, slot: usize, at: Point<i32, Logical>) -> WlSurface {
         let q = self.queue.handle();
         let shell = self.app.shell.as_ref().unwrap();
         let place = shell.create_positioner(&q, ());
@@ -344,9 +352,8 @@ impl Desk {
         let surface = self.app.compositor.as_ref().unwrap().create_surface(&q, ());
         let xdg = shell.get_xdg_surface(&surface, &q, ());
         xdg.get_popup(Some(&self.windows[slot].1), &place, &q, ());
-        surface.commit();
         self.pump();
-        self.app.menu.take().unwrap()
+        surface
     }
 
     /// Asks the app for a size. It has that after the next [`Self::draw`].

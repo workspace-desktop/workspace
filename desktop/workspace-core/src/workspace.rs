@@ -1497,7 +1497,7 @@ impl WorkspaceCore {
         if target_kind.floats_everything() {
             if let Some(loc) = dropped_at {
                 let area = self.work_area_for(&out).rect;
-                let size = layout::fit_within(window.geometry().size, area.size);
+                let size = layout::fit_within(layout::chill::size_ahead(window), area.size);
                 let at = layout::clamp_into(loc, size, area);
                 self.space.map_element(window.clone(), at, false);
             }
@@ -1508,13 +1508,16 @@ impl WorkspaceCore {
         // yet and on a narrow screen the old width can put its centre back on the
         // screen it came from. So does a float whose centre is not on its new
         // screen yet: one too big for that screen was clamped into it and still has
-        // its old size. Any other float already sits where reconcile would
-        // file it, so its entry goes (other windows keep theirs).
+        // its old size, and one whose app has not drawn its new size: Chill can still move
+        // it in its group, and with that the centre of the old picture. Any other float
+        // already sits where reconcile would file it, so its entry goes (other windows keep
+        // theirs).
         let now_tile = self.workspaces[idx]
             .layout(&out)
             .is_some_and(|l| l.tracks(id) && !l.floats(id));
         let settled = self.output_under_window(window).as_deref() == Some(out.as_str());
-        if !now_tile && settled {
+        let drawn = layout::chill::size_ahead(window) == window.geometry().size;
+        if !now_tile && settled && drawn {
             self.reconcile_exempt.remove(&id);
         }
         self.arrange_all();
@@ -1530,7 +1533,8 @@ impl WorkspaceCore {
         let Some(loc) = self.space.element_location(window) else {
             return;
         };
-        let size = window.geometry().size;
+        // Its app can still have to draw the size from before it filled its screen.
+        let size = layout::chill::size_ahead(window);
         if size.w <= 0 || size.h <= 0 {
             return;
         }
@@ -1859,6 +1863,10 @@ impl WorkspaceCore {
                 pointer.unset_grab(self, serial, time);
             }
         }
+        // No button event has to follow: Escape can end a grab too.
+        if self.needs_pointer_refresh {
+            self.snap_refresh_pointer_soon();
+        }
     }
 
     /// Unwind the seat's popup grab, if one is installed.
@@ -1877,6 +1885,19 @@ impl WorkspaceCore {
         // sends popup_done and moves keyboard focus), and the field must already be
         // empty if that re-entry reaches this function again.
         let _ = grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+    }
+
+    /// Before a press goes out: the refresh that still waits for its idle. The event loop can
+    /// hand over a key that ends a grab, or a new picture, and this press in one turn. An open
+    /// menu goes by it too: smithay asks whose window the press is for.
+    pub(crate) fn refresh_pointer_before_press(&mut self) {
+        let waits = self.needs_pointer_refresh || self.snap.refresh_pointer;
+        let pointer = self.seat.get_pointer();
+        let held = pointer.is_some_and(|p| p.is_grabbed() && !crate::popupfocus::menu_has(&p));
+        self.needs_pointer_refresh = waits && held;
+        if waits && !held {
+            self.refresh_pointer_focus();
+        }
     }
 
     /// After a button event: the refresh that could not be done while a grab had the
@@ -2842,7 +2863,11 @@ impl WorkspaceCore {
         let source = self.home_source(window, st.id, &home_output.name());
         let drawn = window.geometry().size;
         if drawn != destination.size {
-            let held = layout::Held { drawn, sized: true };
+            let held = layout::Held {
+                drawn,
+                sized: true,
+                old_picture: false,
+            };
             self.reconcile_exempt.insert(st.id, held);
         }
         self.forget_window_everywhere(window);

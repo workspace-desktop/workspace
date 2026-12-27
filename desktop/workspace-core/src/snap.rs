@@ -947,8 +947,9 @@ pub struct SnapState {
     reids: HashMap<Id, Id>,
     /// Buttons whose press the assist took: their releases are swallowed too.
     pub held: std::collections::HashSet<u32>,
-    /// A pointer focus refresh is queued on an idle (the assist opened or closed).
-    refresh_pointer: bool,
+    /// A look under the pointer is queued on an idle, see
+    /// [`WorkspaceCore::snap_refresh_pointer_soon`].
+    pub refresh_pointer: bool,
     /// A Chill snap being resized from an inner edge: its record follows the
     /// window's commits until the resize ends ([`WorkspaceCore::snap_follow_resize`]).
     resizing: Option<Window>,
@@ -1753,6 +1754,7 @@ impl WorkspaceCore {
             let held = crate::layout::Held {
                 drawn: window.geometry().size,
                 sized: false,
+                old_picture: false,
             };
             if matches!(kind, LayoutKind::Floating | LayoutKind::Chill) {
                 let held_elsewhere = self.workspaces[idx].layouts.values().any(|l| l.tracks(id));
@@ -1841,7 +1843,11 @@ impl WorkspaceCore {
         let drawn = window.geometry().size;
         if let Some(id) = crate::layout::window_state(window).map(|s| s.id) {
             if drawn != size {
-                let held = crate::layout::Held { drawn, sized: true };
+                let held = crate::layout::Held {
+                    drawn,
+                    sized: true,
+                    old_picture: false,
+                };
                 self.reconcile_exempt.insert(id, held);
             } else {
                 // No commit will change the size, so an older entry would never end.
@@ -2173,8 +2179,8 @@ impl WorkspaceCore {
         }
     }
 
-    /// The assist opened or closed under a pointer that may not move: refresh
-    /// pointer focus from an idle, outside any input dispatch or grab callback
+    /// The assist opened or closed, or a window drew another size, under a pointer that
+    /// may not move: refresh pointer focus from an idle, outside any input dispatch or grab callback
     /// (this runs from both). A grab still in flight refreshes when it ends.
     pub(crate) fn snap_refresh_pointer_soon(&mut self) {
         if std::mem::replace(&mut self.snap.refresh_pointer, true) {
@@ -2182,12 +2188,15 @@ impl WorkspaceCore {
         }
         self.loop_handle.insert_idle(|data| {
             data.state.snap.refresh_pointer = false;
-            if !data
+            if data
                 .state
                 .seat
                 .get_pointer()
                 .is_some_and(|p| p.is_grabbed())
             {
+                data.state.needs_pointer_refresh = true;
+            } else {
+                data.state.needs_pointer_refresh = false;
                 data.state.refresh_pointer_focus();
             }
         });

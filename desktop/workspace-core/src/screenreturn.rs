@@ -942,8 +942,12 @@ impl WorkspaceCore {
                 self.hold_on_screen(window, target.size);
                 self.file_hidden(window, name);
             } else if resized && !held {
-                let (drawn, sized) = (size, true);
-                self.reconcile_exempt.insert(id, Held { drawn, sized });
+                let held = Held {
+                    drawn: size,
+                    sized: true,
+                    old_picture: false,
+                };
+                self.reconcile_exempt.insert(id, held);
             } else {
                 self.reconcile_exempt.remove(&id);
             }

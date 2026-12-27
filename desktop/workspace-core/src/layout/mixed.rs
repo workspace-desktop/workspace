@@ -340,7 +340,7 @@ impl Layout for Mixed {
             let at = space.element_location(&window);
             Self::map_floating(space, area, window.clone());
             if let Some(loc) = at {
-                let size = window.geometry().size;
+                let size = super::chill::size_ahead(&window);
                 let max_x = area.rect.loc.x + (area.rect.size.w - size.w).max(0);
                 let max_y = area.rect.loc.y + (area.rect.size.h - size.h).max(0);
                 let clamped = Point::<i32, Logical>::from((
