@@ -5,6 +5,7 @@ import { website, websites, draft, threadRoute } from '../destinations.js';
 import { listThreads } from '../t3.js';
 import { listAgents, handOffUri, places } from '../registry.js';
 import { handOff, launch } from '../ask.js';
+import { helper, openDraft, quoted } from '../troubleshoot.js';
 
 function check(value, why) { if (!value) throw Error(why); }
 async function run() {
@@ -36,6 +37,31 @@ echo '[{"title":"Real","threadId":"id","link":"[Real](t3-thread://v2/env/id)"},{
     config(false);
     const agents = Object.fromEntries((await listAgents()).map(a => [a.id, a]));
     const t3 = agents['t3-code'];
+    const choose = (id, localOnly = false) => write(GLib.getenv('WORKSPACE_CONFIG'),
+        JSON.stringify({ agent: { default: id, localOnly } }));
+    for (const id of [null, 'missing', 'codex', 'local', 'web-claude', 'chatgpt', 'claude-desktop', 'jan']) {
+        choose(id);
+        check(!await helper(), 'no local troubleshooting with ' + id);
+    }
+    choose('claude-code');
+    check((await helper())?.id === 'claude-code', 'a command line assistant can help');
+    choose('t3-code');
+    const shown = await helper();
+    check(shown?.id === 't3-code', 'T3 Code can help');
+    const hostile = 'a"\n\u202e\u{e0001}b';
+    check(JSON.parse(quoted(hostile)) === hostile && !/[\p{C}\p{Zl}]/u.test(quoted(hostile)), 'one quoted field');
+    let copiedHelp = false;
+    const help = () => openDraft(shown, 'Check ' + quoted(hostile), () => { copiedHelp = true; });
+    choose('t3-code', true);
+    check(!await helper() && !(await help()).ok && !copiedHelp && !read(calls), 'local only applies after the button appeared');
+    choose('claude-code');
+    check(!(await help()).ok && !copiedHelp && !read(calls), 'do not switch recipients');
+    choose('t3-code');
+    check((await help()).ok && !copiedHelp, 'open a draft');
+    for (let i = 0; i < 100 && !read(calls); i++) await sleep(10);
+    check(read(calls) === 't3code|t3code://new?prompt=' + encodeURIComponent('Check ' + quoted(hostile)), 'only a draft');
+    GLib.unlink(calls);
+    config(false);
     const threads = await listThreads('/a project', new Gio.Cancellable());
     check(threads.length === 1 && threads[0].route === 'env/id', 'only real, addressable threads');
     check(threadRoute('https://app.t3.codes/threads/env/id') === 'env/id' && !threadRoute('t3code://threads/../id'), 'thread link');
