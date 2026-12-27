@@ -396,6 +396,8 @@ impl World {
             }
         }
         seen.push(("with every monitor", world.seen()));
+        // An empty workspace too many goes with the next change of the windows.
+        world.desk.state().ensure_workspace_invariant();
         let home = world.desk.state().active_workspace;
         let all = 0..world.desk.state().workspaces.len();
         for workspace in all.filter(|i| *i != home).chain([home]) {
