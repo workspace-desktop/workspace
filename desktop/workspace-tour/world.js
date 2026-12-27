@@ -10,6 +10,7 @@ import { bundledThemeFile, THEME_ACCENTS } from '../workspace-theme/bundled.js';
 import { resolveConfigPath, watchConfig, watchPaths } from '../workspace-theme/config-path.js';
 import { patchNightLight } from '../workspace-theme/night-light-io.js';
 import { parseState as parseNightLight } from '../workspace-theme/night-light.js';
+import { owed } from './state.js';
 
 const CORE = 'org.workspacedesktop.Core';
 const PROPS = 'org.freedesktop.DBus.Properties';
@@ -35,17 +36,22 @@ const readText = (p) => {
 export const accentNote = (shell) => (accentIsThemes(shell)
     ? JSON.stringify([shell.accent, shell[ACCENT_MARK].previous ?? null]) : shell?.accent ?? null);
 
-/** `shell` with the accent of such a note. */
+/** `shell` with the accent of such a note, or null for a damaged note. */
 export function withAccent(shell, note, back = false) {
     const { accent, [ACCENT_MARK]: mark, ...rest } = shell ?? {};
     if (note == null) return rest;
+    if (typeof note !== 'string') return null;
     // Older tours replaced just the color. Undoing their temporary pick
     // can restore the theme record they left behind.
-    if (typeof note !== 'string' || !note.startsWith('[')) {
+    if (!note.startsWith('[')) {
         if (back && mark?.value === note && accent !== note) return { ...shell, accent: note };
         return { ...rest, accent: note };
     }
-    const [value, previous] = JSON.parse(note);
+    let pair;
+    try { pair = JSON.parse(note); } catch { return null; }
+    if (!Array.isArray(pair) || pair.length !== 2) return null;
+    const [value, previous] = pair;
+    if (typeof value !== 'string' || !value || (previous !== null && typeof previous !== 'string')) return null;
     return { ...rest, accent: value, [ACCENT_MARK]: { value, previous } };
 }
 
@@ -297,8 +303,8 @@ export class World {
     }
 
     /** `back` puts a noted value back. A theme then leaves the accent alone, which has its own note. */
-    async change(key, value, { back = false } = {}) {
-        if (key === 'accent' && value != null && typeof value !== 'string') return false;
+    async change(key, value, { back = false, accentUndo = null } = {}) {
+        if (key === 'theme' && typeof value !== 'string') return false;
         if (this.note?.(key, value) === false) return false;
         if (key === 'nightLight') return patchNightLight({ enabled: value });
         if (key === 'scheme') {
@@ -308,32 +314,50 @@ export class World {
             return ok;
         }
         if (key === 'theme') {
+            const { resolveLink } = await import('../workspace-settings/lib/snapshots.js');
+            const writeTheme = () => {
+                const dest = resolveLink(THEME);
+                GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
+                return writeText(dest, value);
+            };
+            if (back) return writeTheme();
             // The accent comes with the theme, as in Settings > Appearance.
             const { shell } = readConfig();
             const before = accentNote(shell);
+            // A failed undo can leave a preview color on screen. Remember the
+            // person's own color, but still compare writes with the live one.
+            const pending = accentUndo?.left && owed(accentUndo, before, false);
+            const original = pending ? withAccent(shell, accentUndo.was, true) : shell;
+            if (pending && !original) return false;
             const file = bundledThemeFile(value, (t) => GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, t, -1));
-            const after = back ? before : accentNote(shellForTheme(shell, THEME_ACCENTS[file] ?? null));
-            if (after !== before && this.note?.('accent', after) === false) return false;
-            const { resolveLink } = await import('../workspace-settings/lib/snapshots.js');
+            const after = accentNote(shellForTheme(original, THEME_ACCENTS[file] ?? null));
+            if ((after !== before || pending) && this.note?.('accent', after) === false) return false;
             const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
             // Somebody may pick another color in the meantime. That one stays.
             const swap = (from, to) => from === to || mutateConfig((cfg) => {
                 if (accentNote(cfg.shell) !== from) return false;
-                cfg.shell = withAccent(cfg.shell, to);
+                const next = withAccent(cfg.shell, to);
+                if (!next) return false;
+                // A failed theme write must also put back an older tour's stale record.
+                if (to === before && shell?.[ACCENT_MARK]) next[ACCENT_MARK] = shell[ACCENT_MARK];
+                cfg.shell = next;
                 return true;
             });
             if (!swap(before, after)) return false;
             try {
-                const dest = resolveLink(THEME);
-                GLib.mkdir_with_parents(GLib.path_get_dirname(dest), 0o755);
-                return writeText(dest, value);
+                return writeTheme();
             } catch (e) {
                 swap(after, before);
                 throw e;
             }
         }
         const { mutateConfig } = await import('../workspace-settings/lib/widgets.js');
-        return mutateConfig((cfg) => { cfg.shell = withAccent(cfg.shell, value, back); });
+        return mutateConfig((cfg) => {
+            const next = withAccent(cfg.shell, value, back);
+            if (!next) return false;
+            cfg.shell = next;
+            return true;
+        });
     }
 
     /** True when the Core draws without a real graphics card and wants little motion. */

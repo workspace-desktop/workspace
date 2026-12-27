@@ -866,7 +866,7 @@ class Tour {
             await before;
             const accent = () => key === 'theme' ? this.world.value('accent') : null;
             const oldAccent = accent();
-            const done = await this.world.change(key, value);
+            const done = await this.world.change(key, value, { accentUndo: this.state.undo?.accent });
             const { undo } = this.state;
             const mine = changedNotes(undo, key, oldAccent, accent());
             if (done !== false && mine.length) {

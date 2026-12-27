@@ -84,6 +84,7 @@ test('only a theme that sets its own accent takes over both notes', () => {
     assert.deepEqual(changedNotes(undo, 'scheme', 'red', 'blue'), []);
     assert.deepEqual(changedNotes(undo, 'accent', 'red', 'blue'), ['accent']);
     assert.deepEqual(changedNotes(null, 'theme', 'red', 'blue'), []);
+    assert.deepEqual(changedNotes({ theme: {}, accent: { left: false, next: 'blue' } }, 'theme', 'red', 'blue'), []);
 });
 
 test('what an earlier lesson could not put back stays noted', () => {

@@ -68,7 +68,10 @@ export function noted(undo, keys, value) {
 /** Which earlier changes this lesson has taken over. Only a theme can also set an accent. */
 export function changedNotes(undo, key, before, after) {
     const keys = [key];
-    if (key === 'theme' && before !== after && undo?.accent?.next === after) keys.push('accent');
+    // Choosing the same theme again can keep the accent of an earlier preview.
+    const accent = undo?.accent;
+    if (key === 'theme' && accent?.left && accent.next === after && (before !== after || owed(accent, before, false)))
+        keys.push('accent');
     return keys.filter(k => undo?.[k]?.left);
 }
 
