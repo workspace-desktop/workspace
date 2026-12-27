@@ -567,8 +567,11 @@ impl Chill {
             let Some(loc) = space.element_location(&w) else {
                 continue;
             };
-            // Its app can still have to draw the size that it gets with this place.
-            let size = super::planned_size(&w);
+            // Its app can still have to draw the size that it gets with this place, also when
+            // it has taken note of that.
+            let drawn = w.geometry().size;
+            let size = size_in_group(&w).filter(|size| *size != drawn);
+            let size = size.unwrap_or_else(|| super::planned_size(&w));
             if is_dialog(&w) || !screen.contains(centre(Rectangle::new(loc, size))) {
                 continue;
             }
@@ -1339,8 +1342,8 @@ fn as_it_was(id: WinId, then: &Group, now: &Group) -> bool {
     then.len() == now.len() && now.iter().all(stays)
 }
 
-/// The last picture that the app of a window drew while that filled the screen, until it draws
-/// another one.
+/// The last picture that the app of a window drew while that filled the screen, or before it got
+/// a size with its place on a hidden workspace, until it draws another one.
 #[derive(Default)]
 struct DrawnFilling(std::cell::RefCell<Option<Picture>>);
 
@@ -1362,9 +1365,14 @@ pub fn on_commit(window: &Window) {
         .toplevel()
         .is_some_and(|top| fills_screen(&top.current_state()))
     {
-        let drawn = window.user_data().get_or_insert(DrawnFilling::default);
-        *drawn.0.borrow_mut() = picture(window);
+        note_picture(window);
     }
+}
+
+/// `window` is about to have another size than the one in the picture it has now.
+pub fn note_picture(window: &Window) {
+    let drawn = window.user_data().get_or_insert(DrawnFilling::default);
+    *drawn.0.borrow_mut() = picture(window);
 }
 
 /// The size `window` has in the group. While its app still draws it filling the screen it is

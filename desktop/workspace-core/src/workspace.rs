@@ -1485,14 +1485,27 @@ impl WorkspaceCore {
 
     /// [`Self::move_window_to_workspace`], a hidden one, on the screen `name`.
     pub(crate) fn move_window_to(&mut self, window: &Window, target: usize, name: Option<&str>) {
-        // The user chose its workspace: it stays there when its old screen returns, and when
-        // it had one to itself so far.
-        self.forget_away(window);
-        if self.workspace_of(window) != Some(target) {
-            self.forget_home(window);
+        let minimised = self.minimized.iter().find(|m| m.window == *window);
+        let on = match minimised {
+            Some(m) => Some(m.workspace_id),
+            None => self
+                .workspace_of(window)
+                .map(|i| self.workspaces[i].stable_id),
+        };
+        let chosen = self.workspaces.get(target).map(|ws| ws.stable_id);
+        if chosen.is_some() {
+            // The user chose its workspace: it stays there when its old screen returns, and
+            // when it had one to itself so far.
+            self.forget_away(window);
+            if on != chosen {
+                self.forget_home(window);
+            }
         }
         let on = self.screen_of_window(window);
         let name = name.filter(|name| on.as_ref().is_some_and(|on| on != name));
+        if name.is_some() {
+            self.forget_home_spot(window);
+        }
         self.put_on_workspace(window, target, name, true);
     }
 
@@ -1536,15 +1549,11 @@ impl WorkspaceCore {
         // place in a layout are for the old one.
         self.forget_away(window);
         self.snap_forget(window);
-        if self.fullscreen_origins.contains_key(&id) {
-            self.home_spots.insert(id, layout::Spot::Moved);
-        }
+        self.forget_home_spot(window);
         let mut floats = None;
         if let Some((i, j)) = hidden {
-            // It does not go back to the workspace it had to itself. That one is found by the
-            // window on it, so this comes before the window is on the open workspace, which can
-            // be another window's own.
-            self.leave_home(window);
+            // It stays on the open workspace, also when the hidden one was its own.
+            self.forget_home(window);
             let ws = &mut self.workspaces[i];
             let (_, loc) = ws.stashed.remove(j);
             floats = layout::tracked_floats(ws.layouts.values().map(|l| &**l), id);
@@ -2769,6 +2778,15 @@ impl WorkspaceCore {
             if let Some(home) = self.home_index(id) {
                 self.workspaces[home].fullscreen_home = false;
             }
+        }
+    }
+
+    /// The user moved `window` to another screen. If it has a workspace to itself, it still goes
+    /// back to the one before, but not to its place in the layout there.
+    fn forget_home_spot(&mut self, window: &Window) {
+        let id = layout::window_state(window).map(|s| s.id);
+        if let Some(id) = id.filter(|id| self.fullscreen_origins.contains_key(id)) {
+            self.home_spots.insert(id, layout::Spot::Moved);
         }
     }
 

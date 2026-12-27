@@ -237,7 +237,7 @@ impl WorkspaceCore {
         loc: Point<i32, Logical>,
         name: &str,
     ) -> Point<i32, Logical> {
-        let was = crate::layout::planned_size(window);
+        let was = self.size_to_come(window);
         let new = match self.new_fill(window, name) {
             Some((_, target)) => target,
             None => self.same_place_on(Rectangle::new(loc, was), name),
@@ -247,6 +247,7 @@ impl WorkspaceCore {
             toplevel.send_pending_configure();
         }
         self.hold_on_screen(window, new.size);
+        crate::layout::chill::note_picture(window);
         new.loc
     }
 

@@ -277,7 +277,7 @@ pub enum Spot {
     Tile(tiled::TileSpot),
     Lane(smeary::LaneSpot),
     Group(chill::GroupSpot),
-    /// None any more: it went to another screen meanwhile, and joins the windows there.
+    /// No place any more: it went to another screen meanwhile, and joins the windows there.
     Moved,
 }
 
