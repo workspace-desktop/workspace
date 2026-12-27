@@ -1250,18 +1250,20 @@ impl Layout for Smeary {
     }
 
     fn resize_gutter(&mut self, gutter: &Gutter, delta_fraction: f32) {
-        let win = gutter.between[0];
-        let Some((i, j)) = lane_of(&self.lanes, win).filter(|_| gutter.span > 0) else {
+        let [win, after] = gutter.between;
+        let place = |win| lane_of(&self.lanes, win).filter(|_| gutter.span > 0);
+        let (Some((i, j)), Some(after)) = (place(win), place(after)) else {
             return;
         };
         let between_lanes = gutter.axis == self.axis.main_orientation();
-        let (at, all) = if between_lanes {
-            (i, self.lanes.len())
+        // One of the two can have gone to another place since the drag started.
+        let beside = if between_lanes {
+            after.0 == i + 1
         } else {
-            (j, self.lanes[i].wins.len())
+            after == (i, j + 1)
         };
-        if at + 1 >= all {
-            return; // The ones after it have closed, and the border with them.
+        if !beside {
+            return;
         }
         let delta = (delta_fraction as f64 * gutter.span as f64).round() as i32;
         if between_lanes {
@@ -1733,21 +1735,28 @@ mod tests {
         assert_eq!(len(&s), before[1..]);
     }
 
-    /// The border between the last two tiles of a lane is dragged while the last one closes.
+    /// A border is dragged, and one of the two windows on its sides closes, or takes the place of
+    /// another one in the first lane.
     #[test]
-    fn a_drag_ends_when_the_tile_below_closes() {
+    fn a_drag_ends_when_the_two_are_not_beside_each_other() {
         let a = area(1000, 600);
-        let mut s = strip(Axis::Horizontal, &[&[1, 2, 3, 4]]);
-        s.view_len = 1000 - 2 * edge();
-        let geo = s.geometry(a);
-        s.recompute_gutters(a, &geo);
-        let gutter = s.gutters[2];
-        assert_eq!(gutter.between, [3, 4]);
-        s.lanes[0].wins = vec![1, 3];
-        s.tiles = s.geometry(a).tiles;
-        let before = s.tiles.clone();
-        s.resize_gutter(&gutter, 0.1);
-        assert_eq!(s.geometry(a).tiles, before);
+        let play = |lanes: &[&[WinId]], between: [WinId; 2], then: &[&[WinId]]| {
+            let mut s = strip(Axis::Horizontal, lanes);
+            s.view_len = 1000 - 2 * edge();
+            let geo = s.geometry(a);
+            s.recompute_gutters(a, &geo);
+            let gutter = s.gutters.iter().find(|g| g.between == between).copied();
+            s.lanes = strip(Axis::Horizontal, then).lanes;
+            s.tiles = s.geometry(a).tiles;
+            let before = s.tiles.clone();
+            s.resize_gutter(&gutter.unwrap(), 0.1);
+            assert_eq!(s.geometry(a).tiles, before, "{lanes:?} {between:?}");
+        };
+        play(&[&[1, 2, 3]], [2, 3], &[&[1, 2]]);
+        play(&[&[1, 2, 3]], [2, 3], &[&[1, 3]]);
+        play(&[&[1], &[2]], [1, 2], &[&[1]]);
+        play(&[&[9], &[1, 2], &[3]], [1, 3], &[&[1], &[2], &[3]]);
+        play(&[&[9], &[1, 2, 3]], [1, 2], &[&[1], &[2, 3]]);
     }
 
     #[test]
