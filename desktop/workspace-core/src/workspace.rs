@@ -599,6 +599,47 @@ impl WorkspaceCore {
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
     }
 
+    /// Holds each tile that [`Self::hold_picture`] is for.
+    fn hold_tiles(&mut self) {
+        let mut windows: Vec<Window> = self.space.elements().cloned().collect();
+        windows.retain(|w| self.is_tile(w));
+        for window in &windows {
+            self.hold_picture(window);
+        }
+    }
+
+    /// A window whose app has not drawn the size of a tile yet can reach over the next
+    /// screen with its picture. It stays on its own screen until the app draws, as after a
+    /// move to it. A lane can be out of view: what counts is where [`layout::unscroll`] would
+    /// put it.
+    fn hold_picture(&mut self, window: &Window) {
+        let drawn = window.geometry().size;
+        if layout::asked_size(window).is_none_or(|asked| asked == drawn) {
+            return;
+        }
+        let name = self.layout_output_for_window(window);
+        let screen = self.space.outputs().find(|o| o.name() == name);
+        let screen = screen.and_then(|o| self.space.output_geometry(o));
+        let (Some(screen), Some(loc)) = (screen, self.space.element_location(window)) else {
+            return;
+        };
+        let mut picture = Rectangle::new(loc, drawn);
+        if self.strip_screen(window, loc).is_some() {
+            picture = crate::screenfit::moved_inside(picture, screen);
+        }
+        if screen.contains(crate::udev::rect_center(picture)) {
+            return;
+        }
+        if let Some(id) = layout::window_state(window).map(|s| s.id) {
+            let held = layout::Held {
+                drawn,
+                sized: true,
+                old_picture: false,
+            };
+            self.reconcile_exempt.insert(id, held);
+        }
+    }
+
     /// Brings each dialog that is behind its window to right in front of it. A click, a drag or
     /// a layout raises only the window itself. Runs before each frame. A dialog that fills the
     /// screen stays where it is, and so does one that is a tile: it can hide the window, and
@@ -851,9 +892,8 @@ impl WorkspaceCore {
             // own snapshots, so this only bit a workspace that was Floating at the time,
             // which is the default mode and what Super+T switches away from.
             //
-            // Partition by window centre, the same ownership rule used by
-            // `output_name_for_window` and by the inactive branch below, and de-duplicate
-            // so one window lands in exactly one tree.
+            // Partition by window centre, as the inactive branch below does, and
+            // de-duplicate so one window lands in exactly one tree.
             let outputs: Vec<String> = self.layout_outputs().iter().map(|o| o.name()).collect();
             let old_kind = self.workspaces[idx].kind;
             let mut snaps: Vec<(bool, Vec<layout::SnapshotItem>)> = Vec::new();
@@ -890,12 +930,25 @@ impl WorkspaceCore {
                 })
                 .collect();
             self.unscroll(idx, |_, _| true);
-            let mut per_output = layout::partition_by_output(all, &outputs, |centre| {
+            let by_id = self.mapped_windows_by_id();
+            let mut per_output = layout::partition_by_output(all, &outputs, |id, centre| {
+                let window = by_id.get(&id);
+                // Its app may not have drawn the size it was given with its place. The place can
+                // also be for the size it has drawn, so the smaller one counts.
+                let given = window.and_then(|w| {
+                    let (size, drawn) = (self.size_to_come(w), w.geometry().size);
+                    let size = (size.w.min(drawn.w), size.h.min(drawn.h));
+                    let place = Rectangle::new(self.space.element_location(w)?, size.into());
+                    Some(crate::udev::rect_center(place).to_f64())
+                });
+                let centre = given.unwrap_or(centre).to_i32_floor();
+                // A window that no layout has would not follow its screen any more.
                 owners
                     .iter()
-                    .find(|(_, g)| g.contains((centre.x as i32, centre.y as i32)))
+                    .find(|(_, g)| g.contains(centre))
                     .map(|(n, _)| n.clone())
-                    .unwrap_or_default()
+                    .or_else(|| self.screen_to_join(window?))
+                    .unwrap_or_else(|| self.layout_output_name())
             });
             // Cleared before inserting, as the inactive branch below already does. An
             // output that has gone since the last rebuild is not in `outputs`, so its
@@ -909,7 +962,6 @@ impl WorkspaceCore {
                 .iter()
                 .map(|n| (n.clone(), self.kind_for_output(idx, kind, n)))
                 .collect();
-            let by_id = self.mapped_windows_by_id();
             // Windows parked in their fullscreen or maximise home: they float there.
             let parked = &self.fullscreen_origins;
             self.workspaces[idx].clear_layouts();
@@ -939,6 +991,7 @@ impl WorkspaceCore {
             // later from a snapshot in which every window floated.
             self.workspaces[idx].kind = kind;
             self.arrange_all();
+            self.hold_tiles();
             self.queue_redraw();
             // Tiles moved under a possibly-stationary cursor — refresh focus.
             self.refresh_pointer_focus();
@@ -1159,6 +1212,9 @@ impl WorkspaceCore {
         if floats_after != floats_before {
             layout::set_user_float(&window, Some(floats_after));
         }
+        if floats_after && !floats_before {
+            self.hold_picture(&window);
+        }
         self.arrange_all();
         // Keep force_float consistent with this manual per-window choice: a window the
         // user just tiled is no longer force-floating (even if its app is pinned), so
@@ -1245,7 +1301,7 @@ impl WorkspaceCore {
             // Target = what the layout WANTS now that force_float changed. On unpin this
             // is should_float, so a dialog / fixed-size window stays floating instead of
             // being wrongly tiled; on pin it's true.
-            let out = self.output_name_for_window(w);
+            let out = self.layout_output_for_window(w);
             let ws = &self.workspaces[self.active_workspace];
             let desired = ws.layout(&out).is_some_and(|l| l.wants_float(w));
             let floats = ws.layout(&out).is_some_and(|l| l.floats(id));
@@ -1254,6 +1310,7 @@ impl WorkspaceCore {
                     layout.toggle_float(space, area, w)
                 });
                 if desired {
+                    self.hold_picture(w);
                     floated.push(w.clone());
                 }
             }

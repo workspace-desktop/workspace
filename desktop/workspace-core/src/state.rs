@@ -2673,6 +2673,18 @@ impl WorkspaceCore {
             .map(|o| o.name())
     }
 
+    /// The screen whose layout takes `window`. A large one can reach past the edge of a
+    /// smaller screen with its middle. Then it is the one that has its top left corner, which
+    /// stays on a screen when a monitor goes (`udev::shifted_into`).
+    pub(crate) fn screen_to_join(&self, window: &Window) -> Option<String> {
+        self.output_under_window(window).or_else(|| {
+            let corner = self.space.element_location(window)?.to_f64();
+            let mirrors = &self.displays.mirrors;
+            let mut screens = self.space.output_under(corner).map(|o| o.name());
+            screens.find(|name| !mirrors.contains_key(name))
+        })
+    }
+
     /// The live screen whose strip has `window` in a lane at `loc`
     /// ([`Layout::lane_place`]), on any workspace.
     pub(crate) fn strip_screen(&self, window: &Window, loc: Point<i32, Logical>) -> Option<&str> {
@@ -2860,15 +2872,7 @@ impl WorkspaceCore {
                     .layouts
                     .iter()
                     .find(|(name, l)| !live.contains(*name) && l.tracks(id))?;
-                // A large window can reach past the edge of a smaller screen with its middle.
-                // The move put its corner on the screen (`udev::shifted_into`).
-                let on = self.output_under_window(w).or_else(|| {
-                    let corner = self.space.element_location(w)?.to_f64();
-                    let mirrors = &self.displays.mirrors;
-                    let mut screens = self.space.output_under(corner).map(|o| o.name());
-                    screens.find(|name| !mirrors.contains_key(name))
-                });
-                Some((w.clone(), on?, dead.floats(id)))
+                Some((w.clone(), self.screen_to_join(w)?, dead.floats(id)))
             })
             .collect();
         let moved_in = !orphans.is_empty();
