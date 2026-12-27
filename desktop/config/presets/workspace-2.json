@@ -1,6 +1,7 @@
 {
   "version": 1,
   "name": "Workspace",
+  "recommended": true,
   "description": "A floating top bar and a short dock at the left edge, which steps aside for windows. Workspaces switch sideways. The button at the end of the dock opens the Dash to search apps and files.",
   "config": {
     "version": 1,
