@@ -200,30 +200,94 @@ fn a_window_under_too_many_others_does_not_hold_up_the_rest() {
     below(&mut desk, &window, &dialog, "clicked");
 }
 
-/// The window floats and its dialog is a tile, so the window lies over the tile.
+/// The window floats and its dialog is the only tile, so the window lies over the tile. When it
+/// goes fullscreen the dialog comes in front, and it hides all of the window. So the user can
+/// choose the window again.
 #[test]
 fn a_tile_stays_behind_its_floating_window() {
-    let mut desk = Desk::new("mixed");
-    let (slot, window) = desk.open();
-    let (_, dialog) = desk.open();
-    let parent = desk.windows[slot].2.clone();
-    desk.windows[1].2.set_parent(Some(&parent));
-    desk.windows[1].0.commit();
-    desk.pump();
-    for (w, float) in [(&window, true), (&dialog, false)] {
-        desk.focus(w);
-        if desk.state().window_floats(w) != float {
-            desk.state().toggle_focused_window_float();
+    with_test_layout(in_place(), || {
+        let mut desk = Desk::new("mixed");
+        let (slot, window) = desk.open();
+        let (_, dialog) = desk.open();
+        let parent = desk.windows[slot].2.clone();
+        desk.windows[1].2.set_parent(Some(&parent));
+        desk.windows[1].0.commit();
+        desk.pump();
+        for (w, float) in [(&window, true), (&dialog, false)] {
+            desk.focus(w);
+            if desk.state().window_floats(w) != float {
+                desk.state().toggle_focused_window_float();
+            }
+            assert_eq!(desk.state().window_floats(w), float);
         }
-        assert_eq!(desk.state().window_floats(w), float);
-    }
-    click(&mut desk, &window);
-    below(&mut desk, &dialog, &window, "clicked");
+        click(&mut desk, &window);
+        below(&mut desk, &dialog, &window, "clicked");
+        desk.draw(1);
+        desk.state().set_compositor_fullscreen(&window, true);
+        below(&mut desk, &window, &dialog, "fullscreen");
+        click(&mut desk, &window);
+        below(&mut desk, &dialog, &window, "chosen while fullscreen");
+    });
 }
 
-/// Two tiles that lie side by side: the dialog of a fullscreen window stays in front of it.
+/// The window and its dialog are tabs of one tile that is as large as the screen. Their apps do
+/// not say that they are opaque.
 #[test]
-fn a_tile_stays_in_front_of_its_fullscreen_window() {
+fn the_user_can_choose_between_a_fullscreen_window_and_a_tab() {
+    with_test_layout(in_place(), || {
+        let mut desk = Desk::new("tiled");
+        desk.point(MIDDLE);
+        let (slot, window) = desk.open();
+        let (over, dialog) = desk.open();
+        for slot in [slot, over] {
+            desk.draw(slot);
+        }
+        let area = desk.state().space.element_geometry(&window).unwrap();
+        let middle = area.loc + Point::from((area.size.w / 2, area.size.h / 2));
+        desk.state().end_drag_tile(&dialog, middle.to_f64());
+        desk.pump();
+        for slot in [slot, over] {
+            desk.draw(slot);
+        }
+        assert_eq!(desk.at(&window), desk.at(&dialog), "tabs");
+        let parent = desk.windows[slot].2.clone();
+        desk.windows[over].2.set_parent(Some(&parent));
+        desk.windows[over].0.commit();
+        desk.pump();
+        desk.state().set_compositor_fullscreen(&window, true);
+        below(&mut desk, &window, &dialog, "fullscreen");
+        assert!(!crate::layout::is_covered(&dialog));
+        click(&mut desk, &window);
+        below(&mut desk, &dialog, &window, "chosen while fullscreen");
+        click(&mut desk, &dialog);
+        below(&mut desk, &window, &dialog, "the dialog is chosen");
+    });
+}
+
+/// Three tiles side by side, the dialog of a dialog among them. Both come in front of the
+/// window that goes fullscreen.
+#[test]
+fn the_tile_of_a_dialogs_dialog_comes_in_front_too() {
+    with_test_layout(in_place(), || {
+        let mut desk = Desk::new("tiled");
+        let opened = [0; 3].map(|_| desk.open());
+        for i in [1, 2] {
+            let parent = desk.windows[opened[i - 1].0].2.clone();
+            desk.windows[opened[i].0].2.set_parent(Some(&parent));
+            desk.windows[opened[i].0].0.commit();
+        }
+        desk.pump();
+        let [window, dialog, last] = opened.map(|(_, w)| w);
+        desk.state().set_compositor_fullscreen(&window, true);
+        below(&mut desk, &window, &dialog, "the dialog");
+        below(&mut desk, &window, &last, "its dialog");
+    });
+}
+
+/// Two tiles that lie side by side: the dialog comes in front of its window when that goes
+/// fullscreen, and the user can choose the window.
+#[test]
+fn a_tile_comes_in_front_of_its_window_that_goes_fullscreen() {
     with_test_layout(in_place(), || {
         let mut desk = Desk::new("tiled");
         let (slot, window) = desk.open();
@@ -237,11 +301,7 @@ fn a_tile_stays_in_front_of_its_fullscreen_window() {
         desk.state().set_compositor_fullscreen(&window, true);
         below(&mut desk, &window, &dialog, "fullscreen");
         click(&mut desk, &window);
-        below(&mut desk, &window, &dialog, "chosen while fullscreen");
-        // A tab behind the window gets no frames, so it is not shown either.
-        click(&mut desk, &window);
-        crate::layout::set_covered(&dialog, true);
-        below(&mut desk, &dialog, &window, "a covered tab");
+        below(&mut desk, &dialog, &window, "chosen while fullscreen");
     });
 }
 

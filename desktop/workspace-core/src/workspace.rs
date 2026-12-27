@@ -599,18 +599,11 @@ impl WorkspaceCore {
             .is_some_and(|s| layouts.any(|l| l.tracks(s.id) && !l.floats(s.id)))
     }
 
-    /// Whether the layout on the screen of `window` shows only its front tile.
-    fn is_stacked(&self, window: &Window) -> bool {
-        use layout::tiled::TilingStrategy::Monocle;
-        let kind = self.screen_kind(&self.output_name_for_window(window));
-        matches!(kind, LayoutKind::Monocle | LayoutKind::Mixed(Monocle))
-    }
-
     /// Brings each dialog that is behind its window to right in front of it. A click, a drag or
     /// a layout raises only the window itself. Runs before each frame. A dialog that fills the
-    /// screen stays where it is, and so does one that is a tile, unless its window is fullscreen.
-    /// In "stack", where only the front tile can be seen, such a tile comes in front only for
-    /// `filled`, a window that has just gone fullscreen. Later the user can choose the window.
+    /// screen stays where it is, and so does one that is a tile: it can hide the window, and
+    /// then the user could not choose that. Only the tiles of `filled`, a window that has just
+    /// gone fullscreen over them, come in front once.
     /// [`layout::to_raise`] limits how many windows move.
     pub(crate) fn keep_dialogs_in_front(&mut self, filled: Option<&Window>) {
         let has_parent = |w: &Window| w.toplevel().is_some_and(|t| t.parent().is_some());
@@ -619,22 +612,18 @@ impl WorkspaceCore {
         }
         let stack: Vec<Window> = self.space.elements().cloned().collect();
         let mut parent_of = layout::parents(&stack);
-        let behind = |(i, parent): (usize, &Option<usize>)| parent.is_some_and(|p| p > i);
-        if !parent_of.iter().enumerate().any(behind) {
-            return;
-        }
-        for (window, parent) in stack.iter().zip(&mut parent_of) {
-            let Some(over) = parent.map(|p| &stack[p]) else {
-                continue;
-            };
+        for (i, window) in stack.iter().enumerate() {
+            if parent_of[i].is_none_or(|p| p < i) {
+                continue; // in front of its window already
+            }
             let tile_comes = || {
-                layout::is_fullscreen(over)
-                    && !layout::is_covered(window)
-                    && (filled == Some(over) || !self.is_stacked(window))
+                let up = std::iter::successors(parent_of[i], |p| parent_of[*p]);
+                let mut up = up.take(stack.len());
+                filled.is_some_and(|f| up.any(|p| stack[p] == *f)) && !layout::is_covered(window)
             };
             let fills = crate::screenfit::fill_of(window).is_some();
             if fills || (self.is_tile(window) && !tile_comes()) {
-                *parent = None;
+                parent_of[i] = None;
             }
         }
         let raise = layout::to_raise(&parent_of, layout::RESTACK_CAP);

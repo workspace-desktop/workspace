@@ -184,12 +184,21 @@ pub fn above_parents(parent_of: &[Option<usize>]) -> Vec<usize> {
 /// The windows to raise, in this order, for the stack of [`above_parents`]. Each raise looks
 /// through the whole stack, so a window with `cap` others in front of it is left as it is, and
 /// at most `cap` windows with their own dialogs come above their parents, those in front first.
-/// That makes less than twice `cap` raises, and one such window does not hold up the others.
+/// The others stay behind until their parent is raised again. That makes less than twice `cap`
+/// raises, and one such window does not hold up the others.
 pub fn to_raise(parent_of: &[Option<usize>], cap: usize) -> Vec<usize> {
+    let behind = |(i, parent): (usize, &Option<usize>)| parent.is_some_and(|p| p > i);
+    if !parent_of.iter().enumerate().any(behind) {
+        return Vec::new();
+    }
+    let order = above_parents(parent_of);
+    if order.len() < parent_of.len() {
+        return Vec::new(); // a circle
+    }
     let mut parent_of = parent_of.to_vec();
     // How many windows move with each one. A parent comes before its dialogs in the order.
     let mut group = vec![1; parent_of.len()];
-    for i in above_parents(&parent_of).into_iter().rev() {
+    for i in order.into_iter().rev() {
         if let Some(parent) = parent_of[i] {
             group[parent] += group[i];
         }
@@ -1353,6 +1362,10 @@ mod restack_tests {
         assert_eq!(to_raise(&many, 64), [0], "one dialog under all the others");
         assert!(to_raise(&[None, Some(0), None], 64).is_empty());
         assert!(to_raise(&[], 64).is_empty());
+        assert!(
+            to_raise(&[Some(1), Some(0), Some(3), None], 64).is_empty(),
+            "a circle"
+        );
         // One window is too far below, another one is not.
         many[0] = Some(1);
         assert!(to_raise(&many, 64).is_empty());
