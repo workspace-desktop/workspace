@@ -67,6 +67,11 @@ for (const t of THEMES) {
     const back = applyThemeAccent(theme('garden'));
     same('#e62d42', 'the next theme');
     patchShell({ accent: '#3a944a' });
+    const pickedSame = applyThemeAccent(theme('meadow'));
+    patchShell({ accent: '#386bd4' });
+    pickedSame();
+    same('#386bd4', 'going back keeps the same color when it was picked');
+    patchShell({ accent: '#3a944a' });
     if (!back()) throw new Error('An accent picked since is no failure');
     same('#3a944a', 'going back keeps an accent picked since');
     patchShell({ accent: '#e62d42' });

@@ -208,7 +208,8 @@ export function userTransparency(shell) {
  * value; a profile without one gives back the value a previous profile
  * replaced. A transparency the user set themselves is left alone. The accent of
  * the profile's theme goes in and out the same way (accent.js). `keepsTheme` is a
- * profile without a theme file: the theme in place stays, and its accent with it.
+ * profile without a theme file: the theme in place stays, and its accent with it. The
+ * accent of a theme the profile was saved with, but does not have, is not used.
  */
 export function shellForProfile(current, incoming, profileName, { keepsTheme = false } = {}) {
     const cur = keepsTheme && isObject(current) ? current : shellForTheme(current, null);
@@ -229,7 +230,7 @@ export function shellForProfile(current, incoming, profileName, { keepsTheme = f
         if (prev === null) delete next.transparency;
         else next.transparency = prev;
     }
-    return themes ? shellForTheme(next, themes) : next;
+    return themes && !keepsTheme ? shellForTheme(next, themes) : next;
 }
 
 /**
@@ -250,4 +251,3 @@ export function mergeBarTranslucency(bar, patch) {
     }
     return next;
 }
-

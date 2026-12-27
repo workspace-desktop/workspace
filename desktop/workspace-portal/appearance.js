@@ -6,6 +6,8 @@
 // One direction only. config.json is the source, GNOME settings are written from
 // it, and nothing here ever reads GNOME settings back into the config.
 
+import { ACCENT_MARK, accentIsThemes } from '../workspace-theme/accent.js';
+
 /** GNOME's named accents (org.gnome.desktop.interface accent-color) and libadwaita's colors for them. */
 export const GNOME_ACCENTS = Object.freeze({
     blue: '#3584e4',
@@ -91,7 +93,7 @@ const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
  * else, which reads as the defaults): `sync` is false only when
  * `shell.applyAppearanceToApps` is exactly false, and `accent` is always a valid
  * #rrggbb, the shell's default when the config has none. `chosen` is whether the
- * config has one.
+ * user picked one: a theme can bring its own (workspace-theme/accent.js `ACCENT_MARK`).
  */
 export function shellAppearance(config) {
     const shell = isObject(config) && isObject(config.shell) ? config.shell : {};
@@ -99,7 +101,7 @@ export function shellAppearance(config) {
     return {
         sync: shell.applyAppearanceToApps !== false,
         accent: accent || DEFAULT_ACCENT,
-        chosen: Boolean(accent),
+        chosen: Boolean(parseHex(accentIsThemes(shell) ? shell[ACCENT_MARK].previous : shell.accent)),
     };
 }
 
@@ -130,7 +132,8 @@ export function gnomeWrites(appearance, current, keys) {
  * Whether the shell's appearance changed in a way GNOME settings should hear
  * about: the first look (`prev` null, at start), the switch, or the accent's
  * GNOME name. The first look counts only when the user chose an accent, so somebody
- * who just tries Workspace keeps the one they have in GNOME. config.json is written
+ * who just tries Workspace, or a theme with its own accent, keeps the one they have in
+ * GNOME. config.json is written
  * for many other reasons (the bar saves its layout there), and a write that leaves
  * these alone must not put the shell's accent back over one the user just set by
  * hand in GNOME settings.
@@ -139,6 +142,7 @@ export function syncNeeded(prev, next) {
     if (!next) return false;
     if (!prev) return next.chosen;
     if (prev.sync !== next.sync) return true;
+    if (!prev.chosen && !next.chosen) return false;
     return nearestGnomeAccent(prev.accent) !== nearestGnomeAccent(next.accent);
 }
 

@@ -560,10 +560,11 @@ export function applyThemeAccent(t) {
     let before = {};
     let after = {};
     let same = false;
+    const key = (shell) => JSON.stringify([shell.accent, shell[ACCENT_MARK]]);
     const ok = mutateConfig((cfg) => {
         before = obj(cfg.shell);
         after = shellForTheme(before, t.accent ?? null);
-        same = JSON.stringify([before.accent, before[ACCENT_MARK]]) === JSON.stringify([after.accent, after[ACCENT_MARK]]);
+        same = key(before) === key(after);
         if (same) return false;
         cfg.shell = after;
         return true;
@@ -574,11 +575,11 @@ export function applyThemeAccent(t) {
         let picked = false;
         const undone = mutateConfig((cfg) => {
             const shell = { ...obj(cfg.shell) };
-            picked = shell.accent !== after.accent;
+            picked = key(shell) !== key(after); // the record goes with a pick of the very same color
             if (picked) return false;
-            for (const key of ['accent', ACCENT_MARK]) {
-                if (before[key] === undefined) delete shell[key];
-                else shell[key] = before[key];
+            for (const k of ['accent', ACCENT_MARK]) {
+                if (before[k] === undefined) delete shell[k];
+                else shell[k] = before[k];
             }
             cfg.shell = shell;
             return true;
@@ -1069,6 +1070,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
     const accentNote = new Gtk.Label({ xalign: 0, wrap: true, visible: false });
     let syncAccent = () => {};
     let shownTheme = null;
+    let themesTried = 0;
     const rebuildCards = (cur = currentThemeId()) => {
         shownTheme = cur;
         themePreview.adaptive.length = 0;
@@ -1089,6 +1091,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
                     reason: 'pre-theme',
                     what: `the ${picked.name} theme`,
                     apply: () => {
+                        themesTried++;
                         undoAccent = applyThemeAccent(picked);
                         if (!undoAccent) return 'Could not save config.json. Check permissions and disk space.';
                         if (applyTheme(picked)) return null;
@@ -1186,11 +1189,15 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
         pageCss.load_from_string(swatchCssBase);
 
         const swBtns = [];
-        const save = (write) => changeLook({ Gio, GLib }, write).then((ok) => {
-            if (tornDown) return;
-            if (!ok) ctx.oops('Could not save config.json. Check permissions and disk space.');
-            syncAccent();
-        }).catch(logError);
+        const save = (write) => {
+            // The write waits for the fade. A theme chosen in the meantime wins.
+            const tried = themesTried;
+            changeLook({ Gio, GLib }, () => tried !== themesTried || write()).then((ok) => {
+                if (tornDown) return;
+                if (!ok) ctx.oops('Could not save config.json. Check permissions and disk space.');
+                syncAccent();
+            }).catch(logError);
+        };
         // The color of a theme that brings one is not among the others.
         const themeCss = new Gtk.CssProvider();
         const themeBtn = new Gtk.Button({ valign: Gtk.Align.CENTER, visible: false, css_classes: ['accent-sw-theme', 'flat'] });
@@ -1214,7 +1221,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             if (cfg.accent === brings?.accent) themeBtn.add_css_class('selected');
             else themeBtn.remove_css_class('selected');
             let note = '';
-            if (brings && accentIsThemes(cfg)) {
+            if (brings && cfg.accent === brings.accent && accentIsThemes(cfg)) {
                 note = `The ${brings.name} theme set this color. Pick another one to replace it.`;
                 if (cfg[ACCENT_MARK].previous) note += ' If you don\'t, your earlier color comes back with the next theme.';
             } else if (shownTheme === 'custom' && setsAccent(readFile(THEME_TARGET))) {

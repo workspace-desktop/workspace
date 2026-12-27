@@ -262,6 +262,9 @@ check('empty current, no wallpaper anywhere: none invented', arrangementToApply(
         === text([experience.shell.accent, experience.shell.accentFromTheme]));
     check('unless it has an accent', themeless(experience, { accent: '#3a944a' }).accent === '#3a944a'
         && !('accentFromTheme' in themeless(experience, { accent: '#3a944a' })));
+    check('and does not bring the accent of a theme it does not have',
+        text(themeless(own, experience.shell).accent) === text(own.shell.accent)
+        && !('accentFromTheme' in themeless(own, experience.shell)));
     const pickedSince = { ...clone(experience), shell: { ...experience.shell, accent: '#3a944a' } };
     check('an accent picked since stays', apply(pickedSince, 'garden').shell.accent === '#3a944a');
     const after = apply(experience, 'garden');
