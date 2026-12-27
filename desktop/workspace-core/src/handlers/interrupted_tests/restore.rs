@@ -834,15 +834,16 @@ fn a_window_stays_on_the_workspace_that_the_user_chose() {
 
 /// A window goes to a hidden workspace on a smaller screen, and its app takes note of the size
 /// for that long before it draws. It joins the group there. `how`: it filled its screen until
-/// then, or until just `before` that.
+/// just before that, just after that, or until the workspace was open.
 #[test]
 fn an_app_draws_long_after_its_window_went_to_another_screen() {
     let config = serde_json::json!({"maximize": "inPlace", "fullscreenToNewWorkspace": false,
         "workspacesOnlyOnPrimary": false});
     let ways = [None, Some(Maximised), Some(Fullscreen), Some(Compositor)];
-    for (how, before) in ways.map(|how| [(how, true), (how, false)]).concat() {
+    let ends = ["before the drop", "after the drop", "open"];
+    for (how, end) in ways.map(|how| ends.map(|end| (how, end))).concat() {
         with_test_layout(config.clone(), || {
-            let case = format!("{how:?}, before {before}");
+            let case = format!("{how:?}, {end}");
             let mut desk = two_sizes("chill");
             let wide = smithay::output::Mode {
                 size: (3400, 600).into(),
@@ -865,8 +866,12 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
                     settle(&mut desk);
                 }
             }
-            if !before {
+            if end != ends[0] {
                 drops_on(&mut desk, &window, 0, "DP-1");
+            }
+            if end == ends[2] {
+                desk.state().activate_workspace(0);
+                settle(&mut desk);
             }
             let top = &desk.windows[slot].2;
             match how {
@@ -878,7 +883,7 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
             desk.pump();
             desk.windows[slot].0.commit();
             desk.pump();
-            if before {
+            if end == ends[0] {
                 drops_on(&mut desk, &window, 0, "DP-1");
                 desk.windows[slot].0.commit();
                 desk.pump();
@@ -898,6 +903,54 @@ fn an_app_draws_long_after_its_window_went_to_another_screen() {
                 let size = rect(&desk, &window).size;
                 assert_eq!(size, (1280, 500).into(), "{case}");
             }
+        });
+    }
+}
+
+/// An app draws a smaller window than it was asked for. The user drops that on a hidden
+/// workspace on a smaller screen, where it fits as it is. The size from long ago does not count.
+/// `hidden`: the app drew that while the window was hidden.
+#[test]
+fn an_app_that_chose_its_own_size_keeps_it_on_another_screen() {
+    let config = serde_json::json!({"workspacesOnlyOnPrimary": false});
+    // With the size it was asked for, its middle would be on the other screen, or it would be
+    // too large for the new one.
+    let sizes = [(2, (1000, 700)), (0, (1500, 900))];
+    for (at, asked, hidden) in sizes
+        .map(|(at, by)| [(at, by, false), (at, by, true)])
+        .concat()
+    {
+        with_test_layout(config.clone(), || {
+            let mut desk = two_sizes("chill");
+            let (_, there) = opens(&mut desk, "DP-1");
+            desk.state().activate_workspace(1);
+            desk.pump();
+            let mut row: Vec<_> = (0..3).map(|_| opens(&mut desk, "DP-2")).collect();
+            row.sort_by_key(|(_, w)| rect(&desk, w).loc.x);
+            let (slot, window) = row[at].clone();
+            desk.ask(&window, asked);
+            desk.draw_as(slot, (300, 200));
+            settle(&mut desk);
+            let mut size = (300, 200);
+            if hidden {
+                size = (320, 220);
+                desk.state().activate_workspace(2);
+                desk.pump();
+                desk.draw_as(slot, size);
+            }
+            drops_on(&mut desk, &window, 0, "DP-1");
+            desk.state().activate_workspace(0);
+            settle(&mut desk);
+            desk.glide();
+            let case = format!("{asked:?}, hidden {hidden}");
+            assert_eq!(desk.screen(&window).as_deref(), Some("DP-1"), "{case}");
+            assert_eq!(rect(&desk, &window).size, size.into(), "{case}");
+            assert_eq!(
+                desk.app.sizes[&slot], asked,
+                "it was asked for another size"
+            );
+            let on = rect_center(screen(&desk, "DP-1"));
+            assert_eq!(middle(&desk, &[&there, &window]), on, "{case}");
         });
     }
 }

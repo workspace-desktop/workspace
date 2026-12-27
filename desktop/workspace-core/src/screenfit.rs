@@ -237,6 +237,8 @@ impl WorkspaceCore {
         loc: Point<i32, Logical>,
         name: &str,
     ) -> Point<i32, Logical> {
+        // A hidden one can have drawn without its box being updated.
+        crate::layout::chill::on_commit(window);
         let was = self.size_to_come(window);
         let new = match self.new_fill(window, name) {
             Some((_, target)) => target,
@@ -247,7 +249,10 @@ impl WorkspaceCore {
             toplevel.send_pending_configure();
         }
         self.hold_on_screen(window, new.size);
-        crate::layout::chill::note_picture(window);
+        // An app that draws this size already may have been asked for another one long ago.
+        if window.geometry().size != new.size {
+            crate::layout::chill::note_picture(window);
+        }
         new.loc
     }
 
