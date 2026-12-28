@@ -51,6 +51,27 @@ export function normalizeMargin(margin) {
     return { top: n, right: n, bottom: n, left: n };
 }
 
+export const EXTENSION_SOURCES = new Set(['builtin', 'system', 'extra', 'user', 'unknown']);
+
+/**
+ * Classify an extension directory into its root provenance category using the
+ * host's precedence order (builtin < system < extra < user), or 'unknown' when
+ * no directory exists or it falls outside every configured root.
+ */
+export function classifyExtensionSource(dir, { builtinDir = '', systemDirs = [], extraRoots = [], userDir = '' } = {}) {
+    if (typeof dir !== 'string' || !dir) return 'unknown';
+    const roots = [];
+    if (builtinDir) roots.push([builtinDir, 'builtin']);
+    for (const r of systemDirs) if (r) roots.push([r, 'system']);
+    for (const r of extraRoots) if (r) roots.push([r, 'extra']);
+    if (userDir) roots.push([userDir, 'user']);
+    for (let i = roots.length - 1; i >= 0; i--) {
+        const [root, kind] = roots[i];
+        if (dir === root || dir.startsWith(`${root}/`)) return kind;
+    }
+    return 'unknown';
+}
+
 /**
  * Normalize a single extension inspection record into a stable, JSON-safe shape.
  */
@@ -73,7 +94,7 @@ export function normalizeExtension(ext) {
         state,
         mounted,
         enabled,
-        source: ext?.source === 'user' ? 'user' : 'builtin',
+        source: EXTENSION_SOURCES.has(ext?.source) ? ext.source : 'unknown',
         quarantined,
         quarantineCode: quarantined ? classifyQuarantineCode(ext?.quarantineCode ?? ext?.quarantineReason) : '',
         hardStrikes: Number.isFinite(ext?.hardStrikes) ? Math.max(0, ext.hardStrikes) : 0,

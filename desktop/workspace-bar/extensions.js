@@ -31,7 +31,7 @@ import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadSt
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
 import { snapshotEntries } from './menuentry.js';
-import { classifyQuarantineCode } from './inspect.js';
+import { classifyExtensionSource, classifyQuarantineCode } from './inspect.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1259,7 +1259,12 @@ export class ExtensionHost {
                 mounted: item.mounted,
                 enabled: item.enabled,
                 loading: this._loading.has(item.uuid),
-                source: dir && rootOf(dir) === BUILTIN_DIR ? 'builtin' : (dir ? 'user' : 'builtin'),
+                source: classifyExtensionSource(dir, {
+                    builtinDir: BUILTIN_DIR,
+                    systemDirs: SYSTEM_DIRS,
+                    extraRoots: EXTRA_ROOTS,
+                    userDir: USER_DIR,
+                }),
                 quarantined: st.quarantined,
                 quarantineCode: st.quarantined ? classifyQuarantineCode(st.reason) : '',
                 hardStrikes: st.hard,

@@ -232,13 +232,14 @@ check('no previous sample is not same process', sameProcess(undefined, { startti
     check('kernel uptime parses float seconds', Math.abs(parseKernelUptimeSecs('1234.56 5678.90\n') - 1234.56) < 1e-9);
     check('bad kernel uptime yields null', parseKernelUptimeSecs('') === null && parseKernelUptimeSecs('abc') === null);
 
-    // Born 0.4s ago during 1s sampling with 32 ticks => 80% measured.
+    // Born 0.4s ago during 1s sampling with 32 ticks => 80% burst peak, 32% interval aggregate.
     const born = initialCpuSample(32, 99960, 1000.0, 1.0);
-    check('process born during sampling gets measured initial CPU', born.measured === true && Math.abs(born.cpu - 80) < 1e-6);
+    check('process born during sampling separates lifetime peak CPU from interval aggregate CPU',
+        born.measured === true && Math.abs(born.peakCpu - 80) < 1e-6 && Math.abs(born.intervalCpu - 32) < 1e-6);
 
     // Long-lived process (alive 500s) first seen => unmeasured (never fabricates 0% peak).
     const old = initialCpuSample(1200, 50000, 1000.0, 1.0);
-    check('long-lived first observation is marked unmeasured', old.measured === false && old.cpu === 0);
+    check('long-lived first observation is marked unmeasured', old.measured === false && old.peakCpu === 0 && old.intervalCpu === 0);
 
     // End-to-end Sampler fixture for single-observation exits.
     let nowSec = 100.0;
@@ -272,8 +273,12 @@ check('no previous sample is not same process', sameProcess(undefined, { startti
     const unmeasuredExit = r2.recentExits.find((e) => e.pid === 700);
     check('single-observation pre-existing exit keeps null peakCpu instead of fake 0%',
         unmeasuredExit?.peakCpu === null && formatRecentExit(unmeasuredExit).includes('CPU n/a'));
-    check('single-observation process born during sampling attributes initial CPU burst',
-        r2.recentPeak?.name === 'workspace-scratch' && Math.abs(r2.recentPeak.cpu - 100) < 1e-6);
+    check('single-observation process born during sampling attributes lifetime burst peak and interval aggregate CPU separately',
+        r2.recentPeak?.name === 'workspace-scratch'
+        && Math.abs(r2.recentPeak.cpu - 100) < 1e-6
+        && Math.abs(r2.procs[0].cpu - 40) < 1e-6
+        && Math.abs(r2.summary.totalCpu - 40) < 1e-6
+        && Math.abs(r2.totals.rust.cpu - 40) < 1e-6);
 
     // Tick 3: burst process exits before a second observation.
     nowSec = 102.0;

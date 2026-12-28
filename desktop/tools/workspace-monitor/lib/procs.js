@@ -363,24 +363,31 @@ export function parseKernelUptimeSecs(uptimeText) {
 
 /**
  * Estimate initial CPU usage for a short-lived process first observed during
- * active sampling (after tick 1). When kernel uptime confirms the process started
- * recently, its accumulated ticks over its elapsed lifetime give a measured rate;
- * otherwise returns `{ cpu: 0, measured: false }` so exits do not report a fake
- * `peak 0% CPU`.
+ * active sampling (after tick 1). Returns:
+ * - `peakCpu`: lifetime burst rate over `max(0.1, ageSecs)` for peak and exit attribution.
+ * - `intervalCpu`: share of one core over `max(sampleIntervalSecs, ageSecs)` for shell totals.
+ * - `measured`: false when no valid interval exists so exits never fabricate `peak 0% CPU`.
  */
 export function initialCpuSample(ticks, starttime, kernelUptimeSecs, sampleIntervalSecs) {
     if (kernelUptimeSecs === null || !Number.isFinite(starttime) || !Number.isFinite(ticks) || ticks < 0) {
-        return { cpu: 0, measured: false };
+        return { intervalCpu: 0, peakCpu: 0, measured: false };
     }
     const ageSecs = kernelUptimeSecs - starttime / CLK_TCK;
-    const maxBornAge = Math.max(Number.isFinite(sampleIntervalSecs) && sampleIntervalSecs > 0 ? sampleIntervalSecs : 1, 1) * 2;
+    const interval = Number.isFinite(sampleIntervalSecs) && sampleIntervalSecs > 0 ? sampleIntervalSecs : 1;
+    const maxBornAge = Math.max(interval, 1) * 2;
     // Allow tiny jiffy-rounding jitter (-0.05s) on freshly spawned processes.
     if (!Number.isFinite(ageSecs) || ageSecs < -0.05 || ageSecs > maxBornAge) {
-        return { cpu: 0, measured: false };
+        return { intervalCpu: 0, peakCpu: 0, measured: false };
     }
-    if (ticks === 0) return { cpu: 0, measured: true };
-    const elapsed = Math.max(0.1, ageSecs);
-    return { cpu: ((ticks / CLK_TCK) / elapsed) * 100, measured: true };
+    if (ticks === 0) return { intervalCpu: 0, peakCpu: 0, measured: true };
+    const lifetimeSecs = Math.max(0.1, ageSecs);
+    const aggSecs = Math.max(interval, lifetimeSecs);
+    const cpuSecs = ticks / CLK_TCK;
+    return {
+        intervalCpu: (cpuSecs / aggSecs) * 100,
+        peakCpu: (cpuSecs / lifetimeSecs) * 100,
+        measured: true,
+    };
 }
 
 /** Format one recent-exit summary without fabricating a 0% peak when CPU was unmeasured. */
@@ -609,13 +616,16 @@ export class Sampler {
                 prev = undefined;
             }
             let cpu = 0;
+            let eventCpu = 0;
             let measured = false;
             if (prev) {
                 measured = now > prev.at;
                 cpu = cpuPercent(prev, ticks, now);
+                eventCpu = cpu;
             } else if (this.lastTickAt !== null) {
                 const init = initialCpuSample(ticks, stat.starttime, kernelUptimeSecs, sampleIntervalSecs);
-                cpu = init.cpu;
+                cpu = init.intervalCpu;
+                eventCpu = init.peakCpu;
                 measured = init.measured;
             }
             const rssKb = parseRssKb(this._readStatus(p.pid));
@@ -636,7 +646,7 @@ export class Sampler {
 
             let peakCpu = prev?.peakCpu ?? null;
             if (measured) {
-                peakCpu = peakCpu === null ? cpu : Math.max(peakCpu, cpu);
+                peakCpu = peakCpu === null ? eventCpu : Math.max(peakCpu, eventCpu);
             }
             const peakPssKb = Math.max(prev?.peakPssKb ?? 0, pssKb ?? rssKb);
             this.prev.set(p.pid, {
@@ -649,8 +659,8 @@ export class Sampler {
                 peakPssKb,
             });
 
-            if (measured && cpu >= 1.0) {
-                this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu });
+            if (measured && eventCpu >= 1.0) {
+                this.cpuEvents.push({ at: now, pid: p.pid, starttime: stat.starttime, name: p.name, kind: p.kind, cpu: eventCpu });
             }
 
             const stale = this.tickCount % 5 === 1

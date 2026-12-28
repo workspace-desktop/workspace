@@ -7,6 +7,7 @@ import {
     BAR_INSPECT_IFACE,
     BAR_INSPECT_PATH,
     buildBarInspection,
+    classifyExtensionSource,
     classifyQuarantineCode,
     exportBarInspector,
     normalizeExtension,
@@ -44,7 +45,29 @@ const norm = normalizeExtension({
     settings: { secretToken: 'must-not-leak' },
 });
 check('normalizeExtension keeps metadata and drops settings',
-    norm.uuid === 'clock@workspace' && norm.state === 'mounted' && norm.softStrikes === 1 && !('settings' in norm) && !('quarantineReason' in norm));
+    norm.uuid === 'clock@workspace' && norm.state === 'mounted' && norm.source === 'builtin' && norm.softStrikes === 1 && !('settings' in norm) && !('quarantineReason' in norm));
+
+// Extension root provenance classification & normalization
+const roots = {
+    builtinDir: '/usr/lib/workspace/workspace-bar/extensions',
+    systemDirs: ['/usr/local/share/workspace/extensions', '/usr/share/workspace/extensions'],
+    extraRoots: ['/opt/spin/extensions'],
+    userDir: '/home/user/.local/share/workspace/bar/extensions',
+};
+check('classifyExtensionSource distinguishes builtin, system, extra, user, and unknown',
+    classifyExtensionSource('/usr/lib/workspace/workspace-bar/extensions/clock@workspace', roots) === 'builtin'
+    && classifyExtensionSource('/usr/share/workspace/extensions/distro@vendor', roots) === 'system'
+    && classifyExtensionSource('/opt/spin/extensions/custom@spin', roots) === 'extra'
+    && classifyExtensionSource('/home/user/.local/share/workspace/bar/extensions/mine@user', roots) === 'user'
+    && classifyExtensionSource('', roots) === 'unknown'
+    && classifyExtensionSource('/tmp/unlisted/ext', roots) === 'unknown');
+check('normalizeExtension preserves system, extra, user, builtin, and defaults missing/other to unknown',
+    normalizeExtension({ uuid: 'a', source: 'system' }).source === 'system'
+    && normalizeExtension({ uuid: 'b', source: 'extra' }).source === 'extra'
+    && normalizeExtension({ uuid: 'c', source: 'user' }).source === 'user'
+    && normalizeExtension({ uuid: 'd', source: 'builtin' }).source === 'builtin'
+    && normalizeExtension({ uuid: 'e' }).source === 'unknown'
+    && normalizeExtension({ uuid: 'f', source: 'bogus' }).source === 'unknown');
 
 const snap = buildBarInspection(
     [
