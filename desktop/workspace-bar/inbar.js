@@ -24,7 +24,6 @@ import Gdk from 'gi://Gdk?version=4.0';
 
 import {
     reorderSeq,
-    removeSpacer,
     patchSpacer,
     extHide,
     extMoveToSlot,
@@ -477,7 +476,7 @@ export function attachInbar({ app, LayerShell, window, overlay, slots, packed, s
 
             const rm = menuItem({ label: 'Remove' }, { destructive: true });
             rm.connect('clicked', () => {
-                if (!apply(removeSpacer(currentItems(), hit.spacerIndex))) return; // keep the menu
+                if (!insert.removeSpacerAt(hit.spacerIndex)) return; // keep the menu
                 close();
             });
             box.append(rm);

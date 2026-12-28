@@ -19,6 +19,16 @@ if (gapAfterEdit(center, previous, remaining, false) !== null) throw Error('Sepa
 if (gapAfterEdit(end, previous, remaining, true) !== end) throw Error('An existing gap stays selected');
 if (gapAfterEdit(center, previous, [end], true) !== null) throw Error('Both gaps were removed');
 
+// Removing spacer 0 reuses its gap key for spacer 1, now after the clock.
+const first = { _slot: 'end', _at: 'end/spacer:0' };
+const second = { _slot: 'end', _at: 'end/spacer:1' };
+const edge = { _slot: 'end', _at: 'end/^' };
+const before = [edge, first, end, second];
+const after = [edge, end, first];
+if (gapAfterEdit(second, before, after, false, 0) !== first) throw Error('Keep the gap after the remaining spacer');
+if (gapAfterEdit(first, before, after, false, 0) !== edge) throw Error('Merge gaps around a removed spacer');
+if (gapAfterEdit(end, before, after, false, 0) !== end) throw Error('Keep the gap after the clock');
+
 const row = new Gtk.Box();
 const overlay = new Gtk.Overlay({ child: row });
 const slots = { start: new Gtk.Box(), center: new Gtk.Box(), end: new Gtk.Box() };
