@@ -197,10 +197,16 @@ export function parseStat(text) {
     };
 }
 
+/** VmRSS in kB from /proc/<pid>/status text, or null when absent or unreadable. */
+export function parseRssKbOrNull(statusText) {
+    if (typeof statusText !== 'string' || !statusText) return null;
+    const m = statusText.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    return m ? Number(m[1]) : null;
+}
+
 /** VmRSS in kB from /proc/<pid>/status text, or 0. */
 export function parseRssKb(statusText) {
-    const m = statusText.match(/^VmRSS:\s+(\d+)\s+kB/m);
-    return m ? Number(m[1]) : 0;
+    return parseRssKbOrNull(statusText) ?? 0;
 }
 
 /**
@@ -638,7 +644,8 @@ export class Sampler {
                 eventCpu = init.peakCpu;
                 measured = init.measured;
             }
-            const rssKb = parseRssKb(this._readStatus(p.pid));
+            const measuredRssKb = parseRssKbOrNull(this._readStatus(p.pid));
+            const rssKb = measuredRssKb ?? 0;
 
             // Read smaps_rollup for new processes, when VmRSS moved by >1% (>= 16 kB),
             // or when this pid's round-robin slot comes up.
@@ -661,9 +668,9 @@ export class Sampler {
             const peakPssKb = pssKb !== null
                 ? (prev?.peakPssKb !== null && prev?.peakPssKb !== undefined ? Math.max(prev.peakPssKb, pssKb) : pssKb)
                 : (prev?.peakPssKb ?? null);
-            const peakRssKb = prev?.peakRssKb !== null && prev?.peakRssKb !== undefined
-                ? Math.max(prev.peakRssKb, rssKb)
-                : rssKb;
+            const peakRssKb = measuredRssKb !== null
+                ? (prev?.peakRssKb !== null && prev?.peakRssKb !== undefined ? Math.max(prev.peakRssKb, measuredRssKb) : measuredRssKb)
+                : (prev?.peakRssKb ?? null);
             this.prev.set(p.pid, {
                 ticks,
                 at: now,

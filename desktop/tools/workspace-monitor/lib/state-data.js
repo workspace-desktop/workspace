@@ -216,7 +216,7 @@ export function buildBarFallback(configObj, faultsObj, busOwned = false) {
                 continue;
             }
             if (typeof it.uuid !== 'string' || !it.uuid) continue;
-            const rec = faultExt[it.uuid];
+            const rec = Object.hasOwn(faultExt, it.uuid) ? faultExt[it.uuid] : null;
             const q = !!(rec && rec.quarantined);
             const enabled = it.enabled !== false;
             extensions.push({

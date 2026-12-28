@@ -19,6 +19,7 @@ export const BAR_INSPECT_XML = `
 </node>`;
 
 const SLOT_ORDER = { start: 0, center: 1, end: 2 };
+const VALID_SLOTS = new Set(['start', 'center', 'end']);
 const VALID_CODES = new Set(['crashed', 'slow', 'load-failed', 'quarantined']);
 const VALID_MODES = new Set(['bar', 'dock', 'floating', 'free']);
 
@@ -80,6 +81,53 @@ export function classifyExtensionSource(dir, { builtinDir = '', systemDirs = [],
 }
 
 /**
+ * Collect read-only extension inspection records from an ExtensionHost without
+ * inventing default placements for unmounted extensions that omit overrides.
+ */
+export function collectHostExtensionInspect({
+    exts,
+    knownDirs,
+    placement,
+    names,
+    optIn,
+    loading,
+    autoMount,
+    ledger,
+    roots,
+}) {
+    const uuids = new Set([...exts.keys(), ...knownDirs.keys(), ...placement.keys()]);
+    const out = [];
+    for (const uuid of uuids) {
+        const e = exts.get(uuid);
+        const p = placement.get(uuid);
+        const dir = e?.dir ?? knownDirs.get(uuid) ?? '';
+        const st = ledger ? ledger.strikes(uuid) : { hard: 0, soft: 0, quarantined: false, reason: '' };
+        const mounted = exts.has(uuid);
+        const enabled = p ? p.enabled : (autoMount && !optIn.has(uuid)) || mounted;
+        const rawSlot = (e && e.mountedSlot) || (p && p.slot) || (e && e.manifest?.position) || null;
+        const slot = typeof rawSlot === 'string' && VALID_SLOTS.has(rawSlot) ? rawSlot : null;
+        const order = (e && Number.isFinite(e.widget?._barOrder) ? e.widget._barOrder : null)
+            ?? (p && Number.isFinite(p.order) ? p.order : null)
+            ?? (e && Number.isFinite(e.manifest?.order) ? e.manifest.order : null);
+        out.push({
+            uuid,
+            name: (e && e.manifest?.name) || names.get(uuid) || uuid,
+            slot,
+            order,
+            mounted,
+            enabled,
+            loading: loading.has(uuid),
+            source: classifyExtensionSource(dir, roots),
+            quarantined: st.quarantined,
+            quarantineCode: st.quarantined ? classifyQuarantineCode(st.reason) : '',
+            hardStrikes: st.hard,
+            softStrikes: st.soft,
+        });
+    }
+    return out;
+}
+
+/**
  * Normalize a single extension inspection record into a stable, JSON-safe shape.
  */
 export function normalizeExtension(ext) {
@@ -96,8 +144,8 @@ export function normalizeExtension(ext) {
     return {
         uuid: typeof ext?.uuid === 'string' ? ext.uuid : '',
         name: typeof ext?.name === 'string' && ext.name ? ext.name : (ext?.uuid ?? ''),
-        slot: typeof ext?.slot === 'string' && ext.slot ? ext.slot : 'start',
-        order: Number.isFinite(ext?.order) ? ext.order : 0,
+        slot: typeof ext?.slot === 'string' && VALID_SLOTS.has(ext.slot) ? ext.slot : null,
+        order: Number.isFinite(ext?.order) ? ext.order : null,
         state,
         mounted,
         enabled,
@@ -116,13 +164,15 @@ export function normalizeExtension(ext) {
 export function buildBarInspection(barEntries = [], extras = {}) {
     const bars = [];
     const quarantinedMap = new Map();
+    const slotRank = (s) => (s !== null && Object.hasOwn(SLOT_ORDER, s) ? SLOT_ORDER[s] : 9);
+    const orderRank = (o) => (Number.isFinite(o) ? o : Number.MAX_SAFE_INTEGER);
 
     for (const b of barEntries) {
         if (!b || typeof b !== 'object') continue;
         const exts = Array.isArray(b.extensions)
             ? b.extensions.map(normalizeExtension).sort((a, c) =>
-                (SLOT_ORDER[a.slot] ?? 9) - (SLOT_ORDER[c.slot] ?? 9)
-                || a.order - c.order
+                slotRank(a.slot) - slotRank(c.slot)
+                || orderRank(a.order) - orderRank(c.order)
                 || a.uuid.localeCompare(c.uuid))
             : [];
 

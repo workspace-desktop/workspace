@@ -6,6 +6,7 @@ import {
     isAgentCgroup,
     parseStat,
     parseRssKb,
+    parseRssKbOrNull,
     parsePssKb,
     parseSmapsRollup,
     parseUnit,
@@ -356,6 +357,53 @@ check('no previous sample is not same process', sameProcess(undefined, { startti
         rssOnlyExit?.peakPssKb === null
         && rssOnlyExit.peakRssKb === 32768
         && rssOnlyLabel.includes('32.0 MB RSS'));
+}
+
+// Missing VmRSS keeps peakRssKb null so CPU-notable exits print "mem n/a" instead of "0.0 MB RSS"
+{
+    check('parseRssKbOrNull returns null on missing or empty status text',
+        parseRssKbOrNull('') === null
+        && parseRssKbOrNull('Name: foo\n') === null
+        && parseRssKbOrNull('VmRSS:\t 1234 kB\n') === 1234);
+
+    let nowSec = 300.0;
+    let uptimeSec = 3000.0;
+    let current = [];
+    const noMemSampler = new Sampler({
+        scan: () => current,
+        readStatus: () => '',
+        readRollup: () => '',
+        readUptime: () => `${uptimeSec.toFixed(2)} 0.00\n`,
+        nowFn: () => nowSec,
+    });
+
+    noMemSampler.tick();
+
+    // Tick 2: short-lived CPU burst (0.4s old, 40 ticks => 100%) whose memory files vanished mid-scan.
+    nowSec = 301.0;
+    uptimeSec = 3001.0;
+    current = [{
+        pid: 802, comm: 'workspace-scrat', argv: ['/usr/lib/workspace/workspace-scratch', 'run'],
+        unit: 'workspace-scratch.service', name: 'workspace-scratch', kind: 'rust', role: 'scratch cleaner',
+        stat: { state: 'R', ppid: 1, utime: 35, stime: 5, threads: 1, starttime: 300060 },
+    }];
+    noMemSampler.tick();
+
+    // Tick 3: process exited.
+    nowSec = 302.0;
+    uptimeSec = 3002.0;
+    current = [];
+    const r3 = noMemSampler.tick();
+    const burstNoMemExit = r3.recentExits.find((e) => e.pid === 802);
+    const label = burstNoMemExit ? formatRecentExit(burstNoMemExit) : '';
+    check('CPU burst with unreadable status and rollup keeps peakPssKb and peakRssKb null',
+        burstNoMemExit
+        && Math.abs(burstNoMemExit.peakCpu - 100) < 1e-6
+        && burstNoMemExit.peakPssKb === null
+        && burstNoMemExit.peakRssKb === null
+        && label.includes('peak 100% CPU')
+        && label.includes('mem n/a')
+        && !label.includes('0.0 MB RSS'));
 }
 
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }

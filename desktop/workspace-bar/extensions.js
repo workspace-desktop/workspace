@@ -31,7 +31,7 @@ import { FaultLedger, LOAD_FAILED, crumbMark, crumbClear, crumbDrop, crumbReadSt
 import { openUriOnCore, spawnArgvOnCore, spawnOnCore } from '../workspace-launcher/apps.js';
 import { isDotName, pickInstallDirs } from './install-dirs.js';
 import { snapshotEntries } from './menuentry.js';
-import { classifyExtensionSource, classifyQuarantineCode } from './inspect.js';
+import { classifyQuarantineCode, collectHostExtensionInspect } from './inspect.js';
 
 const BAR_API_VERSION = 1;
 const POSITIONS = ['start', 'center', 'end'];
@@ -1246,35 +1246,25 @@ export class ExtensionHost {
 
     // Read-only snapshot of extension state for Bar1.Inspect (no settings or raw exception strings).
     inspectState() {
-        const l = _ledger;
-        const extensions = this.listExtensions().map((item) => {
-            const e = this._exts.get(item.uuid);
-            const dir = e?.dir ?? this._knownDirs.get(item.uuid) ?? '';
-            const st = l ? l.strikes(item.uuid) : { hard: 0, soft: 0, quarantined: false, reason: '' };
-            return {
-                uuid: item.uuid,
-                name: item.name,
-                slot: item.currentSlot,
-                order: item.currentOrder,
-                mounted: item.mounted,
-                enabled: item.enabled,
-                loading: this._loading.has(item.uuid),
-                source: classifyExtensionSource(dir, {
+        return {
+            autoMount: this._autoMount,
+            spacers: this._spacers.length,
+            extensions: collectHostExtensionInspect({
+                exts: this._exts,
+                knownDirs: this._knownDirs,
+                placement: this._placement,
+                names: this._names,
+                optIn: this._optIn,
+                loading: this._loading,
+                autoMount: this._autoMount,
+                ledger: _ledger,
+                roots: {
                     builtinDir: BUILTIN_DIR,
                     systemDirs: SYSTEM_DIRS,
                     extraRoots: EXTRA_ROOTS,
                     userDir: USER_DIR,
-                }),
-                quarantined: st.quarantined,
-                quarantineCode: st.quarantined ? classifyQuarantineCode(st.reason) : '',
-                hardStrikes: st.hard,
-                softStrikes: st.soft,
-            };
-        });
-        return {
-            autoMount: this._autoMount,
-            spacers: this._spacers.length,
-            extensions,
+                },
+            }),
         };
     }
 

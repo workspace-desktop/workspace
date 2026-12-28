@@ -9,6 +9,7 @@ import {
     buildBarInspection,
     classifyExtensionSource,
     classifyQuarantineCode,
+    collectHostExtensionInspect,
     exportBarInspector,
     normalizeExtension,
     normalizeMargin,
@@ -49,6 +50,12 @@ const norm = normalizeExtension({
 check('normalizeExtension keeps metadata and drops settings',
     norm.uuid === 'clock@workspace' && norm.state === 'mounted' && norm.source === 'builtin' && norm.softStrikes === 1 && !('settings' in norm) && !('quarantineReason' in norm));
 
+const omittedNorm = normalizeExtension({ uuid: 'media@workspace', mounted: false, enabled: false });
+const protoNorm = normalizeExtension({ uuid: 'proto@user', slot: '__proto__', mounted: false, enabled: false });
+check('normalizeExtension keeps omitted and invalid slots null and omitted order null',
+    omittedNorm.slot === null && omittedNorm.order === null
+    && protoNorm.slot === null && protoNorm.order === null);
+
 // Extension root provenance classification & normalization
 const roots = {
     builtinDir: '/usr/lib/workspace/workspace-bar/extensions',
@@ -70,6 +77,57 @@ check('normalizeExtension preserves system, extra, user, builtin, and defaults m
     && normalizeExtension({ uuid: 'd', source: 'builtin' }).source === 'builtin'
     && normalizeExtension({ uuid: 'e' }).source === 'unknown'
     && normalizeExtension({ uuid: 'f', source: 'bogus' }).source === 'unknown');
+
+const hostExts = collectHostExtensionInspect({
+    exts: new Map([
+        ['clock@workspace', {
+            dir: '/usr/lib/workspace/workspace-bar/extensions/clock@workspace',
+            manifest: { name: 'Clock', position: 'center', order: 0 },
+            mountedSlot: 'center',
+            widget: { _barOrder: 2 },
+        }],
+    ]),
+    knownDirs: new Map([
+        ['media@workspace', '/usr/lib/workspace/workspace-bar/extensions/media@workspace'],
+        ['tray@workspace', '/usr/lib/workspace/workspace-bar/extensions/tray@workspace'],
+    ]),
+    placement: new Map([
+        ['tray@workspace', { enabled: false, slot: 'end', order: 4 }],
+    ]),
+    names: new Map([
+        ['media@workspace', 'Media'],
+        ['tray@workspace', 'Tray'],
+    ]),
+    optIn: new Set(['media@workspace']),
+    loading: new Set(),
+    autoMount: true,
+    ledger: null,
+    roots,
+});
+const hostMedia = hostExts.find((e) => e.uuid === 'media@workspace');
+const hostTray = hostExts.find((e) => e.uuid === 'tray@workspace');
+const hostClock = hostExts.find((e) => e.uuid === 'clock@workspace');
+check('collectHostExtensionInspect leaves omitted unmounted placement null and preserves explicit overrides',
+    hostMedia?.mounted === false && hostMedia.slot === null && hostMedia.order === null && hostMedia.source === 'builtin'
+    && hostTray?.mounted === false && hostTray.slot === 'end' && hostTray.order === 4
+    && hostClock?.mounted === true && hostClock.slot === 'center' && hostClock.order === 2);
+
+const mixedOrderSnap = buildBarInspection([
+    {
+        key: 'top@DP-1',
+        id: 'top',
+        extensions: [
+            { uuid: 'media@workspace', name: 'Media', slot: null, order: null, mounted: false, enabled: false },
+            { uuid: 'tray@workspace', name: 'Tray', slot: 'end', order: 1, mounted: true, enabled: true },
+            { uuid: 'bad@user', name: 'Bad Ext', slot: 'start', order: 0, mounted: false, enabled: true },
+            { uuid: 'clock@workspace', name: 'Clock', slot: 'center', order: 0, mounted: true, enabled: true },
+        ],
+    },
+]);
+check('buildBarInspection sorts explicit slots before null unmounted placement',
+    mixedOrderSnap.bars[0].extensions.map((e) => `${e.uuid}:${e.slot}`).join(',')
+    === 'bad@user:start,clock@workspace:center,tray@workspace:end,media@workspace:null'
+    && mixedOrderSnap.bars[0].extensions[3].order === null);
 
 const snap = buildBarInspection(
     [
