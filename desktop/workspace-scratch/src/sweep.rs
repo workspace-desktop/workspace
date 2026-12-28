@@ -421,9 +421,9 @@ struct Item {
     state: DefaultHasher,
     /// During the permission change, also count just what the preview saw.
     visible: Option<DefaultHasher>,
-    /// Renaming the top folder changes only its own ctime. Compare its
-    /// contents with the preview using the ctime checked before the rename.
-    before_rename: Option<(i64, u64)>,
+    /// Use the original name for Git registrations and the original ctime
+    /// for the preview fingerprint after claiming the top folder.
+    before_rename: Option<(PathBuf, LinkState)>,
 }
 
 impl Item {
@@ -787,8 +787,10 @@ impl Run<'_> {
             item.read = item.read.max(st.st_atime);
         }
         let mut entry = st;
-        if let Some(changed) = item.before_rename.take() {
-            (entry.st_ctime, entry.st_ctime_nsec) = changed;
+        if depth == 0 {
+            if let Some((_, before)) = &item.before_rename {
+                (entry.st_ctime, entry.st_ctime_nsec) = before.changed;
+            }
         }
         Item::hash_entry(&entry, &mut item.state);
         if let Some((why, reason)) = self.reason(&st) {
@@ -895,7 +897,9 @@ impl Run<'_> {
     /// Never offer to skip that check if we cannot verify the registration.
     fn check_git(&self, root: &File, fd: &File, git: Git, item: &mut Item) -> Result<()> {
         let end = self.start + Duration::from_secs(limit());
-        if let Err(e) = worktree::check_idle(fd, root, &item.at, end) {
+        let original = item.before_rename.as_ref().map(|(path, _)| path.as_path());
+        let marker = if self.loose { "" } else { &self.cfg.marker };
+        if let Err(e) = worktree::check_idle(fd, root, &item.at, marker, original, end) {
             if self.forced || git == Git::Cache {
                 return Err(e);
             }
@@ -1295,7 +1299,7 @@ impl Run<'_> {
         path: &Path,
         fd: &File,
         seen: Option<u64>,
-        renamed: Option<&Stat>,
+        renamed: Option<(&Path, &Stat)>,
     ) -> Result<()> {
         let uses = self
             .uses
@@ -1307,7 +1311,8 @@ impl Run<'_> {
         self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
         self.report.others = self.report.others.max(uses.others);
         let mut item = Item {
-            before_rename: renamed.map(|st| LinkState::from(st).changed),
+            before_rename: renamed
+                .map(|(old, st)| (self.cfg.folder.join(old), LinkState::from(st))),
             ..Item::default()
         };
         self.inspect(fd, &mut item)?;
@@ -1456,7 +1461,7 @@ impl Run<'_> {
                 // A save deep inside can leave the top folder unchanged.
                 // Only start deleting once the old path can no longer be used.
                 self.verify(parent, &claimed, fd)?;
-                self.recheck(&claimed, fd, Some(seen), Some(before))?;
+                self.recheck(&claimed, fd, Some(seen), Some((path, before)))?;
             }
         }
         self.erase(parent, &claimed, fd, before, depth)

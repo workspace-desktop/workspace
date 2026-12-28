@@ -848,6 +848,66 @@ fn linked_head_and_late_head_change() {
 }
 
 #[test]
+fn registration_pointer_visible() {
+    in_home("sweep::tests::stuck::registration_pointer_visible", || {
+        let f = Fixture::new();
+        let tree = f.worktree("tree");
+        put(&tree.join("tracked"), "unsaved");
+        let marked = f.mark("tree");
+        let name = "delete-me--tree";
+        let offer = f.kept(name).1.unwrap();
+        let pointer = f.home.join("repo/.git/worktrees/tree/gitdir");
+        let valid = fs::read(&pointer).unwrap();
+        for bad in [
+            "",
+            "\n",
+            "broken",
+            "a/.git\nb/.git\n",
+            "a\0/.git",
+            "/elsewhere/.git",
+            "../../../../Scratch/wrong/.git\n",
+        ] {
+            put(&pointer, bad);
+            assert!(f.kept(name).1.is_none(), "offered {bad:?}");
+            assert_eq!(f.confirm(&offer).ready, 0, "{bad:?}");
+            assert_eq!(
+                fs::read_to_string(marked.join("tracked")).unwrap(),
+                "unsaved"
+            );
+        }
+        fs::write(&pointer, valid).unwrap();
+        assert_eq!(f.press(name).ready, 1);
+    });
+}
+
+#[test]
+fn registration_pointer_hidden() {
+    in_home("sweep::tests::stuck::registration_pointer_hidden", || {
+        let f = Fixture::new();
+        f.worktree("tree");
+        let marked = f.mark("tree");
+        let name = "delete-me--tree";
+        let pointer = f.home.join("repo/.git/worktrees/tree/gitdir");
+        put(&pointer, "");
+        set(&marked, 0);
+        let offer = f.kept(name).1.unwrap();
+        assert!(offer.partial);
+        refused(&f.confirm(&offer), "registration");
+        assert_eq!(mode(&marked), 0);
+        set(&marked, 0o700);
+        assert!(marked.join("tracked").exists());
+        put(&pointer, "../../../../Scratch/tree/.git\n");
+        put(
+            &marked.join(".git"),
+            "gitdir: ../../repo/.git/worktrees/tree\n",
+        );
+        set(&marked, 0);
+        assert_eq!(f.press(name).ready, 1);
+        assert!(!marked.exists() && pointer.exists());
+    });
+}
+
+#[test]
 fn pipe_in_registration_metadata() {
     in_home("sweep::tests::stuck::pipe_in_registration_metadata", || {
         let f = Fixture::new();

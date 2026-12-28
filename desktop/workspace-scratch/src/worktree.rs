@@ -257,17 +257,36 @@ fn check_refs(dir: &File, end: Instant) -> Result<()> {
     git_files(dir, Path::new("refs"), 0, end, true)
 }
 
-/// Git may read these itself. Only a linked checkout needs both pointers.
-fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
-    let readable =
-        |dir: &File, name: &str, required: bool| match child(dir, Path::new(name), OFlags::PATH) {
-            Err(e) if !required && e.kind() == ErrorKind::NotFound => Ok(()),
-            fd => open_regular(&fd?).map(drop),
-        };
+/// A linked worktree's registration must point back to a checkout.
+/// Marking the checkout can leave the old path missing.
+fn checkout_file(admin: &File) -> Result<PathBuf> {
+    let file = child(admin, Path::new("gitdir"), OFlags::PATH)?;
+    let mut text = String::new();
+    open_regular(&file)?.take(16385).read_to_string(&mut text)?;
+    check(text.len() <= 16384, UNKNOWN)?;
+    let value = text.strip_suffix('\n').unwrap_or(&text);
+    check(
+        !value.contains(['\0', '\n', '\r']) && value.ends_with("/.git"),
+        UNKNOWN,
+    )?;
+    Ok(PathBuf::from(value))
+}
+
+/// Check Git's files before calling Git. Return the checkout pointer for a linked worktree.
+fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<Option<PathBuf>> {
+    let readable = |dir: &File, name: &str| match child(dir, Path::new(name), OFlags::PATH) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        fd => open_regular(&fd?).map(drop),
+    };
     let linked = settings::exists(dir, "commondir")?;
     check_refs(dir, end)?;
-    readable(dir, "gitdir", linked)?;
-    readable(dir, "index", false)?;
+    let checkout = if linked {
+        Some(checkout_file(dir)?)
+    } else {
+        readable(dir, "gitdir")?;
+        None
+    };
+    readable(dir, "index")?;
     check_includes(path, dir, !linked && path.ends_with(".git"), end)?;
     let shared;
     let repository = if linked {
@@ -287,7 +306,7 @@ fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
         dir
     };
     for name in ["packed-refs", "shallow", "info/grafts"] {
-        readable(repository, name, false)?;
+        readable(repository, name)?;
     }
     git_files(repository, Path::new("objects"), 0, end, false)?;
     // Alternate object stores can in turn name more stores outside this one.
@@ -295,7 +314,7 @@ fn check_metadata(path: &Path, dir: &File, end: Instant) -> Result<()> {
         !settings::exists(repository, "objects/info/alternates")?,
         UNKNOWN,
     )?;
-    Ok(())
+    Ok(checkout)
 }
 
 fn unused_dir(admin: &File, reason: &str) -> Result<()> {
@@ -440,9 +459,56 @@ fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<
     })
 }
 
+fn check_checkout(old: &Path, path: &Path, rest: &Path, marker: &str) -> Result<()> {
+    // A worktree may have been registered through an area's bind mount.
+    // Compare open parent directories even when marking broke the old path.
+    let old_dir = old
+        .parent()
+        .filter(|dir| dir.ends_with(rest))
+        .and_then(|dir| dir.ancestors().nth(rest.components().count()))
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    let old_parent = old_dir.parent().ok_or_else(|| Error::other(UNKNOWN))?;
+    let parent = path.parent().ok_or_else(|| Error::other(UNKNOWN))?;
+    let a = fstat(directory(old_parent)?)?;
+    let b = fstat(directory(parent)?)?;
+    let same_name = old_dir.file_name() == path.file_name();
+    check(
+        old.ends_with(".git")
+            && old.is_absolute()
+            && a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+            && (same_name || !old.try_exists()?),
+        UNKNOWN,
+    )?;
+    let recorded = old_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    let marked = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(marker))
+        .ok_or_else(|| Error::other(UNKNOWN))?;
+    check(
+        same_name
+            || marked == recorded
+            || marked
+                .strip_prefix(recorded)
+                .is_some_and(|s| s.starts_with('-')),
+        UNKNOWN,
+    )
+}
+
 /// Check a clone or worktree even when the user accepted the loss of its commits.
 /// The worktree registration lives outside the item. Never change it here.
-pub fn check_idle(git: &File, item: &File, at: &Path, end: Instant) -> Result<()> {
+pub fn check_idle(
+    git: &File,
+    item: &File,
+    at: &Path,
+    marker: &str,
+    original: Option<&Path>,
+    end: Instant,
+) -> Result<()> {
     let busy = "Git is using this repository.";
     let info = git.metadata()?;
     if info.is_dir() {
@@ -462,7 +528,14 @@ pub fn check_idle(git: &File, item: &File, at: &Path, end: Instant) -> Result<()
         .join(admin);
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
-    check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))?;
+    if let Some(pointer) = check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))? {
+        let rest = at.parent().ok_or_else(|| Error::other(unknown))?;
+        let root = original
+            .or_else(|| checkout.ancestors().nth(at.components().count()))
+            .ok_or_else(|| Error::other(unknown))?;
+        check_checkout(&path.join(pointer), root, rest, marker)
+            .map_err(|_| Error::other(unknown))?;
+    }
     unused_dir(&dir, busy)
 }
 
@@ -646,43 +719,7 @@ impl Worktree {
         )?;
         let identity = file_id(&directory(&admin)?)?;
         let old = PathBuf::from(line(&admin.join("gitdir"))?);
-        // A worktree may have been registered through an area's bind mount.
-        // Compare open parent directories even when marking broke the old path.
-        let old_dir = old
-            .parent()
-            .filter(|dir| dir.ends_with(rest))
-            .and_then(|dir| dir.ancestors().nth(rest.components().count()))
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        let old_parent = old_dir.parent().ok_or_else(|| Error::other(UNKNOWN))?;
-        let parent = path.parent().ok_or_else(|| Error::other(UNKNOWN))?;
-        let a = fstat(directory(old_parent)?)?;
-        let b = fstat(directory(parent)?)?;
-        let same_name = old_dir.file_name() == path.file_name();
-        check(
-            old.ends_with(".git")
-                && old.is_absolute()
-                && a.st_dev == b.st_dev
-                && a.st_ino == b.st_ino
-                && (same_name || !old.try_exists()?),
-            UNKNOWN,
-        )?;
-        let recorded = old_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        let marked = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix(marker))
-            .ok_or_else(|| Error::other(UNKNOWN))?;
-        check(
-            same_name
-                || marked == recorded
-                || marked
-                    .strip_prefix(recorded)
-                    .is_some_and(|s| s.starts_with('-')),
-            UNKNOWN,
-        )?;
+        check_checkout(&old, path, rest, marker)?;
         unused(&admin, end)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
