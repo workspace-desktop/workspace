@@ -8,7 +8,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import { utf16ToCharMapper, workspaceFileEntries, workspaceWatchList } from './state-data.js';
+import { prepareConfigDocument, utf16ToCharMapper, workspaceFileEntries, workspaceWatchList } from './state-data.js';
 import { watchPaths } from '../../../workspace-theme/config-path.js';
 
 const MAX_VIEW_BYTES = 512 * 1024;
@@ -46,12 +46,8 @@ function fmtSize(bytes) {
  * Format a JSON string cleanly while returning validation status.
  */
 export function formatJsonText(raw) {
-    try {
-        const parsed = JSON.parse(raw);
-        return { ok: true, text: `${JSON.stringify(parsed, null, 2)}\n`, error: null };
-    } catch (e) {
-        return { ok: false, text: raw, error: e?.message ?? 'Invalid JSON' };
-    }
+    const doc = prepareConfigDocument(raw, 'json');
+    return { ok: doc.ok, text: doc.displayText, error: doc.error };
 }
 
 export const ConfigView = GObject.registerClass(
@@ -63,6 +59,7 @@ export const ConfigView = GObject.registerClass(
             this.dirty = true;
             this.entries = configEntries();
             this.activeEntry = this.entries[0];
+            this.rawText = null;
             this.currentText = '';
             this.baseStatus = '';
             this.toCharOffset = (i) => i;
@@ -260,6 +257,7 @@ export const ConfigView = GObject.registerClass(
             try {
                 info = Gio.File.new_for_path(entry.path).query_info('standard::type,standard::size,time::modified', Gio.FileQueryInfoFlags.NONE, null);
             } catch (e) {
+                this.rawText = null;
                 this.currentText = '';
                 this.buffer.set_text(`File does not exist yet:\n${entry.path}\n`, -1);
                 this.badge.set_label('Missing');
@@ -269,6 +267,7 @@ export const ConfigView = GObject.registerClass(
                 return;
             }
             if (info.get_file_type() !== Gio.FileType.REGULAR) {
+                this.rawText = null;
                 this.currentText = '';
                 this.buffer.set_text(`Not a regular file: ${entry.path}\n`, -1);
                 this.badge.set_label('Unreadable');
@@ -278,6 +277,7 @@ export const ConfigView = GObject.registerClass(
                 return;
             }
             if (info.get_size() > MAX_VIEW_BYTES) {
+                this.rawText = null;
                 this.currentText = '';
                 this.buffer.set_text(`File is larger than ${fmtSize(MAX_VIEW_BYTES)} (${fmtSize(info.get_size())}). Open it in an editor.\n`, -1);
                 this.badge.set_label('Too large');
@@ -292,6 +292,7 @@ export const ConfigView = GObject.registerClass(
                 const [, bytes] = GLib.file_get_contents(entry.path);
                 raw = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
             } catch (e) {
+                this.rawText = null;
                 this.currentText = '';
                 this.buffer.set_text(`Could not read ${entry.path}: ${e.message}\n`, -1);
                 this.badge.set_label('Error');
@@ -304,26 +305,25 @@ export const ConfigView = GObject.registerClass(
             const mtime = info.get_modification_date_time();
             const when = mtime ? mtime.format('%H:%M:%S') : '';
 
+            const doc = prepareConfigDocument(raw, entry.kind);
+            this.rawText = doc.copyText;
+            this.currentText = doc.displayText;
+            this.toCharOffset = utf16ToCharMapper(doc.displayText);
+            this.buffer.set_text(doc.displayText, -1);
+
             if (entry.kind === 'json') {
-                const res = formatJsonText(raw);
-                this.currentText = res.text;
-                this.toCharOffset = utf16ToCharMapper(res.text);
-                this.buffer.set_text(res.text, -1);
-                if (res.ok) {
+                if (doc.ok) {
                     this.badge.set_label('Valid JSON');
                     this.badge.add_css_class('monitor-pill-ok');
-                    this._highlightJson(res.text);
+                    this._highlightJson(doc.displayText);
                 } else {
                     this.badge.set_label('Invalid JSON');
                     this.badge.add_css_class('monitor-pill-bad');
                 }
-                const errNote = res.ok ? '' : ` · Parse error: ${res.error}`;
+                const errNote = doc.ok ? '' : ` · Parse error: ${doc.error}`;
                 this.baseStatus = `${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}${errNote}`;
                 this.status.set_label(this.baseStatus);
             } else {
-                this.currentText = raw;
-                this.toCharOffset = utf16ToCharMapper(raw);
-                this.buffer.set_text(raw, -1);
                 this.badge.set_label(entry.kind.toUpperCase());
                 this.badge.add_css_class('monitor-pill-ok');
                 this.baseStatus = `${entry.path} · ${fmtSize(info.get_size())}${when ? ` · updated ${when}` : ''}`;
@@ -402,9 +402,9 @@ export const ConfigView = GObject.registerClass(
         }
 
         copyCurrent() {
-            if (!this.currentText) return;
+            if (this.rawText === null) return;
             try {
-                Gdk.Display.get_default()?.get_clipboard()?.set(this.currentText);
+                Gdk.Display.get_default()?.get_clipboard()?.set(this.rawText);
                 this.status.set_label(`Copied ${this.activeEntry?.name ?? 'file'} to clipboard`);
             } catch (e) { /* clipboard unavailable */ }
         }

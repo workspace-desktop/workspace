@@ -281,7 +281,7 @@ let overviewState = null; // last observed Overview1 stage
 let rebuild = () => {};
 let resetView = () => {}; // the per-open reset when the grid is already built (see show)
 let resetSearch = () => {}; // empties the search field and its results (set in ensureWindow)
-let inspectWindow = () => ({ pageCount: 0, currentPage: 0, folderOpen: false, searchActive: false });
+let inspectWindow = () => ({ pageCount: 0, currentPage: null, folderOpen: false, searchActive: false });
 let gridBuilt = false; // pages exist from a previous open; show() resets instead of rebuilding
 let weSetOverview = false;
 let pendingLaunches = 0;

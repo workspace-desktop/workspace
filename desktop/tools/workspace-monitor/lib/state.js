@@ -15,6 +15,7 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    formatIdleStatus,
     isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
@@ -665,8 +666,7 @@ export const StateView = GObject.registerClass(
                 flow.append(kvChip('Night light', nightText));
                 const idle = Array.isArray(c.IdleStatus) ? c.IdleStatus : null;
                 if (idle) {
-                    const blocker = idle[2] ? String(idle[2]) : 'No wake blocker';
-                    flow.append(kvChip('Idle / awake', blocker));
+                    flow.append(kvChip('Idle / awake', formatIdleStatus(idle)));
                 }
                 const flags = [];
                 if (c.ReducedAnimations) flags.push('Reduced animations');
@@ -729,16 +729,19 @@ export const StateView = GObject.registerClass(
                         css_classes: ['monitor-subcard-title'],
                     }));
                     head.append(pill(`${b.edge} · ${b.mode} · ${b.length}`, 'info'));
-                    head.append(pill(`${b.size || 'auto'} px · margin ${fmtMargin(b.margin)} · reveal: ${b.reveal}`, 'muted'));
+                    head.append(pill(`${b.size ? `${b.size} px` : 'auto'} · margin ${fmtMargin(b.margin)} · reveal: ${b.reveal}`, 'muted'));
                     sub.append(head);
 
-                    const bySlot = { start: [], center: [], end: [] };
+                    const bySlot = { start: [], center: [], end: [], default: [] };
                     for (const ext of (b.extensions ?? [])) {
-                        (bySlot[ext.slot] ?? bySlot.start).push(ext);
+                        const slotKey = ext.slot === 'start' || ext.slot === 'center' || ext.slot === 'end'
+                            ? ext.slot
+                            : 'default';
+                        bySlot[slotKey].push(ext);
                     }
                     const slotGrid = new Gtk.Grid({ column_spacing: 12, row_spacing: 4 });
                     let rowIdx = 0;
-                    for (const [slotKey, slotTitle] of [['start', 'Start'], ['center', 'Center'], ['end', 'End']]) {
+                    for (const [slotKey, slotTitle] of [['start', 'Start'], ['center', 'Center'], ['end', 'End'], ['default', 'Manifest default']]) {
                         const list = bySlot[slotKey];
                         if (!list.length) continue;
                         slotGrid.attach(new Gtk.Label({

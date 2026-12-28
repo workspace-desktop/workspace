@@ -390,12 +390,18 @@ export function initialCpuSample(ticks, starttime, kernelUptimeSecs, sampleInter
     };
 }
 
-/** Format one recent-exit summary without fabricating a 0% peak when CPU was unmeasured. */
+/** Format one recent-exit summary without fabricating a 0% peak or mixing RSS into PSS. */
 export function formatRecentExit(entry) {
     const cpuPart = entry.peakCpu !== null && entry.peakCpu !== undefined
         ? `peak ${entry.peakCpu.toFixed(0)}% CPU`
         : 'CPU n/a';
-    return `${entry.name} (${cpuPart}, ${fmtMb(entry.peakPssKb)}, ${entry.ageSecs}s ago)`;
+    let memPart = 'mem n/a';
+    if (entry.peakPssKb !== null && entry.peakPssKb !== undefined) {
+        memPart = `${fmtMb(entry.peakPssKb)} PSS`;
+    } else if (entry.peakRssKb !== null && entry.peakRssKb !== undefined) {
+        memPart = `${fmtMb(entry.peakRssKb)} RSS`;
+    }
+    return `${entry.name} (${cpuPart}, ${memPart}, ${entry.ageSecs}s ago)`;
 }
 
 /**
@@ -554,12 +560,12 @@ export class Sampler {
         this._readRollup = readRollup ?? ((pid) => readText(`/proc/${pid}/smaps_rollup`) ?? '');
         this._readUptime = readUptime ?? (() => readText('/proc/uptime') ?? '');
         this._nowFn = nowFn ?? (() => GLib.get_monotonic_time() / 1e6);
-        this.prev = new Map(); // pid -> {ticks, at, starttime, name, kind, peakCpu, peakPssKb}
+        this.prev = new Map(); // pid -> {ticks, at, starttime, name, kind, peakCpu, peakPssKb, peakRssKb}
         this.series = new Map(); // pid -> {cpu: number[], pss: number[], priv: number[], rss: number[]}
         this.lastRollup = new Map(); // pid -> {rollup, rssKb, tick}
         this.lastStale = new Map(); // pid -> bool
         this.sharedSeries = []; // totalSharedKb history aligned with tickCount
-        this.recentExits = []; // [{pid, starttime, name, kind, peakCpu, peakPssKb, exitedAt}]
+        this.recentExits = []; // [{pid, starttime, name, kind, peakCpu, peakPssKb, peakRssKb, exitedAt}]
         this.exitTimes = new Map(); // `${pid}:${starttime}` -> exitedAt
         this.cpuEvents = []; // [{at, pid, starttime, name, kind, cpu}] for 2-minute peak attribution
         this.bootSecs = bootTimeSecs();
@@ -571,7 +577,10 @@ export class Sampler {
     _recordExit(pid, info, now) {
         this.exitTimes.set(processKey(pid, info.starttime), now);
         const notableCpu = info.peakCpu !== null && info.peakCpu !== undefined && info.peakCpu >= 5.0;
-        if (notableCpu || info.peakPssKb >= 2048) {
+        const memPeakKb = info.peakPssKb !== null && info.peakPssKb !== undefined
+            ? info.peakPssKb
+            : (info.peakRssKb ?? 0);
+        if (notableCpu || memPeakKb >= 2048) {
             this.recentExits.unshift({
                 pid,
                 starttime: info.starttime,
@@ -579,6 +588,7 @@ export class Sampler {
                 kind: info.kind,
                 peakCpu: info.peakCpu,
                 peakPssKb: info.peakPssKb,
+                peakRssKb: info.peakRssKb ?? null,
                 exitedAt: now,
             });
         }
@@ -648,7 +658,12 @@ export class Sampler {
             if (measured) {
                 peakCpu = peakCpu === null ? eventCpu : Math.max(peakCpu, eventCpu);
             }
-            const peakPssKb = Math.max(prev?.peakPssKb ?? 0, pssKb ?? rssKb);
+            const peakPssKb = pssKb !== null
+                ? (prev?.peakPssKb !== null && prev?.peakPssKb !== undefined ? Math.max(prev.peakPssKb, pssKb) : pssKb)
+                : (prev?.peakPssKb ?? null);
+            const peakRssKb = prev?.peakRssKb !== null && prev?.peakRssKb !== undefined
+                ? Math.max(prev.peakRssKb, rssKb)
+                : rssKb;
             this.prev.set(p.pid, {
                 ticks,
                 at: now,
@@ -657,6 +672,7 @@ export class Sampler {
                 kind: p.kind,
                 peakCpu,
                 peakPssKb,
+                peakRssKb,
             });
 
             if (measured && eventCpu >= 1.0) {

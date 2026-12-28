@@ -290,5 +290,73 @@ check('no previous sample is not same process', sameProcess(undefined, { startti
         burstExit && Math.abs(burstExit.peakCpu - 100) < 1e-6 && formatRecentExit(burstExit).includes('peak 100% CPU'));
 }
 
+// peakPssKb stays separate from RSS when smaps_rollup becomes or stays unreadable
+{
+    let nowSec = 200.0;
+    let uptimeSec = 2000.0;
+    let current = [];
+    let statusByPid = {};
+    let rollupByPid = {};
+    const memSampler = new Sampler({
+        scan: () => current,
+        readStatus: (pid) => statusByPid[pid] ?? '',
+        readRollup: (pid) => rollupByPid[pid] ?? '',
+        readUptime: () => `${uptimeSec.toFixed(2)} 0.00\n`,
+        nowFn: () => nowSec,
+    });
+
+    current = [
+        {
+            pid: 800, comm: 'workspace-bar', argv: ['gjs', '-m', '/usr/lib/workspace/workspace-bar/bar.js'],
+            unit: 'workspace-bar.service', name: 'workspace-bar', kind: 'js', role: 'bars',
+            stat: { state: 'S', ppid: 1, utime: 100, stime: 10, threads: 3, starttime: 100000 },
+        },
+        {
+            pid: 801, comm: 'workspace-shot', argv: ['gjs', '-m', '/usr/lib/workspace/workspace-shot/shot.js'],
+            unit: 'app.slice', name: 'workspace-shot', kind: 'js', role: 'component',
+            stat: { state: 'S', ppid: 1, utime: 50, stime: 5, threads: 2, starttime: 100000 },
+        },
+    ];
+    statusByPid = {
+        800: 'VmRSS:\t 24576 kB\n',
+        801: 'VmRSS:\t 32768 kB\n',
+    };
+    rollupByPid = {
+        800: 'Rss: 24576 kB\nPss: 20480 kB\nPrivate_Clean: 2048 kB\nPrivate_Dirty: 14336 kB\n',
+        801: '',
+    };
+    memSampler.tick();
+
+    // Tick 2: pid 800 grows RSS to 81920 kB (>1% delta forces rollup reread) and rollup becomes unreadable;
+    // pid 801 remains unreadable at 32768 kB RSS.
+    nowSec = 201.0;
+    uptimeSec = 2001.0;
+    statusByPid = {
+        800: 'VmRSS:\t 81920 kB\n',
+        801: 'VmRSS:\t 32768 kB\n',
+    };
+    rollupByPid = { 800: '', 801: '' };
+    memSampler.tick();
+
+    // Tick 3: both exit.
+    nowSec = 202.0;
+    uptimeSec = 2002.0;
+    current = [];
+    const rExit = memSampler.tick();
+    const mixedExit = rExit.recentExits.find((e) => e.pid === 800);
+    const rssOnlyExit = rExit.recentExits.find((e) => e.pid === 801);
+    const mixedLabel = mixedExit ? formatRecentExit(mixedExit) : '';
+    const rssOnlyLabel = rssOnlyExit ? formatRecentExit(rssOnlyExit) : '';
+    check('unreadable smaps_rollup never mixes RSS into peakPssKb',
+        mixedExit?.peakPssKb === 20480
+        && mixedExit.peakRssKb === 81920
+        && mixedLabel.includes('20.0 MB PSS')
+        && !mixedLabel.includes('80.0'));
+    check('RSS-only exit keeps peakPssKb null and labels fallback as RSS',
+        rssOnlyExit?.peakPssKb === null
+        && rssOnlyExit.peakRssKb === 32768
+        && rssOnlyLabel.includes('32.0 MB RSS'));
+}
+
 if (failures) { print(`${failures} failure(s)`); System.exit(1); }
 print('all procs checks passed');

@@ -67,6 +67,10 @@ check('numbered currentPage is preserved when browsing pages',
 const cachedSnap = buildGridInspection({ windowCreated: true, visible: false, shownOnce: true, gridBuilt: true });
 check('cached phase detected after hide', cachedSnap.phase === 'cached');
 
+const startingSnap = buildGridInspection({ windowCreated: false, pageCount: 0, currentPage: 0 });
+check('currentPage is null when pageCount is 0',
+    startingSnap.pageCount === 0 && startingSnap.currentPage === null);
+
 // Live D-Bus export + Inspect call on the private session bus
 const conn = Gio.DBus.session;
 const fakeApp = {

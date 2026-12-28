@@ -48,7 +48,7 @@ export function buildGridInspection(state = {}) {
     const shape = state.shape ?? {};
     const searchActive = Boolean(state.searchActive);
     const pageCount = Number.isFinite(state.pageCount) ? Math.max(0, state.pageCount) : 0;
-    const currentPage = !searchActive && Number.isFinite(state.currentPage)
+    const currentPage = !searchActive && pageCount > 0 && Number.isFinite(state.currentPage)
         ? Math.max(0, state.currentPage)
         : null;
     return {

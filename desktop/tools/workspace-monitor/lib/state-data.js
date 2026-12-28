@@ -180,6 +180,8 @@ export function buildComponentInventory(procs = [], busNames = [], { gridData = 
     return rows;
 }
 
+const VALID_BAR_SLOTS = new Set(['start', 'center', 'end']);
+
 /**
  * Fallback bar summary built from config.json and faults.json when the running
  * workspace-bar predates org.workspacedesktop.Bar1.Inspect or is stopped.
@@ -220,8 +222,8 @@ export function buildBarFallback(configObj, faultsObj, busOwned = false) {
             extensions.push({
                 uuid: it.uuid,
                 name: it.uuid.replace(/@workspace$/, ''),
-                slot: typeof it.slot === 'string' ? it.slot : 'start',
-                order: Number.isFinite(it.order) ? it.order : 0,
+                slot: typeof it.slot === 'string' && VALID_BAR_SLOTS.has(it.slot) ? it.slot : null,
+                order: Number.isFinite(it.order) ? it.order : null,
                 state: q ? 'quarantined' : (enabled ? (busOwned ? 'configured' : 'stopped') : 'disabled'),
                 mounted: false,
                 enabled,
@@ -368,6 +370,32 @@ export function overviewStageName(stage) {
     if (stage === 1) return 'Window Picker';
     if (stage === 2) return 'App Grid';
     return stage === null || stage === undefined ? 'Unknown' : `Stage ${stage}`;
+}
+
+/**
+ * Prepare a config or state document for display and clipboard copy.
+ * JSON files are pretty-printed for display while copyText preserves raw bytes
+ * decoded from disk so large integers and duplicate keys stay intact.
+ */
+export function prepareConfigDocument(raw, kind) {
+    if (kind === 'json') {
+        try {
+            const parsed = JSON.parse(raw);
+            return { ok: true, displayText: `${JSON.stringify(parsed, null, 2)}\n`, copyText: raw, error: null };
+        } catch (e) {
+            return { ok: false, displayText: raw, copyText: raw, error: e?.message ?? 'Invalid JSON' };
+        }
+    }
+    return { ok: true, displayText: raw, copyText: raw, error: null };
+}
+
+/** Format Core1.IdleStatus (`[screenApp, canSuspend, sleepBlocker, inactive]`) for display. */
+export function formatIdleStatus(idle) {
+    if (!Array.isArray(idle)) return 'No wake blocker';
+    const parts = [];
+    if (idle[0]) parts.push(`Screen awake (${String(idle[0])})`);
+    if (idle[2]) parts.push(String(idle[2]));
+    return parts.length ? parts.join(' · ') : 'No wake blocker';
 }
 
 /**

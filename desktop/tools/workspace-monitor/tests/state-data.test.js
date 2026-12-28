@@ -7,11 +7,13 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    formatIdleStatus,
     isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
     parseBarInspectReply,
     parseGridInspectReply,
+    prepareConfigDocument,
     readDesktopWidgets,
     summarizeAgentWorkspaces,
     utf16ToCharMapper,
@@ -100,6 +102,39 @@ const barStopped = buildBarFallback(barCfgFixture, faultsFixture, false);
 check('stopped bar reports mountedCount 0 and stopped state',
     barStopped.source === 'stopped' && barStopped.bars[0].mountedCount === 0
     && barStopped.bars[0].extensions.find((e) => e.uuid === 'clock@workspace')?.state === 'stopped');
+
+// Bar fallback preserves omitted/invalid placement instead of assuming start/0
+const omittedFallback = buildBarFallback({
+    bars: [{
+        id: 'top',
+        enabled: true,
+        items: [
+            { type: 'extension', uuid: 'clock@workspace' },
+            { type: 'extension', uuid: 'bad@user', slot: '__proto__', order: 2 },
+        ],
+    }],
+}, {}, true);
+const omittedClock = omittedFallback.bars[0].extensions.find((e) => e.uuid === 'clock@workspace');
+const invalidSlotExt = omittedFallback.bars[0].extensions.find((e) => e.uuid === 'bad@user');
+check('bar fallback leaves omitted and invalid slots null and omitted order null',
+    omittedClock?.slot === null && omittedClock.order === null
+    && invalidSlotExt?.slot === null && invalidSlotExt.order === 2);
+
+// Raw JSON copy preserves exact integers and duplicate keys while displayText formats
+const trickyJson = '{"id":9007199254740993,"k":1,"k":2}\n';
+const preparedJson = prepareConfigDocument(trickyJson, 'json');
+check('prepareConfigDocument keeps raw JSON bytes for copy while formatting displayText',
+    preparedJson.ok === true
+    && preparedJson.copyText === trickyJson
+    && preparedJson.displayText.includes('\n  "id": ')
+    && preparedJson.displayText !== trickyJson);
+
+// IdleStatus formatting covers screen-wake app and sleep blocker
+check('formatIdleStatus combines screen-wake app and sleep blocker',
+    formatIdleStatus(['firefox', true, '', false]) === 'Screen awake (firefox)'
+    && formatIdleStatus(['', true, 'Updating', false]) === 'Updating'
+    && formatIdleStatus(['firefox', true, 'Updating', false]) === 'Screen awake (firefox) · Updating'
+    && formatIdleStatus(['', true, '', false]) === 'No wake blocker');
 
 // UTF-16 to Unicode code-point mapper for GTK TextBuffer highlighting after emoji
 const emojiText = '{\n  "icon": "📁",\n  "name": "work"\n}';
