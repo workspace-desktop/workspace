@@ -119,7 +119,7 @@ export class Card {
         if (redraw) this.#again();
     }
 
-    /** Draw the shown tree once more. */
+    /** Redraw the shown tree in place, for example after an accent change. */
     redraw() {
         this.#again();
     }

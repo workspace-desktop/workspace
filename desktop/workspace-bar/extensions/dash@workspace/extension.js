@@ -808,7 +808,7 @@ export function enable(ctx) {
             stopAccent = onAccentChange(() => {
                 const kept = [];
                 for (const entry of openAppIcons) {
-                    if (!entry.icon.get_parent()) continue;
+                    if (!entry.icon.is_ancestor(pop)) continue;
                     applyAppIcon(entry.icon, entry.info);
                     kept.push(entry);
                 }

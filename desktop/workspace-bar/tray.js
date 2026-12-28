@@ -16,6 +16,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 import Graphene from 'gi://Graphene';
 
+import { onAccentChange } from '../workspace-theme/accent-icons.js';
 import { FLY, FLY_APART, Spring, easeOut, flight } from './motion.js';
 import { SPACER, partPicture } from './parts.js';
 import { acrossBar, positionAway } from './popover.js';
@@ -83,6 +84,7 @@ export class Tray {
     #shown = 0;
     #closing = false;
     #gone = false;
+    #stopAccent = null;
     #menu = null; // of the bar, open in front of the sheet
 
     /**
@@ -192,6 +194,10 @@ export class Tray {
         card.append(this.#scroll);
         this.#o.parts.forEach((part, i) => this.#addTile(part, i));
         this.#stage.put(card, { x: 0, y: 0, width: WIDTH, height: this.#high });
+        this.#stopAccent = onAccentChange(() => {
+            if (this.#gone) return;
+            for (const tile of this.#tiles.values()) tile.picture.refreshAccent?.();
+        });
     }
 
     #addTile(part, i) {
@@ -476,6 +482,8 @@ export class Tray {
     destroy() {
         if (this.#gone) return;
         this.#gone = this.#closing = true;
+        this.#stopAccent?.();
+        this.#stopAccent = null;
         this.#menu?.popdown();
         for (const end of [...this.#flights]) end();
         this.motion.stop();
