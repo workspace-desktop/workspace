@@ -39,9 +39,30 @@ check('pre-warmed phase reports folder counts and never leaks user folder names'
     prewarm.phase === 'pre-warmed' && prewarm.folderCount === 2 && prewarm.folderAppTotal === 4
     && !('folders' in prewarm) && !JSON.stringify(prewarm).includes('Private Folder Name'));
 
-const openSnap = buildGridInspection({ windowCreated: true, visible: true, shownOnce: true, gridBuilt: true, searchActive: true });
-check('visible phase detected and search text not exposed',
-    openSnap.phase === 'visible' && openSnap.searchActive === true && !('searchText' in openSnap));
+const openSnap = buildGridInspection({
+    windowCreated: true,
+    visible: true,
+    shownOnce: true,
+    gridBuilt: true,
+    pageCount: 3,
+    currentPage: 0,
+    searchActive: true,
+});
+check('visible phase detected, currentPage is null during search, and search text not exposed',
+    openSnap.phase === 'visible' && openSnap.searchActive === true
+    && openSnap.currentPage === null && openSnap.pageCount === 3 && !('searchText' in openSnap));
+
+const pagedSnap = buildGridInspection({
+    windowCreated: true,
+    visible: true,
+    shownOnce: true,
+    gridBuilt: true,
+    pageCount: 3,
+    currentPage: 1,
+    searchActive: false,
+});
+check('numbered currentPage is preserved when browsing pages',
+    pagedSnap.currentPage === 1 && pagedSnap.pageCount === 3 && pagedSnap.searchActive === false);
 
 const cachedSnap = buildGridInspection({ windowCreated: true, visible: false, shownOnce: true, gridBuilt: true });
 check('cached phase detected after hide', cachedSnap.phase === 'cached');

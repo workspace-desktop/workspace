@@ -46,6 +46,11 @@ export function buildGridInspection(state = {}) {
     else if (windowCreated) phase = 'initialized';
 
     const shape = state.shape ?? {};
+    const searchActive = Boolean(state.searchActive);
+    const pageCount = Number.isFinite(state.pageCount) ? Math.max(0, state.pageCount) : 0;
+    const currentPage = !searchActive && Number.isFinite(state.currentPage)
+        ? Math.max(0, state.currentPage)
+        : null;
     return {
         version: 1,
         loaded: true,
@@ -60,10 +65,10 @@ export function buildGridInspection(state = {}) {
         appCount: Number.isFinite(state.appCount) ? Math.max(0, state.appCount) : 0,
         folderCount,
         folderAppTotal,
-        pageCount: Number.isFinite(state.pageCount) ? Math.max(0, state.pageCount) : 0,
-        currentPage: Number.isFinite(state.currentPage) ? Math.max(0, state.currentPage) : 0,
+        pageCount,
+        currentPage,
         folderOpen: Boolean(state.folderOpen),
-        searchActive: Boolean(state.searchActive),
+        searchActive,
         shape: {
             cols: Number.isFinite(shape.cols) ? shape.cols : 0,
             rows: Number.isFinite(shape.rows) ? shape.rows : 0,

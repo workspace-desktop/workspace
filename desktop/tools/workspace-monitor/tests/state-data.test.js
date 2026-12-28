@@ -7,6 +7,7 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
     parseBarInspectReply,
@@ -300,6 +301,44 @@ check('overview stages map cleanly', overviewStageName(0) === 'Hidden' && overvi
         };
         try { rmSym(symRoot); } catch (_) { /* best effort */ }
     }
+}
+
+// Widget host check ignores independent preview render.js and cli.js processes
+{
+    const previewOnly = [{
+        pid: 900,
+        name: 'workspace-widgets',
+        kind: 'js',
+        role: 'component',
+        argv: ['gjs', '-m', '/home/user/.local/lib/workspace/workspace-widgets/render.js'],
+        pssKb: 12000,
+        privateKb: 8000,
+    }];
+    const cliOnly = [{
+        pid: 901,
+        name: 'workspace-widgets',
+        kind: 'js',
+        role: 'component',
+        argv: ['gjs', '-m', '/home/user/.local/lib/workspace/workspace-widgets/cli.js', 'list'],
+        pssKb: 10000,
+        privateKb: 6000,
+    }];
+    const realHost = [{
+        pid: 902,
+        name: 'workspace-widgets',
+        kind: 'js',
+        role: 'component',
+        argv: ['gjs', '-m', '/home/user/.local/lib/workspace/workspace-widgets/widgets.js'],
+        pssKb: 20000,
+        privateKb: 14000,
+    }];
+    check('widget preview render.js and cli.js do not mark widget host as running',
+        isWidgetHostRunning(previewOnly) === false
+        && isWidgetHostRunning(cliOnly) === false
+        && buildComponentInventory(previewOnly, []).find((r) => r.name === 'workspace-widgets')?.status === 'stopped');
+    check('widgets.js host marks widget host as running',
+        isWidgetHostRunning(realHost) === true
+        && buildComponentInventory(realHost, []).find((r) => r.name === 'workspace-widgets')?.status === 'loaded');
 }
 
 // Desktop widgets reader using real workspace-widgets placement schema (column, row, columns, rows)

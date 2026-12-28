@@ -15,6 +15,7 @@ import {
     buildComponentInventory,
     buildGridFallback,
     createRefreshCoalescer,
+    isWidgetHostRunning,
     overviewStageName,
     parseAgentListText,
     parseBarInspectReply,
@@ -194,7 +195,72 @@ function table(columns, rows) {
     return grid;
 }
 
-function jsonExpander(key, title, data, openSet) {
+function formatJsonSafe(data) {
+    try {
+        return JSON.stringify(data, null, 2);
+    } catch (e) {
+        return String(data);
+    }
+}
+
+function scheduleScrollRestore(entry, vVal, hVal) {
+    if (entry.restoreIdle) {
+        GLib.source_remove(entry.restoreIdle);
+        entry.restoreIdle = 0;
+    }
+    const apply = () => {
+        const vadj = entry.scroller.get_vadjustment();
+        const hadj = entry.scroller.get_hadjustment();
+        if (vadj) {
+            const vMax = Math.max(0, vadj.get_upper() - vadj.get_page_size());
+            vadj.set_value(Math.min(vVal, vMax));
+        }
+        if (hadj) {
+            const hMax = Math.max(0, hadj.get_upper() - hadj.get_page_size());
+            hadj.set_value(Math.min(hVal, hMax));
+        }
+    };
+    apply();
+    entry.restoreIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        entry.restoreIdle = 0;
+        if (!entry.torn && entry.exp.get_parent()) apply();
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+function jsonExpander(key, title, data, openSet, cache) {
+    const syncText = (entry) => {
+        const nextText = formatJsonSafe(entry.data);
+        if (entry.filled && entry.text === nextText) return false;
+        const hadText = entry.filled;
+        const vVal = hadText ? entry.scroller.get_vadjustment().get_value() : 0;
+        const hVal = hadText ? entry.scroller.get_hadjustment().get_value() : 0;
+        entry.filled = true;
+        entry.text = nextText;
+        entry.tv.get_buffer().set_text(nextText, -1);
+        if (hadText && (vVal > 0 || hVal > 0)) scheduleScrollRestore(entry, vVal, hVal);
+        return true;
+    };
+
+    const existing = cache?.get(key);
+    if (existing) {
+        const vVal = existing.savedV ?? existing.scroller.get_vadjustment().get_value();
+        const hVal = existing.savedH ?? existing.scroller.get_hadjustment().get_value();
+        existing.savedV = null;
+        existing.savedH = null;
+        const parent = existing.exp.get_parent();
+        if (parent) parent.remove(existing.exp);
+        existing.exp.set_label(title);
+        existing.data = data;
+        if (existing.exp.get_expanded()) {
+            syncText(existing);
+            if (vVal > 0 || hVal > 0) scheduleScrollRestore(existing, vVal, hVal);
+        } else {
+            existing.filled = false;
+        }
+        return existing.exp;
+    }
+
     const exp = new Gtk.Expander({ label: title, expanded: openSet.has(key) });
     exp.add_css_class('monitor-expander');
     const tv = new Gtk.TextView({
@@ -208,15 +274,6 @@ function jsonExpander(key, title, data, openSet) {
         bottom_margin: 6,
     });
     tv.add_css_class('monitor-json-preview');
-    const buildText = () => {
-        if (tv._filled) return;
-        tv._filled = true;
-        try {
-            tv.get_buffer().set_text(JSON.stringify(data, null, 2), -1);
-        } catch (e) {
-            tv.get_buffer().set_text(String(data), -1);
-        }
-    };
     const scroller = new Gtk.ScrolledWindow({
         child: tv,
         hexpand: true,
@@ -225,15 +282,17 @@ function jsonExpander(key, title, data, openSet) {
         propagate_natural_height: true,
     });
     exp.set_child(scroller);
-    if (openSet.has(key)) buildText();
+    const entry = { exp, tv, scroller, data, text: null, filled: false, restoreIdle: 0, savedV: null, savedH: null, torn: false };
+    if (openSet.has(key)) syncText(entry);
     exp.connect('notify::expanded', () => {
         if (exp.get_expanded()) {
             openSet.add(key);
-            buildText();
+            syncText(entry);
         } else {
             openSet.delete(key);
         }
     });
+    cache?.set(key, entry);
     return exp;
 }
 
@@ -269,6 +328,7 @@ export const StateView = GObject.registerClass(
             this._compRowCells = new Map();
             this.pollTimer = 0;
             this.openExpanders = new Set();
+            this.jsonExpanders = new Map();
             this.pathWatcher = null;
             this.refresher = createRefreshCoalescer(
                 (isCurrent) => this._runRefresh(isCurrent),
@@ -506,7 +566,7 @@ export const StateView = GObject.registerClass(
                 GLib.build_filenamev([GLib.get_user_data_dir(), 'workspace', 'widgets']),
                 BUILTIN_WIDGETS_DIR
             );
-            const widgetsRunning = procs.some((p) => p.name === 'workspace-widgets');
+            const widgetsRunning = isWidgetHostRunning(procs);
 
             this.lastSnapshot = {
                 capturedAt: new Date().toISOString(),
@@ -526,6 +586,14 @@ export const StateView = GObject.registerClass(
             };
 
             this.renderComponents(false);
+            // Save scroll offsets and detach cached JSON expanders before
+            // rebuilding cards so selection and scroll survive unchanged polls.
+            for (const entry of this.jsonExpanders.values()) {
+                entry.savedV = entry.scroller.get_vadjustment().get_value();
+                entry.savedH = entry.scroller.get_hadjustment().get_value();
+                const parent = entry.exp.get_parent();
+                if (parent) parent.remove(entry.exp);
+            }
             for (let c = this.dynamicSlot.get_first_child(); c; c = this.dynamicSlot.get_first_child()) {
                 this.dynamicSlot.remove(c);
             }
@@ -540,6 +608,18 @@ export const StateView = GObject.registerClass(
 
             this.dynamicSlot.append(this._buildAgentCard(agentRes));
             this.dynamicSlot.append(this._buildCompositorTablesCard(wsRes, winsRes, outRes));
+
+            // Prune cached expanders whose cards were not rendered in this snapshot.
+            for (const [k, entry] of [...this.jsonExpanders.entries()]) {
+                if (!entry.exp.get_parent()) {
+                    entry.torn = true;
+                    if (entry.restoreIdle) {
+                        GLib.source_remove(entry.restoreIdle);
+                        entry.restoreIdle = 0;
+                    }
+                    this.jsonExpanders.delete(k);
+                }
+            }
 
             this.stamp.set_label(`Updated ${new Date().toLocaleTimeString()}`);
         }
@@ -600,7 +680,7 @@ export const StateView = GObject.registerClass(
                 diagnostics: diagRes.ok ? diagRes.v : diagRes.message,
                 overview: ovRes.ok ? ovRes.v : ovRes.message,
                 core: coreRes.ok ? coreRes.v : coreRes.message,
-            }, this.openExpanders));
+            }, this.openExpanders, this.jsonExpanders));
             return card;
         }
 
@@ -699,7 +779,7 @@ export const StateView = GObject.registerClass(
                 }
             }
 
-            card.append(jsonExpander('bars-json', 'Raw bars JSON', barData, this.openExpanders));
+            card.append(jsonExpander('bars-json', 'Raw bars JSON', barData, this.openExpanders, this.jsonExpanders));
             return card;
         }
 
@@ -723,8 +803,10 @@ export const StateView = GObject.registerClass(
                 ? `${gridData.folderCount ?? 0} (${gridData.folderAppTotal} apps)`
                 : `${gridData.folderCount ?? 0}`;
             flow.append(kvChip('Apps / Folders', `${gridData.appCount ?? '-'} / ${folderSummary}`));
-            if (gridData.pageCount > 0) {
-                flow.append(kvChip('Pages', `${(gridData.currentPage ?? 0) + 1} of ${gridData.pageCount}`));
+            if (gridData.searchActive) {
+                flow.append(kvChip('View', 'Search results'));
+            } else if (gridData.pageCount > 0 && gridData.currentPage !== null && gridData.currentPage !== undefined) {
+                flow.append(kvChip('Pages', `${gridData.currentPage + 1} of ${gridData.pageCount}`));
             }
             if (gridData.shape && gridData.shape.cols > 0) {
                 flow.append(kvChip('Layout', `${gridData.shape.cols}x${gridData.shape.rows} (${gridData.shape.iconPx}px)`));
@@ -736,7 +818,7 @@ export const StateView = GObject.registerClass(
             }
             card.append(flow);
 
-            card.append(jsonExpander('grid-json', 'Raw app grid JSON', gridData, this.openExpanders));
+            card.append(jsonExpander('grid-json', 'Raw app grid JSON', gridData, this.openExpanders, this.jsonExpanders));
             return card;
         }
 
@@ -759,7 +841,7 @@ export const StateView = GObject.registerClass(
                 card.append(table(['Widget', 'Screen', 'Size', 'Grid cell'], rows));
             }
 
-            card.append(jsonExpander('widgets-json', 'Raw widgets JSON', { hostRunning, widgets }, this.openExpanders));
+            card.append(jsonExpander('widgets-json', 'Raw widgets JSON', { hostRunning, widgets }, this.openExpanders, this.jsonExpanders));
             return card;
         }
 
@@ -783,7 +865,7 @@ export const StateView = GObject.registerClass(
                 ]);
                 card.append(table(['Run ID', 'Screen', 'State'], rows));
             }
-            card.append(jsonExpander('agents-json', 'Raw agent workspaces JSON', agentRes.v, this.openExpanders));
+            card.append(jsonExpander('agents-json', 'Raw agent workspaces JSON', agentRes.v, this.openExpanders, this.jsonExpanders));
             return card;
         }
 
@@ -825,7 +907,7 @@ export const StateView = GObject.registerClass(
                     ])
                 ));
             }
-            if (winList) winCard.append(jsonExpander('windows-json', 'Raw windows JSON', winList, this.openExpanders));
+            if (winList) winCard.append(jsonExpander('windows-json', 'Raw windows JSON', winList, this.openExpanders, this.jsonExpanders));
             box.append(winCard);
 
             const outCard = makeCard(
@@ -847,7 +929,7 @@ export const StateView = GObject.registerClass(
                         o.primary ? pill('Primary', 'ok') : '',
                     ])
                 ));
-                outCard.append(jsonExpander('outputs-json', 'Raw outputs JSON', outRes.v, this.openExpanders));
+                outCard.append(jsonExpander('outputs-json', 'Raw outputs JSON', outRes.v, this.openExpanders, this.jsonExpanders));
             }
             box.append(outCard);
 
@@ -866,6 +948,14 @@ export const StateView = GObject.registerClass(
                 GLib.source_remove(this.pollTimer);
                 this.pollTimer = 0;
             }
+            for (const entry of this.jsonExpanders.values()) {
+                entry.torn = true;
+                if (entry.restoreIdle) {
+                    GLib.source_remove(entry.restoreIdle);
+                    entry.restoreIdle = 0;
+                }
+            }
+            this.jsonExpanders.clear();
             for (const id of this.subs) Gio.DBus.session.signal_unsubscribe(id);
             this.subs = [];
             try { this.pathWatcher?.cancel(); } catch (e) { /* already cancelled */ }

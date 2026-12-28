@@ -1370,12 +1370,13 @@ function ensureWindow() {
     // --- rebuild everything (sort bar, pages) ------------------------------------------
     inspectWindow = () => {
         const curName = stack.get_visible_child_name();
+        const searchActive = curName === 'search';
         const curIdx = pageNames.indexOf(curName);
         return {
             pageCount: pageNames.length,
-            currentPage: curIdx >= 0 ? curIdx : 0,
+            currentPage: searchActive || curIdx < 0 ? null : curIdx,
             folderOpen: folderView !== null,
-            searchActive: Boolean(search.get_text()),
+            searchActive,
         };
     };
     resetView = () => {

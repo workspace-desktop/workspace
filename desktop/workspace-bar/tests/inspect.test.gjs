@@ -24,6 +24,8 @@ check('classifyQuarantineCode maps raw errors to safe codes',
     && classifyQuarantineCode('blocked main loop for 400ms') === 'slow'
     && classifyQuarantineCode('callback held the bar 451ms') === 'slow'
     && classifyQuarantineCode('re-enable failed: token=abc123') === 'load-failed'
+    && classifyQuarantineCode('load failed: callback is not defined') === 'load-failed'
+    && classifyQuarantineCode('re-enable failed: crash handler threw') === 'load-failed'
     && classifyQuarantineCode('arbitrary detail') === 'quarantined');
 
 const mObj = normalizeMargin({ top: 4, right: 10, bottom: 4, left: 10 });

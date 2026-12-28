@@ -81,6 +81,18 @@ export function readJsonSafe(path, maxBytes = 512 * 1024) {
     }
 }
 
+/** Whether a sampled process is the desktop widget host (`widgets.js`, not preview `render.js` or `cli.js`). */
+export function isWidgetHostProcess(proc) {
+    if (!proc || proc.name !== 'workspace-widgets') return false;
+    if (!Array.isArray(proc.argv) || proc.argv.length === 0) return false;
+    return proc.argv.some((a) => typeof a === 'string' && /(?:^|\/)workspace-widgets\/widgets\.js$/.test(a));
+}
+
+/** Whether the desktop widget host process is running. */
+export function isWidgetHostRunning(procs = []) {
+    return procs.some(isWidgetHostProcess);
+}
+
 /**
  * Merge live sampled processes with owned session D-Bus names into a complete
  * shell component inventory. Uses live Grid1 phase when available so an opened
@@ -109,7 +121,8 @@ export function buildComponentInventory(procs = [], busNames = [], { gridData = 
     };
 
     for (const spec of KNOWN_COMPONENTS) {
-        const matches = byName.get(spec.name) ?? [];
+        const rawMatches = byName.get(spec.name) ?? [];
+        const matches = spec.name === 'workspace-widgets' ? rawMatches.filter(isWidgetHostProcess) : rawMatches;
         const busOwned = spec.busName ? busSet.has(spec.busName) : null;
         if (matches.length > 0) {
             let status = matches.every((m) => m.role === 'pre-warmed') ? 'pre-warmed' : 'loaded';

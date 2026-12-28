@@ -27,8 +27,15 @@ const VALID_MODES = new Set(['bar', 'dock', 'floating', 'free']);
  */
 export function classifyQuarantineCode(reason) {
     if (!reason || typeof reason !== 'string') return 'quarantined';
-    const r = reason.toLowerCase();
+    const r = reason.trim().toLowerCase();
     if (VALID_CODES.has(r)) return r;
+    // Match structured prefixes produced by extensions.js before scanning
+    // arbitrary exception messages, which may contain words like "callback".
+    if (r === 'load failed' || r.startsWith('load failed:')
+        || r === 're-enable failed' || r.startsWith('re-enable failed:')) {
+        return 'load-failed';
+    }
+    if (r.startsWith('crashed')) return 'crashed';
     if (r.includes('crash')) return 'crashed';
     if (r.includes('slow') || r.includes('jank') || r.includes('block') || r.includes('hang') || r.includes('held') || r.includes('callback')) return 'slow';
     if (r.includes('load') || r.includes('re-enable')) return 'load-failed';
