@@ -417,18 +417,36 @@ export function summarizeAgentWorkspaces({ runs, lockState, listError = null }) 
         return {
             hasRuns: false,
             locked,
+            liveCount: 0,
+            totalCount: 0,
             badgeText: locked ? 'Locked · list unavailable' : 'List unavailable',
             tone: locked ? 'warn' : 'muted',
             emptyText: listError ? `Agent run list unavailable (${listError}).` : 'Agent run list unavailable.',
         };
     }
+    const totalCount = runs.length;
+    const liveCount = runs.filter((r) => r?.state === 'live').length;
+    const hasFailed = runs.some((r) => r?.state === 'cleanup-failed');
+    let badgeText;
+    if (locked) {
+        badgeText = `Locked · ${totalCount} run${totalCount === 1 ? '' : 's'}`;
+    } else if (totalCount === 0) {
+        badgeText = '0 live runs';
+    } else if (liveCount === totalCount) {
+        badgeText = `${liveCount} live run${liveCount === 1 ? '' : 's'}`;
+    } else if (liveCount > 0) {
+        badgeText = `${liveCount} live · ${totalCount} run${totalCount === 1 ? '' : 's'}`;
+    } else {
+        badgeText = `${totalCount} run${totalCount === 1 ? '' : 's'} (0 live)`;
+    }
+    const tone = locked || hasFailed ? 'warn' : (totalCount > 0 ? 'info' : 'muted');
     return {
         hasRuns: true,
         locked,
-        badgeText: locked
-            ? `Locked · ${runs.length} run${runs.length === 1 ? '' : 's'}`
-            : `${runs.length} live run${runs.length === 1 ? '' : 's'}`,
-        tone: locked ? 'warn' : (runs.length > 0 ? 'info' : 'muted'),
+        liveCount,
+        totalCount,
+        badgeText,
+        tone,
         emptyText: 'No active hidden agent screens.',
     };
 }

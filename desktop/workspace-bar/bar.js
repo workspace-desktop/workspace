@@ -589,6 +589,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         // The geometry extensions see (ctx.barEdge / ctx.barSize): tracks every reconcile,
         // INCLUDING live previews — the editor re-arranges the bar before saving, and a
         // dock re-rendering from onBarChanged must see what is actually on screen.
+        let liveCfg = barCfg;
         let liveEdge = barCfg.edge;
         let liveSize = barCfg.size;
         let liveMargin = barCfg.margin;
@@ -734,6 +735,7 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
         let editorRefresh = () => {};
         let closeTray = () => {};
         function reconcileSurface(cfg) {
+            liveCfg = cfg;
             // Orientation follows the edge (top/bottom = horizontal); derive it without
             // the full surface update so spacers re-apply even on an early-return.
             const horiz0 = cfg.edge === 'top' || cfg.edge === 'bottom';
@@ -1079,15 +1081,15 @@ function buildBar(cfg0, home = { connector: null, orphanOf: null }, key = cfg0.i
             inspect() {
                 return {
                     key,
-                    id: barCfg.id,
+                    id: liveCfg.id,
                     connector: home.connector,
                     orphanOf: home.orphanOf,
-                    edge: liveEdge,
-                    mode: barCfg.mode,
-                    length: barCfg.length,
-                    reveal: barCfg.reveal,
-                    size: _lastSize || barCfg.size || 0,
-                    margin: liveMargin,
+                    edge: liveCfg.edge,
+                    mode: liveCfg.mode,
+                    length: liveCfg.length,
+                    reveal: liveCfg.reveal,
+                    size: Number.isFinite(liveCfg.size) ? liveCfg.size : 0,
+                    margin: liveCfg.margin,
                     visible: win.get_visible(),
                     ...host.inspectState(),
                 };

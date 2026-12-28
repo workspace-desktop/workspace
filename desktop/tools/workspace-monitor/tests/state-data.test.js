@@ -164,7 +164,35 @@ check('overview stages map cleanly', overviewStageName(0) === 'Hidden' && overvi
 
     const empty = summarizeAgentWorkspaces({ runs: [], lockState: { locked: false }, listError: null });
     check('agent summary shows 0 live runs only when list actually succeeded',
-        empty.hasRuns === true && empty.badgeText === '0 live runs');
+        empty.hasRuns === true && empty.liveCount === 0 && empty.badgeText === '0 live runs');
+
+    const failedOnly = summarizeAgentWorkspaces({
+        runs: [{ id: 'run-fail', size: '1280x720', state: 'cleanup-failed' }],
+        lockState: { locked: false },
+        listError: null,
+    });
+    check('agent summary does not count cleanup-failed runs as live',
+        failedOnly.liveCount === 0 && failedOnly.totalCount === 1
+        && failedOnly.badgeText === '1 run (0 live)' && failedOnly.tone === 'warn');
+
+    const mixed = summarizeAgentWorkspaces({
+        runs: [
+            { id: 'run-1', size: '1280x720', state: 'live' },
+            { id: 'run-2', size: '1280x720', state: 'starting' },
+        ],
+        lockState: { locked: false },
+        listError: null,
+    });
+    check('agent summary separates live count from non-live runs',
+        mixed.liveCount === 1 && mixed.totalCount === 2 && mixed.badgeText === '1 live · 2 runs');
+
+    const oneLive = summarizeAgentWorkspaces({
+        runs: [{ id: 'run-1', size: '1280x720', state: 'live' }],
+        lockState: { locked: false },
+        listError: null,
+    });
+    check('agent summary labels all-live runs as live runs',
+        oneLive.liveCount === 1 && oneLive.badgeText === '1 live run' && oneLive.tone === 'info');
 }
 
 // Environment overrides for config/state file paths

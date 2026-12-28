@@ -779,7 +779,7 @@ export const StateView = GObject.registerClass(
                 const rows = runs.map((r) => [
                     r.id.length > 12 ? `${r.id.slice(0, 12)}...` : r.id,
                     r.size || '-',
-                    pill(r.state, r.state === 'live' ? 'ok' : 'info'),
+                    pill(r.state, r.state === 'live' ? 'ok' : (r.state === 'cleanup-failed' ? 'bad' : 'info')),
                 ]);
                 card.append(table(['Run ID', 'Screen', 'State'], rows));
             }
