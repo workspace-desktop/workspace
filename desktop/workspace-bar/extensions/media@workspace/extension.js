@@ -43,6 +43,7 @@ const WAVE_FRAME_US = 50_000; // 20 fps while playing and presented; frame-clock
 const WAVE_BAR_COUNT = 4;
 const TITLE_MAX_CHARS = 22;
 const COMPACT_MAX_CHARS = 30;
+const MENU_SUFFIX_MAX = 32;
 const SIZE_CLASSES = ['media-bar-compact', 'media-bar-default', 'media-bar-tall', 'media-bar-vertical'];
 const PLAYER_PROP_KEYS = new Set([
     'PlaybackStatus', 'Metadata', 'Rate', 'CanControl',
@@ -203,6 +204,7 @@ export function enable(ctx) {
     let popoverOrder = '';
     let popoverOpen = false;
     let tickId = 0;
+    let listRetryId = 0;
     const players = new Map(); // busName -> handle
     const waiting = new Set(); // names past MAX_PLAYERS, oldest first
     let active = null; // busName currently shown on the bar
@@ -1174,7 +1176,6 @@ export function enable(ctx) {
         appInfoCache.clear();
     });
 
-    let listRetryId = 0;
     const listPlayers = (attempt = 0) => Gio.DBus.session.call(
         'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'ListNames',
         null, new GLib.VariantType('(as)'), Gio.DBusCallFlags.NONE, -1, cancel,
@@ -1213,18 +1214,21 @@ export function enable(ctx) {
                 const playing = p.status === 'Playing';
                 if (playing ? p.canPause : p.canPlay) {
                     entries.push({
+                        id: `${playing ? 'pause' : 'play'}:${p.busName}:${p.seq}`,
                         label: playing ? 'Pause' : 'Play',
                         activate: () => p.call(playing ? 'Pause' : 'Play'),
                     });
                 }
                 if (p.canGoPrevious) {
                     entries.push({
+                        id: `previous:${p.busName}:${p.seq}`,
                         label: 'Previous track',
                         activate: () => p.call('Previous'),
                     });
                 }
                 if (p.canGoNext) {
                     entries.push({
+                        id: `next:${p.busName}:${p.seq}`,
                         label: 'Next track',
                         activate: () => p.call('Next'),
                     });
@@ -1244,7 +1248,10 @@ export function enable(ctx) {
                 const base = baseNames[i];
                 let labelName = base;
                 if (nameCounts.get(base) > 1) {
-                    const suffix = clampText(pl.title) || pl.busName.slice(MPRIS_PREFIX.length);
+                    const rawSuffix = clampText(pl.title) || pl.busName.slice(MPRIS_PREFIX.length);
+                    const suffix = rawSuffix.length > MENU_SUFFIX_MAX
+                        ? `${rawSuffix.slice(0, MENU_SUFFIX_MAX - 1)}…`
+                        : rawSuffix;
                     labelName = `${base} · ${suffix}`;
                 }
                 const seen = (labelCounts.get(labelName) || 0) + 1;
@@ -1252,11 +1259,12 @@ export function enable(ctx) {
                 if (seen > 1) labelName = `${labelName} (${seen})`;
                 const isPinned = pl.busName === pinnedTarget;
                 entries.push({
+                    id: `${isPinned ? 'unpin' : 'pin'}:${pl.busName}:${pl.seq}`,
                     label: isPinned ? `Unpin ${labelName}` : `Pin ${labelName}`,
                     activate: () => togglePin(pl),
                 });
             }
-            return entries.length ? entries : [{ label: 'No media players running', activate: () => {} }];
+            return entries.length ? entries : [{ id: 'empty', label: 'No media players running', activate: () => {} }];
         },
     };
 }

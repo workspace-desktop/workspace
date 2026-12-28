@@ -11,6 +11,7 @@ import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Soup from 'gi://Soup?version=3.0';
 import system from 'system';
 import * as media from '../extensions/media@workspace/extension.js';
+import { snapshotEntries } from '../menuentry.js';
 
 Gtk.init();
 
@@ -431,7 +432,7 @@ spin(100);
 const makeChromeInstance = (status, title, trackId) => makeFakePlayer({
     [ROOT_IFACE]: {
         Identity: new GLib.Variant('s', 'Chromium'),
-        DesktopEntry: new GLib.Variant('s', 'chromium'),
+        DesktopEntry: new GLib.Variant('s', 'org.workspace.test.FakeBrowser'),
         CanRaise: new GLib.Variant('b', true),
     },
     [PLAYER_IFACE]: {
@@ -517,6 +518,102 @@ popover.popdown();
 spin(100);
 pChrome2.release('org.mpris.MediaPlayer2.chromium.instance202');
 check(until(() => !ext.widget.get_visible()), 'bar hides after chromium instances leave');
+
+// Context menu entries carry stable ids matching inbar.js freshEntry checks so
+// a player exiting or reordering while the menu sits open cannot retarget a click.
+const makeMenuPlayer = (identity, desktopEntry, title, trackId) => makeFakePlayer({
+    [ROOT_IFACE]: {
+        Identity: new GLib.Variant('s', identity),
+        DesktopEntry: new GLib.Variant('s', desktopEntry),
+        CanRaise: new GLib.Variant('b', true),
+    },
+    [PLAYER_IFACE]: {
+        PlaybackStatus: new GLib.Variant('s', 'Playing'),
+        Metadata: new GLib.Variant('a{sv}', {
+            'mpris:trackid': new GLib.Variant('o', trackId),
+            'xesam:title': new GLib.Variant('s', title),
+            'xesam:artist': new GLib.Variant('as', ['Menu']),
+            'mpris:length': new GLib.Variant('x', 90_000_000),
+        }),
+        Position: new GLib.Variant('x', 1_000_000),
+        Rate: new GLib.Variant('d', 1.0),
+        CanControl: new GLib.Variant('b', true),
+        CanPlay: new GLib.Variant('b', true),
+        CanPause: new GLib.Variant('b', true),
+        CanSeek: new GLib.Variant('b', false),
+        CanGoNext: new GLib.Variant('b', true),
+        CanGoPrevious: new GLib.Variant('b', true),
+    },
+});
+const pMenuA = makeMenuPlayer('Menu A', 'org.workspace.test.FakeMenuA', 'Track A', '/org/example/menu/a');
+const pMenuB = makeMenuPlayer('Menu B', 'org.workspace.test.FakeMenuB', 'Track B', '/org/example/menu/b');
+pMenuA.own('org.mpris.MediaPlayer2.menua');
+check(until(() => ext.widget.get_visible() && titleLabel.get_label() === 'Track A'),
+    'first playing menu test player leads');
+pMenuB.own('org.mpris.MediaPlayer2.menub');
+spin(150);
+const menuOpened = snapshotEntries(ext.contextMenu());
+check(menuOpened[0]?.label === 'Pause' && menuOpened[0]?.id?.startsWith('pause:org.mpris.MediaPlayer2.menua:'),
+    'context menu pause entry carries active player bus and seq id');
+pMenuA.release('org.mpris.MediaPlayer2.menua');
+check(until(() => titleLabel.get_label() === 'Track B'),
+    'second menu test player takes over after first exits');
+const menuAfterExit = snapshotEntries(ext.contextMenu());
+check(menuAfterExit[0]?.label === 'Pause' && menuAfterExit[0]?.id !== menuOpened[0]?.id
+    && menuAfterExit[0]?.id?.startsWith('pause:org.mpris.MediaPlayer2.menub:'),
+    'pause entry id changes when active player exits while menu is open');
+pMenuB.release('org.mpris.MediaPlayer2.menub');
+check(until(() => !ext.widget.get_visible()), 'bar hides after menu exit test players leave');
+
+const longSharedTitle = 'Shared Track Title That Exceeds Thirty Two Characters Easily';
+const pDup1 = makeChromeInstance('Paused', longSharedTitle, '/org/example/dup/1');
+const pDup2 = makeChromeInstance('Playing', longSharedTitle, '/org/example/dup/2');
+pDup1.own('org.mpris.MediaPlayer2.chromium.instance301');
+spin(150);
+pDup2.own('org.mpris.MediaPlayer2.chromium.instance302');
+check(until(() => {
+    const entries = snapshotEntries(ext.contextMenu());
+    return ext.widget.get_visible()
+        && titleLabel.get_label() === longSharedTitle
+        && entries[0]?.id?.startsWith('pause:org.mpris.MediaPlayer2.chromium.instance302:')
+        && entries.filter((e) => e.id?.startsWith('pin:')).length === 2;
+}), 'playing duplicate-title chromium instance leads');
+const dupOpened = snapshotEntries(ext.contextMenu());
+const dupPinIdx = dupOpened.findIndex((e) => e.id?.startsWith('pin:'));
+const dupPinEntries = dupOpened.filter((e) => e.id?.startsWith('pin:'));
+check(dupPinIdx >= 0 && dupPinEntries.length === 2
+    && dupPinEntries[0].id !== dupPinEntries[1].id
+    && dupPinEntries[0].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance302:')
+    && dupPinEntries[1].id.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance301:'),
+    'duplicate-title chromium pin entries carry distinct bus and seq ids');
+const maxDupLabelLen = 'Pin Chromium · '.length + 32 + 4;
+check(dupPinEntries.every((e) => e.label.length <= maxDupLabelLen && e.label.includes('…')),
+    'disambiguated context menu labels cap long track titles');
+
+pDup1.props[PLAYER_IFACE].PlaybackStatus = new GLib.Variant('s', 'Playing');
+pDup2.props[PLAYER_IFACE].PlaybackStatus = new GLib.Variant('s', 'Paused');
+pDup1.changed({ PlaybackStatus: pDup1.props[PLAYER_IFACE].PlaybackStatus });
+pDup2.changed({ PlaybackStatus: pDup2.props[PLAYER_IFACE].PlaybackStatus });
+until(() => snapshotEntries(ext.contextMenu())[0]?.id?.startsWith('pause:org.mpris.MediaPlayer2.chromium.instance301:'));
+const dupSwapped = snapshotEntries(ext.contextMenu());
+check(dupSwapped[dupPinIdx]?.label === dupOpened[dupPinIdx]?.label
+    && dupSwapped[dupPinIdx]?.id !== dupOpened[dupPinIdx]?.id
+    && dupSwapped[dupPinIdx]?.id?.startsWith('pin:org.mpris.MediaPlayer2.chromium.instance301:'),
+    'reordered identical-title pin entry keeps label but changes id');
+
+dupSwapped[dupPinIdx].activate();
+spin(100);
+const dupAfterPin = snapshotEntries(ext.contextMenu());
+const pinnedDupEntry = dupAfterPin.find((e) => e.id?.startsWith('unpin:org.mpris.MediaPlayer2.chromium.instance301:'));
+check(Boolean(pinnedDupEntry), 'pinning changes entry id prefix from pin to unpin');
+pinnedDupEntry.activate();
+spin(100);
+const [okDupPin, dupPinBytes] = GLib.file_get_contents(`${tmpDir}/pinned-player`);
+check(okDupPin && new TextDecoder().decode(dupPinBytes).trim() === '',
+    'unpinning duplicate-title instance clears persisted pinned-player file');
+pDup1.release('org.mpris.MediaPlayer2.chromium.instance301');
+pDup2.release('org.mpris.MediaPlayer2.chromium.instance302');
+check(until(() => !ext.widget.get_visible()), 'bar hides after duplicate-title instances leave');
 
 // An initial empty GetAll dictionary must be retried so properties that appear
 // without a PropertiesChanged signal become visible on the bar.
