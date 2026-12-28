@@ -1395,12 +1395,18 @@ impl Run<'_> {
                 git = Some(self.repositories(path, fd, repos.list, self.loose)?);
             }
         }
-        for worktree in git.iter().flat_map(|repos| &repos.worktrees) {
+        let worktrees = git
+            .as_ref()
+            .map_or(&[][..], |repos| repos.worktrees.as_slice());
+        for worktree in worktrees {
             worktree.unchanged()?;
         }
         #[cfg(test)]
         if let Some(save) = tests::BEFORE_CLAIM.take() {
             save();
+        }
+        for worktree in worktrees {
+            worktree.check_registration(fd)?;
         }
         let confirmed = if self.forced { seen } else { None };
         if let Err(e) = self.claim(parent, path, fd, before, 0, confirmed) {

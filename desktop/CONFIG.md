@@ -296,7 +296,12 @@ folders below. The item goes when nothing in them is the only copy of
 somebody's work.
 
 * A worktree needs a commit that another branch or a remote contains, and no
-  Git refs of its own. Cleanup also removes its registration.
+  Git refs of its own. Automatic cleanup requires absolute paths in both
+  directions and removes the registration. **Delete anyway** also accepts
+  valid relative paths and leaves the registration in place.
+  The registration's `gitdir` file must contain one path ending in `/.git`
+  that points back to the checkout. Workspace accounts for a renamed
+  checkout or parent folder when it checks this path.
   If Workspace cannot verify a linked worktree's registration, it keeps
   the worktree and hides **Delete anyway**. Examples include a second
   `commondir` in the shared repository, an alternate object store, a

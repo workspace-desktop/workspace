@@ -908,6 +908,70 @@ fn damaged_branch() {
     });
 }
 
+#[test]
+fn late_registration_change() {
+    in_home("sweep::tests::repos::late_registration_change", || {
+        let f = Fixture::new();
+        let tree = f.worktree("tree");
+        fs::set_permissions(&tree, Permissions::from_mode(0o555)).unwrap();
+        let marked = f.mark("tree");
+        let pointer = f.home.join("repo/.git/worktrees/tree/gitdir");
+        let original = fs::read(&pointer).unwrap();
+        let other = format!("{}/other/.git\n", f.home.display());
+        let result = f.late("tree", || fs::write(&pointer, other.as_bytes()).unwrap());
+        assert!(marked.join("tracked").exists());
+        assert_eq!(result.unwrap_err().to_string(), CHANGED);
+        assert_eq!(fs::read(&pointer).unwrap(), other.as_bytes());
+        assert_eq!(
+            fs::metadata(&marked).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        // It can also change while another checkout in the same item is checked.
+        fs::write(&pointer, &original).unwrap();
+        let late = pointer.clone();
+        BEFORE_CLAIM.set(Some(Box::new(move || fs::write(late, other).unwrap())));
+        let report = f.clean();
+        assert_eq!(report.ready, 0, "{:?}", report.items);
+        assert!(marked.join("tracked").exists());
+        fs::write(&pointer, original).unwrap();
+        assert_eq!(f.clean().ready, 1);
+        assert!(!marked.exists() && !pointer.exists());
+    });
+}
+
+#[test]
+fn late_registration_forward() {
+    in_home("sweep::tests::repos::late_registration_forward", || {
+        let f = Fixture::new();
+        let other = fs::read(f.worktree("other").join(".git")).unwrap();
+        let tree = f.worktree("tree");
+        fs::set_permissions(&tree, Permissions::from_mode(0o555)).unwrap();
+        let marked = f.mark("tree");
+        let pointer = marked.join(".git");
+        let original = fs::read(&pointer).unwrap();
+        // A save just after the scan must stop cleanup before it reaches any tracked files.
+        let late = pointer.clone();
+        let data = other.clone();
+        BEFORE_CLAIM.set(Some(Box::new(move || {
+            fs::write(&late, data).unwrap();
+            fs::File::open(late)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now() + 7200))
+                .unwrap();
+        })));
+        let report = f.clean();
+        assert_eq!(report.ready, 0, "{:?}", report.items);
+        assert!(marked.join("tracked").exists());
+        assert_eq!(
+            fs::metadata(&marked).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(fs::read(&pointer).unwrap(), other);
+        fs::write(&pointer, original).unwrap();
+        assert_eq!(f.clean().ready, 1);
+    });
+}
+
 /// Something changes between the check and the end of a long one.
 #[test]
 fn late_changes() {

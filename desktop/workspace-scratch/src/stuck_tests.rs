@@ -901,6 +901,11 @@ fn registration_pointer_hidden() {
             &marked.join(".git"),
             "gitdir: ../../repo/.git/worktrees/tree\n",
         );
+        // A relative registration can still include a file by its full path.
+        let repo = f.home.join("repo");
+        let extra = repo.join(".git/extra");
+        put(&extra, "[user]\n name = Test\n");
+        git(&repo, &["config", "include.path", extra.to_str().unwrap()]);
         set(&marked, 0);
         assert_eq!(f.press(name).ready, 1);
         assert!(!marked.exists() && pointer.exists());

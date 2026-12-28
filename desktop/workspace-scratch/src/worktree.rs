@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub struct Worktree {
+    gitfile: PathBuf,
     common: PathBuf,
     admin: PathBuf,
     identity: String,
@@ -198,11 +199,12 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
     check(refs.is_empty(), "{} has Git refs of its own.")
 }
 
-/// Fails while Git is in the middle of something.
-pub fn unused(admin: &Path, end: Instant) -> Result<()> {
+/// Refuse a busy repository. For a linked worktree, return its checkout pointer.
+pub fn unused(admin: &Path, end: Instant) -> Result<Option<PathBuf>> {
     let fd = directory(admin)?;
-    check_metadata(admin, &fd, end)?;
-    unused_dir(&fd, "Git is using {}.")
+    let checkout = check_metadata(admin, &fd, end)?;
+    unused_dir(&fd, "Git is using {}.")?;
+    Ok(checkout)
 }
 
 /// A symbolic ref can send Git to a pipe outside the refs we checked.
@@ -528,6 +530,9 @@ pub fn check_idle(
         .join(admin);
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
+    // Resolve ".." in a relative pointer before comparing absolute includes.
+    let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .map_err(|_| Error::other(unknown))?;
     if let Some(pointer) = check_metadata(&path, &dir, end).map_err(|_| Error::other(unknown))? {
         let rest = at.parent().ok_or_else(|| Error::other(unknown))?;
         let root = original
@@ -718,14 +723,14 @@ impl Worktree {
             UNKNOWN,
         )?;
         let identity = file_id(&directory(&admin)?)?;
-        let old = PathBuf::from(line(&admin.join("gitdir"))?);
+        let old = unused(&admin, end)?.ok_or_else(|| Error::other(UNKNOWN))?;
         check_checkout(&old, path, rest, marker)?;
-        unused(&admin, end)?;
         no_submodules(&admin)?;
         no_own_refs(&admin, end)?;
         let state = state(&admin)?;
         let oid = head(&admin, end)?;
         let worktree = Self {
+            gitfile: rest.join(".git"),
             common,
             admin,
             identity,
@@ -756,10 +761,22 @@ impl Worktree {
         Ok(refs.lines().any(|name| name != own))
     }
 
-    /// The registration is outside the item, so only this sees a change there.
+    /// A registration can change while we check the other worktrees in
+    /// the item. Check both pointers once more before claiming the item.
+    pub fn check_registration(&self, item: &File) -> Result<()> {
+        let gitfile = child(item, &self.gitfile, OFlags::PATH)?;
+        let dir = directory(&self.admin)?;
+        check(
+            registration(&gitfile)? == self.admin
+                && file_id(&dir)? == self.identity
+                && checkout_file(&dir)? == self.old,
+            CHANGED,
+        )
+    }
+
     pub fn unchanged(&self) -> Result<()> {
         // `git reset --soft` only moves the branch.
-        let same = unused(&self.admin, self.end).is_ok()
+        let same = unused(&self.admin, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
             && no_submodules(&self.admin).is_ok()
             && no_own_refs(&self.admin, self.end).is_ok()
             && self.state == state(&self.admin)?
@@ -770,9 +787,7 @@ impl Worktree {
     pub fn prune(self) -> Result<()> {
         let msg = "Deleted the worktree. Check its Git registration.";
         check(
-            self.identity == file_id(&directory(&self.admin)?)?
-                && !self.old.try_exists()?
-                && self.old == Path::new(&line(&self.admin.join("gitdir"))?),
+            self.identity == file_id(&directory(&self.admin)?)? && !self.old.try_exists()?,
             msg,
         )?;
         self.unchanged()?;
@@ -807,7 +822,7 @@ impl Worktree {
                     OFlags::PATH | OFlags::DIRECTORY,
                 )?)? == self.identity
                     // Git can have written there up to the rename, and to the other branches.
-                    && unused(&moved, self.end).is_ok()
+                    && unused(&moved, self.end).is_ok_and(|old| old.as_ref() == Some(&self.old))
                     && no_submodules(&moved).is_ok()
                     && no_own_refs(&moved, self.end).is_ok()
                     && self.state == state(&moved)?
