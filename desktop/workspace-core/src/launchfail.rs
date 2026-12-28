@@ -236,12 +236,12 @@ impl Failure {
     /// The file helper checks the file again before exec. A refusal at
     /// that point has the same result as one at the first check.
     fn retryable(&self) -> bool {
-        !self.argv.is_empty()
-            && !(self.code == 126
-                && self
-                    .argv
-                    .get(1)
-                    .is_some_and(|arg| arg == crate::runfile::RUN_FILE_ARG))
+        let refused = self.code == 126
+            && self
+                .argv
+                .get(1)
+                .is_some_and(|arg| arg == crate::runfile::RUN_FILE_ARG);
+        !(self.argv.is_empty() || refused)
     }
 
     /// How it ended, in one sentence.
@@ -251,7 +251,6 @@ impl Failure {
             _ if self.pid == 0 && !self.message.is_empty() => self.message.clone(),
             _ if self.pid == 0 => "The shell could not start a process for it.".into(),
             (0, 126) => format!("{program} can't be run as a program."),
-            (0, 127) => format!("{program} or something it needs is missing."),
             (0, code) => format!("It ended right away with exit code {code}."),
             (libc::SIGSEGV | libc::SIGBUS | libc::SIGILL, _) => {
                 format!("It crashed (signal {}).", self.signal)
@@ -682,7 +681,11 @@ mod tests {
         );
         assert_eq!(f(1, 3, 0).how(), "It ended right away with exit code 3.");
         assert_eq!(f(1, 0, libc::SIGSEGV).how(), "It crashed (signal 11).");
-        assert!(f(1, 127, 0).how().starts_with("foo or something"));
+        // An incompatible library can also produce exit code 127.
+        assert_eq!(
+            f(1, 127, 0).how(),
+            "It ended right away with exit code 127."
+        );
     }
 
     #[test]
