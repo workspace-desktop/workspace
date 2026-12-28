@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 // These wait for no promise while they run.
-const FINE = ['workspace-launcher/launch-error.js', 'workspace-shot/output-chooser.js', 'workspace-shot/rec-indicator.js'];
+const FINE = ['workspace-shot/output-chooser.js', 'workspace-shot/rec-indicator.js'];
 
 const cache = new Map();
 const source = (file) => {

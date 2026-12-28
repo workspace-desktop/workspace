@@ -5,6 +5,7 @@ import { website, websites, draft, threadRoute } from '../destinations.js';
 import { listThreads } from '../t3.js';
 import { listAgents, handOffUri, places } from '../registry.js';
 import { handOff, launch } from '../ask.js';
+import { helper, openDraft, quoted } from '../troubleshoot.js';
 
 function check(value, why) { if (!value) throw Error(why); }
 async function run() {
@@ -36,6 +37,50 @@ echo '[{"title":"Real","threadId":"id","link":"[Real](t3-thread://v2/env/id)"},{
     config(false);
     const agents = Object.fromEntries((await listAgents()).map(a => [a.id, a]));
     const t3 = agents['t3-code'];
+    const choose = (id, localOnly = false) => write(GLib.getenv('WORKSPACE_CONFIG'),
+        JSON.stringify({ agent: { default: id, localOnly } }));
+    for (const id of [null, 'missing', 'codex', 'local', 'web-claude', 'chatgpt', 'claude-desktop', 'jan']) {
+        choose(id);
+        check(!await helper(), 'no local troubleshooting with ' + id);
+    }
+    choose('claude-code');
+    const cli = await helper();
+    check(cli?.id === 'claude-code', 'a command line assistant can help');
+    const stop = new Gio.Cancellable();
+    let question = '';
+    const aborted = await openDraft(cli, 'Read only', text => { question = text; stop.cancel(); }, stop);
+    check(question === 'Read only' && !aborted.ok && !read(calls), 'a CLI with a URL handler still uses the clipboard and respects cancellation');
+    choose('t3-code');
+    const shown = await helper();
+    check(shown?.id === 't3-code', 'T3 Code can help');
+    const hostile = 'a"\n\u202e\u{e0001}b';
+    check(JSON.parse(quoted(hostile)) === hostile && !/[\p{C}\p{Zl}]/u.test(quoted(hostile)), 'one quoted field');
+    let copiedHelp = '';
+    const help = (recipient = shown, cancel = null) =>
+        openDraft(recipient, 'Check ' + quoted(hostile), text => { copiedHelp = text; }, cancel);
+    check(!(await help(null)).ok && !(await help({ ...shown, path: '/different' })).ok
+        && !copiedHelp && !read(calls), 'reject a missing or relocated recipient');
+    choose('t3-code', true);
+    check(!await helper() && !(await help()).ok && !copiedHelp && !read(calls), 'local only applies after the button appeared');
+    choose('claude-code');
+    check(!(await help()).ok && !copiedHelp && !read(calls), 'do not switch recipients');
+    choose('t3-code');
+    const stopped = new Gio.Cancellable();
+    stopped.cancel();
+    check((await help(shown, stopped)).error === 'Cancelled.' && !copiedHelp && !read(calls), 'a closed question stays private');
+    const closing = new Gio.Cancellable();
+    const closingDraft = help(shown, closing);
+    closing.cancel();
+    check((await closingDraft).error === 'Cancelled.' && !copiedHelp && !read(calls), 'closing during lookup also cancels');
+    const window = new Gio.Cancellable();
+    const timedOut = await openDraft(shown, 'Check', () => new Promise(() => {}), window);
+    check(!timedOut.ok && !window.is_cancelled() && !read(calls), 'a copy timeout leaves the window usable');
+    const helpResult = await help();
+    check(helpResult.ok && helpResult.text.includes('Paste') && copiedHelp === 'Check ' + quoted(hostile), 'copy a draft');
+    for (let i = 0; i < 100 && !read(calls); i++) await sleep(10);
+    check(read(calls) === 't3code|', 'no question in the URL or process arguments');
+    GLib.unlink(calls);
+    config(false);
     const threads = await listThreads('/a project', new Gio.Cancellable());
     check(threads.length === 1 && threads[0].route === 'env/id', 'only real, addressable threads');
     check(threadRoute('https://app.t3.codes/threads/env/id') === 'env/id' && !threadRoute('t3code://threads/../id'), 'thread link');

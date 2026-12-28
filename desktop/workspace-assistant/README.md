@@ -8,6 +8,7 @@ the user starts it. Settings, the Magic Cursor and later error messages use it.
 | `config.js` | Reads and patches the `agent` section of `config.json`. Pure. |
 | `registry.js` | Lists the assistants found on this computer. |
 | `ask.js` | Asks one assistant one question, with an optional picture. |
+| `troubleshoot.js` | Rechecks the selected coding assistant before copying a question and opening the assistant. The user pastes and sends it. |
 
 ## registry.js
 
