@@ -492,6 +492,7 @@ impl Fixture {
             start: Instant::now(),
             cursor: Default::default(),
             visited: Cell::new(0),
+            checked_at: now() as i64,
             cutoff: 0,
             read_delay: 0,
             watch: Default::default(),

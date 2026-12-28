@@ -55,7 +55,13 @@ impl Fixture {
     fn press(&self, name: &str) -> Report {
         let offer = self.kept(name).1.expect(name);
         assert_eq!(offer.path, name);
-        force(&self.wish(&offer.path, &offer.seen)).unwrap()
+        self.confirm(&offer)
+    }
+
+    fn confirm(&self, offer: &Offer) -> Report {
+        let (original, root, drive) = super::super::ready(&self.cfg).unwrap();
+        let target = self.wish(&offer.path, &offer.seen);
+        force_in(&target, original, root, drive, &moment(now() + 7200)).unwrap()
     }
 }
 
@@ -313,7 +319,7 @@ fn forced_items_go() {
             assert_eq!(offer.git, *git, "{name}: {reason}");
             assert_eq!(offer.partial, reason == UNREADABLE, "{name}");
             assert!(offer.bytes > 0 || offer.partial, "{name}");
-            let report = force(&f.wish(&offer.path, &offer.seen)).unwrap();
+            let report = f.confirm(&offer);
             assert_eq!(report.ready, 1, "{:?}", report.items);
             assert_eq!(report.skipped, 0);
             assert_eq!(report.items.len(), 1);
@@ -356,7 +362,7 @@ fn preview_pages() {
         assert_eq!(offer.path, last.items[0].0);
         assert!(offer.partial && !offer.git);
         assert!(preview(&f.cfg, u64::MAX).unwrap().items.is_empty());
-        assert_eq!(force(&f.wish(&offer.path, &offer.seen)).unwrap().ready, 1);
+        assert_eq!(f.confirm(offer).ready, 1);
         assert!(!f.folder.join(&offer.path).exists());
         assert_eq!(preview(&f.cfg, 0).unwrap().items, first.items);
     });
@@ -612,6 +618,134 @@ fn private_group_permissions() {
 }
 
 #[test]
+fn external_checkout() {
+    in_home("sweep::tests::stuck::external_checkout", || {
+        let f = Fixture::new();
+        let name = "delete-me--far";
+        let path = f.clone("far", &[]);
+        git(
+            &path,
+            &["config", "core.worktree", f.home.to_str().unwrap()],
+        );
+        let marked = f.mark("far");
+        assert!(f.kept(name).1.is_none());
+        assert_eq!(force(&f.target(name)).unwrap().ready, 0);
+        assert_eq!(f.clean().ready, 0);
+        set(&marked.join(".git"), 0o000);
+        refused(&f.press(name), "checkout");
+        assert!(marked.join(".git/HEAD").exists());
+        let other = f.clone("other", &[]);
+        git(&other, &["config", "extensions.worktreeConfig", "true"]);
+        put(
+            &other.join(".git/config.worktree"),
+            "[Core]\n WorkTree = ../../..\n",
+        );
+        f.mark("other");
+        assert!(f.kept("delete-me--other").1.is_none());
+
+        let cache = f.folder.join("delete-me--cache");
+        put(
+            &cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        let cached = f.clone("delete-me--cache/git/checkouts/project", &[]);
+        symlink(&f.home, cached.join("outside")).unwrap();
+        git(&cached, &["config", "core.worktree", "../outside"]);
+        assert!(f.kept("delete-me--cache").1.is_none());
+        assert_eq!(f.clean().ready, 0);
+        assert!(cached.join(".git/HEAD").exists());
+
+        // A config include can contain the same setting. Never open it for an override.
+        let included = f.clone("included", &[]);
+        put(&f.home.join("more"), "[core]\n worktree = ../../..\n");
+        git(
+            &included,
+            &[
+                "config",
+                "include.path",
+                f.home.join("more").to_str().unwrap(),
+            ],
+        );
+        f.mark("included");
+        assert!(f.kept("delete-me--included").1.is_none());
+    });
+}
+
+#[test]
+fn interrupted_submodule_cleanup() {
+    in_home("sweep::tests::stuck::interrupted_submodule_cleanup", || {
+        let f = Fixture::new();
+        let saved = f.home.join("saved");
+        git(&f.home, &["init", "-q", "--template=", "saved"]);
+        git(
+            &saved,
+            &["init", "-q", "--bare", "--template=", ".git/modules/sub"],
+        );
+        put(
+            &saved.join(".git/modules/sub/config"),
+            "[core]\n worktree = ../../../sub\n",
+        );
+        put(&saved.join("sub/.git"), "gitdir: ../.git/modules/sub\n");
+        put(&saved.join("sub/file"), "mine");
+        let name = "delete-me--project";
+        let marked = f.folder.join(name);
+        let mut cuts = 0;
+        loop {
+            assert!(Command::new("cp")
+                .arg("-a")
+                .args([&saved, &marked])
+                .status()
+                .unwrap()
+                .success());
+            if f.cut(&marked, cuts, true) {
+                break;
+            }
+            let report = if f.kept(name).1.is_some() {
+                f.press(name)
+            } else {
+                f.clean()
+            };
+            assert_eq!(report.ready, 1, "cut {cuts}: {:?}", report.items);
+            assert!(!marked.exists() && !pending(&f.cfg).unwrap());
+            cuts += 1;
+        }
+        assert!(cuts > 10, "{cuts}");
+    });
+}
+
+#[test]
+fn pipe_in_registration() {
+    in_home("sweep::tests::stuck::pipe_in_registration", || {
+        let f = Fixture::new();
+        let checkout = f.worktree("tree");
+        set(&checkout, 0o555);
+        f.mark("tree");
+        let admin = f.home.join("repo/.git/worktrees/tree");
+        let fifo = admin.join("local/wait");
+        pipe(&fifo);
+        let mut writer = Command::new("/usr/bin/bash")
+            .args(["-c", "echo x > \"$1\"", "x"])
+            .arg(&fifo)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let report = f.clean();
+        let waiting = writer.try_wait().unwrap().is_none();
+        if waiting {
+            writer.kill().unwrap();
+            writer.wait().unwrap();
+        }
+        assert!(waiting && fifo.exists() && admin.join("HEAD").exists());
+        assert_eq!(
+            (report.ready, report.prune_failed),
+            (1, 1),
+            "{:?}",
+            report.items
+        );
+    });
+}
+
+#[test]
 fn git_override_checks() {
     in_home("sweep::tests::stuck::git_override_checks", || {
         let f = Fixture::new();
@@ -771,7 +905,14 @@ fn forced_on_a_drive() {
             };
             let config = rustix::fs::stat(settings::config()).unwrap();
             let root = directory(&f.folder).unwrap();
-            force_in(&target, config, root, Some(f.drive())).unwrap()
+            force_in(
+                &target,
+                config,
+                root,
+                Some(f.drive()),
+                &moment(now() + 7200),
+            )
+            .unwrap()
         };
         // Shared folders keep what other programs may look for by its name.
         f.put("tmp/delete-me--a/file");
@@ -815,6 +956,11 @@ fn changes_while_opening() {
         put(&top.join("closed/file"), "hidden");
         let visible = top.join("visible");
         put(&visible, "original");
+        // Make the two same-size saves distinct even on a coarse clock.
+        File::open(&visible)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
         set(&top.join("closed"), 0o000);
         let mut run = f.run();
         let parent = directory(&f.folder).unwrap();
@@ -822,8 +968,19 @@ fn changes_while_opening() {
         let before = rustix::fs::fstat(&fd).unwrap();
         let mut item = Item::default();
         assert!(run.used(name, &[]).is_none());
-        run.inspect(&fd, &mut item, 0, Git::Find).unwrap();
+        run.inspect(&fd, &mut item).unwrap();
         assert!(item.partial);
+        // A preview during the very second of the write has no safe override.
+        let written = rustix::fs::stat(&visible).unwrap().st_ctime;
+        let mut same_tick = f.run();
+        same_tick.checked_at = written;
+        let mut recent = Item::default();
+        same_tick.inspect(&fd, &mut recent).unwrap();
+        assert!(recent.offer(name, &before).is_none());
+        let offer = item.offer(name, &before).unwrap();
+        let wish = f.wish(&offer.path, &offer.seen);
+        refused(&same_tick.force(&wish, &parent).unwrap(), AGAIN);
+        assert_eq!(mode(&top.join("closed")), 0o000);
         put(&visible, "new work");
         let error = run
             .remove_confirmed(&parent, name, &fd, &before, &item)

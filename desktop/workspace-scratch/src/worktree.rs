@@ -235,13 +235,73 @@ fn registration(gitfile: File) -> Result<PathBuf> {
     ))
 }
 
+/// A submodule can point back to its checkout with a path like ../../../sub.
+/// Resolve it from the pinned item without crossing a link or mount. A missing
+/// checkout is fine after deinit, provided no later ".." could lead outside.
+fn inside(item: &File, at: &Path, value: &str) -> bool {
+    if value.is_empty() || value.starts_with(['~', '%', '/']) {
+        return false;
+    }
+    let path = Path::new(value);
+    let mut parts = path
+        .components()
+        .skip_while(|part| *part == Component::ParentDir);
+    if parts.any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    match child(item, &at.join(path), OFlags::PATH | OFlags::DIRECTORY) {
+        Ok(_) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// A config include can redirect the checkout too. Do not follow it during
+/// an override. The ordinary clone check reads Git's effective settings.
+fn local_checkout(item: &File, at: &Path, admin: &File, end: Instant) -> Result<()> {
+    let reason = "Another checkout may need this repository.";
+    for name in ["config", "config.worktree"] {
+        let fd = match child(admin, Path::new(name), OFlags::PATH) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            fd => fd?,
+        };
+        check(fd.metadata()?.is_file(), reason)?;
+        let mut file = File::open(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        let mut bytes = vec![];
+        file.by_ref().take((1 << 20) + 1).read_to_end(&mut bytes)?;
+        check(bytes.len() <= 1 << 20, reason)?;
+        // Most build caches have neither key. Avoid starting Git for each entry.
+        bytes.make_ascii_lowercase();
+        if !bytes.windows(8).any(|s| s == b"worktree") && !bytes.windows(7).any(|s| s == b"include")
+        {
+            continue;
+        }
+        file.rewind()?;
+        let config = output(
+            git(Path::new("/dev/null"), end)
+                .args(["config", "--file", "-", "--no-includes", "--list", "-z"])
+                .stdin(file),
+        )?;
+        for entry in config.split_terminator('\0') {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            check(
+                key != "include.path"
+                    && !(key.starts_with("includeif.") && key.ends_with(".path"))
+                    && (key != "core.worktree" || inside(item, at, value)),
+                reason,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Check a clone or worktree even when the user accepted the loss of its commits.
 /// The worktree registration lives outside the item. Never change it here.
-pub fn check_idle(git: &File) -> Result<()> {
+pub fn check_idle(git: &File, item: &File, at: &Path, end: Instant) -> Result<()> {
     let busy = "Git is using this repository.";
     let info = git.metadata()?;
     if info.is_dir() {
-        return unused_dir(git, busy);
+        unused_dir(git, busy)?;
+        return local_checkout(item, at, git, end);
     }
     let unknown = "Could not check the Git registration.";
     check(info.is_file(), unknown)?;
@@ -558,6 +618,7 @@ impl Worktree {
         renameat_with(&source, name, &dest, name, RenameFlags::NOREPLACE)?;
         let moved = temp.path().join("worktrees").join(name);
         let result = (|| {
+            private_registration(&registration, 0)?;
             check(
                 file_id(&child(
                     &dest,
@@ -590,8 +651,8 @@ impl Worktree {
     }
 }
 
-// Git prunes the registration recursively. Leave it for the user if a
-// different account owns any part of it or can replace its contents.
+// Git prunes the registration recursively. Leave it alone if another user
+// can change it or a program could be waiting on a pipe or socket.
 fn private_registration(dir: &File, depth: u8) -> Result<()> {
     check(
         depth < 96 && settings::private_dir(dir, &fstat(dir)?),
@@ -601,8 +662,11 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         let fd = child(dir, name, OFlags::PATH)?;
         let st = fstat(&fd)?;
         check(st.st_uid == rustix::process::getuid().as_raw(), UNKNOWN)?;
-        if fd.metadata()?.is_dir() {
+        let info = fd.metadata()?;
+        if info.is_dir() {
             private_registration(&fd, depth + 1)?;
+        } else {
+            check(info.is_file() || info.is_symlink(), UNKNOWN)?;
         }
         Ok(())
     })

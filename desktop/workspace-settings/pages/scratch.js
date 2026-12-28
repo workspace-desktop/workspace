@@ -915,7 +915,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             if (offer.partial) {
                 const more = await confirmDialog(ctx.getWindow(), {
                     message: 'Workspace could not check every file',
-                    detail: `${path}\n\nThe folder may contain work that exists nowhere else. Workspace needs to change permissions to check it. Even if deletion stops, you may still have access to folders you could not read before.`,
+                    detail: `${path}\n\nWorkspace needs to change permissions to check whether this folder is in use. It cannot tell you which files or commits you would lose. Some folders may stay readable even if deletion stops.`,
                     action: 'Review deletion', cancellable: cancel,
                 });
                 if (!more || !current()) return;

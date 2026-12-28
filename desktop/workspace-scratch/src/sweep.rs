@@ -313,6 +313,8 @@ struct Run<'a> {
     start: Instant,
     cursor: PathBuf,
     visited: Cell<u64>,
+    /// The second when the scan started, even when the user skips the wait.
+    checked_at: i64,
     cutoff: i64,
     /// A file can have been read this many seconds after its recorded time.
     read_delay: i64,
@@ -406,6 +408,8 @@ struct Item {
     partial: bool,
     /// Another checkout may need this repository, or we could not rule out a Git operation.
     protected_git: bool,
+    /// Another save of the same size can still get this file's timestamp.
+    fresh_file: bool,
     /// Where the check is, and every folder with a `.git` so far, from the item.
     at: PathBuf,
     repos: Vec<PathBuf>,
@@ -437,7 +441,7 @@ impl Item {
     /// Bind the answer to the warning and everything the preview could read.
     fn offer(&self, path: &Path, st: &Stat) -> Option<Offer> {
         let (why, reason) = self.reason.as_ref()?;
-        if self.protected_git || !matches!(why, Why::Access | Why::Git) {
+        if self.protected_git || self.fresh_file || !matches!(why, Why::Access | Why::Git) {
             return None;
         }
         let mut hash = self.state.clone();
@@ -710,12 +714,29 @@ impl Run<'_> {
         (!old).then(|| (Why::Wait, RECENT.into()))
     }
 
-    fn inspect(&self, fd: &File, item: &mut Item, depth: u8, mut git: Git) -> Result<()> {
+    fn inspect(&self, fd: &File, item: &mut Item) -> Result<()> {
+        self.inspect_entry(fd, fd, item, 0, Git::Find)
+    }
+
+    fn inspect_entry(
+        &self,
+        root: &File,
+        fd: &File,
+        item: &mut Item,
+        depth: u8,
+        mut git: Git,
+    ) -> Result<()> {
         check(depth < 96, "This folder is too deep to check.")?;
         self.checkpoint()?;
         let mut st = fs::fstat(fd)?;
         check(owned(&st), "Another user owns this item.")?;
         let dir = kind(&st) == FileType::Directory;
+        // Even a filesystem with nanosecond timestamps can give two writes
+        // the same time. Only offer or honor an override for older files.
+        if kind(&st) == FileType::RegularFile && st.st_ctime >= self.checked_at {
+            check(!self.forced, CHANGED)?;
+            item.fresh_file = true;
+        }
         if dir && !settings::private_dir(fd, &st) {
             item.keep(Why::Firm, OPEN);
             if self.forced {
@@ -754,7 +775,7 @@ impl Run<'_> {
         }
         let admin = item.at.ends_with(".git") && !placeholder(fd, git)?;
         if admin && !dir {
-            self.check_git(fd, git, item)?;
+            self.check_git(root, fd, git, item)?;
         }
         if self.loose && item.reason.is_none() && kind(&st) == FileType::RegularFile {
             if let Err(e) = unopened(fd) {
@@ -781,7 +802,7 @@ impl Run<'_> {
                         "Another checkout may need this repository.",
                     )?;
                 }
-                self.check_git(fd, git, item)?;
+                self.check_git(root, fd, git, item)?;
             }
             if self.loose || !read_only(fd, &st) {
                 writable(fd)?;
@@ -837,7 +858,7 @@ impl Run<'_> {
                     }
                 }
                 item.at.push(name);
-                let result = self.inspect(&sub, item, depth + 1, git);
+                let result = self.inspect_entry(root, &sub, item, depth + 1, git);
                 item.at.pop();
                 result
             })?;
@@ -850,8 +871,9 @@ impl Run<'_> {
 
     /// Outside a cache, the ordinary Git check gives the more specific reason.
     /// Never offer to skip that check if we cannot verify the registration.
-    fn check_git(&self, fd: &File, git: Git, item: &mut Item) -> Result<()> {
-        if let Err(e) = worktree::check_idle(fd) {
+    fn check_git(&self, root: &File, fd: &File, git: Git, item: &mut Item) -> Result<()> {
+        let end = self.start + Duration::from_secs(limit());
+        if let Err(e) = worktree::check_idle(fd, root, &item.at, end) {
             if self.forced || git == Git::Cache {
                 return Err(e);
             }
@@ -1043,8 +1065,7 @@ impl Run<'_> {
                 if let Some(reason) = self.used(&path, &aliases) {
                     item.keep(Why::Firm, &reason);
                 }
-                let checked =
-                    writable(parent).and_then(|_| self.inspect(&fd, &mut item, 0, Git::Find));
+                let checked = writable(parent).and_then(|_| self.inspect(&fd, &mut item));
                 if let Err(e) = checked {
                     item.partial = true;
                     item.keep(Why::Firm, &format!("Could not check the whole item. {e}"));
@@ -1180,7 +1201,7 @@ impl Run<'_> {
                     visible: Some(DefaultHasher::new()),
                     ..Item::default()
                 };
-                self.inspect(fd, &mut full, 0, Git::Find)?;
+                self.inspect(fd, &mut full)?;
                 if let Some((_, reason)) = full.reason {
                     return Err(Error::other(reason));
                 }
@@ -1240,7 +1261,7 @@ impl Run<'_> {
             before_rename: renamed.map(|st| LinkState::from(st).changed),
             ..Item::default()
         };
-        self.inspect(fd, &mut item, 0, Git::Find)?;
+        self.inspect(fd, &mut item)?;
         if let Some((_, reason)) = item.reason.take() {
             return Err(Error::other(reason));
         }
@@ -1392,6 +1413,17 @@ impl Run<'_> {
         self.erase(parent, &claimed, fd, depth)
     }
 
+    fn erase_child(&mut self, fd: &File, path: &Path, name: &Path, depth: u8) -> Result<()> {
+        check(
+            !self.shared || !session_name(name, &self.cfg.marker),
+            "This folder contains session files.",
+        )?;
+        let sub = child(fd, name, OFlags::PATH)?;
+        let before = fs::fstat(&sub)?;
+        self.safe(&before)?;
+        self.claim(fd, &path.join(name), &sub, &before, depth + 1, None)
+    }
+
     fn erase(&mut self, parent: &File, path: &Path, fd: &File, depth: u8) -> Result<()> {
         check(depth < 96, CHANGED)?;
         self.verify(parent, path, fd)?;
@@ -1405,20 +1437,16 @@ impl Run<'_> {
             if settings::git_admin(fd)? {
                 // Recovery needs to find it as long as it is a repository.
                 recovery::sync_dir(parent)?;
+                // Without HEAD, recovery leaves this directory hidden. Keep
+                // its name recoverable until its submodules are gone too.
+                if settings::exists(fd, "modules")? {
+                    self.erase_child(fd, path, Path::new("modules"), depth)?;
+                    recovery::sync_dir(fd)?;
+                }
                 recovery::no_repository(fd)?;
                 #[cfg(test)]
                 self.cut.step()?;
             }
-            let mut delete = |name: &Path| {
-                check(
-                    !self.shared || !session_name(name, &self.cfg.marker),
-                    "This folder contains session files.",
-                )?;
-                let sub = child(fd, name, OFlags::PATH)?;
-                let before = fs::fstat(&sub)?;
-                self.safe(&before)?;
-                self.claim(fd, &path.join(name), &sub, &before, depth + 1, None)
-            };
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
             let last = ["CACHEDIR.TAG", ".gitignore", ".git"];
@@ -1426,12 +1454,12 @@ impl Run<'_> {
                 if last.iter().any(|kept| name == Path::new(kept)) {
                     Ok(())
                 } else {
-                    delete(name)
+                    self.erase_child(fd, path, name, depth)
                 }
             })?;
             for name in last {
                 if settings::exists(fd, name)? {
-                    delete(Path::new(name))?;
+                    self.erase_child(fd, path, Path::new(name), depth)?;
                 }
             }
             AtFlags::REMOVEDIR
@@ -1510,23 +1538,21 @@ fn scan_when(cfg: &Settings, delete: bool, now: &Moment) -> Result<Report> {
 /// Delete one marked item although the cleanup keeps it. Only for the button in Settings.
 pub fn force(target: &Force) -> Result<Report> {
     let (original, root, drive) = ready(&target.space)?;
-    force_in(target, original, root, drive)
+    force_in(target, original, root, drive, &Moment::now()?)
 }
 
-fn force_in(target: &Force, original: Stat, root: File, drive: Option<Drive>) -> Result<Report> {
+fn force_in(
+    target: &Force,
+    original: Stat,
+    root: File,
+    drive: Option<Drive>,
+    now: &Moment,
+) -> Result<Report> {
     check(
         target.space.level != Level::Never,
         "This space never deletes anything.",
     )?;
-    let now = Moment::now()?;
-    let run = start(
-        &target.space,
-        true,
-        &now,
-        original,
-        root.try_clone()?,
-        drive,
-    )?;
+    let run = start(&target.space, true, now, original, root.try_clone()?, drive)?;
     run.force(target, &root)
 }
 
@@ -1597,6 +1623,7 @@ fn start<'a>(
         cursor: PathBuf::new(),
         visited: Cell::new(0),
         delete,
+        checked_at: now.date as i64,
         cutoff: now.date as i64 - i64::from(cfg.untouched) * 60,
         read_delay: read_delay(vfs.f_flag.bits()),
         watch: Watch::open(&cfg.id, now),
