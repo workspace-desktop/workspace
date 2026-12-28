@@ -9,6 +9,7 @@ import {
     MAX_CACHE_BYTES, fingerprintOf, iconEntry, parseCache, serializeCache,
 } from './app-cache.js';
 import { appImageDirs, launchAppImage, spawnOnCore } from '../workspace-launcher/apps.js';
+import { currentAccentName } from '../workspace-theme/accent-icons.js';
 import { searchFields } from '../workspace-launcher/app-search.js';
 
 // GLib 2.80 moved DesktopAppInfo to GioUnix; older GLib has it in Gio only.
@@ -41,9 +42,9 @@ function dirStamp(path) {
     }
 }
 
-/** The fingerprint of the app world right now: a stat per folder. */
-export function currentFingerprint(dirs = watchedDirs()) {
-    return fingerprintOf(dirs.map((d) => [d, dirStamp(d)]), GLib.get_language_names()[0]);
+/** The fingerprint of the app world right now: a stat per folder, language, and accent. */
+export function currentFingerprint(dirs = watchedDirs(), accent = currentAccentName()) {
+    return fingerprintOf(dirs.map((d) => [d, dirStamp(d)]), GLib.get_language_names()[0], accent);
 }
 
 /**

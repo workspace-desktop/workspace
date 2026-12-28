@@ -16,6 +16,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import { desktopAppIcon, onAccentChange } from '../workspace-theme/accent-icons.js';
 import { userConfigPath } from '../workspace-theme/config-path.js';
 import { installUserTheme } from '../workspace-theme/theme.js';
 import { discoverApps, launchingFrom, reportLaunchScreens } from '../workspace-launcher/apps.js';
@@ -237,6 +238,7 @@ app.connect('activate', () => {
     let waitTimer = 0;
     let launchTimer = 0;
 
+    const appTiles = [];
     const tile = (a) => {
         const btn = new Gtk.Button({ has_frame: false });
         btn.add_css_class('placeholder-app');
@@ -245,6 +247,7 @@ app.connect('activate', () => {
             ? Gtk.Image.new_from_gicon(a.icon)
             : Gtk.Image.new_from_icon_name('application-x-executable');
         image.set_pixel_size(48);
+        if (a.info) appTiles.push({ image, info: a.info });
         v.append(image);
         const label = new Gtk.Label({ label: a.name, max_width_chars: 14, wrap: true, justify: Gtk.Justification.CENTER });
         label.set_lines(2);
@@ -427,14 +430,30 @@ app.connect('activate', () => {
     });
     win.add_controller(keys);
 
-    win.set_child(root);
-    win.connect('close-request', () => {
+    const stopAccent = onAccentChange(() => {
+        for (const { image, info } of appTiles) {
+            const gicon = desktopAppIcon(info);
+            if (gicon) image.set_from_gicon(gicon);
+            else image.set_from_icon_name('application-x-executable');
+        }
+    });
+    let cleanedUp = false;
+    const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        stopAccent();
+        appTiles.length = 0;
         if (waitTimer) GLib.source_remove(waitTimer);
         if (launchTimer) GLib.source_remove(launchTimer);
         waitTimer = 0;
         launchTimer = 0;
+    };
+    win.set_child(root);
+    win.connect('close-request', () => {
+        cleanup();
         return false;
     });
+    win.connect('destroy', cleanup);
     win.present();
     search.grab_focus();
 

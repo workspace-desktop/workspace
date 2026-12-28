@@ -32,6 +32,7 @@ import { isClosedError } from '../../subprocess.js';
 //
 // Launching inherits the bar's environment, so apps open INSIDE the shell.
 
+import { desktopAppIcon, onAccentChange } from '../../../workspace-theme/accent-icons.js';
 import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import { rankApps } from '../../../workspace-launcher/app-search.js';
@@ -293,11 +294,19 @@ export function enable(ctx) {
     const favoriteApps = () => favoriteIds()
         .map((id) => apps.find((a) => a.info.get_id() === id))
         .filter(Boolean);
-    const appIconOf = (a, size) => {
-        const icon = new Gtk.Image({ pixel_size: size });
-        const gicon = a.info.get_icon?.();
+    let openIcons = [];
+    let stopAccent = null;
+    const liveLists = new Set();
+    const setAppImage = (icon, info) => {
+        const gicon = desktopAppIcon(info);
         if (gicon) icon.set_from_gicon(gicon);
         else icon.set_from_icon_name('application-x-executable');
+    };
+    const appIconOf = (a, size) => {
+        const icon = new Gtk.Image({ pixel_size: size });
+        setAppImage(icon, a.info);
+        if (openIcons.length > 256) openIcons = openIcons.filter(({ icon: img }) => iconAttached(img));
+        openIcons.push({ icon, info: a.info });
         return icon;
     };
     // Cells rebuilt at every open connect with plain widget.connect, never
@@ -305,6 +314,7 @@ export function enable(ctx) {
     // extension unloads, which would keep each open's cells alive for good. A
     // plain handler goes with its widget, and launch() catches its own errors.
     const clear = (w) => {
+        openIcons = openIcons.filter(({ icon }) => !icon.is_ancestor(w));
         for (let c = w.get_first_child(); c; c = w.get_first_child()) w.remove(c);
     };
 
@@ -549,6 +559,7 @@ export function enable(ctx) {
         // hundred installed apps cost a screenful of rows and icons, not all of them.
         // `rows` holds what each position shows; the model carries only indices.
         let rows = []; // { letter } or { app }
+        const boundItems = new Map();
         const model = new Gtk.StringList();
         const factory = new Gtk.SignalListItemFactory();
         ctx.connect(factory, 'setup', (_f, item) => {
@@ -566,17 +577,28 @@ export function enable(ctx) {
             item.set_activatable(!!entry.app);
             icon.set_visible(!!entry.app);
             if (entry.app) {
-                const gicon = entry.app.info.get_icon?.();
-                if (gicon) icon.set_from_gicon(gicon);
-                else icon.set_from_icon_name('application-x-executable');
+                setAppImage(icon, entry.app.info);
+                boundItems.set(item, { icon, info: entry.app.info });
                 label.set_label(entry.app.name);
                 label.remove_css_class('start-letter');
                 rh.set_tooltip_text(entry.app.info.get_description() || entry.app.name);
             } else {
+                boundItems.delete(item);
                 label.set_label(entry.letter);
                 label.add_css_class('start-letter');
                 rh.set_tooltip_text(null);
             }
+        });
+        ctx.connect(factory, 'unbind', (_f, item) => {
+            boundItems.delete(item);
+        });
+        const refreshIcons = () => {
+            for (const { icon, info } of boundItems.values()) setAppImage(icon, info);
+        };
+        liveLists.add(refreshIcons);
+        ctx.onCleanup(() => {
+            boundItems.clear();
+            liveLists.delete(refreshIcons);
         });
         const list = new Gtk.ListView({
             model: new Gtk.NoSelection({ model }),
@@ -615,7 +637,10 @@ export function enable(ctx) {
                 const first = rows.find((r) => r.app)?.app;
                 if (first) launch(first, pop);
             },
-            clear: () => setRows([]),
+            clear: () => {
+                boundItems.clear();
+                setRows([]);
+            },
         };
     };
 
@@ -1149,6 +1174,30 @@ export function enable(ctx) {
 
     // The search field's popover (search: true), which shares the app inventory.
     let searchPop = null;
+    const iconAttached = (icon) => icon.is_ancestor(pop) || Boolean(searchPop && icon.is_ancestor(searchPop));
+    const syncAccentSub = () => {
+        const active = pop.get_visible() || !!searchPop?.get_visible();
+        if (active) {
+            if (!stopAccent) {
+                stopAccent = onAccentChange(() => {
+                    const kept = [];
+                    for (const entry of openIcons) {
+                        if (!iconAttached(entry.icon)) continue;
+                        setAppImage(entry.icon, entry.info);
+                        kept.push(entry);
+                    }
+                    openIcons = kept;
+                    for (const refresh of liveLists) refresh();
+                });
+            }
+            return;
+        }
+        if (stopAccent) {
+            stopAccent();
+            stopAccent = null;
+        }
+        openIcons = [];
+    };
     const panel = { tiles: buildTiles, centered: buildCentered, columns: buildColumns, kickoff: buildKickoff }[style]();
     pop.set_child(panel.child);
     // The cells hold icon textures; dropping them while the menu is closed keeps
@@ -1158,6 +1207,7 @@ export function enable(ctx) {
         panel.onClosed();
         // The search popover shares the inventory; keep it while that one is open.
         if (!searchPop?.get_visible()) apps = [];
+        syncAccentSub();
     });
 
     // "centered": point the popover at the middle of the bar's screen instead of
@@ -1196,9 +1246,16 @@ export function enable(ctx) {
         if (style === 'centered') centerOnScreen();
         if (style === 'columns') sitOnBar();
         pop.popup();
+        syncAccentSub();
         panel.focus.grab_focus();
     });
     ctx.onCleanup(() => {
+        if (stopAccent) {
+            stopAccent();
+            stopAccent = null;
+        }
+        openIcons = [];
+        liveLists.clear();
         // Popdown BEFORE unparenting: tearing a mapped popover out of the
         // widget tree mid-display is undefined-behavior territory in GTK4.
         pop.popdown();
@@ -1272,6 +1329,7 @@ export function enable(ctx) {
         ctx.connect(spop, 'closed', () => {
             clear(results);
             if (!pop.get_visible()) apps = [];
+            syncAccentSub();
         });
         ctx.connect(field, 'clicked', () => {
             if (spop.get_visible()) {
@@ -1283,6 +1341,7 @@ export function enable(ctx) {
             fill();
             spop.set_position(positionAway(Gtk, ctx.barEdge));
             spop.popup();
+            syncAccentSub();
             entry.grab_focus();
         });
         ctx.onCleanup(() => {

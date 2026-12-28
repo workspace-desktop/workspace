@@ -40,9 +40,10 @@ const dirOf = (p) => p.slice(0, p.lastIndexOf('/')) || '/';
  * its mtime. An entry edited in place does not, so the grid still rescans
  * after its first frame and rewrites the file when the list differs.
  */
-export function fingerprintOf(dirStats, language) {
+export function fingerprintOf(dirStats, language, accent = '') {
     const parts = dirStats.map(([dir, mtime]) => `${dir}=${mtime === null ? '-' : mtime}`);
-    return `${language || ''}|${parts.join('|')}`;
+    const prefix = accent ? `${accent}|` : '';
+    return `${prefix}${language || ''}|${parts.join('|')}`;
 }
 
 // The cached form of an icon: { names } for a themed icon, { file } for an

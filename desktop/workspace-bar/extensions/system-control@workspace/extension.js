@@ -25,6 +25,7 @@ import { debouncer, isClosedError, lineChild, spawnBounded, throttler } from '..
 import {
     DAEMON_MISSING, availablePowerProfiles, readPowerProfileProperty, setPowerProfile, watchPowerProfiles,
 } from '../../../workspace-settings/lib/power-profiles.js';
+import { currentAccentName, desktopAppIconWith, onAccentChange } from '../../../workspace-theme/accent.js';
 import { captureIndicators } from '../../../workspace-theme/privacy.js';
 import { lockText, watchLock } from '../../../workspace-theme/agent-lock.js';
 import { switchStyle } from '../../../workspace-theme/style-switch.js';
@@ -2774,6 +2775,7 @@ export function buildMedia(ctx, life) {
         let artCancel = null;
         let artRetry = false; // the last answer was null and not cached
         let desktopEntry = null;
+        let shownAccent = null;
         let desktopName = '';
         let appIcon = null;
         const showIcon = () => {
@@ -2853,11 +2855,13 @@ export function buildMedia(ctx, life) {
         const render = () => {
             shownTrack = p.trackId;
             shownTitle = p.title;
-            if (desktopEntry !== p.desktopEntry) {
+            const accent = currentAccentName();
+            if (desktopEntry !== p.desktopEntry || shownAccent !== accent) {
                 desktopEntry = p.desktopEntry;
+                shownAccent = accent;
                 const info = playerAppInfo(ctx, p, appInfoCache);
                 desktopName = clampText(info?.get_display_name());
-                appIcon = info?.get_icon();
+                appIcon = desktopAppIconWith(ctx.Gio, info, accent);
                 if (image.get_storage_type() !== Gtk.ImageType.PAINTABLE) showIcon();
             }
             const name = desktopName || p.identity || playerBusId(p);
@@ -2908,7 +2912,11 @@ export function buildMedia(ctx, life) {
             if (p.status !== 'Playing' || !(p.length > 0) || !p.posKnown || !card.get_visible() || p.rate === 0) return false;
             return p.rate > 0 ? lastTickPos < p.length : lastTickPos > 0;
         };
+        const stopAccent = onAccentChange(() => {
+            if (life.alive() && life.isOpen()) render();
+        });
         const dispose = () => {
+            stopAccent();
             if (seekId) ctx.timeoutRemove(seekId);
             seekId = 0;
             for (const { obj, id } of hids) {

@@ -6,6 +6,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import { desktopAppIcon } from '../workspace-theme/accent-icons.js';
 import { pinsPath, readPins } from './pins.js';
 
 export const SPACER = 'spacer';
@@ -32,17 +33,19 @@ const text = (label, cls) => {
     return l;
 };
 
-const appIcon = (id) => {
+const appEntry = (id) => {
     try {
-        return Gio.DesktopAppInfo.new(id.endsWith('.desktop') ? id : `${id}.desktop`)?.get_icon() ?? null;
+        const info = Gio.DesktopAppInfo.new(id.endsWith('.desktop') ? id : `${id}.desktop`);
+        const gicon = desktopAppIcon(info);
+        return info && gicon ? { info, gicon } : null;
     } catch (e) {
         return null; // not installed
     }
 };
 
-function pinnedIcons() {
+function pinnedEntries() {
     const pins = readPins(pinsPath()).filter((p) => p.kind === 'app').map((p) => p.app);
-    return (pins.length ? pins : FIRST_PINS).map(appIcon).filter(Boolean).slice(0, APPS);
+    return (pins.length ? pins : FIRST_PINS).map(appEntry).filter(Boolean).slice(0, APPS);
 }
 
 /**
@@ -53,8 +56,12 @@ export const firstSettings = (id) => (id === 'pinned-dock@workspace' ? { default
 
 // Three icons above two, or two above two, and each of them flies on its own.
 function apps() {
-    const icons = pinnedIcons().map((gicon) => new Gtk.Image({ gicon, pixel_size: APP_SIZE }));
-    if (!icons.length) return { widget: icon('application-x-executable-symbolic') };
+    const entries = pinnedEntries().map(({ info, gicon }) => ({
+        info,
+        image: new Gtk.Image({ gicon, pixel_size: APP_SIZE }),
+    }));
+    if (!entries.length) return { widget: icon('application-x-executable-symbolic') };
+    const icons = entries.map((e) => e.image);
     const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 3 });
     const top = icons.length === 4 ? 2 : 3;
     for (const part of [icons.slice(0, top), icons.slice(top)]) {
@@ -63,7 +70,16 @@ function apps() {
         line.set_halign(Gtk.Align.CENTER);
         box.append(line);
     }
-    return { widget: box, pieces: icons };
+    return {
+        widget: box,
+        pieces: icons,
+        refreshAccent: () => {
+            for (const { info, image } of entries) {
+                const gicon = desktopAppIcon(info);
+                if (gicon) image.set_from_gicon(gicon);
+            }
+        },
+    };
 }
 
 const levels = () => {
@@ -127,11 +143,11 @@ export function partList(extensions) {
     return list.sort((a, b) => rank(a.id) - rank(b.id) || a.label.localeCompare(b.label));
 }
 
-/** The picture of a part: `{ widget, pieces }`. The pieces fly one by one. */
+/** The picture of a part: `{ widget, pieces, refreshAccent }`. The pieces fly one by one. */
 export function partPicture(id) {
     const made = PARTS.get(id)?.[1]() ?? icon('application-x-addon-symbolic');
-    const { widget, pieces } = made instanceof Gtk.Widget ? { widget: made } : made;
+    const { widget, pieces, refreshAccent } = made instanceof Gtk.Widget ? { widget: made } : made;
     widget.set_halign(Gtk.Align.CENTER);
     widget.set_valign(Gtk.Align.CENTER);
-    return { widget, pieces: pieces ?? [widget] };
+    return { widget, pieces: pieces ?? [widget], refreshAccent: refreshAccent ?? null };
 }

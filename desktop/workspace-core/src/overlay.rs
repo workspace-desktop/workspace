@@ -375,7 +375,9 @@ pub(crate) fn tab_icon(
     const ICON_REQUEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
     const ICON_REQUEST_BURST: usize = 8;
     let size = u16::try_from(icon_size).ok().filter(|s| *s > 0)?;
-    let key = IconKey::new(app_id, size, scale).without_fallback();
+    let key = IconKey::for_app_id(app_id, size, scale)
+        .without_fallback()
+        .with_accent(crate::accent::name());
     let slot = (win, key.scale);
     if let Some((k, answer)) = cache.icons.get(&slot) {
         if *k == key {
@@ -963,7 +965,9 @@ mod tests {
             "the reply draws"
         );
         icons.insert(
-            IconKey::new("org.example.None", 20, 2.0).without_fallback(),
+            IconKey::for_app_id("org.example.None", 20, 2.0)
+                .without_fallback()
+                .with_accent(crate::accent::name()),
             None,
         );
         assert!(get(

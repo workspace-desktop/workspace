@@ -4,6 +4,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import { confirmDialog } from '../lib/dialog.js';
+import { desktopAppIcon, onAccentChange } from '../../workspace-theme/accent-icons.js';
 import {
     page, group, row, switchRow, comboRow, buttonRow, addRow, clearCard, setRowVisible, segmentedControl, setAppIcon,
     activeConfig, mutateConfig, runCmd, READ_TIMEOUT_MS, ROOT,
@@ -37,7 +38,7 @@ function resolveApps(ids, cache) {
         // Direct lookup hits exact .desktop ids without scanning every installed app.
         const direct = Gio.DesktopAppInfo.new(`${id}.desktop`) ?? (key !== id ? Gio.DesktopAppInfo.new(`${key}.desktop`) : null);
         if (direct) {
-            cache.set(key, { name: direct.get_display_name(), icon: direct.get_icon() });
+            cache.set(key, { name: direct.get_display_name(), icon: desktopAppIcon(direct) });
         } else {
             missing.add(key);
         }
@@ -48,10 +49,10 @@ function resolveApps(ids, cache) {
         const file = (info.get_id() ?? '').replace(/\.desktop$/, '').toLowerCase();
         const wm = info.get_startup_wm_class?.()?.toLowerCase();
         if (missing.has(file) && (info.should_show() || !found.has(file))) {
-            found.set(file, { name: info.get_display_name(), icon: info.get_icon() });
+            found.set(file, { name: info.get_display_name(), icon: desktopAppIcon(info) });
         }
         if (wm && missing.has(wm) && !found.has(wm)) {
-            found.set(wm, { name: info.get_display_name(), icon: info.get_icon() });
+            found.set(wm, { name: info.get_display_name(), icon: desktopAppIcon(info) });
         }
     }
     for (const key of missing) {
@@ -331,7 +332,11 @@ function build(ctx) {
         run++;
         clearCard(results);
     });
-    ctx.onTeardown(() => { closed = true; appCache.clear(); });
+    const stopAccent = onAccentChange(() => {
+        appCache.clear();
+        if (widget.get_mapped()) load();
+    });
+    ctx.onTeardown(() => { closed = true; stopAccent(); appCache.clear(); });
     return widget;
 }
 

@@ -43,6 +43,7 @@ import Gdk from 'gi://Gdk?version=4.0';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { installUserTheme } from '../workspace-theme/theme.js';
+import { onAccentChange } from '../workspace-theme/accent-icons.js';
 import { resolveConfigPath } from '../workspace-theme/config-path.js';
 import { readSearchField, searchFieldCss } from '../workspace-theme/search-field.js';
 import { GRID_CSS, SORT_BAR_TOP } from './style.js';
@@ -274,6 +275,7 @@ let layout = null;
 let apps = []; // discovery result
 let byId = new Map();
 let appsFresh = 0; // monotonic µs of the last discovery (cache window below)
+let accentDirty = false; // accent changed while hidden; rescan before next open
 let ws = null; // Workspaces1 proxy
 let overview = null; // Overview1 proxy
 let activeWs = 0; // the current workspace, followed through ActiveChanged
@@ -390,7 +392,11 @@ function afterFirstPaint(fn) {
 // frame when it is older than half a minute.
 function prepareApps() {
     if (appsFresh === 0) {
+        accentDirty = false;
         loadApps();
+    } else if (accentDirty) {
+        accentDirty = false;
+        rescan();
     } else if (GLib.get_monotonic_time() - appsFresh > 30e6) {
         // Show the list we have at once; new installs appear a beat later
         // instead of freezing the click.
@@ -826,6 +832,18 @@ function ensureWindow() {
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
         Gtk.StyleContext.add_provider_for_display(display, searchCss, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
         _themeMonitor = installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true, onShell: setShellConfig });
+        _themeMonitor.push({
+            cancel: onAccentChange(() => {
+                iconsChecked.clear();
+                iconsToCheck = [];
+                if (visible) {
+                    accentDirty = false;
+                    rescan();
+                } else if (appsFresh > 0) {
+                    accentDirty = true;
+                }
+            }),
+        });
     }
     win.add_css_class('workspace-grid-window');
     mark('css-theme-done');

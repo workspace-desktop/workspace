@@ -13,6 +13,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import { desktopAppIcon } from '../workspace-theme/accent-icons.js';
 import { searchFields } from './app-search.js';
 import { ExecError, isScriptFlag, parseExec } from './exec-line.js';
 import { newLog, reportFailure, watchLaunch } from './launch-log.js';
@@ -968,7 +969,7 @@ export function discoverApps() {
             id: `desktop:${info.get_id()}`,
             name: info.get_name() || info.get_id(),
             kind: classify(cmd),
-            icon: info.get_icon(),
+            icon: desktopAppIcon(info),
             mtime: mtimeOf(desktopPath),
             info,
             images,

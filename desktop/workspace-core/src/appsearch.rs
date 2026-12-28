@@ -20,6 +20,8 @@ pub struct AppEntry {
     pub name_c: String,
     pub exec: String,
     pub icon: Option<String>,
+    /// `X-Workspace-AccentIcons=true`: prefer `<Icon>-<accent>` when available.
+    pub accent_icons: bool,
     pub path: PathBuf,
     /// `Path=`: the working directory the entry asks to start in.
     pub work_dir: Option<String>,
@@ -155,8 +157,8 @@ fn parse_entry_text(
     let mut plain: [Option<String>; 4] = Default::default();
     let mut localized: [Option<(usize, String)>; 4] = Default::default();
     let mut categories = None::<String>;
-    let (mut app_type, mut no_display, mut hidden, mut terminal) =
-        (None::<String>, false, false, false);
+    let (mut app_type, mut no_display, mut hidden, mut terminal, mut accent_icons) =
+        (None::<String>, false, false, false, false);
     let (mut only_show_in, mut not_show_in, mut try_exec) =
         (None::<String>, None::<String>, None::<String>);
     let mut work_dir = None::<String>;
@@ -179,6 +181,7 @@ fn parse_entry_text(
             "Name" => name = Some(unescape_string_value(v.trim())),
             "Exec" => exec = Some(v.trim().to_string()),
             "Icon" => icon = Some(unescape_string_value(v.trim())),
+            "X-Workspace-AccentIcons" => accent_icons = v.trim() == "true",
             "Type" => app_type = Some(v.trim().to_string()),
             "NoDisplay" => no_display = v.trim() == "true",
             "Hidden" => hidden = v.trim() == "true",
@@ -282,6 +285,7 @@ fn parse_entry_text(
         name_c,
         exec,
         icon,
+        accent_icons,
         path: path.to_path_buf(),
         work_dir: work_dir.filter(|d| !d.is_empty()),
         appimage: None,
@@ -536,6 +540,7 @@ fn appimage_entries(
                     name_c: name,
                     exec: String::new(),
                     icon: Some("application-x-executable".into()),
+                    accent_icons: false,
                     path: path.clone(),
                     work_dir: None,
                     appimage: Some(path),
@@ -1015,6 +1020,8 @@ pub struct WindowAppInfo {
     pub icon: Option<String>,
     /// `Categories` has `Game`.
     pub game: bool,
+    /// `X-Workspace-AccentIcons=true`: prefer `<Icon>-<accent>` when available.
+    pub accent_icons: bool,
 }
 
 /// Most text read from one applications root for the search.
@@ -1226,6 +1233,7 @@ fn parse_window_entry(
     let mut wm_class = None::<String>;
     let mut app_type = None::<String>;
     let mut game = false;
+    let mut accent_icons = false;
     let mut hidden = false;
     let mut no_display = false;
     for line in text.lines() {
@@ -1268,6 +1276,7 @@ fn parse_window_entry(
             }
             "Type" => app_type = Some(v.to_string()),
             "Categories" => game = v.split(';').any(|c| c.trim() == "Game"),
+            "X-Workspace-AccentIcons" => accent_icons = v == "true",
             "Hidden" => hidden = v == "true",
             "NoDisplay" => no_display = v == "true",
             _ => {
@@ -1301,6 +1310,7 @@ fn parse_window_entry(
             name: display,
             icon,
             game,
+            accent_icons,
         },
         renamed_from,
         wm_class,
@@ -2160,6 +2170,7 @@ mod tests {
                     name_c: name.into(),
                     exec: String::new(),
                     icon: None,
+                    accent_icons: false,
                     path: PathBuf::from(format!("/x/{name}")),
                     work_dir: None,
                     appimage: appimage.map(PathBuf::from),
@@ -2356,6 +2367,7 @@ mod tests {
                     name_c: "X".into(),
                     exec: exec.into(),
                     icon: None,
+                    accent_icons: false,
                     path: PathBuf::from("/x.desktop"),
                     work_dir: None,
                     appimage: None,
@@ -3015,6 +3027,7 @@ mod tests {
                 name: "Dateien".into(),
                 icon: Some("org.gnome.Nautilus".into()),
                 game: false,
+                accent_icons: false,
             })
         );
         assert_eq!(
@@ -3023,6 +3036,7 @@ mod tests {
                 name: "Dateien".into(),
                 icon: Some("org.gnome.Nautilus".into()),
                 game: false,
+                accent_icons: false,
             })
         );
         // Reverse-DNS suffix lookup matches Nautilus.
@@ -3044,6 +3058,7 @@ mod tests {
                 name: "AusweisApp".into(),
                 icon: Some("de.bund.ausweisapp.ausweisapp2".into()),
                 game: false,
+                accent_icons: false,
             })
         );
         // Hidden=true masks lower-priority entry.
@@ -3179,6 +3194,51 @@ mod tests {
             .lookup(&format!("app-{:04}", indexed - 1))
             .is_some());
         assert!(budget_idx.lookup(&format!("app-{:04}", indexed)).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_accent_icons_flag_for_search_and_windows() {
+        let base = std::env::temp_dir().join(format!(
+            "appsearch-accent-flag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let opted = base.join("opted.desktop");
+        let disabled = base.join("disabled.desktop");
+        let missing = base.join("missing.desktop");
+        let opted_text = "[Desktop Entry]\nType=Application\nName=Opted\nExec=opted\nIcon=cockpit\nX-Workspace-AccentIcons=true\n";
+        let disabled_text = "[Desktop Entry]\nType=Application\nName=Disabled\nExec=disabled\nIcon=cockpit\nX-Workspace-AccentIcons=false\n";
+        let missing_text =
+            "[Desktop Entry]\nType=Application\nName=Missing\nExec=missing\nIcon=cockpit\n";
+        std::fs::write(&opted, opted_text).unwrap();
+        std::fs::write(&disabled, disabled_text).unwrap();
+        std::fs::write(&missing, missing_text).unwrap();
+
+        assert!(
+            parse_entry_text(opted_text, &opted, &[], &[])
+                .unwrap()
+                .accent_icons
+        );
+        assert!(
+            !parse_entry_text(disabled_text, &disabled, &[], &[])
+                .unwrap()
+                .accent_icons
+        );
+        assert!(
+            !parse_entry_text(missing_text, &missing, &[], &[])
+                .unwrap()
+                .accent_icons
+        );
+
+        assert!(parse_window_entry(&opted, &[]).unwrap().0.accent_icons);
+        assert!(!parse_window_entry(&disabled, &[]).unwrap().0.accent_icons);
+        assert!(!parse_window_entry(&missing, &[]).unwrap().0.accent_icons);
 
         let _ = std::fs::remove_dir_all(&base);
     }

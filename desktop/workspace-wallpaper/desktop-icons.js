@@ -21,6 +21,7 @@ import Pango from 'gi://Pango';
 import { launchContext, spawnOnCore } from '../workspace-launcher/apps.js';
 // The dock's pin list, shared with the bar (pins.json in the dock's state dir).
 import { addPins, dockConfigured, isPinned, pinsPath, removePin } from '../workspace-bar/pins.js';
+import { desktopAppIcon, onAccentChange } from '../workspace-theme/accent-icons.js';
 import { wrapTip } from '../workspace-theme/tooltip.js';
 
 // Category → the kinds macOS groups by. Order = display order of the stacks.
@@ -96,7 +97,7 @@ function listDesktop(dir) {
                 if (app) {
                     entry.appInfo = app;
                     entry.label = app.get_display_name() || entry.label;
-                    entry.icon = app.get_icon() || entry.icon;
+                    entry.icon = desktopAppIcon(app) || entry.icon;
                 }
             }
             out.push(entry);
@@ -471,9 +472,9 @@ function makeStackTile(kind, entries, tileOpts) {
     return box;
 }
 
-// Attach the icons layer to a wallpaper overlay. Returns the grid widget so the
-// caller can re-raise it above later content swaps; the file monitor's lifetime
-// is tied to the widget's destroy, and a config change restarts the daemon.
+// Attach the icons layer to a wallpaper overlay. Returns `{ widget, teardown }`
+// so the caller can re-raise the widget above later content swaps and stop
+// listeners and monitors during surface teardown.
 export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     installIconsCss();
     const dir = desktopDir();
@@ -540,10 +541,16 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         Math.max(0, Math.round((y - ORIGIN_Y) / SLOT_H)),
     ];
 
+    let disposed = false;
     let rebuildQueued = 0;
     const queueRebuild = () => {
+        if (disposed) return;
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            if (disposed) {
+                rebuildQueued = 0;
+                return GLib.SOURCE_REMOVE;
+            }
             if (dragLive) {
                 return GLib.SOURCE_CONTINUE; // a rebuild would destroy the
                 // dragged tile under its own live gesture — wait it out
@@ -716,13 +723,17 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
 
     let monitor = null;
     let monitorHandler = 0;
+    const stopAccent = onAccentChange(() => queueRebuild());
     try {
         monitor = Gio.File.new_for_path(dir).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
         monitorHandler = monitor.connect('changed', () => queueRebuild());
     } catch (e) {
         logError(e, 'workspace-wallpaper: could not watch the Desktop folder (icons will not live-update)');
     }
-    fixed.connect('destroy', () => {
+    const teardown = () => {
+        if (disposed) return;
+        disposed = true;
+        stopAccent();
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = 0;
         if (monitor) {
@@ -734,7 +745,8 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         }
         monitor = null;
         monitorHandler = 0;
-    });
+    };
+    fixed.connect('destroy', teardown);
 
     // Build IMMEDIATELY (the 12-row fallback keeps columns sane), then re-lay
     // once allocated so the real height decides the row count — icons appear
@@ -742,5 +754,5 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
     rebuild();
     fixed.connect('map', () => queueRebuild());
     overlay.add_overlay(fixed);
-    return fixed;
+    return { widget: fixed, teardown };
 }

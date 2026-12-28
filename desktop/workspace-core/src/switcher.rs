@@ -1300,7 +1300,8 @@ pub fn switcher_elements(
             selected_tile_rect = Some(*tile);
         }
         let icon_name = icon_lookup_name(&item.app_id);
-        let key = IconKey::new(icon_name, ICON_SIZE as u16, oscale);
+        let key = IconKey::for_app_id(icon_name, ICON_SIZE as u16, oscale)
+            .with_accent(crate::accent::name());
         let alpha = if item.minimized { Some(0.60) } else { None };
         let icon_loc = Point::from((
             tile.loc.x + (TILE_SIZE - ICON_SIZE) / 2,
@@ -1774,7 +1775,7 @@ pub(crate) mod tests {
         let icon_a = vec![200u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
         let icon_b = vec![120u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
         state.icons.insert(
-            IconKey::new("app-a", ICON_SIZE as u16, 1.0),
+            IconKey::for_app_id("app-a", ICON_SIZE as u16, 1.0).with_accent(crate::accent::name()),
             Some(MemoryRenderBuffer::from_slice(
                 &icon_a,
                 Fourcc::Abgr8888,
@@ -1785,7 +1786,7 @@ pub(crate) mod tests {
             )),
         );
         state.icons.insert(
-            IconKey::new("app-b", ICON_SIZE as u16, 1.0),
+            IconKey::for_app_id("app-b", ICON_SIZE as u16, 1.0).with_accent(crate::accent::name()),
             Some(MemoryRenderBuffer::from_slice(
                 &icon_b,
                 Fourcc::Abgr8888,
