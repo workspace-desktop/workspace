@@ -52,6 +52,13 @@ export const BUNDLED = {
     ],
 };
 
+/** The accent color a bundled theme brings. Choosing it saves the color as `shell.accent`. */
+export const THEME_ACCENTS = {
+    'themes/meadow.css': '#386bd4',
+    'themes/olive.css': '#68783a',
+    'themes/silver.css': '#6a719c',
+};
+
 /**
  * The file under desktop/config that `text` is an unedited copy of, in its present
  * or an earlier version, or null. `sha256(text)` returns the hex digest.

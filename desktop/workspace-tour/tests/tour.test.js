@@ -9,7 +9,7 @@ import test from 'node:test';
 import { ROOM, ROOMS, SHOTS, agentLine } from '../copy.js';
 import { Runner, lesson } from '../lessons.js';
 import { contrast, palette } from '../palette.js';
-import { aimed, barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
+import { aimed, barItems, changedNotes, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from '../state.js';
 
 const KEYS = {
     overview: 'Tap Super', appGrid: 'Double-tap Super', launcher: 'Super + Space', switch: 'Alt + Tab', fullScreen: 'Super + Ctrl + F',
@@ -74,6 +74,17 @@ test('only a whole note of what to put back counts', () => {
     assert.deepEqual(undo({ accent: null, theme: 'x', scheme: { was: 'default', now: 'prefer-dark' } }), { scheme: { was: 'default', now: 'prefer-dark' } });
     assert.deepEqual(undo({ accent: { was: null, now: '#fff000' } }), { accent: { was: null, now: '#fff000' } });
     assert.deepEqual(undo({ accent: { was: null, now: null, next: '#fff000' } }), { accent: { was: null, now: null, next: '#fff000' } });
+});
+
+test('only a theme that sets its own accent takes over both notes', () => {
+    const undo = { theme: { left: true }, accent: { left: true, next: 'blue' } };
+    assert.deepEqual(changedNotes(undo, 'theme', 'red', 'blue'), ['theme', 'accent']);
+    assert.deepEqual(changedNotes(undo, 'theme', 'red', 'red'), ['theme']);
+    assert.deepEqual(changedNotes(undo, 'theme', 'red', 'green'), ['theme']);
+    assert.deepEqual(changedNotes(undo, 'scheme', 'red', 'blue'), []);
+    assert.deepEqual(changedNotes(undo, 'accent', 'red', 'blue'), ['accent']);
+    assert.deepEqual(changedNotes(null, 'theme', 'red', 'blue'), []);
+    assert.deepEqual(changedNotes({ theme: {}, accent: { left: false, next: 'blue' } }, 'theme', 'red', 'blue'), []);
 });
 
 test('what an earlier lesson could not put back stays noted', () => {

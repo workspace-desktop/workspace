@@ -33,7 +33,7 @@ import { palette } from './palette.js';
 import { House } from './plan.js';
 import { glyph, logo } from './rooms.js';
 import { Samples } from './samples.js';
-import { aimed, barItems, keyLabel, layoutOwed, markViewed, nextRoom, noted, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
+import { aimed, barItems, changedNotes, keyLabel, layoutOwed, markViewed, nextRoom, overviewCorner, owed, parseState, unnoted, viewed } from './state.js';
 import { css } from './style.js';
 import { World, readConfig, writeText } from './world.js';
 import { Art, ESC, animate, announce, box, button, icon, label, onKey, say, wMark } from './widgets.js';
@@ -117,7 +117,7 @@ class Tour {
         const room = Math.min(2.6, Math.max(0.84, Math.min(ui.width / 1500, ui.height / 860)));
         ui.u = 16 * text * room;
         // Every picture holds on to this one object.
-        Object.assign(ui.pal, palette(this.world.value('accent') ?? '#3584e4', this.world.value('scheme') === 'prefer-dark'));
+        Object.assign(ui.pal, palette(readConfig().shell?.accent ?? '#3584e4', this.world.value('scheme') === 'prefer-dark'));
         stat(`unit ${ui.u.toFixed(2)} px for ${ui.width} by ${ui.height}, ${settings.gtk_font_name} times ${larger}`);
         setSans(f.get_family());
         this.provider.load_from_string(css(ui.pal, ui.u, f.get_family(), 16 * room));
@@ -864,11 +864,13 @@ class Tour {
         const before = this.changing?.catch(() => null);
         const change = async () => {
             await before;
-            const done = await this.world.change(key, value);
+            const accent = () => key === 'theme' ? this.world.value('accent') : null;
+            const oldAccent = accent();
+            const done = await this.world.change(key, value, { accentUndo: this.state.undo?.accent });
             const { undo } = this.state;
-            // From here on it is this lesson's change, and no longer what an earlier one left.
-            if (done !== false && undo?.[key]?.left) {
-                delete undo[key].left;
+            const mine = changedNotes(undo, key, oldAccent, accent());
+            if (done !== false && mine.length) {
+                for (const k of mine) delete undo[k].left;
                 this.save({ undo });
             }
             return done;
@@ -878,7 +880,7 @@ class Tour {
     }
 
     remember(keys) {
-        this.save({ undo: noted(this.state.undo, keys, (k) => this.world.value(k)) });
+        this.save({ undo: this.world.notes(this.state.undo, keys) });
     }
 
     /**
@@ -922,7 +924,7 @@ class Tour {
         // A change that is still on its way would win from the old value.
         await this.changing?.catch(() => null);
         const left = {};
-        const back = (k, was) => this.world.change(k, was).catch((e) => { logError(e, `tour: putting ${k} back`); return false; });
+        const back = (k, was) => this.world.change(k, was, { back: true }).catch((e) => { logError(e, `tour: putting ${k} back`); return false; });
         this.undoing = true;
         for (const [k, v] of Object.entries(this.state.undo ?? {})) {
             if (!['accent', 'scheme', 'theme', 'nightLight'].includes(k)) continue;

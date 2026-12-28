@@ -18,7 +18,7 @@ import {
     debounce, shellConfig, patchShell, watchBlurActive, activeConfig, segmentedControl, addRow, clearCard, isPlainObject, saveGuard,
 } from '../lib/widgets.js';
 import { ACCENT_MARK, accentIsThemes, shellForTheme } from '../../workspace-theme/accent.js';
-import { bundledThemeFile } from '../../workspace-theme/bundled.js';
+import { bundledThemeFile, THEME_ACCENTS } from '../../workspace-theme/bundled.js';
 import { MAX_TRANSPARENCY, MIN_STRENGTH, MAX_STRENGTH, mergeShell, shellTranslucency } from '../../workspace-theme/translucency.js';
 import { curveFromConfig } from '../../workspace-theme/easing.js';
 import { changeLook, switchStyle } from '../../workspace-theme/style-switch.js';
@@ -501,13 +501,13 @@ export const THEMES = [
     { id: 'example', name: 'Starter', desc: 'Starter CSS', always: 'dark', file: 'config/theme.example.css', sw: ['#1e1e26', '#7aa2f7', '#e6e6f0'] },
     { id: 'river', name: 'River', desc: 'Yellow and teal', always: 'light', file: 'config/themes/river.css', sw: ['#ffffea', '#55aaaa', '#000000'] },
     { id: 'meadow', name: 'Meadow', desc: 'Glossy blue', file: 'config/themes/meadow.css',
-        accent: '#386bd4',
+        accent: THEME_ACCENTS['themes/meadow.css'],
         sw: ['#ffffff', '#386bd4', '#14213d', '#2b61cd', '#ffffff'], dark: ['#1a2336', '#386bd4', '#e8eefb', '#1c3f86', '#ffffff'] },
     { id: 'olive', name: 'Olive', desc: 'Glossy olive green', file: 'config/themes/olive.css',
-        accent: '#68783a',
+        accent: THEME_ACCENTS['themes/olive.css'],
         sw: ['#fffffb', '#68783a', '#262b14', '#5c6a34', '#ffffff'], dark: ['#21251a', '#68783a', '#f0f2e4', '#434e27', '#ffffff'] },
     { id: 'silver', name: 'Silver', desc: 'Glossy silver grey', file: 'config/themes/silver.css',
-        accent: '#6a719c',
+        accent: THEME_ACCENTS['themes/silver.css'],
         sw: ['#ffffff', '#6a719c', '#1f2230', '#c9ccda', '#1f2230'], dark: ['#22242d', '#6a719c', '#eeeff6', '#3b3e4d', '#ffffff'] },
 ];
 const _themeSourceCache = new Map();
@@ -1225,7 +1225,7 @@ function* buildSections(ctx, widget, box, styleGroup, styles) {
             let note = '';
             if (brings && cfg.accent === brings.accent && accentIsThemes(cfg)) {
                 note = `The ${brings.name} theme set this color. Pick another one to replace it.`;
-                if (cfg[ACCENT_MARK].previous) note += ' If you don\'t, your earlier color comes back with the next theme.';
+                if (cfg[ACCENT_MARK].previous) note += ' If you don\'t, your earlier color comes back with the next theme that has no color of its own.';
             } else if (shownTheme === 'custom' && setsAccent(readFile(THEME_TARGET))) {
                 note = 'Your theme.css has its own accent color for Workspace. The one you pick here still goes '
                     + 'to the overview, the lock screen and other apps.';
