@@ -104,8 +104,8 @@ if (ARGV[0] !== '--child') {
     const describe = s => s.raw ? { name: s.raw.name, error: 'unknown field' } : { settings: s, last: null, free: 200 * gb, total: 500 * gb, reads,
         ...(only ? { only_marked: only } : {}),
         ...(s.drive ? { drive: { free: 1, total: 2, areas: areas.map(a => ({ ...a, enabled: !a.own && s.drive[a.name] === a.key, new: !a.own && !(a.name in s.drive) })) } } : {}) };
-    const mock = async (op, value) => {
-        calls.push(op === 'status' ? op : [op, copy(value)]);
+    const mock = async (op, value, number) => {
+        calls.push(op === 'status' ? op : [op, copy(value), number]);
         await wait((op === 'status' && slow.shift()) || 1);
         if (fail) throw new Error(fail);
         if (op === 'clean' && cleanError) throw Error(cleanError);
@@ -385,7 +385,7 @@ if (ARGV[0] !== '--child') {
         && drafts[0].prompt.includes(HOME + '/Scratch/builds/a/delete-me--repo')
         && !/[\p{Cc}\p{Cf}]/u.test(drafts[0].prompt) && drafts[0].prompt.includes('Do not delete anything')
         && !named('force').length, 'quote the full path and reason without deleting anything');
-    has('Paste the question into Codex.');
+    has('Copied the question for Codex.');
     await press(button('Delete anyway…'), 'start deletion');
     check(dialog.main === 0 && dialog.danger === 1 && dialog.buttons[0] === 'Cancel'
         && dialog.text.includes(warning) && dialog.text.includes(GLib.format_size(offer.bytes))
@@ -418,6 +418,22 @@ if (ARGV[0] !== '--child') {
     await wait(50);
     check(named('force').length === 2 && errors.pop() === 'Changed since preview.' && headings.pop() === 'Could not delete',
         'a refused deletion explains why');
+    const first = { ready: 0, kept: 51, items: Array.from({ length: 50 }, (_, i) => [`delete-me--${i}`, 'In use.']) };
+    report = first;
+    await press(button('Refresh'), 'show the first page');
+    has('Showing items 1 to 50 of 51.');
+    check(!button('Previous page') && !button('Delete anyway…'), 'skip actions on the first page');
+    report = { ready: 0, kept: 51, offset: 50, items: [['delete-me--repo', warning]], force: [offer] };
+    await press(button('Next page'), 'show later warnings');
+    has('Showing item 51 of 51.');
+    check(named('preview').at(-1)[2] === 1 && !button('Next page') && button('Delete anyway…') && button('Ask Codex…'),
+        'the last page offers both actions');
+    await press(button('Delete anyway…'), 'review the last item');
+    report = first;
+    await press(button('Previous page'), 'read the earlier items again');
+    dialog.answer(1);
+    await wait(10);
+    check(named('preview').at(-1)[2] === 0 && named('force').length === 2, 'changing pages cancels an older confirmation');
     report = {};
     await press(button('Refresh'), 'original preview');
     const fold = all().find(w => w instanceof Gtk.Expander);

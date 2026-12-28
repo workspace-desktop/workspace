@@ -138,7 +138,7 @@ impl Fixture {
             let part = rustix::fs::stat(marked.join(part)).unwrap();
             run.own.insert(part.st_ino);
         }
-        assert!(run.claim(&parent, item, &fd, &before, 0).is_err());
+        assert!(run.claim(&parent, item, &fd, &before, 0, None).is_err());
         then();
         run.restore().map_err(Error::from).unwrap();
     }
@@ -155,7 +155,7 @@ impl Fixture {
         let fd = child(&parent, item, OFlags::PATH).unwrap();
         let before = rustix::fs::fstat(&fd).unwrap();
         run.cut.after.set(Some(after));
-        let gone = run.claim(&parent, item, &fd, &before, 0).is_ok();
+        let gone = run.claim(&parent, item, &fd, &before, 0, None).is_ok();
         let journal = run.journal().unwrap();
         journal.set_len(0).unwrap();
         if !gone {

@@ -25,6 +25,8 @@ use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const PAGE_SIZE: usize = 50;
+
 #[derive(Default, Serialize)]
 pub struct Report {
     incomplete: bool,
@@ -45,6 +47,8 @@ pub struct Report {
     /// Folders that went away with a hidden name still in them.
     lost: Vec<String>,
     prune_failed: u64,
+    /// How many earlier items this preview page skips.
+    offset: u64,
     items: Vec<(String, String)>,
     /// For each of these items what `force` needs, when it can delete the item.
     force: Vec<Option<Offer>>,
@@ -280,11 +284,6 @@ fn set_mode(fd: &File, mode: u32) -> Result<()> {
     Ok(fs::chmod(path, Mode::from_raw_mode(mode & 0o7777))?)
 }
 
-/// Only the user can reach what is in a folder with this mode.
-fn closed(mode: u32) -> u32 {
-    mode & !0o077 | 0o700
-}
-
 /// Changes with every change to the folder or file itself.
 fn state_of(st: &Stat) -> String {
     let (dev, ino) = (st.st_dev, st.st_ino);
@@ -418,6 +417,9 @@ struct Item {
     state: DefaultHasher,
     /// During the permission change, also count just what the preview saw.
     visible: Option<DefaultHasher>,
+    /// Renaming the top folder changes only its own ctime. Compare its
+    /// contents with the preview using the ctime checked before the rename.
+    before_rename: Option<(i64, u64)>,
 }
 
 impl Item {
@@ -731,7 +733,8 @@ impl Run<'_> {
             check(item.visible.is_some(), CHANGED)?;
             boundary = item.visible.clone();
             self.safe(&st)?;
-            set_mode(fd, closed(st.st_mode))?;
+            // A refusal may leave the folder open. Preserve other readers.
+            set_mode(fd, st.st_mode | 0o700)?;
             st = fs::fstat(fd)?;
         }
         item.bytes = item
@@ -741,7 +744,11 @@ impl Run<'_> {
         if self.loose && kind(&st) == FileType::RegularFile {
             item.read = item.read.max(st.st_atime);
         }
-        Item::hash_entry(&st, &mut item.state);
+        let mut entry = st;
+        if let Some(changed) = item.before_rename.take() {
+            (entry.st_ctime, entry.st_ctime_nsec) = changed;
+        }
+        Item::hash_entry(&entry, &mut item.state);
         if let Some((why, reason)) = self.reason(&st) {
             self.keep(item, why, &reason);
         }
@@ -760,6 +767,12 @@ impl Run<'_> {
                 self.keep(item, Why::Access, UNREADABLE);
                 return Ok(());
             }
+            // A cache root can itself be a bare repository.
+            if git == Git::Tagged && fetched(&item.at) {
+                git = Git::Cache;
+            } else if git == Git::Find && !self.loose && cache(fd) {
+                git = Git::Tagged;
+            }
             if admin || matches!(git, Git::Admin | Git::Cache) && settings::git_admin(fd)? {
                 if settings::exists(fd, "worktrees")? {
                     item.protected_git = true;
@@ -772,11 +785,6 @@ impl Run<'_> {
             }
             if self.loose || !read_only(fd, &st) {
                 writable(fd)?;
-            }
-            if git == Git::Tagged && fetched(&item.at) {
-                git = Git::Cache;
-            } else if git == Git::Find && !self.loose && cache(fd) {
-                git = Git::Tagged;
             }
             if !self.loose
                 && !matches!(git, Git::Admin | Git::Cache)
@@ -1203,14 +1211,22 @@ impl Run<'_> {
         } else {
             self.report.kept += 1;
         }
-        if self.report.items.len() < 50 {
+        if self.report.ready + self.report.kept > self.report.offset
+            && self.report.items.len() < PAGE_SIZE
+        {
             self.report.items.push((display(path), reason));
             self.report.force.push(offer);
         }
     }
 
     /// Checks everything but Git again before an item goes.
-    fn recheck(&mut self, path: &Path, fd: &File, seen: Option<u64>) -> Result<()> {
+    fn recheck(
+        &mut self,
+        path: &Path,
+        fd: &File,
+        seen: Option<u64>,
+        renamed: Option<&Stat>,
+    ) -> Result<()> {
         let uses = self
             .uses
             .as_mut()
@@ -1220,7 +1236,10 @@ impl Run<'_> {
         uses.mounted(path)?;
         self.report.inaccessible = self.report.inaccessible.max(uses.inaccessible);
         self.report.others = self.report.others.max(uses.others);
-        let mut item = Item::default();
+        let mut item = Item {
+            before_rename: renamed.map(|st| LinkState::from(st).changed),
+            ..Item::default()
+        };
         self.inspect(fd, &mut item, 0, Git::Find)?;
         if let Some((_, reason)) = item.reason.take() {
             return Err(Error::other(reason));
@@ -1286,7 +1305,7 @@ impl Run<'_> {
         // faster, because the system remembers the folders.
         loop {
             let start = Instant::now();
-            self.recheck(path, fd, seen)?;
+            self.recheck(path, fd, seen, None)?;
             let since = git.as_ref().map_or(start, |repos| repos.at);
             let long = since.elapsed().as_secs() >= LIMIT;
             #[cfg(test)]
@@ -1304,7 +1323,12 @@ impl Run<'_> {
         for worktree in git.iter().flat_map(|repos| &repos.worktrees) {
             worktree.unchanged()?;
         }
-        if let Err(e) = self.claim(parent, path, fd, before, 0) {
+        #[cfg(test)]
+        if let Some(save) = tests::BEFORE_CLAIM.take() {
+            save();
+        }
+        let confirmed = if self.forced { seen } else { None };
+        if let Err(e) = self.claim(parent, path, fd, before, 0, confirmed) {
             self.restore()?;
             return Err(e);
         }
@@ -1324,6 +1348,7 @@ impl Run<'_> {
         fd: &File,
         before: &Stat,
         depth: u8,
+        confirmed: Option<u64>,
     ) -> Result<()> {
         let st = fs::fstat(fd)?;
         check(
@@ -1357,6 +1382,12 @@ impl Run<'_> {
         if depth == 0 && kind(before) == FileType::Directory {
             // Recovery needs this name on disk before anything inside can go.
             recovery::sync_dir(parent)?;
+            if let Some(seen) = confirmed {
+                // A save deep inside can leave the top folder unchanged.
+                // Only start deleting once the old path can no longer be used.
+                self.verify(parent, &claimed, fd)?;
+                self.recheck(&claimed, fd, Some(seen), Some(before))?;
+            }
         }
         self.erase(parent, &claimed, fd, depth)
     }
@@ -1386,7 +1417,7 @@ impl Run<'_> {
                 let sub = child(fd, name, OFlags::PATH)?;
                 let before = fs::fstat(&sub)?;
                 self.safe(&before)?;
-                self.claim(fd, &path.join(name), &sub, &before, depth + 1)
+                self.claim(fd, &path.join(name), &sub, &before, depth + 1, None)
             };
             // When the time ends in the middle of a checkout or a cache, the next
             // cleanup needs these to check the rest.
@@ -1454,6 +1485,21 @@ impl Run<'_> {
 
 pub fn scan(cfg: &Settings, delete: bool) -> Result<Report> {
     scan_when(cfg, delete, &Moment::now()?)
+}
+
+/// Keep the output bounded even when a space has thousands of marked items.
+pub fn preview(cfg: &Settings, page: u64) -> Result<Report> {
+    let (original, root, drive) = ready(cfg)?;
+    let mut run = start(
+        cfg,
+        false,
+        &Moment::now()?,
+        original,
+        root.try_clone()?,
+        drive,
+    )?;
+    run.report.offset = page.saturating_mul(PAGE_SIZE as u64);
+    run.finish(&root)
 }
 
 fn scan_when(cfg: &Settings, delete: bool, now: &Moment) -> Result<Report> {

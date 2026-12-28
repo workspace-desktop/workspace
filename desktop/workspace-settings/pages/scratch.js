@@ -50,14 +50,15 @@ const wrap = r => {
 };
 const vertical = spacing => new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing });
 
-async function helper(op, data) {
+async function helper(op, data, page = 0) {
     const binary = GLib.build_filenamev([ROOT, 'workspace-scratch']);
     // In a checkout this is the source folder, and a folder counts as executable too.
     if (!GLib.file_test(binary, GLib.FileTest.IS_REGULAR) || !GLib.file_test(binary, GLib.FileTest.IS_EXECUTABLE))
         throw new Error('Install the Workspace scratch helper to use this page.');
     const result = op === 'status'
         ? await runCmd([binary, op], { timeoutMs: 8000 })
-        : await runCmdWithInput([binary, op], JSON.stringify(data), { timeoutMs: 125000 });
+        : await runCmdWithInput(op === 'preview' && page ? [binary, op, String(page)] : [binary, op],
+            JSON.stringify(data), { timeoutMs: 125000 });
     if (!result.ok) throw new Error(result.stderr.trim() || 'The scratch helper stopped. Refresh to check the folder.');
     return JSON.parse(result.stdout);
 }
@@ -892,7 +893,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             syncing = false;
         };
 
-        async function preview(asked = false) {
+        async function preview(asked = false, number = 0) {
             const token = ++revision;
             items.visible = run.visible = false;
             if (asked) await load(false);
@@ -903,8 +904,8 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             if (saved.drive && !asked) { refresh._subtitle.label = 'Refresh to check the folders that are on.'; return; }
             refresh._subtitle.label = 'Checking…';
             try {
-                const report = await request('preview', saved);
-                if (!stale()) showReport(report);
+                const report = await request('preview', saved, number);
+                if (!stale()) showReport(report, number);
             } catch (e) { if (!stale()) refresh._subtitle.label = e.message; }
         }
 
@@ -971,7 +972,7 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
                         }, cancel);
                         if (!current()) return;
                         if (!result.ok) ctx.oops(result.error, 'Could not open draft');
-                        else info._subtitle.label = `${reason}\n${result.text}`;
+                        else info._subtitle.label = `${reason}\nCopied the question for ${agent.name}.`;
                     } catch (e) {
                         if (current()) ctx.oops(e.message, 'Could not open draft');
                     } finally {
@@ -982,16 +983,18 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
             return entry;
         }
 
-        function showReport(report) {
-            const { ready, kept, items: found } = report;
-            const more = ready + kept - found.length;
+        function showReport(report, number) {
+            const { ready, kept, items: found, offset = 0 } = report;
+            const more = ready + kept - offset - found.length;
             const deletes = saved.level !== 'never';
             refresh._subtitle.label = [
                 report.resumed && deletes ? 'Starting where the last cleanup stopped.' : '',
                 report.incomplete ? 'The check ran out of time. Some items are not checked yet.' : '',
                 ready + kept ? deletes ? `${ready} to delete, ${kept} to keep. ${size(report.waiting)} in total.` : `${count(ready + kept, 'item')}, ${size(report.waiting)}.`
                     : report.incomplete ? '' : saved.level === 'untouched' ? 'This folder is empty.' : 'No marked items.',
-                more > 0 ? `Showing the first ${found.length}.` : '',
+                offset && !found.length ? 'This page is empty. Refresh to see the first page.'
+                    : offset && found.length === 1 ? `Showing item ${offset + 1} of ${ready + kept}.`
+                    : more > 0 || offset ? `Showing items ${offset + 1} to ${offset + found.length} of ${ready + kept}.` : '',
                 report.pending ? 'Workspace first restores the names an interrupted cleanup left behind.' : '',
                 ...(report.blocked ?? []).map(([name, why]) => `Skips ${clean(name)}. ${why}`),
                 ...(report.lost ?? []).map(name => `An interrupted cleanup left a hidden name in ${clean(name)}, and that folder is gone or was replaced.`),
@@ -1012,7 +1015,18 @@ export function buildScratch(ctx, request = helper, builds = measured, agentTool
                     .catch(() => ({ agent: null }));
                 addRow(items._card, keptItem(item, reason, offer, help));
             });
-            items.visible = found.length > 0;
+            if (offset || more > 0) {
+                const pages = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END, css_classes: ['scratch-actions'] });
+                const go = (label, to) => {
+                    const button = new Gtk.Button({ label });
+                    button.connect('clicked', () => { if (!cleaning && !busy) preview(true, to); });
+                    pages.append(button);
+                };
+                if (offset && number) go('Previous page', number - 1);
+                if (more > 0 && found.length) go('Next page', number + 1);
+                addRow(items._card, pages);
+            }
+            items.visible = found.length > 0 || offset > 0;
             run.visible = !cleaning && (deletes ? ready > 0 || !!(report.pending || report.incomplete || report.resumed) : !!report.pending);
             setRowVisible(last, deletes || run.visible);
         }

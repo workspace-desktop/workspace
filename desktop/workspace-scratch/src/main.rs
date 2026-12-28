@@ -139,6 +139,18 @@ fn execute() -> Result<serde_json::Value> {
     idle()?;
     let result = match &target {
         Some(target) => sweep::force(target),
+        None if !delete => {
+            let page = std::env::args_os()
+                .nth(2)
+                .map(|v| {
+                    v.to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(|| Error::other("Invalid preview page."))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            sweep::preview(&space, page)
+        }
         None => sweep::scan(&space, delete),
     };
     if delete {

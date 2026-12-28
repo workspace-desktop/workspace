@@ -13,6 +13,7 @@ use std::sync::Mutex;
 thread_local! {
     /// Runs once after a check and lets that check count as one that took minutes.
     pub(super) static LONG_CHECK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    pub(super) static BEFORE_CLAIM: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 fn now() -> u64 {
@@ -957,7 +958,7 @@ fn drive_cases() {
     let before = rustix::fs::fstat(&fd).unwrap();
     fs::rename(folder.join(path), tmp.join("swapped")).unwrap();
     fs::write(folder.join(path), "replacement").unwrap();
-    assert!(run.claim(&parent, path, &fd, &before, 0).is_err());
+    assert!(run.claim(&parent, path, &fd, &before, 0, None).is_err());
     assert_eq!(fs::read(folder.join(path)).unwrap(), b"replacement");
     run.restore().map_err(Error::from).unwrap();
     fs::rename(tmp.join("swapped"), folder.join(path)).unwrap();

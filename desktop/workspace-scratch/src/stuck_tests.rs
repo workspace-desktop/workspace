@@ -337,6 +337,104 @@ fn forced_items_go() {
     });
 }
 
+#[test]
+fn preview_pages() {
+    in_home("sweep::tests::stuck::preview_pages", || {
+        let f = Fixture::new();
+        for i in 0..=PAGE_SIZE {
+            let path = f.folder.join(format!("delete-me--{i}"));
+            put(&path.join("file"), "data");
+            set(&path, 0o000);
+        }
+        let first = preview(&f.cfg, 0).unwrap();
+        let last = preview(&f.cfg, 1).unwrap();
+        assert_eq!((first.items.len(), last.items.len()), (PAGE_SIZE, 1));
+        assert_eq!(first.kept, last.kept);
+        assert_eq!(last.offset, PAGE_SIZE as u64);
+        assert!(!first.items.contains(&last.items[0]));
+        let offer = last.force[0].as_ref().unwrap();
+        assert_eq!(offer.path, last.items[0].0);
+        assert!(offer.partial && !offer.git);
+        assert!(preview(&f.cfg, u64::MAX).unwrap().items.is_empty());
+        assert_eq!(force(&f.wish(&offer.path, &offer.seen)).unwrap().ready, 1);
+        assert!(!f.folder.join(&offer.path).exists());
+        assert_eq!(preview(&f.cfg, 0).unwrap().items, first.items);
+    });
+}
+
+#[test]
+fn save_after_the_last_check() {
+    in_home("sweep::tests::stuck::save_after_the_last_check", || {
+        let f = Fixture::new();
+        let repo = f.clone("project", &[]);
+        put(&repo.join("deep/file"), "unpublished");
+        let top = f.mark("project");
+        let file = top.join("deep/file");
+        let late = file.clone();
+        BEFORE_CLAIM.set(Some(Box::new(move || {
+            fs::write(late, "saved during deletion").unwrap()
+        })));
+        refused(&f.press("delete-me--project"), CHANGED);
+        assert_eq!(fs::read_to_string(file).unwrap(), "saved during deletion");
+        assert!(top.join(".git/HEAD").exists() && top.join("tracked").exists());
+        assert!(!pending(&f.cfg).unwrap());
+        assert_eq!(f.press("delete-me--project").ready, 1);
+    });
+}
+
+#[test]
+fn repository_at_the_cache_root() {
+    in_home("sweep::tests::stuck::repository_at_the_cache_root", || {
+        let f = Fixture::new();
+        let cache = f.folder.join("delete-me--cache");
+        put(
+            &cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        git(
+            &cache,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                f.home.join("origin").to_str().unwrap(),
+                "git/db",
+            ],
+        );
+        let db = cache.join("git/db");
+        put(&db.join("index.lock"), "");
+        assert_eq!(f.clean().ready, 0);
+        fs::remove_file(db.join("index.lock")).unwrap();
+        git(
+            &db,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                f.home.join("outside").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(f.kept("delete-me--cache").1, None);
+        assert_eq!(f.clean().ready, 0);
+        assert!(db.join("worktrees").exists());
+    });
+}
+
+#[test]
+fn refused_access_change_preserves_other_readers() {
+    const NAME: &str = "sweep::tests::stuck::refused_access_change_preserves_other_readers";
+    in_home(NAME, || {
+        let f = Fixture::new();
+        let folder = f.folder.join("delete-me--shared/in");
+        pipe(&folder.join("pipe"));
+        set(&folder, 0o055);
+        refused(&f.press("delete-me--shared"), PIPE);
+        assert_eq!(mode(&folder), 0o755);
+        assert!(folder.join("pipe").exists());
+    });
+}
+
 /// Reasons that protect others and the system.
 #[test]
 fn forced_items_stay() {
