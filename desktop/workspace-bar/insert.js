@@ -197,6 +197,14 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
             arrive(uuid, r);
             seatRoom(uuid, r);
         }
+        // A removed part is no longer in the slot that ghostsFor walks.
+        // Drop its stand-in before counting gaps, also when it changed slots.
+        for (const [uuid, ghost] of ghosts) {
+            if (host.extensionWidget(uuid)?.get_parent() !== ghost.get_parent()) {
+                dropRoom(ghost);
+                ghosts.delete(uuid);
+            }
+        }
         holdStill(showing());
         const old = new Map(gaps.map((g) => [g._at, g]));
         const next = [];
@@ -223,6 +231,11 @@ export function attachInsert({ app, LayerShell, window, overlay, slots, packed, 
                 if (first) gap.length = gap.spring.jump(gap._rest).value;
                 next.push(gap);
             });
+        }
+        // Keep the tray at the same insertion point if the part before it went away.
+        if (tray && active && old.has(active._at)) {
+            const before = gaps[gaps.indexOf(active) - 1];
+            if (before?._slot === active._slot && !old.has(before._at)) active = before;
         }
         for (const gap of old.values()) dropGap(gap);
         gaps = next;

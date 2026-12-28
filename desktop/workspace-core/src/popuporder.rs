@@ -14,10 +14,47 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer;
 
-/// Bottom and Background contribute only their popups above the windows.
-/// Keep Overlay first so it can still cover the desktop and its menus.
-pub(crate) const CHROME_LAYERS_FRONT_FIRST: [Layer; 4] =
-    [Layer::Overlay, Layer::Bottom, Layer::Background, Layer::Top];
+/// Only the layout editor yields to the desktop menu. Other overlays,
+/// including the launcher and screenshot tool, stay in front.
+fn layout_editor(surface: &LayerSurface) -> bool {
+    matches!(
+        surface.namespace(),
+        "workspace-bar-tray" | "workspace-edit-hud"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChromePass {
+    All(Layer),
+    AboveMenu,
+    BelowMenu,
+}
+
+impl ChromePass {
+    pub(crate) fn layer(self) -> Layer {
+        match self {
+            Self::All(layer) => layer,
+            Self::AboveMenu | Self::BelowMenu => Layer::Overlay,
+        }
+    }
+}
+
+fn passes(desktop_menu: bool) -> impl Iterator<Item = ChromePass> {
+    use ChromePass::*;
+    [
+        Some(if desktop_menu {
+            AboveMenu
+        } else {
+            All(Layer::Overlay)
+        }),
+        Some(All(Layer::Bottom)),
+        Some(All(Layer::Background)),
+        desktop_menu.then_some(BelowMenu),
+        Some(All(Layer::Top)),
+    ]
+    .into_iter()
+    .flatten()
+}
 
 pub(crate) fn is_lower_layer(layer: Layer) -> bool {
     matches!(layer, Layer::Bottom | Layer::Background)
@@ -99,14 +136,31 @@ impl<'a> LayerBuckets<'a> {
     }
 
     #[inline]
-    pub(crate) fn on(&self, kind: Layer) -> impl Iterator<Item = &'a LayerSurface> + '_ {
-        let bucket = match kind {
+    pub(crate) fn chrome_passes(&self, has_popups: bool) -> impl Iterator<Item = ChromePass> {
+        let desktop_menu = has_popups
+            && self.overlay.iter().any(layout_editor)
+            && self.background.iter().any(|l| {
+                l.namespace().starts_with("workspace-wallpaper:")
+                    && PopupManager::popups_for_surface(l.wl_surface())
+                        .next()
+                        .is_some()
+            });
+        passes(desktop_menu)
+    }
+
+    #[inline]
+    pub(crate) fn on(&self, pass: ChromePass) -> impl Iterator<Item = &'a LayerSurface> + '_ {
+        let bucket = match pass.layer() {
             Layer::Overlay => &self.overlay,
             Layer::Bottom => &self.bottom,
             Layer::Background => &self.background,
             Layer::Top => &self.top,
         };
-        bucket.iter()
+        bucket.iter().filter(move |l| match pass {
+            ChromePass::All(_) => true,
+            ChromePass::AboveMenu => !layout_editor(l),
+            ChromePass::BelowMenu => layout_editor(l),
+        })
     }
 
     #[inline]
@@ -268,25 +322,33 @@ fn reorder<T, K: PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_lower_layer, newest_siblings_first, CHROME_LAYERS_FRONT_FIRST};
+    use super::{is_lower_layer, newest_siblings_first, passes, ChromePass};
     use smithay::wayland::shell::wlr_layer::Layer;
 
     #[test]
     fn lower_layer_popups_are_between_overlay_and_top() {
-        let [overlay, bottom, background, top] = CHROME_LAYERS_FRONT_FIRST;
         assert_eq!(
-            (overlay, bottom, background, top),
-            (Layer::Overlay, Layer::Bottom, Layer::Background, Layer::Top),
+            passes(false).map(ChromePass::layer).collect::<Vec<_>>(),
+            [Layer::Overlay, Layer::Bottom, Layer::Background, Layer::Top],
         );
+        assert!(matches!(
+            passes(true).collect::<Vec<_>>().as_slice(),
+            [
+                ChromePass::AboveMenu,
+                ChromePass::All(Layer::Bottom),
+                ChromePass::All(Layer::Background),
+                ChromePass::BelowMenu,
+                ChromePass::All(Layer::Top)
+            ]
+        ));
     }
 
     #[test]
     fn only_lower_layers_contribute_a_popup_only_pass() {
-        let [overlay, bottom, background, top] = CHROME_LAYERS_FRONT_FIRST;
-        assert!(is_lower_layer(bottom));
-        assert!(is_lower_layer(background));
-        assert!(!is_lower_layer(overlay));
-        assert!(!is_lower_layer(top));
+        assert!(is_lower_layer(Layer::Bottom));
+        assert!(is_lower_layer(Layer::Background));
+        assert!(!is_lower_layer(Layer::Overlay));
+        assert!(!is_lower_layer(Layer::Top));
     }
 
     #[test]

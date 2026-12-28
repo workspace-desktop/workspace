@@ -37,7 +37,7 @@ use smithay::utils::{
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use crate::layout::WinId;
-use crate::popuporder::{is_lower_layer, CHROME_LAYERS_FRONT_FIRST};
+use crate::popuporder::is_lower_layer;
 use crate::state::WorkspaceCore;
 
 /// How long a window takes to grow in.
@@ -1148,11 +1148,12 @@ pub fn scene_elements(
                 && s.namespace() == crate::magic::NAMESPACE))
     });
     let mut magic_layer = None;
-    for kind in CHROME_LAYERS_FRONT_FIRST {
+    for chrome in buckets.chrome_passes(has_popups) {
+        let kind = chrome.layer();
         if (bars_hidden && kind == Layer::Top) || (!has_popups && is_lower_layer(kind)) {
             continue;
         }
-        for surface in buckets.on(kind) {
+        for surface in buckets.on(chrome) {
             if is_lower_layer(kind) {
                 out.extend(
                     lower_layer_popup_elements(renderer, &map, surface, scale)

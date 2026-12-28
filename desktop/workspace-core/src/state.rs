@@ -1942,8 +1942,9 @@ impl WorkspaceCore {
         // one shown (presses are swallowed, as in GNOME). The bars stay usable.
         let skip_grid = !self.overview.app_grid || self.overview_moving();
         let local = pos - output_geo.loc.to_f64();
-        let under = |kind: WlrLayer, grid: bool| {
-            buckets.on(kind).find_map(|l| {
+        let under = |pass: crate::popuporder::ChromePass, grid: bool| {
+            let kind = pass.layer();
+            buckets.on(pass).find_map(|l| {
                 if self.reveal.hidden(l)
                     || self.magic.takes_no_input(l.namespace())
                     || (l.namespace() == crate::overview::GRID_NAMESPACE) != grid
@@ -1976,18 +1977,19 @@ impl WorkspaceCore {
                 layer_surface_under(l, loc)
             })
         };
-        crate::popuporder::CHROME_LAYERS_FRONT_FIRST
-            .into_iter()
-            .filter(|&kind| {
+        buckets
+            .chrome_passes(has_popups)
+            .filter(|pass| {
+                let kind = pass.layer();
                 (kind != WlrLayer::Top || bars_hidden < 1.0)
                     && (has_popups || !crate::popuporder::is_lower_layer(kind))
             })
-            .find_map(|kind| under(kind, false))
+            .find_map(|pass| under(pass, false))
             .or_else(|| {
                 if skip_grid {
                     None
                 } else {
-                    under(WlrLayer::Overlay, true)
+                    under(crate::popuporder::ChromePass::All(WlrLayer::Overlay), true)
                 }
             })
     }
@@ -8312,7 +8314,64 @@ mod dirty_output_tests {
             "desktop popup must hit ahead of app window"
         );
 
-        // Destroy the popup: has_popups returns false and surface_under hits the window again.
+        // The desktop menu must take clicks over the tray, but a normal overlay
+        // still covers both. Test the input path used in the overview too.
+        let menu = hit_open.unwrap();
+        let mut overlays = Vec::new();
+        for namespace in [
+            "workspace-edit-hud",
+            "workspace-bar-tray",
+            "workspace-launcher",
+        ] {
+            let surf = comp.create_surface(&qh, ());
+            let role = layer_shell.get_layer_surface(
+                &surf,
+                Some(&wl_out),
+                ClientLayer::Overlay,
+                namespace.into(),
+                &qh,
+                (),
+            );
+            role.set_anchor(Anchor::Top | Anchor::Left);
+            role.set_size(400, 400);
+            role.set_exclusive_zone(-1);
+            surf.commit();
+            pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+            for (ls, serial) in app.layer_acks.drain(..) {
+                ls.ack_configure(serial);
+            }
+            let buf = make_buf(&shm, &qh, 400, 400);
+            surf.attach(Some(&buf.2), 0, 0);
+            surf.commit();
+            pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+            let wl = smithay::desktop::layer_map_for_output(&output)
+                .layers()
+                .find(|l| l.namespace() == namespace)
+                .unwrap()
+                .wl_surface()
+                .clone();
+            let expected = if namespace == "workspace-launcher" {
+                &wl
+            } else {
+                &menu
+            };
+            assert_eq!(
+                data.state.surface_under(probe).map(|p| p.0),
+                Some(expected.clone()),
+                "{namespace}"
+            );
+            assert_eq!(
+                data.state.chrome_surface_under(probe).map(|p| p.0),
+                Some(expected.clone())
+            );
+            overlays.push((role, surf, buf, wl));
+        }
+        let (role, surf, _, _) = overlays.pop().unwrap();
+        role.destroy();
+        surf.destroy();
+        pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+
+        // Dismissing the popup gives the tray its clicks back.
         popup.destroy();
         pop_xdg.destroy();
         pop_surf.destroy();
@@ -8321,6 +8380,12 @@ mod dirty_output_tests {
         data.state.popups.cleanup();
 
         assert!(!data.state.has_popups());
+        while let Some((role, surf, _buf, wl)) = overlays.pop() {
+            assert_eq!(data.state.surface_under(probe).map(|p| p.0), Some(wl));
+            role.destroy();
+            surf.destroy();
+            pump(&mut el, &mut data, &conn, &mut eq, &mut app);
+        }
         assert_eq!(
             data.state.surface_under(probe).map(|(s, _)| s),
             Some(win_wl)
