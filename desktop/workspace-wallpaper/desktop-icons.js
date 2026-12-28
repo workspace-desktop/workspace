@@ -21,6 +21,7 @@ import Pango from 'gi://Pango';
 import { launchContext, spawnOnCore } from '../workspace-launcher/apps.js';
 // The dock's pin list, shared with the bar (pins.json in the dock's state dir).
 import { addPins, dockConfigured, isPinned, pinsPath, removePin } from '../workspace-bar/pins.js';
+import { desktopAppIcon, onAccentChange } from '../workspace-theme/accent-icons.js';
 import { wrapTip } from '../workspace-theme/tooltip.js';
 
 // Category → the kinds macOS groups by. Order = display order of the stacks.
@@ -96,7 +97,7 @@ function listDesktop(dir) {
                 if (app) {
                     entry.appInfo = app;
                     entry.label = app.get_display_name() || entry.label;
-                    entry.icon = app.get_icon() || entry.icon;
+                    entry.icon = desktopAppIcon(app) || entry.icon;
                 }
             }
             out.push(entry);
@@ -716,6 +717,7 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
 
     let monitor = null;
     let monitorHandler = 0;
+    const stopAccent = onAccentChange(() => queueRebuild());
     try {
         monitor = Gio.File.new_for_path(dir).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
         monitorHandler = monitor.connect('changed', () => queueRebuild());
@@ -723,6 +725,7 @@ export function attachDesktopIcons(overlay, { stacks = false } = {}) {
         logError(e, 'workspace-wallpaper: could not watch the Desktop folder (icons will not live-update)');
     }
     fixed.connect('destroy', () => {
+        stopAccent();
         if (rebuildQueued) GLib.source_remove(rebuildQueued);
         rebuildQueued = 0;
         if (monitor) {

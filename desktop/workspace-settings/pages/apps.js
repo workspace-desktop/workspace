@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
 
+import { desktopAppIcon, onAccentChange } from '../../workspace-theme/accent-icons.js';
 import { page, group, row, dim, setAppIcon } from '../lib/widgets.js';
 
 // Each category maps to a symbolic row icon and the content types the chosen
@@ -30,7 +31,7 @@ const compareEntries = (a, b) =>
     COLLATOR.compare(a.label, b.label) || COLLATOR.compare(a.id, b.id);
 
 function makeAppEntry(id, app) {
-    const icon = app.get_icon();
+    const icon = desktopAppIcon(app);
     const iconKey = icon ? (icon.to_string() ?? null) : '';
     return { id, app, label: app.get_display_name(), icon, iconKey };
 }
@@ -481,8 +482,14 @@ function build(ctx) {
 
     const monitor = Gio.AppInfoMonitor.get();
     const changed = monitor.connect('changed', queueExternalRefresh);
+    const stopAccent = onAccentChange(() => {
+        clearIconCache();
+        catalog = null;
+        queueExternalRefresh();
+    });
     ctx.onTeardown(() => {
         tornDown = true;
+        stopAccent();
         monitor.disconnect(changed);
         if (iconTheme && iconThemeSig) {
             iconTheme.disconnect(iconThemeSig);

@@ -11,6 +11,8 @@ import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
 
 import { page, group, row, dim, addRow, clearCard, setAppIcon } from '../lib/widgets.js';
+import { accentIconNames } from '../../workspace-theme/accent.js';
+import { currentAccentName, desktopAppIcon, onAccentChange } from '../../workspace-theme/accent-icons.js';
 import { matchesQuery, parseQuery } from '../../workspace-launcher/app-search.js';
 import { searchFieldsOfInfo } from '../../workspace-launcher/apps.js';
 import { holdClicks } from '../../workspace-theme/clicks.js';
@@ -64,11 +66,12 @@ function listEntries() {
                     name: get('Name') || name.replace(/\.desktop$/, ''),
                     exec: get('Exec') || '',
                     icon: get('Icon') || null,
+                    accentIcons: getBool('X-Workspace-AccentIcons') === true,
                     enabled: getBool('Hidden') !== true && getBool('X-GNOME-Autostart-enabled') !== false,
                 });
             } catch (e) {
                 // Keep unparseable entries visible so the user can remove them.
-                entries.push({ filename: name, path, kf: null, name, exec: 'Unreadable entry', icon: null, enabled: false });
+                entries.push({ filename: name, path, kf: null, name, exec: 'Unreadable entry', icon: null, accentIcons: false, enabled: false });
             }
         }
     } catch (e) {
@@ -236,7 +239,7 @@ function openAppPicker(parent, installedApps, existingFiles, onPick, onClose) {
         const h = listItem.get_child();
         const item = listItem.get_item();
         if (!h || !item) return;
-        setAppIcon(h._icon, item.app.get_icon());
+        setAppIcon(h._icon, desktopAppIcon(item.app));
         h._label.set_label(item.displayName);
         if (item.added) {
             if (!h._tag) {
@@ -384,7 +387,18 @@ function build(ctx) {
             }
             const icon = new Gtk.Image({ pixel_size: 32, valign: Gtk.Align.CENTER });
             icon.add_css_class('startup-app-icon');
-            setAppIcon(icon, entry.icon);
+            let rowIcon = entry.icon;
+            if (entry.accentIcons && typeof entry.icon === 'string') {
+                const trimmed = entry.icon.trim();
+                if (trimmed && !trimmed.startsWith('/')) {
+                    const base = trimmed.replace(/\.(png|svg|xpm)$/i, '');
+                    if (base) {
+                        const baseNames = Gio.ThemedIcon.new_with_default_fallbacks(base).get_names();
+                        rowIcon = Gio.ThemedIcon.new_from_names(accentIconNames(baseNames, currentAccentName()));
+                    }
+                }
+            }
+            setAppIcon(icon, rowIcon);
             r.prepend(icon);
             addRow(g._card, r);
         }
@@ -417,7 +431,9 @@ function build(ctx) {
 
     let pickerWin = null;
     let pickerClose = null;
+    const stopAccent = onAccentChange(() => rebuild());
     ctx.onTeardown(() => {
+        stopAccent();
         appMonitor.disconnect(appMonitorSig);
         cachedApps = null;
         if (pickerClose) pickerClose();

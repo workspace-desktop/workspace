@@ -6,6 +6,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import { desktopAppIcon } from '../workspace-theme/accent-icons.js';
 import { pinsPath, readPins } from './pins.js';
 
 export const SPACER = 'spacer';
@@ -34,7 +35,7 @@ const text = (label, cls) => {
 
 const appIcon = (id) => {
     try {
-        return Gio.DesktopAppInfo.new(id.endsWith('.desktop') ? id : `${id}.desktop`)?.get_icon() ?? null;
+        return desktopAppIcon(Gio.DesktopAppInfo.new(id.endsWith('.desktop') ? id : `${id}.desktop`)) ?? null;
     } catch (e) {
         return null; // not installed
     }

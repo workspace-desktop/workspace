@@ -156,6 +156,7 @@ mod tests {
                 name: name.into(),
                 icon: None,
                 game,
+                accent_icons: false,
             })
         };
         match app {

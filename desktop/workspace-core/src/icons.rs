@@ -255,6 +255,20 @@ pub fn find_icon_path(name: &str, size: u16) -> Option<PathBuf> {
     resolver().find_desktop_icon(name, size)
 }
 
+/// Return `<icon_field>-<accent>` when `icon_field` is a safe themed icon name
+/// and `accent` is one of GNOME's named accents. Paths and oversized names return `None`.
+pub fn accent_icon_name(icon_field: &str, accent: &str) -> Option<String> {
+    if !crate::accent::is_gnome_accent_name(accent) {
+        return None;
+    }
+    let base = icon_name(icon_field)?;
+    if base.contains('\n') {
+        return None;
+    }
+    let variant = format!("{base}-{accent}");
+    (variant.len() <= MAX_NAME_LEN).then_some(variant)
+}
+
 /// `name` as an icon name, or `None` when it can't be one.
 ///
 /// SECURITY: the name is RAW client input (xdg_toplevel.set_app_id, or an Icon=
@@ -3017,5 +3031,23 @@ mod tests {
                 "{name} renders: {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn accent_icon_name_validates_name_and_accent() {
+        assert_eq!(
+            accent_icon_name("cockpit", "orange"),
+            Some("cockpit-orange".into())
+        );
+        assert_eq!(
+            accent_icon_name("cockpit.svg", "purple"),
+            Some("cockpit-purple".into())
+        );
+        for bad in ["", ".", "..", "a/b", "/tmp/demo.png", "a\0b", "a\nb"] {
+            assert_eq!(accent_icon_name(bad, "orange"), None, "{bad:?}");
+        }
+        assert_eq!(accent_icon_name(&"x".repeat(250), "orange"), None);
+        assert_eq!(accent_icon_name("cockpit", "magenta"), None);
+        assert_eq!(accent_icon_name("cockpit", ""), None);
     }
 }

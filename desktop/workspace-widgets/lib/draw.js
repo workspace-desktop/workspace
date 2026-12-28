@@ -6,6 +6,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
+import { desktopAppIcon } from '../../workspace-theme/accent-icons.js';
 
 const GAP = { none: 0, small: 4, normal: 9, large: 18 };
 const ICON = { small: 16, normal: 24, large: 40, huge: 64 };
@@ -517,7 +518,7 @@ export function draw(tree, on, before = null) {
 /** The icon of an installed app, or null. */
 export function appIcon(id) {
     try {
-        return Gio.DesktopAppInfo?.new(`${id}.desktop`)?.get_icon() ?? null;
+        return desktopAppIcon(Gio.DesktopAppInfo?.new(`${id}.desktop`)) ?? null;
     } catch (e) {
         return null;
     }

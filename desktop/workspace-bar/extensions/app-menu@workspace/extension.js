@@ -32,6 +32,7 @@ import { isClosedError } from '../../subprocess.js';
 //
 // Launching inherits the bar's environment, so apps open INSIDE the shell.
 
+import { desktopAppIcon } from '../../../workspace-theme/accent-icons.js';
 import { holdClicks } from '../../../workspace-theme/clicks.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import { rankApps } from '../../../workspace-launcher/app-search.js';
@@ -295,7 +296,7 @@ export function enable(ctx) {
         .filter(Boolean);
     const appIconOf = (a, size) => {
         const icon = new Gtk.Image({ pixel_size: size });
-        const gicon = a.info.get_icon?.();
+        const gicon = desktopAppIcon(a.info);
         if (gicon) icon.set_from_gicon(gicon);
         else icon.set_from_icon_name('application-x-executable');
         return icon;
@@ -566,7 +567,7 @@ export function enable(ctx) {
             item.set_activatable(!!entry.app);
             icon.set_visible(!!entry.app);
             if (entry.app) {
-                const gicon = entry.app.info.get_icon?.();
+                const gicon = desktopAppIcon(entry.app.info);
                 if (gicon) icon.set_from_gicon(gicon);
                 else icon.set_from_icon_name('application-x-executable');
                 label.set_label(entry.app.name);

@@ -5507,7 +5507,7 @@ exit 0"#;
     /// tried again later (see [`crate::cfgwatch::retry_failed_read`]).
     pub fn config_file_changed(&mut self, observed: bool) {
         static SEEN: std::sync::Mutex<Option<SeenLayoutCfg>> = std::sync::Mutex::new(None);
-        let (cfg, windows, blur, agents) = crate::cfgwatch::batch_reads(|| {
+        let (cfg, windows, blur, agents, accent) = crate::cfgwatch::batch_reads(|| {
             crate::cfgwatch::with_document(|doc| {
                 self.memory.configure(doc, self.dbus_cmd_tx.as_ref());
                 self.reload_idle(doc);
@@ -5526,9 +5526,10 @@ exit 0"#;
             let windows = crate::scene::windows_config();
             let blur = crate::blur::blur_config();
             let agents = crate::cfgwatch::agent_workspaces_config();
+            let accent = crate::accent::key(crate::accent::rgb());
             // The hot corners rebuild on the next motion when this changed.
             let _ = crate::overview::hot_corners_config();
-            (cfg, windows, blur, agents)
+            (cfg, windows, blur, agents, accent)
         });
         self.shared.agents.configure(agents);
         // Turned on while a game is open, they lock right away.
@@ -5550,10 +5551,14 @@ exit 0"#;
         // also when the poll (not a watch event) found it and nothing else moves.
         let looks_changed = {
             static SEEN_LOOK: std::sync::Mutex<
-                Option<(crate::scene::WindowsCfg, Arc<crate::blur::BlurCfg>)>,
+                Option<(
+                    crate::scene::WindowsCfg,
+                    Arc<crate::blur::BlurCfg>,
+                    crate::accent::Key,
+                )>,
             > = std::sync::Mutex::new(None);
             let mut seen = SEEN_LOOK.lock().unwrap_or_else(|e| e.into_inner());
-            let look = (windows, blur);
+            let look = (windows, blur, accent);
             let changed = seen.as_ref().is_some_and(|s| *s != look);
             *seen = Some(look);
             changed

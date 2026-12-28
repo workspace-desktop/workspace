@@ -68,6 +68,10 @@ check('another language is a miss',
         { appImageDirs: AI_DIRS }) === null);
 check('a folder appearing changes the fingerprint',
     fingerprintOf([['/usr/share/applications', '1700000000.5'], ['/home/u/Applications', '1.0']], 'en_US') !== FP);
+const orangeFp = fingerprintOf([['/usr/share/applications', '1700000000.5'], ['/home/u/Applications', null]], 'en_US', 'orange');
+const purpleFp = fingerprintOf([['/usr/share/applications', '1700000000.5'], ['/home/u/Applications', null]], 'en_US', 'purple');
+check('another accent changes the fingerprint and misses the cache',
+    orangeFp !== purpleFp && orangeFp !== FP && parseCache(text, orangeFp, { appImageDirs: AI_DIRS }) === null);
 const other = JSON.parse(text);
 other.version = CACHE_VERSION + 1;
 check('another version is a miss', parseCache(JSON.stringify(other), FP) === null);

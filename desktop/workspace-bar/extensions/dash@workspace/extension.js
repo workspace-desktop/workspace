@@ -18,6 +18,7 @@
 // Dash is Unity's size. See dashSize() in dash-model.js for the bounds.
 // `separator`: true draws a thin line between the button and the apps before it.
 
+import { desktopAppIcon } from '../../../workspace-theme/accent-icons.js';
 import { recentFiles as readRecentFiles } from '../../../workspace-theme/privacy.js';
 import {
     DASH, LENS_FILTERS, appPassesFilter, dashAttach, dashGap, dashHeaderHeight, dashSize, filePassesFilter,
@@ -366,7 +367,7 @@ export function enable(ctx) {
     };
     const appTile = (a) =>
         tile(a.name, (icon) => {
-            const gi = a.info.get_icon?.();
+            const gi = desktopAppIcon(a.info);
             if (gi) icon.set_from_gicon(gi);
             else icon.set_from_icon_name('application-x-executable');
         }, wrapTip(a.info.get_description() || a.name));

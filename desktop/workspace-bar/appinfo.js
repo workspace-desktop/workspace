@@ -9,6 +9,7 @@
 
 import Gio from 'gi://Gio';
 
+import { desktopAppIcon, onAccentChange } from '../workspace-theme/accent-icons.js';
 import { makeLru } from './winlist.js';
 
 // Enough for every app a session has open, small enough that made-up app ids from
@@ -41,19 +42,21 @@ function appInfoMonitor() {
     return monitor;
 }
 
-/** Run `onChange` once per burst of .desktop installs, edits or removals. */
+/** Run `onChange` once per burst of .desktop installs, edits, removals, or accent changes. */
 export function onAppsChanged(ctx, onChange, delayMs = 250) {
-    const apps = appInfoMonitor();
-    if (!apps) return;
     let pending = 0;
-    ctx.connect(apps, 'changed', () => {
+    const schedule = () => {
         if (pending) return;
         pending = ctx.timeoutAdd(delayMs, () => {
             pending = 0;
             onChange();
             return ctx.GLib.SOURCE_REMOVE;
         });
-    });
+    };
+    const apps = appInfoMonitor();
+    if (apps) ctx.connect(apps, 'changed', schedule);
+    const stopAccent = onAccentChange(schedule);
+    ctx.onCleanup?.(stopAccent);
 }
 
 function lookup(appId) {
@@ -86,7 +89,7 @@ export function desktopAppInfo(appId, { fresh = false } = {}) {
 // a themed icon named after the app_id (many app_ids double as icon names), else
 // the generic executable icon.
 export function appIcon(appId) {
-    const icon = desktopAppInfo(appId)?.get_icon?.();
+    const icon = desktopAppIcon(desktopAppInfo(appId));
     if (icon) return icon;
     return Gio.ThemedIcon.new_from_names(appId ? [appId, 'application-x-executable'] : ['application-x-executable']);
 }

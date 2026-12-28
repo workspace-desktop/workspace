@@ -83,6 +83,8 @@ pub struct IconKey {
     /// Draw every pixel in this colour, keeping its alpha: symbolic icons
     /// follow the text colour (they ship in one dark grey).
     pub tint: Option<[u8; 3]>,
+    /// Active GNOME accent name for apps that set `X-Workspace-AccentIcons=true`.
+    pub accent: Option<&'static str>,
 }
 
 impl IconKey {
@@ -101,6 +103,7 @@ impl IconKey {
             fallback: true,
             resolve_desktop: false,
             tint: None,
+            accent: None,
         }
     }
 
@@ -141,6 +144,12 @@ impl IconKey {
     /// The same key, with every pixel drawn in `rgb` (see [`IconKey::tint`]).
     pub fn tinted(mut self, rgb: [u8; 3]) -> Self {
         self.tint = Some(rgb);
+        self
+    }
+
+    /// The same key, preferring `<Icon>-<accent>` for entries opting into accent icons.
+    pub fn with_accent(mut self, accent: &'static str) -> Self {
+        self.accent = Some(accent);
         self
     }
 
@@ -423,6 +432,50 @@ pub fn buffer_for(key: &IconKey, pixels: Option<Vec<u8>>) -> Option<MemoryRender
 /// a helper process, so a hostile one costs a helper, not the Core. A panic in
 /// what still runs here (the theme lookup, the built-in icon) is caught, so the
 /// worker thread survives it and the icon counts as missing.
+fn try_desktop_icon_with(
+    icon_field: &str,
+    use_accent: Option<&str>,
+    size: u16,
+    transient: &mut bool,
+    mut render_app: impl FnMut(&str, u16) -> crate::iconhelper::Decoded,
+    mut render_desktop: impl FnMut(&str, u16) -> crate::iconhelper::Decoded,
+) -> Option<Vec<u8>> {
+    use crate::iconhelper::Decoded;
+    if let Some(acc) = use_accent {
+        if let Some(variant) = crate::icons::accent_icon_name(icon_field, acc) {
+            match render_app(&variant, size) {
+                Decoded::Pixels(p) => return Some(p),
+                Decoded::Transient => *transient = true,
+                Decoded::Failed => {}
+            }
+        }
+    }
+    match render_desktop(icon_field, size) {
+        Decoded::Pixels(p) => Some(p),
+        Decoded::Transient => {
+            *transient = true;
+            None
+        }
+        Decoded::Failed => None,
+    }
+}
+
+fn try_desktop_icon(
+    icon_field: &str,
+    use_accent: Option<&str>,
+    size: u16,
+    transient: &mut bool,
+) -> Option<Vec<u8>> {
+    try_desktop_icon_with(
+        icon_field,
+        use_accent,
+        size,
+        transient,
+        crate::icons::render_app_icon,
+        crate::icons::render_desktop_icon,
+    )
+}
+
 fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
     use crate::iconhelper::Decoded;
     let size = key.px();
@@ -436,13 +489,13 @@ fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
                 if size == 0 {
                     return (None, app_name, false);
                 }
+                let use_accent = desktop.as_ref().filter(|d| d.accent_icons).and(key.accent);
                 let mut tried_icon = None;
                 if let Some(icon_field) = desktop.as_ref().and_then(|d| d.icon.as_deref()) {
                     tried_icon = Some(icon_field);
-                    match crate::icons::render_desktop_icon(icon_field, size) {
-                        Decoded::Pixels(p) => return (Some(p), app_name, false),
-                        Decoded::Transient => transient = true,
-                        Decoded::Failed => {}
+                    if let Some(p) = try_desktop_icon(icon_field, use_accent, size, &mut transient)
+                    {
+                        return (Some(p), app_name, transient);
                     }
                 }
                 let stripped = key.name.strip_suffix(".desktop").unwrap_or(&key.name);
@@ -455,6 +508,15 @@ fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
                     {
                         continue;
                     }
+                    if let Some(acc) = use_accent {
+                        if let Some(variant) = crate::icons::accent_icon_name(cand, acc) {
+                            match crate::icons::render_app_icon(&variant, size) {
+                                Decoded::Pixels(p) => return (Some(p), app_name, transient),
+                                Decoded::Transient => transient = true,
+                                Decoded::Failed => {}
+                            }
+                        }
+                    }
                     match crate::icons::render_app_icon(cand, size) {
                         Decoded::Pixels(p) => return (Some(p), app_name, transient),
                         Decoded::Transient => transient = true,
@@ -462,8 +524,17 @@ fn rasterise(key: &IconKey, fallbacks: &mut FallbackRasters) -> IconReply {
                     }
                 }
             } else {
+                if let Some(acc) = key.accent {
+                    if let Some(variant) = crate::icons::accent_icon_name(&key.name, acc) {
+                        match crate::icons::render_app_icon(&variant, size) {
+                            Decoded::Pixels(p) => return (Some(p), None, false),
+                            Decoded::Transient => transient = true,
+                            Decoded::Failed => {}
+                        }
+                    }
+                }
                 match crate::icons::render_app_icon(&key.name, size) {
-                    Decoded::Pixels(p) => return (Some(p), None, false),
+                    Decoded::Pixels(p) => return (Some(p), None, transient),
                     Decoded::Failed => {}
                     Decoded::Transient => transient = true,
                 }
@@ -946,5 +1017,75 @@ mod tests {
         assert_eq!(cache.entries.len(), before_rasters);
         assert!(cache.app_name_known(&meta_key.name));
         assert_eq!(cache.app_name_for(&meta_key.name), Some("Overflow App"));
+    }
+
+    #[test]
+    fn icon_key_accent_distinguishes_keys_and_prefers_variant_only_when_enabled() {
+        use crate::iconhelper::Decoded;
+        let base = IconKey::for_app_id("demo", 32, 1.0);
+        let orange = base.clone().with_accent("orange");
+        let purple = base.clone().with_accent("purple");
+        assert_ne!(base, orange);
+        assert_ne!(orange, purple);
+
+        let orange_px = vec![10u8; 4];
+        let base_px = vec![20u8; 4];
+        let lookup_app = |name: &str, _sz: u16| {
+            if name == "demo-orange" {
+                Decoded::Pixels(orange_px.clone())
+            } else {
+                Decoded::Failed
+            }
+        };
+        let lookup_desk = |name: &str, _sz: u16| {
+            if name == "demo" || name == "/tmp/demo.png" {
+                Decoded::Pixels(base_px.clone())
+            } else {
+                Decoded::Failed
+            }
+        };
+
+        let mut tr = false;
+        assert_eq!(
+            try_desktop_icon_with("demo", Some("orange"), 32, &mut tr, lookup_app, lookup_desk),
+            Some(orange_px.clone())
+        );
+        assert_eq!(
+            try_desktop_icon_with("demo", Some("purple"), 32, &mut tr, lookup_app, lookup_desk),
+            Some(base_px.clone())
+        );
+        assert_eq!(
+            try_desktop_icon_with("demo", None, 32, &mut tr, lookup_app, lookup_desk),
+            Some(base_px.clone())
+        );
+        assert_eq!(
+            try_desktop_icon_with(
+                "/tmp/demo.png",
+                Some("orange"),
+                32,
+                &mut tr,
+                lookup_app,
+                lookup_desk
+            ),
+            Some(base_px.clone())
+        );
+
+        let mut tr_fallback = false;
+        assert_eq!(
+            try_desktop_icon_with(
+                "demo",
+                Some("orange"),
+                32,
+                &mut tr_fallback,
+                |name, _| if name == "demo-orange" {
+                    Decoded::Transient
+                } else {
+                    Decoded::Failed
+                },
+                lookup_desk
+            ),
+            Some(base_px)
+        );
+        assert!(tr_fallback);
     }
 }

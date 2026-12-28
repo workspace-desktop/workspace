@@ -513,6 +513,7 @@ pub(crate) mod tests {
                 search,
                 appimage: None,
                 icon: None,
+                accent_icons: false,
                 work_dir: None,
                 try_exec: None,
                 exec: String::new(),

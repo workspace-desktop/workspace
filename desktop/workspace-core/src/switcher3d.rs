@@ -1173,7 +1173,8 @@ pub fn perspective_elements(
                 .map(|i| i.app_id.clone())
                 .unwrap_or_default();
             let icon_px = (lb.size.h.min(lb.size.w) * 2 / 5).clamp(16, 128);
-            let key = IconKey::new(icon_lookup_name(&app), 64, oscale);
+            let key = IconKey::for_app_id(icon_lookup_name(&app), 64, oscale)
+                .with_accent(crate::accent::name());
             // A known miss stays a plain card: asking again would redraw
             // every time the worker repeats the miss.
             match state.icons.lookup(&key) {
@@ -1314,7 +1315,8 @@ pub fn perspective_elements(
         (cap.loc.x + (cap_w - CAP_ICON) / 2, cap.loc.y + CAP_PAD).into(),
         (CAP_ICON, CAP_ICON).into(),
     );
-    let key = IconKey::new(icon_lookup_name(&sel_app), CAP_ICON as u16, oscale);
+    let key = IconKey::for_app_id(icon_lookup_name(&sel_app), CAP_ICON as u16, oscale)
+        .with_accent(crate::accent::name());
     match state.icons.lookup(&key) {
         IconLookup::Ready(buf) => {
             if let Some(e) = memory_at(renderer, buf, icon_rect, scale, None) {

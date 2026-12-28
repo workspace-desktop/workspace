@@ -5630,11 +5630,15 @@ pub fn overview_elements(
                 // Icon: looked up in the bounded cache. A miss goes to the icon
                 // worker (theme walk, file read and SVG render stay off this
                 // path) and the tile shows a placeholder until the reply lands.
-                let icon_key = crate::iconload::IconKey::new(
+                let accent_name = crate::accent::name();
+                let mut icon_key = crate::iconload::IconKey::new(
                     app.icon.as_deref().unwrap_or(&app.name_c),
                     APP_ICON as u16,
                     oscale,
                 );
+                if app.accent_icons {
+                    icon_key = icon_key.with_accent(accent_name);
+                }
                 let icon_scale = icon_key.scale as i32;
                 let icon_loc = Point::<i32, Logical>::from((
                     rect.loc.x + (APP_TILE_W - APP_ICON) / 2,
@@ -6255,22 +6259,21 @@ fn card_windows(
                 .outputs()
                 .map(|o| o.current_scale().fractional_scale())
                 .collect();
+            let accent_name = crate::accent::name();
             let mut live_keys = std::collections::HashSet::new();
             for w in state.space.elements() {
                 let (_, app_id) = window_metadata(w);
                 if output_scales.is_empty() {
-                    live_keys.insert(crate::iconload::IconKey::for_app_id(
-                        &app_id,
-                        WIN_ICON as u16,
-                        oscale,
-                    ));
+                    live_keys.insert(
+                        crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, oscale)
+                            .with_accent(accent_name),
+                    );
                 } else {
                     for &sc in &output_scales {
-                        live_keys.insert(crate::iconload::IconKey::for_app_id(
-                            &app_id,
-                            WIN_ICON as u16,
-                            sc,
-                        ));
+                        live_keys.insert(
+                            crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, sc)
+                                .with_accent(accent_name),
+                        );
                     }
                 }
             }
@@ -6327,7 +6330,8 @@ fn card_windows(
                 .map(|s| s.id)
                 .unwrap_or((i as u64) | (1u64 << 63));
             let (title, app_id) = window_metadata(w);
-            let icon_key = crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, oscale);
+            let icon_key = crate::iconload::IconKey::for_app_id(&app_id, WIN_ICON as u16, oscale)
+                .with_accent(crate::accent::name());
             let admit_icon = admit_overview_icon(&mut state.overview.win_icon_admitted, &icon_key);
 
             if let Some(icon_rect) = on_card(card, window_icon_rect(*dest)) {

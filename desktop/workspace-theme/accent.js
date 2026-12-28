@@ -1,6 +1,98 @@
 // The text color that reads on the accent color. No gi imports: node and gjs both
 // load this file.
 
+/** GNOME's named accents (org.gnome.desktop.interface accent-color) and libadwaita's colors for them. */
+export const GNOME_ACCENTS = Object.freeze({
+    blue: '#3584e4',
+    teal: '#2190a4',
+    green: '#3a944a',
+    yellow: '#c88800',
+    orange: '#ed5b00',
+    red: '#e62d42',
+    pink: '#d56199',
+    purple: '#9141ac',
+    slate: '#6f8396',
+});
+
+/** The shell's accent when `shell.accent` is unset or invalid, as workspace-theme draws it. */
+export const DEFAULT_ACCENT = '#3584e4';
+
+/** Desktop entry key opting an app into `<Icon>-<accent>` icon variants. */
+export const ACCENT_ICONS_KEY = 'X-Workspace-AccentIcons';
+
+const HEX = /^#[0-9a-fA-F]{6}$/;
+
+/** `hex` trimmed and lowercased when it is #rrggbb, else null. */
+export function parseHex(hex) {
+    if (typeof hex !== 'string') return null;
+    const t = hex.trim();
+    return HEX.test(t) ? t.toLowerCase() : null;
+}
+
+function oklab(hex) {
+    const lin = (i) => {
+        const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    const r = lin(1), g = lin(3), b = lin(5);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return {
+        L: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    };
+}
+
+// Below this OKLab chroma a color reads as grey, and grey is GNOME's slate.
+const GREY_CHROMA = 0.05;
+
+/**
+ * The GNOME accent name closest to `hex`, or null for an invalid color. Greys
+ * map to slate. Every other color goes to the named accent with the nearest hue,
+ * so a pale or a dark blue is still blue: GNOME's names are hues, and its own
+ * apps pick the lightness.
+ */
+export function nearestGnomeAccent(hex) {
+    const h = parseHex(hex);
+    if (!h) return null;
+    for (const [name, value] of Object.entries(GNOME_ACCENTS)) if (value === h) return name;
+    const c = oklab(h);
+    if (Math.hypot(c.a, c.b) < GREY_CHROMA) return 'slate';
+    const hue = Math.atan2(c.b, c.a);
+    let best = null;
+    let bestD = Infinity;
+    for (const [name, value] of Object.entries(GNOME_ACCENTS)) {
+        if (name === 'slate') continue;
+        const o = oklab(value);
+        let d = Math.abs(Math.atan2(o.b, o.a) - hue);
+        if (d > Math.PI) d = 2 * Math.PI - d;
+        if (d < bestD) {
+            bestD = d;
+            best = name;
+        }
+    }
+    return best;
+}
+
+/**
+ * Prepend `<base>-<accentName>` to a themed icon name list when `base` is a
+ * safe icon file name and `accentName` is one of GNOME's named accents.
+ */
+export function accentIconNames(names, accentName) {
+    if (!Array.isArray(names) || names.length === 0) return names;
+    if (typeof accentName !== 'string' || !Object.hasOwn(GNOME_ACCENTS, accentName)) return names;
+    const base = names[0];
+    if (typeof base !== 'string' || !base || base === '.' || base === '..') return names;
+    if (base.includes('/') || base.includes('\0') || base.includes('\n')) return names;
+    const stripped = base.replace(/\.(png|svg|xpm)$/i, '');
+    if (!stripped || stripped === '.' || stripped === '..') return names;
+    if (stripped.length + 1 + accentName.length > 255) return names;
+    const variant = `${stripped}-${accentName}`;
+    return [variant, ...names.filter((n) => n !== variant)];
+}
+
 /**
  * White unless its contrast on `hex` (#rrggbb) falls below the requested ratio.
  * Controls use 3:1. Body text needs 4.5:1.

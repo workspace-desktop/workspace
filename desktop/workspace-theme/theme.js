@@ -16,15 +16,11 @@
 import './temp-dir.js';
 import { currentTheme } from './bundled.js';
 import { translateTheme } from './contract.js';
-import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, accentDefinitionsCss } from './accent.js';
+import { ACCENT_WIDGET_CSS, BASE_WIDGET_CSS, DEFAULT_ACCENT, accentDefinitionsCss } from './accent.js';
+import { setAccentHex } from './accent-icons.js';
 import { glassAlpha, sharedAlpha, shellTranslucency, tintCss } from './translucency.js';
 import { resolveConfigPath, watchConfig, watchPaths } from './config-path.js';
 import { DEFAULT_CURVE, cssTiming, curveFromConfig } from './easing.js';
-
-// The accent color every shell surface shares (`shell.accent` in config.json,
-// set from Settings → Appearance). GNOME's blue when unset. The accent should
-// ALWAYS drive switches, checks and sliders, not fall back to the GTK theme's.
-const DEFAULT_ACCENT = '#3584e4';
 
 // The motion curve (`animations.curve`, easing.js), as the last config read in
 // this process gave it. Code-driven animations (the bar's slide-in) read it
@@ -340,6 +336,7 @@ export function installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent = false,
             try {
                 accentProvider.load_from_string(accentDefinitionsCss(hex));
             } catch (e) { /* never break the component on CSS trouble */ }
+            setAccentHex(hex);
         }
         _motionCurve = curve;
         if (curve !== motionLoaded) {

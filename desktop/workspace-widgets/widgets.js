@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 import cairo from 'cairo';
 import LayerShell from 'gi://Gtk4LayerShell';
 import { installUserTheme } from '../workspace-theme/theme.js';
+import { onAccentChange } from '../workspace-theme/accent-icons.js';
 import { READING_MIN_ALPHA } from '../workspace-theme/translucency.js';
 import { watchPaths } from '../workspace-theme/config-path.js';
 import { openSettings, perform } from './lib/act.js';
@@ -453,6 +454,10 @@ class Host {
         this.scale = scale();
         settings.connect('notify::gtk-xft-dpi', () => { this.scale = scale(); this.refreshScreens(); });
         this.keep.push(installUserTheme({ Gtk, Gdk, Gio, GLib }, { translucent: true, minAlpha: READING_MIN_ALPHA }));
+        const stopAccent = onAccentChange(() => {
+            for (const d of this.desks.values()) d.card?.redraw();
+        });
+        this.keep.push({ cancel: stopAccent });
         const css = new Gtk.CssProvider();
         css.load_from_string(HOST_CSS);
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);

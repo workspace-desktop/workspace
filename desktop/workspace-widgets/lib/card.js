@@ -120,6 +120,11 @@ export class Card {
     }
 
     /** Draw the shown tree once more. */
+    redraw() {
+        this.#again();
+    }
+
+    /** Draw the shown tree once more. */
     #again() {
         if (this.text === null) return;
         const tree = JSON.parse(this.text);

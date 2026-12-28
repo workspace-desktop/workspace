@@ -3,7 +3,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { ACCENT_WIDGET_CSS, accentDefinitionsCss, accentForeground, accentIsThemes, shellForTheme } from '../accent.js';
+import {
+    ACCENT_WIDGET_CSS, GNOME_ACCENTS, accentDefinitionsCss, accentForeground, accentIconNames, accentIsThemes,
+    nearestGnomeAccent, shellForTheme,
+} from '../accent.js';
 
 // The Settings swatches that are dark enough for white text.
 for (const hex of ['#3584e4', '#2190a4', '#e62d42', '#9141ac', '#3a944a', '#6f8396']) {
@@ -86,6 +89,24 @@ for (const hex of [...accents.map(a => a.hex), '#000000', '#ffffff', '#767676', 
     // No literal color: everything follows the named colors, so a theme that
     // sets --workspace-accent changes every rule.
     assert.doesNotMatch(ACCENT_WIDGET_CSS, /#[0-9a-fA-F]{3,6}\b/);
+}
+
+// Accent icon name resolution prepends `<base>-<accent>` safely and deduplicates.
+{
+    assert.deepEqual(accentIconNames(['cockpit', 'system-file-manager'], 'orange'),
+        ['cockpit-orange', 'cockpit', 'system-file-manager']);
+    assert.deepEqual(accentIconNames(['cockpit.svg', 'system-file-manager'], 'purple'),
+        ['cockpit-purple', 'cockpit.svg', 'system-file-manager']);
+    assert.deepEqual(accentIconNames(['cockpit', 'cockpit-purple', 'system-file-manager'], 'purple'),
+        ['cockpit-purple', 'cockpit', 'system-file-manager']);
+    assert.equal(nearestGnomeAccent('#ed5b00'), 'orange');
+    assert.equal(nearestGnomeAccent('#808080'), 'slate');
+    assert.ok(Object.hasOwn(GNOME_ACCENTS, 'orange'));
+    for (const badNames of [[], null, ['../cockpit'], ['a/b'], [''], ['.'], ['..'], ['a\nb'], ['a\0b'], ['x'.repeat(250)]]) {
+        assert.deepEqual(accentIconNames(badNames, 'orange'), badNames);
+    }
+    assert.deepEqual(accentIconNames(['cockpit'], 'not-an-accent'), ['cockpit']);
+    assert.deepEqual(accentIconNames(['cockpit'], ''), ['cockpit']);
 }
 
 console.log('accent: all checks passed');
