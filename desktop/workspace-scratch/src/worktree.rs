@@ -1,9 +1,9 @@
 use crate::{
-    check, clone, directory, file_id, read_small, settings,
+    check, clone, directory, file_id, open_regular, read_small, settings,
     sweep::{child, display, each, recovery::rest_of_git, CHANGED},
     Result,
 };
-use rustix::fs::{fstat, renameat_with, OFlags, RenameFlags};
+use rustix::fs::{fstat, renameat_with, FileType, OFlags, RenameFlags};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Seek};
@@ -201,7 +201,35 @@ pub fn no_own_refs(admin: &Path, end: Instant) -> Result<()> {
 /// Fails while Git is in the middle of something.
 pub fn unused(admin: &Path) -> Result<()> {
     let fd = directory(admin)?;
+    check_metadata(admin, &fd)?;
     unused_dir(&fd, "Git is using {}.")
+}
+
+/// Git may read these itself. Only a linked checkout needs both pointers.
+fn check_metadata(path: &Path, dir: &File) -> Result<()> {
+    let readable =
+        |dir: &File, name: &str, required: bool| match child(dir, Path::new(name), OFlags::PATH) {
+            Err(e) if !required && e.kind() == ErrorKind::NotFound => Ok(()),
+            fd => open_regular(&fd?).map(drop),
+        };
+    let linked = settings::exists(dir, "commondir")?;
+    readable(dir, "HEAD", true)?;
+    readable(dir, "gitdir", linked)?;
+    for name in ["index", "config", "config.worktree"] {
+        readable(dir, name, false)?;
+    }
+    // A linked worktree also reads settings from the common repository.
+    if linked {
+        let common = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| Error::other(UNKNOWN))?;
+        check(line(&path.join("commondir"))? == "../..", UNKNOWN)?;
+        let shared = directory(common)?;
+        readable(&shared, "config", false)?;
+        readable(&shared, "config.worktree", false)?;
+    }
+    Ok(())
 }
 
 fn unused_dir(admin: &File, reason: &str) -> Result<()> {
@@ -223,10 +251,11 @@ fn unused_dir(admin: &File, reason: &str) -> Result<()> {
     Ok(())
 }
 
-fn registration(gitfile: File) -> Result<PathBuf> {
-    check(gitfile.metadata()?.is_file(), UNKNOWN)?;
+fn registration(gitfile: &File) -> Result<PathBuf> {
     let mut text = String::new();
-    gitfile.take(4097).read_to_string(&mut text)?;
+    open_regular(gitfile)?
+        .take(4097)
+        .read_to_string(&mut text)?;
     check(text.len() < 4097, UNKNOWN)?;
     Ok(PathBuf::from(
         text.trim_end_matches('\n')
@@ -306,8 +335,7 @@ pub fn check_idle(git: &File, item: &File, at: &Path, end: Instant) -> Result<()
     let unknown = "Could not check the Git registration.";
     check(info.is_file(), unknown)?;
     let link = format!("/proc/self/fd/{}", git.as_raw_fd());
-    let file = File::open(&link)?;
-    let admin = registration(file).map_err(|_| Error::other(unknown))?;
+    let admin = registration(git).map_err(|_| Error::other(unknown))?;
     // Both worktrees and submodules can record a relative Git directory.
     // A missing or unreadable registration cannot tell us whether Git is busy.
     let checkout = fs::read_link(link)?;
@@ -317,6 +345,7 @@ pub fn check_idle(git: &File, item: &File, at: &Path, end: Instant) -> Result<()
         .join(admin);
     let dir = directory(&path).map_err(|_| Error::other(unknown))?;
     check(settings::git_admin(&dir)?, unknown)?;
+    check_metadata(&path, &dir).map_err(|_| Error::other(unknown))?;
     unused_dir(&dir, busy)
 }
 
@@ -474,8 +503,8 @@ impl Worktree {
         marker: &str,
         end: Instant,
     ) -> Result<Self> {
-        let gitfile = child(fd, Path::new(".git"), OFlags::RDONLY | OFlags::NONBLOCK)?;
-        let admin = registration(gitfile)?;
+        let gitfile = child(fd, Path::new(".git"), OFlags::PATH)?;
+        let admin = registration(&gitfile)?;
         let entries = admin.parent().ok_or_else(|| Error::other(UNKNOWN))?;
         let common = entries
             .parent()
@@ -662,11 +691,10 @@ fn private_registration(dir: &File, depth: u8) -> Result<()> {
         let fd = child(dir, name, OFlags::PATH)?;
         let st = fstat(&fd)?;
         check(st.st_uid == rustix::process::getuid().as_raw(), UNKNOWN)?;
-        let info = fd.metadata()?;
-        if info.is_dir() {
-            private_registration(&fd, depth + 1)?;
-        } else {
-            check(info.is_file() || info.is_symlink(), UNKNOWN)?;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => private_registration(&fd, depth + 1)?,
+            FileType::RegularFile | FileType::Symlink => (),
+            _ => return Err(Error::other(UNKNOWN)),
         }
         Ok(())
     })

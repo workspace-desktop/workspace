@@ -313,7 +313,7 @@ struct Run<'a> {
     start: Instant,
     cursor: PathBuf,
     visited: Cell<u64>,
-    /// The second when the scan started, even when the user skips the wait.
+    /// The first second of the scan, or of the preview the user confirmed.
     checked_at: i64,
     cutoff: i64,
     /// A file can have been read this many seconds after its recorded time.
@@ -439,16 +439,16 @@ impl Item {
     }
 
     /// Bind the answer to the warning and everything the preview could read.
-    fn offer(&self, path: &Path, st: &Stat) -> Option<Offer> {
+    fn offer(&self, path: &Path, st: &Stat, checked_at: i64) -> Option<Offer> {
         let (why, reason) = self.reason.as_ref()?;
         if self.protected_git || self.fresh_file || !matches!(why, Why::Access | Why::Git) {
             return None;
         }
         let mut hash = self.state.clone();
-        (path, reason, self.partial).hash(&mut hash);
+        (path, reason, self.partial, checked_at).hash(&mut hash);
         Some(Offer {
             path: path.to_str()?.into(),
-            seen: format!("{}:{:016x}", state_of(st), hash.finish()),
+            seen: format!("p:{checked_at}:{}:{:016x}", state_of(st), hash.finish()),
             bytes: self.bytes,
             partial: self.partial,
             git: *why == Why::Git,
@@ -731,9 +731,9 @@ impl Run<'_> {
         let mut st = fs::fstat(fd)?;
         check(owned(&st), "Another user owns this item.")?;
         let dir = kind(&st) == FileType::Directory;
-        // Even a filesystem with nanosecond timestamps can give two writes
-        // the same time. Only offer or honor an override for older files.
-        if kind(&st) == FileType::RegularFile && st.st_ctime >= self.checked_at {
+        // Two writes can share a timestamp. At a second boundary the kernel's
+        // coarse file clock can also lag the clock that timed the preview.
+        if kind(&st) == FileType::RegularFile && st.st_ctime >= self.checked_at.saturating_sub(1) {
             check(!self.forced, CHANGED)?;
             item.fresh_file = true;
         }
@@ -1087,7 +1087,7 @@ impl Run<'_> {
                     }
                 }
                 let offer = if marked && self.cfg.level != Level::Never {
-                    item.offer(&path, &st)
+                    item.offer(&path, &st, self.checked_at)
                 } else {
                     None
                 };
@@ -1170,6 +1170,18 @@ impl Run<'_> {
 
     /// Delete one item that the user has seen in a preview.
     fn force(mut self, target: &Force, root: &File) -> Result<Report> {
+        // A save inside an unreadable folder can leave the folder unchanged.
+        // Check newly visible files against the time of the preview.
+        // Only a full match with the recomputed offer can authorize deletion.
+        if let Some(preview) = target
+            .seen
+            .strip_prefix("p:")
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(date, _)| date.parse::<i64>().ok())
+            .filter(|date| (0..=self.checked_at).contains(date))
+        {
+            self.checked_at = preview;
+        }
         // Check the Git warning even when the item would otherwise just wait.
         self.cutoff = i64::MAX;
         match self.discover(root, Path::new(""), 0, Some(target)) {

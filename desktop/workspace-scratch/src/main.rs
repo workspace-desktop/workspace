@@ -15,6 +15,8 @@ use settings::{file_name, lock, Level, Settings};
 use spaces::Store;
 use std::fs::File;
 use std::io::{self, Error, Read, Result};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 fn check(ok: bool, message: &str) -> Result<()> {
@@ -57,17 +59,26 @@ fn file_id(fd: &File) -> Result<String> {
     }
 }
 
+/// Check the pinned file before opening it for reading. Even a nonblocking
+/// open would wake a writer waiting on a named pipe.
+fn open_regular(fd: &File) -> Result<File> {
+    check(fd.metadata()?.is_file(), "Expected a regular file.")?;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
 fn read_small(path: &Path, max: u64) -> Result<Vec<u8>> {
     let f = File::from(openat2(
         CWD,
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?);
-    check(f.metadata()?.is_file(), "Expected a regular file.")?;
     let mut bytes = Vec::new();
-    f.take(max + 1).read_to_end(&mut bytes)?;
+    open_regular(&f)?.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(Error::new(io::ErrorKind::InvalidData, "File is too large."));
     }

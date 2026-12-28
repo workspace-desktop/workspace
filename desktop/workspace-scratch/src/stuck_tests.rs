@@ -349,7 +349,9 @@ fn preview_pages() {
         let f = Fixture::new();
         for i in 0..=PAGE_SIZE {
             let path = f.folder.join(format!("delete-me--{i}"));
-            put(&path.join("file"), "data");
+            // These previews run on the real clock. A file saved just now
+            // would require a later preview before it could be removed.
+            fs::create_dir_all(path.join("empty")).unwrap();
             set(&path, 0o000);
         }
         let first = preview(&f.cfg, 0).unwrap();
@@ -713,6 +715,66 @@ fn interrupted_submodule_cleanup() {
     });
 }
 
+/// Opening the read end even briefly lets the waiting program exit.
+fn waiting_writer(path: &Path) -> Child {
+    let mut command = Command::new("/usr/bin/bash");
+    command.args(["-c", "echo ready; exec 7>\"$1\"", "x"]);
+    command.arg(path).stderr(Stdio::null());
+    ready(command)
+}
+
+fn still_waiting(mut writer: Child) -> bool {
+    if writer.try_wait().unwrap().is_some() {
+        return false;
+    }
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+    true
+}
+
+#[test]
+fn pipe_in_registration_metadata() {
+    in_home("sweep::tests::stuck::pipe_in_registration_metadata", || {
+        let f = Fixture::new();
+        let checkout = f.worktree("tree");
+        set(&checkout, 0o555);
+        let marked = f.mark("tree");
+        let admin = f.home.join("repo/.git/worktrees/tree");
+        for field in [
+            "commondir",
+            "gitdir",
+            "HEAD",
+            "index",
+            "config.worktree",
+            "../../config",
+        ] {
+            let fifo = admin.join(field);
+            let saved = admin.join("saved");
+            let present = fifo.exists();
+            if present {
+                fs::rename(&fifo, &saved).unwrap();
+            }
+            pipe(&fifo);
+            let writer = waiting_writer(&fifo);
+            let (reason, offer) = f.kept("delete-me--tree");
+            let report = f.clean();
+            assert!(still_waiting(writer), "opened {field} for reading");
+            assert!(offer.is_none(), "{field}: {reason}");
+            assert_eq!(report.ready, 0, "{field}: {:?}", report.items);
+            assert!(marked.exists() && fifo.exists());
+            fs::remove_file(&fifo).unwrap();
+            if present {
+                fs::rename(&saved, &fifo).unwrap();
+                let original = mode(&fifo);
+                set(&fifo, 0);
+                assert!(f.kept("delete-me--tree").1.is_none(), "unreadable {field}");
+                set(&fifo, original);
+            }
+        }
+        assert_eq!(f.clean().ready, 1);
+    });
+}
+
 #[test]
 fn pipe_in_registration() {
     in_home("sweep::tests::stuck::pipe_in_registration", || {
@@ -723,19 +785,9 @@ fn pipe_in_registration() {
         let admin = f.home.join("repo/.git/worktrees/tree");
         let fifo = admin.join("local/wait");
         pipe(&fifo);
-        let mut writer = Command::new("/usr/bin/bash")
-            .args(["-c", "echo x > \"$1\"", "x"])
-            .arg(&fifo)
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let writer = waiting_writer(&fifo);
         let report = f.clean();
-        let waiting = writer.try_wait().unwrap().is_none();
-        if waiting {
-            writer.kill().unwrap();
-            writer.wait().unwrap();
-        }
-        assert!(waiting && fifo.exists() && admin.join("HEAD").exists());
+        assert!(still_waiting(writer) && fifo.exists() && admin.join("HEAD").exists());
         assert_eq!(
             (report.ready, report.prune_failed),
             (1, 1),
@@ -948,6 +1000,49 @@ fn forced_on_a_drive() {
 }
 
 #[test]
+fn hidden_save_after_preview() {
+    in_home("sweep::tests::stuck::hidden_save_after_preview", || {
+        let f = Fixture::new();
+        let name = "delete-me--tree";
+        let top = f.folder.join(name);
+        let hidden = top.join("file");
+        put(&hidden, "kept");
+        set(&top, 0o300);
+        let before = rustix::fs::lstat(&top).unwrap();
+        let preview = now();
+        let offer = found(&scan_at(&f.cfg, false, preview).unwrap(), name)
+            .1
+            .unwrap();
+        assert!(offer.partial);
+        // The confirmation cannot move the preview time forward.
+        let future = f.kept(name).1.unwrap();
+        refused(&force(&f.wish(name, &future.seen)).unwrap(), AGAIN);
+        let changed =
+            offer
+                .seen
+                .replacen(&format!("p:{preview}:"), &format!("p:{}:", preview + 1), 1);
+        assert_ne!(changed, offer.seen);
+        let mut tampered = offer.clone();
+        tampered.seen = changed;
+        refused(&f.confirm(&tampered), AGAIN);
+        assert_eq!(mode(&top), 0o300);
+        // A writer that knows the name need not list the folder.
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(&hidden, "edit").unwrap();
+        assert!(rustix::fs::stat(&hidden).unwrap().st_ctime > preview as i64);
+        assert_eq!(
+            state_of(&before),
+            state_of(&rustix::fs::lstat(&top).unwrap())
+        );
+        // Confirm two hours later. Only a new preview may delete the edit.
+        refused(&f.confirm(&offer), CHANGED);
+        assert_eq!(mode(&top), 0o300);
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), "edit");
+        assert_eq!(f.press(name).ready, 1);
+    });
+}
+
+#[test]
 fn changes_while_opening() {
     in_home("sweep::tests::stuck::changes_while_opening", || {
         let f = Fixture::new();
@@ -976,8 +1071,12 @@ fn changes_while_opening() {
         same_tick.checked_at = written;
         let mut recent = Item::default();
         same_tick.inspect(&fd, &mut recent).unwrap();
-        assert!(recent.offer(name, &before).is_none());
-        let offer = item.offer(name, &before).unwrap();
+        assert!(recent.offer(name, &before, written).is_none());
+        same_tick.checked_at = written + 1;
+        let mut boundary = Item::default();
+        same_tick.inspect(&fd, &mut boundary).unwrap();
+        assert!(boundary.offer(name, &before, written + 1).is_none());
+        let offer = item.offer(name, &before, run.checked_at).unwrap();
         let wish = f.wish(&offer.path, &offer.seen);
         refused(&same_tick.force(&wish, &parent).unwrap(), AGAIN);
         assert_eq!(mode(&top.join("closed")), 0o000);
