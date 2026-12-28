@@ -54,14 +54,14 @@ window.workspace-monitor headerbar windowcontrols button.close:active image { ba
 /* Badges and pills (mix with @workspace_panel_fg keeps contrast high on both light and dark themes) */
 .monitor-badge-stale { background: alpha(#f5c451, 0.20); color: mix(@workspace_panel_fg, #e0a800, 0.48); border-radius: 99px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
 .monitor-badge-rust { background: alpha(#f57038, 0.22); color: mix(@workspace_panel_fg, #f57038, 0.48); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
-.monitor-badge-js { background: alpha(#73b8ff, 0.22); color: mix(@workspace_panel_fg, #3584e4, 0.48); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
+.monitor-badge-js { background: alpha(#73b8ff, 0.22); color: mix(@workspace_panel_fg, #2f80d8, 0.48); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 .monitor-badge-x11 { background: alpha(#99d973, 0.22); color: mix(@workspace_panel_fg, #33b249, 0.48); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 .monitor-badge-other { background: alpha(#bfb3d9, 0.22); color: mix(@workspace_panel_fg, #9b6be8, 0.42); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 .monitor-badge-shared { background: alpha(#4dd1c2, 0.22); color: mix(@workspace_panel_fg, #26a69a, 0.48); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 600; }
 
 /* Expected usage pills */
 .monitor-expected-low { background: alpha(currentColor, 0.09); border-radius: 6px; padding: 1px 7px; font-size: 11px; opacity: 0.85; }
-.monitor-expected-medium { background: alpha(#73b8ff, 0.18); color: mix(@workspace_panel_fg, #3584e4, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; }
+.monitor-expected-medium { background: alpha(#73b8ff, 0.18); color: mix(@workspace_panel_fg, #2f80d8, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; }
 .monitor-expected-burst { background: alpha(#c78dff, 0.18); color: mix(@workspace_panel_fg, #9b6be8, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; }
 .monitor-expected-shared { background: alpha(#4dd1c2, 0.16); color: mix(@workspace_panel_fg, #26a69a, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; }
 .monitor-expected-hot { background: alpha(#f5c451, 0.28); color: mix(@workspace_panel_fg, #e0a800, 0.52); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 700; }
@@ -146,7 +146,7 @@ window.workspace-monitor searchentry:focus-within {
 
 .monitor-pill { border-radius: 99px; padding: 2px 9px; font-size: 11px; font-weight: 600; }
 .monitor-pill-ok { background: alpha(#56d364, 0.20); color: mix(@workspace_panel_fg, #33b249, 0.48); }
-.monitor-pill-info { background: alpha(#73b8ff, 0.20); color: mix(@workspace_panel_fg, #3584e4, 0.48); }
+.monitor-pill-info { background: alpha(#73b8ff, 0.20); color: mix(@workspace_panel_fg, #2f80d8, 0.48); }
 .monitor-pill-warn { background: alpha(#f5c451, 0.22); color: mix(@workspace_panel_fg, #e0a800, 0.50); }
 .monitor-pill-bad { background: alpha(#ff6b6b, 0.24); color: mix(@workspace_panel_fg, #e03c3c, 0.48); }
 .monitor-pill-muted { background: alpha(currentColor, 0.10); color: @workspace_panel_fg; opacity: 0.82; }
