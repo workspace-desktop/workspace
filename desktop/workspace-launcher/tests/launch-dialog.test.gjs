@@ -91,4 +91,47 @@ win.destroy();
 check(request.cancel.is_cancelled(), 'destroying the window cancels a late result too');
 finish({ ok: false, error: 'Cancelled' });
 await tick();
-print('Launch dialog navigation, retry, draft review, cancellation and assistant list passed.');
+
+const copied = { ok: true, text: 'Paste the question into Test.' };
+const working = {
+    ...tools,
+    openDraft: async (_, prompt, copy) => { copy(prompt); return copied; },
+};
+win = show({ ask: true, again: true }, working);
+await tick();
+const clipboard = win.get_clipboard();
+const draft = find(win, w => w instanceof Gtk.TextView);
+const copyDraft = button(win, 'Copy and open');
+const paste = () => says(win, copied.text);
+copyDraft.emit('clicked');
+await tick();
+check(paste() && clipboard.is_local(), 'only the copied question gets a paste instruction');
+draft.buffer.text = 'Another question';
+check(!paste(), 'editing removes the old paste instruction');
+copyDraft.emit('clicked');
+await tick();
+check(paste(), 'can copy the new question');
+clipboard.set('Something else');
+check(!paste(), 'a different selection clears the paste instruction');
+copyDraft.emit('clicked');
+await tick();
+button(win, 'Back').emit('clicked');
+button(win, 'Copy').emit('clicked');
+button(win, 'Ask Test…').emit('clicked');
+check(!paste() && draft.buffer.text === 'Another question', 'the log is never described as the question');
+copyDraft.emit('clicked');
+await tick();
+escape(win);
+button(win, 'Try again').emit('clicked');
+check(retries === 2, 'retry can exit after the question was copied');
+
+win = show({ ask: true }, {
+    ...tools,
+    openDraft: async (_, prompt, copy) => { copy(prompt); clipboard.set('Changed during launch'); return copied; },
+});
+await tick();
+button(win, 'Copy and open').emit('clicked');
+await tick();
+check(!paste() && says(win, 'clipboard changed'), 'a late success cannot restore a stale paste instruction');
+win.close();
+print('Launch dialog navigation, clipboard changes, retry, draft review, cancellation and assistant list passed.');

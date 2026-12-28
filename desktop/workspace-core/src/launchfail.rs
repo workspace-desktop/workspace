@@ -288,18 +288,31 @@ pub fn ended(
     }
 }
 
+/// A shortcut can supply an executable path as the name. Drop its folders
+/// before shortening it for the notification and the assistant question.
+fn display_name(name: &str) -> String {
+    let short: String = name
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if short.trim().is_empty() {
+        "The app".into()
+    } else {
+        short
+    }
+}
+
 /// Tell the user about `f`. Blocks while the notification can be answered: call
 /// it on a thread of its own.
 pub fn report(f: Failure, socket: &std::ffi::OsStr) {
     if !f.counts() {
         return;
     }
-    let name: String = f
-        .name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let name = display_name(&f.name);
     let output = tail(&f.log);
     let how = f.how();
     tracing::warn!(app = %name, how, "a launch failed");
@@ -421,9 +434,9 @@ async fn notify(summary: &str, body: &str, button: bool) -> zbus::Result<Option<
     };
     let dismissed = async {
         while let Some(message) = closed.next().await {
-            let (target, reason): (u32, u32) = message.body().deserialize()?;
-            // 1: it timed out. It is still in the notification list, with its button.
-            if target == id && reason != 1 {
+            let (target, _reason): (u32, u32) = message.body().deserialize()?;
+            // History has no action buttons. Even expiry frees the slot.
+            if target == id {
                 return Ok(None);
             }
         }
@@ -587,6 +600,15 @@ fn tidy(dir: &Path, keep: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_shortcut_path_never_supplies_a_folder_as_the_app_name() {
+        let parent = "/private".repeat(12);
+        assert_eq!(display_name(&format!("{parent}/Draw")), "Draw");
+        assert_eq!(display_name("My\nApp"), "MyApp");
+        assert_eq!(display_name(&format!("{parent}/")), "The app");
+        assert_eq!(display_name(&"é".repeat(75)), "é".repeat(64));
+    }
 
     #[test]
     fn refused_files_have_no_retry_command() {

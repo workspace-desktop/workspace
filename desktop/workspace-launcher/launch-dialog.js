@@ -15,6 +15,22 @@ window.launch-error { background: #26262b; color: #f2f2f5; }
 .launch-error .launch-output textview, .launch-error .launch-output text { background: none; color: inherit; font-size: 0.94em; }
 `;
 
+// On Wayland the app that copied the question serves it to the next app.
+// Closing the last window would otherwise drop it before the user can paste.
+function keepQuestion(app, clipboard, question) {
+    app.hold();
+    let id = clipboard.connect('changed', () => {
+        if (clipboard.get_content() !== question) release();
+    });
+    function release() {
+        if (!id) return;
+        clipboard.disconnect(id);
+        id = 0;
+        app.release();
+    }
+    return release;
+}
+
 export function showLaunchError(app, text, retry, { helper, openDraft } = troubleshoot) {
     const css = new Gtk.CssProvider();
     css.load_from_string(CSS);
@@ -85,14 +101,24 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
         row.append(b);
         return b;
     };
-    button('Copy', (b) => {
+    const clipboard = win.get_clipboard();
+    let releaseQuestion = null;
+    let resetDraft = null;
+    const copy = button('Copy', (b) => {
         const all = [title, text.how, text.command && `Command: ${text.command}`, text.output].filter(Boolean).join('\n');
-        win.get_clipboard().set(all);
+        clipboard.set(all);
         b.label = 'Copied';
-    }).set_size_request(84, -1);
+    });
+    copy.set_size_request(84, -1);
+    const changed = clipboard.connect('changed', () => {
+        copy.label = 'Copy';
+        resetDraft?.();
+    });
+    win.connect('unrealize', () => clipboard.disconnect(changed));
     const ask = button('Ask my assistant…', () => showDraft());
     ask.visible = false;
-    if (text.again) button('Try again', () => { retry(); win.close(); });
+    // The Core waits for this process to exit before it retries the launch.
+    if (text.again) button('Try again', () => { releaseQuestion?.(); retry(); win.close(); });
     const close = button('Close', () => win.close(), 'suggested-action');
     const notice = line('Looking for your assistant…', 'launch-how');
     notice.visible = !!text.ask;
@@ -105,6 +131,7 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
     let pending = false;
     const back = () => {
         if (pending) return;
+        resetDraft?.();
         stack.set_visible_child(details);
         ask.grab_focus();
     };
@@ -123,7 +150,10 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
                 child: edit, vexpand: true, min_content_height: 150, max_content_height: 260,
                 propagate_natural_height: true, css_classes: ['launch-output'], overflow: Gtk.Overflow.HIDDEN,
             }));
-            const status = line(`This replaces your clipboard. Paste the question into ${agent.name} when you are ready.`, 'launch-how');
+            const hint = 'Copy and open replaces your clipboard with this question.';
+            const status = line(hint, 'launch-how');
+            resetDraft = () => { status.label = hint; };
+            edit.buffer.connect('changed', resetDraft);
             draft.append(status);
             const actions = new Gtk.Box({ spacing: 8, halign: Gtk.Align.END });
             draft.append(actions);
@@ -133,9 +163,19 @@ export function showLaunchError(app, text, retry, { helper, openDraft } = troubl
                 if (pending) return;
                 pending = true;
                 edit.editable = previous.sensitive = open.sensitive = false;
+                resetDraft();
                 try {
-                    const result = await openDraft(agent, edit.buffer.text, prompt => win.get_clipboard().set(prompt), cancel);
-                    if (!cancel.is_cancelled()) status.label = result.ok ? result.text : result.error;
+                    let question = null;
+                    const result = await openDraft(agent, edit.buffer.text, prompt => {
+                        question = Gdk.ContentProvider.new_for_value(prompt);
+                        if (!clipboard.set_content(question) || clipboard.get_content() !== question)
+                            throw Error('Could not copy the question.');
+                        releaseQuestion = keepQuestion(app, clipboard, question);
+                    }, cancel);
+                    if (cancel.is_cancelled()) return;
+                    if (!result.ok) status.label = result.error;
+                    else if (question && clipboard.get_content() === question) status.label = result.text;
+                    else status.label = 'The clipboard changed. Copy the question again.';
                 } catch {
                     if (!cancel.is_cancelled()) status.label = 'Could not open your assistant.';
                 } finally {
